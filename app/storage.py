@@ -1,7 +1,7 @@
 """Persistent local storage under `_local/studio_data/` (strictly gitignored).
 
-Handles atomic JSON persistence for sessions, works, custom characters, user settings,
-safe image uploads (MIME/Pillow verification + size limit), and real ZIP batch exports.
+Handles atomic JSON persistence (Windows-safe temp + fsync + retry), non-destructive
+run replacement, orphan media cleanup, EXIF/alpha-safe uploads, and lock-free ZIP exports.
 """
 
 from __future__ import annotations
@@ -10,16 +10,18 @@ import io
 import json
 import os
 import re
+import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 import zipfile
 from pathlib import Path
 from typing import Any
 
-from PIL import Image
+from PIL import Image, ImageChops, ImageOps
 
-from app.captioner import render_captioned_image
+from app.captioner import VALID_CAPTION_STYLES, render_captioned_image
 from app.presets_loader import PresetBundle
 
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
@@ -29,14 +31,30 @@ ALLOWED_UPLOAD_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 ALLOWED_DATA_MEDIA_SUBDIRS = {"outputs", "captioned", "uploads", "custom_chars", "tmp"}
 ALLOWED_MEDIA_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 
+DEFAULT_CLOUD_API_BASE = "https://api.openai.com/v1"
+VALID_LAYOUTS = {"chat", "workbench"}
+VALID_COLOR_SCHEMES = {"light dark", "dark", "light"}
+VALID_SUBMIT_KEYS = {"enter", "ctrl-enter"}
+VALID_QUEUE_MODES = {"queue", "replace"}
+BOOL_SETTING_KEYS = {"keep_versions", "prevent_sleep", "auto_yield_bg", "auto_yield_light", "onboarding_done"}
+
 
 def _validate_cloud_base_url(raw: str) -> str:
     clean = (raw or "").strip().rstrip("/")
     if not clean:
         return ""
-    import urllib.parse
-    parsed = urllib.parse.urlparse(clean)
-    if parsed.scheme == "https" and parsed.netloc:
+    if "\x00" in clean:
+        raise ValueError("云端接口地址包含非法字符")
+    try:
+        parsed = urllib.parse.urlparse(clean)
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("云端接口地址格式或端口无效") from exc
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("云端接口地址不允许包含内嵌账号密码")
+    if parsed.query or parsed.fragment:
+        raise ValueError("云端接口地址请勿包含查询参数或锚点")
+    if parsed.scheme == "https" and parsed.hostname:
         return clean
     if parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1"):
         return clean
@@ -47,11 +65,11 @@ def _validate_local_endpoint(raw: str) -> str:
     clean = (raw or "").strip().rstrip("/")
     if not clean:
         return ""
-    import urllib.parse
-    parsed = urllib.parse.urlparse(clean)
-    if parsed.scheme in ("http", "https") and parsed.hostname in ("127.0.0.1", "localhost", "::1"):
-        return clean
-    raise ValueError("本地服务地址仅允许指向本机回环地址（127.0.0.1 / localhost）")
+    from app.setup_manager import is_loopback_url
+
+    if not is_loopback_url(clean):
+        raise ValueError("本地服务地址仅允许指向本机回环地址（127.0.0.1 / localhost）")
+    return clean
 
 
 def mask_secret(secret: str) -> str:
@@ -63,44 +81,55 @@ def mask_secret(secret: str) -> str:
     return f"****{clean[-4:]}"
 
 
+def _composite_to_white_rgb(im: Image.Image) -> Image.Image:
+    im = ImageOps.exif_transpose(im)
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(bg, rgba).convert("RGB")
+    return im.convert("RGB")
+
+
 def crop_square_front_thumb(sheet_path: Path, out_thumb: Path) -> Path:
-    """Crop the left-third front view from a pure-white 3-view sheet into a clean 512x512 square."""
+    """Crop the left front view from a studio 3-view sheet into a crisp 512x512 square (C-speed Pillow)."""
     out_thumb.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(sheet_path) as raw:
-        im = raw.convert("RGB")
+        im = _composite_to_white_rgb(raw)
     w, h = im.size
-    left_crop = im.crop((0, 0, max(1, int(w * 0.365)), h))
-    px = left_crop.load()
+    left_w = max(1, int(w * 0.365))
+    left_crop = im.crop((0, 0, left_w, h))
     cw, ch = left_crop.size
-    min_x, min_y, max_x, max_y = cw, ch, 0, 0
-    for y in range(0, ch, 2):
-        for x in range(0, cw, 2):
-            r, g, b = px[x, y]
-            if r < 245 or g < 245 or b < 245:
-                if x < min_x:
-                    min_x = x
-                if y < min_y:
-                    min_y = y
-                if x > max_x:
-                    max_x = x
-                if y > max_y:
-                    max_y = y
-    if max_x <= min_x or max_y <= min_y:
-        # Fallback center square crop
-        side = min(w, h)
-        cx, cy = w // 2, h // 2
-        im.crop((cx - side // 2, cy - side // 2, cx + side // 2, cy + side // 2)).resize(
+
+    # Estimate studio backdrop color from left-crop corners (handles off-white like (246, 244, 247))
+    corners = [
+        left_crop.getpixel((0, 0)),
+        left_crop.getpixel((cw - 1, 0)),
+        left_crop.getpixel((0, ch - 1)),
+        left_crop.getpixel((cw - 1, ch - 1)),
+    ]
+    bg_rgb = tuple(int(sum(c[i] for c in corners) / 4) for i in range(3))
+    bg_img = Image.new("RGB", left_crop.size, bg_rgb)
+    diff = ImageChops.difference(left_crop, bg_img).convert("L")
+    # Foreground pixels differ noticeably (> 16) from the estimated studio background
+    mask = diff.point(lambda v: 255 if v > 16 else 0)
+    bbox = mask.getbbox()
+
+    if not bbox or (bbox[2] - bbox[0]) < 8 or (bbox[3] - bbox[1]) < 8:
+        # Fallback: center square of left third (never middle 45-deg view!)
+        side = min(cw, ch)
+        cx, cy = cw // 2, ch // 2
+        left_crop.crop((cx - side // 2, cy - side // 2, cx + side // 2, cy + side // 2)).resize(
             (512, 512), Image.Resampling.LANCZOS
         ).save(out_thumb, "PNG")
         return out_thumb
 
+    min_x, min_y, max_x, max_y = bbox
     bw = max_x - min_x
     bh = max_y - min_y
     side = max(64, int(max(bw, bh) * 1.18))
-    cx = (min_x + max_x) // 2
-    cy = (min_y + max_y) // 2
-    canvas = Image.new("RGB", (side, side), (255, 255, 255))
-    canvas.paste(left_crop, (side // 2 - cx, side // 2 - cy))
+    tight = left_crop.crop(bbox)
+    canvas = Image.new("RGB", (side, side), bg_rgb)
+    canvas.paste(tight, ((side - bw) // 2, (side - bh) // 2))
     canvas.resize((512, 512), Image.Resampling.LANCZOS).save(out_thumb, "PNG")
     return out_thumb
 
@@ -126,13 +155,87 @@ class StudioStorage:
         self._settings = self._load_or_init_settings()
         self._custom_chars = self._load_or_init_custom_chars()
         self._sessions = self._load_or_init_sessions()
+        self._prune_stale_tmp_files()
+
+    def _prune_stale_tmp_files(self, max_age_sec: float = 24 * 3600) -> None:
+        now = time.time()
+        try:
+            for p in self.tmp_dir.iterdir():
+                if p.is_file():
+                    try:
+                        if (now - p.stat().st_mtime) > max_age_sec:
+                            p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
 
     def _atomic_write_json(self, path: Path, payload: Any) -> None:
-        tmp = path.with_suffix(path.suffix + ".tmp")
-        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
-        os.replace(tmp, path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        serialized = json.dumps(payload, ensure_ascii=False, indent=2)
+        tmp_path: Path | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(path.parent),
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = Path(fh.name)
+                fh.write(serialized)
+                fh.flush()
+                os.fsync(fh.fileno())
+
+            last_err: OSError | None = None
+            for attempt in range(8):
+                try:
+                    os.replace(tmp_path, path)
+                    tmp_path = None
+                    return
+                except PermissionError as exc:
+                    last_err = exc
+                    time.sleep(0.015 * (attempt + 1))
+            if last_err is not None:
+                raise last_err
+        finally:
+            if tmp_path is not None and tmp_path.exists():
+                try:
+                    tmp_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    def _sanitize_settings_dict(self, raw: dict[str, Any], base: dict[str, Any]) -> dict[str, Any]:
+        out = dict(base)
+        valid_channels = {c["id"] for c in self.presets.channels}
+        valid_qualities = {q["id"] for q in self.presets.quality_presets}
+        if raw.get("layout") in VALID_LAYOUTS:
+            out["layout"] = raw["layout"]
+        if raw.get("color_scheme") in VALID_COLOR_SCHEMES:
+            out["color_scheme"] = raw["color_scheme"]
+        if raw.get("submit_key") in VALID_SUBMIT_KEYS:
+            out["submit_key"] = raw["submit_key"]
+        if raw.get("queue_mode") in VALID_QUEUE_MODES:
+            out["queue_mode"] = raw["queue_mode"]
+        if raw.get("channel") in valid_channels:
+            out["channel"] = raw["channel"]
+        if raw.get("quality") in valid_qualities:
+            out["quality"] = raw["quality"]
+        for bk in BOOL_SETTING_KEYS:
+            if isinstance(raw.get(bk), bool):
+                out[bk] = raw[bk]
+        for sk in ("local_qil_path", "local_endpoint", "cloud_api_base", "cloud_model", "cloud_api_key"):
+            if isinstance(raw.get(sk), str):
+                out[sk] = raw[sk].strip()
+        if not out.get("cloud_model"):
+            out["cloud_model"] = "gpt-image-1"
+        return out
 
     def _load_or_init_settings(self) -> dict[str, Any]:
+        env_local_ep = os.environ.get("NAIWA_LOCAL_ENDPOINT", "").strip() or "http://127.0.0.1:8188"
+        env_cloud_base = os.environ.get("NAIWA_CLOUD_API_BASE", "").strip() or DEFAULT_CLOUD_API_BASE
+        env_cloud_model = os.environ.get("NAIWA_CLOUD_MODEL", "").strip() or "gpt-image-1"
         defaults = {
             "layout": "chat",
             "color_scheme": "light dark",
@@ -145,9 +248,9 @@ class StudioStorage:
             "channel": self.presets.defaults.get("channel", "local_qwen"),
             "quality": self.presets.defaults.get("quality", "turbo"),
             "local_qil_path": "",
-            "local_endpoint": os.environ.get("NAIWA_LOCAL_ENDPOINT", "http://127.0.0.1:8188"),
-            "cloud_api_base": os.environ.get("NAIWA_CLOUD_API_BASE", "https://api.openai.com/v1"),
-            "cloud_model": os.environ.get("NAIWA_CLOUD_MODEL", "gpt-image-1"),
+            "local_endpoint": env_local_ep,
+            "cloud_api_base": env_cloud_base,
+            "cloud_model": env_cloud_model,
             "cloud_api_key": "",
             "onboarding_done": False,
         }
@@ -155,7 +258,7 @@ class StudioStorage:
             try:
                 saved = json.loads(self._settings_file.read_text(encoding="utf-8"))
                 if isinstance(saved, dict):
-                    defaults.update(saved)
+                    return self._sanitize_settings_dict(saved, defaults)
             except (OSError, json.JSONDecodeError):
                 pass
         return defaults
@@ -184,6 +287,7 @@ class StudioStorage:
                 "customStyleText": "",
                 "styleRefUrl": "",
                 "ratio": "3:4",
+                "solidBg": False,
                 "scenePresetId": "rainy_store",
                 "scene": "深夜下着小雨的便利店门口，双手捧着一杯冒热气的热饮站在屋檐下发呆，橱窗暖光倒映在湿漉漉的地面上",
                 "activeRunIndex": 0,
@@ -229,6 +333,7 @@ class StudioStorage:
                 "customStyleText": "",
                 "styleRefUrl": "",
                 "ratio": "3:4",
+                "solidBg": False,
                 "scenePresetId": "pond_fishing",
                 "scene": "按各自选定艺术流派呈现轻松治愈的日常瞬间，保持标准角色比例与表情神态",
                 "activeRunIndex": 0,
@@ -258,6 +363,7 @@ class StudioStorage:
                 "customStyleText": "",
                 "styleRefUrl": "",
                 "ratio": "3:4",
+                "solidBg": False,
                 "scenePresetId": "free",
                 "scene": "戴着黑色头戴式耳机，坐在晴空白云倒映的浅水湖面小木凳上仰望远处的白色积雨云",
                 "activeRunIndex": 0,
@@ -286,6 +392,7 @@ class StudioStorage:
                 "customStyleText": "",
                 "styleRefUrl": "",
                 "ratio": "3:4",
+                "solidBg": False,
                 "scenePresetId": "free",
                 "scene": "大奶蛙和奶粉并排坐在晨雾草地的格子野餐布上开心碰杯喝草莓牛奶",
                 "activeRunIndex": 0,
@@ -314,17 +421,49 @@ class StudioStorage:
         self._atomic_write_json(self._sessions_file, seeded)
         return seeded
 
+    def _collect_referenced_data_urls_locked(self) -> set[str]:
+        refs: set[str] = set()
+        for sess in self._sessions:
+            if sess.get("styleRefUrl"):
+                refs.add(str(sess["styleRefUrl"]).lstrip("/"))
+            for run in sess.get("runs") or []:
+                for item in run.get("items") or []:
+                    for k in ("image", "captionedImage"):
+                        if item.get(k):
+                            refs.add(str(item[k]).lstrip("/"))
+        for ch in self._custom_chars:
+            for k in ("sheet_path", "thumb_path", "sample_image"):
+                if ch.get(k):
+                    refs.add(str(ch[k]).lstrip("/"))
+        return refs
+
+    def _safe_unlink_data_urls_locked(self, urls: list[str]) -> None:
+        if not urls:
+            return
+        active_refs = self._collect_referenced_data_urls_locked()
+        for raw_url in set(urls):
+            clean = str(raw_url or "").strip().lstrip("/")
+            if not clean.startswith("data/") or clean in active_refs:
+                continue
+            target = self.resolve_media_url(clean)
+            if target is not None and target.is_relative_to(self.data_dir):
+                try:
+                    target.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
     # ---- Settings ----
     def get_internal_settings(self) -> dict[str, Any]:
         with self._lock:
             eff = dict(self._settings)
-            # Only fall back to env cloud API key if cloud_api_base matches env (prevents key exfiltration on base change!)
+            # Only fall back to env API key when cur_base strictly matches env_base (or default OpenAI base)
             env_base = os.environ.get("NAIWA_CLOUD_API_BASE", "").strip().rstrip("/")
+            expected_env_base = env_base or DEFAULT_CLOUD_API_BASE
             cur_base = str(eff.get("cloud_api_base") or "").strip().rstrip("/")
-            if not eff.get("cloud_api_key") and (not env_base or cur_base == env_base):
-                eff["cloud_api_key"] = os.environ.get("NAIWA_CLOUD_API_KEY", "")
+            if not eff.get("cloud_api_key") and cur_base == expected_env_base:
+                eff["cloud_api_key"] = os.environ.get("NAIWA_CLOUD_API_KEY", "").strip()
             if not eff.get("local_qil_path"):
-                eff["local_qil_path"] = os.environ.get("NAIWA_QIL_PATH", "")
+                eff["local_qil_path"] = os.environ.get("NAIWA_QIL_PATH", "").strip()
             return eff
 
     def get_public_settings(self) -> dict[str, Any]:
@@ -333,48 +472,96 @@ class StudioStorage:
             raw_key = str(pub.pop("cloud_api_key", "") or "")
             pub["cloud_api_key_masked"] = mask_secret(raw_key)
             pub["cloud_api_key_set"] = bool(raw_key.strip())
+            # Also expose raw persisted local_qil_path separately from env fallback
+            pub["saved_local_qil_path"] = str(self._settings.get("local_qil_path") or "")
             return pub
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
+        valid_channels = {c["id"] for c in self.presets.channels}
+        valid_qualities = {q["id"] for q in self.presets.quality_presets}
         allowed = {
             "layout", "color_scheme", "submit_key", "queue_mode", "keep_versions",
             "prevent_sleep", "auto_yield_bg", "auto_yield_light", "channel", "quality",
             "local_qil_path", "local_endpoint", "cloud_api_base", "cloud_model",
-            "cloud_api_key", "onboarding_done",
+            "cloud_api_key", "clear_cloud_api_key", "onboarding_done",
         }
         with self._lock:
-            new_base = patch.get("cloud_api_base")
+            # Validate EVERYTHING on an isolated copy before committing to memory or disk
+            cand = dict(self._settings)
             new_key = patch.get("cloud_api_key")
             has_fresh_key = isinstance(new_key, str) and bool(new_key.strip()) and "****" not in new_key
 
             if "cloud_api_base" in patch:
-                validated_base = _validate_cloud_base_url(str(new_base or ""))
-                # Prevent API key exfiltration: changing cloud_api_base without providing a new key clears stored key
-                if validated_base != self._settings.get("cloud_api_base", "") and not has_fresh_key:
-                    self._settings["cloud_api_key"] = ""
-                self._settings["cloud_api_base"] = validated_base
+                if not isinstance(patch["cloud_api_base"], str):
+                    raise ValueError("云端接口地址必须是字符串")
+                validated_base = _validate_cloud_base_url(patch["cloud_api_base"])
+                if validated_base != cand.get("cloud_api_base", "") and not has_fresh_key:
+                    cand["cloud_api_key"] = ""
+                cand["cloud_api_base"] = validated_base
+
+            if patch.get("clear_cloud_api_key") is True:
+                cand["cloud_api_key"] = ""
 
             if "local_qil_path" in patch:
-                qpath = str(patch["local_qil_path"] or "").strip()
+                if not isinstance(patch["local_qil_path"], str):
+                    raise ValueError("本地千问程序路径必须是字符串")
+                qpath = patch["local_qil_path"].strip()
                 if qpath:
                     from app.setup_manager import is_safe_qil_path
+
                     if not is_safe_qil_path(qpath):
-                        raise ValueError("本地千问程序路径必须是本机已存在的 qil 或 qil.exe（不支持网络路径或符号链接）")
-                self._settings["local_qil_path"] = qpath
+                        raise ValueError("本地千问程序路径必须是本机已存在的 qil 或 qil.exe（不支持网络路径或目录联接）")
+                cand["local_qil_path"] = qpath
 
             if "local_endpoint" in patch:
-                self._settings["local_endpoint"] = _validate_local_endpoint(str(patch["local_endpoint"] or ""))
+                if not isinstance(patch["local_endpoint"], str):
+                    raise ValueError("本地服务地址必须是字符串")
+                cand["local_endpoint"] = _validate_local_endpoint(patch["local_endpoint"])
 
             for k, v in patch.items():
-                if k not in allowed or k in ("cloud_api_base", "local_qil_path", "local_endpoint"):
+                if k not in allowed or k in ("cloud_api_base", "local_qil_path", "local_endpoint", "clear_cloud_api_key"):
                     continue
                 if k == "cloud_api_key":
-                    if isinstance(v, str) and "****" in v:
+                    if not isinstance(v, str):
+                        raise ValueError("API Key 必须是字符串")
+                    if "****" in v:
                         continue
-                    self._settings["cloud_api_key"] = str(v or "").strip()
-                    continue
-                self._settings[k] = v
-            self._atomic_write_json(self._settings_file, self._settings)
+                    cand["cloud_api_key"] = v.strip()
+                elif k == "layout":
+                    if v not in VALID_LAYOUTS:
+                        raise ValueError("无效的界面布局选项")
+                    cand[k] = v
+                elif k == "color_scheme":
+                    if v not in VALID_COLOR_SCHEMES:
+                        raise ValueError("无效的外观主题选项")
+                    cand[k] = v
+                elif k == "submit_key":
+                    if v not in VALID_SUBMIT_KEYS:
+                        raise ValueError("无效的发送快捷键选项")
+                    cand[k] = v
+                elif k == "queue_mode":
+                    if v not in VALID_QUEUE_MODES:
+                        raise ValueError("无效的连续生成行为选项")
+                    cand[k] = v
+                elif k == "channel":
+                    if v not in valid_channels:
+                        raise ValueError("无效的生图引擎通道")
+                    cand[k] = v
+                elif k == "quality":
+                    if v not in valid_qualities:
+                        raise ValueError("无效的生成质量档位")
+                    cand[k] = v
+                elif k == "cloud_model":
+                    if not isinstance(v, str) or not v.strip() or len(v.strip()) > 120:
+                        raise ValueError("模型名称不能为空且不超过 120 字")
+                    cand[k] = v.strip()
+                elif k in BOOL_SETTING_KEYS:
+                    if not isinstance(v, bool):
+                        raise ValueError(f"设置项 {k} 必须是布尔开关")
+                    cand[k] = v
+
+            self._atomic_write_json(self._settings_file, cand)
+            self._settings = cand
             return self.get_public_settings()
 
     # ---- Custom Characters ----
@@ -389,33 +576,62 @@ class StudioStorage:
         base_char_id: str,
         preview_sheet_path: Path,
     ) -> dict[str, Any]:
+        # Validate base_char_id BEFORE creating files so invalid ID leaves zero orphan directories
+        base_char = self.presets.get_variant(base_char_id, strict=True)
         cid = f"custom_{uuid.uuid4().hex[:10]}"
         cdir = self.custom_chars_dir / cid
         cdir.mkdir(parents=True, exist_ok=True)
         sheet_dst = cdir / "sheet.png"
         thumb_dst = cdir / "front.png"
         with Image.open(preview_sheet_path) as im:
-            im.convert("RGB").save(sheet_dst, "PNG")
+            _composite_to_white_rgb(im).save(sheet_dst, "PNG")
         crop_square_front_thumb(sheet_dst, thumb_dst)
 
-        base_char = self.presets.get_variant(base_char_id)
+        anatomy = base_char.get("anatomy", "biped")
+        generic_hints = {
+            "armless": "严格保持无手臂光滑圆润体态",
+            "quadruped": "保持四足圆润体态",
+            "biped": "保持自然可爱的双足圆润比例",
+        }
         record = {
             "id": cid,
             "name": name,
             "en_name": cid,
-            "anatomy": base_char.get("anatomy", "biped"),
+            "anatomy": anatomy,
             "sheet_path": f"data/custom_chars/{cid}/sheet.png",
             "thumb_path": f"data/custom_chars/{cid}/front.png",
             "sample_image": f"data/custom_chars/{cid}/front.png",
             "identity_anchor": f"名为{name}的自创奶家族角色，融合{trait}特征",
-            "anatomy_hint": base_char.get("anatomy_hint", "自然站姿或坐姿"),
+            "anatomy_hint": generic_hints.get(anatomy, "保持自然可爱的圆润比例"),
             "default_style": base_char.get("default_style", "amber_noir_film"),
             "is_custom": True,
         }
         with self._lock:
-            self._custom_chars.append(record)
-            self._atomic_write_json(self._custom_chars_file, self._custom_chars)
+            next_list = [*self._custom_chars, record]
+            self._atomic_write_json(self._custom_chars_file, next_list)
+            self._custom_chars = next_list
+        # Clean up consumed preview file in tmp_dir
+        try:
+            if preview_sheet_path.resolve().is_relative_to(self.tmp_dir):
+                preview_sheet_path.unlink(missing_ok=True)
+        except OSError:
+            pass
         return record
+
+    def delete_custom_character(self, char_id: str) -> bool:
+        with self._lock:
+            idx = next((i for i, c in enumerate(self._custom_chars) if c["id"] == char_id), -1)
+            if idx < 0:
+                return False
+            next_list = [c for c in self._custom_chars if c["id"] != char_id]
+            self._atomic_write_json(self._custom_chars_file, next_list)
+            self._custom_chars = next_list
+            cdir = (self.custom_chars_dir / char_id).resolve()
+            if cdir.is_relative_to(self.custom_chars_dir) and cdir.is_dir():
+                import shutil
+
+                shutil.rmtree(cdir, ignore_errors=True)
+            return True
 
     # ---- Uploads ----
     def save_uploaded_style_ref(self, filename: str, raw_bytes: bytes) -> dict[str, Any]:
@@ -432,7 +648,7 @@ class StudioStorage:
                     raise ValueError("图片像素尺寸过大（上限 2500 万像素 / 单边 10000 像素）。")
                 probe.verify()
             with Image.open(io.BytesIO(raw_bytes), formats=("PNG", "JPEG", "WEBP")) as img:
-                clean = img.convert("RGB")
+                clean = _composite_to_white_rgb(img)
                 if max(clean.size) > 2048:
                     clean.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
                 uid = f"ref_{uuid.uuid4().hex[:12]}.png"
@@ -450,7 +666,7 @@ class StudioStorage:
 
     def resolve_media_url(self, url_path: str) -> Path | None:
         """Strictly resolve ONLY safe media images under `assets/` or allowed `data/<media_subdir>/`."""
-        clean = (url_path or "").strip().lstrip("/").replace("\\", "/")
+        clean = urllib.parse.unquote(url_path or "").strip().lstrip("/").replace("\\", "/")
         parts = clean.split("/")
         if not clean or ".." in parts or "\x00" in clean:
             return None
@@ -488,25 +704,67 @@ class StudioStorage:
                     return s
             return None
 
-    def create_session(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def get_run_index(self, session_id: str | None, run_id: str | None) -> int | None:
+        if not session_id or not run_id:
+            return None
         with self._lock:
-            char_ids = payload.get("charIds") or [self.presets.defaults["char_id"]]
-            ch = self.presets.get_variant(char_ids[0], self._custom_chars)
+            sess = self.get_session(session_id)
+            if not sess:
+                return None
+            for i, r in enumerate(sess.get("runs") or []):
+                if r.get("id") == run_id:
+                    return i
+            return None
+
+    def create_session(self, payload: dict[str, Any]) -> dict[str, Any]:
+        raw_cids = payload.get("charIds")
+        if raw_cids is None:
+            char_ids = [self.presets.defaults["char_id"]]
+        elif isinstance(raw_cids, list) and all(isinstance(x, str) and x.strip() for x in raw_cids) and raw_cids:
+            char_ids = [x.strip() for x in raw_cids[:8]]
+        else:
+            raise ValueError("charIds 必须是非空字符串列表")
+
+        raw_cnt = payload.get("genCount", 1)
+        if raw_cnt is None:
+            gen_count = 1
+        elif isinstance(raw_cnt, bool) or not isinstance(raw_cnt, int) or raw_cnt not in self.presets.generation_counts:
+            raise ValueError("genCount 必须为 1、2 或 4")
+        else:
+            gen_count = raw_cnt
+
+        gen_mode = str(payload.get("genMode") or "single")
+        if gen_mode not in ("single", "batch", "group"):
+            gen_mode = "single"
+        style_mode = str(payload.get("styleMode") or "world")
+        if style_mode not in ("world", "custom", "ref"):
+            style_mode = "world"
+        ratio = str(payload.get("ratio") or self.presets.defaults["ratio"])
+        self.presets.get_ratio(ratio, strict=True)
+        world_id = str(payload.get("worldId") or self.presets.defaults["style_id"])
+        self.presets.get_style(world_id, strict=True)
+
+        with self._lock:
+            ch = self.presets.get_variant(char_ids[0], self._custom_chars, strict=False)
             sid = f"s_{uuid.uuid4().hex[:10]}"
             now = int(time.time())
+            style_ref_url = str(payload.get("styleRefUrl") or "")
+            if style_ref_url and not self.resolve_media_url(style_ref_url):
+                style_ref_url = ""
             sess = {
                 "id": sid,
                 "title": str(payload.get("title") or f"新创作 · {ch['name']}")[:40],
                 "charIds": list(char_ids),
-                "genMode": payload.get("genMode", "single"),
-                "genCount": int(payload.get("genCount", 1)),
-                "styleMode": payload.get("styleMode", "world"),
-                "worldId": payload.get("worldId", self.presets.defaults["style_id"]),
-                "customStyleText": str(payload.get("customStyleText", "")),
-                "styleRefUrl": str(payload.get("styleRefUrl", "")),
-                "ratio": payload.get("ratio", self.presets.defaults["ratio"]),
-                "scenePresetId": payload.get("scenePresetId", "free"),
-                "scene": str(payload.get("scene", "")),
+                "genMode": gen_mode,
+                "genCount": gen_count,
+                "styleMode": style_mode,
+                "worldId": world_id,
+                "customStyleText": str(payload.get("customStyleText") or "")[:300],
+                "styleRefUrl": style_ref_url,
+                "ratio": ratio,
+                "solidBg": bool(payload.get("solidBg", False)),
+                "scenePresetId": str(payload.get("scenePresetId") or "free")[:40],
+                "scene": str(payload.get("scene") or "")[:1000],
                 "activeRunIndex": 0,
                 "runs": [
                     {
@@ -528,8 +786,9 @@ class StudioStorage:
                     }
                 ],
             }
-            self._sessions.insert(0, sess)
-            self._atomic_write_json(self._sessions_file, self._sessions)
+            next_sessions = [sess, *self._sessions]
+            self._atomic_write_json(self._sessions_file, next_sessions)
+            self._sessions = next_sessions
             return json.loads(json.dumps(sess))
 
     def begin_run_in_session(
@@ -537,73 +796,132 @@ class StudioStorage:
         session_id: str | None,
         run_meta: dict[str, Any],
         keep_versions: bool = True,
-    ) -> tuple[str, str, int]:
+        target_replace_run_id: str | None = None,
+    ) -> tuple[str, str, int, str | None]:
+        """Append a fresh run cleanly. When `keep_versions=False`, defer replacing the old run until image #1 lands."""
         with self._lock:
             sess = self.get_session(session_id) if session_id else (self._sessions[0] if self._sessions else None)
             if sess is None:
-                sess = self.create_session(run_meta)
-                sess = self.get_session(sess["id"])
+                created = self.create_session(run_meta)
+                sess = self.get_session(created["id"])
             assert sess is not None
 
-            if "styleRefUrl" in run_meta and run_meta["styleRefUrl"]:
-                if not self.resolve_media_url(str(run_meta["styleRefUrl"])):
-                    run_meta = dict(run_meta)
-                    run_meta["styleRefUrl"] = ""
-            # Update session state metadata & auto-name blank sessions from scene prompt
-            for k in ("charIds", "genMode", "genCount", "styleMode", "worldId", "customStyleText", "styleRefUrl", "ratio", "scenePresetId", "scene"):
-                if k in run_meta:
-                    sess[k] = run_meta[k]
-            scene_str = str(run_meta.get("scene") or "").strip()
+            meta = dict(run_meta)
+            if meta.get("styleRefUrl") and not self.resolve_media_url(str(meta["styleRefUrl"])):
+                meta["styleRefUrl"] = ""
+
+            for k in (
+                "charIds", "genMode", "genCount", "styleMode", "worldId",
+                "customStyleText", "styleRefUrl", "ratio", "solidBg", "scenePresetId", "scene",
+            ):
+                if k in meta:
+                    sess[k] = meta[k]
+
+            scene_str = str(meta.get("scene") or "").strip()
             if scene_str and str(sess.get("title") or "").startswith("新创作"):
-                ch = self.presets.get_variant((run_meta.get("charIds") or ["naiwa"])[0], self._custom_chars)
+                ch = self.presets.get_variant((meta.get("charIds") or ["naiwa"])[0], self._custom_chars)
                 sess["title"] = f"{scene_str[:12]} · {ch['name']}"
+
+            replace_run_id: str | None = None
+            if not keep_versions and sess["runs"]:
+                if target_replace_run_id and any(r["id"] == target_replace_run_id for r in sess["runs"]):
+                    replace_run_id = target_replace_run_id
+                else:
+                    idx = max(0, min(int(sess.get("activeRunIndex", 0)), len(sess["runs"]) - 1))
+                    replace_run_id = sess["runs"][idx]["id"]
 
             run_id = f"r_{uuid.uuid4().hex[:10]}"
             new_run = {
                 "id": run_id,
-                "kind": run_meta.get("kind", "single"),
+                "kind": meta.get("kind", "single"),
                 "createdAt": int(time.time()),
                 "items": [],
             }
-            if keep_versions or not sess["runs"]:
-                sess["runs"].append(new_run)
-                sess["activeRunIndex"] = len(sess["runs"]) - 1
-            else:
-                idx = max(0, min(int(sess.get("activeRunIndex", 0)), len(sess["runs"]) - 1))
-                sess["runs"][idx] = new_run
-                sess["activeRunIndex"] = idx
-
+            sess["runs"].append(new_run)
+            sess["activeRunIndex"] = len(sess["runs"]) - 1
             self._atomic_write_json(self._sessions_file, self._sessions)
-            return sess["id"], run_id, sess["activeRunIndex"]
+            return sess["id"], run_id, sess["activeRunIndex"], replace_run_id
 
-    def append_item_to_run(self, session_id: str, run_id: str, item: dict[str, Any]) -> None:
-        with self._lock:
-            sess = self.get_session(session_id)
-            if not sess:
-                return
-            for run in sess["runs"]:
-                if run["id"] == run_id:
-                    run["items"].append(item)
-                    self._atomic_write_json(self._sessions_file, self._sessions)
-                    return
-
-    def discard_empty_run(self, session_id: str | None, run_id: str | None) -> bool:
-        """Remove a run that failed or was cancelled before producing any image."""
-        if not session_id or not run_id:
-            return False
+    def append_item_to_run(
+        self,
+        session_id: str,
+        run_id: str,
+        item: dict[str, Any],
+        replace_run_id: str | None = None,
+    ) -> bool:
+        """Append generated item to run; atomically retire `replace_run_id` when the first item lands."""
         with self._lock:
             sess = self.get_session(session_id)
             if not sess:
                 return False
+            run = next((r for r in sess["runs"] if r["id"] == run_id), None)
+            if not run:
+                return False
+            was_empty = len(run["items"]) == 0
+            run["items"].append(item)
+
+            stale_urls: list[str] = []
+            if was_empty and replace_run_id and replace_run_id != run_id:
+                old_idx = next((i for i, r in enumerate(sess["runs"]) if r["id"] == replace_run_id), -1)
+                if old_idx >= 0 and len(sess["runs"]) > 1:
+                    old_run = sess["runs"].pop(old_idx)
+                    for old_it in old_run.get("items") or []:
+                        for k in ("image", "captionedImage"):
+                            if old_it.get(k):
+                                stale_urls.append(str(old_it[k]))
+                    new_idx = next((i for i, r in enumerate(sess["runs"]) if r["id"] == run_id), len(sess["runs"]) - 1)
+                    sess["activeRunIndex"] = new_idx
+
+            self._atomic_write_json(self._sessions_file, self._sessions)
+            self._safe_unlink_data_urls_locked(stale_urls)
+            return True
+
+    def discard_empty_run(self, session_id: str | None, run_id: str | None) -> bool:
+        """Remove a run that failed or was cancelled before producing any image (never leaves an undeletable 0-item session)."""
+        if not session_id or not run_id:
+            return False
+        with self._lock:
+            si = next((i for i, s in enumerate(self._sessions) if s["id"] == session_id), -1)
+            if si < 0:
+                return False
+            sess = self._sessions[si]
             idx = next((i for i, r in enumerate(sess["runs"]) if r["id"] == run_id and not r.get("items")), -1)
             if idx < 0:
                 return False
             if len(sess["runs"]) > 1:
                 sess["runs"].pop(idx)
-                sess["activeRunIndex"] = max(0, min(sess["activeRunIndex"], len(sess["runs"]) - 1))
-                self._atomic_write_json(self._sessions_file, self._sessions)
-                return True
-            return False
+                active = int(sess.get("activeRunIndex", 0))
+                if idx < active:
+                    active -= 1
+                sess["activeRunIndex"] = max(0, min(active, len(sess["runs"]) - 1))
+            elif len(self._sessions) > 1:
+                self._sessions.pop(si)
+            else:
+                sess["title"] = "雨夜便利店 · 大奶蛙"
+                sess["charIds"] = ["naiwa"]
+                sess["genMode"] = "single"
+                sess["genCount"] = 1
+                sess["styleMode"] = "world"
+                sess["worldId"] = "amber_noir_film"
+                sess["ratio"] = "3:4"
+                sess["solidBg"] = False
+                sess["activeRunIndex"] = 0
+                run = sess["runs"][idx]
+                run["kind"] = "single"
+                run["items"].append(
+                    {
+                        "id": f"w_{uuid.uuid4().hex[:10]}",
+                        "charId": "naiwa",
+                        "label": "大奶蛙",
+                        "image": "assets/showcase/rainy_store_naiwa.png",
+                        "starred": False,
+                        "captionStyle": "none",
+                        "captionText": "",
+                        "captionedImage": "",
+                    }
+                )
+            self._atomic_write_json(self._sessions_file, self._sessions)
+            return True
 
     def replace_work_image(
         self,
@@ -616,6 +934,7 @@ class StudioStorage:
                 for run in sess["runs"]:
                     for item in run["items"]:
                         if item["id"] == work_id:
+                            stale_urls = [str(item.get("image") or ""), str(item.get("captionedImage") or "")]
                             item["image"] = new_image_url
                             item["captionedImage"] = ""
                             if extra_fields:
@@ -625,6 +944,7 @@ class StudioStorage:
                             if item.get("captionStyle", "none") != "none" and item.get("captionText"):
                                 self._render_caption_locked(item)
                             self._atomic_write_json(self._sessions_file, self._sessions)
+                            self._safe_unlink_data_urls_locked(stale_urls)
                             return dict(item)
             return None
 
@@ -662,10 +982,16 @@ class StudioStorage:
         return changed
 
     def _render_caption_locked(self, item: dict[str, Any]) -> None:
+        old_cap = str(item.get("captionedImage") or "")
         style = str(item.get("captionStyle", "none"))
         text = str(item.get("captionText", "")).strip()
         if style == "none" or not text:
+            item["captionStyle"] = "none"
+            if style == "none":
+                item["captionText"] = ""
             item["captionedImage"] = ""
+            if old_cap:
+                self._safe_unlink_data_urls_locked([old_cap])
             return
         src = self.resolve_media_url(item["image"])
         if not src:
@@ -676,38 +1002,75 @@ class StudioStorage:
         dst = self.captioned_dir / fname
         render_captioned_image(src, dst, style, text)
         item["captionedImage"] = f"data/captioned/{fname}"
+        if old_cap:
+            self._safe_unlink_data_urls_locked([old_cap])
 
     def apply_work_caption(self, work_id: str, style: str, text: str) -> dict[str, Any] | None:
+        if style not in VALID_CAPTION_STYLES:
+            raise ValueError(f"不支持的后期配字样式：{style}")
         with self._lock:
             found = self.find_work(work_id)
             if not found:
                 return None
             _, _, item = found
-            item["captionStyle"] = style if style in ("none", "redbar", "whitebar", "topstroke") else "none"
-            item["captionText"] = (text or "").strip()[:80]
+            clean_text = (text or "").strip()[:80]
+            if style == "none" or not clean_text:
+                item["captionStyle"] = "none"
+                item["captionText"] = ""
+            else:
+                item["captionStyle"] = style
+                item["captionText"] = clean_text
             self._render_caption_locked(item)
             self._atomic_write_json(self._sessions_file, self._sessions)
             return dict(item)
 
-    def delete_works(self, work_ids: list[str]) -> int:
+    def delete_works(self, work_ids: list[str]) -> tuple[int, list[str]]:
+        """Delete works safely without disturbing active generating runs; returns `(removed_count, removed_run_ids)`."""
         id_set = set(work_ids)
         removed = 0
+        removed_run_ids: list[str] = []
+        stale_urls: list[str] = []
         with self._lock:
             for si in range(len(self._sessions) - 1, -1, -1):
                 sess = self._sessions[si]
                 for ri in range(len(sess["runs"]) - 1, -1, -1):
                     run = sess["runs"][ri]
                     before = len(run["items"])
-                    run["items"] = [it for it in run["items"] if it["id"] not in id_set]
-                    removed += before - len(run["items"])
-                    if not run["items"]:
+                    kept_items: list[dict[str, Any]] = []
+                    for it in run["items"]:
+                        if it["id"] in id_set:
+                            removed += 1
+                            for k in ("image", "captionedImage"):
+                                if it.get(k):
+                                    stale_urls.append(str(it[k]))
+                        else:
+                            kept_items.append(it)
+                    run["items"] = kept_items
+
+                    # CRITICAL: Only clean up a run if items were ACTUALLY removed from it
+                    # (never touch an active generating run that legitimately starts with items=[])
+                    if len(kept_items) < before and not kept_items:
                         if len(sess["runs"]) > 1:
+                            removed_run_ids.append(run["id"])
                             sess["runs"].pop(ri)
-                            sess["activeRunIndex"] = max(0, min(sess["activeRunIndex"], len(sess["runs"]) - 1))
+                            active = int(sess.get("activeRunIndex", 0))
+                            if ri < active:
+                                active -= 1
+                            sess["activeRunIndex"] = max(0, min(active, len(sess["runs"]) - 1))
                         elif len(self._sessions) > 1:
+                            removed_run_ids.append(run["id"])
                             self._sessions.pop(si)
                             break
                         else:
+                            # Reset last fallback session cleanly so metadata matches fallback artwork
+                            sess["title"] = "雨夜便利店 · 大奶蛙"
+                            sess["charIds"] = ["naiwa"]
+                            sess["genMode"] = "single"
+                            sess["genCount"] = 1
+                            sess["styleMode"] = "world"
+                            sess["worldId"] = "amber_noir_film"
+                            sess["ratio"] = "3:4"
+                            run["kind"] = "single"
                             run["items"].append(
                                 {
                                     "id": f"w_{uuid.uuid4().hex[:10]}",
@@ -722,36 +1085,53 @@ class StudioStorage:
                             )
             if removed:
                 self._atomic_write_json(self._sessions_file, self._sessions)
-        return removed
+                self._safe_unlink_data_urls_locked(stale_urls)
+        return removed, removed_run_ids
 
-    def delete_run(self, session_id: str, run_id: str) -> bool:
+    def delete_run(self, session_id: str, run_id: str) -> str:
+        """Delete a run; returns `'deleted'`, `'not_found'`, or `'last_run'`."""
+        stale_urls: list[str] = []
         with self._lock:
             sess = self.get_session(session_id)
-            if not sess or len(sess["runs"]) <= 1:
-                return False
+            if not sess:
+                return "not_found"
             idx = next((i for i, r in enumerate(sess["runs"]) if r["id"] == run_id), -1)
             if idx < 0:
-                return False
-            sess["runs"].pop(idx)
-            sess["activeRunIndex"] = max(0, min(sess["activeRunIndex"], len(sess["runs"]) - 1))
+                return "not_found"
+            if len(sess["runs"]) <= 1:
+                return "last_run"
+            old_run = sess["runs"].pop(idx)
+            for it in old_run.get("items") or []:
+                for k in ("image", "captionedImage"):
+                    if it.get(k):
+                        stale_urls.append(str(it[k]))
+            active = int(sess.get("activeRunIndex", 0))
+            if idx < active:
+                active -= 1
+            sess["activeRunIndex"] = max(0, min(active, len(sess["runs"]) - 1))
             self._atomic_write_json(self._sessions_file, self._sessions)
-            return True
+            self._safe_unlink_data_urls_locked(stale_urls)
+            return "deleted"
 
     def build_works_zip(self, work_ids: list[str]) -> bytes:
-        buf = io.BytesIO()
         safe_re = re.compile(r"[^\w\u4e00-\u9fff-]+")
-        # Deduplicate & cap at 100 works to prevent ZIP memory DoS
         unique_ids = list(dict.fromkeys(str(w) for w in work_ids))[:100]
-        with self._lock, zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        entries: list[tuple[Path, str]] = []
+
+        # Snapshot valid media paths under lock, then perform disk I/O & zip outside lock
+        with self._lock:
             idx = 0
             for wid in unique_ids:
                 found = self.find_work(wid)
                 if not found:
                     continue
-                sess, _, item = found
-                target_url = item.get("captionedImage") or item.get("image") or ""
-                path = self.resolve_media_url(target_url)
-                if not path:
+                _, _, item = found
+                path = None
+                if item.get("captionedImage"):
+                    path = self.resolve_media_url(str(item["captionedImage"]))
+                if path is None and item.get("image"):
+                    path = self.resolve_media_url(str(item["image"]))
+                if path is None:
                     continue
                 idx += 1
                 ch = self.presets.get_variant(item.get("charId", "naiwa"), self._custom_chars)
@@ -759,5 +1139,14 @@ class StudioStorage:
                 tail = safe_re.sub("", wid[-6:]) or str(idx)
                 ext = path.suffix.lower() or ".png"
                 arcname = f"{idx:02d}_{slug}_{tail}{ext}"
-                zf.write(path, arcname=arcname)
+                entries.append((path, arcname))
+
+        if not entries:
+            raise ValueError("未找到可导出的有效作品")
+
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
+            for path, arcname in entries:
+                if path.is_file():
+                    zf.write(path, arcname=arcname)
         return buf.getvalue()

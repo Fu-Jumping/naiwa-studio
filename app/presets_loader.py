@@ -23,7 +23,12 @@ class PresetBundle:
     channels: list[dict[str, Any]]
     defaults: dict[str, Any]
 
-    def get_variant(self, variant_id: str, custom_chars: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    def get_variant(
+        self,
+        variant_id: str,
+        custom_chars: list[dict[str, Any]] | None = None,
+        strict: bool = False,
+    ) -> dict[str, Any]:
         for item in self.variants:
             if item["id"] == variant_id:
                 return item
@@ -31,31 +36,56 @@ class PresetBundle:
             for item in custom_chars:
                 if item["id"] == variant_id:
                     return item
+        if strict:
+            raise ValueError(f"未知的角色标识：{variant_id}")
+        default_id = self.defaults.get("char_id")
+        for item in self.variants:
+            if item["id"] == default_id:
+                return item
         return self.variants[0]
 
-    def get_style(self, style_id: str) -> dict[str, Any]:
+    def get_style(self, style_id: str, strict: bool = False) -> dict[str, Any]:
         for item in self.styles:
             if item["id"] == style_id:
                 return item
+        if strict:
+            raise ValueError(f"未知的风格标识：{style_id}")
+        default_id = self.defaults.get("style_id")
+        for item in self.styles:
+            if item["id"] == default_id:
+                return item
         return self.styles[0]
 
-    def get_ratio(self, ratio_id: str) -> dict[str, Any]:
+    def get_ratio(self, ratio_id: str, strict: bool = False) -> dict[str, Any]:
         for item in self.aspect_ratios:
             if item["id"] == ratio_id:
                 return item
-        return self.aspect_ratios[1]  # 3:4 default
+        if strict:
+            raise ValueError(f"不支持的构图比例：{ratio_id}")
+        default_id = self.defaults.get("ratio", "3:4")
+        for item in self.aspect_ratios:
+            if item["id"] == default_id:
+                return item
+        return self.aspect_ratios[0]
 
-    def get_quality(self, quality_id: str) -> dict[str, Any]:
+    def get_quality(self, quality_id: str, strict: bool = False) -> dict[str, Any]:
         for item in self.quality_presets:
             if item["id"] == quality_id:
+                return item
+        if strict:
+            raise ValueError(f"不支持的画质档位：{quality_id}")
+        default_id = self.defaults.get("quality", "turbo")
+        for item in self.quality_presets:
+            if item["id"] == default_id:
                 return item
         return self.quality_presets[0]
 
     def resolve_path(self, rel_or_abs: str | Path) -> Path:
         p = Path(rel_or_abs)
-        if p.is_absolute():
-            return p
-        return (self.repo_root / p).resolve()
+        resolved = p.resolve() if p.is_absolute() else (self.repo_root / p).resolve()
+        if not resolved.is_relative_to(self.repo_root):
+            raise ValueError(f"预设资源路径越界：{rel_or_abs}")
+        return resolved
 
     def to_public_dict(self) -> dict[str, Any]:
         return {
@@ -74,23 +104,49 @@ class PresetBundle:
 
 
 def load_presets(repo_root: Path) -> PresetBundle:
-    presets_dir = repo_root / "presets"
+    root = repo_root.resolve()
+    presets_dir = root / "presets"
     variants_raw = json.loads((presets_dir / "variants.json").read_text(encoding="utf-8"))
     styles_raw = json.loads((presets_dir / "styles.json").read_text(encoding="utf-8"))
     scenes_raw = json.loads((presets_dir / "scenes.json").read_text(encoding="utf-8"))
     params_raw = json.loads((presets_dir / "params.json").read_text(encoding="utf-8"))
 
-    return PresetBundle(
-        repo_root=repo_root.resolve(),
-        variants=list(variants_raw["variants"]),
+    for fname, raw in (
+        ("variants.json", variants_raw),
+        ("styles.json", styles_raw),
+        ("scenes.json", scenes_raw),
+        ("params.json", params_raw),
+    ):
+        if raw.get("schema_version") != "2.0":
+            raise ValueError(f"预设文件 {fname} 的 schema_version 必须为 2.0")
+
+    variants = list(variants_raw["variants"])
+    styles = list(styles_raw["styles"])
+    scenes = list(scenes_raw["scenes"])
+    ratios = list(params_raw["aspect_ratios"])
+    qualities = list(params_raw["quality_presets"])
+    defaults = dict(params_raw["defaults"])
+
+    if not variants or not styles or not ratios or not qualities:
+        raise ValueError("预设文件列表不能为空")
+
+    bundle = PresetBundle(
+        repo_root=root,
+        variants=variants,
         custom_template=dict(variants_raw["custom_template"]),
         style_categories=list(styles_raw["categories"]),
-        styles=list(styles_raw["styles"]),
-        scenes=list(scenes_raw["scenes"]),
-        aspect_ratios=list(params_raw["aspect_ratios"]),
+        styles=styles,
+        scenes=scenes,
+        aspect_ratios=ratios,
         generation_counts=[int(x) for x in params_raw["generation_counts"]],
-        quality_presets=list(params_raw["quality_presets"]),
+        quality_presets=qualities,
         caption_styles=list(params_raw["caption_styles"]),
         channels=list(params_raw["channels"]),
-        defaults=dict(params_raw["defaults"]),
+        defaults=defaults,
     )
+    # Startup invariant verification
+    bundle.get_variant(defaults["char_id"], strict=True)
+    bundle.get_style(defaults["style_id"], strict=True)
+    bundle.get_ratio(defaults["ratio"], strict=True)
+    bundle.get_quality(defaults["quality"], strict=True)
+    return bundle

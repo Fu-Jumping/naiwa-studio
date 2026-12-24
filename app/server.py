@@ -7,7 +7,9 @@ import binascii
 import copy
 import json
 import mimetypes
+import os
 import queue
+import socket
 import threading
 import time
 import urllib.parse
@@ -19,15 +21,73 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from app import APP_VERSION
 from app.backends import CloudRefBackend, DemoBackend, LocalQwenBackend
 from app.presets_loader import PresetBundle, load_presets
 from app.prompt_compiler import CompileRequest, compile_generation_tasks, enhance_scene_prompt
-from app.setup_manager import inspect_environment
+from app.setup_manager import inspect_environment, is_safe_qil_path
 from app.storage import StudioStorage
+
+VALID_CHANNELS = {"local_qwen", "cloud_ref", "demo"}
+VALID_STYLE_MODES = {"world", "custom", "ref"}
+MAX_RETAINED_TERMINAL_JOBS = 200
+EXPLICIT_MIME_MAP: dict[str, str] = {
+    ".html": "text/html; charset=utf-8",
+    ".css": "text/css; charset=utf-8",
+    ".js": "application/javascript; charset=utf-8",
+    ".json": "application/json; charset=utf-8",
+    ".woff2": "font/woff2",
+    ".woff": "font/woff",
+    ".ttf": "font/ttf",
+    ".otf": "font/otf",
+    ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".ico": "image/x-icon",
+}
+
+
+def _parse_str_list(raw: Any, field_name: str, allow_empty: bool = False) -> list[str]:
+    if not isinstance(raw, list):
+        raise ValueError(f"{field_name} 必须是字符串数组")
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            raise ValueError(f"{field_name} 中包含无效空项")
+        out.append(item.strip())
+    if not allow_empty and not out:
+        raise ValueError(f"{field_name} 不能为空")
+    return out
+
+
+def _parse_int_enum(raw: Any, valid: set[int], field_name: str) -> int:
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        raise ValueError(f"{field_name} 必须是有效整数（允许值：{sorted(valid)}）")
+    if raw not in valid:
+        raise ValueError(f"{field_name} 超出允许范围（允许值：{sorted(valid)}）")
+    return raw
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"JSON 包含非法数值常量：{token}")
+
+
+def _scrub_obj_secrets(obj: Any, secret: str) -> Any:
+    if not secret or len(secret) < 8:
+        return obj
+    if isinstance(obj, str):
+        return obj.replace(secret, "***")
+    if isinstance(obj, list):
+        return [_scrub_obj_secrets(x, secret) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _scrub_obj_secrets(v, secret) for k, v in obj.items()}
+    return obj
 
 
 class JobManager:
-    """Single-worker generation queue with streaming per-image arrival & step progress."""
+    """Single-worker generation queue with streaming per-image arrival, safe cancellation & pruning."""
 
     def __init__(self, presets: PresetBundle, storage: StudioStorage, gpu_lock: threading.Lock) -> None:
         self.presets = presets
@@ -37,145 +97,206 @@ class JobManager:
         self._jobs: dict[str, dict[str, Any]] = {}
         self._cancels: dict[str, threading.Event] = {}
         self._lock = threading.RLock()
+        self._submit_lock = threading.Lock()
         self._worker = threading.Thread(target=self._run_loop, name="naiwa-gen-worker", daemon=True)
         self._worker.start()
 
+    def _prune_terminal_jobs_locked(self) -> None:
+        terminal = [
+            (j.get("finishedAt") or j.get("createdAt") or 0, jid)
+            for jid, j in self._jobs.items()
+            if j.get("status") in ("completed", "failed", "cancelled")
+        ]
+        if len(terminal) <= MAX_RETAINED_TERMINAL_JOBS:
+            return
+        terminal.sort()
+        for _, jid in terminal[: len(terminal) - MAX_RETAINED_TERMINAL_JOBS]:
+            self._jobs.pop(jid, None)
+            self._cancels.pop(jid, None)
+
     def submit_generation(self, payload: dict[str, Any]) -> dict[str, Any]:
-        settings = self.storage.get_internal_settings()
-        custom_chars = self.storage.list_custom_characters()
+        with self._submit_lock:
+            settings = self.storage.get_internal_settings()
+            custom_chars = self.storage.list_custom_characters()
 
-        channel = str(payload.get("channel") or settings.get("channel") or "demo")
-        quality = str(payload.get("quality") or settings.get("quality") or "turbo")
-        gen_mode = str(payload.get("genMode") or "single")
-        if gen_mode not in ("single", "batch", "group"):
-            gen_mode = "single"
-        gen_count = int(payload.get("genCount") or 1)
-        if gen_count not in (1, 2, 4):
-            gen_count = max(1, min(4, gen_count))
+            channel = str(payload.get("channel") or settings.get("channel") or "demo").strip()
+            if channel not in VALID_CHANNELS:
+                raise ValueError(f"不支持的生图通道：{channel}")
 
-        char_ids = [str(c) for c in (payload.get("charIds") or [self.presets.defaults["char_id"]])]
-        style_mode = str(payload.get("styleMode") or "world")
-        style_id = str(payload.get("worldId") or self.presets.defaults["style_id"])
-        custom_style_text = str(payload.get("customStyleText") or "")
-        style_ref_url = str(payload.get("styleRefUrl") or "")
-        style_ref_path = self.storage.resolve_media_url(style_ref_url) if style_ref_url else None
-        ratio = str(payload.get("ratio") or self.presets.defaults["ratio"])
-        scene_text = str(payload.get("scene") or "")
-        solid_bg = bool(payload.get("solidBg", False))
-        force_solid_bg = bool(payload.get("forceSolidBg", False))
-        force_preset_lighting = bool(payload.get("forcePresetLighting", False))
-        reroll_work_id = str(payload.get("rerollWorkId") or "").strip() or None
+            quality = str(payload.get("quality") or settings.get("quality") or "turbo").strip()
+            self.presets.get_quality(quality, strict=True)
 
-        req = CompileRequest(
-            char_ids=char_ids,
-            gen_mode=("group" if (reroll_work_id and gen_mode == "group" and len(char_ids) >= 2) else ("single" if reroll_work_id else gen_mode)),
-            scene_text=scene_text,
-            scene_preset_id=str(payload.get("scenePresetId") or "free"),
-            style_mode=style_mode,
-            style_id=style_id,
-            custom_style_text=custom_style_text,
-            style_ref_path=style_ref_path,
-            ratio=ratio,
-            solid_bg=solid_bg,
-            force_solid_bg=force_solid_bg,
-            force_preset_lighting=force_preset_lighting,
-            auto_yield_bg=bool(settings.get("auto_yield_bg", True)),
-            auto_yield_light=bool(settings.get("auto_yield_light", True)),
-            quality=quality,
-        )
-        tasks = compile_generation_tasks(
-            req,
-            self.presets,
-            custom_chars,
-            media_resolver=self.storage.resolve_media_url,
-        )
+            gen_mode = str(payload.get("genMode") or "single").strip()
+            if gen_mode not in ("single", "batch", "group"):
+                raise ValueError(f"不支持的生成模式：{gen_mode}")
 
-        # Handle replace queue mode BEFORE creating the new run so we never race or leave orphans
-        if settings.get("queue_mode") == "replace":
-            self.cancel_all_pending()
+            raw_count = payload.get("genCount", 1)
+            gen_count = 1 if raw_count is None else _parse_int_enum(raw_count, set(self.presets.generation_counts), "genCount")
 
-        # Build atomic unit list (each task × gen_count, or 1 if single-card reroll)
-        units: list[dict[str, Any]] = []
-        actual_count = 1 if reroll_work_id else gen_count
-        for task in tasks:
-            for k in range(actual_count):
-                lbl = (
-                    f"{task.label} · #{k + 1}"
-                    if (gen_mode == "batch" and actual_count > 1)
-                    else (f"方案 #{k + 1}" if (gen_mode != "batch" and actual_count > 1) else task.label)
-                )
-                units.append({"task": task, "label": lbl, "variation_idx": k})
+            raw_char_ids = payload.get("charIds")
+            if raw_char_ids is None:
+                char_ids = [self.presets.defaults["char_id"]]
+            else:
+                char_ids = _parse_str_list(raw_char_ids, "charIds")
 
-        total_count = len(units)
-        conflicts: list[dict[str, str]] = []
-        seen_c: set[str] = set()
-        for t in tasks:
-            for c in t.conflicts_resolved:
-                if c["type"] not in seen_c:
-                    seen_c.add(c["type"])
-                    conflicts.append(c)
+            style_mode = str(payload.get("styleMode") or "world").strip()
+            if style_mode not in VALID_STYLE_MODES:
+                raise ValueError(f"不支持的风格模式：{style_mode}")
 
-        session_id = payload.get("sessionId")
-        run_id = None
-        active_run_idx = None
-        if not reroll_work_id:
-            kind = "batch" if (gen_mode == "batch" and len(tasks) >= 2) else ("multi" if total_count > 1 else "single")
-            keep_versions = bool(settings.get("keep_versions", True))
-            session_id, run_id, active_run_idx = self.storage.begin_run_in_session(
-                session_id,
-                {
-                    "charIds": char_ids,
-                    "genMode": gen_mode,
-                    "genCount": gen_count,
-                    "styleMode": style_mode,
-                    "worldId": style_id,
-                    "customStyleText": custom_style_text,
-                    "styleRefUrl": style_ref_url,
-                    "ratio": ratio,
-                    "scenePresetId": payload.get("scenePresetId", "free"),
-                    "scene": scene_text,
-                    "kind": kind,
-                },
-                keep_versions=keep_versions,
+            style_id = str(payload.get("worldId") or self.presets.defaults["style_id"]).strip()
+            if style_mode == "world":
+                self.presets.get_style(style_id, strict=True)
+
+            custom_style_text = str(payload.get("customStyleText") or "")[:300]
+            style_ref_url = str(payload.get("styleRefUrl") or "").strip()
+            style_ref_path = self.storage.resolve_media_url(style_ref_url) if style_ref_url else None
+            ratio = str(payload.get("ratio") or self.presets.defaults["ratio"]).strip()
+            self.presets.get_ratio(ratio, strict=True)
+
+            scene_text = str(payload.get("scene") or "")[:1000]
+            scene_preset_id = str(payload.get("scenePresetId") or "free")[:40]
+            solid_bg = bool(payload.get("solidBg", False))
+            force_solid_bg = bool(payload.get("forceSolidBg", False))
+            force_preset_lighting = bool(payload.get("forcePresetLighting", False))
+            reroll_work_id = str(payload.get("rerollWorkId") or "").strip() or None
+            replace_existing = bool(payload.get("replaceActive", False))
+            active_run_id_hint = str(payload.get("activeRunId") or "").strip() or None
+
+            session_id = str(payload.get("sessionId") or "").strip() or None
+            reroll_run_id: str | None = None
+            reroll_run_idx: int | None = None
+            if reroll_work_id:
+                found = self.storage.find_work(reroll_work_id)
+                if not found:
+                    raise ValueError("要重抽的目标作品不存在或已被删除")
+                f_sess, f_run, _ = found
+                session_id = f_sess["id"]
+                reroll_run_id = f_run["id"]
+                reroll_run_idx = self.storage.get_run_index(session_id, reroll_run_id)
+
+            req = CompileRequest(
+                char_ids=char_ids,
+                gen_mode=("group" if (reroll_work_id and gen_mode == "group" and len(char_ids) >= 2) else ("single" if reroll_work_id else gen_mode)),
+                scene_text=scene_text,
+                scene_preset_id=scene_preset_id,
+                style_mode=style_mode,
+                style_id=style_id,
+                custom_style_text=custom_style_text,
+                style_ref_path=style_ref_path,
+                ratio=ratio,
+                solid_bg=solid_bg,
+                force_solid_bg=force_solid_bg,
+                force_preset_lighting=force_preset_lighting,
+                auto_yield_bg=bool(settings.get("auto_yield_bg", True)),
+                auto_yield_light=bool(settings.get("auto_yield_light", True)),
+                quality=quality,
+            )
+            tasks = compile_generation_tasks(
+                req,
+                self.presets,
+                custom_chars,
+                media_resolver=self.storage.resolve_media_url,
             )
 
-        job_id = f"job_{uuid.uuid4().hex[:12]}"
-        cancel_ev = threading.Event()
-        job = {
-            "id": job_id,
-            "status": "queued",
-            "channel": channel,
-            "quality": quality,
-            "sessionId": session_id,
-            "runId": run_id,
-            "activeRunIndex": active_run_idx,
-            "rerollWorkId": reroll_work_id,
-            "totalCount": total_count,
-            "completedCount": 0,
-            "currentIndex": 0,
-            "stepCurrent": 0,
-            "stepTotal": 20,
-            "stageText": f"已加入队列（共 {total_count} 张）…",
-            "items": [],
-            "conflictsResolved": conflicts,
-            "referenceStrategy": tasks[0].reference_strategy if tasks else "blank_canvas_first",
-            "error": None,
-            "createdAt": time.time(),
-            "_units": units,
-        }
-        with self._lock:
-            self._jobs[job_id] = job
-            self._cancels[job_id] = cancel_ev
-        self._queue.put(job_id)
-        return self._public_job(job)
+            # Handle replace queue mode or conflict override replacement atomically inside _submit_lock
+            if replace_existing or settings.get("queue_mode") == "replace":
+                self.cancel_all_pending()
 
-    def _public_job(self, job: dict[str, Any]) -> dict[str, Any]:
-        return copy.deepcopy({k: v for k, v in job.items() if not k.startswith("_")})
+            units: list[dict[str, Any]] = []
+            actual_count = 1 if reroll_work_id else gen_count
+            for task in tasks:
+                for k in range(actual_count):
+                    lbl = (
+                        f"{task.label} · #{k + 1}"
+                        if (gen_mode == "batch" and actual_count > 1)
+                        else (f"方案 #{k + 1}" if (gen_mode != "batch" and actual_count > 1) else task.label)
+                    )
+                    units.append({"task": task, "label": lbl, "variation_idx": k})
+
+            total_count = len(units)
+            conflicts: list[dict[str, str]] = []
+            seen_c: set[str] = set()
+            for t in tasks:
+                for c in t.conflicts_resolved:
+                    if c["type"] not in seen_c:
+                        seen_c.add(c["type"])
+                        conflicts.append(c)
+
+            run_id = reroll_run_id
+            active_run_idx = reroll_run_idx
+            replace_run_id: str | None = None
+            if not reroll_work_id:
+                kind = "batch" if (gen_mode == "batch" and len(tasks) >= 2) else ("multi" if total_count > 1 else "single")
+                keep_versions = bool(settings.get("keep_versions", True))
+                session_id, run_id, active_run_idx, replace_run_id = self.storage.begin_run_in_session(
+                    session_id,
+                    {
+                        "charIds": char_ids,
+                        "genMode": gen_mode,
+                        "genCount": gen_count,
+                        "styleMode": style_mode,
+                        "worldId": style_id,
+                        "customStyleText": custom_style_text,
+                        "styleRefUrl": style_ref_url,
+                        "ratio": ratio,
+                        "solidBg": solid_bg,
+                        "scenePresetId": scene_preset_id,
+                        "scene": scene_text,
+                        "kind": kind,
+                    },
+                    keep_versions=keep_versions,
+                    target_replace_run_id=active_run_id_hint,
+                )
+
+            job_id = f"job_{uuid.uuid4().hex[:12]}"
+            cancel_ev = threading.Event()
+            job = {
+                "id": job_id,
+                "status": "queued",
+                "channel": channel,
+                "quality": quality,
+                "ratio": ratio,
+                "sessionId": session_id,
+                "runId": run_id,
+                "replacedRunId": None,
+                "activeRunIndex": active_run_idx,
+                "rerollWorkId": reroll_work_id,
+                "totalCount": total_count,
+                "completedCount": 0,
+                "currentIndex": 0,
+                "stepCurrent": 0,
+                "stepTotal": 100,
+                "stageText": f"已加入队列（共 {total_count} 张）…",
+                "items": [],
+                "conflictsResolved": conflicts,
+                "referenceStrategy": tasks[0].reference_strategy if tasks else "blank_canvas_first",
+                "error": None,
+                "createdAt": time.time(),
+                "finishedAt": None,
+                "_units": units,
+                "_replaceRunId": replace_run_id,
+            }
+            with self._lock:
+                self._prune_terminal_jobs_locked()
+                self._jobs[job_id] = job
+                self._cancels[job_id] = cancel_ev
+                snapshot = self._public_job_locked(job)
+            self._queue.put(job_id)
+            return snapshot
+
+    def _public_job_locked(self, job: dict[str, Any]) -> dict[str, Any]:
+        pub = copy.deepcopy({k: v for k, v in job.items() if not k.startswith("_")})
+        # Dynamically recompute live run index so concurrent empty-run cleanups never yield stale indices
+        if pub.get("sessionId") and pub.get("runId"):
+            live_idx = self.storage.get_run_index(pub["sessionId"], pub["runId"])
+            if live_idx is not None:
+                pub["activeRunIndex"] = live_idx
+        return pub
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
             j = self._jobs.get(job_id)
-            return self._public_job(j) if j else None
+            return self._public_job_locked(j) if j else None
 
     def cancel_job(self, job_id: str) -> bool:
         discard_target: tuple[str | None, str | None] | None = None
@@ -184,15 +305,40 @@ class JobManager:
             job = self._jobs.get(job_id)
             if not ev or not job:
                 return False
+            if job["status"] in ("completed", "failed", "cancelled"):
+                return False
             ev.set()
             if job["status"] == "queued":
                 job["status"] = "cancelled"
                 job["stageText"] = "已取消"
+                job["finishedAt"] = time.time()
+                job.pop("_units", None)
                 if not job["items"] and not job["rerollWorkId"]:
                     discard_target = (job["sessionId"], job["runId"])
+                    job["runId"] = None
+                    job["activeRunIndex"] = None
         if discard_target:
             self.storage.discard_empty_run(*discard_target)
         return True
+
+    def cancel_jobs_for_run(self, run_id: str) -> None:
+        targets: list[str] = []
+        with self._lock:
+            for jid, j in self._jobs.items():
+                if j["status"] in ("queued", "running") and j.get("runId") == run_id:
+                    targets.append(jid)
+        for jid in targets:
+            self.cancel_job(jid)
+
+    def cancel_jobs_for_works(self, work_ids: list[str]) -> None:
+        id_set = set(work_ids)
+        targets: list[str] = []
+        with self._lock:
+            for jid, j in self._jobs.items():
+                if j["status"] in ("queued", "running") and j.get("rerollWorkId") in id_set:
+                    targets.append(jid)
+        for jid in targets:
+            self.cancel_job(jid)
 
     def cancel_all_pending(self) -> None:
         to_cancel: list[str] = []
@@ -206,7 +352,7 @@ class JobManager:
     def _make_backend(self, channel: str) -> Any:
         settings = self.storage.get_internal_settings()
         if channel == "local_qwen":
-            return LocalQwenBackend(settings, self.storage.tmp_dir)
+            return LocalQwenBackend(settings, self.storage.tmp_dir, presets=self.presets)
         if channel == "cloud_ref":
             return CloudRefBackend(settings, tmp_dir=self.storage.tmp_dir)
         return DemoBackend(self.presets)
@@ -216,7 +362,7 @@ class JobManager:
             job_id = self._queue.get()
             try:
                 self._execute_job(job_id)
-            except Exception as exc:  # Defensive catch so worker thread never dies
+            except Exception as exc:
                 discard_target = None
                 with self._lock:
                     j = self._jobs.get(job_id)
@@ -224,41 +370,74 @@ class JobManager:
                         j["status"] = "failed"
                         j["error"] = str(exc)
                         j["stageText"] = f"生成失败：{exc}"
+                        j["finishedAt"] = time.time()
+                        j.pop("_units", None)
                         if not j["items"] and not j["rerollWorkId"]:
                             discard_target = (j["sessionId"], j["runId"])
+                            j["runId"] = None
+                            j["activeRunIndex"] = None
                 if discard_target:
                     self.storage.discard_empty_run(*discard_target)
             finally:
                 self._queue.task_done()
+
+    def _finalize_cancelled(self, job: dict[str, Any]) -> None:
+        discard_target = None
+        with self._lock:
+            done_n = len(job["items"])
+            tot_n = job["totalCount"]
+            job["status"] = "cancelled"
+            job["stageText"] = f"已取消（已保留 {done_n}/{tot_n} 张）" if done_n > 0 else "已取消生成"
+            job["finishedAt"] = time.time()
+            job.pop("_units", None)
+            if done_n == 0 and not job["rerollWorkId"]:
+                discard_target = (job["sessionId"], job["runId"])
+                job["runId"] = None
+                job["activeRunIndex"] = None
+        if discard_target:
+            self.storage.discard_empty_run(*discard_target)
+
+    def _acquire_gpu_cancellable(self, cancel_ev: threading.Event) -> bool:
+        while not cancel_ev.is_set():
+            if self.gpu_lock.acquire(timeout=0.4):
+                return True
+        return False
 
     def _execute_job(self, job_id: str) -> None:
         with self._lock:
             job = self._jobs.get(job_id)
             cancel_ev = self._cancels.get(job_id)
             if not job or not cancel_ev or cancel_ev.is_set():
-                if job:
-                    job["status"] = "cancelled"
-                    if not job["items"] and not job["rerollWorkId"]:
-                        self.storage.discard_empty_run(job["sessionId"], job["runId"])
-                return
-            job["status"] = "running"
-            units = list(job["_units"])
-            channel = job["channel"]
-            quality = job["quality"]
+                if job and job["status"] != "cancelled":
+                    pass
+                else:
+                    return
+                should_cancel = True
+            else:
+                should_cancel = False
+                job["status"] = "running"
+                units = list(job.get("_units") or [])
+                channel = job["channel"]
+                quality = job["quality"]
+                replace_run_id = job.get("_replaceRunId")
+
+        if should_cancel:
+            assert job is not None
+            self._finalize_cancelled(job)
+            return
 
         backend = self._make_backend(channel)
 
         for idx, unit in enumerate(units):
             if cancel_ev.is_set():
-                with self._lock:
-                    job["status"] = "cancelled"
-                    job["stageText"] = "已取消"
+                self._finalize_cancelled(job)
                 return
 
             task = unit["task"]
             with self._lock:
                 job["currentIndex"] = idx + 1
                 job["stepCurrent"] = 0
+                job["stepTotal"] = 100
                 job["stageText"] = f"正在绘制第 {idx + 1}/{len(units)} 张（{unit['label']}）…"
 
             def on_progress(cur: int, tot: int, text: str, i: int = idx) -> None:
@@ -271,7 +450,10 @@ class JobManager:
             out_path = self.storage.outputs_dir / out_name
             try:
                 if channel == "local_qwen":
-                    with self.gpu_lock:
+                    if not self._acquire_gpu_cancellable(cancel_ev):
+                        self._finalize_cancelled(job)
+                        return
+                    try:
                         res = backend.generate_image(
                             task=task,
                             output_path=out_path,
@@ -279,6 +461,8 @@ class JobManager:
                             progress_cb=on_progress,
                             cancel_event=cancel_ev,
                         )
+                    finally:
+                        self.gpu_lock.release()
                 else:
                     res = backend.generate_image(
                         task=task,
@@ -288,14 +472,17 @@ class JobManager:
                         cancel_event=cancel_ev,
                     )
             except InterruptedError:
-                discard_target = None
-                with self._lock:
-                    job["status"] = "cancelled"
-                    job["stageText"] = "已取消生成"
-                    if not job["items"] and not job["rerollWorkId"]:
-                        discard_target = (job["sessionId"], job["runId"])
-                if discard_target:
-                    self.storage.discard_empty_run(*discard_target)
+                out_path.unlink(missing_ok=True)
+                self._finalize_cancelled(job)
+                return
+            except Exception:
+                out_path.unlink(missing_ok=True)
+                raise
+
+            # Re-check cancellation AFTER generation completes so cancelled runs never persist orphan results
+            if cancel_ev.is_set():
+                out_path.unlink(missing_ok=True)
+                self._finalize_cancelled(job)
                 return
 
             img_url = f"data/outputs/{out_name}"
@@ -311,21 +498,15 @@ class JobManager:
                         "charIds": list(task.target_char_ids),
                     },
                 )
-                item_obj = updated or {
-                    "id": job["rerollWorkId"],
-                    "charId": task.target_char_ids[0],
-                    "charIds": list(task.target_char_ids),
-                    "label": unit["label"],
-                    "image": img_url,
-                    "starred": False,
-                    "captionStyle": "none",
-                    "captionText": "",
-                    "captionedImage": "",
-                    "seed": res.seed,
-                    "elapsedSec": res.elapsed_sec,
-                    "channel": res.channel_used,
-                    "strategy": res.reference_strategy,
-                }
+                if updated is None:
+                    out_path.unlink(missing_ok=True)
+                    with self._lock:
+                        job["status"] = "cancelled"
+                        job["stageText"] = "目标作品已删除，已放弃覆盖"
+                        job["finishedAt"] = time.time()
+                        job.pop("_units", None)
+                    return
+                item_obj = updated
             else:
                 item_obj = {
                     "id": f"w_{uuid.uuid4().hex[:10]}",
@@ -342,19 +523,34 @@ class JobManager:
                     "channel": res.channel_used,
                     "strategy": res.reference_strategy,
                 }
-                self.storage.append_item_to_run(job["sessionId"], job["runId"], item_obj)
+                appended = self.storage.append_item_to_run(
+                    job["sessionId"],
+                    job["runId"],
+                    item_obj,
+                    replace_run_id=replace_run_id if idx == 0 else None,
+                )
+                if not appended:
+                    out_path.unlink(missing_ok=True)
+                    self._finalize_cancelled(job)
+                    return
 
             with self._lock:
                 job["items"].append(item_obj)
                 job["completedCount"] = len(job["items"])
+                if idx == 0 and replace_run_id and not job["rerollWorkId"]:
+                    job["replacedRunId"] = replace_run_id
 
         with self._lock:
             job["status"] = "completed"
             job["stageText"] = f"全部 {len(units)} 张已生成完毕"
+            job["finishedAt"] = time.time()
+            job.pop("_units", None)
 
 
 class NaiwaServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    allow_reuse_address = os.name != "nt"
+    daemon_threads = True
+    block_on_close = False
 
     def __init__(self, server_address: tuple[str, int], repo_root: Path, data_dir: Path | None = None) -> None:
         self.repo_root = repo_root.resolve()
@@ -363,39 +559,69 @@ class NaiwaServer(ThreadingHTTPServer):
         self.presets = load_presets(self.repo_root)
         self.storage = StudioStorage(self.repo_root, self.presets, data_dir=data_dir)
         self.gpu_lock = threading.Lock()
-        self.jobs = JobManager(self.presets, self.storage, gpu_lock=self.gpu_lock)
+        # Bind socket BEFORE spawning background worker thread so port-in-use OSError leaves zero orphan threads
         super().__init__(server_address, NaiwaRequestHandler)
+        self.jobs = JobManager(self.presets, self.storage, gpu_lock=self.gpu_lock)
+
+    def server_bind(self) -> None:
+        if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        import sys
+
+        _, exc_val, _ = sys.exc_info()
+        if isinstance(exc_val, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)):
+            return
+        super().handle_error(request, client_address)
 
 
 class NaiwaRequestHandler(BaseHTTPRequestHandler):
     server: NaiwaServer  # type: ignore[assignment]
 
-    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-        return  # Keep console clean unless errors occur
+    def setup(self) -> None:
+        super().setup()
+        try:
+            self.connection.settimeout(60)
+        except OSError:
+            pass
 
-    def _scrub_secret(self, text: str) -> str:
-        key = str(self.server.storage.get_internal_settings().get("cloud_api_key") or "").strip()
-        if key and key in text:
-            return text.replace(key, "***")
-        return text
+    def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+        return
 
     def _send_security_headers(self) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
 
-    def _send_json(self, status: int, payload: Any) -> None:
-        raw_str = self._scrub_secret(json.dumps(payload, ensure_ascii=False))
-        raw = raw_str.encode("utf-8")
+    def _safe_write(self, data: bytes) -> None:
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            return
+
+    def _send_json(self, status: int, payload: Any, head_only: bool = False) -> None:
+        secret = str(self.server.storage.get_internal_settings().get("cloud_api_key") or "").strip()
+        cleaned = _scrub_obj_secrets(payload, secret)
+        raw = json.dumps(cleaned, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self._send_security_headers()
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(raw)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(raw)
+        if not head_only:
+            self._safe_write(raw)
 
-    def _send_bytes(self, status: int, content_type: str, data: bytes, extra_headers: dict[str, str] | None = None) -> None:
+    def _send_bytes(
+        self,
+        status: int,
+        content_type: str,
+        data: bytes,
+        extra_headers: dict[str, str] | None = None,
+        head_only: bool = False,
+    ) -> None:
         self.send_response(status)
         self._send_security_headers()
         self.send_header("Content-Type", content_type)
@@ -404,132 +630,211 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             for k, v in extra_headers.items():
                 self.send_header(k, v)
         self.end_headers()
-        self.wfile.write(data)
+        if not head_only:
+            self._safe_write(data)
 
     def _read_json_body(self) -> dict[str, Any]:
-        length = int(self.headers.get("Content-Length") or "0")
-        if length <= 0:
+        if (self.headers.get("Transfer-Encoding") or "").strip().lower() == "chunked":
+            raise ValueError("暂不支持 chunked 分块请求体")
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
+            return {}
+        try:
+            length = int(raw_len.strip())
+        except ValueError as exc:
+            raise ValueError("请求头 Content-Length 必须是非负整数") from exc
+        if length < 0:
+            raise ValueError("请求头 Content-Length 不能为负数")
+        if length == 0:
             return {}
         if length > 20 * 1024 * 1024:
             raise ValueError("请求体过大")
         raw = self.rfile.read(length)
-        data = json.loads(raw.decode("utf-8"))
+        try:
+            data = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError("请求体不是合法的 UTF-8 JSON 格式") from exc
         if not isinstance(data, dict):
             raise ValueError("请求格式必须是 JSON 对象")
         return data
 
-    def _serve_file(self, base_dir: Path, rel_path: str) -> None:
-        clean = urllib.parse.unquote(rel_path).lstrip("/").replace("\\", "/")
-        if ".." in clean.split("/") or "\x00" in clean:
-            self._send_json(HTTPStatus.FORBIDDEN, {"error": "非法路径访问"})
+    def _serve_file(self, base_dir: Path, rel_path: str, head_only: bool = False, is_private: bool = False) -> None:
+        # Normalize backslashes BEFORE stripping leading slashes so Windows UNC (%5C%5Chost%5Cshare) can NEVER reach resolve()
+        clean = urllib.parse.unquote(rel_path).replace("\\", "/").lstrip("/")
+        parts = clean.split("/") if clean else []
+        if (
+            not clean
+            or ".." in parts
+            or "\x00" in clean
+            or Path(clean).is_absolute()
+            or (parts and ":" in parts[0])
+        ):
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "非法路径访问"}, head_only=head_only)
             return
         try:
             target = (base_dir / clean).resolve()
         except (ValueError, OSError):
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效路径"})
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效路径"}, head_only=head_only)
             return
         if not target.is_relative_to(base_dir) or not target.is_file():
-            self._send_json(HTTPStatus.NOT_FOUND, {"error": "文件不存在"})
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "文件不存在"}, head_only=head_only)
             return
-        ctype, _ = mimetypes.guess_type(str(target))
-        if target.suffix.lower() == ".woff2":
-            ctype = "font/woff2"
-        elif target.suffix.lower() == ".css":
-            ctype = "text/css; charset=utf-8"
-        elif target.suffix.lower() == ".js":
-            ctype = "application/javascript; charset=utf-8"
-        elif not ctype:
-            ctype = "application/octet-stream"
-        data = target.read_bytes()
-        cache = "no-cache" if base_dir == self.server.web_root else "public, max-age=3600"
-        self._send_bytes(HTTPStatus.OK, ctype, data, {"Cache-Control": cache})
 
-    def _verify_host_header(self) -> bool:
-        host = (self.headers.get("Host") or "").strip().lower()
-        if host and not host.startswith(("127.0.0.1:", "localhost:", "[::1]:", "127.0.0.1", "localhost", "[::1]")):
-            self._send_json(HTTPStatus.FORBIDDEN, {"error": "仅允许本机回环地址访问"})
+        ext = target.suffix.lower()
+        ctype = EXPLICIT_MIME_MAP.get(ext) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        data = target.read_bytes()
+        if is_private:
+            cache = "private, max-age=3600"
+        elif base_dir == self.server.web_root and not clean.startswith("vendor/"):
+            cache = "no-cache"
+        else:
+            cache = "public, max-age=86400"
+        self._send_bytes(HTTPStatus.OK, ctype, data, {"Cache-Control": cache}, head_only=head_only)
+
+    def _verify_host_header(self, head_only: bool = False) -> bool:
+        host = (self.headers.get("Host") or "").strip()
+        if not host:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "缺少 Host 请求头"}, head_only=head_only)
+            return False
+        try:
+            parsed = urllib.parse.urlsplit(f"//{host}")
+            port = parsed.port
+        except ValueError:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "非法的 Host 请求头"}, head_only=head_only)
+            return False
+        if (
+            parsed.username is not None
+            or parsed.password is not None
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+        ):
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "非法的 Host 请求头"}, head_only=head_only)
+            return False
+        if parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "仅允许本机回环地址访问"}, head_only=head_only)
+            return False
+        if port is not None and port != self.server.server_port:
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "Host 端口与当前服务端口不匹配"}, head_only=head_only)
             return False
         return True
 
-    def do_GET(self) -> None:  # noqa: N802
-        if not self._verify_host_header():
-            return
-        parsed = urllib.parse.urlparse(self.path)
-        path = parsed.path
-
-        if path == "/api/health":
-            self._send_json(HTTPStatus.OK, {"ok": True, "app": "Naiwa Studio", "version": "2.6"})
-            return
-
-        if path == "/api/bootstrap":
-            settings = self.server.storage.get_public_settings()
-            env_info = inspect_environment(self.server.repo_root, self.server.storage.get_internal_settings())
-            self._send_json(
-                HTTPStatus.OK,
-                {
-                    "presets": self.server.presets.to_public_dict(),
-                    "customCharacters": self.server.storage.list_custom_characters(),
-                    "sessions": self.server.storage.list_sessions(),
-                    "settings": settings,
-                    "environment": env_info,
-                },
-            )
-            return
-
-        if path == "/api/setup/inspect":
-            env_info = inspect_environment(self.server.repo_root, self.server.storage.get_internal_settings())
-            self._send_json(HTTPStatus.OK, env_info)
-            return
-
-        if path == "/api/settings":
-            self._send_json(HTTPStatus.OK, self.server.storage.get_public_settings())
-            return
-
-        if path == "/api/sessions":
-            self._send_json(HTTPStatus.OK, {"sessions": self.server.storage.list_sessions()})
-            return
-
-        if path.startswith("/api/jobs/"):
-            job_id = path[len("/api/jobs/"):].strip("/")
-            job = self.server.jobs.get_job(job_id)
-            if not job:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到生图任务"})
-                return
-            self._send_json(HTTPStatus.OK, job)
-            return
-
-        if path == "/" or path == "/index.html":
-            self._serve_file(self.server.web_root, "index.html")
-            return
-        if path.startswith("/assets/"):
-            self._serve_file(self.server.assets_root, path[len("/assets/"):])
-            return
-        if path.startswith("/data/"):
-            # CRITICAL SECURITY BOUNDARY: Strictly serve ONLY image media inside allowlisted subdirs (NEVER settings.json!)
-            resolved_media = self.server.storage.resolve_media_url(path.lstrip("/"))
-            if resolved_media is None:
-                self._send_json(HTTPStatus.NOT_FOUND, {"error": "文件不存在"})
-                return
-            rel_media = resolved_media.relative_to(self.server.storage.data_dir).as_posix()
-            self._serve_file(self.server.storage.data_dir, rel_media)
-            return
-        self._serve_file(self.server.web_root, path)
-
     def _verify_local_origin(self) -> bool:
-        """Prevent cross-site CSRF & DNS-rebinding calls on mutating endpoints."""
         if not self._verify_host_header():
             return False
-        origin = (self.headers.get("Origin") or "").strip().lower()
+        origin = (self.headers.get("Origin") or "").strip()
         if origin:
-            parsed = urllib.parse.urlparse(origin)
-            if parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
-                self._send_json(HTTPStatus.FORBIDDEN, {"error": "拒绝跨站写操作请求"})
+            try:
+                parsed = urllib.parse.urlparse(origin)
+                port = parsed.port
+            except ValueError:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "非法的 Origin 请求头"})
+                return False
+            eff_port = port if port is not None else (443 if parsed.scheme == "https" else 80)
+            if (
+                parsed.scheme != "http"
+                or parsed.hostname not in ("127.0.0.1", "localhost", "::1")
+                or parsed.username is not None
+                or parsed.password is not None
+                or parsed.path not in ("", "/")
+                or parsed.query
+                or parsed.fragment
+                or eff_port != self.server.server_port
+            ):
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "拒绝跨站或跨端口写操作请求"})
                 return False
         sec_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
-        if sec_site and sec_site not in ("same-origin", "same-site", "none"):
+        if sec_site and sec_site not in ("same-origin", "none"):
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "拒绝跨站写操作请求"})
             return False
         return True
+
+    def _decode_segment(self, raw: str) -> str | None:
+        seg = urllib.parse.unquote(raw).strip("/")
+        if not seg or "/" in seg or "\x00" in seg:
+            return None
+        return seg
+
+    def _handle_get_or_head(self, head_only: bool = False) -> None:
+        if not self._verify_host_header(head_only=head_only):
+            return
+        try:
+            parsed = urllib.parse.urlparse(self.path)
+            path = parsed.path
+
+            if path == "/api/health":
+                self._send_json(HTTPStatus.OK, {"ok": True, "app": "Naiwa Studio", "version": APP_VERSION}, head_only=head_only)
+                return
+
+            if path == "/api/bootstrap":
+                settings = self.server.storage.get_public_settings()
+                env_info = inspect_environment(
+                    self.server.repo_root,
+                    self.server.storage.get_internal_settings(),
+                    data_dir=self.server.storage.data_dir,
+                )
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "presets": self.server.presets.to_public_dict(),
+                        "customCharacters": self.server.storage.list_custom_characters(),
+                        "sessions": self.server.storage.list_sessions(),
+                        "settings": settings,
+                        "environment": env_info,
+                    },
+                    head_only=head_only,
+                )
+                return
+
+            if path == "/api/setup/inspect":
+                env_info = inspect_environment(
+                    self.server.repo_root,
+                    self.server.storage.get_internal_settings(),
+                    data_dir=self.server.storage.data_dir,
+                )
+                self._send_json(HTTPStatus.OK, env_info, head_only=head_only)
+                return
+
+            if path == "/api/settings":
+                self._send_json(HTTPStatus.OK, self.server.storage.get_public_settings(), head_only=head_only)
+                return
+
+            if path == "/api/sessions":
+                self._send_json(HTTPStatus.OK, {"sessions": self.server.storage.list_sessions()}, head_only=head_only)
+                return
+
+            if path.startswith("/api/jobs/"):
+                job_id = self._decode_segment(path[len("/api/jobs/"):])
+                job = self.server.jobs.get_job(job_id) if job_id else None
+                if not job:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到生图任务"}, head_only=head_only)
+                    return
+                self._send_json(HTTPStatus.OK, job, head_only=head_only)
+                return
+
+            if path == "/" or path == "/index.html":
+                self._serve_file(self.server.web_root, "index.html", head_only=head_only)
+                return
+            if path.startswith("/assets/"):
+                self._serve_file(self.server.assets_root, path[len("/assets/"):], head_only=head_only)
+                return
+            if path.startswith("/data/"):
+                resolved_media = self.server.storage.resolve_media_url(path.lstrip("/"))
+                if resolved_media is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "文件不存在"}, head_only=head_only)
+                    return
+                rel_media = resolved_media.relative_to(self.server.storage.data_dir).as_posix()
+                self._serve_file(self.server.storage.data_dir, rel_media, head_only=head_only, is_private=True)
+                return
+            self._serve_file(self.server.web_root, path, head_only=head_only)
+        except Exception as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)}, head_only=head_only)
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._handle_get_or_head(head_only=False)
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        self._handle_get_or_head(head_only=True)
 
     def do_POST(self) -> None:  # noqa: N802
         if not self._verify_local_origin():
@@ -539,9 +844,14 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
         try:
             if path == "/api/uploads/style-ref":
-                ctype = self.headers.get("Content-Type") or ""
-                if "multipart/form-data" in ctype:
-                    length = int(self.headers.get("Content-Length") or "0")
+                ctype = (self.headers.get("Content-Type") or "").strip()
+                if "multipart/form-data" in ctype.lower():
+                    raw_len = self.headers.get("Content-Length") or "0"
+                    try:
+                        length = int(raw_len.strip())
+                    except ValueError:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的上传大小请求头"})
+                        return
                     if length <= 0 or length > 20 * 1024 * 1024:
                         self._send_json(HTTPStatus.BAD_REQUEST, {"error": "上传文件大小超出限制"})
                         return
@@ -564,7 +874,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                     saved = self.server.storage.save_uploaded_style_ref(file_name, file_bytes)
                     self._send_json(HTTPStatus.OK, saved)
                     return
-                # Also accept JSON base64 upload
+
                 body = self._read_json_body()
                 b64_data = str(body.get("dataUrl") or "")
                 if "," in b64_data:
@@ -585,15 +895,16 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path.startswith("/api/jobs/") and path.endswith("/cancel"):
-                job_id = path[len("/api/jobs/") : -len("/cancel")].strip("/")
-                ok = self.server.jobs.cancel_job(job_id)
+                job_id = self._decode_segment(path[len("/api/jobs/") : -len("/cancel")])
+                ok = self.server.jobs.cancel_job(job_id) if job_id else False
                 self._send_json(HTTPStatus.OK, {"cancelled": ok})
                 return
 
             if path == "/api/enhance-prompt":
-                scene_text = str(body.get("scene") or "")
+                scene_text = str(body.get("scene") or "")[:1000]
+                style_mode = str(body.get("styleMode") or "world")
                 style_id = body.get("worldId")
-                style = self.server.presets.get_style(style_id) if style_id else None
+                style = self.server.presets.get_style(str(style_id), strict=True) if (style_mode == "world" and style_id) else None
                 enhanced = enhance_scene_prompt(scene_text, style=style)
                 self._send_json(HTTPStatus.OK, {"enhanced": enhanced})
                 return
@@ -604,20 +915,23 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/works/batch-star":
-                ids = [str(x) for x in (body.get("workIds") or [])]
+                ids = _parse_str_list(body.get("workIds"), "workIds", allow_empty=True)
                 starred = bool(body.get("starred", True))
                 count = self.server.storage.batch_star_works(ids, starred)
                 self._send_json(HTTPStatus.OK, {"updated": count})
                 return
 
             if path == "/api/works/batch-delete":
-                ids = [str(x) for x in (body.get("workIds") or [])]
-                count = self.server.storage.delete_works(ids)
+                ids = _parse_str_list(body.get("workIds"), "workIds", allow_empty=True)
+                self.server.jobs.cancel_jobs_for_works(ids)
+                count, removed_runs = self.server.storage.delete_works(ids)
+                for rid in removed_runs:
+                    self.server.jobs.cancel_jobs_for_run(rid)
                 self._send_json(HTTPStatus.OK, {"deleted": count, "sessions": self.server.storage.list_sessions()})
                 return
 
             if path == "/api/works/export-zip":
-                ids = [str(x) for x in (body.get("workIds") or [])]
+                ids = _parse_str_list(body.get("workIds"), "workIds")
                 zip_bytes = self.server.storage.build_works_zip(ids)
                 self._send_bytes(
                     HTTPStatus.OK,
@@ -628,7 +942,10 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path.startswith("/api/works/") and path.endswith("/star"):
-                work_id = path[len("/api/works/") : -len("/star")].strip("/")
+                work_id = self._decode_segment(path[len("/api/works/") : -len("/star")])
+                if not work_id:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的作品编号"})
+                    return
                 starred = body.get("starred")
                 item = self.server.storage.toggle_work_star(work_id, starred=starred)
                 if not item:
@@ -638,7 +955,10 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path.startswith("/api/works/") and path.endswith("/caption"):
-                work_id = path[len("/api/works/") : -len("/caption")].strip("/")
+                work_id = self._decode_segment(path[len("/api/works/") : -len("/caption")])
+                if not work_id:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的作品编号"})
+                    return
                 item = self.server.storage.apply_work_caption(
                     work_id,
                     style=str(body.get("captionStyle") or "none"),
@@ -651,29 +971,53 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/custom-characters/preview":
-                raw_name = str(body.get("name") or "").strip().lstrip("奶")
+                raw_input = str(body.get("name") or "").strip()
+                raw_name = raw_input.removeprefix("奶").strip()
                 trait = str(body.get("trait") or "").strip()
-                base_id = str(body.get("baseCharId") or "naiwa")
-                channel = str(body.get("channel") or "demo")
-                if not raw_name or not trait:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "请填写角色名与外貌特征"})
-                    return
+                base_id = str(body.get("baseCharId") or "naiwa").strip()
+                channel = str(body.get("channel") or "demo").strip()
+                if channel not in VALID_CHANNELS:
+                    raise ValueError(f"不支持的生图通道：{channel}")
+                if not raw_name or not trait or "\x00" in raw_name or "\x00" in trait:
+                    raise ValueError("请填写有效的角色名与外貌特征")
+                if len(raw_name) > 20 or len(trait) > 300:
+                    raise ValueError("角色名不超过 20 字，特征描述不超过 300 字")
                 full_name = f"奶{raw_name}"
-                base = self.server.presets.get_variant(base_id)
+                base = self.server.presets.get_variant(base_id, strict=True)
                 base_sheet = self.server.presets.resolve_path(base["sheet_path"])
                 preview_name = f"cc_prev_{uuid.uuid4().hex[:10]}.png"
                 preview_path = self.server.storage.tmp_dir / preview_name
+                is_demo_placeholder = False
 
                 if channel == "local_qwen":
+                    if not self.server.gpu_lock.acquire(timeout=0.5):
+                        self._send_json(
+                            HTTPStatus.CONFLICT,
+                            {"error": "本地显卡正在执行生图任务，请等待当前任务完成或取消后再生成自创角色预览。"},
+                        )
+                        return
+                    try:
+                        prompt = self.server.presets.custom_template["sheet_prompt_pattern"].format(
+                            name=full_name, trait=trait
+                        )
+                        backend = LocalQwenBackend(
+                            self.server.storage.get_internal_settings(),
+                            self.server.storage.tmp_dir,
+                            presets=self.server.presets,
+                        )
+                        backend.generate_custom_sheet(base_sheet, prompt, preview_path)
+                    finally:
+                        self.server.gpu_lock.release()
+                elif channel == "cloud_ref":
                     prompt = self.server.presets.custom_template["sheet_prompt_pattern"].format(
                         name=full_name, trait=trait
                     )
-                    backend = LocalQwenBackend(self.server.storage.get_internal_settings(), self.server.storage.tmp_dir)
-                    with self.server.gpu_lock:
-                        backend.generate_custom_sheet(base_sheet, prompt, preview_path)
+                    backend = CloudRefBackend(self.server.storage.get_internal_settings(), tmp_dir=self.server.storage.tmp_dir)
+                    backend.generate_custom_sheet(base_sheet, prompt, preview_path)
                 else:
-                    # Fast preview copy in demo/cloud preview mode
+                    is_demo_placeholder = True
                     from PIL import Image as _Img
+
                     with _Img.open(base_sheet) as im:
                         im.convert("RGB").save(preview_path, "PNG")
 
@@ -684,6 +1028,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                         "trait": trait,
                         "baseCharId": base_id,
                         "previewUrl": f"data/tmp/{preview_name}",
+                        "isDemoPlaceholder": is_demo_placeholder,
                     },
                 )
                 return
@@ -691,21 +1036,35 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             if path == "/api/custom-characters/save":
                 name = str(body.get("name") or "").strip()
                 trait = str(body.get("trait") or "").strip()
-                base_id = str(body.get("baseCharId") or "naiwa")
+                base_id = str(body.get("baseCharId") or "naiwa").strip()
                 preview_url = str(body.get("previewUrl") or "").strip().lstrip("/")
+                if not name or len(name) > 24 or len(trait) > 300:
+                    raise ValueError("角色名或特征描述长度不合法")
                 if not preview_url.startswith("data/tmp/cc_prev_"):
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的角色预览地址"})
-                    return
+                    raise ValueError("无效的角色预览地址")
                 preview_path = self.server.storage.resolve_media_url(preview_url)
-                if not name or not preview_path:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "缺少有效的角色三视图预览"})
-                    return
+                if not preview_path:
+                    raise ValueError("缺少有效的角色三视图预览")
                 char_rec = self.server.storage.save_custom_character(name, trait, base_id, preview_path)
                 self._send_json(HTTPStatus.CREATED, char_rec)
                 return
 
             if path == "/api/setup/test-engine":
-                env_info = inspect_environment(self.server.repo_root, self.server.storage.get_internal_settings())
+                eff_settings = self.server.storage.get_internal_settings()
+                # Allow testing an unsaved local_qil_path (including empty string to test auto-detect!)
+                if "local_qil_path" in body and isinstance(body.get("local_qil_path"), str):
+                    probe_qil = body["local_qil_path"].strip()
+                    if probe_qil:
+                        if not is_safe_qil_path(probe_qil):
+                            raise ValueError("输入的本地千问程序路径无效或不是本机 qil.exe")
+                        eff_settings["local_qil_path"] = probe_qil
+                    else:
+                        eff_settings["local_qil_path"] = ""
+                env_info = inspect_environment(
+                    self.server.repo_root,
+                    eff_settings,
+                    data_dir=self.server.storage.data_dir,
+                )
                 self._send_json(HTTPStatus.OK, env_info)
                 return
 
@@ -719,36 +1078,72 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         if not self._verify_local_origin():
             return
         parsed = urllib.parse.urlparse(self.path)
-        if parsed.path == "/api/settings":
-            try:
+        try:
+            if parsed.path == "/api/settings":
                 body = self._read_json_body()
                 updated = self.server.storage.update_settings(body)
                 self._send_json(HTTPStatus.OK, updated)
-            except ValueError as exc:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-            return
-        self._send_json(HTTPStatus.NOT_FOUND, {"error": "未知接口"})
+                return
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "未知接口"})
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except Exception as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
     def do_DELETE(self) -> None:  # noqa: N802
         if not self._verify_local_origin():
             return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
-        if path.startswith("/api/works/"):
-            work_id = path[len("/api/works/"):].strip("/")
-            count = self.server.storage.delete_works([work_id])
-            self._send_json(HTTPStatus.OK, {"deleted": count, "sessions": self.server.storage.list_sessions()})
-            return
-        if path.startswith("/api/sessions/") and "/runs/" in path:
-            rest = path[len("/api/sessions/"):]
-            sid, rid = rest.split("/runs/", 1)
-            ok = self.server.storage.delete_run(sid.strip("/"), rid.strip("/"))
-            if not ok:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "当前只剩 1 个版本，无法删除"})
+        try:
+            if path.startswith("/api/works/"):
+                work_id = self._decode_segment(path[len("/api/works/"):])
+                if not work_id:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的作品编号"})
+                    return
+                self.server.jobs.cancel_jobs_for_works([work_id])
+                count, removed_runs = self.server.storage.delete_works([work_id])
+                for rid in removed_runs:
+                    self.server.jobs.cancel_jobs_for_run(rid)
+                self._send_json(HTTPStatus.OK, {"deleted": count, "sessions": self.server.storage.list_sessions()})
                 return
-            self._send_json(HTTPStatus.OK, {"deleted": True, "sessions": self.server.storage.list_sessions()})
-            return
-        self._send_json(HTTPStatus.NOT_FOUND, {"error": "未知接口"})
+
+            if path.startswith("/api/sessions/") and "/runs/" in path:
+                rest = path[len("/api/sessions/"):]
+                raw_sid, raw_rid = rest.split("/runs/", 1)
+                sid = self._decode_segment(raw_sid)
+                rid = self._decode_segment(raw_rid)
+                if not sid or not rid:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的会话或版本编号"})
+                    return
+                self.server.jobs.cancel_jobs_for_run(rid)
+                outcome = self.server.storage.delete_run(sid, rid)
+                if outcome == "not_found":
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到对应的会话或版本"})
+                    return
+                if outcome == "last_run":
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "当前只剩 1 个版本，无法删除"})
+                    return
+                self._send_json(HTTPStatus.OK, {"deleted": True, "sessions": self.server.storage.list_sessions()})
+                return
+
+            if path.startswith("/api/custom-characters/"):
+                cid = self._decode_segment(path[len("/api/custom-characters/"):])
+                if not cid:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的角色编号"})
+                    return
+                ok = self.server.storage.delete_custom_character(cid)
+                if not ok:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到该自创角色"})
+                    return
+                self._send_json(HTTPStatus.OK, {"deleted": True, "customCharacters": self.server.storage.list_custom_characters()})
+                return
+
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "未知接口"})
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+        except Exception as exc:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
 
 def create_server(

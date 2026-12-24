@@ -2,30 +2,37 @@
 
 Supports three production channels:
 1. `local_qwen`: Local Qwen-Image-2.1 via `qil.exe edit` with Blank-Canvas-First support,
-   live subprocess step parsing, `--keep-engine`, and clean cancellation.
+   non-blocking stdout reader thread, hard deadline + instant cancel, 8 GB VRAM aux-ref scaling,
+   capped monotonic progress, and 1-time transient cold-start retry.
 2. `cloud_ref`: Cloud multi-image edit API (OpenAI `/images/edits` multipart upload) with
-   zero API key leakage.
-3. `demo`: Fast offline Pillow-composited preview generator respecting exact aspect ratios,
-   character sheets, style boards, multi-character groups, and seed variations.
+   URL normalization, SSRF/size/pixel-bomb download guards, and zero API key leakage.
+3. `demo`: Fast offline Pillow preview synthesizer using border flood-fill sprite extraction
+   (zero belly holes, zero neighbor-body cuts), clamped group layout, and dark/light backdrops.
 """
 
 from __future__ import annotations
 
 import base64
+import binascii
 import io
+import ipaddress
+import mimetypes
 import os
 import random
 import re
+import socket
 import subprocess
 import threading
 import time
+import urllib.parse
 import uuid
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 import requests
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter
+from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 
 from app.presets_loader import PresetBundle
 from app.prompt_compiler import CompiledTask
@@ -33,8 +40,16 @@ from app.setup_manager import find_qil_executable
 
 ProgressCallback = Callable[[int, int, str], None]
 
-STEP_RE = re.compile(r"(?:(?:step|steps|采样|进度)\s*[:：]?\s*(\d+)\s*/\s*(\d+)|(\d+)\s*/\s*(\d+)\s*\[[^\]]*(?:it/s|s/it))", re.IGNORECASE)
+STEP_RE = re.compile(
+    r"(?:(?:step|steps|采样|进度)\s*[:：]?\s*(\d+)\s*/\s*(\d+)|(\d+)\s*/\s*(\d+)\s*\[[^\]]*(?:it/s|s/it))",
+    re.IGNORECASE,
+)
 PCT_RE = re.compile(r"(\d{1,3})\s*%\s*\|")
+
+MAX_CLOUD_IMAGE_BYTES = 30 * 1024 * 1024  # 30 MB
+MAX_CLOUD_B64_CHARS = 45 * 1024 * 1024
+MAX_CLOUD_PIXELS = 25_000_000
+MAX_CLOUD_AXIS = 10_000
 
 
 @dataclass
@@ -48,6 +63,15 @@ class GenerationResult:
     reference_strategy: str
 
 
+def _composite_white_rgb(im: Image.Image) -> Image.Image:
+    im = ImageOps.exif_transpose(im)
+    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+        rgba = im.convert("RGBA")
+        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(bg, rgba).convert("RGB")
+    return im.convert("RGB")
+
+
 def _create_blank_canvas(tmp_dir: Path, size: tuple[int, int], color: tuple[int, int, int]) -> Path:
     tmp_dir.mkdir(parents=True, exist_ok=True)
     canvas_path = tmp_dir / f"canvas_{size[0]}x{size[1]}_{uuid.uuid4().hex[:8]}.png"
@@ -58,42 +82,135 @@ def _create_blank_canvas(tmp_dir: Path, size: tuple[int, int], color: tuple[int,
 def _prepare_scaled_ref(tmp_dir: Path, src_path: Path, max_long_edge: int) -> Path | None:
     """Downscale auxiliary reference images for 8 GB VRAM stability without touching <image1> canvas."""
     with Image.open(src_path) as raw:
-        w, h = raw.size
-        if max(w, h) <= max_long_edge:
+        im = _composite_white_rgb(raw)
+        w, h = im.size
+        if max(w, h) <= max_long_edge and raw.mode == "RGB":
             return None
-        im = raw.convert("RGB")
-        im.thumbnail((max_long_edge, max_long_edge), Image.Resampling.LANCZOS)
+        if max(w, h) > max_long_edge:
+            im.thumbnail((max_long_edge, max_long_edge), Image.Resampling.LANCZOS)
         tmp_dir.mkdir(parents=True, exist_ok=True)
         out = tmp_dir / f"ref_opt_{uuid.uuid4().hex[:8]}.png"
         im.save(out, "PNG")
         return out
 
 
+def _find_front_split_x(rgb: Image.Image) -> int:
+    """Find the vertical white valley separating view #1 from view #2 in a 3-view sheet."""
+    w, h = rgb.size
+    small_w = min(w, 344)
+    scale = small_w / max(1, w)
+    small_h = max(16, int(h * scale))
+    sm = rgb.resize((small_w, small_h), Image.Resampling.BILINEAR)
+    px = sm.load()
+    y0, y1 = int(small_h * 0.10), int(small_h * 0.74)
+    x_start, x_end = int(small_w * 0.24), int(small_w * 0.44)
+
+    # Measure max non-white darkness along each column in the upper/body band
+    col_scores: list[tuple[int, int]] = []
+    for x in range(x_start, min(small_w, x_end)):
+        non_white = 0
+        for y in range(y0, y1):
+            r, g, b = px[x, y]
+            if r < 235 or g < 235 or b < 235:
+                non_white += 1
+        col_scores.append((non_white, x))
+    if not col_scores:
+        return int(w * 0.34)
+    min_score = min(s for s, _ in col_scores)
+    # Pick midpoint of the widest clean valley near min_score
+    valleys = [x for s, x in col_scores if s <= min_score + 1]
+    best_x = valleys[len(valleys) // 2] if valleys else int(small_w * 0.34)
+    return max(1, min(w, int(best_x / scale)))
+
+
 def _extract_front_sprite(sheet_path: Path) -> Image.Image:
-    """Extract left front character with white background made transparent (for fast demo previews)."""
-    with Image.open(sheet_path) as raw:
-        im = raw.convert("RGBA")
-    w, h = im.size
-    crop = im.crop((0, 0, max(1, int(w * 0.365)), h))
-    r, g, b, a = crop.split()
-    # Mask pixels where R, G, and B are all > 242 as transparent (C-speed Pillow, zero DeprecationWarning)
-    rm = r.point(lambda v: 0 if v > 242 else 255)
-    gm = g.point(lambda v: 0 if v > 242 else 255)
-    bm = b.point(lambda v: 0 if v > 242 else 255)
-    from PIL import ImageChops
-    fg_mask = ImageChops.lighter(ImageChops.lighter(rm, gm), bm)
-    new_alpha = ImageChops.darker(a, fg_mask)
-    crop.putalpha(new_alpha)
-    bbox = crop.getbbox()
-    return crop.crop(bbox) if bbox else crop
+    """Extract clean front character sprite using border flood-fill (ZERO belly holes, ZERO neighbor cuts)."""
+    # Prefer sibling front.png when available (already cleanly cropped 512x512 square!)
+    sibling_front = sheet_path.parent / "front.png"
+    src = sibling_front if (sheet_path.name == "sheet.png" and sibling_front.is_file()) else sheet_path
+
+    with Image.open(src) as raw:
+        rgb = _composite_white_rgb(raw)
+
+    if src == sheet_path and rgb.width > int(rgb.height * 1.25):
+        split_x = _find_front_split_x(rgb)
+        rgb = rgb.crop((0, 0, split_x, rgb.height))
+
+    # Downscale modestly before flood-fill for instant <15ms speed
+    if max(rgb.size) > 512:
+        rgb.thumbnail((512, 512), Image.Resampling.LANCZOS)
+
+    w, h = rgb.size
+    rgba = rgb.convert("RGBA")
+    px = rgba.load()
+
+    # Estimate studio background RGB from corners
+    corners = [px[0, 0][:3], px[w - 1, 0][:3], px[0, h - 1][:3], px[w - 1, h - 1][:3]]
+    bg_r = sum(c[0] for c in corners) // 4
+    bg_g = sum(c[1] for c in corners) // 4
+    bg_b = sum(c[2] for c in corners) // 4
+
+    def _is_backdrop(r: int, g: int, b: int) -> bool:
+        # Close to estimated white/off-white backdrop OR soft neutral studio floor shadow
+        if abs(r - bg_r) <= 18 and abs(g - bg_g) <= 18 and abs(b - bg_b) <= 18:
+            return True
+        sat = max(r, g, b) - min(r, g, b)
+        lum = (r + g + b) // 3
+        return sat <= 14 and lum >= 224
+
+    visited = bytearray(w * h)
+    q: deque[tuple[int, int]] = deque()
+    for x in range(w):
+        for y in (0, h - 1):
+            r, g, b, _ = px[x, y]
+            if _is_backdrop(r, g, b):
+                idx = y * w + x
+                if not visited[idx]:
+                    visited[idx] = 1
+                    q.append((x, y))
+    for y in range(h):
+        for x in (0, w - 1):
+            r, g, b, _ = px[x, y]
+            if _is_backdrop(r, g, b):
+                idx = y * w + x
+                if not visited[idx]:
+                    visited[idx] = 1
+                    q.append((x, y))
+
+    while q:
+        cx, cy = q.popleft()
+        px[cx, cy] = (0, 0, 0, 0)
+        for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
+            if 0 <= nx < w and 0 <= ny < h:
+                nidx = ny * w + nx
+                if not visited[nidx]:
+                    r, g, b, _ = px[nx, ny]
+                    if _is_backdrop(r, g, b):
+                        visited[nidx] = 1
+                        q.append((nx, ny))
+
+    bbox = rgba.getbbox()
+    return rgba.crop(bbox) if bbox else rgba
+
+
+def _verify_output_png(path: Path) -> tuple[int, int] | None:
+    if not path.is_file() or path.stat().st_size <= 0:
+        return None
+    try:
+        with Image.open(path) as im:
+            im.load()
+            return im.size
+    except Exception:
+        return None
 
 
 class LocalQwenBackend:
-    """Calls local `qil.exe edit` (Qwen-Image-2.1) with real multi-image references and step streaming."""
+    """Calls local `qil.exe edit` (Qwen-Image-2.1) with non-blocking reader, hard timeout, and cold-start retry."""
 
-    def __init__(self, settings: dict[str, Any], tmp_dir: Path) -> None:
+    def __init__(self, settings: dict[str, Any], tmp_dir: Path, presets: PresetBundle | None = None) -> None:
         self.settings = settings
         self.tmp_dir = tmp_dir
+        self.presets = presets
 
     def _require_qil(self) -> Path:
         qil = find_qil_executable(self.settings.get("local_qil_path"))
@@ -102,6 +219,237 @@ class LocalQwenBackend:
                 "未在本机检测到本地千问生图程序（qil.exe）。请在「设置 → 生图引擎」指定程序路径，或切换至「云端接口 / 演示模式」。"
             )
         return qil
+
+    def _sanitize_error_tail(self, logs: list[str], qil_path: Path, rc: int) -> str:
+        tail = " | ".join(logs[-4:]) if logs else f"exit={rc}"
+        tail = tail.replace(str(qil_path), "qil.exe")
+        return tail[:260]
+
+    def _run_qil_command(
+        self,
+        qil: Path,
+        cmd: list[str],
+        output_path: Path,
+        est_total_sec: float,
+        timeout_sec: float = 900.0,
+        progress_cb: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[int, int]:
+        env = dict(os.environ)
+        env["PYTHONUNBUFFERED"] = "1"
+        last_tail = ""
+
+        for attempt in range(2):
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("已取消当前本地生图任务")
+
+            output_path.unlink(missing_ok=True)
+            attempt_t0 = time.time()
+
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                env=env,
+            )
+
+            stop_helpers = threading.Event()
+            seen_explicit_step = threading.Event()
+            prog_lock = threading.Lock()
+            max_reported_pct = [0]
+            step_base_pct = [0]
+            collected_logs: list[str] = []
+
+            def _emit_pct(pct: int, text: str, force: bool = False) -> None:
+                if progress_cb is None:
+                    return
+                clamped = max(0, min(100, int(pct)))
+                with prog_lock:
+                    if not force and stop_helpers.is_set():
+                        return
+                    if not force and clamped < max_reported_pct[0]:
+                        clamped = max_reported_pct[0]
+                    else:
+                        max_reported_pct[0] = clamped
+                    progress_cb(clamped, 100, text)
+
+            def _terminate_proc() -> None:
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=3)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        try:
+                            proc.wait(timeout=3)
+                        except subprocess.TimeoutExpired:
+                            pass
+
+            def _pipe_bytes_available(fd: int) -> int | None:
+                if os.name == "nt":
+                    import ctypes
+                    import ctypes.wintypes as wintypes
+                    import msvcrt
+
+                    try:
+                        handle = msvcrt.get_osfhandle(fd)
+                    except OSError:
+                        return None
+                    peek = ctypes.windll.kernel32.PeekNamedPipe
+                    peek.argtypes = [
+                        wintypes.HANDLE,
+                        ctypes.c_void_p,
+                        wintypes.DWORD,
+                        ctypes.POINTER(wintypes.DWORD),
+                        ctypes.POINTER(wintypes.DWORD),
+                        ctypes.POINTER(wintypes.DWORD),
+                    ]
+                    peek.restype = wintypes.BOOL
+                    avail = wintypes.DWORD(0)
+                    ok = peek(wintypes.HANDLE(handle), None, 0, None, ctypes.byref(avail), None)
+                    if not ok:
+                        return None
+                    return int(avail.value)
+                import select
+
+                rlist, _, _ = select.select([fd], [], [], 0.05)
+                return 4096 if rlist else 0
+
+            def _reader_loop() -> None:
+                assert proc.stdout is not None
+                fd = proc.stdout.fileno()
+                buf = ""
+                try:
+                    while True:
+                        avail = _pipe_bytes_available(fd)
+                        if avail is None:
+                            break
+                        if avail == 0:
+                            if stop_helpers.is_set():
+                                break
+                            stop_helpers.wait(timeout=0.05)
+                            continue
+                        chunk = os.read(fd, min(4096, avail))
+                        if not chunk:
+                            break
+                        text_chunk = chunk.decode("utf-8", errors="replace")
+                        buf += text_chunk
+                        if len(buf) > 16384:
+                            buf = buf[-8192:]
+                        parts = re.split(r"[\r\n]+", buf)
+                        buf = parts[-1]
+                        for raw_line in parts[:-1]:
+                            text_line = raw_line.strip()
+                            if not text_line:
+                                continue
+                            collected_logs.append(text_line[:400])
+                            if len(collected_logs) > 60:
+                                del collected_logs[:20]
+                            m_step = STEP_RE.search(text_line)
+                            m_pct = PCT_RE.search(text_line)
+                            if m_step:
+                                g1 = m_step.group(1) or m_step.group(3)
+                                g2 = m_step.group(2) or m_step.group(4)
+                                cur, tot = int(g1), max(1, int(g2))
+                                if cur <= tot and 2 <= tot <= 100:
+                                    if not seen_explicit_step.is_set():
+                                        with prog_lock:
+                                            step_base_pct[0] = min(30, max_reported_pct[0])
+                                        seen_explicit_step.set()
+                                    mapped = step_base_pct[0] + int((98 - step_base_pct[0]) * (cur / tot))
+                                    _emit_pct(mapped, f"本地千问正在渲染（第 {cur}/{tot} 步）…")
+                            elif m_pct:
+                                raw_p = min(99, int(m_pct.group(1)))
+                                if not seen_explicit_step.is_set():
+                                    with prog_lock:
+                                        step_base_pct[0] = min(30, max_reported_pct[0])
+                                    seen_explicit_step.set()
+                                mapped = step_base_pct[0] + int((98 - step_base_pct[0]) * (raw_p / 100.0))
+                                _emit_pct(mapped, f"本地千问正在渲染（{raw_p}%）…")
+                except OSError:
+                    pass
+                finally:
+                    if buf.strip():
+                        collected_logs.append(buf.strip()[:400])
+
+            reader_thread = threading.Thread(target=_reader_loop, daemon=True)
+            reader_thread.start()
+
+            hb_thread: threading.Thread | None = None
+            if progress_cb is not None:
+                def _heartbeat() -> None:
+                    while not stop_helpers.wait(timeout=1.5):
+                        if proc.poll() is not None or seen_explicit_step.is_set():
+                            continue
+                        elapsed = max(1, int(time.time() - attempt_t0))
+                        # Asymptotic smooth progress capped at 88% when qil emits no step ticks
+                        est_pct = min(88, max(3, int(88 * (1.0 - 1.0 / (1.0 + elapsed / (est_total_sec * 0.45))))))
+                        phase = "正在装载模型与参考图" if elapsed < 12 else "本地千问正在渲染画面"
+                        _emit_pct(est_pct, f"{phase}（已耗时 {elapsed} 秒）…")
+
+                hb_thread = threading.Thread(target=_heartbeat, daemon=True)
+                hb_thread.start()
+
+            timed_out = False
+            try:
+                deadline = attempt_t0 + timeout_sec
+                while True:
+                    if cancel_event and cancel_event.is_set():
+                        _terminate_proc()
+                        break
+                    if time.time() > deadline:
+                        timed_out = True
+                        _terminate_proc()
+                        break
+                    try:
+                        proc.wait(timeout=0.4)
+                        break
+                    except subprocess.TimeoutExpired:
+                        continue
+            finally:
+                stop_helpers.set()
+                if hb_thread is not None:
+                    hb_thread.join(timeout=1.0)
+                # Drain reader briefly, then close stdout to prevent --keep-engine inherited-handle hang
+                reader_thread.join(timeout=1.5)
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
+
+            if cancel_event and cancel_event.is_set():
+                output_path.unlink(missing_ok=True)
+                raise InterruptedError("已取消当前本地生图任务")
+            if timed_out:
+                output_path.unlink(missing_ok=True)
+                raise RuntimeError("本地千问生图超时，已中止当前进程")
+
+            rc = proc.returncode if proc.returncode is not None else -1
+            verified_size = _verify_output_png(output_path) if rc == 0 else None
+            if verified_size is not None:
+                _emit_pct(100, "渲染完成", force=True)
+                return verified_size
+
+            output_path.unlink(missing_ok=True)
+            recent_blob = "\n".join(collected_logs[-20:]).lower()
+            last_tail = self._sanitize_error_tail(collected_logs, qil, rc)
+            is_transient_cold_start = attempt == 0 and (
+                "hostbuf_file_reader_read" in recent_blob or "starting engine" in recent_blob
+            )
+            if is_transient_cold_start:
+                if progress_cb:
+                    progress_cb(5, 100, "本地引擎冷启动重试中…")
+                if cancel_event is not None:
+                    if cancel_event.wait(timeout=2.0):
+                        raise InterruptedError("已取消当前本地生图任务")
+                else:
+                    time.sleep(2.0)
+                continue
+            raise RuntimeError(f"本地千问出图失败：{last_tail}")
+
+        raise RuntimeError(f"本地千问出图失败：{last_tail}")
 
     def generate_image(
         self,
@@ -114,7 +462,10 @@ class LocalQwenBackend:
     ) -> GenerationResult:
         qil = self._require_qil()
         use_seed = seed if seed is not None else random.randint(100000, 999999999)
-        qil_preset = "draft" if quality == "turbo" else "standard"
+        if self.presets is not None:
+            qil_preset = str(self.presets.get_quality(quality).get("qil_preset") or "draft")
+        else:
+            qil_preset = "draft" if quality == "turbo" else "standard"
         t0 = time.time()
 
         tmp_files: list[Path] = []
@@ -127,8 +478,6 @@ class LocalQwenBackend:
                 tmp_files.append(tmp_canvas)
                 raw_inputs = [tmp_canvas, *task.reference_images]
 
-            # Keep <image1> at exact target output size; cap auxiliary reference images (index >= 1)
-            # so 8 GB VRAM GPUs never spill into shared RAM paging on 3+ reference calls.
             n_imgs = len(raw_inputs)
             aux_cap = 640 if n_imgs >= 4 else (768 if n_imgs == 3 else 896)
             for idx, img_p in enumerate(raw_inputs):
@@ -149,155 +498,18 @@ class LocalQwenBackend:
             cmd.extend(["--preset", qil_preset, "--seed", str(use_seed), "--out", str(output_path), "--keep-engine"])
 
             if progress_cb:
-                progress_cb(0, 20, "正在唤醒本地千问引擎并装载参考图…")
+                progress_cb(2, 100, "正在唤醒本地千问引擎并装载参考图…")
 
-            env = dict(os.environ)
-            env["PYTHONUNBUFFERED"] = "1"
-            last_tail = ""
-            for attempt in range(2):
-                if cancel_event and cancel_event.is_set():
-                    raise InterruptedError("已取消当前本地生图任务")
-
-                proc = subprocess.Popen(
-                    cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.STDOUT,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    bufsize=1,
-                    env=env,
-                )
-
-                stop_helpers = threading.Event()
-                seen_explicit_step = threading.Event()
-                prog_lock = threading.Lock()
-                max_reported_ratio = [0.0]
-
-                def _emit_progress(cur: int, tot: int, text: str, force: bool = False) -> None:
-                    if progress_cb is None:
-                        return
-                    tot_safe = max(1, tot)
-                    ratio = min(1.0, max(0.0, cur / tot_safe))
-                    with prog_lock:
-                        if not force and stop_helpers.is_set():
-                            return
-                        if not force and ratio < max_reported_ratio[0]:
-                            cur = int(round(max_reported_ratio[0] * tot_safe))
-                        else:
-                            max_reported_ratio[0] = ratio
-                        progress_cb(cur, tot_safe, text)
-
-                def _terminate_proc() -> None:
-                    if proc.poll() is None:
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=3)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-
-                watch_thread: threading.Thread | None = None
-                if cancel_event is not None:
-                    def _watch_cancel() -> None:
-                        while not stop_helpers.is_set():
-                            if cancel_event.wait(timeout=0.2):
-                                _terminate_proc()
-                                return
-                    watch_thread = threading.Thread(target=_watch_cancel, daemon=True)
-                    watch_thread.start()
-
-                hb_thread: threading.Thread | None = None
-                if progress_cb is not None:
-                    est_total_sec = 95.0 if quality == "turbo" else 170.0
-                    if n_imgs >= 3:
-                        est_total_sec *= 1.35
-
-                    def _heartbeat() -> None:
-                        while not stop_helpers.wait(timeout=1.5):
-                            if proc.poll() is not None or seen_explicit_step.is_set():
-                                continue
-                            elapsed = max(1, int(time.time() - t0))
-                            est_step = min(18, max(1, int(18 * (1.0 - 1.0 / (1.0 + elapsed / (est_total_sec * 0.45))))))
-                            phase = "正在装载模型与参考图" if elapsed < 12 else "本地千问正在渲染画面"
-                            _emit_progress(est_step, 20, f"{phase}（已耗时 {elapsed} 秒）…")
-
-                    hb_thread = threading.Thread(target=_heartbeat, daemon=True)
-                    hb_thread.start()
-
-                collected_logs: list[str] = []
-                assert proc.stdout is not None
-                try:
-                    buf = ""
-                    while True:
-                        ch = proc.stdout.read(1)
-                        if not ch:
-                            break
-                        if cancel_event and cancel_event.is_set():
-                            break
-                        if ch in ("\n", "\r"):
-                            text_line = buf.strip()
-                            buf = ""
-                            if text_line:
-                                collected_logs.append(text_line)
-                                m_step = STEP_RE.search(text_line)
-                                m_pct = PCT_RE.search(text_line)
-                                if m_step:
-                                    g1 = m_step.group(1) or m_step.group(3)
-                                    g2 = m_step.group(2) or m_step.group(4)
-                                    cur, tot = int(g1), max(1, int(g2))
-                                    if cur <= tot and 2 <= tot <= 100:
-                                        seen_explicit_step.set()
-                                        _emit_progress(cur, tot, f"本地千问正在渲染（第 {cur}/{tot} 步）…")
-                                elif m_pct:
-                                    pct = min(99, int(m_pct.group(1)))
-                                    seen_explicit_step.set()
-                                    _emit_progress(pct, 100, f"本地千问正在渲染（{pct}%）…")
-                        else:
-                            buf += ch
-                    if buf.strip():
-                        collected_logs.append(buf.strip())
-                finally:
-                    stop_helpers.set()
-                    if cancel_event and cancel_event.is_set():
-                        _terminate_proc()
-                    try:
-                        proc.stdout.close()
-                    except OSError:
-                        pass
-                    if hb_thread is not None:
-                        hb_thread.join(timeout=1.0)
-                    if watch_thread is not None:
-                        watch_thread.join(timeout=1.0)
-
-                try:
-                    rc = proc.wait(timeout=30 if (cancel_event and cancel_event.is_set()) else 900)
-                except subprocess.TimeoutExpired:
-                    _terminate_proc()
-                    raise RuntimeError("本地千问生图超时，已中止当前进程")
-                if cancel_event and cancel_event.is_set():
-                    raise InterruptedError("已取消当前本地生图任务")
-
-                if rc == 0 and output_path.is_file():
-                    break
-                last_tail = " | ".join(collected_logs[-3:]) if collected_logs else f"exit={rc}"
-                is_transient_cold_start = attempt == 0 and (
-                    "hostbuf_file_reader_read" in last_tail or "starting engine" in last_tail.lower()
-                )
-                if is_transient_cold_start:
-                    if progress_cb:
-                        progress_cb(1, 20, "本地引擎冷启动重试中…")
-                    time.sleep(2.0)
-                    continue
-                raise RuntimeError(f"本地千问出图失败：{last_tail}")
-
-            if not output_path.is_file():
-                raise RuntimeError(f"本地千问出图失败：{last_tail}")
-
-            with Image.open(output_path) as out_im:
-                w, h = out_im.size
-
-            if progress_cb:
-                progress_cb(20, 20, "渲染完成")
+            est_sec = (100.0 if quality == "turbo" else 180.0) * (1.4 if n_imgs >= 3 else 1.0)
+            w, h = self._run_qil_command(
+                qil=qil,
+                cmd=cmd,
+                output_path=output_path,
+                est_total_sec=est_sec,
+                timeout_sec=900.0,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+            )
 
             return GenerationResult(
                 output_path=output_path,
@@ -312,7 +524,7 @@ class LocalQwenBackend:
             for tf in tmp_files:
                 if tf.exists():
                     try:
-                        tf.unlink()
+                        tf.unlink(missing_ok=True)
                     except OSError:
                         pass
 
@@ -334,25 +546,114 @@ class LocalQwenBackend:
             "--out", str(output_path),
             "--keep-engine",
         ]
-        res = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=300)
-        if res.returncode != 0 or not output_path.is_file():
-            raise RuntimeError(f"本地自创角色三视图生成失败：{(res.stderr or res.stdout).strip()[:200]}")
+        self._run_qil_command(
+            qil=qil,
+            cmd=cmd,
+            output_path=output_path,
+            est_total_sec=110.0,
+            timeout_sec=360.0,
+        )
         return output_path
+
+
+def _is_safe_public_url(url: str, allow_loopback: bool = False) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(url)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("https", "http") or not parsed.hostname:
+        return False
+    host = parsed.hostname
+    try:
+        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
+    except (OSError, ValueError):
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        ip_str = info[4][0]
+        try:
+            ip_obj = ipaddress.ip_address(ip_str)
+        except ValueError:
+            return False
+        ip_obj = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
+        if ip_obj.is_loopback:
+            if not allow_loopback:
+                return False
+            continue
+        if not ip_obj.is_global:
+            return False
+    return True
+
+
+def _decode_safe_image_bytes(raw_bytes: bytes, output_path: Path) -> tuple[int, int]:
+    if not raw_bytes or len(raw_bytes) > MAX_CLOUD_IMAGE_BYTES:
+        raise RuntimeError("云端返回的图片体积异常或超过 30 MB 上限。")
+    try:
+        with Image.open(io.BytesIO(raw_bytes), formats=("PNG", "JPEG", "WEBP")) as probe:
+            if probe.format not in {"PNG", "JPEG", "WEBP"}:
+                raise RuntimeError("云端返回的图片格式不受支持。")
+            if max(probe.size) > MAX_CLOUD_AXIS or probe.width * probe.height > MAX_CLOUD_PIXELS:
+                raise RuntimeError("云端返回的图片分辨率超过安全上限。")
+            probe.verify()
+        with Image.open(io.BytesIO(raw_bytes), formats=("PNG", "JPEG", "WEBP")) as im:
+            clean = _composite_white_rgb(im)
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            clean.save(output_path, "PNG")
+            return clean.size
+    except RuntimeError:
+        raise
+    except Exception as exc:
+        raise RuntimeError(f"云端返回的图片数据损坏无法解码：{exc}") from exc
 
 
 class CloudRefBackend:
     """OpenAI-compatible multi-reference image edit backend (`/images/edits`)."""
 
     def __init__(self, settings: dict[str, Any], tmp_dir: Path | None = None) -> None:
-        self.api_base = (settings.get("cloud_api_base") or os.environ.get("NAIWA_CLOUD_API_BASE") or "").strip().rstrip("/")
-        self.api_key = (settings.get("cloud_api_key") or os.environ.get("NAIWA_CLOUD_API_KEY") or "").strip()
-        self.model = (settings.get("cloud_model") or os.environ.get("NAIWA_CLOUD_MODEL") or "gpt-image-1").strip()
+        self.api_base = (settings.get("cloud_api_base") or "").strip().rstrip("/")
+        self.api_key = (settings.get("cloud_api_key") or "").strip()
+        self.model = (settings.get("cloud_model") or "gpt-image-1").strip()
         self.tmp_dir = tmp_dir
 
     def _safe_error(self, msg: str) -> str:
         if self.api_key and self.api_key in msg:
             msg = msg.replace(self.api_key, "***")
         return msg
+
+    def _build_edits_url(self) -> str:
+        parts = urllib.parse.urlsplit(self.api_base)
+        path = parts.path.rstrip("/")
+        if not path.endswith("/images/edits"):
+            path = f"{path}/images/edits"
+        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
+
+    def _download_cloud_image(self, img_url: str, allow_loopback: bool, cancel_event: threading.Event | None) -> bytes:
+        cur_url = img_url
+        for _ in range(3):
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("已取消云端生图任务")
+            if not _is_safe_public_url(cur_url, allow_loopback=allow_loopback):
+                raise RuntimeError("云端返回的图片地址未通过安全校验（已拦截非法或内网地址）。")
+            with requests.get(cur_url, timeout=60, allow_redirects=False, stream=True) as resp:
+                if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
+                    cur_url = urllib.parse.urljoin(cur_url, resp.headers["Location"])
+                    continue
+                resp.raise_for_status()
+                chunks: list[bytes] = []
+                total = 0
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if cancel_event and cancel_event.is_set():
+                        raise InterruptedError("已取消云端生图任务")
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_CLOUD_IMAGE_BYTES:
+                        raise RuntimeError("云端返回图片超过 30 MB 大小上限。")
+                    chunks.append(chunk)
+                return b"".join(chunks)
+        raise RuntimeError("云端图片下载地址重定向次数过多。")
 
     def generate_image(
         self,
@@ -366,16 +667,21 @@ class CloudRefBackend:
         if not self.api_base or not self.api_key:
             raise RuntimeError("云端接口尚未填写基础地址或访问密钥（API Key），请先在「设置 → 生图引擎」中配置。")
 
-        import mimetypes
-
         t0 = time.time()
         use_seed = seed if seed is not None else random.randint(100000, 999999999)
         if progress_cb:
             progress_cb(20, 100, "正在上传参考图并请求云端生图接口…")
 
         w, h = task.canvas_size
-        size_str = "1024x1024" if w == h else ("1024x1536" if h > w else "1536x1024")
-        url = f"{self.api_base}/images/edits"
+        is_gpt_image = self.model.lower().startswith("gpt-image")
+        if is_gpt_image:
+            size_str = "1024x1024" if w == h else ("1024x1536" if h > w else "1536x1024")
+        else:
+            size_str = f"{w}x{h}"
+
+        url = self._build_edits_url()
+        parsed_base = urllib.parse.urlparse(self.api_base)
+        allow_loopback = parsed_base.hostname in ("127.0.0.1", "localhost", "::1")
         headers = {"Authorization": f"Bearer {self.api_key}"}
 
         tmp_canvas: Path | None = None
@@ -397,43 +703,66 @@ class CloudRefBackend:
                 mime = mimetypes.guess_type(img_p.name)[0] or "image/png"
                 multipart_files.append((field_name, (img_p.name, fh, mime)))
 
-            data = {
+            data: dict[str, str] = {
                 "model": self.model,
                 "prompt": task.instruction,
                 "size": size_str,
                 "n": "1",
             }
-            resp = requests.post(url, headers=headers, data=data, files=multipart_files, timeout=180)
+            if is_gpt_image:
+                data["quality"] = "medium" if quality == "turbo" else "high"
+
+            resp = requests.post(
+                url,
+                headers=headers,
+                data=data,
+                files=multipart_files,
+                timeout=180,
+                allow_redirects=False,
+            )
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("已取消云端生图任务")
 
+            if 300 <= resp.status_code < 400:
+                raise RuntimeError(f"云端生图接口拒绝重定向响应（HTTP {resp.status_code}），请填写最终直连地址。")
             if resp.status_code >= 400:
                 raise RuntimeError(self._safe_error(f"云端接口返回 HTTP {resp.status_code}：{resp.text[:240]}"))
 
-            body = resp.json()
-            first = (body.get("data") or [{}])[0]
+            try:
+                body = resp.json()
+            except ValueError as exc:
+                ctype = resp.headers.get("Content-Type", "unknown")
+                raise RuntimeError(
+                    self._safe_error(f"云端接口未返回有效 JSON（{ctype}）：{resp.text[:160]}")
+                ) from exc
+
+            if not isinstance(body, dict) or not isinstance(body.get("data"), list) or not body["data"]:
+                raise RuntimeError("云端接口返回的 JSON 结构缺少 data 图片数组。")
+            first = body["data"][0]
+            if not isinstance(first, dict):
+                raise RuntimeError("云端接口返回的图片项格式异常。")
+
             if progress_cb:
                 progress_cb(85, 100, "正在保存云端返回成图…")
 
-            output_path.parent.mkdir(parents=True, exist_ok=True)
             if first.get("b64_json"):
-                raw = base64.b64decode(first["b64_json"])
-                with Image.open(io.BytesIO(raw)) as im:
-                    im.convert("RGB").save(output_path, "PNG")
+                b64_str = str(first["b64_json"])
+                if len(b64_str) > MAX_CLOUD_B64_CHARS:
+                    raise RuntimeError("云端返回的 base64 图片数据超过安全上限。")
+                try:
+                    raw_img = base64.b64decode(b64_str, validate=True)
+                except (ValueError, binascii.Error) as exc:
+                    raise RuntimeError("云端返回的 base64 图片数据无效。") from exc
+                fw, fh_px = _decode_safe_image_bytes(raw_img, output_path)
             elif first.get("url"):
-                import urllib.parse
-                parsed_img = urllib.parse.urlparse(str(first["url"]))
-                if parsed_img.scheme not in ("https", "http"):
-                    raise RuntimeError("云端接口返回的图片地址协议不合法。")
-                img_resp = requests.get(first["url"], timeout=60, allow_redirects=False)
-                img_resp.raise_for_status()
-                with Image.open(io.BytesIO(img_resp.content)) as im:
-                    im.convert("RGB").save(output_path, "PNG")
+                raw_img = self._download_cloud_image(str(first["url"]), allow_loopback, cancel_event)
+                fw, fh_px = _decode_safe_image_bytes(raw_img, output_path)
             else:
                 raise RuntimeError("云端接口响应中缺少图片数据（b64_json / url）。")
 
-            with Image.open(output_path) as final_im:
-                fw, fh_px = final_im.size
+            if cancel_event and cancel_event.is_set():
+                output_path.unlink(missing_ok=True)
+                raise InterruptedError("已取消云端生图任务")
 
             if progress_cb:
                 progress_cb(100, 100, "云端渲染完成")
@@ -447,8 +776,14 @@ class CloudRefBackend:
                 channel_used="cloud_ref",
                 reference_strategy=task.reference_strategy,
             )
+        except InterruptedError:
+            raise
         except requests.RequestException as exc:
             raise RuntimeError(self._safe_error(f"连接云端生图接口失败：{exc}")) from exc
+        except RuntimeError as exc:
+            raise RuntimeError(self._safe_error(str(exc))) from exc
+        except Exception as exc:
+            raise RuntimeError(self._safe_error(f"云端生图处理异常：{exc}")) from exc
         finally:
             for fh in opened_files:
                 try:
@@ -457,9 +792,28 @@ class CloudRefBackend:
                     pass
             if tmp_canvas and tmp_canvas.exists():
                 try:
-                    tmp_canvas.unlink()
+                    tmp_canvas.unlink(missing_ok=True)
                 except OSError:
                     pass
+
+    def generate_custom_sheet(
+        self,
+        base_sheet_path: Path,
+        prompt: str,
+        output_path: Path,
+        seed: int | None = None,
+    ) -> Path:
+        task = CompiledTask(
+            target_char_ids=["custom"],
+            label="自创角色三视图",
+            reference_strategy="direct_style_embed",
+            canvas_size=(1344, 768),
+            canvas_color=(255, 255, 255),
+            reference_images=[base_sheet_path],
+            instruction=prompt,
+        )
+        self.generate_image(task=task, output_path=output_path, quality="turbo", seed=seed)
+        return output_path
 
 
 class DemoBackend:
@@ -483,12 +837,12 @@ class DemoBackend:
         w, h = task.canvas_size
 
         if progress_cb:
-            progress_cb(1, 3, "演示模式：准备目标画幅与角色参考图…")
+            progress_cb(30, 100, "演示模式：准备目标画幅与角色参考图…")
         time.sleep(0.12)
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("已取消生成")
 
-        # Build background
+        # Build background cleanly honoring solid white & dark night canvas_color
         if task.reference_strategy == "solid_white_canvas":
             bg = Image.new("RGB", (w, h), (255, 255, 255))
             char_paths = task.reference_images[: len(task.target_char_ids)]
@@ -501,12 +855,12 @@ class DemoBackend:
             char_paths = task.reference_images[:-1]
             bg = self._fit_bg(style_path, (w, h), rng).filter(ImageFilter.GaussianBlur(radius=3))
         else:
-            # Custom gradient backdrop
-            bg = self._make_gradient((w, h), rng)
-            char_paths = task.reference_images
+            is_dark_canvas = sum(task.canvas_color) < 240
+            bg = self._make_gradient((w, h), rng, dark=is_dark_canvas)
+            char_paths = task.reference_images[: len(task.target_char_ids)]
 
         if progress_cb:
-            progress_cb(2, 3, "演示模式：合成角色与风格氛围…")
+            progress_cb(70, 100, "演示模式：合成角色与风格氛围…")
         time.sleep(0.12)
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("已取消生成")
@@ -515,15 +869,16 @@ class DemoBackend:
         char_paths = char_paths[:4]
         n_chars = max(1, len(char_paths))
         target_h = int(h * (0.58 if n_chars == 1 else 0.44))
+        max_slot_w = max(32, int((w * 0.86) / n_chars))
         total_w = 0
         sprites: list[Image.Image] = []
-        for cp in char_paths[:4]:
+        for cp in char_paths:
             sp = _extract_front_sprite(cp)
             scale = target_h / max(1, sp.height)
             new_w = max(32, int(sp.width * scale))
             new_h = max(32, int(sp.height * scale))
-            if new_w > int(w * (0.78 / n_chars)):
-                cap_scale = (w * (0.78 / n_chars)) / new_w
+            if new_w > max_slot_w:
+                cap_scale = max_slot_w / new_w
                 new_w = max(32, int(new_w * cap_scale))
                 new_h = max(32, int(new_h * cap_scale))
             sp_resized = sp.resize((new_w, new_h), Image.Resampling.LANCZOS)
@@ -532,23 +887,30 @@ class DemoBackend:
             sprites.append(sp_resized)
             total_w += new_w
 
-        gap = int(w * 0.03)
-        start_x = (w - (total_w + gap * (len(sprites) - 1))) // 2 + rng.randint(-int(w * 0.04), int(w * 0.04))
+        gap = int(w * 0.025) if n_chars > 1 else 0
+        span = total_w + gap * (len(sprites) - 1)
+        max_jitter = min(int(w * 0.04), max(0, (w - span - 24) // 2))
+        jitter = rng.randint(-max_jitter, max_jitter) if max_jitter > 0 else 0
+        start_x = (w - span) // 2 + jitter
+        cur_x = max(12, min(start_x, max(12, w - span - 12)))
         base_y = int(h * 0.86)
 
-        cur_x = max(12, start_x)
+        draw_shadow = task.reference_strategy != "solid_white_canvas"
         for sp in sprites:
             px = cur_x
             py = max(12, base_y - sp.height)
-            # Soft contact shadow
-            shadow = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-            sdraw = ImageDraw.Draw(shadow)
-            sdraw.ellipse(
-                [px + int(sp.width * 0.12), py + sp.height - 14, px + int(sp.width * 0.88), py + sp.height + 12],
-                fill=(15, 20, 30, 58),
-            )
-            shadow = shadow.filter(ImageFilter.GaussianBlur(radius=9))
-            canvas = Image.alpha_composite(canvas, shadow)
+            if draw_shadow:
+                sh_rx = int(sp.width * 0.14)
+                sh_ry = max(4, int(sp.height * 0.032))
+                blur_r = max(4, int(sp.height * 0.022))
+                shadow = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
+                sdraw = ImageDraw.Draw(shadow)
+                sdraw.ellipse(
+                    [px + sh_rx, py + sp.height - sh_ry, px + sp.width - sh_rx, py + sp.height + sh_ry],
+                    fill=(15, 20, 30, 56),
+                )
+                shadow = shadow.filter(ImageFilter.GaussianBlur(radius=blur_r))
+                canvas = Image.alpha_composite(canvas, shadow)
             canvas.alpha_composite(sp, (px, py))
             cur_x += sp.width + gap
 
@@ -556,7 +918,7 @@ class DemoBackend:
         canvas.convert("RGB").save(output_path, "PNG")
 
         if progress_cb:
-            progress_cb(3, 3, "演示预览完成")
+            progress_cb(100, 100, "演示预览完成")
 
         return GenerationResult(
             output_path=output_path,
@@ -571,8 +933,7 @@ class DemoBackend:
     def _fit_bg(self, path: Path, size: tuple[int, int], rng: random.Random) -> Image.Image:
         w, h = size
         with Image.open(path) as raw:
-            im = raw.convert("RGB")
-        # Slight random crop/brightness shift per seed so 2/4 batch variations visibly differ
+            im = _composite_white_rgb(raw)
         src_w, src_h = im.size
         target_ratio = w / h
         src_ratio = src_w / src_h
@@ -587,18 +948,20 @@ class DemoBackend:
             dy = rng.randint(0, max_dy) if max_dy > 0 else 0
             im = im.crop((0, dy, src_w, dy + new_h))
         im = im.resize((w, h), Image.Resampling.LANCZOS)
-        im = ImageEnhance.Brightness(im).enhance(rng.uniform(0.92, 1.08))
-        return im
+        return ImageEnhance.Brightness(im).enhance(rng.uniform(0.92, 1.08))
 
-    def _make_gradient(self, size: tuple[int, int], rng: random.Random) -> Image.Image:
+    def _make_gradient(self, size: tuple[int, int], rng: random.Random, dark: bool = False) -> Image.Image:
         w, h = size
-        palettes = [
+        dark_palettes = [
+            ((16, 22, 36), (48, 38, 66)),
+            ((14, 24, 34), (32, 52, 74)),
+        ]
+        light_palettes = [
             ((232, 239, 250), (249, 236, 214)),
-            ((26, 36, 56), (72, 54, 88)),
             ((224, 240, 232), (244, 232, 210)),
             ((240, 228, 242), (218, 234, 248)),
         ]
-        c1, c2 = rng.choice(palettes)
+        c1, c2 = rng.choice(dark_palettes if dark else light_palettes)
         img = Image.new("RGB", (w, h), c1)
         draw = ImageDraw.Draw(img)
         for y in range(h):

@@ -8,10 +8,10 @@ Key architectural principles validated by local Qwen-Image-2.1 benchmarks:
    - Layer 1 (Structural mutual exclusion): style mode (world/custom/ref) isolates branches;
      solid white background is OFF by default.
    - Layer 2 (Chinese intent detection + 4-slot yielding): lighting/time conflicts yield only the
-     style's `lighting` slot while keeping texture/medium/palette; scene location conflicts yield
-     `solid_bg` unless explicitly forced.
-4. Anatomy-aware guardrails protect armless (奶蛋/奶豆) and quadruped (奶狗/奶猫) characters from
-   floating props or hallucinated limbs.
+     style's `lighting` slot while keeping texture/medium/palette; photographic/neon lighting
+     styles drop their clashing board cleanly; scene location conflicts yield `solid_bg` unless forced.
+4. Anatomy-aware guardrails protect armless (奶蛋/奶豆), quadruped (奶狗/奶猫), and biped
+   characters without leaking unmentioned example props or overriding user action poses.
 """
 
 from __future__ import annotations
@@ -33,31 +33,48 @@ SCENE_LOCATION_KEYWORDS: tuple[str, ...] = (
     "学校", "教堂", "古堡", "草原", "泳池", "飞机", "火车", "舞台", "雪道", "滑雪场", "网吧", "游艇",
 )
 
-NIGHT_LIGHTING_KEYWORDS: tuple[str, ...] = (
-    "深夜", "午夜", "凌晨", "夜晚", "黑夜", "晚上", "夜里", "雨夜", "星空", "繁星", "月光",
-    "夜景", "路灯", "霓虹", "篝火", "暗夜",
+# Explicit time-of-day words outweigh ambient objects like "路灯" / "晴朗"
+EXPLICIT_NIGHT_KEYWORDS: tuple[str, ...] = (
+    "深夜", "午夜", "凌晨", "夜晚", "黑夜", "晚上", "夜里", "雨夜", "雪夜", "月夜", "半夜", "晚间", "入夜", "通宵", "暗夜",
 )
+AMBIENT_NIGHT_KEYWORDS: tuple[str, ...] = (
+    "星空", "繁星", "月光", "夜空", "夜景", "篝火", "极光", "银河", "烟花", "路灯", "霓虹",
+)
+NIGHT_LIGHTING_KEYWORDS: tuple[str, ...] = EXPLICIT_NIGHT_KEYWORDS + AMBIENT_NIGHT_KEYWORDS
 
 SUNSET_LIGHTING_KEYWORDS: tuple[str, ...] = (
     "傍晚", "黄昏", "日落", "夕阳", "晚霞", "暮色",
 )
 
-DAY_LIGHTING_KEYWORDS: tuple[str, ...] = (
-    "晴天", "艳阳", "正午", "大太阳", "清晨", "早晨", "烈日", "晴朗", "阳光明媚", "白天",
-    "午后", "下午", "中午", "上午", "阳光", "日光", "日出", "蓝天",
+EXPLICIT_DAY_KEYWORDS: tuple[str, ...] = (
+    "白天", "正午", "中午", "上午", "下午", "午后", "清晨", "早晨", "烈日", "艳阳", "大太阳", "晴天", "日出", "蓝天",
 )
+AMBIENT_DAY_KEYWORDS: tuple[str, ...] = (
+    "晴朗", "阳光明媚", "阳光", "日光",
+)
+DAY_LIGHTING_KEYWORDS: tuple[str, ...] = EXPLICIT_DAY_KEYWORDS + AMBIENT_DAY_KEYWORDS
 
 WEATHER_KEYWORDS: tuple[str, ...] = (
-    "暴雨", "大雨", "小雨", "下雨", "雨夜", "暴雪", "大雪", "飘雪", "下雪", "雷雨", "大雾", "阴天",
+    "暴雨", "大雨", "小雨", "下雨", "雨夜", "暴雪", "大雪", "飘雪", "下雪", "雪夜", "雷雨", "大雾", "阴天",
 )
 
 NIGHT_STYLES = {"amber_noir_film", "neon_rain_cyber"}
 DAY_STYLES = {"azure_horizon", "pastel_mist", "impressionist_oil", "needle_felt_craft", "risograph_zine"}
+STUDIO_STYLES = {"cobalt_gallery", "biscuit_softbox"}
+# Styles whose reference board carries strong real-world lighting rather than flat brushwork/craft texture
+LIGHTING_BOARD_DROP_STYLES = {
+    "azure_horizon", "amber_noir_film", "retro_ccd_flash", "pastel_mist",
+    "cobalt_gallery", "biscuit_softbox", "neon_rain_cyber",
+}
+FLAT_MEDIA_STYLES = {"shuimo_ink", "ukiyoe_woodblock", "risograph_zine"}
+NON_PHOTO_MATERIAL_STYLES = {"impressionist_oil", "shuimo_ink", "ukiyoe_woodblock", "risograph_zine", "needle_felt_craft"}
 
 PROP_HAND_KEYWORDS: tuple[str, ...] = (
-    "拿着", "举着", "举起", "捧着", "撑着", "打着", "打伞", "端着", "握着", "提着", "拎着",
-    "双手", "手里", "挥着", "筷子", "碰杯", "抱着", "抓着", "钓鱼", "写代码", "喝", "吃", "烤",
+    "拿着", "举着", "举起", "举杯", "捧着", "撑着", "打着", "打伞", "端着", "握着", "提着", "拎着",
+    "托着", "双手", "单手", "手里", "挥着", "挥手", "比心", "筷子", "碰杯", "抱着", "抓着",
+    "钓鱼", "写代码", "看书", "玩手机", "弹吉他", "喝", "吃", "烤",
 )
+HEAD_WEAR_KEYWORDS: tuple[str, ...] = ("帽", "眼镜", "墨镜", "耳机", "皇冠", "发箍", "头巾", "围巾")
 
 
 @dataclass
@@ -101,25 +118,64 @@ def _first_match(text: str, keywords: tuple[str, ...]) -> str | None:
     return None
 
 
-def _detect_lighting_conflict(scene_text: str, style_id: str | None) -> tuple[bool, str | None]:
-    if not scene_text or not style_id:
-        return False, None
-    night_hit = _first_match(scene_text, NIGHT_LIGHTING_KEYWORDS)
-    sunset_hit = _first_match(scene_text, SUNSET_LIGHTING_KEYWORDS)
-    day_hit = _first_match(scene_text, DAY_LIGHTING_KEYWORDS)
-    weather_hit = _first_match(scene_text, WEATHER_KEYWORDS)
+def _classify_scene_lighting(scene_text: str) -> tuple[str | None, str | None, str | None]:
+    """Return `(dominant_time_bucket, time_keyword, weather_keyword)`.
 
-    if style_id in DAY_STYLES and (night_hit or sunset_hit or weather_hit):
-        return True, night_hit or sunset_hit or weather_hit
-    if style_id in NIGHT_STYLES and (day_hit or sunset_hit):
-        return True, day_hit or sunset_hit
-    if style_id in {"cobalt_gallery", "biscuit_softbox", "retro_ccd_flash"} and (night_hit or sunset_hit or day_hit or weather_hit):
-        return True, night_hit or sunset_hit or day_hit or weather_hit
-    return False, None
+    Explicit time-of-day phrases (`白天`, `深夜`, `傍晚`) take precedence over incidental
+    nouns (`晴朗`, `路灯`, `霓虹`) so compound phrases like `晴朗的夜晚` or `白天逛霓虹街`
+    never misclassify in reverse.
+    """
+    if not scene_text:
+        return None, None, None
+    exp_night = _first_match(scene_text, EXPLICIT_NIGHT_KEYWORDS)
+    exp_day = _first_match(scene_text, EXPLICIT_DAY_KEYWORDS)
+    sunset = _first_match(scene_text, SUNSET_LIGHTING_KEYWORDS)
+    amb_night = _first_match(scene_text, AMBIENT_NIGHT_KEYWORDS)
+    amb_day = _first_match(scene_text, AMBIENT_DAY_KEYWORDS)
+    weather = _first_match(scene_text, WEATHER_KEYWORDS)
+
+    if exp_night:
+        return "night", exp_night, weather
+    if exp_day:
+        return "day", exp_day, weather
+    if sunset:
+        return "sunset", sunset, weather
+    if amb_night:
+        return "night", amb_night, weather
+    if amb_day:
+        return "day", amb_day, weather
+    return None, None, weather
+
+
+def _detect_lighting_conflict(scene_text: str, style_id: str | None) -> tuple[bool, str | None, str | None]:
+    """Return `(is_conflict, conflict_keyword, dominant_time_bucket)`."""
+    if not scene_text or not style_id:
+        return False, None, None
+
+    bucket, time_kw, weather_kw = _classify_scene_lighting(scene_text)
+
+    # `pastel_mist` natively depicts morning mist, so fog is harmonious
+    effective_weather = None if (style_id == "pastel_mist" and weather_kw == "大雾") else weather_kw
+
+    if style_id in DAY_STYLES:
+        if bucket in ("night", "sunset"):
+            return True, time_kw, bucket
+        if effective_weather:
+            return True, effective_weather, bucket
+    elif style_id in NIGHT_STYLES:
+        if bucket in ("day", "sunset"):
+            return True, time_kw, bucket
+    elif style_id in STUDIO_STYLES:
+        if bucket in ("night", "sunset", "day"):
+            return True, time_kw, bucket
+        if effective_weather:
+            return True, effective_weather, bucket
+
+    return False, None, bucket
 
 
 def _is_explicit_native_preset(req: CompileRequest, style: dict[str, Any], presets: PresetBundle) -> bool:
-    """Only allow fast direct-embed when scene is completely empty OR user selected an explicit native_embed preset matching the same style."""
+    """Only allow fast direct-embed when scene is empty OR user kept an explicit native_embed preset intact."""
     cleaned = (req.scene_text or "").strip()
     if not cleaned:
         return True
@@ -130,47 +186,67 @@ def _is_explicit_native_preset(req: CompileRequest, style: dict[str, Any], prese
         return False
     if preset.get("style_id") != style["id"]:
         return False
-    # Ensure user didn't heavily rewrite the preset text into a completely different scene
     preset_txt = (preset.get("text") or "").strip()
-    return bool(preset_txt and (cleaned == preset_txt or preset_txt[:10] in cleaned))
+    return bool(preset_txt and cleaned == preset_txt)
 
 
 def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
     hints: list[str] = []
     has_hand_prop = _first_match(scene_text, PROP_HAND_KEYWORDS) is not None
     mentions_umbrella = "伞" in scene_text
+    has_headwear = _first_match(scene_text, HEAD_WEAR_KEYWORDS) is not None
+
     for ch in chars:
         anatomy = ch.get("anatomy", "biped")
         name = ch["name"]
+        is_custom = bool(ch.get("is_custom"))
         extra = (ch.get("anatomy_hint") or "").strip()
+
         if anatomy == "armless":
-            base_rule = extra or "严格保持无手臂光滑圆润体态"
-            hints.append(
-                f"{name}{base_rule}，身体两侧必须保持完全平滑连续的圆润弧线，绝对严禁长出任何手臂、圆球小手或短爪；"
-                f"若场景中有随身物品，必须自然平放在身前地面或桌面上由它低头观看或靠在旁边，绝不要凭空添加未提及的配饰或物品"
-            )
-        elif anatomy == "quadruped":
-            if mentions_umbrella:
+            wear_part = "，头饰或眼镜自然佩戴在头部" if has_headwear else ""
+            if has_hand_prop:
                 hints.append(
-                    f"{name}严格保持四足圆润体态与清晰自然的上翘尾巴，雨伞可改为自然戴在头顶的雨帽或稳稳立在身旁地面，绝对不要悬空漂浮"
-                )
-            elif has_hand_prop:
-                hints.append(
-                    f"{name}严格保持四足圆润体态与清晰自然的上翘尾巴，场景中涉及的物品必须稳稳立在身旁地面或用嘴自然轻衔贴合，绝对不要悬空漂浮，也不要凭空添加未提及的帽子或雨伞"
+                    f"{name}严格保持无手臂光滑圆润体态，身体两侧必须保持完全平滑连续的圆润弧线，绝对严禁长出任何手臂、圆球小手或短爪{wear_part}；"
+                    f"场景中提到的物品必须自然平放在身前地面或桌面上由它低头观看或靠在旁边，绝不要凭空添加未提及的物品"
                 )
             else:
-                hints.append(f"{name}{extra or '严格保持四足圆润体态与清晰自然的上翘尾巴'}")
+                hints.append(
+                    f"{name}严格保持无手臂光滑圆润体态，身体两侧必须保持完全平滑连续的圆润弧线，绝对严禁长出任何手臂、圆球小手或短爪{wear_part}，不要凭空添加未提及的物品"
+                )
+        elif anatomy == "quadruped":
+            base_tail = (
+                "保持圆胖小猫体态与清晰弯翘长猫尾"
+                if ch["id"] == "naimao"
+                else "严格保持四足圆润体态与清晰自然的上翘尾巴"
+            )
+            prop_rules: list[str] = []
+            if mentions_umbrella:
+                prop_rules.append("雨伞可改为自然戴在头顶的雨帽或稳稳立在身旁地面，绝对不要悬空漂浮")
+            if has_hand_prop:
+                prop_rules.append("场景中涉及的其他物品必须稳稳立在身旁地面或用嘴自然轻衔贴合，绝对不要悬空漂浮")
+            if not mentions_umbrella and has_hand_prop:
+                prop_rules.append("不要凭空添加未提及的帽子或雨伞")
+            if prop_rules:
+                hints.append(f"{name}{base_tail}，{'；'.join(prop_rules)}")
+            else:
+                hints.append(f"{name}{extra or base_tail}")
         else:
-            # For biped characters, avoid forcing a static standing/sitting pose when user wrote a concrete action scene
             if scene_text:
-                if ch["id"] == "xiaonaiwa":
-                    hints.append(f"{name}严格做出用户描述的动作与手持道具互动，保持娇小圆胖比例且无多余尾巴")
+                action_phrase = (
+                    "严格做出用户描述的动作与手持道具互动"
+                    if has_hand_prop
+                    else "自然做出用户描述的姿态与表情，不要僵硬照搬三视图默认静止站姿或坐姿"
+                )
+                if is_custom:
+                    hints.append(f"{name}{action_phrase}，严格忠实参考图中的自创外形特征")
+                elif ch["id"] == "xiaonaiwa":
+                    hints.append(f"{name}{action_phrase}，保持娇小圆胖比例且无多余尾巴")
                 elif ch["id"] == "naishu":
-                    hints.append(f"{name}严格做出用户描述的动作与手持道具互动，保持大圆鼠耳、门牙笑与自然上翘的暖黄细尾巴")
+                    hints.append(f"{name}{action_phrase}，保持大圆鼠耳、门牙笑与自然上翘的暖黄细尾巴")
                 elif ch["id"] == "naifen":
-                    hints.append(f"{name}严格做出用户描述的动作与手持道具互动，严格保持柔粉色皮肤与深灰色手脚不串色")
+                    hints.append(f"{name}{action_phrase}，严格保持柔粉色皮肤与深灰色手脚不串色")
                 else:
-                    hints.append(f"{name}严格做出用户描述的动作与手持道具互动，不要僵硬照搬三视图的静止站姿或坐姿")
+                    hints.append(f"{name}{action_phrase}")
             elif extra:
                 hints.append(f"{name}{extra}")
     return "；".join(hints)
@@ -181,24 +257,48 @@ def enhance_scene_prompt(
     style: dict[str, Any] | None = None,
     chars: list[dict[str, Any]] | None = None,
 ) -> str:
-    """Expand sparse user prompts into vivid, concrete plain-Chinese scene descriptions (idempotent)."""
+    """Expand sparse user prompts into vivid, concrete plain-Chinese scene descriptions (strictly idempotent).
+
+    Deliberately keeps light/atmosphere phrasing neutral rather than injecting a specific
+    style's daytime/nighttime keywords into the user's text box, so switching styles later
+    never triggers false lighting conflicts.
+    """
     raw = (scene_text or "").strip()
     if not raw:
-        return "傍晚温暖柔光下坐在窗边木桌前发呆，桌上放着一杯冒着热气的饮品，柔和空气氛围与自然景深构图"
+        return "温暖柔光下坐在窗边木桌前发呆，桌上放着一杯冒着热气的饮品，自然空气氛围与柔和景深构图"
+
+    # Already rich long descriptions stay untouched
+    if len(raw) >= 120:
+        return raw
 
     short_templates = {
-        "吃火锅": "坐在热气腾腾的川味火锅店木桌前开心吃红油火锅，桌上摆着肥牛、毛肚、青菜和蘸料小碗，温暖喧闹的餐馆灯光与真实生活氛围",
-        "加班": "深夜独自坐在空荡荡的办公室工位电脑前加班，眼下略带疲惫，桌上放着咖啡杯和一摞文件，落地窗外是模糊的城市夜色灯光",
-        "摸鱼": "下午阳光斜照的办公室工位上偷偷靠在椅背上喝奶茶发呆摸鱼，电脑屏幕微亮，桌面摆着小绿植和便签纸",
-        "喝奶茶": "午后惬意地坐在街角奶茶店窗边高脚凳上喝一杯珍珠奶茶，窗外是温暖的街景与柔和自然光",
-        "露营": "傍晚在开阔草地露营帐篷旁围着温暖的橘色篝火烤棉花糖，头顶是深蓝渐暗的暮色微风与点点星光",
-        "滑雪": "戴着毛线护耳帽和护目镜在阳光灿烂的洁白雪道上开心滑雪，身后扬起细碎雪雾，远处是蓝天雪山",
-        "看海": "站在微风轻拂的海岸木栈道上安静眺望波光粼粼的蔚蓝大海，头顶飘着蓬松白云，清透自然日光",
-        "睡觉": "窝在柔软蓬松的米白色大被窝里盖着小被子香甜打瞌睡，床头台灯洒下柔和暖光，治愈松弛氛围",
+        "吃火锅": "坐在热气腾腾的川味火锅店木桌前开心吃红油火锅，桌上摆着肥牛、毛肚、青菜和蘸料小碗，温暖喧闹的餐馆灯光与真实生活氛围，主体突出且构图自然融合",
+        "加班": "深夜独自坐在空荡荡的办公室工位电脑前加班，眼下略带疲惫，桌上放着咖啡杯和一摞文件，落地窗外是模糊的城市夜色灯光，主体突出且构图自然融合",
+        "摸鱼": "下午阳光斜照的办公室工位上偷偷靠在椅背上喝奶茶发呆摸鱼，电脑屏幕微亮，桌面摆着小绿植和便签纸，主体突出且构图自然融合",
+        "喝奶茶": "惬意地坐在街角奶茶店窗边高脚凳上喝一杯珍珠奶茶，窗外是温暖街景与柔和自然光，主体突出且构图自然融合",
+        "露营": "傍晚在开阔草地露营帐篷旁围着温暖橘色篝火烤棉花糖，头顶是深蓝暮色微风与点点星光，主体突出且构图自然融合",
+        "滑雪": "戴着毛线护耳帽和护目镜在洁白雪道上开心滑雪，身后扬起细碎雪雾，远处是开阔雪山，清透雪地自然光感，主体突出且构图自然融合",
+        "看海": "站在微风轻拂的海岸木栈道上安静眺望波光粼粼的蔚蓝大海，头顶飘着蓬松白云，清透自然光感，主体突出且构图自然融合",
+        "睡觉": "窝在柔软蓬松的米白色大被窝里盖着小被子香甜打瞌睡，床头台灯洒下柔和暖光，治愈松弛氛围，主体突出且构图自然融合",
     }
     for key, expanded in short_templates.items():
         if raw == key:
             return expanded
+
+    # Detect English-dominant prompt so we don't awkwardly append Chinese after English punctuation
+    ascii_letters = sum(1 for c in raw if c.isascii() and c.isalpha())
+    cjk_chars = sum(1 for c in raw if "\u4e00" <= c <= "\u9fff")
+    if ascii_letters > cjk_chars * 2 and cjk_chars == 0:
+        low = raw.lower()
+        en_adds: list[str] = []
+        if not any(w in low for w in ("light", "lighting", "sunset", "night", "neon", "sun", "glow", "mood")):
+            en_adds.append("natural atmospheric lighting")
+        if not any(w in low for w in ("composition", "depth of field", "bokeh", "framing", "cinematic")):
+            en_adds.append("balanced composition with natural depth of field")
+        if not en_adds:
+            return raw
+        cleaned_en = raw.rstrip(".,!?; ")
+        return f"{cleaned_en}, {', '.join(en_adds)}."
 
     additions: list[str] = []
     if len(raw) <= 10:
@@ -208,17 +308,14 @@ def enhance_scene_prompt(
         for w in ("光", "影", "氛围", "日落", "夕阳", "傍晚", "黄昏", "深夜", "夜晚", "晚上", "午夜", "凌晨", "清晨", "阳光", "霓虹", "星空")
     )
     if not has_light:
-        if style and style.get("slots", {}).get("lighting"):
-            additions.append(style["slots"]["lighting"].split("，")[0])
-        else:
-            additions.append("柔和自然的环境光影与细腻空气氛围")
+        additions.append("柔和自然的环境光影与细腻空气氛围")
     if not any(w in raw for w in ("景深", "构图", "镜头", "留白", "质感", "自然融合")):
         additions.append("主体突出且与环境构图自然融合")
 
     if not additions:
         return raw
-    sep = "" if raw.endswith(("，", "。", "！", "？")) else "，"
-    return f"{raw}{sep}{'，'.join(additions)}"
+    base = raw.rstrip(".,!?;，。！？；、 ")
+    return f"{base}，{'，'.join(additions)}"
 
 
 def _compile_single_slice(
@@ -228,11 +325,16 @@ def _compile_single_slice(
     label: str,
     media_resolver: Any | None = None,
 ) -> CompiledTask:
-    ratio_cfg = presets.get_ratio(req.ratio)
+    ratio_cfg = presets.get_ratio(req.ratio, strict=True)
     canvas_size = (int(ratio_cfg["width"]), int(ratio_cfg["height"]))
     scene_text = (req.scene_text or "").strip()
     conflicts: list[dict[str, str]] = []
     slots_used: dict[str, str] = {}
+
+    # Unified check: style_mode == "ref" MUST have a valid uploaded reference image (even on solid white!)
+    if req.style_mode == "ref":
+        if not req.style_ref_path or not Path(req.style_ref_path).is_file():
+            raise ValueError("请先上传一张风格参考图，或切换到「风格库 / 自定义画风」后再生成。")
 
     # Layer 1 & Layer 2 conflict check: solid white background vs explicit scene description
     matched_loc = _first_match(scene_text, SCENE_LOCATION_KEYWORDS)
@@ -254,13 +356,15 @@ def _compile_single_slice(
             resolved = media_resolver(raw_p)
             if resolved is not None:
                 return resolved
-        return presets.resolve_path(raw_p)
+        p = presets.resolve_path(raw_p)
+        if not p.is_file():
+            raise ValueError(f"角色“{ch['name']}”的三视图文件缺失，请重新创建或切换角色。")
+        return p
 
     char_paths = [_resolve_char_sheet(ch) for ch in target_chars]
     anatomy_clause = _anatomy_guardrail(target_chars, scene_text)
     is_group = len(target_chars) >= 2
 
-    # Helper describing character binding by dynamic <imageK> indices
     def describe_char_refs(start_idx: int) -> str:
         if not is_group:
             ch = target_chars[0]
@@ -280,23 +384,26 @@ def _compile_single_slice(
     # ---- CASE 1: Solid Pure White Sticker / Cutout Mode ----
     if effective_solid_bg:
         style_desc = ""
+        lighting_tail = "柔和立体影棚光影"
         ref_imgs = list(char_paths)
         if req.style_mode == "custom" and req.custom_style_text.strip():
             style_desc = f"，画面质感与笔触参考：{req.custom_style_text.strip()}"
-        elif req.style_mode == "ref" and req.style_ref_path and Path(req.style_ref_path).is_file():
+        elif req.style_mode == "ref" and req.style_ref_path:
             style_idx = 2 + len(char_paths)
             ref_imgs.append(Path(req.style_ref_path))
             style_desc = f"，主体笔触与材质风格参考 <image{style_idx}>，但完全去掉其原有背景只保留纯白底"
         elif req.style_mode == "world" and req.style_id:
-            st = presets.get_style(req.style_id)
-            if st["category"] in ("painting", "print", "craft"):
+            st = presets.get_style(req.style_id, strict=True)
+            if st["id"] in NON_PHOTO_MATERIAL_STYLES:
                 style_desc = f"，主体材质与笔触呈现{st['name']}风格（{st['slots']['texture']}）"
+                if st["id"] in FLAT_MEDIA_STYLES:
+                    lighting_tail = "干净平面插画/版画表现，边缘利落无杂乱背景阴影"
 
         scene_clause = f"动作与表情：{scene_text}" if scene_text else "正面可爱生动表情全身居中特写"
         instruction = (
             f"在 <image1> 的纯净纯白色画布上居中绘制单幅高清表情包立绘："
             f"{describe_char_refs(2)}；{scene_clause}；{anatomy_clause}{style_desc}；"
-            f"背景必须保持绝对纯净无杂物的纯白色（#FFFFFF），柔和立体影棚光影，画面无任何文字或水印。"
+            f"背景必须保持绝对纯净无杂物的纯白色（#FFFFFF），{lighting_tail}，画面无任何文字或水印。"
         )
         return CompiledTask(
             target_char_ids=[c["id"] for c in target_chars],
@@ -315,6 +422,7 @@ def _compile_single_slice(
     if req.style_mode == "custom":
         custom_style = req.custom_style_text.strip() or "自然高清摄影质感，细腻真实光影"
         scene_clause = scene_text or "在轻松治愈的日常环境里自然放松"
+        bucket, _, _ = _classify_scene_lighting(scene_text)
         instruction = (
             f"在 <image1> 的画布上全新创作一幅完整画面："
             f"{describe_char_refs(2)}；"
@@ -328,7 +436,7 @@ def _compile_single_slice(
             label=label,
             reference_strategy="custom_single_canvas",
             canvas_size=canvas_size,
-            canvas_color=(226, 224, 218),
+            canvas_color=(24, 28, 36) if bucket == "night" else (226, 224, 218),
             reference_images=char_paths,
             instruction=instruction,
             conflicts_resolved=conflicts,
@@ -338,10 +446,10 @@ def _compile_single_slice(
 
     # ---- CASE 3: User Uploaded Style Reference Image (Always Blank Canvas First!) ----
     if req.style_mode == "ref":
-        if not req.style_ref_path or not Path(req.style_ref_path).is_file():
-            raise ValueError("请先上传一张风格参考图，或切换到「风格库 / 自定义画风」后再生成。")
+        assert req.style_ref_path is not None
         style_idx = 2 + len(char_paths)
         scene_clause = scene_text or "在符合参考图色调与氛围的环境中悠闲停留"
+        bucket, _, _ = _classify_scene_lighting(scene_text)
         instruction = (
             f"在 <image1> 的画布上全新构图创作："
             f"{describe_char_refs(2)}；"
@@ -355,7 +463,7 @@ def _compile_single_slice(
             label=label,
             reference_strategy="blank_canvas_first",
             canvas_size=canvas_size,
-            canvas_color=(226, 224, 218),
+            canvas_color=(24, 28, 36) if bucket == "night" else (226, 224, 218),
             reference_images=[*char_paths, Path(req.style_ref_path)],
             instruction=instruction,
             conflicts_resolved=conflicts,
@@ -364,12 +472,12 @@ def _compile_single_slice(
         )
 
     # ---- CASE 4: Curated 12 Original Desensitized Style Library ----
-    style = presets.get_style(req.style_id or presets.defaults["style_id"])
+    style = presets.get_style(req.style_id or presets.defaults["style_id"], strict=True)
     board_path = presets.resolve_path(style["board_path"])
     slots = dict(style["slots"])
 
     # Layer 2 conflict check: lighting / time conflict yielding
-    light_conflict, light_kw = _detect_lighting_conflict(scene_text, style["id"])
+    light_conflict, light_kw, time_bucket = _detect_lighting_conflict(scene_text, style["id"])
     yield_lighting = bool(light_conflict and req.auto_yield_light and not req.force_preset_lighting)
     if yield_lighting:
         conflicts.append(
@@ -381,9 +489,6 @@ def _compile_single_slice(
             }
         )
 
-    # Safe inverted default: ALWAYS use Blank-Canvas-First for ANY custom user-written scene so
-    # style boards NEVER lock background composition! Only use fast direct 2-ref embed when
-    # scene is empty OR user picked an explicit native_embed preset matching the same 3:4 style.
     native_scene = _is_explicit_native_preset(req, style, presets)
     use_direct_embed = (
         req.allow_direct_scene_embed
@@ -394,7 +499,6 @@ def _compile_single_slice(
     )
 
     if use_direct_embed:
-        # [style_board (<image1>), char_sheet(s) (<image2..>)]
         scene_clause = scene_text or f"在{style['name']}风格的画面环境中自然放松停留"
         slots_used = {
             "lighting": slots["lighting"],
@@ -424,28 +528,39 @@ def _compile_single_slice(
         )
 
     # DEFAULT & UNIVERSAL ROUTE: Blank-Canvas-First!
-    # Optimization validated on real 8 GB GPU runs: when a *photographic* style board has
-    # contradictory lighting/weather (e.g., bright daytime azure beach vs. midnight campfire),
-    # dropping the photo board avoids daytime sky bleed AND cuts 8 GB VRAM latency in half,
-    # while keeping its lens/color-film texture in text! Non-photo art media (painting/print/craft)
-    # keep the board for physical brushwork/material transfer.
+    # When a photographic/neon-lighting board clashes with requested lighting/weather,
+    # drop the clashing board completely (halves 8 GB VRAM latency & prevents sky/neon bleed!)
     scene_clause = scene_text or f"展现{style['name']}艺术氛围的轻松治愈日常场景"
-    if yield_lighting and style.get("category") == "photo":
-        is_night_req = _first_match(scene_text, NIGHT_LIGHTING_KEYWORDS) is not None
-        is_day_req = _first_match(scene_text, DAY_LIGHTING_KEYWORDS) is not None and not is_night_req
-        avoid_light = "不要出现违和的暗夜霓虹或棚拍暗光" if is_day_req else "不要出现违和的白天蓝天或棚拍强光"
+    if style["id"] in NIGHT_STYLES:
+        avoid_orig_light = "不要出现违和的暗夜霓虹、湿漉雨夜或夜间暗光"
+        yield_board_desc = "暗夜或霓虹光照"
+    elif style["id"] in STUDIO_STYLES:
+        avoid_orig_light = "不要出现违和的纯色影棚或展厅人工顶光"
+        yield_board_desc = "纯色影棚光照"
+    else:
+        avoid_orig_light = "不要出现违和的白天晴空蓝天或强日光"
+        yield_board_desc = "白天晴空光照"
+
+    canvas_rgb = (24, 28, 36) if time_bucket == "night" else (226, 224, 218)
+
+    if yield_lighting and style["id"] in LIGHTING_BOARD_DROP_STYLES:
+        texture_clause = (
+            "细腻高清电影级实景摄影质感"
+            if style["id"] == "neon_rain_cyber"
+            else slots["texture"]
+        )
         slots_used = {
             "lighting": f"已让位给用户描述（{light_kw}）",
             "palette": f"按“{light_kw}”实景自然调色",
-            "texture": slots["texture"],
+            "texture": texture_clause,
             "composition": "按新场景自由构图",
         }
         instruction = (
             f"在 <image1> 的画布上全新构图创作一幅完整实景画面："
             f"{describe_char_refs(2)}；"
             f"画面内容：{scene_clause}；"
-            f"画面严格按用户描述的“{light_kw}”环境真实布光与氛围调色，{avoid_light}；"
-            f"镜头与画质保留【{style['name']}】摄影质感（{slots['texture']}）；"
+            f"画面严格按用户描述的“{light_kw}”环境真实布光与氛围调色，{avoid_orig_light}；"
+            f"镜头与画质保留【{style['name']}】质感（{texture_clause}）；"
             f"{anatomy_clause}；"
             f"主体与场景光影自然融合，画面干净完整，绝对无任何文字、字母、印章或水印。"
         )
@@ -454,7 +569,7 @@ def _compile_single_slice(
             label=label,
             reference_strategy="custom_single_canvas",
             canvas_size=canvas_size,
-            canvas_color=(24, 28, 36) if is_night_req else (226, 224, 218),
+            canvas_color=canvas_rgb,
             reference_images=char_paths,
             instruction=instruction,
             conflicts_resolved=conflicts,
@@ -466,16 +581,18 @@ def _compile_single_slice(
     style_idx = 2 + len(char_paths)
     if yield_lighting:
         light_clause = (
-            f"完全放弃 <image{style_idx}> 原有的白天或预设光照，严格按用户描述的“{light_kw}”环境重新布光"
+            f"完全放弃 <image{style_idx}> 原有的{yield_board_desc}，严格按用户描述的“{light_kw}”环境重新布光与调色"
         )
+        palette_part = f"仅继承笔触与媒介质感，色调按“{light_kw}”环境自然调整"
         slots_used = {
             "lighting": f"已让位给用户描述（{light_kw}）",
-            "palette": slots["palette"],
+            "palette": f"按“{light_kw}”调整配色",
             "texture": slots["texture"],
             "composition": "按新场景自由构图",
         }
     else:
         light_clause = f"光影参考：{slots['lighting']}"
+        palette_part = f"配色参考：{slots['palette']}"
         slots_used = {
             "lighting": slots["lighting"],
             "palette": slots["palette"],
@@ -487,7 +604,7 @@ def _compile_single_slice(
         f"在 <image1> 的画布上全新构图创作一幅完整场景："
         f"{describe_char_refs(2)}；"
         f"画面内容：{scene_clause}；"
-        f"画风与媒介严格继承 <image{style_idx}> 的【{style['name']}】质感（{slots['texture']}；配色参考：{slots['palette']}），"
+        f"画风与媒介严格继承 <image{style_idx}> 的【{style['name']}】质感（{slots['texture']}；{palette_part}），"
         f"绝对不要沿用 <image{style_idx}> 原有的风景、建筑或空背景构图，必须 100% 按用户描述重新搭建全新场景；"
         f"{light_clause}；"
         f"{anatomy_clause}；"
@@ -498,7 +615,7 @@ def _compile_single_slice(
         label=label,
         reference_strategy="blank_canvas_first",
         canvas_size=canvas_size,
-        canvas_color=(226, 224, 218),
+        canvas_color=canvas_rgb,
         reference_images=[*char_paths, board_path],
         instruction=instruction,
         conflicts_resolved=conflicts,
@@ -514,19 +631,22 @@ def compile_generation_tasks(
     media_resolver: Any | None = None,
 ) -> list[CompiledTask]:
     """Compile a user request into one or more atomic generation tasks (single / batch / group)."""
-    unique_ids: list[str] = []
-    for cid in req.char_ids or [presets.defaults["char_id"]]:
-        if cid not in unique_ids:
-            unique_ids.append(cid)
-        if len(unique_ids) >= 8:
-            break  # Max 8 chars (+1 blank canvas +1 style board = 10 max Qwen-Image-2.1 inputs)
-    chars = [presets.get_variant(cid, custom_chars) for cid in unique_ids]
+    raw_ids = req.char_ids or [presets.defaults["char_id"]]
+    chars: list[dict[str, Any]] = []
+    seen_resolved: set[str] = set()
+    for cid in raw_ids:
+        ch = presets.get_variant(cid, custom_chars, strict=True)
+        if ch["id"] in seen_resolved:
+            continue
+        seen_resolved.add(ch["id"])
+        chars.append(ch)
+        if len(chars) >= 8:
+            break
 
     if req.gen_mode == "batch" and len(chars) >= 2:
         return [_compile_single_slice(req, [ch], presets, label=ch["name"], media_resolver=media_resolver) for ch in chars]
 
     if req.gen_mode == "group" and len(chars) >= 2:
-        # Cap group composition to max 4 co-starring characters for reliable framing
         group_chars = chars[:4]
         label = " + ".join(c["name"] for c in group_chars[:2]) + (f" 等{len(group_chars)}位" if len(group_chars) > 2 else "")
         return [_compile_single_slice(req, group_chars, presets, label=label, media_resolver=media_resolver)]
