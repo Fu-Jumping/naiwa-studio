@@ -1,0 +1,40 @@
+{
+  "schema_version": "2.0",
+  "aspect_ratios": [
+    { "id": "1:1", "label": "1:1", "width": 1024, "height": 1024 },
+    { "id": "3:4", "label": "3:4", "width": 896, "height": 1184 },
+    { "id": "4:3", "label": "4:3", "width": 1184, "height": 896 },
+    { "id": "2:3", "label": "2:3", "width": 832, "height": 1248 },
+    { "id": "3:2", "label": "3:2", "width": 1248, "height": 832 },
+    { "id": "9:16", "label": "9:16", "width": 768, "height": 1344 },
+    { "id": "16:9", "label": "16:9", "width": 1344, "height": 768 },
+    { "id": "21:9", "label": "21:9", "width": 1536, "height": 640 }
+  ],
+  "generation_counts": [1, 2, 4],
+  "quality_presets": [
+    { "id": "turbo", "label": "快速模式", "qil_preset": "draft" },
+    { "id": "base", "label": "标准精绘", "qil_preset": "standard" }
+  ],
+  "caption_styles": [
+    { "id": "none", "label": "无文字" },
+    { "id": "redbar", "label": "红底白字" },
+    { "id": "whitebar", "label": "底栏黑字" },
+    { "id": "topstroke", "label": "顶部描边" }
+  ],
+  "channels": [
+    { "id": "local_qwen", "label": "本地模型（Qwen-Image-2.1）", "short": "本地模型" },
+    { "id": "cloud_ref", "label": "云端接口（多图参考）", "short": "云端接口" },
+    { "id": "demo", "label": "演示模式", "short": "演示模式" }
+  ],
+  "defaults": {
+    "char_id": "naiwa",
+    "style_id": "amber_noir_film",
+    "scene_id": "rainy_store",
+    "ratio": "3:4",
+    "gen_mode": "single",
+    "gen_count": 1,
+    "quality": "turbo",
+    "channel": "local_qwen",
+    "solid_bg": false
+  }
+}

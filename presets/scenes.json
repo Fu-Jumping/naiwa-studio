@@ -1,0 +1,73 @@
+{
+  "schema_version": "2.0",
+  "scenes": [
+    {
+      "id": "free",
+      "label": "自由描述",
+      "thumb": null,
+      "char_id": null,
+      "style_id": null,
+      "text": null
+    },
+    {
+      "id": "rainy_store",
+      "label": "雨夜便利店热饮",
+      "thumb": "assets/showcase/rainy_store_naiwa.png",
+      "char_id": "naiwa",
+      "style_id": "amber_noir_film",
+      "text": "深夜下着小雨的便利店门口，双手捧着一杯冒热气的热饮站在屋檐下发呆，橱窗暖光倒映在湿漉漉的地面上"
+    },
+    {
+      "id": "pond_fishing",
+      "label": "睡莲池塘垂钓",
+      "thumb": "assets/showcase/oil_pond_naiwa.png",
+      "char_id": "naiwa",
+      "style_id": "impressionist_oil",
+      "native_embed": true,
+      "text": "戴着草帽悠闲坐在睡莲池塘边的小木桥上钓鱼，阳光透过垂柳洒在水面上波光粼粼"
+    },
+    {
+      "id": "ukiyoe_ramen",
+      "label": "深夜拉面摊大口嗦面",
+      "thumb": "assets/showcase/ramen_ukiyoe_naiwa.png",
+      "char_id": "naiwa",
+      "style_id": "ukiyoe_woodblock",
+      "text": "坐在热气腾腾的街头深夜拉面摊木质吧台前举起筷子大口吃拉面，身后挂着温暖布帘和纸灯笼"
+    },
+    {
+      "id": "shuimo_mountain",
+      "label": "松石云雾观远山",
+      "thumb": "assets/showcase/shuimo_naishu.png",
+      "char_id": "naishu",
+      "style_id": "shuimo_ink",
+      "native_embed": true,
+      "text": "站在云雾缭绕的青松奇石旁双手背在身后悠然眺望远山，古朴宣纸大面积留白"
+    },
+    {
+      "id": "felt_hill",
+      "label": "毛毡山坡晒太阳",
+      "thumb": "assets/showcase/felt_naidan.png",
+      "char_id": "naidan",
+      "style_id": "needle_felt_craft",
+      "native_embed": true,
+      "text": "安稳坐在一片手工毛毡绿色小山坡草地上晒太阳，仰望天空悬吊的蓬松白云"
+    },
+    {
+      "id": "office_overtime",
+      "label": "凌晨工位加班",
+      "thumb": "assets/showcase/office_xiaonaiwa.png",
+      "char_id": "xiaonaiwa",
+      "style_id": "amber_noir_film",
+      "text": "周末凌晨两点还在空荡荡的办公室工位电脑前加班，顶着黑眼圈一脸疲惫趴在键盘旁，桌上堆着三杯冰美式咖啡和一摞文件，落地窗外是城市夜景灯光"
+    },
+    {
+      "id": "cyber_rain",
+      "label": "霓虹雨巷拎夜宵",
+      "thumb": "assets/showcase/cyber_naiwa.png",
+      "char_id": "naiwa",
+      "style_id": "neon_rain_cyber",
+      "native_embed": true,
+      "text": "穿着半透明轻薄雨衣、手里拎着一袋便利店关东煮站在积水霓虹雨巷路边发呆"
+    }
+  ]
+}

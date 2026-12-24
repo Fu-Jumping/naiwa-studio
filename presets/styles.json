@@ -1,0 +1,204 @@
+{
+  "schema_version": "2.0",
+  "categories": [
+    { "id": "all", "label": "全部" },
+    { "id": "photo", "label": "摄影光影" },
+    { "id": "painting", "label": "经典绘画" },
+    { "id": "print", "label": "版画印刷" },
+    { "id": "craft", "label": "材质与未来" }
+  ],
+  "styles": [
+    {
+      "id": "azure_horizon",
+      "name": "晴空微风",
+      "en_name": "Azure Horizon",
+      "category": "photo",
+      "board_path": "assets/styles/azure_horizon.jpg",
+      "sample_image": "assets/showcase/azure_xiaonaiwa.png",
+      "recommended_ratio": "3:4",
+      "scene_affinity": ["湖面", "天空", "白云", "海边", "水镜", "晴空"],
+      "slots": {
+        "lighting": "清透高调自然晴空日光，柔和通透的大气透视与水面镜面微光",
+        "palette": "澄澈天蓝、洁白积雨云与淡青色水光反差",
+        "texture": "细腻写实风景摄影质感，干净清晰无噪点",
+        "composition": "开阔低地平线构图，大面积天空留白衬托主体"
+      }
+    },
+    {
+      "id": "amber_noir_film",
+      "name": "琥珀夜胶片",
+      "en_name": "Amber Noir Film",
+      "category": "photo",
+      "board_path": "assets/styles/amber_noir_film.jpg",
+      "sample_image": "assets/showcase/rainy_store_naiwa.png",
+      "recommended_ratio": "3:4",
+      "scene_affinity": ["夜", "便利店", "街道", "橱窗", "加班", "地铁", "咖啡"],
+      "slots": {
+        "lighting": "暖琥珀色室内/橱窗钨丝光与深青蓝暗部环境光形成电影感冷暖反差",
+        "palette": "琥珀暖金高光搭配深青蓝阴影，路灯微带胶片红晕",
+        "texture": "35mm 夜间电影胶片细腻颗粒与自然微散焦镜头质感",
+        "composition": "叙事感电影静帧构图，前景层次柔和虚化"
+      }
+    },
+    {
+      "id": "retro_ccd_flash",
+      "name": "千禧卡片机",
+      "en_name": "Retro CCD Flash",
+      "category": "photo",
+      "board_path": "assets/styles/retro_ccd_flash.jpg",
+      "sample_image": "assets/showcase/office_xiaonaiwa.png",
+      "recommended_ratio": "3:4",
+      "scene_affinity": ["餐馆", "火锅", "零食", "食堂", "聚餐", "居家", "抓拍"],
+      "slots": {
+        "lighting": "复古家用数码卡片机轻微直闪光感，高光自然微溢",
+        "palette": "微褪色怀旧暖调中间色与真实生活烟火色彩",
+        "texture": "2000 年代早期 CCD 传感器细微颗粒与真实生活随手拍质感",
+        "composition": "贴近日常视角的自然近景抓拍构图"
+      }
+    },
+    {
+      "id": "pastel_mist",
+      "name": "柔雾晨光",
+      "en_name": "Pastel Mist",
+      "category": "photo",
+      "board_path": "assets/styles/pastel_mist.jpg",
+      "sample_image": "assets/showcase/picnic_group.png",
+      "recommended_ratio": "3:4",
+      "scene_affinity": ["草地", "野餐", "山坡", "晨雾", "清晨", "花海", "公园"],
+      "slots": {
+        "lighting": "清晨柔和斜射金光穿过薄雾，形成轻盈温柔的逆光轮廓",
+        "palette": "柔金蜜桃、淡薰衣草雾气与低饱和北欧草木色",
+        "texture": "轻柔中画幅胶片柔焦空气感与细腻层次",
+        "composition": "舒展宁静的开阔空间留白与柔和景深"
+      }
+    },
+    {
+      "id": "cobalt_gallery",
+      "name": "钴蓝画廊",
+      "en_name": "Cobalt Gallery",
+      "category": "photo",
+      "board_path": "assets/styles/cobalt_gallery.jpg",
+      "sample_image": "assets/showcase/azure_xiaonaiwa.png",
+      "recommended_ratio": "3:4",
+      "scene_affinity": ["画廊", "展厅", "棚拍", "肖像", "海报", "单色"],
+      "slots": {
+        "lighting": "美术馆展厅雕塑感顶光聚光，背景呈丝绒般径向明暗渐变",
+        "palette": "高雅饱和深钴蓝与群青单色背景强衬主体暖色",
+        "texture": "哑光艺术展墙细腻肌理与画册级清晰棚拍质感",
+        "composition": "极简居中展示构图，突出主角造型雕塑感"
+      }
+    },
+    {
+      "id": "biscuit_softbox",
+      "name": "暖绒影棚",
+      "en_name": "Biscuit Softbox",
+      "category": "photo",
+      "board_path": "assets/styles/biscuit_softbox.jpg",
+      "sample_image": "assets/showcase/sticker_naidan.png",
+      "recommended_ratio": "1:1",
+      "scene_affinity": ["影棚", "头像", "桌拍", "甜品", "礼物", "室内"],
+      "slots": {
+        "lighting": "大面积柔光箱均匀漫射主光配温暖金边轮廓光，阴影极柔和",
+        "palette": "象牙白、燕麦奶与浅饼干米色温暖和谐色调",
+        "texture": "细腻奶油浅景深与高级潮玩静物棚拍质感",
+        "composition": "简洁干净的无杂物桌面静物居中构图"
+      }
+    },
+    {
+      "id": "impressionist_oil",
+      "name": "印象派厚涂",
+      "en_name": "Impressionist Oil",
+      "category": "painting",
+      "board_path": "assets/styles/impressionist_oil.jpg",
+      "sample_image": "assets/showcase/oil_pond_naiwa.png",
+      "recommended_ratio": "3:4",
+      "scene_affinity": ["池塘", "花园", "睡莲", "垂柳", "公园", "野餐"],
+      "slots": {
+        "lighting": "印象派户外斑驳阳光与带蓝紫冷色调的通透阴影",
+        "palette": "明快金黄受光面、翠绿与柔和紫蓝补色交织",
+        "texture": "明显可见的厚重油画笔触、画刀颜料堆叠与亚麻画布肌理，连同角色表面也以油画笔触重绘",
+        "composition": "富有绘画韵律与光影倒影的经典架上油画构图"
+      }
+    },
+    {
+      "id": "shuimo_ink",
+      "name": "写意水墨",
+      "en_name": "Shuimo Ink Wash",
+      "category": "painting",
+      "board_path": "assets/styles/shuimo_ink.jpg",
+      "sample_image": "assets/showcase/shuimo_naishu.png",
+      "recommended_ratio": "3:4",
+      "scene_affinity": ["山", "松", "云雾", "竹", "江南", "石桥", "茶"],
+      "slots": {
+        "lighting": "柔和散射东方画境光感，靠墨色浓淡干湿表现虚实层次",
+        "palette": "焦墨、淡墨灰与古朴暖宣纸底色为主，点缀克制淡黄与微青绿淡彩",
+        "texture": "传统中国写意毛笔晕染、干笔皴擦与可见宣纸纤维质感，画面绝对无书法文字或红色印章",
+        "composition": "宋代山水式大面积诗意留白与疏密有致的东方构图"
+      }
+    },
+    {
+      "id": "ukiyoe_woodblock",
+      "name": "浮世绘木刻",
+      "en_name": "Ukiyo-e Woodblock",
+      "category": "print",
+      "board_path": "assets/styles/ukiyoe_woodblock.jpg",
+      "sample_image": "assets/showcase/ukiyoe_naimao.png",
+      "recommended_ratio": "3:4",
+      "scene_affinity": ["海浪", "礁石", "拉面", "温泉", "灯笼", "木屋"],
+      "slots": {
+        "lighting": "传统版画式平面装饰光感，以套色明暗渐变替代写实投影",
+        "palette": "普鲁士靛蓝、暖朱红、复古赭黄与温润米白经典套色",
+        "texture": "流畅黑色墨线勾边、平涂套色色块与手工和纸木纹印刷质感，画面绝对无任何文字或方章",
+        "composition": "层次分明、装饰性强的江户版画平视构图"
+      }
+    },
+    {
+      "id": "risograph_zine",
+      "name": "孔版复古印",
+      "en_name": "Risograph Zine",
+      "category": "print",
+      "board_path": "assets/styles/risograph_zine.jpg",
+      "sample_image": "assets/showcase/riso_naigou.png",
+      "recommended_ratio": "3:4",
+      "scene_affinity": ["山丘", "太阳", "海报", "奔跑", "玩耍", "插画"],
+      "slots": {
+        "lighting": "明快平面插画光影，使用颗粒网点密度表现明暗过渡",
+        "palette": "荧光珊瑚橙、深钴蓝与向日葵黄半透明油墨叠印",
+        "texture": "现代 Risograph 孔版印刷网点颗粒、轻微错位套色与米白粗棉纸肌理，画面绝对无文字或字母",
+        "composition": "大胆几何色块与留白边框的独立杂志平面海报构图"
+      }
+    },
+    {
+      "id": "needle_felt_craft",
+      "name": "羊毛毡手作",
+      "en_name": "Needle-Felt Craft",
+      "category": "craft",
+      "board_path": "assets/styles/needle_felt_craft.jpg",
+      "sample_image": "assets/showcase/felt_naidan.png",
+      "recommended_ratio": "3:4",
+      "scene_affinity": ["山坡", "白云", "草地", "太阳", "毛绒", "微缩"],
+      "slots": {
+        "lighting": "温暖柔和微距影棚逆光，照亮边缘蓬松毛茸绒毛纤维",
+        "palette": "柔和莫兰迪鼠尾草绿、奶白与暖杏色手染羊毛色系",
+        "texture": "角色与整个场景全部转化为纯手工针戳羊毛毡材质，清晰可见细腻羊毛纤维与定格动画微缩景深",
+        "composition": "童话定格动画微缩舞台中近景构图"
+      }
+    },
+    {
+      "id": "neon_rain_cyber",
+      "name": "霓虹雨夜",
+      "en_name": "Neon Rain Noir",
+      "category": "craft",
+      "board_path": "assets/styles/neon_rain_cyber.jpg",
+      "sample_image": "assets/showcase/cyber_naiwa.png",
+      "recommended_ratio": "3:4",
+      "scene_affinity": ["雨夜", "雨巷", "赛博", "霓虹", "夜宵", "雨衣", "未来"],
+      "slots": {
+        "lighting": "电光青蓝与品红霓虹灯柱强烈边缘逆光，穿过体积雨雾反射在湿漉漉路面",
+        "palette": "深邃午夜墨蓝暗部配高饱和青蓝与洋红霓虹光斑",
+        "texture": "潮湿沥青镜面水洼、清晰雨丝与电影级高反差夜景写实质感，背景灯箱纯色发光无杂乱乱码文字",
+        "composition": "纵深感雨巷透视与前景水洼倒影构图"
+      }
+    }
+  ]
+}
