@@ -1,0 +1,214 @@
+from __future__ import annotations
+
+import unittest
+from pathlib import Path
+
+from app.presets_loader import load_presets
+from app.prompt_compiler import CompileRequest, compile_generation_tasks, enhance_scene_prompt
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+
+class TestPromptCompiler(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.presets = load_presets(REPO_ROOT)
+
+    def test_blank_canvas_first_prevents_background_lock_in_for_new_scene(self) -> None:
+        # Picking ukiyoe_woodblock (ocean cliff board) while asking for a ramen shop MUST use blank_canvas_first
+        req = CompileRequest(
+            char_ids=["naiwa"],
+            gen_mode="single",
+            scene_text="坐在深夜街头拉面摊木质吧台前大口吃拉面",
+            style_mode="world",
+            style_id="ukiyoe_woodblock",
+            ratio="3:4",
+        )
+        tasks = compile_generation_tasks(req, self.presets)
+        self.assertEqual(len(tasks), 1)
+        t = tasks[0]
+        self.assertEqual(t.reference_strategy, "blank_canvas_first")
+        self.assertEqual(t.canvas_size, (896, 1184))
+        self.assertIn("绝对不要沿用 <image3>", t.instruction)
+        self.assertIn("<image1>", t.instruction)
+        self.assertEqual(len(t.reference_images), 2)  # [char_sheet, style_board]; blank canvas prepended by backend
+
+    def test_blank_canvas_first_enforced_for_non_3x4_ratios(self) -> None:
+        # Even matching affinity scene MUST use blank_canvas_first when ratio is 16:9 or 1:1
+        req = CompileRequest(
+            char_ids=["xiaonaiwa"],
+            gen_mode="single",
+            scene_text="晴空白云浅水湖面坐着听歌",
+            style_mode="world",
+            style_id="azure_horizon",
+            ratio="16:9",
+        )
+        tasks = compile_generation_tasks(req, self.presets)
+        self.assertEqual(tasks[0].reference_strategy, "blank_canvas_first")
+        self.assertEqual(tasks[0].canvas_size, (1344, 768))
+
+    def test_direct_style_embed_only_for_explicit_native_preset_or_empty_scene(self) -> None:
+        # Arbitrary user text containing "茶" MUST NOT accidentally lock onto shuimo_ink mountain backdrop!
+        req_tea = CompileRequest(
+            char_ids=["naiwa"],
+            gen_mode="single",
+            scene_text="在奶茶店买珍珠奶茶",
+            scene_preset_id="free",
+            style_mode="world",
+            style_id="shuimo_ink",
+            ratio="3:4",
+        )
+        self.assertEqual(compile_generation_tasks(req_tea, self.presets)[0].reference_strategy, "blank_canvas_first")
+
+        # Explicit native_embed scene preset at 3:4 uses fast direct embed
+        req_preset = CompileRequest(
+            char_ids=["naiwa"],
+            gen_mode="single",
+            scene_text="戴着草帽悠闲坐在睡莲池塘边的小木桥上钓鱼，阳光透过垂柳洒在水面上波光粼粼",
+            scene_preset_id="pond_fishing",
+            style_mode="world",
+            style_id="impressionist_oil",
+            ratio="3:4",
+        )
+        tasks = compile_generation_tasks(req_preset, self.presets)
+        self.assertEqual(tasks[0].reference_strategy, "direct_style_embed")
+        self.assertEqual(tasks[0].reference_images[0].name, "impressionist_oil.jpg")
+
+    def test_enhance_prompt_is_idempotent_and_respects_night_scenes(self) -> None:
+        style = self.presets.get_style("azure_horizon")
+        once = enhance_scene_prompt("晚上吃烧烤", style=style)
+        self.assertNotIn("晴空日光", once)
+        twice = enhance_scene_prompt(once, style=style)
+        self.assertEqual(once, twice)
+
+    def test_lighting_conflict_auto_yields_daytime_style_and_breaks_layout_lock(self) -> None:
+        # Photographic style + night conflict drops daytime photo board completely (prevents blue-sky bleed & halves VRAM!)
+        req = CompileRequest(
+            char_ids=["naigou"],
+            gen_mode="single",
+            scene_text="深夜暴雨打着透明雨伞在路灯下等公交车",
+            style_mode="world",
+            style_id="azure_horizon",
+            ratio="3:4",
+        )
+        tasks = compile_generation_tasks(req, self.presets)
+        t = tasks[0]
+        self.assertEqual(t.reference_strategy, "custom_single_canvas")
+        self.assertEqual(len(t.reference_images), 1)  # Daytime photo board dropped!
+        self.assertTrue(any(c["type"] == "lighting_yielded" for c in t.conflicts_resolved))
+        self.assertIn("不要出现违和的白天蓝天", t.instruction)
+        # Quadruped anti-floating-prop guardrail
+        self.assertIn("四足", t.instruction)
+        self.assertIn("绝对不要悬空漂浮", t.instruction)
+
+        # Painterly art style + night conflict keeps oil brushwork board while yielding daytime lighting
+        req_oil = CompileRequest(
+            char_ids=["naigou"],
+            gen_mode="single",
+            scene_text="深夜暴雨打着透明雨伞在路灯下等公交车",
+            style_mode="world",
+            style_id="impressionist_oil",
+            ratio="3:4",
+        )
+        t_oil = compile_generation_tasks(req_oil, self.presets)[0]
+        self.assertEqual(t_oil.reference_strategy, "blank_canvas_first")
+        self.assertEqual(len(t_oil.reference_images), 2)
+        self.assertIn("完全放弃 <image3> 原有的白天或预设光照", t_oil.instruction)
+
+        # Night photo style + daytime prompt yields night lighting cleanly without contradictory wording
+        req_day = CompileRequest(
+            char_ids=["naigou"],
+            gen_mode="single",
+            scene_text="大晴天在草地上烤棉花糖",
+            style_mode="world",
+            style_id="amber_noir_film",
+            ratio="3:4",
+        )
+        t_day = compile_generation_tasks(req_day, self.presets)[0]
+        self.assertEqual(t_day.reference_strategy, "custom_single_canvas")
+        self.assertIn("不要出现违和的暗夜霓虹", t_day.instruction)
+        self.assertNotIn("不要出现违和的白天蓝天", t_day.instruction)
+        # Quadruped guardrail without umbrella in scene must NOT inject umbrella hat!
+        self.assertNotIn("雨帽", t_day.instruction)
+
+        # style_mode="ref" without uploaded image fails cleanly instead of silent fallback
+        with self.assertRaises(ValueError):
+            compile_generation_tasks(
+                CompileRequest(char_ids=["naiwa"], style_mode="ref", style_ref_path=None),
+                self.presets,
+            )
+
+    def test_solid_bg_yields_to_scene_location_unless_forced(self) -> None:
+        req_yield = CompileRequest(
+            char_ids=["naidan"],
+            scene_text="在便利店门口喝热饮",
+            solid_bg=True,
+            force_solid_bg=False,
+            ratio="1:1",
+        )
+        t_yield = compile_generation_tasks(req_yield, self.presets)[0]
+        self.assertNotEqual(t_yield.reference_strategy, "solid_white_canvas")
+        self.assertTrue(any(c["type"] == "solid_bg_yielded" for c in t_yield.conflicts_resolved))
+
+        req_force = CompileRequest(
+            char_ids=["naidan"],
+            scene_text="在便利店门口喝热饮",
+            solid_bg=True,
+            force_solid_bg=True,
+            ratio="1:1",
+        )
+        t_force = compile_generation_tasks(req_force, self.presets)[0]
+        self.assertEqual(t_force.reference_strategy, "solid_white_canvas")
+        self.assertEqual(t_force.canvas_color, (255, 255, 255))
+        self.assertEqual(t_force.canvas_size, (1024, 1024))
+        self.assertIn("绝对严禁长出任何手臂", t_force.instruction)
+
+    def test_batch_and_group_multi_character_modes(self) -> None:
+        req_batch = CompileRequest(
+            char_ids=["naiwa", "xiaonaiwa", "naidan"],
+            gen_mode="batch",
+            scene_text="在雪地里堆雪人",
+            style_mode="world",
+            style_id="pastel_mist",
+            ratio="3:4",
+        )
+        batch_tasks = compile_generation_tasks(req_batch, self.presets)
+        self.assertEqual(len(batch_tasks), 3)
+        self.assertEqual([t.label for t in batch_tasks], ["大奶蛙", "小奶蛙", "奶蛋"])
+
+        req_group = CompileRequest(
+            char_ids=["naiwa", "naifen", "naidan"],
+            gen_mode="group",
+            scene_text="三只并排坐在草地上野餐碰杯",
+            style_mode="world",
+            style_id="pastel_mist",
+            ratio="3:4",
+        )
+        group_tasks = compile_generation_tasks(req_group, self.presets)
+        self.assertEqual(len(group_tasks), 1)
+        self.assertEqual(len(group_tasks[0].target_char_ids), 3)
+        self.assertIn("共 3 位角色", group_tasks[0].instruction)
+        self.assertIn("不串色", group_tasks[0].instruction)
+
+    def test_custom_style_mode_isolates_preset_style(self) -> None:
+        req = CompileRequest(
+            char_ids=["naidou"],
+            style_mode="custom",
+            custom_style_text="乐高积木拼搭微距玩具质感",
+            scene_text="摆在阳光木桌上",
+            ratio="4:3",
+        )
+        t = compile_generation_tasks(req, self.presets)[0]
+        self.assertEqual(t.reference_strategy, "custom_single_canvas")
+        self.assertEqual(t.canvas_size, (1184, 896))
+        self.assertEqual(len(t.reference_images), 1)
+        self.assertIn("乐高积木拼搭微距玩具质感", t.instruction)
+
+    def test_prompt_enhancer_expands_short_prompts(self) -> None:
+        enhanced = enhance_scene_prompt("吃火锅")
+        self.assertIn("火锅", enhanced)
+        self.assertGreater(len(enhanced), 20)
+
+
+if __name__ == "__main__":
+    unittest.main()
