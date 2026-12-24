@@ -1,0 +1,96 @@
+---
+name: nawa-collab
+description: Nawa（Naiwa Studio 奶蛙抽象梗图生成开源项目）项目内协作规范 Skill。在维护或扩展 presets/*.json V2 预设、编辑双语 README 与文档、管理 assets/ 展示素材、运行自动化校验或编写 Git 提交信息时使用；严禁把 _local/ 纳入版本跟踪或在公开文档中引用 _local/。
+---
+
+# Naiwa Studio 项目内协作规范（Collaboration Skill）
+
+本 Skill 用于约束人类贡献者与 AI 编程助手在 **Naiwa Studio（`nawa`）** 仓库中的日常开发、V2 预设扩充、文档同步、资产合规与提交前自检工作，确保项目结构干净、合规边界清晰、所有改动可自动验证。
+
+---
+
+## 一、仓库目录职责与绝对红线
+
+```text
+nawa/
+├── presets/            # V2 预设配置（schema_version: 2.0；variants / styles / scenes / params）
+├── app/                # 后端服务、五层编译器、多通道引擎、后期配字、持久化与零构建前端（web/）
+├── start.py            # 一键启动入口（含 .env 加载）
+├── 启动NaiwaStudio.bat # Windows 双击启动脚本
+├── docs/               # 中文优先的技术架构、预设规格与新手上手指南
+├── assets/             # 受 Git 跟踪的 8 角色三视图、12 原创风格板、实拍样图与界面截图
+├── tests/              # 自动化校验套件（仓规边界、编译器、后端安全、浏览器全流程）
+├── .agents/skills/     # 本协作 Skill 所在位置
+└── _local/             # 【绝对隔离区】已被 .gitignore 忽略！存放本机数据、调研与临时脚本
+```
+
+### 四条不可逾越的红线
+
+1. **严守 `_local/` 未跟踪边界**：
+   - 任何调研资料、外部收集的原图、临时脚本、本机运行数据与用户生成作品只能放在 `_local/` 中，绝不允许取消忽略规则或强制 `git add` 其中的文件。
+   - **所有受 Git 跟踪的 `.md` 文件**（包括 `README.md`、`README.en.md`、`CONTRIBUTING.md`、`COMMIT_CONVENTION.md`、`docs/` 下全部文档及本 `SKILL.md`），**严禁包含任何指向 `_local/` 的 Markdown 超链接、图片引用或 HTML `src`/`href`**。
+2. **第三方抓取资产与名称零残留**：
+   - 公开仓库文件、资产文件名、PNG 元数据及 Git 提交历史中，严禁出现任何第三方内容平台名称、抓取原图或未脱敏的旧版参考名称。公开 PNG 入库前须剥离内部生成提示词元数据。
+3. **禁止泄露个人密钥与本机私人路径**：
+   - 真实 API Key 与本机绝对程序路径（如 `NAIWA_QIL_PATH`）仅能写在本地 `.env`（已被 `.gitignore` 忽略），严禁写入 `.env.example`、代码默认值、测试固件或日志输出。
+4. **禁止未经授权自动推送**：
+   - 除用户明确授权外，不擅自执行 `git commit`；任何情况下未经明确指令绝不执行 `git push`。
+
+---
+
+## 二、安全新增 / 修改 V2 `presets/*.json` 流程
+
+所有 V2 预设文件均声明 `"schema_version": "2.0"`，受 `tests/test_repo_hygiene.py` 与 `tests/test_prompt_compiler.py` 严格校验：
+
+1. **角色预设（`presets/variants.json`）**：
+   - 保留 8 位核心角色 ID：`naiwa`、`xiaonaiwa`、`naidan`、`naishu`、`naidou`、`naigou`、`naimao`、`naifen`。
+   - 每项须包含 `id`、`name`、`en_name`、`anatomy`（`biped` / `quadruped` / `armless`）、`sheet_path`、`thumb_path`、`sample_image`、`identity_anchor`、`anatomy_hint`、`default_style`，且全部图片路径须在 `assets/` 下真实存在并通过 Pillow 校验。
+2. **风格预设（`presets/styles.json`）**：
+   - 保留 12 套原创风格与 4 大分类（`photo` / `painting` / `print` / `craft`）。
+   - 每套风格须包含无主体无文字的原创参考板 `board_path`（位于 `assets/styles/`）与非空四槽位 `slots`（`lighting` / `palette` / `texture` / `composition`）。
+3. **场景预设（`presets/scenes.json`）**：
+   - 首项固定为 `id: "free"`；仅当某预设与同风格参考板 3:4 构图天然契合时才标记 `native_embed: true`，避免对自由场景造成背景锁死。
+4. **参数预设（`presets/params.json`）**：
+   - 保留 8 档 64 对齐纯数字比例（`1:1`、`3:4`、`4:3`、`2:3`、`3:2`、`9:16`、`16:9`、`21:9`）、`generation_counts: [1, 2, 4]`、`quality_presets`、`caption_styles` 与 `channels`，确保 `defaults` 中所有 ID 真实有效。
+
+---
+
+## 三、双语 `README` 与 `assets/` 素材同步规则
+
+1. **图片单一来源**：`README.md` 与 `README.en.md` 中嵌入的所有图片，**必须真实存在于仓库 `assets/` 目录中**、未被 `.gitignore` 忽略、已剥离内部提示词元数据，且可通过 Pillow 校验。严禁引用外链图床、Base64 `data:` 或 `_local/` 路径。
+2. **中英同步更新**：凡修改产品功能、启动命令、角色/风格列表或界面截图时，必须同步更新 `README.md` 与 `README.en.md`。
+
+---
+
+## 四、提交信息规范（与 `COMMIT_CONVENTION.md` 严格一致）
+
+本项目所有提交信息强制采用：**英文关键字 + 中文概括 + 中文无序列表**：
+
+```text
+<英文关键字>: <中文概括>
+
+- <中文改动说明 1>
+- <中文改动说明 2>
+- <中文验证结果或风险提示>
+```
+
+- **允许的关键字**：`feat`、`fix`、`docs`、`assets`、`style`、`refactor`、`test`、`chore`。
+- **正文规范**：标题行与正文之间必须空一行；正文必须使用以 `- ` 开头的简体中文无序列表。
+
+---
+
+## 五、标准验证命令（提交/交付前必跑）
+
+每次修改代码、预设、文档或展示素材后，在仓库根目录执行完整自动化验证：
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+单独校验仓规边界、防泄露哈希守卫与忽略规则时可运行：
+
+```bash
+python -m unittest tests/test_repo_hygiene.py -v
+git status --short
+git check-ignore -v _local/ .env
+```
