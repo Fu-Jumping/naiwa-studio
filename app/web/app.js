@@ -2,7 +2,7 @@
   "use strict";
 
   // =========================================================================
-  // Naiwa Studio V2 Production Frontend (Real Backend APIs + Streaming Multi-Gen)
+  // Naiwa Studio V2 Production Frontend (Hardened Real Backend + Streaming UX)
   // =========================================================================
 
   let characters = [];
@@ -34,6 +34,7 @@
     layout: "chat",
     assetTab: "characters",
     styleCatFilter: "all",
+    activeSettingsTab: "general",
     worksScope: "all",
     worksSearch: "",
     worksCharFilter: "all",
@@ -41,6 +42,7 @@
     worksSort: "newest",
     worksBatchMode: false,
     worksSelectedIds: new Set(),
+    deletedWorkIds: new Set(),
     activeDetailWorkId: null,
     detailContextIds: null,
     activeSessionId: null,
@@ -56,8 +58,6 @@
     styleRefName: "",
     scenePresetId: "rainy_store",
     solidBgRequested: false,
-    forceSolidBgOverride: false,
-    forcePresetLightingOverride: false,
     ratio: "3:4",
     channel: "local_qwen",
     speed: "turbo",
@@ -73,11 +73,26 @@
     ccPendingName: "",
     ccPendingTrait: "",
     ccPreviewUrl: "",
-    // Active streaming job state
+    // Streaming generation & queue tracking
     activeJob: null,
+    queuedJobIds: [],
     isSubmitting: false,
     jobStartedAt: 0,
+    lastConflictContext: null,
+    pendingUploadReturnToStudio: false,
   };
+
+  let lastMultiStageSig = "";
+  let pollTimer = null;
+  let pollSeq = 0;
+  let pollAbort = null;
+  let pollFailCount = 0;
+  let wakeLockSentinel = null;
+  let enhanceToken = 0;
+  let ccPreviewSeq = 0;
+  let isSavingCustomChar = false;
+  let isApplyingCaption = false;
+  let isOnboardingRunning = false;
 
   const $ = (sel) => document.querySelector(sel);
   const $$ = (sel) => Array.from(document.querySelectorAll(sel));
@@ -120,16 +135,32 @@
     return data;
   }
 
+  async function acquireWakeLockIfEnabled() {
+    if (serverSettings.prevent_sleep === false || !navigator.wakeLock?.request) return;
+    try {
+      if (!wakeLockSentinel) {
+        wakeLockSentinel = await navigator.wakeLock.request("screen");
+        wakeLockSentinel.addEventListener("release", () => { wakeLockSentinel = null; });
+      }
+    } catch (_) {}
+  }
+
+  async function releaseWakeLock() {
+    if (!wakeLockSentinel) return;
+    try { await wakeLockSentinel.release(); } catch (_) {}
+    wakeLockSentinel = null;
+  }
+
   function getChar(id) {
-    return characters.find((c) => c.id === id) || characters[0];
+    return characters.find((c) => c.id === id) || characters[0] || { id: "naiwa", name: "大奶蛙", thumb_path: "assets/characters/naiwa/front.png", sheet_path: "assets/characters/naiwa/sheet.png" };
   }
 
   function getWorld(id) {
-    return styleWorlds.find((w) => w.id === id) || styleWorlds[0];
+    return styleWorlds.find((w) => w.id === id) || styleWorlds[0] || { id: "amber_noir_film", name: "琥珀夜胶片", board_path: "assets/styles/amber_noir_film.jpg" };
   }
 
   function getActiveSession() {
-    return sessions.find((s) => s.id === state.activeSessionId) || sessions[0];
+    return sessions.find((s) => s.id === state.activeSessionId) || sessions[0] || null;
   }
 
   function getActiveRun() {
@@ -142,7 +173,7 @@
 
   function getSelectedChars() {
     const found = state.selectedCharIds.map((id) => characters.find((c) => c.id === id)).filter(Boolean);
-    return found.length ? found : [characters[0]];
+    return found.length ? found : (characters[0] ? [characters[0]] : []);
   }
 
   function isBatchOutputActive() {
@@ -157,14 +188,62 @@
     return safeAssetUrl(item?.captionedImage || item?.image || "assets/showcase/rainy_store_naiwa.png");
   }
 
+  /** Merge server sessions while preserving each session's currently viewed run ID in memory. */
+  function mergeSessionsFromServer(freshSessions, focusSessionId = null, focusRunId = null) {
+    const prevRunIds = new Map();
+    sessions.forEach((s) => {
+      const r = (s.runs || [])[s.activeRunIndex || 0];
+      if (r?.id) prevRunIds.set(s.id, r.id);
+    });
+
+    sessions = (freshSessions || []).map((s) => {
+      const runs = s.runs || [];
+      let desiredRunId = (s.id === focusSessionId && focusRunId) ? focusRunId : prevRunIds.get(s.id);
+      if (desiredRunId) {
+        const foundIdx = runs.findIndex((r) => r.id === desiredRunId);
+        if (foundIdx >= 0) {
+          s.activeRunIndex = foundIdx;
+        } else {
+          s.activeRunIndex = Math.max(0, Math.min(s.activeRunIndex || 0, Math.max(0, runs.length - 1)));
+        }
+      } else {
+        s.activeRunIndex = Math.max(0, Math.min(s.activeRunIndex || 0, Math.max(0, runs.length - 1)));
+      }
+      return s;
+    });
+
+    // Prune stale selected work IDs against existing works
+    const existingIds = new Set(getAllWorks().map((w) => w.id));
+    for (const wid of [...state.worksSelectedIds]) {
+      if (!existingIds.has(wid)) state.worksSelectedIds.delete(wid);
+    }
+  }
+
+  function switchRunInActiveSession(newIdx) {
+    const sess = getActiveSession();
+    if (!sess || !sess.runs?.length) return;
+    const clamped = Math.max(0, Math.min(newIdx, sess.runs.length - 1));
+    sess.activeRunIndex = clamped;
+    state.multiStageView = "grid";
+    state.multiFocusIndex = 0;
+    lastMultiStageSig = "";
+    syncStudioUI();
+  }
+
   function setGenMode(mode) {
     state.genMode = mode;
     if (mode === "single") {
-      state.selectedCharIds = [state.selectedCharIds[0] || characters[0].id];
-    } else if (state.selectedCharIds.length < 2) {
-      const second = characters.find((c) => !state.selectedCharIds.includes(c.id));
-      if (second) state.selectedCharIds = [...state.selectedCharIds, second.id];
-      showToast(mode === "batch" ? "已进入套图模式，点选更多角色可一次生成整套" : "已进入多人同框模式，点选角色共同入镜");
+      state.selectedCharIds = [state.selectedCharIds[0] || getChar("naiwa").id];
+    } else {
+      if (mode === "group" && state.selectedCharIds.length > 4) {
+        state.selectedCharIds = state.selectedCharIds.slice(0, 4);
+        showToast("多人同框最多支持 4 位角色，已保留前 4 位");
+      }
+      if (state.selectedCharIds.length < 2) {
+        const second = characters.find((c) => !state.selectedCharIds.includes(c.id));
+        if (second) state.selectedCharIds = [...state.selectedCharIds, second.id];
+        showToast(mode === "batch" ? "已进入套图模式，点选更多角色可一次生成整套" : "已进入多人同框模式（最多 4 位角色共同入镜）");
+      }
     }
     renderCharacterSelectors();
     syncStudioUI();
@@ -175,24 +254,31 @@
     sessions.forEach((sess) => {
       (sess.runs || []).forEach((run, rIdx) => {
         const items = run.items || [];
-        const runKind = run.kind || (items.length > 1 ? "batch" : "single");
+        const rawKind = run.kind || (items.length > 1 ? "batch" : "single");
         const isBatch = items.length > 1;
+        const effectiveKind = isBatch ? rawKind : "single";
         items.forEach((item) => {
           const ids = Array.isArray(item.charIds) && item.charIds.length ? item.charIds : [item.charId];
           const charName = ids.map((id) => getChar(id).name).join(" + ");
           const world = getWorld(sess.worldId);
+          const worldName =
+            sess.styleMode === "world"
+              ? world.name
+              : sess.styleMode === "custom"
+                ? (sess.customStyleText ? `自定义：${sess.customStyleText.slice(0, 12)}` : "自定义风格")
+                : "风格参考图";
           list.push({
             id: item.id,
             item,
             run,
             runIdx: rIdx,
             sess,
-            runKind,
+            runKind: effectiveKind,
             isBatch,
-            batchLabel: runKind === "batch" ? "套图" : runKind === "multi" ? "多张" : "",
+            batchLabel: effectiveKind === "batch" ? "套图" : effectiveKind === "multi" ? "多张" : "",
             batchCount: items.length,
             charName,
-            worldName: sess.styleMode === "world" ? world.name : sess.styleMode === "custom" ? "自定义风格" : "风格参考图",
+            worldName,
             createdAt: run.createdAt || 0,
           });
         });
@@ -206,12 +292,39 @@
   }
 
   // =========================================================================
-  // Toast & Dialog Helpers
+  // Toast (Top-Layer Nested-Dialog Stack Safe!) & Dialog Helpers
   // =========================================================================
   let toastTimer = null;
+  const openDialogStack = [];
+
+  function getTopmostOpenDialog() {
+    for (let i = openDialogStack.length - 1; i >= 0; i--) {
+      if (openDialogStack[i]?.open) return openDialogStack[i];
+      openDialogStack.splice(i, 1);
+    }
+    const fallback = $$("dialog.app-dialog[open]");
+    return fallback.length ? fallback[fallback.length - 1] : null;
+  }
+
+  function openDialogModal(dialog) {
+    if (!dialog || dialog.open) return;
+    const idx = openDialogStack.indexOf(dialog);
+    if (idx >= 0) openDialogStack.splice(idx, 1);
+    openDialogStack.push(dialog);
+    dialog.showModal();
+    restoreToastHost();
+  }
+
   function showToast(msg, actionLabel, onAction) {
     const toast = $("#app-toast");
     if (!toast) return;
+    // Reparent toast inside ACTUAL topmost open modal <dialog> (open-order stack, not DOM order!)
+    const topDlg = getTopmostOpenDialog();
+    const host = topDlg || $("#toast-region");
+    if (host && toast.parentElement !== host) {
+      host.appendChild(toast);
+    }
+
     $("#toast-message").textContent = msg;
     const actBtn = $("#toast-action-btn");
     if (actionLabel && onAction) {
@@ -234,7 +347,21 @@
     clearTimeout(toastTimer);
     toastTimer = setTimeout(() => {
       if (!toast.contains(document.activeElement)) toast.hidePopover?.();
-    }, 4200);
+    }, 4400);
+  }
+
+  function restoreToastHost() {
+    const toast = $("#app-toast");
+    const region = $("#toast-region");
+    if (!toast || !region) return;
+    const host = getTopmostOpenDialog() || region;
+    if (toast.parentElement !== host) {
+      const wasOpen = toast.matches(":popover-open");
+      host.appendChild(toast);
+      if (wasOpen) {
+        try { toast.showPopover?.(); } catch (_) {}
+      }
+    }
   }
 
   let supportsDisplayTransition;
@@ -255,6 +382,7 @@
     if (!dialog || !dialog.open) return Promise.resolve();
     if (matchMedia("(prefers-reduced-motion: reduce)").matches || !canTransitionDisplay()) {
       dialog.close();
+      restoreToastHost();
       return Promise.resolve();
     }
     return new Promise((resolve) => {
@@ -264,6 +392,7 @@
         done = true;
         dialog.removeEventListener("transitionend", onEnd);
         clearTimeout(fallback);
+        restoreToastHost();
         resolve();
       };
       const onEnd = (e) => { if (e.target === dialog) finish(); };
@@ -275,6 +404,11 @@
 
   function setupDialogsAndPopovers() {
     $$("dialog.app-dialog").forEach((dialog) => {
+      dialog.addEventListener("close", () => {
+        const idx = openDialogStack.indexOf(dialog);
+        if (idx >= 0) openDialogStack.splice(idx, 1);
+        restoreToastHost();
+      });
       if ("closedBy" in dialog) return;
       dialog.addEventListener("click", (e) => {
         if (e.target === dialog) closeDialogSmooth(dialog);
@@ -289,24 +423,28 @@
       });
     });
 
-    $("#toast-close-btn")?.addEventListener("click", () => $("#app-toast")?.hidePopover?.());
-
     const supportsAnchor = CSS.supports("position-area", "block-start");
-    $$("[popovertarget]").forEach((trigger) => {
+    $$("[popovertarget]:not([popovertargetaction='hide'])").forEach((trigger) => {
       const pop = document.getElementById(trigger.getAttribute("popovertarget"));
-      if (!pop) return;
-      if (supportsAnchor) {
+      if (!pop || !pop.classList.contains("anchored-popover")) return;
+      if (supportsAnchor && trigger.id) {
         const anchorName = `--anchor-${trigger.id}`;
         trigger.style.anchorName = anchorName;
         pop.style.positionAnchor = anchorName;
       } else {
-        pop.addEventListener("beforetoggle", (e) => {
+        pop.addEventListener("toggle", (e) => {
           if (e.newState !== "open") return;
           const r = trigger.getBoundingClientRect();
-          const w = Math.min(350, window.innerWidth - 24);
+          const pw = pop.offsetWidth || Math.min(350, window.innerWidth - 24);
+          const ph = pop.offsetHeight || 240;
+          const left = Math.max(12, Math.min(r.left, window.innerWidth - pw - 12));
+          const preferAbove = !pop.classList.contains("wb-popover");
+          let top = preferAbove ? r.top - ph - 8 : r.bottom + 8;
+          if (top < 52) top = Math.min(window.innerHeight - ph - 12, r.bottom + 8);
+          if (top + ph > window.innerHeight - 12) top = Math.max(52, r.top - ph - 8);
           pop.style.position = "fixed";
-          pop.style.left = `${Math.max(12, Math.min(r.left, window.innerWidth - w - 12))}px`;
-          pop.style.top = `${Math.max(54, r.top - 300)}px`;
+          pop.style.left = `${Math.round(left)}px`;
+          pop.style.top = `${Math.round(top)}px`;
         });
       }
     });
@@ -314,7 +452,6 @@
 
   function applyCaptionOverlay(el, item) {
     if (!el) return;
-    // If real server-rendered captionedImage is already shown in the <img>, hide CSS overlay to avoid double text!
     if (item && item.captionedImage && el.dataset.skipIfRendered === "true") {
       el.hidden = true;
       el.textContent = "";
@@ -332,15 +469,89 @@
     el.textContent = text;
   }
 
+  function renderConflictBanner() {
+    const banner = $("#studio-conflict-banner");
+    const list = $("#studio-conflict-list");
+    const ctx = state.lastConflictContext;
+    const sess = getActiveSession();
+    if (!ctx || !ctx.conflicts?.length || (sess && ctx.sessionId && ctx.sessionId !== sess.id)) {
+      banner.hidden = true;
+      list.textContent = "";
+      return;
+    }
+    banner.hidden = false;
+    list.textContent = "";
+    ctx.conflicts.forEach((c) => {
+      const row = document.createElement("div");
+      row.className = "conflict-banner-item";
+      const msgSpan = document.createElement("span");
+      msgSpan.textContent = c.message;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "mini-action-btn";
+      btn.textContent = c.override_label || "按原设置重画";
+      btn.addEventListener("click", async () => {
+        const prevCtx = state.lastConflictContext;
+        const overridePayload = { ...ctx.payload, replaceActive: true };
+        if (c.override_key === "force_solid_bg") overridePayload.forceSolidBg = true;
+        if (c.override_key === "force_preset_lighting") overridePayload.forcePresetLighting = true;
+        state.lastConflictContext = null;
+        renderConflictBanner();
+        const ok = await runRealGeneration(overridePayload);
+        if (!ok && !state.lastConflictContext) {
+          state.lastConflictContext = prevCtx;
+          renderConflictBanner();
+        }
+      });
+      row.appendChild(msgSpan);
+      row.appendChild(btn);
+      list.appendChild(row);
+    });
+  }
+
   // =========================================================================
   // Settings & Environment Sync
   // =========================================================================
-  function persistSettingPatch(patch) {
+  async function persistSettingPatch(patch, onRollback = null) {
+    const prev = { ...serverSettings };
     Object.assign(serverSettings, patch);
-    apiJson("/api/settings", { method: "PUT", body: JSON.stringify(patch) }).catch(() => {});
+    try {
+      const updated = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify(patch) });
+      serverSettings = updated;
+      return true;
+    } catch (err) {
+      serverSettings = prev;
+      if (onRollback) onRollback(prev);
+      showToast(`保存设置失败：${err.message}`);
+      return false;
+    }
   }
 
-  function syncEnvironmentUI() {
+  function hydrateEngineInputsFromSettings() {
+    const cloudUrl = $("#cloud-url-input");
+    const cloudModel = $("#cloud-model-input");
+    const cloudKey = $("#cloud-key-input");
+    const qilInput = $("#local-qil-path-input");
+    const clearKeyBtn = $("#clear-cloud-key-btn");
+    if (cloudUrl) cloudUrl.value = serverSettings.cloud_api_base || "";
+    if (cloudModel) cloudModel.value = serverSettings.cloud_model || "gpt-image-1";
+    if (cloudKey) {
+      cloudKey.value = "";
+      cloudKey.placeholder = serverSettings.cloud_api_key_set
+        ? `已配置密钥（${serverSettings.cloud_api_key_masked}），留空则保持不变`
+        : "请输入 API Key（未配置）";
+    }
+    if (clearKeyBtn) clearKeyBtn.hidden = !serverSettings.cloud_api_key_set;
+    if (qilInput) {
+      // Only show user-saved explicit path in value; show auto-detected path in placeholder!
+      qilInput.value = serverSettings.saved_local_qil_path || "";
+      qilInput.placeholder = environment?.qil_path
+        ? `自动检测到：${environment.qil_path}（留空即自动使用）`
+        : "例如：D:\\qwen-image-local\\qil.exe（留空自动查找）";
+    }
+  }
+
+  function syncEnvironmentUI(hydrateInputs = false) {
     if (!environment) return;
     const gpu = environment.gpu || {};
     const disk = environment.disk || {};
@@ -357,17 +568,13 @@
       : environment.cloud_configured
         ? "已配置云端多图参考接口"
         : "未安装本地引擎（可先体验演示模式）";
-
-    const cloudUrl = $("#cloud-url-input");
-    const cloudModel = $("#cloud-model-input");
-    const cloudKey = $("#cloud-key-input");
-    const qilInput = $("#local-qil-path-input");
-    if (cloudUrl && !cloudUrl.value) cloudUrl.value = serverSettings.cloud_api_base || "";
-    if (cloudModel && !cloudModel.value) cloudModel.value = serverSettings.cloud_model || "gpt-image-1";
-    if (cloudKey && serverSettings.cloud_api_key_set && !cloudKey.value) {
-      cloudKey.placeholder = `已配置密钥（${serverSettings.cloud_api_key_masked}），留空则保持不变`;
+    const onboardBadge = $("#onboard-local-badge");
+    if (onboardBadge) {
+      onboardBadge.textContent = environment.local_ready ? "可直接使用" : "未检测到引擎";
+      onboardBadge.classList.toggle("ok", !!environment.local_ready);
     }
-    if (qilInput && !qilInput.value) qilInput.value = serverSettings.local_qil_path || environment.qil_path || "";
+
+    if (hydrateInputs) hydrateEngineInputsFromSettings();
   }
 
   function syncChannelUI() {
@@ -380,13 +587,122 @@
     $$("[data-engine-choice]").forEach((c) => c.classList.toggle("active", c.dataset.engineChoice === state.channel));
   }
 
+  function syncStyleRefPreviews() {
+    const hasRef = Boolean(state.styleRefUrl);
+    const popImg = $("#style-ref-preview");
+    const popPh = $("#style-ref-placeholder");
+    if (popImg && popPh) {
+      if (hasRef) {
+        popImg.src = safeAssetUrl(state.styleRefUrl);
+        popImg.hidden = false;
+        popPh.textContent = state.styleRefName || "已选风格参考图";
+      } else {
+        popImg.hidden = true;
+        popImg.removeAttribute("src");
+        popPh.textContent = "点击选择本地风格参考图";
+      }
+    }
+    const wbWrap = $("#wb-style-ref-preview-wrap");
+    const wbImg = $("#wb-style-ref-preview");
+    const wbName = $("#wb-style-ref-name");
+    if (wbWrap && wbImg && wbName) {
+      if (hasRef) {
+        wbImg.src = safeAssetUrl(state.styleRefUrl);
+        wbName.textContent = state.styleRefName || "已选风格参考图";
+        wbWrap.hidden = false;
+      } else {
+        wbWrap.hidden = true;
+      }
+    }
+  }
+
+  function syncStyleModeControls() {
+    const world = getWorld(state.worldId);
+    const styleThumb = $("#chip-style-thumb");
+    const styleLabel = $("#chip-style-label");
+    if (state.styleMode === "world") {
+      styleThumb.src = world.board_path;
+      styleThumb.hidden = false;
+      styleLabel.textContent = world.name;
+      $("#custom-style-inline").hidden = true;
+    } else if (state.styleMode === "custom") {
+      styleThumb.hidden = true;
+      styleLabel.textContent = state.customStyleText ? state.customStyleText.slice(0, 8) : "自定义风格";
+      $("#custom-style-inline").hidden = false;
+    } else {
+      if (state.styleRefUrl) {
+        styleThumb.src = safeAssetUrl(state.styleRefUrl);
+        styleThumb.hidden = false;
+        styleLabel.textContent = state.styleRefName ? state.styleRefName.slice(0, 8) : "风格参考图";
+      } else {
+        styleThumb.hidden = true;
+        styleLabel.textContent = "未选参考图";
+      }
+      $("#custom-style-inline").hidden = true;
+    }
+
+    // Sync BOTH Workbench style tabs AND Chat style popover tabs + ARIA!
+    $$("[data-wb-style-mode]").forEach((b) => {
+      const active = b.dataset.wbStyleMode === state.styleMode;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-selected", String(active));
+    });
+    $("#wb-style-world-box").hidden = state.styleMode !== "world";
+    $("#wb-style-custom-box").hidden = state.styleMode !== "custom";
+    $("#wb-style-ref-box").hidden = state.styleMode !== "ref";
+
+    $$(".mode-tab[data-style-mode]").forEach((tab) => {
+      const active = tab.dataset.styleMode === state.styleMode;
+      tab.classList.toggle("active", active);
+      tab.setAttribute("aria-selected", String(active));
+    });
+    $$(".style-tab-pane").forEach((pane) => {
+      pane.hidden = pane.id !== `style-pane-${state.styleMode}`;
+    });
+
+    // Sync world active highlights in both Chat popover and Workbench grid
+    $$("#popover-world-list .pop-world-btn, #wb-world-grid .wb-world-btn").forEach((btn) => {
+      btn.classList.toggle("active", state.styleMode === "world" && btn.dataset.worldId === state.worldId);
+    });
+
+    syncStyleRefPreviews();
+  }
+
   // =========================================================================
   // Core UI Synchronization (Single + Streaming Multi-Image Stage!)
   // =========================================================================
+  function updateLiveProgressOnly(job) {
+    const run = getActiveRun();
+    if (!job || job.status === "completed" || job.status === "failed" || job.status === "cancelled") return;
+    const isRunningThisRun = !job.rerollWorkId && job.runId === run.id;
+    const isRerollingInRun = !!job.rerollWorkId && (run.items || []).some((it) => it.id === job.rerollWorkId);
+    if (!isRunningThisRun && !isRerollingInRun) return;
+
+    const plannedTotal = isRunningThisRun ? job.totalCount : run.items.length;
+    const isMultiStage = plannedTotal > 1 || run.items.length > 1;
+    if (isMultiStage) {
+      const banner = $("#multi-streaming-banner");
+      banner.hidden = false;
+      $("#multi-streaming-text").textContent = `${job.stageText || "正在生成…"}${formatElapsed(state.jobStartedAt)}`;
+      const overallPct = Math.min(
+        98,
+        Math.round(
+          ((job.completedCount + job.stepCurrent / Math.max(1, job.stepTotal)) / Math.max(1, job.totalCount)) * 100
+        )
+      );
+      $("#multi-streaming-fill").style.inlineSize = `${Math.max(5, overallPct)}%`;
+    } else {
+      const singleOverlay = $("#gen-progress-overlay");
+      singleOverlay.hidden = false;
+      const pct = job.stepTotal > 0 ? Math.max(8, Math.round((job.stepCurrent / job.stepTotal) * 100)) : 12;
+      $("#progress-step").textContent = `${job.stageText || "正在生成…"}${formatElapsed(state.jobStartedAt)}`;
+      $("#progress-bar-fill").style.inlineSize = `${pct}%`;
+    }
+  }
+
   function syncStudioUI() {
     if (!characters.length || !styleWorlds.length) return;
     const chars = getSelectedChars();
-    const world = getWorld(state.worldId);
     const run = getActiveRun();
     const activeJob = state.activeJob;
     const isJobActive = !!(
@@ -396,7 +712,9 @@
       activeJob.status !== "cancelled"
     );
     const isRunningThisRun = isJobActive && !activeJob.rerollWorkId && activeJob.runId === run.id;
-    const isRerollingInRun = isJobActive && !!activeJob.rerollWorkId && run.items.some((it) => it.id === activeJob.rerollWorkId);
+    const isRerollingInRun = isJobActive && !!activeJob.rerollWorkId && (run.items || []).some((it) => it.id === activeJob.rerollWorkId);
+
+    renderConflictBanner();
 
     const plannedTotal = isRunningThisRun ? activeJob.totalCount : run.items.length;
     const isMultiStage = plannedTotal > 1 || run.items.length > 1;
@@ -407,16 +725,39 @@
     if (isMultiStage) {
       renderMultiStage(run, isRunningThisRun || isRerollingInRun ? activeJob : null);
     } else {
+      lastMultiStageSig = "";
       const item = run.items[0];
+      const stageImg = $("#stage-image");
+      const starBtn = $("#star-run-btn");
+      const capBtn = $("#open-post-caption-btn");
+      const dlBtn = $("#download-stage-btn");
       if (item) {
         const displayUrl = getWorkDisplayUrl(item);
-        $("#stage-image").src = displayUrl;
-        $("#download-stage-btn").href = displayUrl;
-        $("#star-run-btn").classList.toggle("starred", !!item.starred);
+        $("#artwork-frame").classList.remove("is-empty-stage");
+        stageImg.src = displayUrl;
+        stageImg.hidden = false;
+        dlBtn.href = displayUrl;
+        dlBtn.classList.remove("disabled");
+        dlBtn.removeAttribute("aria-disabled");
+        starBtn.disabled = false;
+        capBtn.disabled = false;
+        starBtn.classList.toggle("starred", !!item.starred);
         applyCaptionOverlay($("#caption-overlay"), item);
+      } else {
+        $("#artwork-frame").classList.add("is-empty-stage");
+        stageImg.removeAttribute("src");
+        stageImg.hidden = true;
+        $("#caption-overlay").hidden = true;
+        starBtn.disabled = true;
+        starBtn.classList.remove("starred");
+        capBtn.disabled = true;
+        dlBtn.removeAttribute("href");
+        dlBtn.classList.add("disabled");
+        dlBtn.setAttribute("aria-disabled", "true");
       }
+
       const singleOverlay = $("#gen-progress-overlay");
-      if (isRunningThisRun || (activeJob && activeJob.rerollWorkId && run.items[0]?.id === activeJob.rerollWorkId)) {
+      if (isRunningThisRun || isRerollingInRun) {
         singleOverlay.hidden = false;
         const pct = activeJob.stepTotal > 0 ? Math.max(8, Math.round((activeJob.stepCurrent / activeJob.stepTotal) * 100)) : 12;
         $("#progress-step").textContent = `${activeJob.stageText || "正在生成…"}${formatElapsed(state.jobStartedAt)}`;
@@ -442,13 +783,12 @@
     const isBatchTarget = isBatchOutputActive();
     const isGroupTarget = isGroupOutputActive();
     if (state.genMode === "single" || chars.length === 1) {
-      $("#chip-char-label").textContent = chars[0].name;
+      $("#chip-char-label").textContent = chars[0]?.name || "大奶蛙";
     } else {
       $("#chip-char-label").textContent =
         chars.length === 2 ? `${chars[0].name} + ${chars[1].name}` : `${chars[0].name} 等 ${chars.length} 位`;
     }
 
-    // Dynamic Generate Button Label
     const totalOut = isBatchTarget ? chars.length * state.genCount : state.genCount;
     let genText = "生成";
     if (isBatchTarget) genText = `生成套图 · ${totalOut} 张`;
@@ -457,7 +797,6 @@
     $("#chat-gen-label").textContent = genText;
     $("#wb-gen-label").textContent = genText;
 
-    // Sync count selector (1 / 2 / 4)
     $("#chat-count-label").textContent = isBatchTarget ? `每人 ${state.genCount} 张` : `${state.genCount} 张`;
     $("#wb-count-title").textContent = isBatchTarget ? "每角色张数" : "生成张数";
     $("#count-popover-title").textContent = isBatchTarget ? "每个角色生成张数" : "单次生成张数";
@@ -467,42 +806,27 @@
     $("#wb-char-title").textContent = state.genMode === "single" ? "参考角色" : `参考角色（已选 ${chars.length} 位）`;
     $("#char-popover-title").textContent = state.genMode === "single" ? "选择角色" : `选择角色（已选 ${chars.length} 位）`;
 
-    // Style attachment chip
-    const styleThumb = $("#chip-style-thumb");
-    const styleLabel = $("#chip-style-label");
-    if (state.styleMode === "world") {
-      styleThumb.src = world.board_path;
-      styleThumb.hidden = false;
-      styleLabel.textContent = world.name;
-      $("#custom-style-inline").hidden = true;
-    } else if (state.styleMode === "custom") {
-      styleThumb.hidden = true;
-      styleLabel.textContent = state.customStyleText ? state.customStyleText.slice(0, 8) : "自定义风格";
-      $("#custom-style-inline").hidden = false;
-    } else {
-      styleThumb.src = state.styleRefUrl || "assets/styles/azure_horizon.jpg";
-      styleThumb.hidden = false;
-      styleLabel.textContent = "风格参考图";
-      $("#custom-style-inline").hidden = true;
-    }
+    syncStyleModeControls();
 
     const preset = scenePresets.find((p) => p.id === state.scenePresetId) || scenePresets[0];
-    $("#chip-scene-preset-label").textContent = preset.id === "free" ? "场景预设" : preset.label;
-    $("#wb-scene-preset-label").textContent = preset.label;
-    if (preset.thumb) {
-      $("#chip-scene-thumb").src = preset.thumb;
-      $("#chip-scene-thumb").hidden = false;
-      $("#chip-scene-icon").hidden = true;
-      $("#wb-preset-thumb").src = preset.thumb;
-      $("#wb-preset-thumb").hidden = false;
-      $("#wb-preset-icon").hidden = true;
-    } else {
-      $("#chip-scene-thumb").hidden = true;
-      $("#chip-scene-icon").hidden = false;
-      $("#wb-preset-thumb").hidden = true;
-      $("#wb-preset-icon").hidden = false;
+    if (preset) {
+      $("#chip-scene-preset-label").textContent = preset.id === "free" ? "场景预设" : preset.label;
+      $("#wb-scene-preset-label").textContent = preset.label;
+      if (preset.thumb) {
+        $("#chip-scene-thumb").src = preset.thumb;
+        $("#chip-scene-thumb").hidden = false;
+        $("#chip-scene-icon").hidden = true;
+        $("#wb-preset-thumb").src = preset.thumb;
+        $("#wb-preset-thumb").hidden = false;
+        $("#wb-preset-icon").hidden = true;
+      } else {
+        $("#chip-scene-thumb").hidden = true;
+        $("#chip-scene-icon").hidden = false;
+        $("#wb-preset-thumb").hidden = true;
+        $("#wb-preset-icon").hidden = false;
+      }
+      $$("[data-preset-id]").forEach((o) => o.classList.toggle("active", o.dataset.presetId === preset.id));
     }
-    $$("[data-preset-id]").forEach((o) => o.classList.toggle("active", o.dataset.presetId === preset.id));
 
     $("#solid-bg-switch").checked = state.solidBgRequested;
     $("#wb-solid-bg-switch").checked = state.solidBgRequested;
@@ -513,36 +837,37 @@
     if ($("#wb-scene-input").value !== $("#scene-input").value) {
       $("#wb-scene-input").value = $("#scene-input").value;
     }
-    $$("[data-wb-style-mode]").forEach((b) => b.classList.toggle("active", b.dataset.wbStyleMode === state.styleMode));
-    $("#wb-style-world-box").hidden = state.styleMode !== "world";
-    $("#wb-style-custom-box").hidden = state.styleMode !== "custom";
-    $("#wb-style-ref-box").hidden = state.styleMode !== "ref";
     $$("[data-speed]").forEach((b) => b.classList.toggle("active", b.dataset.speed === state.speed));
 
     syncChannelUI();
     renderVersionRail();
-    renderWorksView();
+    if (state.view === "works") renderWorksView();
   }
 
   function renderMultiStage(run, runningJob) {
     const items = run.items || [];
-    const totalSlots = runningJob ? Math.max(runningJob.totalCount, items.length) : items.length;
+    const isRerollJob = Boolean(runningJob?.rerollWorkId);
+    const totalSlots = runningJob && !isRerollJob ? Math.max(runningJob.totalCount, items.length) : items.length;
     const isBatchSet = run.kind === "batch";
 
-    $("#multi-stage-meta").textContent = runningJob
-      ? `正在逐张生成（已完成 ${items.length} / ${totalSlots} 张）`
-      : isBatchSet
+    if (isRerollJob) {
+      const rIdx = items.findIndex((it) => it.id === runningJob.rerollWorkId);
+      $("#multi-stage-meta").textContent = `正在单张重抽 #${rIdx >= 0 ? rIdx + 1 : 1}…`;
+    } else if (runningJob) {
+      $("#multi-stage-meta").textContent = `正在逐张生成（已完成 ${items.length} / ${totalSlots} 张）`;
+    } else {
+      $("#multi-stage-meta").textContent = isBatchSet
         ? `套图 · 共 ${items.length} 张`
         : `本次生成 ${items.length} 张 · 方案对比`;
+    }
+
     $("#batch-download-label").textContent = `打包保存 · ${items.length} 张`;
     $("#batch-download-all-btn").disabled = items.length === 0;
     $("#batch-star-all-btn").disabled = items.length === 0;
     const allStarred = items.length > 0 && items.every((it) => it.starred);
     $("#batch-star-all-btn").classList.toggle("starred", allStarred);
 
-    // Streaming Banner (non-blocking — completed cards are ALREADY clickable & viewable!)
     const banner = $("#multi-streaming-banner");
-    $("#batch-progress-overlay").hidden = true;
     if (runningJob) {
       banner.hidden = false;
       $("#multi-streaming-text").textContent = `${runningJob.stageText || "正在生成…"}${formatElapsed(state.jobStartedAt)}`;
@@ -561,13 +886,28 @@
 
     if (state.multiFocusIndex >= Math.max(1, items.length)) state.multiFocusIndex = 0;
 
-    // Force grid view while zero items have arrived yet
+    // Disable Focus View button while zero items have landed yet
+    const focusBtn = $("#multi-view-seg [data-multi-view='focus']");
+    if (focusBtn) focusBtn.disabled = items.length === 0;
+
     const isFocus = state.multiStageView === "focus" && items.length > 0;
     $$("#multi-view-seg .mini-seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.multiView === (isFocus ? "focus" : "grid")));
     $("#batch-stage-grid").hidden = isFocus;
     $("#multi-focus-stage").hidden = !isFocus;
 
-    // Mode A: Adaptive Grid (2-col pair / 2x2 quad / 3-col set) + Streaming Pending Shimmer Slots
+    // Only rebuild grid/filmstrip DOM when structural state changes (prevents 350ms polling from swallowing clicks!)
+    const sig = JSON.stringify({
+      runId: run.id,
+      totalSlots,
+      isFocus,
+      focusIdx: state.multiFocusIndex,
+      rerollId: runningJob?.rerollWorkId || "",
+      running: Boolean(runningJob),
+      items: items.map((it) => [it.id, getWorkDisplayUrl(it), !!it.starred, it.label || "", it.captionStyle || "", it.captionText || ""]),
+    });
+    if (sig === lastMultiStageSig) return;
+    lastMultiStageSig = sig;
+
     const grid = $("#batch-stage-grid");
     grid.dataset.count = totalSlots === 2 ? "2" : totalSlots === 4 ? "4" : "many";
     grid.textContent = "";
@@ -596,10 +936,11 @@
       const ch = getChar(item.charId);
       const cardTitle = item.label || (isBatchSet ? ch.name : `方案 #${idx + 1}`);
       const dispUrl = getWorkDisplayUrl(item);
+      const isRerollingThis = Boolean(runningJob?.rerollWorkId && runningJob.rerollWorkId === item.id);
       const card = document.createElement("article");
       card.className = `batch-item-card${idx === state.multiFocusIndex ? " focused" : ""}`;
       card.innerHTML = `
-        <div class="batch-item-media" data-focus-pick="${idx}">
+        <div class="batch-item-media${isRerollingThis ? " batch-card-rerolling" : ""}" data-focus-pick="${idx}" role="button" tabindex="0" aria-label="聚焦查看 ${escHtml(cardTitle)}">
           <img src="${escHtml(dispUrl)}" alt="${escHtml(cardTitle)}" loading="lazy" />
           <div class="caption-overlay" data-batch-cap="${escHtml(item.id)}" data-skip-if-rendered="true" hidden></div>
           <span class="batch-index-pill">#${idx + 1}</span>
@@ -608,15 +949,15 @@
           </button>
         </div>
         <div class="batch-item-foot">
-          <span>${escHtml(cardTitle)}</span>
+          <span title="${escHtml(cardTitle)}">${escHtml(cardTitle)}</span>
           <div class="batch-item-actions">
             <button type="button" class="icon-btn icon-btn-sm${item.starred ? " starred" : ""}" data-star-item="${escHtml(item.id)}" title="收藏" aria-label="收藏 ${escHtml(cardTitle)}">
               <i class="ph ph-star" aria-hidden="true"></i>
             </button>
-            <button type="button" class="icon-btn icon-btn-sm" data-caption-item="${escHtml(item.id)}" title="后期配字" aria-label="配字 ${escHtml(cardTitle)}">
+            <button type="button" class="icon-btn icon-btn-sm" data-caption-item="${escHtml(item.id)}" title="后期配字" aria-label="配字 ${escHtml(cardTitle)}" ${isRerollingThis ? "disabled" : ""}>
               <i class="ph ph-text-t" aria-hidden="true"></i>
             </button>
-            <button type="button" class="icon-btn icon-btn-sm" data-reroll-item="${escHtml(item.id)}" title="单张重抽" aria-label="重抽 ${escHtml(cardTitle)}">
+            <button type="button" class="icon-btn icon-btn-sm" data-reroll-item="${escHtml(item.id)}" title="单张重抽" aria-label="重抽 ${escHtml(cardTitle)}" ${isRerollingThis ? "disabled" : ""}>
               <i class="ph ph-arrows-clockwise" aria-hidden="true"></i>
             </button>
             <a class="icon-btn icon-btn-sm" href="${escHtml(dispUrl)}" download="naiwa-${escHtml(item.id)}.png" title="保存此张" aria-label="保存 ${escHtml(cardTitle)}">
@@ -629,12 +970,22 @@
       applyCaptionOverlay(card.querySelector(".caption-overlay"), item);
     }
 
+    const pickFocusCard = (idx) => {
+      state.multiFocusIndex = idx;
+      state.multiStageView = "focus";
+      renderMultiStage(run, runningJob);
+    };
     $$("#batch-stage-grid [data-focus-pick]").forEach((el) => {
       el.addEventListener("click", (e) => {
         if (e.target.closest("[data-open-detail]")) return;
-        state.multiFocusIndex = Number(el.dataset.focusPick);
-        state.multiStageView = "focus";
-        renderMultiStage(run, runningJob);
+        pickFocusCard(Number(el.dataset.focusPick));
+      });
+      el.addEventListener("keydown", (e) => {
+        if (e.target !== el) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          pickFocusCard(Number(el.dataset.focusPick));
+        }
       });
     });
     $$("#batch-stage-grid [data-open-detail]").forEach((el) => {
@@ -647,16 +998,21 @@
     $$("#batch-stage-grid [data-caption-item]").forEach((btn) => btn.addEventListener("click", () => openPostCaptionFor(btn.dataset.captionItem)));
     $$("#batch-stage-grid [data-reroll-item]").forEach((btn) => btn.addEventListener("click", () => rerollSingleWorkItem(btn.dataset.rerollItem)));
 
-    // Mode B: Focused Hero Preview + Candidate Filmstrip
     if (items.length > 0) {
       const curItem = items[state.multiFocusIndex] || items[0];
       const curTitle = curItem.label || `方案 #${state.multiFocusIndex + 1}`;
       const curUrl = getWorkDisplayUrl(curItem);
+      const isRerollingCur = Boolean(runningJob?.rerollWorkId && runningJob.rerollWorkId === curItem.id);
       $("#multi-focus-img").src = curUrl;
+      $(".multi-focus-frame")?.classList.toggle("batch-card-rerolling", isRerollingCur);
       $("#multi-focus-caption").dataset.skipIfRendered = "true";
       applyCaptionOverlay($("#multi-focus-caption"), curItem);
-      $("#multi-focus-label").textContent = `${curTitle}（${state.multiFocusIndex + 1} / ${items.length}）`;
+      $("#multi-focus-label").textContent = isRerollingCur
+        ? `${curTitle} · 正在重抽…`
+        : `${curTitle}（${state.multiFocusIndex + 1} / ${items.length}）`;
       $("#multi-focus-star-btn").classList.toggle("starred", !!curItem.starred);
+      $("#multi-focus-caption-btn").disabled = isRerollingCur;
+      $("#multi-focus-reroll-btn").disabled = isRerollingCur;
       $("#multi-focus-download-btn").href = curUrl;
 
       const strip = $("#multi-focus-strip");
@@ -700,23 +1056,9 @@
       btn.setAttribute("aria-selected", String(idx === sess.activeRunIndex));
       btn.title = r.kind === "batch" ? `套图版本 #${idx + 1}（${items.length} 张）` : isBatch ? `多张版本 #${idx + 1}（${items.length} 张）` : `版本 #${idx + 1}`;
       btn.innerHTML = `<img src="${escHtml(cover)}" alt="版本 ${idx + 1}" />${isBatch ? `<span class="ver-badge-batch">×${items.length}</span>` : ""}<span class="ver-index">#${idx + 1}</span>${hasStar ? '<span class="ver-star" aria-hidden="true">★</span>' : ""}`;
-      btn.addEventListener("click", () => {
-        sess.activeRunIndex = idx;
-        state.multiStageView = "grid";
-        state.multiFocusIndex = 0;
-        syncStudioUI();
-      });
+      btn.addEventListener("click", () => switchRunInActiveSession(idx));
       rail.appendChild(btn);
     });
-
-    const addBtn = document.createElement("button");
-    addBtn.type = "button";
-    addBtn.className = "ver-add-btn";
-    addBtn.title = "再抽一组新版本";
-    addBtn.setAttribute("aria-label", "再抽一张");
-    addBtn.innerHTML = `<i class="ph ph-plus" aria-hidden="true"></i>`;
-    addBtn.addEventListener("click", () => runRealGeneration());
-    rail.appendChild(addBtn);
   }
 
   function renderHistory() {
@@ -742,19 +1084,21 @@
 
   function loadSessionIntoState(sess) {
     if (!sess) return;
-    state.selectedCharIds = [...(sess.charIds || ["naiwa"])];
+    const validCharIds = (sess.charIds || []).filter((id) => characters.some((c) => c.id === id));
+    state.selectedCharIds = validCharIds.length ? validCharIds : [characters[0]?.id || "naiwa"];
     state.genMode = sess.genMode || (state.selectedCharIds.length >= 2 ? "batch" : "single");
     state.genCount = sess.genCount || 1;
     state.multiStageView = "grid";
     state.multiFocusIndex = 0;
+    lastMultiStageSig = "";
     state.styleMode = sess.styleMode || "world";
     state.worldId = sess.worldId || "amber_noir_film";
     state.customStyleText = sess.customStyleText || "";
     state.styleRefUrl = sess.styleRefUrl || "";
+    state.styleRefName = sess.styleRefUrl ? (sess.styleRefUrl.includes("azure_horizon") ? "晴空微风纯氛围板" : "已上传风格参考图") : "";
     state.ratio = sess.ratio || "3:4";
+    state.solidBgRequested = Boolean(sess.solidBg);
     state.scenePresetId = sess.scenePresetId || "free";
-    state.forceSolidBgOverride = false;
-    state.forcePresetLightingOverride = false;
     $("#scene-input").value = sess.scene || "";
     $("#wb-scene-input").value = sess.scene || "";
     $("#custom-style-input").value = state.customStyleText;
@@ -829,8 +1173,6 @@
       renderCharacterSelectors();
       renderWorldSelectors();
     }
-    state.forceSolidBgOverride = false;
-    state.forcePresetLightingOverride = false;
     syncStudioUI();
   }
 
@@ -845,6 +1187,14 @@
           showToast("套图 / 多人同框至少保留 2 位角色，单人请切回「单图」");
         }
       } else {
+        if (state.genMode === "group" && state.selectedCharIds.length >= 4) {
+          showToast("多人同框最多同时选择 4 位角色，以保证画面构图清晰");
+          return;
+        }
+        if (state.selectedCharIds.length >= 8) {
+          showToast("单次最多选择 8 位角色");
+          return;
+        }
         state.selectedCharIds = [...state.selectedCharIds, chId];
       }
       renderCharacterSelectors();
@@ -871,6 +1221,7 @@
       wBtn.type = "button";
       wBtn.className = "wb-char-btn";
       wBtn.setAttribute("aria-pressed", String(selected));
+      wBtn.title = ch.name;
       wBtn.innerHTML = `<img src="${escHtml(ch.thumb_path)}" alt="" /><span>${escHtml(ch.name)}</span>`;
       wBtn.addEventListener("click", () => toggleChar(ch.id));
       wbGrid.appendChild(wBtn);
@@ -889,7 +1240,7 @@
       opt.textContent = ch.name;
       wf.appendChild(opt);
     });
-    wf.value = curVal;
+    wf.value = characters.some((c) => c.id === curVal) ? curVal : "all";
   }
 
   function renderWorldSelectors() {
@@ -903,11 +1254,11 @@
       const pBtn = document.createElement("button");
       pBtn.type = "button";
       pBtn.className = `pop-world-btn${active ? " active" : ""}`;
+      pBtn.dataset.worldId = w.id;
       pBtn.innerHTML = `<img class="pop-world-thumb" src="${escHtml(w.board_path)}" alt="" /><span>${escHtml(w.name)}</span>`;
       pBtn.addEventListener("click", () => {
         state.styleMode = "world";
         state.worldId = w.id;
-        renderWorldSelectors();
         syncStudioUI();
         $("#style-popover").hidePopover?.();
       });
@@ -916,15 +1267,34 @@
       const wBtn = document.createElement("button");
       wBtn.type = "button";
       wBtn.className = `wb-world-btn${active ? " active" : ""}`;
+      wBtn.dataset.worldId = w.id;
+      wBtn.title = w.name;
       wBtn.innerHTML = `<img src="${escHtml(w.board_path)}" alt="" /><span>${escHtml(w.name)}</span>`;
       wBtn.addEventListener("click", () => {
         state.styleMode = "world";
         state.worldId = w.id;
-        renderWorldSelectors();
         syncStudioUI();
       });
       wbGrid.appendChild(wBtn);
     });
+  }
+
+  function openSheetLightboxForChar(charId) {
+    const ch = getChar(charId);
+    state.inspectSheetCharId = ch.id;
+    state.inspectStyleId = null;
+    $("#sheet-dialog-title").textContent = `${ch.name} · 三视图`;
+    $("#sheet-dialog-img").src = safeAssetUrl(ch.sheet_path);
+    openDialogModal($("#sheet-dialog"));
+  }
+
+  function openStyleLightbox(styleId) {
+    const w = getWorld(styleId);
+    state.inspectSheetCharId = null;
+    state.inspectStyleId = w.id;
+    $("#sheet-dialog-title").textContent = `${w.name} · 原创风格参考板`;
+    $("#sheet-dialog-img").src = safeAssetUrl(w.board_path);
+    openDialogModal($("#sheet-dialog"));
   }
 
   function renderAssetsView() {
@@ -933,8 +1303,11 @@
     characters.forEach((ch) => {
       const card = document.createElement("article");
       card.className = "char-card";
+      const delBtnHtml = ch.is_custom
+        ? `<button type="button" class="icon-btn icon-btn-sm" data-del-custom-char="${escHtml(ch.id)}" title="删除自创角色" aria-label="删除 ${escHtml(ch.name)}"><i class="ph ph-trash" aria-hidden="true"></i></button>`
+        : "";
       card.innerHTML = `
-        <div class="char-card-media">
+        <div class="char-card-media" data-inspect-sheet="${escHtml(ch.id)}">
           <img src="${escHtml(ch.sheet_path)}" alt="${escHtml(ch.name)}" loading="lazy" />
           <button type="button" class="corner-zoom-btn" data-inspect-sheet="${escHtml(ch.id)}" aria-label="放大查看 ${escHtml(ch.name)} 三视图" title="放大查看三视图">
             <i class="ph ph-magnifying-glass-plus" aria-hidden="true"></i>
@@ -942,23 +1315,42 @@
         </div>
         <div class="char-card-body">
           <span class="char-card-name">${escHtml(ch.name)}</span>
-          <button type="button" class="tool-btn tool-btn-accent" data-use-char="${escHtml(ch.id)}">
-            <span>选用</span>
-            <i class="ph ph-arrow-right" aria-hidden="true"></i>
-          </button>
+          <div class="char-card-actions">
+            ${delBtnHtml}
+            <button type="button" class="tool-btn tool-btn-accent" data-use-char="${escHtml(ch.id)}">
+              <span>选用</span>
+              <i class="ph ph-arrow-right" aria-hidden="true"></i>
+            </button>
+          </div>
         </div>
       `;
       charGrid.appendChild(card);
     });
 
-    $$("[data-inspect-sheet]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const ch = getChar(btn.dataset.inspectSheet);
-        state.inspectSheetCharId = ch.id;
-        state.inspectStyleId = null;
-        $("#sheet-dialog-title").textContent = `${ch.name} · 三视图`;
-        $("#sheet-dialog-img").src = ch.sheet_path;
-        $("#sheet-dialog").showModal();
+    $$("#characters-grid [data-inspect-sheet]").forEach((el) => {
+      el.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openSheetLightboxForChar(el.dataset.inspectSheet);
+      });
+    });
+
+    $$("[data-del-custom-char]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const cid = btn.dataset.delCustomChar;
+        const ch = getChar(cid);
+        if (!window.confirm(`确定要删除自创角色“${ch.name}”吗？`)) return;
+        try {
+          await apiJson(`/api/custom-characters/${encodeURIComponent(cid)}`, { method: "DELETE" });
+          characters = characters.filter((c) => c.id !== cid);
+          state.selectedCharIds = state.selectedCharIds.filter((id) => id !== cid);
+          if (!state.selectedCharIds.length && characters.length) state.selectedCharIds = [characters[0].id];
+          renderAssetsView();
+          renderCharacterSelectors();
+          syncStudioUI();
+          showToast(`已删除自创角色“${ch.name}”`);
+        } catch (err) {
+          showToast(err.message);
+        }
       });
     });
 
@@ -980,7 +1372,7 @@
       const card = document.createElement("article");
       card.className = "world-card";
       card.innerHTML = `
-        <div class="world-card-media">
+        <div class="world-card-media" data-inspect-style="${escHtml(w.id)}">
           <img src="${escHtml(w.board_path)}" alt="${escHtml(w.name)}" loading="lazy" />
           <button type="button" class="corner-zoom-btn" data-inspect-style="${escHtml(w.id)}" aria-label="放大查看 ${escHtml(w.name)} 风格板" title="放大查看风格参考板">
             <i class="ph ph-magnifying-glass-plus" aria-hidden="true"></i>
@@ -997,14 +1389,10 @@
       worldGrid.appendChild(card);
     });
 
-    $$("[data-inspect-style]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const w = getWorld(btn.dataset.inspectStyle);
-        state.inspectSheetCharId = null;
-        state.inspectStyleId = w.id;
-        $("#sheet-dialog-title").textContent = `${w.name} · 原创风格参考板`;
-        $("#sheet-dialog-img").src = w.board_path;
-        $("#sheet-dialog").showModal();
+    $$("#worlds-grid [data-inspect-style]").forEach((el) => {
+      el.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openStyleLightbox(el.dataset.inspectStyle);
       });
     });
 
@@ -1012,7 +1400,6 @@
       btn.addEventListener("click", () => {
         state.styleMode = "world";
         state.worldId = btn.dataset.applyWorld;
-        renderWorldSelectors();
         syncStudioUI();
         switchView("studio");
       });
@@ -1028,11 +1415,17 @@
         return ids.includes(state.worksCharFilter);
       });
     }
-    if (state.worksTypeFilter === "single") list = list.filter((w) => !w.isBatch);
-    if (state.worksTypeFilter === "batch") list = list.filter((w) => w.isBatch);
+    if (state.worksTypeFilter === "single") list = list.filter((w) => w.runKind === "single");
+    else if (state.worksTypeFilter === "multi") list = list.filter((w) => w.runKind === "multi");
+    else if (state.worksTypeFilter === "batch") list = list.filter((w) => w.runKind === "batch");
+
     if (state.worksSearch.trim()) {
       const q = state.worksSearch.trim().toLowerCase();
-      list = list.filter((w) => `${w.sess.title} ${w.sess.scene} ${w.charName} ${w.worldName}`.toLowerCase().includes(q));
+      list = list.filter((w) =>
+        `${w.sess.title} ${w.sess.scene} ${w.sess.customStyleText || ""} ${w.item.captionText || ""} ${w.charName} ${w.worldName}`
+          .toLowerCase()
+          .includes(q)
+      );
     }
     list.sort((a, b) => (state.worksSort === "newest" ? b.createdAt - a.createdAt : a.createdAt - b.createdAt));
     return list;
@@ -1040,9 +1433,21 @@
 
   function renderWorksView() {
     const list = getFilteredWorks();
+    // Prune hidden/deleted IDs from selection so batch delete can NEVER delete invisible works!
+    const visibleIds = new Set(list.map((w) => w.id));
+    for (const wid of [...state.worksSelectedIds]) {
+      if (!visibleIds.has(wid)) state.worksSelectedIds.delete(wid);
+    }
+
     $("#works-batch-toggle-btn").classList.toggle("active", state.worksBatchMode);
     $("#works-batch-bar").hidden = !state.worksBatchMode;
     $("#works-selected-count").textContent = `已选 ${state.worksSelectedIds.size} 张`;
+
+    const selectedWorks = list.filter((w) => state.worksSelectedIds.has(w.id));
+    const allSelStarred = selectedWorks.length > 0 && selectedWorks.every((w) => w.item.starred);
+    const batchStarLabel = $("#works-batch-star-btn span");
+    if (batchStarLabel) batchStarLabel.textContent = allSelStarred ? "取消收藏" : "批量收藏";
+    $("#works-batch-star-btn").classList.toggle("starred", allSelStarred);
 
     const grid = $("#works-grid");
     grid.textContent = "";
@@ -1058,7 +1463,7 @@
       const card = document.createElement("article");
       card.className = `work-card${isSel ? " selected" : ""}`;
       card.innerHTML = `
-        <div class="work-card-media" data-work-click="${escHtml(w.id)}">
+        <div class="work-card-media" data-work-click="${escHtml(w.id)}" role="button" tabindex="0" aria-label="${state.worksBatchMode ? (isSel ? "取消勾选 " : "勾选 ") : "查看详情 "}${escHtml(w.charName)}">
           <img src="${escHtml(dispUrl)}" alt="${escHtml(w.sess.title)}" loading="lazy" />
           <div class="caption-overlay" data-work-cap="${escHtml(w.id)}" data-skip-if-rendered="true" hidden></div>
           ${state.worksBatchMode ? `<span class="work-select-badge" aria-hidden="true"><i class="ph ${isSel ? "ph-check" : "ph-square"}"></i></span>` : ""}
@@ -1089,15 +1494,21 @@
       applyCaptionOverlay(card.querySelector(".caption-overlay"), w.item);
     });
 
+    const handleWorkCardActivate = (wid) => {
+      if (state.worksBatchMode) {
+        if (state.worksSelectedIds.has(wid)) state.worksSelectedIds.delete(wid);
+        else state.worksSelectedIds.add(wid);
+        renderWorksView();
+      } else {
+        openWorkDetail(wid, list.map((x) => x.id));
+      }
+    };
     $$("[data-work-click]").forEach((el) => {
-      el.addEventListener("click", () => {
-        const wid = el.dataset.workClick;
-        if (state.worksBatchMode) {
-          if (state.worksSelectedIds.has(wid)) state.worksSelectedIds.delete(wid);
-          else state.worksSelectedIds.add(wid);
-          renderWorksView();
-        } else {
-          openWorkDetail(wid);
+      el.addEventListener("click", () => handleWorkCardActivate(el.dataset.workClick));
+      el.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          handleWorkCardActivate(el.dataset.workClick);
         }
       });
     });
@@ -1115,6 +1526,7 @@
     try {
       const updated = await apiJson(`/api/works/${encodeURIComponent(workId)}/star`, { method: "POST", body: "{}" });
       w.item.starred = updated.starred;
+      lastMultiStageSig = "";
       syncStudioUI();
       if ($("#work-detail-dialog").open && state.activeDetailWorkId === workId) syncWorkDetailDialog();
       showToast(w.item.starred ? "已收藏到作品库" : "已取消收藏");
@@ -1125,18 +1537,28 @@
 
   async function deleteWorkItem(workId) {
     try {
+      const prevSessTitle = getActiveSession()?.title;
       const res = await apiJson(`/api/works/${encodeURIComponent(workId)}`, { method: "DELETE" });
-      sessions = res.sessions;
+      state.deletedWorkIds.add(workId);
+      mergeSessionsFromServer(res.sessions);
       if (!sessions.some((s) => s.id === state.activeSessionId)) {
         state.activeSessionId = sessions[0]?.id || null;
         loadSessionIntoState(sessions[0]);
+      } else if (getActiveSession()?.title !== prevSessTitle) {
+        loadSessionIntoState(getActiveSession());
       }
       state.worksSelectedIds.delete(workId);
+      if (state.detailContextIds) {
+        state.detailContextIds = state.detailContextIds.filter((id) => id !== workId);
+      }
+      lastMultiStageSig = "";
       renderHistory();
       syncStudioUI();
-      showToast("已删除该作品");
+      showToast(res.deleted ? "已删除该作品" : "作品已不存在");
+      return true;
     } catch (err) {
       showToast(err.message);
+      return false;
     }
   }
 
@@ -1151,7 +1573,10 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ workIds }),
       });
-      if (!resp.ok) throw new Error("打包下载失败");
+      if (!resp.ok) {
+        const errData = await resp.json().catch(() => ({}));
+        throw new Error(errData.error || "打包下载失败");
+      }
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -1180,9 +1605,10 @@
 
   function openWorkDetail(workId, contextIds = null) {
     state.activeDetailWorkId = workId;
-    state.detailContextIds = Array.isArray(contextIds) && contextIds.length ? contextIds : null;
+    state.detailContextIds =
+      Array.isArray(contextIds) && contextIds.length ? [...contextIds] : getFilteredWorks().map((w) => w.id);
     syncWorkDetailDialog();
-    $("#work-detail-dialog").showModal();
+    openDialogModal($("#work-detail-dialog"));
   }
 
   function syncWorkDetailDialog() {
@@ -1191,6 +1617,12 @@
       closeDialogSmooth($("#work-detail-dialog"));
       return;
     }
+    const ids = (state.detailContextIds || []).filter((id) => Boolean(findWorkById(id)));
+    state.detailContextIds = ids.length ? ids : [w.id];
+    const disableNav = state.detailContextIds.length <= 1;
+    $("#work-prev-btn").disabled = disableNav;
+    $("#work-next-btn").disabled = disableNav;
+
     const dispUrl = getWorkDisplayUrl(w.item);
     $("#work-detail-title").textContent = `${w.charName} · ${w.sess.title}`;
     $("#work-detail-img").src = dispUrl;
@@ -1218,32 +1650,38 @@
   }
 
   function stepWorkDetail(delta) {
-    const ids = state.detailContextIds || getFilteredWorks().map((w) => w.id);
+    const ids = (state.detailContextIds || []).filter((id) => Boolean(findWorkById(id)));
     if (ids.length <= 1) return;
     const idx = ids.indexOf(state.activeDetailWorkId);
-    const nextIdx = (idx + delta + ids.length) % ids.length;
+    const base = idx >= 0 ? idx : 0;
+    const nextIdx = (base + delta + ids.length) % ids.length;
     state.activeDetailWorkId = ids[nextIdx];
     syncWorkDetailDialog();
   }
 
   // =========================================================================
-  // Real Streaming Multi-Image Generation & Single-Card Reroll
+  // Real Streaming Multi-Image Generation, Queuing & Race-Free Polling
   // =========================================================================
-  let pollTimer = null;
-
   async function runRealGeneration(extraOverrides = {}) {
-    if (state.isSubmitting) return;
-    if (state.activeJob && (state.activeJob.status === "queued" || state.activeJob.status === "running")) {
-      if (serverSettings.queue_mode !== "replace") {
-        showToast("当前已有任务正在生成中，请等待完成或先点击取消");
-        return;
-      }
-    }
+    if (state.isSubmitting) return false;
+    const hasRunning = Boolean(
+      state.activeJob && (state.activeJob.status === "queued" || state.activeJob.status === "running")
+    );
+    const isReplaceMode = Boolean(extraOverrides.replaceActive) || serverSettings.queue_mode === "replace";
+    const pausedPrevJobId = isReplaceMode && hasRunning ? state.activeJob?.id : null;
+
     state.isSubmitting = true;
+    // Pause old poll BEFORE awaiting POST in replace mode so stale 350ms poll never flashes "cancelled" or shifts old queue!
+    if (pausedPrevJobId) stopPolling();
+
+    const submittedSessionId = state.activeSessionId;
     const sess = getActiveSession();
+    const curRun = getActiveRun();
+
     const payload = {
       sessionId: sess?.id || null,
-      charIds: state.selectedCharIds,
+      activeRunId: curRun?.id && curRun.id !== "empty" ? curRun.id : null,
+      charIds: getSelectedChars().map((c) => c.id),
       genMode: state.genMode,
       genCount: state.genCount,
       styleMode: state.styleMode,
@@ -1263,39 +1701,60 @@
 
     try {
       const job = await apiJson("/api/generate", { method: "POST", body: JSON.stringify(payload) });
-      state.activeJob = job;
-      state.jobStartedAt = Date.now();
+
+      // Store ALL conflicts in non-volatile stage banner with captured payload snapshot!
+      if (job.conflictsResolved && job.conflictsResolved.length > 0) {
+        state.lastConflictContext = {
+          sessionId: job.sessionId || sess?.id,
+          conflicts: job.conflictsResolved,
+          payload: { ...payload },
+        };
+      } else {
+        state.lastConflictContext = null;
+      }
 
       const resSess = await apiJson("/api/sessions");
-      sessions = resSess.sessions;
-      if (job.sessionId) {
+      const userSwitchedAway = state.activeSessionId !== submittedSessionId;
+
+      if (hasRunning && !isReplaceMode) {
+        // Real queue mode: keep tracking current active job and queue the new job ID!
+        state.queuedJobIds.push(job.id);
+        mergeSessionsFromServer(resSess.sessions);
+        renderHistory();
+        syncStudioUI();
+        showToast(`已加入队列（当前排队 ${state.queuedJobIds.length} 项）`);
+        return true;
+      }
+
+      if (isReplaceMode) {
+        state.queuedJobIds = [];
+      }
+
+      state.activeJob = job;
+      state.jobStartedAt = Date.now();
+      state.deletedWorkIds.clear();
+      acquireWakeLockIfEnabled();
+
+      mergeSessionsFromServer(resSess.sessions, userSwitchedAway ? null : job.sessionId, userSwitchedAway ? null : job.runId);
+      if (!userSwitchedAway && job.sessionId) {
         state.activeSessionId = job.sessionId;
-        const targetSess = getActiveSession();
-        if (targetSess && job.activeRunIndex !== null && job.activeRunIndex !== undefined) {
-          targetSess.activeRunIndex = job.activeRunIndex;
+        if (!job.rerollWorkId) {
+          state.multiStageView = "grid";
+          state.multiFocusIndex = 0;
         }
       }
-      if (!job.rerollWorkId) {
-        state.multiStageView = "grid";
-        state.multiFocusIndex = 0;
-      }
 
-      // One-shot conflict override toast (does not pollute subsequent runs!)
-      if (job.conflictsResolved && job.conflictsResolved.length > 0) {
-        const c = job.conflictsResolved[0];
-        showToast(c.message, c.override_label, () => {
-          const overridePayload = {};
-          if (c.override_key === "force_solid_bg") overridePayload.forceSolidBg = true;
-          if (c.override_key === "force_preset_lighting") overridePayload.forcePresetLighting = true;
-          runRealGeneration(overridePayload);
-        });
-      }
-
+      lastMultiStageSig = "";
       renderHistory();
       syncStudioUI();
       startPollingJob(job.id);
+      return true;
     } catch (err) {
+      if (pausedPrevJobId && state.activeJob?.id === pausedPrevJobId) {
+        startPollingJob(pausedPrevJobId);
+      }
       showToast(err.message);
+      return false;
     } finally {
       state.isSubmitting = false;
     }
@@ -1306,70 +1765,141 @@
     if (!w) return;
     const isGroupItem = Array.isArray(w.item.charIds) && w.item.charIds.length >= 2;
     await runRealGeneration({
-      charIds: isGroupItem ? w.item.charIds : [w.item.charId],
+      charIds: isGroupItem ? [...w.item.charIds] : [w.item.charId],
       genMode: isGroupItem ? "group" : "single",
       genCount: 1,
       rerollWorkId: workId,
     });
   }
 
-  function startPollingJob(jobId) {
+  function stopPolling() {
+    pollSeq += 1;
     clearTimeout(pollTimer);
+    pollTimer = null;
+    if (pollAbort) {
+      try { pollAbort.abort(); } catch (_) {}
+      pollAbort = null;
+    }
+  }
+
+  function startPollingJob(jobId, { fromQueue = false } = {}) {
+    stopPolling();
+    const mySeq = pollSeq;
+    pollFailCount = 0;
+    let needsInitialSync = Boolean(fromQueue);
+
     const poll = async () => {
+      if (mySeq !== pollSeq) return;
+      pollAbort = new AbortController();
       try {
-        const job = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`);
+        const job = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`, { signal: pollAbort.signal });
+        if (mySeq !== pollSeq) return;
+        pollFailCount = 0;
         state.activeJob = job;
 
-        // Incrementally merge newly arrived items right into the active run!
-        if (job.items && job.items.length > 0) {
-          if (job.rerollWorkId) {
-            const w = findWorkById(job.rerollWorkId);
-            if (w && job.items[0]) Object.assign(w.item, job.items[0]);
-          } else {
-            const targetSess = sessions.find((s) => s.id === job.sessionId);
-            const targetRun = targetSess?.runs.find((r) => r.id === job.runId);
-            if (targetRun) {
-              targetRun.items = job.items;
+        let itemsChanged = false;
+        if (needsInitialSync) {
+          needsInitialSync = false;
+          if (!job.rerollWorkId && job.sessionId && state.activeSessionId === job.sessionId && job.runId) {
+            const s = sessions.find((x) => x.id === job.sessionId);
+            const rIdx = s ? s.runs.findIndex((r) => r.id === job.runId) : -1;
+            if (s && rIdx >= 0) {
+              s.activeRunIndex = rIdx;
+              state.multiStageView = "grid";
+              state.multiFocusIndex = 0;
+            }
+          }
+          itemsChanged = true;
+        }
+
+        // Remove retired run immediately when keep_versions=false swaps on image #1 (no ghost rail item!)
+        if (job.replacedRunId && job.sessionId) {
+          const targetSess = sessions.find((s) => s.id === job.sessionId);
+          if (targetSess) {
+            const oldIdx = targetSess.runs.findIndex((r) => r.id === job.replacedRunId);
+            if (oldIdx >= 0 && targetSess.runs.length > 1) {
+              targetSess.runs.splice(oldIdx, 1);
+              const curIdx = targetSess.runs.findIndex((r) => r.id === job.runId);
+              if (curIdx >= 0) targetSess.activeRunIndex = curIdx;
+              else targetSess.activeRunIndex = Math.max(0, Math.min(targetSess.activeRunIndex || 0, targetSess.runs.length - 1));
+              itemsChanged = true;
             }
           }
         }
 
-        renderHistory();
-        syncStudioUI();
+        if (job.items && job.items.length > 0) {
+          if (job.rerollWorkId) {
+            const w = findWorkById(job.rerollWorkId);
+            if (w && job.items[0] && w.item.image !== job.items[0].image) {
+              Object.assign(w.item, job.items[0]);
+              itemsChanged = true;
+            }
+          } else {
+            const targetSess = sessions.find((s) => s.id === job.sessionId);
+            const targetRun = targetSess?.runs.find((r) => r.id === job.runId);
+            if (targetRun) {
+              // Incrementally merge NEW items only (never wipe local stars/captions or resurrect deleted items!)
+              const existingIds = new Set(targetRun.items.map((it) => it.id));
+              for (const fresh of job.items) {
+                if (!existingIds.has(fresh.id) && !state.deletedWorkIds.has(fresh.id)) {
+                  targetRun.items.push(fresh);
+                  existingIds.add(fresh.id);
+                  itemsChanged = true;
+                }
+              }
+            }
+          }
+        }
+
+        if (itemsChanged) {
+          lastMultiStageSig = "";
+          renderHistory();
+          syncStudioUI();
+          if ($("#work-detail-dialog").open && job.rerollWorkId && state.activeDetailWorkId === job.rerollWorkId) {
+            syncWorkDetailDialog();
+          }
+        } else {
+          updateLiveProgressOnly(job);
+        }
 
         if (job.status === "queued" || job.status === "running") {
           pollTimer = setTimeout(poll, 350);
           return;
         }
 
+        // Terminal state reached
         state.activeJob = null;
         state.jobStartedAt = 0;
         const prevSessionId = state.activeSessionId;
         const resSess = await apiJson("/api/sessions");
-        sessions = resSess.sessions;
+        if (mySeq !== pollSeq) return;
+
         const stayedOnJobSession = prevSessionId === job.sessionId;
-        if (stayedOnJobSession && job.sessionId) {
-          const s = getActiveSession();
-          if (s && job.activeRunIndex !== null && job.activeRunIndex !== undefined) {
-            s.activeRunIndex = Math.min(job.activeRunIndex, Math.max(0, s.runs.length - 1));
-          }
-        }
+        mergeSessionsFromServer(
+          resSess.sessions,
+          stayedOnJobSession ? job.sessionId : null,
+          stayedOnJobSession ? job.runId : null
+        );
+        lastMultiStageSig = "";
         renderHistory();
         syncStudioUI();
+        if ($("#work-detail-dialog").open) syncWorkDetailDialog();
 
         if (job.status === "completed") {
           const chName = CHANNEL_LABELS[job.channel]?.short || "生图引擎";
+          const jobRatio = job.ratio || state.ratio;
           const msg = job.rerollWorkId
             ? "已重抽该候选作品"
             : job.totalCount > 1
               ? `已完成 ${job.completedCount} 张作品生成（${chName}）`
-              : `已生成新作品（${chName} · ${state.ratio}）`;
+              : `已生成新作品（${chName} · ${jobRatio}）`;
           if (!stayedOnJobSession && job.sessionId) {
             showToast(msg, "去查看", () => {
               state.activeSessionId = job.sessionId;
               const target = sessions.find((s) => s.id === job.sessionId);
               if (target) {
-                target.activeRunIndex = Math.min(job.activeRunIndex || 0, Math.max(0, target.runs.length - 1));
+                const targetIdx = job.runId ? target.runs.findIndex((r) => r.id === job.runId) : -1;
+                target.activeRunIndex = targetIdx >= 0 ? targetIdx : Math.min(job.activeRunIndex || 0, Math.max(0, target.runs.length - 1));
                 loadSessionIntoState(target);
                 switchView("studio");
               }
@@ -1378,14 +1908,31 @@
             showToast(msg);
           }
         } else if (job.status === "cancelled") {
-          showToast("已取消生成任务");
+          showToast(job.stageText || "已取消生成任务");
         } else if (job.status === "failed") {
           showToast(job.error || "生成失败，请检查引擎配置");
         }
+
+        // Step automatically to next queued job if user queued additional runs
+        if (state.queuedJobIds.length > 0) {
+          const nextJobId = state.queuedJobIds.shift();
+          state.jobStartedAt = Date.now();
+          startPollingJob(nextJobId, { fromQueue: true });
+        } else {
+          releaseWakeLock();
+        }
       } catch (err) {
+        if (err?.name === "AbortError" || mySeq !== pollSeq) return;
+        pollFailCount += 1;
+        if (pollFailCount <= 3) {
+          pollTimer = setTimeout(poll, 700);
+          return;
+        }
         state.activeJob = null;
+        state.jobStartedAt = 0;
+        releaseWakeLock();
         syncStudioUI();
-        showToast(err.message);
+        showToast(`查询生成进度中断：${err.message}`);
       }
     };
     pollTimer = setTimeout(poll, 220);
@@ -1410,10 +1957,10 @@
     state.postCapTargetId = workId;
     state.postCapStyle = w.item.captionStyle || "none";
     state.postCapText = w.item.captionText || "";
-    $("#post-caption-img").src = w.item.image; // Always preview over clean uncaptioned original!
+    $("#post-caption-img").src = safeAssetUrl(w.item.image);
     $("#post-caption-input").value = state.postCapText;
     syncPostCaptionModal();
-    $("#post-caption-dialog").showModal();
+    openDialogModal($("#post-caption-dialog"));
   }
 
   function syncPostCaptionModal() {
@@ -1453,22 +2000,25 @@
   }
 
   function setStudioLayout(layout, save = true) {
+    const prev = state.layout;
     state.layout = layout;
     $("#view-studio").dataset.layout = layout;
     $$("#titlebar-layout-switch .mini-seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.layout === layout));
     $$("[data-layout-card]").forEach((c) => c.classList.toggle("active", c.dataset.layoutCard === layout));
-    if (save) persistSettingPatch({ layout });
+    if (save) persistSettingPatch({ layout }, () => setStudioLayout(prev, false));
   }
 
   function getCurrentScheme() {
+    if (serverSettings.color_scheme) return serverSettings.color_scheme;
     try {
-      return localStorage.getItem("nawa-v2-color-scheme") || serverSettings.color_scheme || "light dark";
+      return localStorage.getItem("nawa-v2-color-scheme") || "light dark";
     } catch (_) {
-      return serverSettings.color_scheme || "light dark";
+      return "light dark";
     }
   }
 
   function applyScheme(scheme, save = false) {
+    const prev = getCurrentScheme();
     const meta = document.querySelector('meta[name="color-scheme"]');
     if (meta) meta.content = scheme;
     try {
@@ -1476,11 +2026,13 @@
       else localStorage.setItem("nawa-v2-color-scheme", scheme);
     } catch (_) {}
     $$("#setting-scheme-seg .mini-seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.scheme === scheme));
-    if (save) persistSettingPatch({ color_scheme: scheme });
+    if (save) persistSettingPatch({ color_scheme: scheme }, () => applyScheme(prev, false));
   }
 
   function switchSettingsTab(tabId) {
+    state.activeSettingsTab = tabId;
     $("#settings-search").value = "";
+    $("#settings-empty-state").hidden = true;
     $$(".settings-nav-item").forEach((b) => b.classList.toggle("active", b.dataset.settingsTab === tabId));
     $$(".settings-pane").forEach((p) => { p.hidden = p.dataset.settingsPane !== tabId; });
     $$(".settings-block").forEach((blk) => { blk.hidden = false; });
@@ -1494,6 +2046,25 @@
     $("#custom-char-step2").hidden = step !== 2;
     $("#cc-step-ind-1").classList.toggle("active", step === 1);
     $("#cc-step-ind-2").classList.toggle("active", step === 2);
+  }
+
+  function resetCustomCreator() {
+    ccPreviewSeq += 1;
+    state.ccBaseChar = "naiwa";
+    state.ccPendingName = "";
+    state.ccPendingTrait = "";
+    state.ccPreviewUrl = "";
+    $("#new-char-name").value = "";
+    $("#new-char-trait").value = "";
+    $$("[data-base-char]").forEach((b) => b.classList.toggle("active", b.dataset.baseChar === "naiwa"));
+    $("#cc-preview-sheet").hidden = true;
+    $("#cc-preview-sheet").removeAttribute("src");
+    $("#cc-preview-placeholder").hidden = false;
+    $("#cc-preview-summary").textContent = "";
+    $("#cc-back-btn").disabled = false;
+    $("#cc-reroll-btn").disabled = false;
+    $("#cc-confirm-save-btn").disabled = true;
+    setCustomCharStep(1);
   }
 
   // =========================================================================
@@ -1511,6 +2082,12 @@
       else document.exitFullscreen?.();
     });
     $("#win-close-btn").addEventListener("click", () => showToast("如需退出本地服务，关闭终端窗口即可"));
+
+    $("#dismiss-conflict-banner-btn").addEventListener("click", () => {
+      state.lastConflictContext = null;
+      renderConflictBanner();
+    });
+    $("#ver-add-btn").addEventListener("click", () => runRealGeneration());
 
     $$(".sidebar-nav .nav-item").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
     $$("#titlebar-layout-switch .mini-seg-btn").forEach((b) => b.addEventListener("click", () => setStudioLayout(b.dataset.layout)));
@@ -1540,6 +2117,7 @@
 
     $$("#multi-view-seg .mini-seg-btn").forEach((btn) => {
       btn.addEventListener("click", () => {
+        if (btn.disabled) return;
         state.multiStageView = btn.dataset.multiView;
         syncStudioUI();
       });
@@ -1566,8 +2144,15 @@
       if (it) rerollSingleWorkItem(it.id);
     });
 
+    let isCreatingSession = false;
     $("#new-creation-btn").addEventListener("click", async () => {
-      const ch = getSelectedChars()[0];
+      if (isCreatingSession) return;
+      if (!characters.length) {
+        showToast("正在等待数据加载，请稍候");
+        return;
+      }
+      isCreatingSession = true;
+      const ch = getSelectedChars()[0] || characters[0];
       try {
         const newSess = await apiJson("/api/sessions", {
           method: "POST",
@@ -1576,20 +2161,25 @@
             charIds: [ch.id],
             genMode: "single",
             genCount: state.genCount || 1,
-            styleMode: state.styleMode,
+            styleMode: "world",
             worldId: state.worldId,
             ratio: state.ratio,
+            solidBg: false,
             scenePresetId: "free",
             scene: "",
           }),
         });
         sessions.unshift(newSess);
         state.activeSessionId = newSess.id;
+        state.lastConflictContext = null;
         loadSessionIntoState(newSess);
         switchView("studio");
-        (state.layout === "chat" ? $("#scene-input") : $("#wb-scene-input")).focus();
+        const useChatInput = state.layout === "chat" || window.innerWidth <= 960;
+        (useChatInput ? $("#scene-input") : $("#wb-scene-input")).focus();
       } catch (err) {
         showToast(err.message);
+      } finally {
+        isCreatingSession = false;
       }
     });
 
@@ -1603,31 +2193,41 @@
       $("#chip-scene-icon").hidden = false;
       $("#wb-preset-thumb").hidden = true;
       $("#wb-preset-icon").hidden = false;
+      $$("[data-preset-id]").forEach((o) => o.classList.toggle("active", o.dataset.presetId === "free"));
     };
     $("#scene-input").addEventListener("input", (e) => syncSceneInput(e.target.value, "scene-input"));
     $("#wb-scene-input").addEventListener("input", (e) => syncSceneInput(e.target.value, "wb-scene-input"));
     $("#wb-ratio-select").addEventListener("change", (e) => { state.ratio = e.target.value; syncStudioUI(); });
 
-    const setChannel = (ch) => {
+    const setChannel = (ch, save = true) => {
+      const prev = state.channel;
       state.channel = ch;
       syncChannelUI();
-      persistSettingPatch({ channel: ch });
+      if (save) persistSettingPatch({ channel: ch }, () => setChannel(prev, false));
     };
     $$("#channel-list .popover-option").forEach((o) => o.addEventListener("click", () => { setChannel(o.dataset.channel); $("#channel-popover").hidePopover?.(); }));
     $("#wb-channel-select").addEventListener("change", (e) => setChannel(e.target.value));
     $$("[data-engine-choice]").forEach((card) => card.addEventListener("click", () => setChannel(card.dataset.engineChoice)));
 
     const handleSubmitKey = (event) => {
+      // Check IME composing BEFORE preventDefault so Chinese input selection is never broken!
+      if (event.isComposing || event.keyCode === 229) return;
       const wantEnter = state.submitKey === "enter" && event.key === "Enter" && !event.shiftKey;
       const wantCtrlEnter = state.submitKey === "ctrl-enter" && event.key === "Enter" && (event.ctrlKey || event.metaKey);
       if (wantEnter || wantCtrlEnter) {
         event.preventDefault();
-        if (event.isComposing || event.keyCode === 229) return;
         runRealGeneration();
       }
     };
     $("#scene-input").addEventListener("keydown", handleSubmitKey);
     $("#wb-scene-input").addEventListener("keydown", handleSubmitKey);
+    $("#custom-style-input").addEventListener("keydown", (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter") {
+        e.preventDefault();
+        if (state.submitKey === "enter" || e.ctrlKey || e.metaKey) runRealGeneration();
+      }
+    });
 
     $("#composer-form").addEventListener("submit", (e) => { e.preventDefault(); runRealGeneration(); });
     $("#regenerate-btn").addEventListener("click", () => runRealGeneration());
@@ -1641,8 +2241,9 @@
         else if (e.key === "ArrowRight") { e.preventDefault(); stepWorkDetail(1); }
         return;
       }
-      if (state.view !== "studio" || $$("dialog[open]").length > 0) return;
+      if (state.view !== "studio" || $$("dialog[open]").length > 0 || $$("[popover]:popover-open:not(#app-toast)").length > 0) return;
       const sess = getActiveSession();
+      if (!sess || !sess.runs?.length) return;
       const run = getActiveRun();
       if (run.items.length > 1 && state.multiStageView === "focus" && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
         e.preventDefault();
@@ -1652,12 +2253,10 @@
       }
       if ((e.key === "ArrowUp" || e.key === "ArrowLeft") && sess.activeRunIndex > 0) {
         e.preventDefault();
-        sess.activeRunIndex -= 1;
-        syncStudioUI();
+        switchRunInActiveSession(sess.activeRunIndex - 1);
       } else if ((e.key === "ArrowDown" || e.key === "ArrowRight") && sess.activeRunIndex < sess.runs.length - 1) {
         e.preventDefault();
-        sess.activeRunIndex += 1;
-        syncStudioUI();
+        switchRunInActiveSession(sess.activeRunIndex + 1);
       }
     });
 
@@ -1678,14 +2277,34 @@
         showToast("当前只剩 1 个版本，无法删除");
         return;
       }
+      // If deleting the currently running run, cancel active job & seamlessly hand off to queued job if any!
+      let deletedActiveJob = false;
+      if (state.activeJob && state.activeJob.runId === run.id) {
+        deletedActiveJob = true;
+        await cancelActiveJob();
+        stopPolling();
+        state.activeJob = null;
+        state.jobStartedAt = 0;
+      }
       try {
         const res = await apiJson(`/api/sessions/${encodeURIComponent(sess.id)}/runs/${encodeURIComponent(run.id)}`, { method: "DELETE" });
-        sessions = res.sessions;
+        mergeSessionsFromServer(res.sessions);
+        lastMultiStageSig = "";
         renderHistory();
         syncStudioUI();
         showToast("已删除该版本");
       } catch (err) {
         showToast(err.message);
+      } finally {
+        if (deletedActiveJob) {
+          if (state.queuedJobIds.length > 0) {
+            const nextJobId = state.queuedJobIds.shift();
+            state.jobStartedAt = Date.now();
+            startPollingJob(nextJobId, { fromQueue: true });
+          } else {
+            releaseWakeLock();
+          }
+        }
       }
     };
     $("#delete-run-btn").addEventListener("click", deleteCurrentRun);
@@ -1694,11 +2313,13 @@
     // Batch Stage actions
     $("#batch-star-all-btn").addEventListener("click", async () => {
       const run = getActiveRun();
+      if (!run.items.length) return;
       const target = !run.items.every((it) => it.starred);
       const ids = run.items.map((it) => it.id);
       try {
         await apiJson("/api/works/batch-star", { method: "POST", body: JSON.stringify({ workIds: ids, starred: target }) });
         run.items.forEach((it) => { it.starred = target; });
+        lastMultiStageSig = "";
         syncStudioUI();
         showToast(target ? `已将整组 ${run.items.length} 张作品全部收藏` : "已取消整组收藏");
       } catch (err) {
@@ -1727,20 +2348,29 @@
       syncPostCaptionModal();
     });
     $("#apply-post-caption-btn").addEventListener("click", async () => {
-      if (!state.postCapTargetId) return;
+      if (!state.postCapTargetId || isApplyingCaption) return;
+      isApplyingCaption = true;
+      $("#apply-post-caption-btn").disabled = true;
+      const cleanTxt = state.postCapText.trim();
+      const sendStyle = cleanTxt ? state.postCapStyle : "none";
       try {
         const updated = await apiJson(`/api/works/${encodeURIComponent(state.postCapTargetId)}/caption`, {
           method: "POST",
-          body: JSON.stringify({ captionStyle: state.postCapStyle, captionText: state.postCapText }),
+          body: JSON.stringify({ captionStyle: sendStyle, captionText: cleanTxt }),
         });
         const w = findWorkById(state.postCapTargetId);
         if (w) Object.assign(w.item, updated);
+        lastMultiStageSig = "";
+        renderHistory();
         syncStudioUI();
         if ($("#work-detail-dialog").open) syncWorkDetailDialog();
-        closeDialogSmooth($("#post-caption-dialog"));
-        showToast(state.postCapStyle === "none" ? "已清除后期配字" : "已合成后期配字（下载即为带字成图）");
+        await closeDialogSmooth($("#post-caption-dialog"));
+        showToast(updated.captionedImage ? "已合成后期配字（下载即为带字成图）" : "已清除后期配字");
       } catch (err) {
         showToast(err.message);
+      } finally {
+        isApplyingCaption = false;
+        $("#apply-post-caption-btn").disabled = false;
       }
     });
 
@@ -1775,36 +2405,47 @@
       renderWorksView();
     });
     $("#works-batch-star-btn").addEventListener("click", async () => {
-      const ids = [...state.worksSelectedIds];
+      const visible = getFilteredWorks().filter((w) => state.worksSelectedIds.has(w.id));
+      const ids = visible.map((w) => w.id);
       if (!ids.length) { showToast("请先勾选作品"); return; }
+      const targetStar = !visible.every((w) => w.item.starred);
       try {
-        await apiJson("/api/works/batch-star", { method: "POST", body: JSON.stringify({ workIds: ids, starred: true }) });
-        ids.forEach((id) => { const w = findWorkById(id); if (w) w.item.starred = true; });
+        const res = await apiJson("/api/works/batch-star", { method: "POST", body: JSON.stringify({ workIds: ids, starred: targetStar }) });
+        visible.forEach((w) => { w.item.starred = targetStar; });
+        lastMultiStageSig = "";
         syncStudioUI();
-        showToast(`已收藏选中的 ${ids.length} 张作品`);
+        renderWorksView();
+        showToast(targetStar ? `已收藏 ${res.updated} 张作品` : `已取消收藏 ${res.updated} 张作品`);
       } catch (err) {
         showToast(err.message);
       }
     });
     $("#works-batch-export-btn").addEventListener("click", () => {
-      const ids = [...state.worksSelectedIds];
+      const ids = getFilteredWorks().filter((w) => state.worksSelectedIds.has(w.id)).map((w) => w.id);
       if (!ids.length) { showToast("请先勾选作品"); return; }
       downloadWorksZip(ids, `naiwa-selected-${ids.length}.zip`);
     });
     $("#works-batch-delete-btn").addEventListener("click", async () => {
-      const ids = [...state.worksSelectedIds];
+      const ids = getFilteredWorks().filter((w) => state.worksSelectedIds.has(w.id)).map((w) => w.id);
       if (!ids.length) { showToast("请先勾选作品"); return; }
+      if (!window.confirm(`确定要永久删除选中的 ${ids.length} 张作品吗？`)) return;
       try {
+        const prevSessTitle = getActiveSession()?.title;
         const res = await apiJson("/api/works/batch-delete", { method: "POST", body: JSON.stringify({ workIds: ids }) });
-        sessions = res.sessions;
+        ids.forEach((id) => state.deletedWorkIds.add(id));
+        mergeSessionsFromServer(res.sessions);
         state.worksSelectedIds.clear();
         if (!sessions.some((s) => s.id === state.activeSessionId)) {
           state.activeSessionId = sessions[0]?.id || null;
           loadSessionIntoState(sessions[0]);
+        } else if (getActiveSession()?.title !== prevSessTitle) {
+          loadSessionIntoState(getActiveSession());
         }
+        lastMultiStageSig = "";
         renderHistory();
         syncStudioUI();
-        showToast(`已删除 ${ids.length} 张作品`);
+        renderWorksView();
+        showToast(`已删除 ${res.deleted} 张作品`);
       } catch (err) {
         showToast(err.message);
       }
@@ -1818,84 +2459,108 @@
     $("#work-detail-reuse-btn").addEventListener("click", () => reuseWorkInStudio(state.activeDetailWorkId));
     $("#work-detail-delete-btn").addEventListener("click", async () => {
       const id = state.activeDetailWorkId;
-      closeDialogSmooth($("#work-detail-dialog"));
-      await deleteWorkItem(id);
+      const ok = await deleteWorkItem(id);
+      if (ok) closeDialogSmooth($("#work-detail-dialog"));
     });
 
-    // Solid white bg switch
     const onSolidBgChange = (checked) => {
       state.solidBgRequested = checked;
-      state.forceSolidBgOverride = false;
       syncStudioUI();
     };
     $("#solid-bg-switch").addEventListener("change", (e) => onSolidBgChange(e.target.checked));
     $("#wb-solid-bg-switch").addEventListener("change", (e) => onSolidBgChange(e.target.checked));
 
-    // Real backend prompt enhancer
+    // Race-free Backend Prompt Enhancer (respects styleMode & solidBg!)
     const doEnhance = async () => {
+      const myToken = ++enhanceToken;
+      const startSessionId = state.activeSessionId;
+      const origText = $("#scene-input").value;
+      $("#enhance-btn").disabled = true;
+      $("#wb-enhance-btn").disabled = true;
       try {
         const res = await apiJson("/api/enhance-prompt", {
           method: "POST",
-          body: JSON.stringify({ scene: $("#scene-input").value, worldId: state.worldId }),
+          body: JSON.stringify({
+            scene: origText,
+            styleMode: state.solidBgRequested ? "custom" : state.styleMode,
+            worldId: (state.styleMode === "world" && !state.solidBgRequested) ? state.worldId : null,
+          }),
         });
+        if (myToken !== enhanceToken || state.activeSessionId !== startSessionId || $("#scene-input").value !== origText) {
+          return;
+        }
         syncSceneInput(res.enhanced);
         showToast("已智能补充环境与光影细节");
       } catch (err) {
         showToast(err.message);
+      } finally {
+        if (myToken === enhanceToken) {
+          $("#enhance-btn").disabled = false;
+          $("#wb-enhance-btn").disabled = false;
+        }
       }
     };
     $("#enhance-btn").addEventListener("click", doEnhance);
     $("#wb-enhance-btn").addEventListener("click", doEnhance);
 
-    // Style mode tabs
+    // Style mode tabs (fully synced both directions!)
     $$(".mode-tab[data-style-mode]").forEach((tab) => {
       tab.addEventListener("click", () => {
-        const mode = tab.dataset.styleMode;
-        $$(".mode-tab").forEach((t) => t.classList.toggle("active", t === tab));
-        $$(".style-tab-pane").forEach((p) => { p.hidden = p.id !== `style-pane-${mode}`; });
+        state.styleMode = tab.dataset.styleMode;
+        syncStyleModeControls();
       });
     });
-    $$("[data-wb-style-mode]").forEach((b) => b.addEventListener("click", () => { state.styleMode = b.dataset.wbStyleMode; syncStudioUI(); }));
+    $$("[data-wb-style-mode]").forEach((b) => {
+      b.addEventListener("click", () => {
+        state.styleMode = b.dataset.wbStyleMode;
+        syncStyleModeControls();
+      });
+    });
 
     $("#apply-custom-style-btn").addEventListener("click", () => {
       state.styleMode = "custom";
       state.customStyleText = $("#popover-custom-style").value.trim();
       $("#custom-style-input").value = state.customStyleText;
       $("#wb-custom-style-input").value = state.customStyleText;
-      syncStudioUI();
+      syncStyleModeControls();
       $("#style-popover").hidePopover?.();
     });
-    const onCustomStyle = (v) => {
+    const onCustomStyle = (v, sourceId) => {
       state.styleMode = "custom";
       state.customStyleText = v;
-      $("#custom-style-input").value = v;
-      $("#wb-custom-style-input").value = v;
-      $("#popover-custom-style").value = v;
-      syncStudioUI();
+      if (sourceId !== "custom-style-input") $("#custom-style-input").value = v;
+      if (sourceId !== "wb-custom-style-input") $("#wb-custom-style-input").value = v;
+      if (sourceId !== "popover-custom-style") $("#popover-custom-style").value = v;
+      syncStyleModeControls();
     };
-    $("#custom-style-input").addEventListener("input", (e) => onCustomStyle(e.target.value));
-    $("#wb-custom-style-input").addEventListener("input", (e) => onCustomStyle(e.target.value));
+    $("#custom-style-input").addEventListener("input", (e) => onCustomStyle(e.target.value, "custom-style-input"));
+    $("#wb-custom-style-input").addEventListener("input", (e) => onCustomStyle(e.target.value, "wb-custom-style-input"));
 
     // Real file upload to `/api/uploads/style-ref`
     $("#style-ref-file").addEventListener("change", async (e) => {
       const file = e.target.files?.[0];
-      if (!file) return;
+      if (!file) {
+        state.pendingUploadReturnToStudio = false;
+        return;
+      }
       const fd = new FormData();
       fd.append("file", file);
       try {
         const resp = await fetch("/api/uploads/style-ref", { method: "POST", body: fd });
-        const data = await resp.json();
+        const data = await resp.json().catch(() => ({}));
         if (!resp.ok) throw new Error(data.error || "上传失败");
         state.styleMode = "ref";
         state.styleRefUrl = safeAssetUrl(data.url);
         state.styleRefName = data.name;
-        $("#style-ref-preview").src = state.styleRefUrl;
-        $("#style-ref-preview").hidden = false;
-        $("#style-ref-placeholder").textContent = data.name;
         syncStudioUI();
         $("#style-popover").hidePopover?.();
+        if (state.pendingUploadReturnToStudio) {
+          state.pendingUploadReturnToStudio = false;
+          switchView("studio");
+        }
         showToast(`已上传风格参考图：${data.name}`);
       } catch (err) {
+        state.pendingUploadReturnToStudio = false;
         showToast(err.message);
       } finally {
         e.target.value = "";
@@ -1906,21 +2571,27 @@
       state.styleMode = "ref";
       state.styleRefUrl = "assets/styles/azure_horizon.jpg";
       state.styleRefName = "晴空微风纯氛围板";
-      $("#style-ref-preview").src = state.styleRefUrl;
-      $("#style-ref-preview").hidden = false;
       syncStudioUI();
       $("#style-popover").hidePopover?.();
       showToast("已载入晴空微风纯氛围板");
     };
     $("#use-builtin-mood-btn").addEventListener("click", applyMoodBoard);
     $("#wb-use-mood-board-btn").addEventListener("click", applyMoodBoard);
-    $("#wb-pick-style-ref-btn").addEventListener("click", () => $("#style-ref-file").click());
-    $("#go-upload-style-btn").addEventListener("click", () => { switchView("studio"); $("#style-ref-file").click(); });
+    $("#wb-pick-style-ref-btn").addEventListener("click", () => {
+      state.pendingUploadReturnToStudio = false;
+      $("#style-ref-file").click();
+    });
+    $("#go-upload-style-btn").addEventListener("click", () => {
+      state.pendingUploadReturnToStudio = true;
+      $("#style-ref-file").click();
+    });
+
     $$("[data-speed]").forEach((b) => {
       b.addEventListener("click", () => {
+        const prev = state.speed;
         state.speed = b.dataset.speed;
         syncStudioUI();
-        persistSettingPatch({ quality: state.speed });
+        persistSettingPatch({ quality: state.speed }, () => { state.speed = prev; syncStudioUI(); });
       });
     });
 
@@ -1928,8 +2599,8 @@
     const openSettingsAt = (tabId = "general") => {
       applyScheme(getCurrentScheme(), false);
       switchSettingsTab(tabId);
-      syncEnvironmentUI();
-      $("#settings-dialog").showModal();
+      syncEnvironmentUI(true);
+      openDialogModal($("#settings-dialog"));
     };
     $("#open-settings-btn").addEventListener("click", () => openSettingsAt("general"));
     $("#open-engine-btn").addEventListener("click", () => openSettingsAt("engine"));
@@ -1937,51 +2608,96 @@
 
     $("#settings-search").addEventListener("input", (e) => {
       const q = e.target.value.trim().toLowerCase();
-      if (!q) { switchSettingsTab("general"); return; }
+      if (!q) {
+        switchSettingsTab(state.activeSettingsTab || "general");
+        return;
+      }
       $("#settings-section-title").textContent = "搜索结果";
       $("#settings-section-desc").textContent = `包含“${e.target.value.trim()}”的设置项`;
-      $$(".settings-pane").forEach((p) => { p.hidden = false; });
-      $$(".settings-block").forEach((blk) => {
-        blk.hidden = !`${blk.dataset.searchText || ""} ${blk.textContent}`.toLowerCase().includes(q);
+      $$(".settings-nav-item").forEach((b) => b.classList.remove("active"));
+      let totalMatches = 0;
+      $$(".settings-pane").forEach((pane) => {
+        let paneHits = 0;
+        pane.querySelectorAll(".settings-block").forEach((blk) => {
+          const hit = `${blk.dataset.searchText || ""} ${blk.textContent}`.toLowerCase().includes(q);
+          blk.hidden = !hit;
+          if (hit) paneHits += 1;
+        });
+        pane.hidden = paneHits === 0;
+        totalMatches += paneHits;
       });
+      $("#settings-empty-state").hidden = totalMatches > 0;
     });
 
     $$("#setting-scheme-seg .mini-seg-btn").forEach((b) => b.addEventListener("click", () => applyScheme(b.dataset.scheme, true)));
     $$("#setting-submit-key-seg .mini-seg-btn").forEach((b) => b.addEventListener("click", () => {
+      const prev = state.submitKey;
       state.submitKey = b.dataset.submitKey;
       $$("#setting-submit-key-seg .mini-seg-btn").forEach((x) => x.classList.toggle("active", x === b));
-      persistSettingPatch({ submit_key: state.submitKey });
+      persistSettingPatch({ submit_key: state.submitKey }, () => {
+        state.submitKey = prev;
+        $$("#setting-submit-key-seg .mini-seg-btn").forEach((x) => x.classList.toggle("active", x.dataset.submitKey === prev));
+      });
     }));
     $$("#setting-queue-seg .mini-seg-btn").forEach((b) => b.addEventListener("click", () => {
+      const prev = serverSettings.queue_mode || "queue";
       const qm = b.dataset.queueMode;
       $$("#setting-queue-seg .mini-seg-btn").forEach((x) => x.classList.toggle("active", x === b));
-      persistSettingPatch({ queue_mode: qm });
+      persistSettingPatch({ queue_mode: qm }, () => {
+        $$("#setting-queue-seg .mini-seg-btn").forEach((x) => x.classList.toggle("active", x.dataset.queueMode === prev));
+      });
     }));
-    $("#setting-keep-versions").addEventListener("change", (e) => persistSettingPatch({ keep_versions: e.target.checked }));
-    $("#setting-prevent-sleep")?.addEventListener("change", (e) => persistSettingPatch({ prevent_sleep: e.target.checked }));
+    $("#setting-keep-versions").addEventListener("change", (e) => {
+      const checked = e.target.checked;
+      persistSettingPatch({ keep_versions: checked }, () => { e.target.checked = !checked; });
+    });
+    $("#setting-prevent-sleep")?.addEventListener("change", (e) => {
+      const checked = e.target.checked;
+      if (!checked) releaseWakeLock();
+      persistSettingPatch({ prevent_sleep: checked }, () => { e.target.checked = !checked; });
+    });
     $("#setting-auto-yield-bg").addEventListener("change", (e) => {
-      state.autoYieldBg = e.target.checked;
-      persistSettingPatch({ auto_yield_bg: e.target.checked });
+      const checked = e.target.checked;
+      state.autoYieldBg = checked;
+      persistSettingPatch({ auto_yield_bg: checked }, () => { state.autoYieldBg = !checked; e.target.checked = !checked; });
     });
     $("#setting-auto-yield-light").addEventListener("change", (e) => {
-      state.autoYieldLight = e.target.checked;
-      persistSettingPatch({ auto_yield_light: e.target.checked });
+      const checked = e.target.checked;
+      state.autoYieldLight = checked;
+      persistSettingPatch({ auto_yield_light: checked }, () => { state.autoYieldLight = !checked; e.target.checked = !checked; });
+    });
+
+    $("#clear-cloud-key-btn").addEventListener("click", async () => {
+      try {
+        serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify({ clear_cloud_api_key: true }) });
+        environment = await apiJson("/api/setup/inspect");
+        syncEnvironmentUI(true);
+        showToast("已清除本地保存的云端 API Key");
+      } catch (err) {
+        showToast(err.message);
+      }
     });
 
     $("#save-engine-settings-btn").addEventListener("click", async () => {
+      const hadKey = Boolean(serverSettings.cloud_api_key_set);
+      const prevBase = serverSettings.cloud_api_base || "";
+      const nextBase = ($("#cloud-url-input").value || "").trim();
+      const rawKey = ($("#cloud-key-input").value || "").trim();
       const patch = {
-        cloud_api_base: ($("#cloud-url-input").value || "").trim(),
+        cloud_api_base: nextBase,
         cloud_model: ($("#cloud-model-input").value || "").trim() || "gpt-image-1",
         local_qil_path: ($("#local-qil-path-input").value || "").trim(),
       };
-      const rawKey = ($("#cloud-key-input").value || "").trim();
       if (rawKey) patch.cloud_api_key = rawKey;
       try {
         serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify(patch) });
-        $("#cloud-key-input").value = "";
         environment = await apiJson("/api/setup/inspect");
-        syncEnvironmentUI();
-        showToast("已保存生图引擎配置");
+        syncEnvironmentUI(true);
+        if (hadKey && nextBase !== prevBase && !rawKey && !serverSettings.cloud_api_key_set) {
+          showToast("接口地址已变更，为防密钥外泄已自动清空旧 API Key，请重新填写新密钥");
+        } else {
+          showToast("已保存生图引擎配置");
+        }
       } catch (err) {
         showToast(err.message);
       }
@@ -1989,23 +2705,31 @@
 
     $("#test-engine-btn").addEventListener("click", async () => {
       try {
-        environment = await apiJson("/api/setup/test-engine", { method: "POST", body: "{}" });
-        syncEnvironmentUI();
-        showToast(environment.local_ready ? "本机千问引擎检测通过，可直接出图" : "已完成本机环境重新检测");
+        const probePath = ($("#local-qil-path-input").value || "").trim();
+        environment = await apiJson("/api/setup/test-engine", {
+          method: "POST",
+          body: JSON.stringify({ local_qil_path: probePath }),
+        });
+        syncEnvironmentUI(false);
+        showToast(environment.local_ready ? "本机千问引擎检测通过，可直接出图" : "未检测到本机千问引擎，可改用云端或演示模式");
       } catch (err) {
         showToast(err.message);
       }
     });
 
-    // Onboarding Wizard (Real Hardware Inspection!)
+    // Onboarding Wizard (Honest Detection & Clean Error Reset!)
     const openOnboarding = async () => {
       closeDialogSmooth($("#settings-dialog"));
       $("#onboard-progress-box").hidden = true;
-      $("#onboarding-dialog").showModal();
+      $("#start-onboard-btn").disabled = false;
+      openDialogModal($("#onboarding-dialog"));
       try {
         environment = await apiJson("/api/setup/inspect");
-        syncEnvironmentUI();
-      } catch (_) {}
+        syncEnvironmentUI(false);
+      } catch (err) {
+        $("#onboard-scan-gpu").textContent = "检测失败";
+        $("#onboard-scan-engine").textContent = err.message;
+      }
     };
     $("#open-onboarding-btn").addEventListener("click", openOnboarding);
     $("#reopen-onboarding-btn").addEventListener("click", openOnboarding);
@@ -2013,30 +2737,56 @@
       $$("[data-onboard-route]").forEach((x) => x.classList.toggle("active", x === c));
     }));
     $("#start-onboard-btn").addEventListener("click", async () => {
+      if (isOnboardingRunning) return;
+      isOnboardingRunning = true;
+      $("#start-onboard-btn").disabled = true;
       const selectedRoute = document.querySelector("[data-onboard-route].active")?.dataset.onboardRoute || "local";
       $("#onboard-progress-box").hidden = false;
-      $("#onboard-progress-text").textContent = "正在验证本机显卡与模型目录…";
+      $("#onboard-progress-text").textContent = "正在验证本机显卡与生图通道…";
       $("#onboard-progress-pct").textContent = "40%";
       $("#onboard-progress-fill").style.inlineSize = "40%";
       try {
         environment = await apiJson("/api/setup/test-engine", { method: "POST", body: "{}" });
-        syncEnvironmentUI();
+        if (!$("#onboarding-dialog").open) return;
+        syncEnvironmentUI(false);
+
+        if (selectedRoute === "cloud" && !environment.cloud_configured) {
+          await persistSettingPatch({ onboarding_done: true, channel: "cloud_ref" });
+          if (!$("#onboarding-dialog").open) return;
+          setChannel("cloud_ref", false);
+          await closeDialogSmooth($("#onboarding-dialog"));
+          openSettingsAt("engine");
+          showToast("请先填写云端接口地址与 API Key 后保存即可使用");
+          return;
+        }
+
         const chosenChannel =
           selectedRoute === "cloud"
             ? "cloud_ref"
             : environment.local_ready
               ? "local_qwen"
               : "demo";
-        setChannel(chosenChannel);
-        persistSettingPatch({ onboarding_done: true, channel: chosenChannel });
-        $("#onboard-progress-text").textContent = "环境体检完成，已切换到最佳通道";
+        await persistSettingPatch({ onboarding_done: true, channel: chosenChannel });
+        if (!$("#onboarding-dialog").open) return;
+        setChannel(chosenChannel, false);
+        $("#onboard-progress-text").textContent = "环境体检完成";
         $("#onboard-progress-pct").textContent = "100%";
         $("#onboard-progress-fill").style.inlineSize = "100%";
-        await new Promise((r) => setTimeout(r, 260));
+        await new Promise((r) => setTimeout(r, 240));
+        if (!$("#onboarding-dialog").open) return;
         await closeDialogSmooth($("#onboarding-dialog"));
-        showToast(`已就绪：当前通道【${CHANNEL_LABELS[chosenChannel]?.short}】`);
+        if (selectedRoute === "local" && !environment.local_ready) {
+          showToast("本机尚未检测到 qil.exe，已暂时切换至【演示模式】，可在设置中配置路径");
+        } else {
+          showToast(`已就绪：当前通道【${CHANNEL_LABELS[chosenChannel]?.short}】`);
+        }
       } catch (err) {
+        $("#onboard-progress-box").hidden = true;
+        $("#onboard-progress-fill").style.inlineSize = "0%";
         showToast(err.message);
+      } finally {
+        isOnboardingRunning = false;
+        $("#start-onboard-btn").disabled = false;
       }
     });
 
@@ -2051,19 +2801,18 @@
       } else if (state.inspectStyleId) {
         state.styleMode = "world";
         state.worldId = state.inspectStyleId;
-        renderWorldSelectors();
         syncStudioUI();
         switchView("studio");
       }
       closeDialogSmooth($("#sheet-dialog"));
     });
 
-    const openCustomCreator = () => {
-      setCustomCharStep(1);
-      $("#custom-char-dialog").showModal();
+    $("#open-custom-char-btn").addEventListener("click", () => {
+      resetCustomCreator();
+      openDialogModal($("#custom-char-dialog"));
       $("#new-char-name").focus();
-    };
-    $("#open-custom-char-btn").addEventListener("click", openCustomCreator);
+    });
+    $("#custom-char-dialog").addEventListener("close", resetCustomCreator);
 
     $$("[data-base-char]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -2072,18 +2821,29 @@
       });
     });
 
-    let isPreviewingCustom = false;
     const generateCustomPreview = async () => {
-      if (isPreviewingCustom) return;
-      const raw = $("#new-char-name").value.trim().replace(/^奶+/, "");
+      const raw = $("#new-char-name").value.trim().replace(/^奶/, "").trim();
       const trait = $("#new-char-trait").value.trim();
-      if (!raw || !trait) return;
-      isPreviewingCustom = true;
+      if (!raw) {
+        showToast("请输入有效的角色名称（不能只填空格或单个“奶”字）");
+        $("#new-char-name").focus();
+        return;
+      }
+      if (!trait) {
+        showToast("请描述新角色的外形特征");
+        $("#new-char-trait").focus();
+        return;
+      }
+
+      const mySeq = ++ccPreviewSeq;
       state.ccPendingName = `奶${raw}`;
       state.ccPendingTrait = trait;
       state.ccPreviewUrl = "";
       const base = getChar(state.ccBaseChar);
+      $("#cc-preview-sheet").hidden = true;
+      $("#cc-preview-placeholder").hidden = false;
       $("#cc-preview-summary").textContent = `正在生成 ${state.ccPendingName} 三视图预览，请稍候…`;
+      $("#cc-back-btn").disabled = true;
       $("#cc-reroll-btn").disabled = true;
       $("#cc-confirm-save-btn").disabled = true;
       setCustomCharStep(2);
@@ -2097,16 +2857,24 @@
             channel: state.channel,
           }),
         });
+        if (mySeq !== ccPreviewSeq) return;
         state.ccPreviewUrl = res.previewUrl;
         $("#cc-preview-sheet").src = safeAssetUrl(res.previewUrl);
-        $("#cc-preview-summary").textContent = `名称：${res.name} · 底座：${base.name} · 特征：${trait}`;
+        $("#cc-preview-sheet").hidden = false;
+        $("#cc-preview-placeholder").hidden = true;
+        const demoTag = res.isDemoPlaceholder ? "（演示模式底座占位预览）" : "";
+        $("#cc-preview-summary").textContent = `名称：${res.name} · 底座：${base.name} · 特征：${trait}${demoTag}`;
         $("#cc-confirm-save-btn").disabled = false;
       } catch (err) {
+        if (mySeq !== ccPreviewSeq) return;
+        $("#cc-preview-placeholder").hidden = true;
         $("#cc-preview-summary").textContent = `预览生成失败：${err.message}`;
         showToast(err.message);
       } finally {
-        isPreviewingCustom = false;
-        $("#cc-reroll-btn").disabled = false;
+        if (mySeq === ccPreviewSeq) {
+          $("#cc-back-btn").disabled = false;
+          $("#cc-reroll-btn").disabled = false;
+        }
       }
     };
 
@@ -2114,11 +2882,16 @@
       e.preventDefault();
       generateCustomPreview();
     });
-    $("#cc-back-btn").addEventListener("click", () => setCustomCharStep(1));
+    $("#cc-back-btn").addEventListener("click", () => {
+      ccPreviewSeq += 1;
+      setCustomCharStep(1);
+    });
     $("#cc-reroll-btn").addEventListener("click", () => generateCustomPreview());
 
     $("#cc-confirm-save-btn").addEventListener("click", async () => {
-      if (!state.ccPreviewUrl) return;
+      if (!state.ccPreviewUrl || isSavingCustomChar) return;
+      isSavingCustomChar = true;
+      $("#cc-confirm-save-btn").disabled = true;
       try {
         const newChar = await apiJson("/api/custom-characters/save", {
           method: "POST",
@@ -2132,16 +2905,18 @@
         characters.push(newChar);
         state.selectedCharIds = [newChar.id];
         state.genMode = "single";
-        $("#new-char-name").value = "";
-        $("#new-char-trait").value = "";
+        resetCustomCreator();
         renderAssetsView();
         renderCharacterSelectors();
         syncStudioUI();
-        closeDialogSmooth($("#custom-char-dialog"));
+        await closeDialogSmooth($("#custom-char-dialog"));
         switchView("studio");
         showToast(`已将“${newChar.name}”永久存入素材库`);
       } catch (err) {
         showToast(err.message);
+      } finally {
+        isSavingCustomChar = false;
+        $("#cc-confirm-save-btn").disabled = !state.ccPreviewUrl;
       }
     });
   }
@@ -2163,7 +2938,12 @@
       serverSettings = boot.settings || {};
       environment = boot.environment || null;
 
-      state.channel = serverSettings.channel || (environment?.recommended_channel || "demo");
+      // On fresh installs without a local engine, fall back to recommended_channel smoothly
+      const configuredChan = serverSettings.channel;
+      state.channel =
+        configuredChan === "local_qwen" && environment && !environment.local_ready && !serverSettings.onboarding_done
+          ? (environment.recommended_channel || "demo")
+          : (configuredChan || environment?.recommended_channel || "demo");
       state.speed = serverSettings.quality || "turbo";
       state.submitKey = serverSettings.submit_key || "enter";
       state.autoYieldBg = serverSettings.auto_yield_bg !== false;
@@ -2179,7 +2959,7 @@
       renderScenePresetsAndRatios();
       applyScheme(getCurrentScheme(), false);
       setStudioLayout(serverSettings.layout || "chat", false);
-      syncEnvironmentUI();
+      syncEnvironmentUI(true);
       renderAssetsView();
 
       if (sessions.length > 0) {

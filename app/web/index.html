@@ -133,12 +133,23 @@
         <aside class="version-rail" aria-label="生成版本列表">
           <div class="version-rail-title" id="version-rail-count">版本 3</div>
           <div class="version-rail-list" id="version-strip" role="listbox" aria-label="生成历史版本"></div>
+          <button type="button" class="ver-add-btn" id="ver-add-btn" title="再抽一组新版本" aria-label="再抽一张">
+            <i class="ph ph-plus" aria-hidden="true"></i>
+          </button>
         </aside>
 
         <!-- Center Stage + Chat Composer -->
         <div class="studio-main-col">
           <div class="studio-stage" id="studio-stage">
             <div class="stage-inner" id="stage-inner">
+              <!-- Dismissible Conflict Override Banner (never overwritten by completion toast!) -->
+              <div class="studio-conflict-banner" id="studio-conflict-banner" hidden role="status" aria-live="polite">
+                <div class="conflict-banner-list" id="studio-conflict-list"></div>
+                <button type="button" class="icon-btn icon-btn-sm" id="dismiss-conflict-banner-btn" aria-label="关闭冲突提示">
+                  <i class="ph ph-x" aria-hidden="true"></i>
+                </button>
+              </div>
+
               <!-- Single Image Artwork View -->
               <div class="artwork-card" id="single-artwork-card">
                 <div class="artwork-frame" id="artwork-frame">
@@ -236,14 +247,6 @@
                     </div>
                   </div>
                   <div class="multi-focus-strip" id="multi-focus-strip" role="listbox" aria-label="切换本组候选图"></div>
-                </div>
-
-                <div class="gen-progress-overlay batch-progress-overlay" id="batch-progress-overlay" hidden role="status" aria-live="polite">
-                  <div class="spinner" aria-hidden="true"></div>
-                  <div class="progress-step" id="batch-progress-step">正在按同一参数生成多张作品…</div>
-                  <div class="progress-bar-track">
-                    <div class="progress-bar-fill" id="batch-progress-bar-fill"></div>
-                  </div>
                 </div>
 
                 <div class="artwork-action-bar">
@@ -376,7 +379,7 @@
                 </button>
                 <button type="button" class="mini-seg-btn" data-gen-mode="group">
                   <i class="ph ph-users-three" aria-hidden="true"></i>
-                  <span>多人同框</span>
+                  <span>同框</span>
                 </button>
               </div>
             </div>
@@ -414,10 +417,10 @@
               <div class="wb-section-head">
                 <span class="wb-title">画面风格</span>
               </div>
-              <div class="segmented-control seg-sm" id="wb-style-mode-seg" role="tablist">
-                <button type="button" class="seg-btn active" data-wb-style-mode="world">风格库</button>
-                <button type="button" class="seg-btn" data-wb-style-mode="custom">自定义</button>
-                <button type="button" class="seg-btn" data-wb-style-mode="ref">参考图</button>
+              <div class="segmented-control" id="wb-style-mode-seg" role="tablist" aria-label="画面风格模式">
+                <button type="button" class="seg-btn active" data-wb-style-mode="world" role="tab" aria-selected="true">风格库</button>
+                <button type="button" class="seg-btn" data-wb-style-mode="custom" role="tab" aria-selected="false">自定义</button>
+                <button type="button" class="seg-btn" data-wb-style-mode="ref" role="tab" aria-selected="false">参考图</button>
               </div>
 
               <div id="wb-style-world-box" class="wb-subbox">
@@ -429,6 +432,10 @@
               </div>
 
               <div id="wb-style-ref-box" class="wb-subbox" hidden>
+                <div class="wb-ref-preview-row" id="wb-style-ref-preview-wrap" hidden>
+                  <img id="wb-style-ref-preview" class="wb-ref-thumb" src="" alt="已选风格参考图" />
+                  <span id="wb-style-ref-name" class="wb-ref-name"></span>
+                </div>
                 <button type="button" class="tool-btn wb-full-btn" id="wb-pick-style-ref-btn">
                   <i class="ph ph-upload-simple" aria-hidden="true"></i>
                   <span>上传风格参考图</span>
@@ -567,7 +574,8 @@
               <select id="works-type-filter" class="native-select works-select" aria-label="按来源筛选">
                 <option value="all">全部类型</option>
                 <option value="single">单图作品</option>
-                <option value="batch">套图作品</option>
+                <option value="multi">单次多张</option>
+                <option value="batch">角色套图</option>
               </select>
               <select id="works-sort-select" class="native-select works-select" aria-label="排序方式">
                 <option value="newest">最新生成</option>
@@ -900,7 +908,7 @@
               </div>
             </div>
 
-            <div class="settings-block" data-search-text="本地 显卡 质量 快速 标准精绘">
+            <div class="settings-block" data-search-text="本地 显卡 质量 快速 标准精绘 qil 路径">
               <div class="settings-block-title">本地引擎设置</div>
               <div class="settings-card-group">
                 <div class="settings-row">
@@ -920,10 +928,14 @@
                     <button type="button" class="mini-seg-btn active" data-speed="base">标准精绘</button>
                   </div>
                 </div>
+                <div class="settings-row settings-row-col">
+                  <label for="local-qil-path-input" class="wb-row-label">本地千问程序路径（可选，留空自动检测）</label>
+                  <input type="text" id="local-qil-path-input" class="popover-input" placeholder="例如：D:\qwen-image-local\qil.exe（留空自动查找）" />
+                </div>
               </div>
             </div>
 
-            <div class="settings-block" data-search-text="云端 API Key 接口地址 Base URL">
+            <div class="settings-block" data-search-text="云端 API Key 接口地址 Base URL 清除密钥">
               <div class="settings-block-title">云端接口配置</div>
               <div class="settings-card-group">
                 <div class="settings-row settings-row-col">
@@ -935,12 +947,11 @@
                   <input type="text" id="cloud-model-input" class="popover-input" placeholder="gpt-image-1" />
                 </div>
                 <div class="settings-row settings-row-col">
-                  <label for="cloud-key-input" class="wb-row-label">API Key（仅保存在本地设备，绝不上传或明文回传）</label>
+                  <div class="settings-key-head">
+                    <label for="cloud-key-input" class="wb-row-label">API Key（仅保存在本地设备，绝不上传或明文回传）</label>
+                    <button type="button" class="mini-action-btn" id="clear-cloud-key-btn" hidden>清除已存密钥</button>
+                  </div>
                   <input type="password" id="cloud-key-input" class="popover-input" placeholder="请输入 API Key（留空保持原有密钥）" />
-                </div>
-                <div class="settings-row settings-row-col">
-                  <label for="local-qil-path-input" class="wb-row-label">本地千问程序路径（可选，留空自动检测）</label>
-                  <input type="text" id="local-qil-path-input" class="popover-input" placeholder="例如：D:\qwen-image-local\qil.exe（留空自动查找）" />
                 </div>
                 <div class="settings-save-bar">
                   <button type="button" class="pill-btn" id="test-engine-btn">重新检测本机环境</button>
@@ -972,6 +983,7 @@
               </div>
             </div>
           </div>
+          <div class="empty-state" id="settings-empty-state" hidden>未找到匹配的设置项，请换个关键词试试。</div>
         </div>
       </div>
     </div>
@@ -1125,7 +1137,11 @@
 
     <div class="dialog-body" id="custom-char-step2" hidden>
       <div class="cc-preview-box">
-        <img id="cc-preview-sheet" src="assets/characters/xiaonaiwa/sheet.png" alt="新角色三视图预览" />
+        <div class="cc-preview-placeholder" id="cc-preview-placeholder" hidden>
+          <div class="spinner-sm" aria-hidden="true"></div>
+          <span>正在绘制三视图预览…</span>
+        </div>
+        <img id="cc-preview-sheet" src="" alt="新角色三视图预览" hidden />
       </div>
       <div class="cc-preview-summary" id="cc-preview-summary"></div>
       <div class="dialog-footer">
@@ -1159,7 +1175,7 @@
         <button type="button" class="layout-option-card active" data-onboard-route="local">
           <div class="route-card-head">
             <span class="card-title-row"><i class="ph ph-cpu card-icon-sm" aria-hidden="true"></i><strong>本地模型（推荐）</strong></span>
-            <span class="status-pill ok">可直接使用</span>
+            <span class="status-pill ok" id="onboard-local-badge">检测中</span>
           </div>
           <span>复用本机已安装的千问模型；如尚未安装，可在设置中填写 qil.exe 路径或改用云端 / 演示模式。</span>
         </button>
