@@ -96,7 +96,7 @@ class TestPromptCompiler(unittest.TestCase):
         self.assertEqual(t.reference_strategy, "custom_single_canvas")
         self.assertEqual(len(t.reference_images), 1)  # Daytime photo board dropped!
         self.assertTrue(any(c["type"] == "lighting_yielded" for c in t.conflicts_resolved))
-        self.assertIn("不要出现违和的白天蓝天", t.instruction)
+        self.assertIn("不要出现违和的白天晴空蓝天", t.instruction)
         # Quadruped anti-floating-prop guardrail
         self.assertIn("四足", t.instruction)
         self.assertIn("绝对不要悬空漂浮", t.instruction)
@@ -113,7 +113,7 @@ class TestPromptCompiler(unittest.TestCase):
         t_oil = compile_generation_tasks(req_oil, self.presets)[0]
         self.assertEqual(t_oil.reference_strategy, "blank_canvas_first")
         self.assertEqual(len(t_oil.reference_images), 2)
-        self.assertIn("完全放弃 <image3> 原有的白天或预设光照", t_oil.instruction)
+        self.assertIn("完全放弃 <image3> 原有的白天晴空光照", t_oil.instruction)
 
         # Night photo style + daytime prompt yields night lighting cleanly without contradictory wording
         req_day = CompileRequest(
@@ -208,6 +208,139 @@ class TestPromptCompiler(unittest.TestCase):
         enhanced = enhance_scene_prompt("吃火锅")
         self.assertIn("火锅", enhanced)
         self.assertGreater(len(enhanced), 20)
+        # Strictly idempotent across short templates, English prompts, and long text
+        self.assertEqual(enhanced, enhance_scene_prompt(enhanced))
+        for kw in ("加班", "摸鱼", "喝奶茶", "露营", "滑雪", "看海", "睡觉"):
+            once = enhance_scene_prompt(kw)
+            self.assertEqual(once, enhance_scene_prompt(once))
+        en_once = enhance_scene_prompt("drinking hot coffee by a rainy window")
+        self.assertNotIn("，", en_once)
+        self.assertEqual(en_once, enhance_scene_prompt(en_once))
+        long_text = "一只奶蛙安静地坐在" + "古镇青石板路旁的竹椅上喝茶看细雨打湿屋檐" * 8
+        self.assertEqual(long_text, enhance_scene_prompt(long_text))
+
+    def test_compound_lighting_and_style_board_rules(self) -> None:
+        # "晴朗的夜晚" -> night wins over ambient "晴朗" -> daytime azure_horizon yields!
+        t_clear_night = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="在晴朗的夜晚仰望星空露营",
+                style_mode="world",
+                style_id="azure_horizon",
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertEqual(t_clear_night.reference_strategy, "custom_single_canvas")
+        self.assertEqual(t_clear_night.canvas_color, (24, 28, 36))
+        self.assertTrue(any(c["type"] == "lighting_yielded" for c in t_clear_night.conflicts_resolved))
+
+        # "白天逛霓虹街" -> explicit day wins over ambient "霓虹" -> neon_rain_cyber drops clashing neon board!
+        t_day_neon = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="白天在热闹的霓虹灯招牌街头逛街吃冰淇淋",
+                style_mode="world",
+                style_id="neon_rain_cyber",
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertEqual(t_day_neon.reference_strategy, "custom_single_canvas")
+        self.assertEqual(len(t_day_neon.reference_images), 1)
+        self.assertIn("不要出现违和的暗夜霓虹", t_day_neon.instruction)
+
+        # pastel_mist natively has morning mist -> 大雾 must NOT conflict
+        t_mist = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="在大雾弥漫的森林小径散步",
+                style_mode="world",
+                style_id="pastel_mist",
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertFalse(any(c["type"] == "lighting_yielded" for c in t_mist.conflicts_resolved))
+
+        # retro_ccd_flash works in rainy scenes without dropping board
+        t_ccd = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="下雪天在街角自拍比耶",
+                style_mode="world",
+                style_id="retro_ccd_flash",
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertEqual(t_ccd.reference_strategy, "blank_canvas_first")
+        self.assertFalse(any(c["type"] == "lighting_yielded" for c in t_ccd.conflicts_resolved))
+
+    def test_solid_bg_edge_cases_and_anatomy_guardrails(self) -> None:
+        # solid_bg + style_mode="ref" without file MUST still raise ValueError
+        with self.assertRaises(ValueError):
+            compile_generation_tasks(
+                CompileRequest(char_ids=["naiwa"], solid_bg=True, style_mode="ref", style_ref_path=None),
+                self.presets,
+            )
+
+        # neon_rain_cyber must NOT inject neon rain texture onto pure-white sticker
+        t_white_neon = compile_generation_tasks(
+            CompileRequest(char_ids=["naiwa"], solid_bg=True, style_mode="world", style_id="neon_rain_cyber"),
+            self.presets,
+        )[0]
+        self.assertEqual(t_white_neon.reference_strategy, "solid_white_canvas")
+        self.assertNotIn("霓虹", t_white_neon.instruction)
+
+        # Flat ink style on solid_bg avoids studio-lighting contradiction
+        t_white_ink = compile_generation_tasks(
+            CompileRequest(char_ids=["naiwa"], solid_bg=True, style_mode="world", style_id="shuimo_ink"),
+            self.presets,
+        )[0]
+        self.assertNotIn("柔和立体影棚光影", t_white_ink.instruction)
+
+        # Armless character with headwear + held prop keeps headwear natural and grounds held prop
+        t_egg = compile_generation_tasks(
+            CompileRequest(char_ids=["naidan"], scene_text="戴着草帽喝珍珠奶茶", style_id="pastel_mist"),
+            self.presets,
+        )[0]
+        self.assertIn("头饰或眼镜自然佩戴在头部", t_egg.instruction)
+        self.assertIn("自然平放在身前地面或桌面上", t_egg.instruction)
+
+        # Quadruped naimao preserves cat tail even when both umbrella and prop are present
+        t_cat = compile_generation_tasks(
+            CompileRequest(char_ids=["naimao"], scene_text="雨天打着雨伞端着热牛奶", style_id="pastel_mist"),
+            self.presets,
+        )[0]
+        self.assertIn("猫尾", t_cat.instruction)
+        self.assertIn("雨帽", t_cat.instruction)
+        self.assertIn("用嘴自然轻衔", t_cat.instruction)
+
+        # Editing native_embed preset text disables direct_style_embed so new details aren't locked out
+        t_edited_preset = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_preset_id="pond_fishing",
+                scene_text="在睡莲池塘边开着红色小跑车漂移",
+                style_mode="world",
+                style_id="impressionist_oil",
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertEqual(t_edited_preset.reference_strategy, "blank_canvas_first")
+
+        # Duplicate char IDs deduplicated & invalid IDs strictly rejected
+        t_dedup = compile_generation_tasks(
+            CompileRequest(char_ids=["naiwa", "naiwa"], gen_mode="group", scene_text="开心散步"),
+            self.presets,
+        )
+        self.assertEqual(t_dedup[0].target_char_ids, ["naiwa"])
+        with self.assertRaises(ValueError):
+            compile_generation_tasks(CompileRequest(char_ids=["not_a_real_char"]), self.presets)
+        with self.assertRaises(ValueError):
+            compile_generation_tasks(CompileRequest(char_ids=["naiwa"], ratio="99:1"), self.presets)
 
 
 if __name__ == "__main__":

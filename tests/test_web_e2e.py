@@ -95,6 +95,181 @@ class TestWebE2E(unittest.TestCase):
               .map(i => i.getAttribute('src'))""")
             self.assertEqual(broken, [])
 
+            # 4. Works batch selection contrast & hidden-selection pruning on filter switch
+            page.locator("#works-batch-toggle-btn").click()
+            page.wait_for_timeout(150)
+            page.locator("#works-grid .work-card-media").first.click()
+            page.wait_for_timeout(120)
+            self.assertIn("已选 1 张", page.locator("#works-selected-count").inner_text())
+            badge_colors = page.evaluate("""() => {
+              const b = document.querySelector('#works-grid .work-card.selected .work-select-badge');
+              if (!b) return null;
+              const cs = getComputedStyle(b);
+              return { color: cs.color, bg: cs.backgroundColor };
+            }""")
+            self.assertIsNotNone(badge_colors)
+            self.assertNotEqual(badge_colors["color"], badge_colors["bg"], "Selected checkmark invisible on badge!")
+
+            # Switching filter to something with no matching selected work MUST prune hidden selection to 0!
+            page.locator("#works-search-input").fill("绝对搜不到的关键词xyz999")
+            page.wait_for_timeout(150)
+            self.assertIn("已选 0 张", page.locator("#works-selected-count").inner_text())
+            page.locator("#works-search-input").fill("")
+            page.locator("#works-batch-toggle-btn").click()
+
+            # 5. Works detail prev/next navigation + nested dialog top-layer toast parenting
+            page.locator("#works-grid .work-card-media").first.click()
+            page.wait_for_timeout(180)
+            self.assertTrue(page.locator("#work-detail-dialog").evaluate("el => el.open"))
+            first_title = page.locator("#work-detail-title").inner_text()
+            page.locator("#work-next-btn").click()
+            page.wait_for_timeout(150)
+            self.assertNotEqual(first_title, "")
+            # Open nested Post-Caption dialog on top of Work Detail -> toast host MUST be post-caption-dialog!
+            page.locator("#work-detail-caption-btn").click()
+            page.wait_for_timeout(180)
+            toast_parent_id = page.evaluate("() => document.querySelector('#app-toast')?.parentElement?.id || ''")
+            self.assertEqual(toast_parent_id, "post-caption-dialog")
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(150)
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(150)
+
+            # 6. Custom Character 4-card single row + two-step create & delete
+            page.locator(".sidebar-nav [data-view='assets']").click()
+            page.wait_for_timeout(150)
+            page.locator("#assets-tab-seg [data-asset-tab='characters']").click()
+            page.locator("#open-custom-char-btn").click()
+            page.wait_for_timeout(180)
+            base_tops = page.evaluate("""() => [...document.querySelectorAll('#cc-base-grid .base-char-btn')]
+              .map(c => Math.round(c.getBoundingClientRect().top))""")
+            self.assertEqual(len(set(base_tops)), 1, f"Base char cards wrapped unevenly: {base_tops}")
+
+            page.locator("#new-char-name").fill("水豚")
+            page.locator("#new-char-trait").fill("头顶小橘子淡定眯眼")
+            # Pressing Escape must immediately reset Custom Character Creator back to Step 1
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(150)
+            self.assertEqual(page.locator("#new-char-name").input_value(), "")
+            page.locator("#open-custom-char-btn").click()
+            page.wait_for_timeout(150)
+            page.locator("#new-char-name").fill("水豚")
+            page.locator("#new-char-trait").fill("头顶小橘子淡定眯眼")
+            page.locator("#custom-char-step1 button[type='submit']").click()
+            page.wait_for_function(
+                "() => !document.querySelector('#custom-char-step2').hidden && !document.querySelector('#cc-preview-sheet').hidden",
+                timeout=10000,
+            )
+            page.locator("#cc-confirm-save-btn").click()
+            page.wait_for_timeout(250)
+            self.assertEqual(page.locator("#characters-grid .char-card").count(), 9)
+
+            # Delete newly created custom char with confirm dialog accepted
+            page.once("dialog", lambda d: d.accept())
+            page.locator("[data-del-custom-char]").first.click()
+            page.wait_for_timeout(250)
+            self.assertEqual(page.locator("#characters-grid .char-card").count(), 8)
+
+            # 7. Settings dialog search, empty state, and exact active tab restore after clear
+            page.locator("#open-settings-btn").click()
+            page.wait_for_timeout(180)
+            page.locator(".settings-nav [data-settings-tab='engine']").click()
+            page.wait_for_timeout(120)
+            page.locator("#settings-search").fill("完全不存在的设置项zzz")
+            page.wait_for_timeout(120)
+            self.assertFalse(page.locator("#settings-empty-state").is_hidden())
+            page.locator("#settings-search").fill("")
+            page.wait_for_timeout(120)
+            self.assertTrue(page.locator("#settings-empty-state").is_hidden())
+            self.assertEqual(page.locator("#settings-section-title").inner_text(), "生图引擎")
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(150)
+
+            # 8. Conflict override banner appears on night prompt + daytime style in demo mode, and persists
+            page.locator(".sidebar-nav [data-view='studio']").click()
+            page.locator("#titlebar-layout-switch [data-layout='chat']").click()
+            page.locator("#new-creation-btn").click()
+            page.wait_for_timeout(150)
+            page.locator("#count-trigger").click()
+            page.locator("#count-list [data-gen-count='1']").click()
+            page.locator("#channel-trigger").click()
+            page.locator("#channel-list [data-channel='demo']").click()
+            page.locator("#style-picker-trigger").click()
+            page.locator("#popover-world-list [data-world-id='azure_horizon']").click()
+            page.locator("#scene-input").fill("深夜在路灯下喝热豆浆")
+            page.locator("#generate-submit-btn").click()
+            page.wait_for_function(
+                "() => !document.querySelector('#studio-conflict-banner').hidden && !document.querySelector('#single-artwork-card').hidden",
+                timeout=10000,
+            )
+            page.wait_for_function(
+                "() => document.querySelector('#gen-progress-overlay').hidden",
+                timeout=10000,
+            )
+            self.assertFalse(page.locator("#studio-conflict-banner").is_hidden())
+
+            # 9. Post-caption burn-in and clear back to none
+            page.locator("#open-post-caption-btn").click()
+            page.wait_for_timeout(180)
+            page.locator("#post-caption-style-row [data-post-cap='redbar']").click()
+            page.locator("#post-caption-input").fill("打工人永不认输")
+            page.locator("#apply-post-caption-btn").click()
+            page.wait_for_timeout(350)
+            self.assertIn("data/captioned/", page.locator("#stage-image").get_attribute("src") or "")
+
+            page.locator("#open-post-caption-btn").click()
+            page.wait_for_timeout(180)
+            page.locator("#post-caption-style-row [data-post-cap='none']").click()
+            page.locator("#apply-post-caption-btn").click()
+            page.wait_for_timeout(300)
+            self.assertNotIn("data/captioned/", page.locator("#stage-image").get_attribute("src") or "")
+
+            # 10. Single-image empty stage preserves full progress frame size (NEVER collapses to 2x2!)
+            empty_frame_size = page.evaluate("""() => {
+              const f = document.querySelector('#artwork-frame');
+              const img = document.querySelector('#stage-image');
+              const prevHidden = img.hidden;
+              img.hidden = true;
+              f.classList.add('is-empty-stage');
+              const r = f.getBoundingClientRect();
+              img.hidden = prevHidden;
+              f.classList.remove('is-empty-stage');
+              return { w: Math.round(r.width), h: Math.round(r.height) };
+            }""")
+            self.assertGreaterEqual(empty_frame_size["w"], 250, f"Empty stage collapsed horizontally: {empty_frame_size}")
+            self.assertGreaterEqual(empty_frame_size["h"], 260, f"Empty stage collapsed vertically: {empty_frame_size}")
+
+            # 11. Narrow viewport (860x720) has zero horizontal overflow & usable settings dialog + 560px single-col grid
+            page.set_viewport_size({"width": 860, "height": 720})
+            page.wait_for_timeout(200)
+            ov = page.evaluate("() => ({sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth})")
+            self.assertLessEqual(ov["sw"], ov["cw"] + 2, f"Narrow viewport overflow: {ov}")
+            page.locator("#open-settings-btn").click()
+            page.wait_for_timeout(180)
+            s_rect = page.evaluate("""() => {
+              const d = document.querySelector('#settings-dialog').getBoundingClientRect();
+              return { bottom: d.bottom, vh: window.innerHeight, w: d.width, vw: window.innerWidth };
+            }""")
+            self.assertLessEqual(s_rect["bottom"], s_rect["vh"] + 4)
+            self.assertLessEqual(s_rect["w"], s_rect["vw"] + 4)
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(150)
+
+            # Verify @container canvas (max-width: 520px) collapses 4-card grid cleanly to 1 column
+            page.set_viewport_size({"width": 560, "height": 720})
+            page.wait_for_timeout(180)
+            narrow_cols = page.evaluate("""() => {
+              const g = document.querySelector('#batch-stage-grid');
+              const st = document.querySelector('#batch-artwork-stage');
+              const prevHidden = st.hidden;
+              st.hidden = false;
+              g.dataset.count = '4';
+              const cols = getComputedStyle(g).gridTemplateColumns.trim().split(/\\s+/).length;
+              st.hidden = prevHidden;
+              return cols;
+            }""")
+            self.assertEqual(narrow_cols, 1, f"4-card grid failed to collapse on narrow canvas: {narrow_cols} cols")
+
             ctx.close()
             browser.close()
 
