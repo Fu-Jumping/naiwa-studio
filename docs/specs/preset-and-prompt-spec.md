@@ -1,0 +1,87 @@
+# Naiwa Studio V2 预设数据结构与五层编译规范（Preset & Prompt Spec）
+
+> **适用范围**：本规范定义 `presets/` 目录下 4 个 V2 核心 JSON 文件（`schema_version: "2.0"`）的字段契约，以及 `app/prompt_compiler.py` 的五层提示词编译、两层防冲突让位与参考图路由规则。全部约束受 `tests/test_repo_hygiene.py` 与 `tests/test_prompt_compiler.py` 自动校验。
+
+---
+
+## 一、V2 四层预设文件总览
+
+| 文件路径 | 核心职责 | 界面对应模块 |
+| --- | --- | --- |
+| `presets/variants.json` | 8 位标准三视图角色、解剖类型护栏与自创「奶xx」模板 | 选角色弹窗 / 工作台角色格 / 素材库角色页 |
+| `presets/styles.json` | 12 套原创无主体艺术风格参考板与四槽位拆解 | 风格库弹窗 / 素材库风格页 |
+| `presets/scenes.json` | 精选场景预设、缩略图与 `native_embed` 显式标记 | 场景预设下拉面板 |
+| `presets/params.json` | 8 档纯数字比例、1/2/4 数量、画质档位、后期配字样式、生图通道与默认值 | 比例选择、张数、设置弹窗与后期配字弹窗 |
+
+---
+
+## 二、逐文件 Schema 规范（`schema_version: "2.0"`）
+
+### 2.1 `presets/variants.json`
+
+顶层键：`schema_version` (`"2.0"`)、`variants`（8 项）、`custom_template`。
+
+- **内置 8 位核心角色 ID**：`naiwa`（大奶蛙）、`xiaonaiwa`（小奶蛙）、`naidan`（奶蛋）、`naishu`（奶鼠）、`naidou`（奶豆）、`naigou`（奶狗）、`naimao`（奶猫）、`naifen`（奶粉）。
+- 每个角色必须包含：
+  - `id`、`name`、`en_name`
+  - `anatomy`：仅限 `"biped"`（双足）、`"quadruped"`（四足）、`"armless"`（无手臂）
+  - `sheet_path`（指向 `assets/characters/<id>/sheet.png`，标准纯白三视图）
+  - `thumb_path`（指向 `assets/characters/<id>/front.png`，512×512 正面方图）
+  - `sample_image`（指向 `assets/showcase/*.png`）
+  - `identity_anchor`（简明中文身份锚点）与 `anatomy_hint`（体态护栏说明）
+  - `default_style`（必须存在于 `presets/styles.json`）
+- **`custom_template`**：包含 `id` (`"custom_naixx"`)、`prefix_zh` (`"奶"`)、`base_options` 与含 `{name}`、`{trait}` 占位符的 `sheet_prompt_pattern`。
+
+### 2.2 `presets/styles.json`
+
+顶层键：`schema_version` (`"2.0"`)、`categories`、`styles`（12 项）。
+
+- **4 大艺术分类**：`photo`（摄影光影）、`painting`（经典绘画）、`print`（版画印刷）、`craft`（材质与未来）。
+- 每个风格对象必须包含：
+  - `id`、`name`、`en_name`、`category`
+  - `board_path`（指向 `assets/styles/<id>.jpg`，无主体无文字原创参考板）
+  - `sample_image`、`recommended_ratio`、`scene_affinity`
+  - **`slots`（四个独立可让位槽位）**：`lighting`（光线）、`palette`（配色）、`texture`（质感与媒介）、`composition`（构图），均不得为空。
+
+### 2.3 `presets/scenes.json`
+
+顶层键：`schema_version` (`"2.0"`)、`scenes`。
+- 第一项固定为 `id: "free"`（自由描述，无预设文本与缩略图）。
+- 其余场景预设包含 `id`、`label`、`thumb`、`char_id`、`style_id`、`text`，以及可选布尔值 `native_embed`（仅当该预设场景与同风格参考板 3:4 构图天然契合时才设为 `true`）。
+
+### 2.4 `presets/params.json`
+
+顶层键：`schema_version` (`"2.0"`)、`aspect_ratios`、`generation_counts`、`quality_presets`、`caption_styles`、`channels`、`defaults`。
+- **`aspect_ratios`**：固定提供 8 档纯数字比例，宽高均按 64 倍数对齐：`1:1` (1024×1024)、`3:4` (896×1184)、`4:3` (1184×896)、`2:3` (832×1248)、`3:2` (1248×832)、`9:16` (768×1344)、`16:9` (1344×768)、`21:9` (1536×640)。
+- **`generation_counts`**：固定为 `[1, 2, 4]`。
+- **`quality_presets`**：`turbo`（快速模式）与 `base`（标准精绘）。
+- **`caption_styles`**：`none`、`redbar`、`whitebar`、`topstroke`。
+- **`channels`**：`local_qwen`、`cloud_ref`、`demo`。
+
+---
+
+## 三、五层编译、参考图路由与防冲突规则
+
+### 3.1 四种参考图路由策略（`reference_strategy`）
+
+| 策略名 | 送入生图模型的参考图顺序 | 触发条件 |
+| --- | --- | --- |
+| **`solid_white_canvas`** | `[纯白画布, 角色三视图..., (可选风格参考图)]` | 用户开启“纯白底”，且未因场景地点词自动让位（或已点击“强制纯白底”）。 |
+| **`custom_single_canvas`** | `[空白画布, 角色三视图...]` | 用户选择「自定义画风」；或选择了**摄影类风格**且触发了昼夜/天气光线冲突让位（剥离冲突摄影底图以防串色并加速）。 |
+| **`direct_style_embed`** | `[风格参考板, 角色三视图]` | 单角色 + `3:4` 比例 + 无光线冲突 + 画面描述为空或显式选中了 `native_embed: true` 的同风格场景预设。 |
+| **`blank_canvas_first`** | `[空白画布, 角色三视图..., 风格参考板]` | **所有自由编写新场景的默认通用路线**：强锁比例、完全重写背景构图、只迁移风格板笔触质感。 |
+
+### 3.2 两层防冲突自动让位机制
+
+1. **纯白底 vs 实景地点词**：开启纯白底但用户输入了明确环境地点（如“便利店”“咖啡馆”“雪地”等）且开启 `auto_yield_bg` 时，自动关闭纯白底以渲染完整环境，同时在结果提示条中提供一次性 **「强制纯白底」** 恢复按钮。
+2. **风格原光线 vs 用户明暗/天气词**：如选中白天高调风格却输入“深夜”“篝火”“暴雨”，系统自动让位风格的 `lighting` 槽位（若为摄影类风格同步剥离白天参考板），并附带一次性 **「恢复风格原光线」** 恢复按钮。
+
+### 3.3 多角色编译与上限
+
+- **单图（`single`）**：编译 1 条单角色任务（可搭配 `genCount` = 1 / 2 / 4 生成多张候选）。
+- **角色套图（`batch`）**：为每位选中角色各编译 1 条独立任务（最多 8 位角色），共享同一套风格与场景描述。
+- **多人同框（`group`）**：将最多 4 位角色三视图合并进同 1 条任务，并在指令中逐一按 `<imageK>` 锚定身份与防串色约束。
+
+### 3.4 后期配字隔离
+
+`captionStyle` 与 `captionText` 不参与 `prompt_compiler.py` 的生图指令编译，仅通过 `POST /api/works/{id}/caption` 调用 `app/captioner.py` 在成品图上用本机中文字体清晰绘制，原始无字成图始终完整保留。

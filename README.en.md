@@ -1,0 +1,112 @@
+<div align="center">
+
+# 🐸 Naiwa Studio · Milk-Frog Abstract Meme Creation Studio
+
+[简体中文](README.md) | **English**
+
+An open-source, zero-build desktop-style local creation studio for the **"Naiwa (Milk Frog)"** internet meme family—bundled with **8 standardized pure-white 3-view character sheets** and **12 original, copyright-safe art style boards**.<br>
+Reference-locked character identity · Blank-Canvas-First free scene composition · Dual Chat/Workbench layouts · 1 / 2 / 4 multi-image streaming · Supports Local `Qwen-Image-2.1`, Cloud Multi-Image Edit APIs, and zero-config Demo mode.
+
+`Python 3.12+` · `Zero Frontend Build` · `Offline Icons Bundled` · [`MIT License`](LICENSE)
+
+</div>
+
+---
+
+## ✨ Studio Screenshots & Real Local GPU Showcase
+
+### Desktop-Style Local Studio (Dark/Light Modes & Chat/Workbench Dual Layouts)
+
+> Double-click [`启动NaiwaStudio.bat`](启动NaiwaStudio.bat) on Windows or run `python start.py` to launch locally. Switch seamlessly between the streamlined Chat layout and the full Workbench sidebar, stream 1 / 2 / 4 variations per run, generate multi-character sets or co-starring group shots, burn clean Chinese captions offline, and export ZIP packs.
+
+| Chat Layout · Dark Mode (Streamlined Composer + Vertical Version Rail) | Workbench Layout · Light Mode (Side Inspector + 4-Up Comparison Grid) |
+| :---: | :---: |
+| ![Naiwa Studio Dark Chat Layout](assets/ui-preview-main.png) | ![Naiwa Studio Light Workbench Multi-Image Grid](assets/ui-preview-result.png) |
+
+### Real Local `Qwen-Image-2.1` Multi-Reference Outputs (Zero Background Lock-In)
+
+> All images below were generated locally via `Qwen-Image-2.1` directly from the repository's standardized character sheets and original style reference boards:
+
+| Big Naiwa · Impressionist Oil | Little Naiwa · Azure Horizon | Naidan · Needle-Felt Craft |
+| :---: | :---: | :---: |
+| ![Big Naiwa Impressionist Oil Pond Fishing](assets/showcase/oil_pond_naiwa.png) | ![Little Naiwa Azure Horizon Lake](assets/showcase/azure_xiaonaiwa.png) | ![Naidan Needle-Felt Craft Hill](assets/showcase/felt_naidan.png) |
+| **Big Naiwa · Ukiyo-e Woodblock (Free Ramen Shop)** | **Naishu · Shuimo Ink Wash** | **Big Naiwa + Naifen · Pastel Mist Group** |
+| ![Big Naiwa Ukiyo-e Ramen Shop](assets/showcase/ramen_ukiyoe_naiwa.png) | ![Naishu Shuimo Ink Wash Mountain](assets/showcase/shuimo_naishu.png) | ![Big Naiwa and Naifen Group Picnic](assets/showcase/picnic_group.png) |
+
+---
+
+## 🎯 Key Highlights
+
+- **Reference-Locked Identity via 8 Clean 3-View Character Sheets**: Instead of guessing character anatomy with brittle text essays, every generation passes standardized pure-white studio 3-view PNG sheets (`assets/characters/<id>/sheet.png`) alongside anatomy-aware guardrails (protecting armless characters like `Naidan`/`Naidou` and quadrupeds like `Naigou`/`Naimao`).
+- **Blank-Canvas-First Routing (Zero Background Lock-In)**: Placing a target-ratio blank canvas at `<image1>` unlocks all **8 numeric aspect ratios** (`1:1`, `3:4`, `4:3`, `2:3`, `3:2`, `9:16`, `16:9`, `21:9`) and transfers style texture/palette from `<image3>` without locking the scene to the style board's background layout.
+- **12 Original Style Boards + Free Text & Custom Image Styles**: Spans Photography, Classic Painting, Printmaking, and Craft/Future aesthetics—all subject-free and text-free. Two-layer conflict resolution automatically yields clashing lighting or solid-white backdrops to user scene prompts with one-click overrides.
+- **Single, Multi-Variation (1 / 2 / 4), Character Set & Group Modes**: Stream images into the stage as each finishes, compare in Grid or Focused Filmstrip view, reroll individual cards, or create custom `Nai-XX` 3-view sheets in a guided 2-step wizard.
+- **Offline Post-Captioning & Persistent Works Library**: Burn crisp Chinese captions (`none` / `redbar` / `whitebar` / `topstroke`) onto finished outputs via Pillow while always keeping clean originals; filter, star, batch-manage, and export ZIP archives locally.
+- **Three Execution Channels**: Local `Qwen-Image-2.1` (`qil.exe` with 8 GB VRAM auxiliary-reference downscaling & live progress), Cloud OpenAI-compatible `/images/edits` multi-reference APIs, and zero-config offline Demo mode.
+
+---
+
+## 🧩 Built-In Assets (`schema_version: "2.0"`)
+
+- **8 Core Characters (`presets/variants.json`)**: `naiwa` (Big Naiwa), `xiaonaiwa` (Little Naiwa), `naidan` (Naidan, armless), `naishu` (Naishu), `naidou` (Naidou, armless), `naigou` (Naigou, quadruped), `naimao` (Naimao, quadruped), `naifen` (Naifen).
+- **12 Original Style Worlds (`presets/styles.json`)**: `azure_horizon`, `amber_noir_film`, `retro_ccd_flash`, `pastel_mist`, `cobalt_gallery`, `biscuit_softbox`, `impressionist_oil`, `shuimo_ink`, `ukiyoe_woodblock`, `risograph_zine`, `needle_felt_craft`, `neon_rain_cyber`.
+- **8 Aspect Ratios & Multi-Count (`presets/params.json`)**: `1:1` (1024×1024), `3:4` (896×1184), `4:3` (1184×896), `2:3` (832×1248), `3:2` (1248×832), `9:16` (768×1344), `16:9` (1344×768), `21:9` (1536×640); `1 / 2 / 4` count; `turbo` / `base` quality.
+
+---
+
+## 🚀 Quickstart
+
+### 1. Install Minimal Dependencies (Python 3.12+)
+
+```bash
+pip install -r requirements.txt
+```
+
+### 2. Launch Naiwa Studio
+
+```bash
+python start.py
+```
+
+Or simply double-click `启动NaiwaStudio.bat` on Windows. The browser opens automatically at `http://127.0.0.1:8765`, and clicking **「配置向导」** in the top-right bar inspects your local GPU and engine availability.
+
+Useful flags:
+- Custom port: `python start.py --port 9000`
+- Headless start without opening browser: `python start.py --no-browser --port 8765`
+
+---
+
+## ⚙️ Engine Configuration (Settings UI or `.env`)
+
+Configure directly in **Settings → Generation Engine**, or copy [`.env.example`](.env.example) to `.env`:
+
+```env
+# Option 1: Local Qwen-Image-2.1 CLI (Recommended for 8 GB+ NVIDIA GPUs)
+NAIWA_QIL_PATH=C:\path\to\qil.exe
+# Optional: used by hardware inspection to probe local ComfyUI availability
+NAIWA_LOCAL_ENDPOINT=http://127.0.0.1:8188
+
+# Option 2: Cloud Multi-Reference API (OpenAI-compatible /images/edits)
+NAIWA_CLOUD_API_BASE=https://api.openai.com/v1
+NAIWA_CLOUD_API_KEY=your_local_api_key
+NAIWA_CLOUD_MODEL=gpt-image-1
+```
+
+See [docs/architecture/image-generation-design.md](docs/architecture/image-generation-design.md) and [docs/specs/preset-and-prompt-spec.md](docs/specs/preset-and-prompt-spec.md) for architecture and preset schema details.
+
+---
+
+## 🤝 Contributing & Verification
+
+Read [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), [COMMIT_CONVENTION.md](COMMIT_CONVENTION.md), and [.agents/skills/nawa-collab/SKILL.md](.agents/skills/nawa-collab/SKILL.md) before opening a pull request. Run the full test suite locally:
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+---
+
+## 📄 License & Non-Commercial Notice
+
+- Code, presets, and original style boards are released under the [MIT License](LICENSE).
+- **Non-Commercial Fan Creation Notice**: Intended strictly for open-source technical learning and personal, non-commercial meme entertainment. Do not use generated assets for trademark registration or unauthorized commercial exploitation.
