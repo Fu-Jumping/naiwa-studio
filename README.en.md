@@ -4,7 +4,7 @@
 
 [简体中文](README.md) | **English**
 
-An open-source, zero-build desktop-style local creation studio for the **"Naiwa (Milk Frog)"** internet meme family—bundled with **8 standardized pure-white 3-view character sheets** and **12 original, copyright-safe art style boards**.<br>
+An open-source, zero-build desktop-style local creation studio for the **"Naiwa (Milk Frog)"** internet meme family—bundled with **8 standardized pure-white 3-view character sheets** and **18 original, copyright-safe art style boards**.<br>
 Reference-locked character identity · Blank-Canvas-First free scene composition · Dual Chat/Workbench layouts · 1 / 2 / 4 multi-image streaming · Supports Local `Qwen-Image-2.1`, Cloud Multi-Image Edit APIs, and zero-config Demo mode.
 
 `Python 3.12+` · `Zero Frontend Build` · `Offline Icons Bundled` · [`MIT License`](LICENSE)
@@ -41,7 +41,7 @@ Reference-locked character identity · Blank-Canvas-First free scene composition
 
 - **Reference-Locked Identity via 8 Clean 3-View Character Sheets**: Instead of guessing character anatomy with brittle text essays, every generation passes standardized pure-white studio 3-view PNG sheets (`assets/characters/<id>/sheet.png`) alongside anatomy-aware guardrails (protecting armless characters like `Naidan`/`Naidou` and quadrupeds like `Naigou`/`Naimao`).
 - **Blank-Canvas-First Routing (Zero Background Lock-In)**: Placing a target-ratio blank canvas at `<image1>` unlocks all **8 numeric aspect ratios** (`1:1`, `3:4`, `4:3`, `2:3`, `3:2`, `9:16`, `16:9`, `21:9`) and transfers style texture/palette from `<image3>` without locking the scene to the style board's background layout.
-- **Style-Scoped Scene Presets + Orthogonal Action & Outfit Presets**: All **12 original style boards** (Photography, Classic Painting, Printmaking, Craft/Future) each ship with 2–3 exclusive environment-only scene presets (31 total) that switch dynamically with the active style, while a parallel **Action & Outfit Preset** library (`presets/actions.json`, 14 poses/props/wearables) stays 100% independent of styles & scenes and automatically triggers armless/quadruped anatomy guardrails. Free-text and uploaded image styles plus two-layer conflict resolution remain fully supported.
+- **Style-Scoped Scene Presets + Orthogonal Action & Outfit Presets**: All **18 original style boards** (6 Photography, 4 Classic Painting, 4 Printmaking, 4 Craft/Future) each ship with 2–3 exclusive environment-only scene presets (**45** exclusive scenes, plus `free` = **46** total) that switch dynamically with the active style, while a parallel **Action & Outfit Preset** library (`presets/actions.json`, **19** poses/props/wearables + `none` = **20** total) stays 100% independent of styles & scenes and automatically triggers armless/quadruped anatomy guardrails. Free-text and uploaded image styles plus two-layer conflict resolution remain fully supported.
 - **Single, Multi-Variation (1 / 2 / 4), Character Set & Group Modes**: Stream images into the stage as each finishes, compare in Grid or Focused Filmstrip view, reroll individual cards, or create custom `Nai-XX` 3-view sheets in a guided 2-step wizard.
 - **Offline Post-Captioning & Persistent Works Library**: Burn crisp Chinese captions (`none` / `redbar` / `whitebar` / `topstroke`) onto finished outputs via Pillow while always keeping clean originals; filter, star, batch-manage, and export ZIP archives locally.
 - **Three Execution Channels**: Local `Qwen-Image-2.1` (`qil.exe` with 8 GB VRAM auxiliary-reference downscaling & live progress), Cloud OpenAI-compatible `/images/edits` multi-reference APIs, and zero-config offline Demo mode.
@@ -51,8 +51,13 @@ Reference-locked character identity · Blank-Canvas-First free scene composition
 ## 🧩 Built-In Assets (`schema_version: "2.0"`)
 
 - **8 Core Characters (`presets/variants.json`)**: `naiwa` (Big Naiwa), `xiaonaiwa` (Little Naiwa), `naidan` (Naidan, armless), `naishu` (Naishu), `naidou` (Naidou, armless), `naigou` (Naigou, quadruped), `naimao` (Naimao, quadruped), `naifen` (Naifen).
-- **12 Original Style Worlds & 31 Style-Scoped Scenes (`presets/styles.json`, `presets/scenes.json`)**: `azure_horizon`, `amber_noir_film`, `retro_ccd_flash`, `pastel_mist`, `cobalt_gallery`, `biscuit_softbox`, `impressionist_oil`, `shuimo_ink`, `ukiyoe_woodblock`, `risograph_zine`, `needle_felt_craft`, `neon_rain_cyber`—each paired with 2–3 exclusive environment scenes.
-- **14 Orthogonal Action & Outfit Presets (`presets/actions.json`)**: Independent poses, held props, and wearables (`hold_hot_drink`, `sip_milk_tea`, `eat_noodles`, `fishing_pole`, `wear_headphones`, `overtime_laptop`, `raincoat_snack`, `cool_sunglasses`, `hold_umbrella`, `hands_behind`, `wave_hello`, `hug_gift_box`, `doze_blanket`, plus `none`).
+- **18 Original Style Worlds & 45 Style-Scoped Scenes (`presets/styles.json`, `presets/scenes.json`; 46 entries including `free`)**:
+  - *Photography (`photo`, 6)*: `azure_horizon`, `amber_noir_film`, `retro_ccd_flash`, `pastel_mist`, `cobalt_gallery`, `biscuit_softbox`.
+  - *Classic Painting (`painting`, 4)*: `impressionist_oil`, `shuimo_ink`, `luminous_watercolor` (Luminous Watercolor / 澄光水彩), `baroque_chiaroscuro` (Baroque Chiaroscuro / 巴洛克明暗).
+  - *Printmaking (`print`, 4)*: `ukiyoe_woodblock`, `risograph_zine`, `cyanotype_blueprint` (Cyanotype Blueprint / 蓝晒植物印), `art_nouveau_litho` (Art Nouveau Litho / 新艺术石版).
+  - *Craft & Future (`craft`, 4)*: `needle_felt_craft`, `neon_rain_cyber`, `clay_stopmotion` (Clay Stop-Motion / 黏土定格), `pixel_16bit` (16-Bit Pixel Art / 像素复古风).
+  - Each style is paired with 2–3 exclusive environment-only scenes (`45` total, plus `free`).
+- **19 Orthogonal Action & Outfit Presets (`presets/actions.json`, 20 entries including `none`)**: Independent poses, held props, and wearables—`hold_hot_drink` (捧热饮发呆), `sip_milk_tea` (喝奶茶摸鱼), `eat_noodles` (举筷大口嗦面), `fishing_pole` (戴草帽垂钓), `wear_headphones` (戴耳机听歌), `overtime_laptop` (趴桌熬夜加班), `raincoat_snack` (穿雨衣拎夜宵), `cool_sunglasses` (戴墨镜叉腰), `hold_umbrella` (撑透明雨伞), `hands_behind` (背手望远方), `wave_hello` (挥手打招呼), `hug_gift_box` (抱礼盒微笑), `doze_blanket` (裹毛毯打盹), `facepalm_sigh` (捂脸叹气), `thumbs_up_wink` (竖大拇指眨眼), `point_dramatic` (戏剧性单手指认), `magnifying_clue` (拿放大镜查案), `propeller_cap_blank` (戴竹蜻蜓帽放空), `chef_hat_pan` (戴厨师帽颠锅), plus `none` (自由动作).
 - **8 Aspect Ratios & Multi-Count (`presets/params.json`)**: `1:1` (1024×1024), `3:4` (896×1184), `4:3` (1184×896), `2:3` (832×1248), `3:2` (1248×832), `9:16` (768×1344), `16:9` (1344×768), `21:9` (1536×640); `1 / 2 / 4` count; `turbo` / `base` quality.
 
 ---
