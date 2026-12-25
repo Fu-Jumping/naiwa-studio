@@ -185,11 +185,16 @@ class TestWebE2E(unittest.TestCase):
             page.keyboard.press("Escape")
             page.wait_for_timeout(150)
 
-            # 8. Conflict override banner appears on night prompt + daytime style in demo mode, and persists
+            # 8. New creation starts genuinely EMPTY (zero pre-filled sample artwork), then conflict override works
             page.locator(".sidebar-nav [data-view='studio']").click()
             page.locator("#titlebar-layout-switch [data-layout='chat']").click()
             page.locator("#new-creation-btn").click()
-            page.wait_for_timeout(150)
+            page.wait_for_timeout(200)
+            self.assertFalse(page.locator("#empty-stage-placeholder").is_hidden())
+            self.assertTrue(page.locator("#artwork-frame").is_hidden())
+            self.assertTrue(page.locator("#single-artwork-actions").is_hidden())
+            self.assertEqual(page.locator("#version-rail-count").inner_text().strip(), "版本 0")
+
             page.locator("#count-trigger").click()
             page.locator("#count-list [data-gen-count='1']").click()
             page.locator("#channel-trigger").click()
@@ -199,14 +204,16 @@ class TestWebE2E(unittest.TestCase):
             page.locator("#scene-input").fill("深夜在路灯下喝热豆浆")
             page.locator("#generate-submit-btn").click()
             page.wait_for_function(
-                "() => !document.querySelector('#studio-conflict-banner').hidden && !document.querySelector('#single-artwork-card').hidden",
+                "() => !document.querySelector('#studio-conflict-banner').hidden && !document.querySelector('#artwork-frame').hidden",
                 timeout=10000,
             )
             page.wait_for_function(
-                "() => document.querySelector('#gen-progress-overlay').hidden",
+                "() => document.querySelector('#gen-progress-overlay').hidden && !document.querySelector('#single-artwork-actions').hidden",
                 timeout=10000,
             )
+            self.assertTrue(page.locator("#empty-stage-placeholder").is_hidden())
             self.assertFalse(page.locator("#studio-conflict-banner").is_hidden())
+            self.assertEqual(page.locator("#version-rail-count").inner_text().strip(), "版本 1")
 
             # 9. Post-caption burn-in and clear back to none
             page.locator("#open-post-caption-btn").click()

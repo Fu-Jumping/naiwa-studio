@@ -767,25 +767,7 @@ class StudioStorage:
                 "scenePresetId": str(payload.get("scenePresetId") or "free")[:40],
                 "scene": str(payload.get("scene") or "")[:1000],
                 "activeRunIndex": 0,
-                "runs": [
-                    {
-                        "id": f"r_{uuid.uuid4().hex[:8]}",
-                        "kind": "single",
-                        "createdAt": now,
-                        "items": [
-                            {
-                                "id": f"w_{uuid.uuid4().hex[:10]}",
-                                "charId": ch["id"],
-                                "label": ch["name"],
-                                "image": ch["sample_image"],
-                                "starred": False,
-                                "captionStyle": "none",
-                                "captionText": "",
-                                "captionedImage": "",
-                            }
-                        ],
-                    }
-                ],
+                "runs": [],
             }
             next_sessions = [sess, *self._sessions]
             self._atomic_write_json(self._sessions_file, next_sessions)
@@ -895,32 +877,10 @@ class StudioStorage:
                 if idx < active:
                     active -= 1
                 sess["activeRunIndex"] = max(0, min(active, len(sess["runs"]) - 1))
-            elif len(self._sessions) > 1:
-                self._sessions.pop(si)
             else:
-                sess["title"] = "雨夜便利店 · 大奶蛙"
-                sess["charIds"] = ["naiwa"]
-                sess["genMode"] = "single"
-                sess["genCount"] = 1
-                sess["styleMode"] = "world"
-                sess["worldId"] = "amber_noir_film"
-                sess["ratio"] = "3:4"
-                sess["solidBg"] = False
+                # Fresh/empty session whose first run failed or was cancelled cleanly returns to empty canvas
+                sess["runs"].pop(idx)
                 sess["activeRunIndex"] = 0
-                run = sess["runs"][idx]
-                run["kind"] = "single"
-                run["items"].append(
-                    {
-                        "id": f"w_{uuid.uuid4().hex[:10]}",
-                        "charId": "naiwa",
-                        "label": "大奶蛙",
-                        "image": "assets/showcase/rainy_store_naiwa.png",
-                        "starred": False,
-                        "captionStyle": "none",
-                        "captionText": "",
-                        "captionedImage": "",
-                    }
-                )
             self._atomic_write_json(self._sessions_file, self._sessions)
             return True
 
@@ -1063,27 +1023,10 @@ class StudioStorage:
                             self._sessions.pop(si)
                             break
                         else:
-                            # Reset last fallback session cleanly so metadata matches fallback artwork
-                            sess["title"] = "雨夜便利店 · 大奶蛙"
-                            sess["charIds"] = ["naiwa"]
-                            sess["genMode"] = "single"
-                            sess["genCount"] = 1
-                            sess["styleMode"] = "world"
-                            sess["worldId"] = "amber_noir_film"
-                            sess["ratio"] = "3:4"
-                            run["kind"] = "single"
-                            run["items"].append(
-                                {
-                                    "id": f"w_{uuid.uuid4().hex[:10]}",
-                                    "charId": "naiwa",
-                                    "label": "大奶蛙",
-                                    "image": "assets/showcase/rainy_store_naiwa.png",
-                                    "starred": False,
-                                    "captionStyle": "none",
-                                    "captionText": "",
-                                    "captionedImage": "",
-                                }
-                            )
+                            # Last remaining session cleanly becomes an empty creation canvas
+                            removed_run_ids.append(run["id"])
+                            sess["runs"].pop(ri)
+                            sess["activeRunIndex"] = 0
             if removed:
                 self._atomic_write_json(self._sessions_file, self._sessions)
                 self._safe_unlink_data_urls_locked(stale_urls)

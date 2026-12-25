@@ -33,6 +33,11 @@
   <div id="sr-live" class="visually-hidden" aria-live="polite"></div>
 
   <div class="app-shell" id="app-shell">
+    <!-- Top-edge native Win32 resize hitboxes (active only in non-maximized desktop window mode) -->
+    <div class="win-resize-edge win-resize-top-left" data-resize-edge="top-left" aria-hidden="true"></div>
+    <div class="win-resize-edge win-resize-top" data-resize-edge="top" aria-hidden="true"></div>
+    <div class="win-resize-edge win-resize-top-right" data-resize-edge="top-right" aria-hidden="true"></div>
+
     <!-- Unified Frameless Desktop Titlebar + Compact Rounded Window Controls -->
     <header class="app-titlebar pywebview-drag-region">
       <div class="titlebar-brand pywebview-drag-region">
@@ -152,6 +157,13 @@
 
               <!-- Single Image Artwork View -->
               <div class="artwork-card" id="single-artwork-card">
+                <div class="empty-creation-stage" id="empty-stage-placeholder" hidden>
+                  <div class="empty-stage-emblem" aria-hidden="true">
+                    <i class="ph ph-sparkle"></i>
+                  </div>
+                  <div class="empty-stage-title">开始新创作</div>
+                </div>
+
                 <div class="artwork-frame" id="artwork-frame">
                   <img id="stage-image" src="assets/showcase/rainy_store_naiwa.png" alt="当前生成的奶蛙作品" />
                   <div class="caption-overlay" id="caption-overlay" data-skip-if-rendered="true" hidden></div>
@@ -165,7 +177,7 @@
                   </div>
                 </div>
 
-                <div class="artwork-action-bar">
+                <div class="artwork-action-bar" id="single-artwork-actions">
                   <button type="button" class="icon-btn icon-btn-bordered" id="star-run-btn" aria-label="收藏此图" title="收藏此图">
                     <i class="ph ph-star" aria-hidden="true"></i>
                   </button>

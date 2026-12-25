@@ -87,7 +87,13 @@ class TestDesktopPackaging(unittest.TestCase):
             self.assertTrue(api.is_desktop())
             st0 = api.get_window_state()
             self.assertTrue(st0["desktop"])
+            self.assertEqual(st0["nativeSnap"], os.name == "nt")
             self.assertFalse(st0["maximized"])
+
+            # start_drag / start_resize degrade safely when no native WinForms instance exists
+            self.assertFalse(api.start_drag())
+            self.assertFalse(api.start_resize("top"))
+            self.assertFalse(api.start_resize("invalid-edge"))
 
             self.assertTrue(api.minimize())
             self.assertTrue(win.minimized)

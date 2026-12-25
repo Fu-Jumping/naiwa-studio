@@ -357,8 +357,9 @@ class TestBackendAPI(unittest.TestCase):
         empty_zip = requests.post(f"{self.base}/api/works/export-zip", json={"workIds": ["missing_id"]}, timeout=5)
         self.assertEqual(empty_zip.status_code, 400)
 
-        # Create fresh session with 1 run, then test keep_versions=False non-destructive replacement
+        # Create fresh session (must start genuinely EMPTY with runs == []), then test keep_versions=False
         sess = requests.post(f"{self.base}/api/sessions", json={"title": "覆盖测试"}, timeout=5).json()
+        self.assertEqual(sess["runs"], [])
         sid = sess["id"]
         g1 = requests.post(
             f"{self.base}/api/generate",
@@ -400,16 +401,14 @@ class TestBackendAPI(unittest.TestCase):
         all_sessions = requests.get(f"{self.base}/api/sessions", timeout=5).json()["sessions"]
         target_s = next(s for s in all_sessions if s["id"] == sid)
         run_ids = [r["id"] for r in target_s["runs"]]
-        # Initial seed run stays intact; j1 was replaced by j2 (never grew to 3 runs!)
-        self.assertEqual(len(run_ids), 2)
+        # Fresh session started empty; j1 was cleanly replaced by j2 -> exactly 1 run remains!
+        self.assertEqual(len(run_ids), 1)
         self.assertNotIn(j1["runId"], run_ids)
-        self.assertEqual(run_ids[-1], j2["runId"])
+        self.assertEqual(run_ids[0], j2["runId"])
         if old_img_file is not None:
             self.assertFalse(old_img_file.exists())
 
-        # Delete the earlier seed run (200), then deleting the sole remaining run returns 400 (last_run)
-        del_seed = requests.delete(f"{self.base}/api/sessions/{sid}/runs/{run_ids[0]}", timeout=5)
-        self.assertEqual(del_seed.status_code, 200)
+        # Deleting the sole remaining run returns 400 (last_run); missing run returns 404
         del_last = requests.delete(f"{self.base}/api/sessions/{sid}/runs/{j2['runId']}", timeout=5)
         self.assertEqual(del_last.status_code, 400)
         del_missing = requests.delete(f"{self.base}/api/sessions/{sid}/runs/not_exist", timeout=5)

@@ -10,6 +10,7 @@ import threading
 from pathlib import Path
 from typing import Any
 
+from app import win_native_frame
 from app.runtime_paths import get_default_data_dir, get_dotenv_candidates, get_resource_root
 from app.server import NaiwaServer, create_server
 from start import load_dotenv
@@ -18,7 +19,7 @@ PREFERRED_DESKTOP_PORT = 18765
 
 
 class DesktopWindowAPI:
-    """JS-to-Python bridge exposed as `window.pywebview.api` for native frameless window controls."""
+    """JS-to-Python bridge exposed as `window.pywebview.api` for native Aero Snap & window controls."""
 
     def __init__(self, data_dir: Path) -> None:
         self._window: Any = None
@@ -29,18 +30,12 @@ class DesktopWindowAPI:
         self._window = window
 
     def _query_native_maximized(self) -> bool:
-        """Query live WinForms FormWindowState when available so OS snap/restore stays accurate."""
+        """Query live Win32 IsZoomed / WinForms state so Aero Snap & Win+Arrow stays 100% in sync."""
         if self._window is None:
             return self._maximized
-        try:
-            import webview.platforms.winforms as wf  # type: ignore[import-untyped]
-
-            inst = wf.BrowserView.instances.get(self._window.uid)
-            if inst is not None:
-                # System.Windows.Forms.FormWindowState.Maximized == 2
-                return int(inst.WindowState) == 2
-        except Exception:
-            pass
+        zoomed = win_native_frame.query_native_maximized(self._window)
+        if zoomed is not None:
+            return zoomed
         return self._maximized
 
     def is_desktop(self) -> bool:
@@ -50,9 +45,22 @@ class DesktopWindowAPI:
         self._maximized = self._query_native_maximized()
         return {
             "desktop": True,
+            "nativeSnap": os.name == "nt",
             "maximized": self._maximized,
             "dataDir": str(self._data_dir),
         }
+
+    def start_drag(self) -> bool:
+        """Hand drag straight to Windows native HTCAPTION loop (enables full Aero Snap & Snap Layouts)."""
+        if self._window is None:
+            return False
+        return win_native_frame.begin_native_drag(self._window)
+
+    def start_resize(self, edge: str) -> bool:
+        """Hand top-edge / top-corner resize straight to Windows native resize loop."""
+        if self._window is None:
+            return False
+        return win_native_frame.begin_native_resize(self._window, str(edge or ""))
 
     def minimize(self) -> bool:
         if self._window is None:
@@ -149,11 +157,14 @@ def main(argv: list[str] | None = None) -> int:
     server_thread = threading.Thread(target=server.serve_forever, name="naiwa-http-server", daemon=True)
     server_thread.start()
 
-    # Configure pywebview: allow saving images/ZIPs, open external links in default browser,
-    # and restrict frameless titlebar drag to direct drag-region targets so buttons never hijack clicks!
+    # On Windows, use real Win32 WS_THICKFRAME + WM_NCCALCSIZE frameless hook so native Aero Snap
+    # (drag to edge half/quarter snap, top maximize, Win+Arrow, Snap Layouts) works 100% natively!
+    use_win_native_snap = os.name == "nt"
     webview.settings["ALLOW_DOWNLOADS"] = True
     webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
-    webview.settings["DRAG_REGION_SELECTOR"] = ".pywebview-drag-region"
+    webview.settings["DRAG_REGION_SELECTOR"] = (
+        ".__naiwa_native_win32_drag__" if use_win_native_snap else ".pywebview-drag-region"
+    )
     webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = True
 
     api = DesktopWindowAPI(data_dir=data_dir)
@@ -165,7 +176,7 @@ def main(argv: list[str] | None = None) -> int:
         height=880,
         min_size=(820, 620),
         resizable=True,
-        frameless=True,
+        frameless=not use_win_native_snap,
         easy_drag=False,
         shadow=True,
         text_select=True,
@@ -173,6 +184,10 @@ def main(argv: list[str] | None = None) -> int:
         background_color="#121417",
     )
     api.attach(window)
+
+    if use_win_native_snap:
+        window.events.before_show += lambda: win_native_frame.install_native_frameless_snap(window)
+        window.events.shown += lambda: win_native_frame.install_native_frameless_snap(window)
 
     ico_path = repo_root / "assets" / "naiwa_studio.ico"
     icon_arg = str(ico_path) if ico_path.is_file() else None

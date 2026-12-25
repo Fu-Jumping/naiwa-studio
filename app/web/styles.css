@@ -395,6 +395,40 @@ input.toggle-switch-sm:checked::after {
   box-shadow: inset 0 0 0 1px var(--border);
 }
 
+.is-desktop-app.is-window-maximized .app-shell {
+  box-shadow: none;
+}
+
+.win-resize-edge {
+  display: none;
+  position: fixed;
+  inset-block-start: 0;
+  block-size: 5px;
+  z-index: 9999;
+}
+
+.is-desktop-app:not(.is-window-maximized) .win-resize-edge {
+  display: block;
+}
+
+.win-resize-top-left {
+  inset-inline-start: 0;
+  inline-size: 12px;
+  cursor: nw-resize;
+}
+
+.win-resize-top {
+  inset-inline-start: 12px;
+  inset-inline-end: 12px;
+  cursor: n-resize;
+}
+
+.win-resize-top-right {
+  inset-inline-end: 0;
+  inline-size: 12px;
+  cursor: ne-resize;
+}
+
 .is-desktop-app .pywebview-drag-region {
   cursor: default;
 }
@@ -1082,7 +1116,41 @@ input.toggle-switch-sm:checked::after {
 }
 
 .artwork-card[hidden],
-.batch-artwork-stage[hidden] { display: none; }
+.batch-artwork-stage[hidden],
+.artwork-frame[hidden],
+.artwork-action-bar[hidden],
+.empty-creation-stage[hidden] { display: none; }
+
+.empty-creation-stage {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 12px;
+  min-block-size: min(320px, 42dvh);
+  padding: 24px;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.empty-stage-emblem {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 56px;
+  block-size: 56px;
+  border-radius: 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--accent);
+  font-size: 24px;
+}
+
+.empty-stage-title {
+  font-size: 15px;
+  font-weight: 600;
+  color: var(--text);
+}
 
 .artwork-frame {
   position: relative;

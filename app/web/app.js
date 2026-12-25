@@ -727,13 +727,23 @@
     } else {
       lastMultiStageSig = "";
       const item = run.items[0];
+      const isGeneratingSingle = isRunningThisRun || isRerollingInRun;
+      const isIdleEmpty = !item && !isGeneratingSingle;
+      const emptyPlaceholder = $("#empty-stage-placeholder");
+      const artworkFrame = $("#artwork-frame");
+      const actionBar = $("#single-artwork-actions");
       const stageImg = $("#stage-image");
       const starBtn = $("#star-run-btn");
       const capBtn = $("#open-post-caption-btn");
       const dlBtn = $("#download-stage-btn");
+
+      if (emptyPlaceholder) emptyPlaceholder.hidden = !isIdleEmpty;
+      artworkFrame.hidden = isIdleEmpty;
+      if (actionBar) actionBar.hidden = !item;
+
       if (item) {
         const displayUrl = getWorkDisplayUrl(item);
-        $("#artwork-frame").classList.remove("is-empty-stage");
+        artworkFrame.classList.remove("is-empty-stage");
         stageImg.src = displayUrl;
         stageImg.hidden = false;
         dlBtn.href = displayUrl;
@@ -744,7 +754,7 @@
         starBtn.classList.toggle("starred", !!item.starred);
         applyCaptionOverlay($("#caption-overlay"), item);
       } else {
-        $("#artwork-frame").classList.add("is-empty-stage");
+        artworkFrame.classList.add("is-empty-stage");
         stageImg.removeAttribute("src");
         stageImg.hidden = true;
         $("#caption-overlay").hidden = true;
@@ -757,7 +767,7 @@
       }
 
       const singleOverlay = $("#gen-progress-overlay");
-      if (isRunningThisRun || isRerollingInRun) {
+      if (isGeneratingSingle) {
         singleOverlay.hidden = false;
         const pct = activeJob.stepTotal > 0 ? Math.max(8, Math.round((activeJob.stepCurrent / activeJob.stepTotal) * 100)) : 12;
         $("#progress-step").textContent = `${activeJob.stageText || "正在生成…"}${formatElapsed(state.jobStartedAt)}`;
@@ -1066,7 +1076,8 @@
     list.textContent = "";
     sessions.forEach((sess) => {
       const activeRun = sess.runs[sess.activeRunIndex] || sess.runs[0] || { items: [] };
-      const cover = activeRun.items[0] ? getWorkDisplayUrl(activeRun.items[0]) : "assets/showcase/rainy_store_naiwa.png";
+      const fallbackChar = getChar(sess.charIds?.[0] || "naiwa");
+      const cover = activeRun.items[0] ? getWorkDisplayUrl(activeRun.items[0]) : fallbackChar.thumb_path;
       const totalImgs = sess.runs.reduce((acc, r) => acc + (r.items?.length || 0), 0);
       const btn = document.createElement("button");
       btn.type = "button";
@@ -2077,7 +2088,9 @@
     });
 
     const getDesktopApi = () => (window.pywebview && window.pywebview.api ? window.pywebview.api : null);
+    let hasNativeSnap = false;
     const updateMaxBtnIcon = (isMax) => {
+      document.documentElement.classList.toggle("is-window-maximized", !!isMax);
       const btn = $("#win-max-btn");
       const icon = btn?.querySelector("i");
       if (!btn || !icon) return;
@@ -2094,6 +2107,7 @@
       if (dirPill) dirPill.title = "点击在资源管理器中打开本地数据目录";
       try {
         const st = await api.get_window_state();
+        if (st && typeof st.nativeSnap === "boolean") hasNativeSnap = st.nativeSnap;
         if (st && typeof st.maximized === "boolean") updateMaxBtnIcon(st.maximized);
       } catch (_) {}
     };
@@ -2105,6 +2119,43 @@
       if (!getDesktopApi()) return;
       clearTimeout(resizeSyncTimer);
       resizeSyncTimer = setTimeout(syncDesktopWindowChrome, 140);
+    });
+
+    // Native Windows Aero Snap titlebar drag (hand off to Win32 WM_NCLBUTTONDOWN(HTCAPTION) after 3px move,
+    // preserving snappy native double-click maximize/restore!)
+    $(".app-titlebar")?.addEventListener("mousedown", (e) => {
+      if (e.button !== 0 || e.detail > 1) return;
+      if (!e.target.classList.contains("pywebview-drag-region")) return;
+      const api = getDesktopApi();
+      if (!api || !hasNativeSnap || typeof api.start_drag !== "function") return;
+      const startX = e.screenX;
+      const startY = e.screenY;
+      const cleanup = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", cleanup);
+        window.removeEventListener("blur", cleanup);
+      };
+      const onMove = (mv) => {
+        if (Math.hypot(mv.screenX - startX, mv.screenY - startY) >= 3) {
+          cleanup();
+          api.start_drag();
+        }
+      };
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", cleanup);
+      window.addEventListener("blur", cleanup);
+    });
+
+    // Top-edge native Win32 resize handles
+    $$(".win-resize-edge").forEach((edgeEl) => {
+      edgeEl.addEventListener("mousedown", (e) => {
+        if (e.button !== 0) return;
+        const api = getDesktopApi();
+        if (api && typeof api.start_resize === "function") {
+          e.preventDefault();
+          api.start_resize(edgeEl.dataset.resizeEdge);
+        }
+      });
     });
 
     $("#win-min-btn").addEventListener("click", () => {
