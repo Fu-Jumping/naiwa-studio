@@ -418,14 +418,15 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
                     if not has_eye_change
                     else "，保持简单嘴型、无三角形猫鼻头、无猫胡须的呆萌奶猫脸型，不要画成普通写实猫咪"
                 )
-                base_tail = f"保持圆胖奶猫体态与清晰弯翘长猫尾{eye_lock}"
+                base_tail = f"保持圆胖四足奶猫体态与清晰弯翘长猫尾，四肢总数严格保持四条短腿、绝不长出人类手臂、手指或第五条肢体{eye_lock}"
             elif ch["id"] == "naigou":
                 base_tail = (
                     "严格保持参考图无黑色狗鼻子、棕褐色垂耳、棕褐色爪尖、浅米白胸肚与上翘暖黄尾巴的独特奶狗脸型与四足圆润体态，"
+                    "四肢总数严格保持四条短腿、绝不长出人类手臂、手指或第五条肢体，"
                     "绝对严禁画出黑色狗鼻头或画成普通写实小狗、柴犬；即使表达委屈、流泪等情绪也必须保留光滑无黑鼻的呆萌奶狗面部特征"
                 )
             else:
-                base_tail = "严格保持四足圆润体态与清晰自然的上翘尾巴"
+                base_tail = "严格保持四足圆润体态与清晰自然的上翘尾巴，四肢总数严格保持四条腿、绝不长出人类手臂或手指"
             prop_rules: list[str] = []
             if mentions_umbrella:
                 prop_rules.append("雨伞可改为自然戴在头顶的雨帽或稳稳立在身旁地面，绝对不要悬空漂浮")

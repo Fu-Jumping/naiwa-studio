@@ -640,7 +640,7 @@ class TestPromptCompiler(unittest.TestCase):
         new_actions = [
             ("facepalm_sigh", "捂住额头", "闭眼皱眉", "垂下耳朵"),
             ("thumbs_up_wink", "竖起大拇指", "挺起光滑圆润身板", "轻扬尾巴"),
-            ("point_dramatic", "单手指向前方", "微微前倾", "抬起一只小前爪"),
+            ("point_dramatic", "单手指向前方", "微微前倾", "绝不长出多余手臂或人类手指"),
             ("magnifying_clue", "手里拿着一把复古圆框放大镜", "身旁立架稳稳架着", "身旁地面支架稳稳立着"),
             ("propeller_cap_blank", "竹蜻蜓", "无手臂光滑圆润体态", "四足乖巧蹲坐"),
             ("chef_hat_pan", "熟练颠锅", "身前灶台稳稳放着", "台面稳稳放着"),
