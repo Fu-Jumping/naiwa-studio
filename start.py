@@ -9,6 +9,7 @@ import threading
 import webbrowser
 from pathlib import Path
 
+from app.runtime_paths import get_default_data_dir, get_dotenv_candidates, get_resource_root
 from app.server import create_server
 
 
@@ -85,11 +86,13 @@ def main(argv: list[str] | None = None) -> int:
         print("端口号必须在 0 到 65535 之间。", file=sys.stderr, flush=True)
         return 2
 
-    repo_root = Path(__file__).resolve().parent
-    load_dotenv(repo_root / ".env")
+    repo_root = get_resource_root(Path(__file__))
+    data_dir = get_default_data_dir(repo_root)
+    for env_path in get_dotenv_candidates(repo_root, data_dir):
+        load_dotenv(env_path)
 
     try:
-        server = create_server(host="127.0.0.1", port=args.port, repo_root=repo_root)
+        server = create_server(host="127.0.0.1", port=args.port, repo_root=repo_root, data_dir=data_dir)
     except OSError as exc:
         print(
             f"无法在 127.0.0.1:{args.port} 启动服务（端口可能已被另一份 Naiwa Studio 或其他程序占用）：{exc}",

@@ -20,6 +20,12 @@ __pycache__/
 venv/
 env/
 
+# 桌面软件打包构建产物（由 build_desktop.py 自动生成，不纳入版本跟踪）
+# Desktop packaging build artifacts
+build/
+dist/
+*.spec
+
 # Node.js 依赖（如有前端辅助工具）
 # Node.js dependencies
 node_modules/

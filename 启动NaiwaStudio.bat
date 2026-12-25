@@ -39,8 +39,18 @@ if errorlevel 1 (
   )
 )
 
-if "%~1"=="" (
+if "%~1"=="--browser" (
+  shift
   if "%NAIWA_PORT%"=="" (
+    %PY_CMD% start.py --port 8765
+  ) else (
+    %PY_CMD% start.py --port "%NAIWA_PORT%"
+  )
+) else if "%~1"=="" (
+  %PY_CMD% -c "import webview" >nul 2>nul
+  if not errorlevel 1 (
+    %PY_CMD% desktop.py
+  ) else if "%NAIWA_PORT%"=="" (
     %PY_CMD% start.py --port 8765
   ) else (
     %PY_CMD% start.py --port "%NAIWA_PORT%"

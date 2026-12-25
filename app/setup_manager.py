@@ -306,7 +306,9 @@ def inspect_environment(
         recommended_channel = "demo"
         local_status_text = "未检测到本地生图引擎，可先体验演示模式或配置云端接口密钥"
 
-    effective_data_dir = (data_dir or (repo_root / "_local" / "studio_data")).resolve()
+    from app.runtime_paths import get_default_data_dir
+
+    effective_data_dir = (data_dir or get_default_data_dir(repo_root)).resolve()
     return {
         "os": f"{platform.system()} {platform.release()}",
         "gpu": gpu,

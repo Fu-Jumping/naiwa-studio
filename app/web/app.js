@@ -2076,12 +2076,73 @@
       $("#sidebar-toggle-btn").setAttribute("aria-expanded", String(!collapsed));
     });
 
-    $("#win-min-btn").addEventListener("click", () => showToast("桌面窗口最小化（浏览器模式请直接折叠标签）"));
-    $("#win-max-btn").addEventListener("click", () => {
-      if (!document.fullscreenElement) document.documentElement.requestFullscreen?.().catch(() => {});
-      else document.exitFullscreen?.();
+    const getDesktopApi = () => (window.pywebview && window.pywebview.api ? window.pywebview.api : null);
+    const updateMaxBtnIcon = (isMax) => {
+      const btn = $("#win-max-btn");
+      const icon = btn?.querySelector("i");
+      if (!btn || !icon) return;
+      icon.classList.toggle("ph-copy", !!isMax);
+      icon.classList.toggle("ph-square", !isMax);
+      btn.title = isMax ? "还原窗口" : "最大化窗口";
+      btn.setAttribute("aria-label", isMax ? "还原窗口" : "最大化窗口");
+    };
+    const syncDesktopWindowChrome = async () => {
+      const api = getDesktopApi();
+      document.documentElement.classList.toggle("is-desktop-app", !!api);
+      if (!api) return;
+      const dirPill = $("#setting-data-dir-pill");
+      if (dirPill) dirPill.title = "点击在资源管理器中打开本地数据目录";
+      try {
+        const st = await api.get_window_state();
+        if (st && typeof st.maximized === "boolean") updateMaxBtnIcon(st.maximized);
+      } catch (_) {}
+    };
+    window.addEventListener("pywebviewready", syncDesktopWindowChrome);
+    syncDesktopWindowChrome();
+
+    let resizeSyncTimer = null;
+    window.addEventListener("resize", () => {
+      if (!getDesktopApi()) return;
+      clearTimeout(resizeSyncTimer);
+      resizeSyncTimer = setTimeout(syncDesktopWindowChrome, 140);
     });
-    $("#win-close-btn").addEventListener("click", () => showToast("如需退出本地服务，关闭终端窗口即可"));
+
+    $("#win-min-btn").addEventListener("click", () => {
+      const api = getDesktopApi();
+      if (api) api.minimize();
+      else showToast("桌面窗口最小化（浏览器模式请直接折叠标签）");
+    });
+    $("#win-max-btn").addEventListener("click", async () => {
+      const api = getDesktopApi();
+      if (api) {
+        try {
+          const res = await api.toggle_maximize();
+          updateMaxBtnIcon(Boolean(res?.maximized));
+        } catch (_) {}
+      } else if (!document.fullscreenElement) {
+        document.documentElement.requestFullscreen?.().catch(() => {});
+      } else {
+        document.exitFullscreen?.();
+      }
+    });
+    $("#win-close-btn").addEventListener("click", () => {
+      const api = getDesktopApi();
+      if (api) api.close();
+      else showToast("如需退出本地服务，关闭终端窗口即可");
+    });
+    $(".app-titlebar")?.addEventListener("dblclick", async (e) => {
+      if (!e.target.classList.contains("pywebview-drag-region")) return;
+      const api = getDesktopApi();
+      if (!api) return;
+      try {
+        const res = await api.toggle_maximize();
+        updateMaxBtnIcon(Boolean(res?.maximized));
+      } catch (_) {}
+    });
+    $("#setting-data-dir-pill")?.addEventListener("click", () => {
+      const api = getDesktopApi();
+      if (api) api.open_data_folder();
+    });
 
     $("#dismiss-conflict-banner-btn").addEventListener("click", () => {
       state.lastConflictContext = null;

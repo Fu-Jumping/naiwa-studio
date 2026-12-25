@@ -391,6 +391,23 @@ input.toggle-switch-sm:checked::after {
   transition: grid-template-columns 180ms ease-out;
 }
 
+.is-desktop-app .app-shell {
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.is-desktop-app .pywebview-drag-region {
+  cursor: default;
+}
+
+.is-desktop-app #setting-data-dir-pill {
+  cursor: pointer;
+}
+
+.is-desktop-app #setting-data-dir-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
 .titlebar-brand {
   display: flex;
   align-items: center;

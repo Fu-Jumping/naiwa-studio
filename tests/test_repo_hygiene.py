@@ -91,7 +91,7 @@ def _clean_link_target(raw: str) -> str:
 
 
 def _iter_repo_files() -> list[Path]:
-    ignored_roots = {".git", "_local", "node_modules", "__pycache__", ".pytest_cache"}
+    ignored_roots = {".git", "_local", "node_modules", "__pycache__", ".pytest_cache", "build", "dist"}
     files: list[Path] = []
     for path in REPO_ROOT.rglob("*"):
         if not path.is_file():

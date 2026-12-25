@@ -23,6 +23,7 @@ from PIL import Image, ImageChops, ImageOps
 
 from app.captioner import VALID_CAPTION_STYLES, render_captioned_image
 from app.presets_loader import PresetBundle
+from app.runtime_paths import get_default_data_dir
 
 MAX_UPLOAD_BYTES = 15 * 1024 * 1024  # 15 MB
 MAX_IMAGE_PIXELS = 25_000_000  # 25 MP decompression bomb guard
@@ -138,7 +139,7 @@ class StudioStorage:
     def __init__(self, repo_root: Path, presets: PresetBundle, data_dir: Path | None = None) -> None:
         self.repo_root = repo_root.resolve()
         self.presets = presets
-        self.data_dir = (data_dir or (self.repo_root / "_local" / "studio_data")).resolve()
+        self.data_dir = (data_dir or get_default_data_dir(self.repo_root)).resolve()
         self.outputs_dir = self.data_dir / "outputs"
         self.captioned_dir = self.data_dir / "captioned"
         self.uploads_dir = self.data_dir / "uploads"
