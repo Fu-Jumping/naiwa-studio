@@ -76,6 +76,7 @@ PROP_HAND_KEYWORDS: tuple[str, ...] = (
 )
 HEAD_WEAR_KEYWORDS: tuple[str, ...] = ("帽", "眼镜", "墨镜", "耳机", "皇冠", "发箍", "头巾", "围巾")
 EYE_OCCLUSION_KEYWORDS: tuple[str, ...] = ("墨镜", "太阳镜", "护目镜", "眼罩", "蒙眼", "泳镜")
+EYE_EXPRESSION_KEYWORDS: tuple[str, ...] = ("闭眼", "微闭", "眯眼", "打瞌睡", "睡觉", "睡着", "打盹", "眨眼", "流泪", "大哭")
 
 
 @dataclass
@@ -198,6 +199,7 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
     mentions_umbrella = "伞" in scene_text
     has_headwear = _first_match(scene_text, HEAD_WEAR_KEYWORDS) is not None
     has_eye_occlusion = _first_match(scene_text, EYE_OCCLUSION_KEYWORDS) is not None
+    has_eye_change = has_eye_occlusion or (_first_match(scene_text, EYE_EXPRESSION_KEYWORDS) is not None)
 
     for ch in chars:
         anatomy = ch.get("anatomy", "biped")
@@ -217,11 +219,15 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
                     f"{name}严格保持无手臂光滑圆润体态，身体两侧必须保持完全平滑连续的圆润弧线，绝对严禁长出任何手臂、圆球小手或短爪{wear_part}，不要凭空添加未提及的物品"
                 )
         elif anatomy == "quadruped":
-            base_tail = (
-                "保持圆胖小猫体态与清晰弯翘长猫尾"
-                if ch["id"] == "naimao"
-                else "严格保持四足圆润体态与清晰自然的上翘尾巴"
-            )
+            if ch["id"] == "naimao":
+                eye_lock = (
+                    "，且必须保持参考图原本睁开的宽眼距绿色圆眼、无三角形猫鼻头、无猫胡须的呆萌奶猫脸型，绝对不要画成闭眼普通卡通猫"
+                    if not has_eye_change
+                    else "，保持无三角形猫鼻头、无猫胡须的奶猫脸型，不要画成普通写实猫咪"
+                )
+                base_tail = f"保持圆胖奶猫体态与清晰弯翘长猫尾{eye_lock}"
+            else:
+                base_tail = "严格保持四足圆润体态与清晰自然的上翘尾巴"
             prop_rules: list[str] = []
             if mentions_umbrella:
                 prop_rules.append("雨伞可改为自然戴在头顶的雨帽或稳稳立在身旁地面，绝对不要悬空漂浮")
@@ -232,7 +238,7 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
             if prop_rules:
                 hints.append(f"{name}{base_tail}，{'；'.join(prop_rules)}")
             else:
-                hints.append(f"{name}{extra or base_tail}")
+                hints.append(f"{name}{base_tail if ch['id'] == 'naimao' else (extra or base_tail)}")
         else:
             if scene_text:
                 action_phrase = (
@@ -327,6 +333,39 @@ def enhance_scene_prompt(
     return f"{base}，{'，'.join(additions)}"
 
 
+def _resolve_action_text_for_chars(action_cfg: dict[str, Any], target_chars: list[dict[str, Any]]) -> str:
+    """Pick anatomy-safe action phrasing so armless/quadruped chars NEVER receive positive hand-holding verbs."""
+    if not action_cfg or action_cfg.get("id") == "none":
+        return ""
+    base = str(action_cfg.get("text") or "").strip()
+    if not base:
+        return ""
+
+    anatomies = {str(c.get("anatomy") or "biped") for c in target_chars}
+    if len(anatomies) == 1:
+        only = next(iter(anatomies))
+        if only == "armless" and action_cfg.get("armless_text"):
+            return str(action_cfg["armless_text"]).strip()
+        if only == "quadruped" and action_cfg.get("quadruped_text"):
+            return str(action_cfg["quadruped_text"]).strip()
+        return base
+
+    # Mixed-anatomy group: give each anatomy subgroup its own non-contradictory phrasing!
+    parts: list[str] = []
+    bipeds = [c["name"] for c in target_chars if (c.get("anatomy") or "biped") == "biped"]
+    armless = [c["name"] for c in target_chars if c.get("anatomy") == "armless"]
+    quads = [c["name"] for c in target_chars if c.get("anatomy") == "quadruped"]
+    if bipeds:
+        parts.append(f"{'、'.join(bipeds)}{base}")
+    if armless:
+        a_txt = str(action_cfg.get("armless_text") or base).strip()
+        parts.append(f"{'、'.join(armless)}{a_txt}")
+    if quads:
+        q_txt = str(action_cfg.get("quadruped_text") or base).strip()
+        parts.append(f"{'、'.join(quads)}{q_txt}")
+    return "；".join(parts)
+
+
 def _compile_single_slice(
     req: CompileRequest,
     target_chars: list[dict[str, Any]],
@@ -339,7 +378,7 @@ def _compile_single_slice(
     scene_text = (req.scene_text or "").strip()
     action_id = (req.action_preset_id or "none").strip() or "none"
     action_cfg = presets.get_action(action_id, strict=(action_id != "none"))
-    action_text = str(action_cfg.get("text") or "").strip() if action_cfg.get("id") != "none" else ""
+    action_text = _resolve_action_text_for_chars(action_cfg, target_chars)
     action_label = str(action_cfg.get("label") or "") if action_text else ""
     action_clause = f"角色动作与随身装扮：{action_text}；" if action_text else ""
     conflicts: list[dict[str, str]] = []
@@ -386,16 +425,24 @@ def _compile_single_slice(
         if not is_group:
             ch = target_chars[0]
             return (
-                f"主角严格采用 <image{start_idx}> 中的{ch['name']}（{ch['identity_anchor']}），"
-                f"画面中只保留一只完整角色自然融入场景，绝对不要保留白底三视图或多只并排"
+                f"画面中严格只出现唯一一只主角——采用 <image{start_idx}> 中的{ch['name']}（{ch['identity_anchor']}），"
+                f"自然融入场景，绝对严禁复制出多只角色或保留白底三视图"
             )
+        slot_layouts = {
+            2: ("左侧", "右侧"),
+            3: ("左侧", "中间", "右侧"),
+            4: ("最左侧", "中左侧", "中右侧", "最右侧"),
+        }
+        positions = slot_layouts.get(len(target_chars), tuple(f"第{i + 1}位" for i in range(len(target_chars))))
         parts = [
-            f"<image{start_idx + i}> 中的{ch['name']}（{ch['identity_anchor']}）"
+            f"{positions[i]}唯一一只 <image{start_idx + i}> 的{ch['name']}（{ch['identity_anchor']}）"
             for i, ch in enumerate(target_chars)
         ]
+        n_total = len(target_chars)
         return (
-            f"画面同框呈现 {'、'.join(parts)} 共 {len(target_chars)} 位角色，"
-            f"每位角色各只保留一只完整身体自然互动，严格保持各自肤色与外貌特征不串色，绝对不要保留白底三视图"
+            f"画面中从左到右总共恰好只有 {n_total} 只角色同框（严禁多出第 {n_total + 1} 只或重复出现同一角色）："
+            f"{'、'.join(parts)}；"
+            f"每位角色严格只出现唯一一只完整身体自然互动，严格保持各自肤色与外貌特征不串色，绝对不要保留白底三视图"
         )
 
     # ---- CASE 1: Solid Pure White Sticker / Cutout Mode ----

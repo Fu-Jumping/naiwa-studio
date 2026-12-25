@@ -94,6 +94,75 @@ def _prepare_scaled_ref(tmp_dir: Path, src_path: Path, max_long_edge: int) -> Pa
         return out
 
 
+def _find_valley_x(rgb: Image.Image, frac_lo: float, frac_hi: float) -> int:
+    """Locate the cleanest pure-white vertical valley separating adjacent poses in a 3-view sheet."""
+    w, h = rgb.size
+    small_w = min(w, 384)
+    scale = small_w / max(1, w)
+    small_h = max(16, int(h * scale))
+    sm = rgb.resize((small_w, small_h), Image.Resampling.BILINEAR)
+    px = sm.load()
+    y0, y1 = int(small_h * 0.08), int(small_h * 0.88)
+    x_start = max(1, int(small_w * frac_lo))
+    x_end = min(small_w - 1, int(small_w * frac_hi))
+
+    col_scores: list[tuple[int, int]] = []
+    for x in range(x_start, x_end):
+        non_white = 0
+        for y in range(y0, y1):
+            r, g, b = px[x, y]
+            if r < 236 or g < 236 or b < 236:
+                non_white += 1
+        col_scores.append((non_white, x))
+    if not col_scores:
+        return int(w * ((frac_lo + frac_hi) / 2.0))
+    min_score = min(s for s, _ in col_scores)
+    valleys = [x for s, x in col_scores if s <= min_score + 1]
+    best_x = valleys[len(valleys) // 2] if valleys else int(small_w * ((frac_lo + frac_hi) / 2.0))
+    return max(1, min(w - 1, int(best_x / scale)))
+
+
+def _prepare_single_pose_char_ref(tmp_dir: Path, sheet_path: Path, max_long_edge: int) -> Path | None:
+    """Crop the center 45-degree 3/4 single character out of a 16:9 3-view sheet onto a clean square canvas.
+
+    Prevents Qwen-Image-2.1 from cloning 3 side-by-side turnaround copies onto landscape (16:9/21:9/3:2/4:3)
+    or multi-character group canvases while keeping face, belly, limbs, and tail 100% visible!
+    """
+    with Image.open(sheet_path) as raw:
+        rgb = _composite_white_rgb(raw)
+    w, h = rgb.size
+    if w <= int(h * 1.35):
+        return _prepare_scaled_ref(tmp_dir, sheet_path, max_long_edge)
+
+    left_x = _find_valley_x(rgb, 0.25, 0.42)
+    right_x = _find_valley_x(rgb, 0.58, 0.76)
+    if right_x <= left_x + int(w * 0.16):
+        left_x, right_x = int(w * 0.33), int(w * 0.67)
+
+    crop = rgb.crop((left_x, 0, right_x, h))
+    # Trim excess pure-white padding around the center pose, then center in a clean white square
+    inv = ImageOps.invert(crop.convert("L"))
+    bbox = inv.point(lambda p: 255 if p > 18 else 0).getbbox()
+    if bbox:
+        pad_x = int((bbox[2] - bbox[0]) * 0.14)
+        pad_y = int((bbox[3] - bbox[1]) * 0.14)
+        crop = crop.crop((
+            max(0, bbox[0] - pad_x),
+            max(0, bbox[1] - pad_y),
+            min(crop.width, bbox[2] + pad_x),
+            min(crop.height, bbox[3] + pad_y),
+        ))
+
+    side = min(max_long_edge, max(crop.width, crop.height))
+    crop.thumbnail((side, side), Image.Resampling.LANCZOS)
+    square = Image.new("RGB", (side, side), (255, 255, 255))
+    square.paste(crop, ((side - crop.width) // 2, (side - crop.height) // 2))
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    out = tmp_dir / f"char_3q_{uuid.uuid4().hex[:8]}.png"
+    square.save(out, "PNG")
+    return out
+
+
 def _find_front_split_x(rgb: Image.Image) -> int:
     """Find the vertical white valley separating view #1 from view #2 in a 3-view sheet."""
     w, h = rgb.size
@@ -483,10 +552,22 @@ class LocalQwenBackend:
                 raw_inputs = [tmp_canvas, *task.reference_images]
 
             n_imgs = len(raw_inputs)
-            aux_cap = 640 if n_imgs >= 4 else (768 if n_imgs == 3 else 896)
+            # Tune auxiliary reference cap tightly for 8 GB VRAM stability (zero PCIe RAM thrashing on 3-4 refs!)
+            aux_cap = 512 if n_imgs >= 4 else (576 if n_imgs == 3 else 768)
+            is_landscape_or_group = (task.canvas_size[0] > task.canvas_size[1]) or (len(task.target_char_ids) >= 2)
+            char_ref_count = len(task.target_char_ids)
+            char_start_idx = 1  # In both direct_style_embed ([board, char]) and blank_canvas ([canvas, char..., board?]), chars start at idx 1
+
             for idx, img_p in enumerate(raw_inputs):
                 if idx == 0:
                     image_inputs.append(img_p)
+                elif is_landscape_or_group and char_start_idx <= idx < char_start_idx + char_ref_count:
+                    cropped = _prepare_single_pose_char_ref(self.tmp_dir, img_p, aux_cap)
+                    if cropped is not None:
+                        tmp_files.append(cropped)
+                        image_inputs.append(cropped)
+                    else:
+                        image_inputs.append(img_p)
                 else:
                     scaled = _prepare_scaled_ref(self.tmp_dir, img_p, aux_cap)
                     if scaled is not None:

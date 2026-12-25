@@ -32,6 +32,8 @@
 | ![大奶蛙印象派厚涂池塘垂钓](assets/showcase/oil_pond_naiwa.png) | ![小奶蛙晴空微风湖面听歌](assets/showcase/azure_xiaonaiwa.png) | ![奶蛋羊毛毡手作山坡晒太阳](assets/showcase/felt_naidan.png) |
 | **大奶蛙 · 浮世绘木刻（自由破背景拉面摊）** | **奶鼠 · 写意水墨** | **大奶蛙 + 奶粉 · 柔雾晨光多人同框** |
 | ![大奶蛙浮世绘深夜拉面摊](assets/showcase/ramen_ukiyoe_naiwa.png) | ![奶鼠写意水墨观远山](assets/showcase/shuimo_naishu.png) | ![大奶蛙与奶粉草地野餐多人同框](assets/showcase/picnic_group.png) |
+| **小奶蛙 · 写意水墨 × 戴墨镜叉腰** | **奶粉 · 自定义黏土定格 × 裹毛毯打盹** | **大奶蛙 · 孔版复古印 × 咖啡馆喝奶茶** |
+| ![小奶蛙写意水墨戴墨镜叉腰](assets/showcase/shuimo_sunglasses_xiaonaiwa.png) | ![奶粉自定义黏土风壁炉打盹](assets/showcase/clay_nap_naifen.png) | ![大奶蛙孔版复古印咖啡馆喝奶茶](assets/showcase/riso_cafe_naiwa.png) |
 
 ---
 

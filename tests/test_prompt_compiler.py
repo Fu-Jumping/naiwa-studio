@@ -188,7 +188,10 @@ class TestPromptCompiler(unittest.TestCase):
         group_tasks = compile_generation_tasks(req_group, self.presets)
         self.assertEqual(len(group_tasks), 1)
         self.assertEqual(len(group_tasks[0].target_char_ids), 3)
-        self.assertIn("共 3 位角色", group_tasks[0].instruction)
+        self.assertIn("总共恰好只有 3 只角色同框", group_tasks[0].instruction)
+        self.assertIn("左侧唯一一只", group_tasks[0].instruction)
+        self.assertIn("中间唯一一只", group_tasks[0].instruction)
+        self.assertIn("右侧唯一一只", group_tasks[0].instruction)
         self.assertIn("不串色", group_tasks[0].instruction)
 
     def test_custom_style_mode_isolates_preset_style(self) -> None:
@@ -388,9 +391,41 @@ class TestPromptCompiler(unittest.TestCase):
         self.assertIn("温热饮品", t_sticker.instruction)
         # Armless guardrail triggers from action_preset_id even when scene_text is empty!
         self.assertIn("绝对严禁长出任何手臂", t_sticker.instruction)
-        self.assertIn("自然平放在身前地面或桌面上", t_sticker.instruction)
+        self.assertNotIn("双手捧着", t_sticker.instruction)
+        self.assertIn("身前地面稳稳放着", t_sticker.instruction)
 
-        # Quadruped + hold_umbrella action preset triggers anti-floating umbrella guardrail
+        # Quadruped + eat_noodles action MUST use quadruped_text (zero chopsticks!)
+        t_cat_noodle = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naimao"],
+                scene_text="",
+                action_preset_id="eat_noodles",
+                style_mode="world",
+                style_id="ukiyoe_woodblock",
+                ratio="16:9",
+            ),
+            self.presets,
+        )[0]
+        self.assertNotIn("举起筷子", t_cat_noodle.instruction)
+        self.assertIn("趴在碗边低头大口嗦面", t_cat_noodle.instruction)
+        # Naimao non-sleeping action MUST lock its iconic wide-set open green eyes & forbid generic cat nose/whiskers!
+        self.assertIn("宽眼距绿色圆眼", t_cat_noodle.instruction)
+        self.assertIn("绝对不要画成闭眼普通卡通猫", t_cat_noodle.instruction)
+
+        # When naimao explicitly sleeps (doze_blanket), open-eye lock yields cleanly so sleeping works!
+        t_cat_sleep = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naimao"],
+                action_preset_id="doze_blanket",
+                style_mode="world",
+                style_id="pastel_mist",
+            ),
+            self.presets,
+        )[0]
+        self.assertNotIn("宽眼距绿色圆眼", t_cat_sleep.instruction)
+        self.assertIn("无三角形猫鼻头", t_cat_sleep.instruction)
+
+        # Quadruped + hold_umbrella action preset uses quadruped adaptation (zero floating umbrella!)
         t_cat_umb = compile_generation_tasks(
             CompileRequest(
                 char_ids=["naimao"],
@@ -402,8 +437,23 @@ class TestPromptCompiler(unittest.TestCase):
             ),
             self.presets,
         )[0]
-        self.assertIn("透明长柄雨伞", t_cat_umb.instruction)
-        self.assertIn("绝对不要悬空漂浮", t_cat_umb.instruction)
+        self.assertIn("透明小雨帽", t_cat_umb.instruction)
+        self.assertNotIn("撑着一把", t_cat_umb.instruction)
+
+        # Mixed-anatomy group (biped + armless) splits action phrasing cleanly per anatomy!
+        t_mix_grp = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa", "naidan"],
+                gen_mode="group",
+                action_preset_id="hug_gift_box",
+                style_mode="world",
+                style_id="pastel_mist",
+                ratio="3:2",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("大奶蛙双手开心地抱着", t_mix_grp.instruction)
+        self.assertIn("奶蛋身前紧贴着稳稳放有", t_mix_grp.instruction)
 
         # Unknown action_preset_id strictly rejected
         with self.assertRaises(ValueError):

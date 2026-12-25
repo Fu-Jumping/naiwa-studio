@@ -32,6 +32,8 @@ Reference-locked character identity · Blank-Canvas-First free scene composition
 | ![Big Naiwa Impressionist Oil Pond Fishing](assets/showcase/oil_pond_naiwa.png) | ![Little Naiwa Azure Horizon Lake](assets/showcase/azure_xiaonaiwa.png) | ![Naidan Needle-Felt Craft Hill](assets/showcase/felt_naidan.png) |
 | **Big Naiwa · Ukiyo-e Woodblock (Free Ramen Shop)** | **Naishu · Shuimo Ink Wash** | **Big Naiwa + Naifen · Pastel Mist Group** |
 | ![Big Naiwa Ukiyo-e Ramen Shop](assets/showcase/ramen_ukiyoe_naiwa.png) | ![Naishu Shuimo Ink Wash Mountain](assets/showcase/shuimo_naishu.png) | ![Big Naiwa and Naifen Group Picnic](assets/showcase/picnic_group.png) |
+| **Little Naiwa · Shuimo Ink × Sunglasses Action** | **Naifen · Custom Clay Stop-Motion × Cozy Nap** | **Big Naiwa · Risograph Zine × Cafe Milk Tea** |
+| ![Little Naiwa Shuimo Ink Sunglasses](assets/showcase/shuimo_sunglasses_xiaonaiwa.png) | ![Naifen Custom Clay Cozy Nap](assets/showcase/clay_nap_naifen.png) | ![Big Naiwa Risograph Cafe Milk Tea](assets/showcase/riso_cafe_naiwa.png) |
 
 ---
 
