@@ -4,70 +4,268 @@
     {
       "id": "free",
       "label": "自由描述",
-      "thumb": null,
-      "char_id": null,
       "style_id": null,
+      "icon": "ph-pencil-simple",
+      "thumb": null,
       "text": null
     },
     {
+      "id": "azure_lake",
+      "label": "晴空浅水湖面",
+      "style_id": "azure_horizon",
+      "icon": "ph-waves",
+      "thumb": null,
+      "native_embed": true,
+      "text": "清透高调的晴空白云倒映在平静的浅水湖面上，远处微风轻拂水面泛起细碎涟漪"
+    },
+    {
+      "id": "azure_boardwalk",
+      "label": "海岸白色木栈道",
+      "style_id": "azure_horizon",
+      "icon": "ph-sun-horizon",
+      "thumb": null,
+      "text": "延伸向蔚蓝大海的洁白木栈道与护栏，头顶漂浮着蓬松洁白的积雨云，海风清爽通透"
+    },
+    {
+      "id": "azure_meadow",
+      "label": "晴朗草坡大白云",
+      "style_id": "azure_horizon",
+      "icon": "ph-cloud-sun",
+      "thumb": null,
+      "text": "开阔清爽的翠绿山坡草地，低地平线之上是澄澈天蓝与巨幅蓬松白云"
+    },
+    {
       "id": "rainy_store",
-      "label": "雨夜便利店热饮",
-      "thumb": "assets/showcase/rainy_store_naiwa.png",
-      "char_id": "naiwa",
+      "label": "雨夜便利店屋檐",
       "style_id": "amber_noir_film",
-      "text": "深夜下着小雨的便利店门口，双手捧着一杯冒热气的热饮站在屋檐下发呆，橱窗暖光倒映在湿漉漉的地面上"
-    },
-    {
-      "id": "pond_fishing",
-      "label": "睡莲池塘垂钓",
-      "thumb": "assets/showcase/oil_pond_naiwa.png",
-      "char_id": "naiwa",
-      "style_id": "impressionist_oil",
-      "native_embed": true,
-      "text": "戴着草帽悠闲坐在睡莲池塘边的小木桥上钓鱼，阳光透过垂柳洒在水面上波光粼粼"
-    },
-    {
-      "id": "ukiyoe_ramen",
-      "label": "深夜拉面摊大口嗦面",
-      "thumb": "assets/showcase/ramen_ukiyoe_naiwa.png",
-      "char_id": "naiwa",
-      "style_id": "ukiyoe_woodblock",
-      "text": "坐在热气腾腾的街头深夜拉面摊木质吧台前举起筷子大口吃拉面，身后挂着温暖布帘和纸灯笼"
-    },
-    {
-      "id": "shuimo_mountain",
-      "label": "松石云雾观远山",
-      "thumb": "assets/showcase/shuimo_naishu.png",
-      "char_id": "naishu",
-      "style_id": "shuimo_ink",
-      "native_embed": true,
-      "text": "站在云雾缭绕的青松奇石旁双手背在身后悠然眺望远山，古朴宣纸大面积留白"
-    },
-    {
-      "id": "felt_hill",
-      "label": "毛毡山坡晒太阳",
-      "thumb": "assets/showcase/felt_naidan.png",
-      "char_id": "naidan",
-      "style_id": "needle_felt_craft",
-      "native_embed": true,
-      "text": "安稳坐在一片手工毛毡绿色小山坡草地上晒太阳，仰望天空悬吊的蓬松白云"
+      "icon": "ph-storefront",
+      "thumb": null,
+      "text": "深夜下着细雨的街角便利店屋檐下，暖琥珀色橱窗灯光倒映在湿漉漉的柏油路面上"
     },
     {
       "id": "office_overtime",
-      "label": "凌晨工位加班",
-      "thumb": "assets/showcase/office_xiaonaiwa.png",
-      "char_id": "xiaonaiwa",
+      "label": "凌晨高楼办公工位",
       "style_id": "amber_noir_film",
-      "text": "周末凌晨两点还在空荡荡的办公室工位电脑前加班，顶着黑眼圈一脸疲惫趴在键盘旁，桌上堆着三杯冰美式咖啡和一摞文件，落地窗外是城市夜景灯光"
+      "icon": "ph-buildings",
+      "thumb": null,
+      "text": "周末凌晨两点空荡荡的高层办公室工位与桌面，落地窗外是深青蓝夜色中的城市万家灯火"
+    },
+    {
+      "id": "amber_subway",
+      "label": "深夜末班地铁车厢",
+      "style_id": "amber_noir_film",
+      "icon": "ph-train",
+      "thumb": null,
+      "text": "深夜略显空旷的末班地铁车厢与暖黄顶灯，金属扶手和车窗玻璃映出漆黑隧道光影"
+    },
+    {
+      "id": "ccd_hotpot",
+      "label": "市井热气老火锅店",
+      "style_id": "retro_ccd_flash",
+      "icon": "ph-cooking-pot",
+      "thumb": null,
+      "text": "热气腾腾的市井川味老火锅店木桌旁，四周是温暖喧闹的餐馆灯光与真实生活烟火气"
+    },
+    {
+      "id": "ccd_snack_shop",
+      "label": "复古街角零食小铺",
+      "style_id": "retro_ccd_flash",
+      "icon": "ph-storefront",
+      "thumb": null,
+      "text": "千禧年代感满满的街角饮料零食小铺柜台前，货架与冰柜泛着直闪抓拍的生活质感"
+    },
+    {
+      "id": "ccd_living_room",
+      "label": "居家暖光客厅沙发",
+      "style_id": "retro_ccd_flash",
+      "icon": "ph-couch",
+      "thumb": null,
+      "text": "普通温馨的居家客厅布艺沙发与原木茶几旁，带着复古家用数码相机的日常随手拍氛围"
+    },
+    {
+      "id": "pastel_picnic",
+      "label": "晨雾草地野餐垫",
+      "style_id": "pastel_mist",
+      "icon": "ph-park",
+      "thumb": null,
+      "native_embed": true,
+      "text": "清晨柔和薄雾与斜射金光笼罩的开阔草地，地面铺着温柔浅色的格子野餐布"
+    },
+    {
+      "id": "pastel_flower_path",
+      "label": "薄雾柔和花海小径",
+      "style_id": "pastel_mist",
+      "icon": "ph-flower-tulip",
+      "thumb": null,
+      "text": "微风轻拂的淡粉与浅紫花海乡间小路，远方树林笼罩在轻盈柔美的清晨薄雾中"
+    },
+    {
+      "id": "pastel_park_bench",
+      "label": "清晨林间木长椅",
+      "style_id": "pastel_mist",
+      "icon": "ph-tree",
+      "thumb": null,
+      "text": "安静的清晨公园林荫小道木质长椅，温柔逆光穿过枝叶洒下斑驳空气感薄雾"
+    },
+    {
+      "id": "cobalt_wall",
+      "label": "深钴蓝美术馆展墙",
+      "style_id": "cobalt_gallery",
+      "icon": "ph-frame-corners",
+      "thumb": null,
+      "native_embed": true,
+      "text": "极简纯色深钴蓝美术馆主展厅哑光展墙前，一束柔和雕塑感展厅顶光垂直洒下"
+    },
+    {
+      "id": "cobalt_plinth",
+      "label": "画廊极简圆形展台",
+      "style_id": "cobalt_gallery",
+      "icon": "ph-cube",
+      "thumb": null,
+      "text": "深蓝群青色艺术画廊中央的极简白色圆形展台，背景呈丝绒般径向明暗渐变"
+    },
+    {
+      "id": "biscuit_table",
+      "label": "燕麦米色柔光桌面",
+      "style_id": "biscuit_softbox",
+      "icon": "ph-lamp",
+      "thumb": null,
+      "native_embed": true,
+      "text": "干净温暖的象牙白与燕麦米色静物棚拍桌面，大面积柔光箱漫射出细腻柔和的奶油光影"
+    },
+    {
+      "id": "biscuit_showcase",
+      "label": "奶油色潮玩展示台",
+      "style_id": "biscuit_softbox",
+      "icon": "ph-cube",
+      "thumb": null,
+      "text": "浅饼干米色极简无杂物立体展示台，柔和金边轮廓光勾勒出温润高级的棚拍质感"
+    },
+    {
+      "id": "pond_fishing",
+      "label": "睡莲池塘小木桥",
+      "style_id": "impressionist_oil",
+      "icon": "ph-flower-lotus",
+      "thumb": null,
+      "native_embed": true,
+      "text": "开满粉色睡莲的宁静池塘与古朴小木桥，斑驳阳光透过垂柳洒在水面上波光粼粼"
+    },
+    {
+      "id": "oil_garden",
+      "label": "阳光花园花丛小径",
+      "style_id": "impressionist_oil",
+      "icon": "ph-flower",
+      "thumb": null,
+      "text": "鲜花盛开的法式阳光花园砾石小径，温暖日照与冷蓝阴影交织出丰富油画光影层次"
+    },
+    {
+      "id": "oil_wheatfield",
+      "label": "金色麦田微风午后",
+      "style_id": "impressionist_oil",
+      "icon": "ph-sun",
+      "thumb": null,
+      "text": "午后阳光下随风起伏的明快金色麦田与淡蓝色远山，充满律动感的户外风景构图"
+    },
+    {
+      "id": "shuimo_mountain",
+      "label": "青松奇石云海山巅",
+      "style_id": "shuimo_ink",
+      "icon": "ph-mountains",
+      "thumb": null,
+      "native_embed": true,
+      "text": "云雾缭绕的青松奇石崖畔，远处水墨群山若隐若现，上方保留大面积诗意宣纸留白"
+    },
+    {
+      "id": "shuimo_bridge",
+      "label": "江南烟雨青石拱桥",
+      "style_id": "shuimo_ink",
+      "icon": "ph-bridge",
+      "thumb": null,
+      "text": "细雨朦胧的江南水乡青石拱桥与河岸垂柳，淡墨晕染出空灵悠远的东方水景"
+    },
+    {
+      "id": "shuimo_bamboo",
+      "label": "幽静竹林石桌小院",
+      "style_id": "shuimo_ink",
+      "icon": "ph-tree-evergreen",
+      "thumb": null,
+      "text": "淡墨轻笼的清幽翠竹林小院与古朴青石桌，疏密有致的枝叶与柔和留白空间"
+    },
+    {
+      "id": "ukiyoe_ramen",
+      "label": "街头深夜木质拉面摊",
+      "style_id": "ukiyoe_woodblock",
+      "icon": "ph-bowl-steam",
+      "thumb": null,
+      "text": "热气腾腾的街头深夜木质拉面摊吧台前，身后挂着温暖布帘与暖红纸灯笼"
+    },
+    {
+      "id": "ukiyoe_waves",
+      "label": "海岸翻涌浪花礁石",
+      "style_id": "ukiyoe_woodblock",
+      "icon": "ph-waves",
+      "thumb": null,
+      "native_embed": true,
+      "text": "层次分明的靛蓝海浪拍打海岸松柏礁石，远处地平线浮现静谧雄伟的山影"
+    },
+    {
+      "id": "ukiyoe_onsen",
+      "label": "蒸汽袅袅露天温泉",
+      "style_id": "ukiyoe_woodblock",
+      "icon": "ph-drop",
+      "thumb": null,
+      "text": "古朴木质围栏与山石环绕的露天热汤温泉池，水面升起柔和白雾与飘落红叶"
+    },
+    {
+      "id": "riso_hills",
+      "label": "几何撞色太阳山丘",
+      "style_id": "risograph_zine",
+      "icon": "ph-sun-horizon",
+      "thumb": null,
+      "native_embed": true,
+      "text": "大胆珊瑚橙、深钴蓝与明黄叠印的几何曲线山丘，天际悬着一轮简约圆日"
+    },
+    {
+      "id": "riso_street",
+      "label": "复古色块插画街角",
+      "style_id": "risograph_zine",
+      "icon": "ph-buildings",
+      "thumb": null,
+      "text": "明快几何建筑色块与简约路树构成的复古独立杂志街角，保留干净留白构图"
+    },
+    {
+      "id": "felt_hill",
+      "label": "手作毛毡绿草山坡",
+      "style_id": "needle_felt_craft",
+      "icon": "ph-cloud",
+      "thumb": null,
+      "native_embed": true,
+      "text": "毛茸茸的鼠尾草绿手工针戳毛毡小山坡草地，天空悬吊着蓬松柔软的羊毛白云"
+    },
+    {
+      "id": "felt_cottage",
+      "label": "微缩毛毡童话木屋",
+      "style_id": "needle_felt_craft",
+      "icon": "ph-house-line",
+      "thumb": null,
+      "text": "精致可爱的微缩手工羊毛毡小木屋与毛毡小蘑菇草坪，充满童话定格动画微距景深"
     },
     {
       "id": "cyber_rain",
-      "label": "霓虹雨巷拎夜宵",
-      "thumb": "assets/showcase/cyber_naiwa.png",
-      "char_id": "naiwa",
+      "label": "积水霓虹赛博雨巷",
       "style_id": "neon_rain_cyber",
+      "icon": "ph-cloud-rain",
+      "thumb": null,
       "native_embed": true,
-      "text": "穿着半透明轻薄雨衣、手里拎着一袋便利店关东煮站在积水霓虹雨巷路边发呆"
+      "text": "电光青蓝与品红霓虹倒映在湿漉漉沥青水洼中的未来感雨巷，空气弥漫细密雨丝与体积雾"
+    },
+    {
+      "id": "cyber_rooftop",
+      "label": "霓虹雾气都市天台",
+      "style_id": "neon_rain_cyber",
+      "icon": "ph-buildings",
+      "thumb": null,
+      "text": "未来感高楼雨夜天台与护栏边缘，远处层叠摩天楼在霓虹雨雾中闪烁冷暖光斑"
     }
   ]
 }

@@ -10,7 +10,8 @@
 | --- | --- | --- |
 | `presets/variants.json` | 8 位标准三视图角色、解剖类型护栏与自创「奶xx」模板 | 选角色弹窗 / 工作台角色格 / 素材库角色页 |
 | `presets/styles.json` | 12 套原创无主体艺术风格参考板与四槽位拆解 | 风格库弹窗 / 素材库风格页 |
-| `presets/scenes.json` | 精选场景预设、缩略图与 `native_embed` 显式标记 | 场景预设下拉面板 |
+| `presets/scenes.json` | 跟着风格走的风格专属场景预设（12 套风格各自独有 2–3 个纯环境场景） | 场景预设下拉面板（随所选风格动态切换） |
+| `presets/actions.json` | 与风格和场景完全独立的平行「动作与装扮预设」（动作、手持物品、穿搭） | 动作预设下拉面板 |
 | `presets/params.json` | 8 档纯数字比例、1/2/4 数量、画质档位、后期配字样式、生图通道与默认值 | 比例选择、张数、设置弹窗与后期配字弹窗 |
 
 ---
@@ -43,13 +44,19 @@
   - `sample_image`、`recommended_ratio`、`scene_affinity`
   - **`slots`（四个独立可让位槽位）**：`lighting`（光线）、`palette`（配色）、`texture`（质感与媒介）、`composition`（构图），均不得为空。
 
-### 2.3 `presets/scenes.json`
+### 2.3 `presets/scenes.json`（风格专属场景）
 
 顶层键：`schema_version` (`"2.0"`)、`scenes`。
-- 第一项固定为 `id: "free"`（自由描述，无预设文本与缩略图）。
-- 其余场景预设包含 `id`、`label`、`thumb`、`char_id`、`style_id`、`text`，以及可选布尔值 `native_embed`（仅当该预设场景与同风格参考板 3:4 构图天然契合时才设为 `true`）。
+- 第一项固定为 `id: "free"`（自由描述，无预设文本）。
+- 其余每条场景预设严格归属 `style_id`（必须存在于 `presets/styles.json`），每套风格各自提供至少 2 个该风格独有的纯环境场景，且**绝不绑定具体角色（无 `char_id`）或硬编码动作道具**；可选布尔值 `native_embed` 仅在 3:4 构图与同风格参考板天然契合时设为 `true`。
 
-### 2.4 `presets/params.json`
+### 2.4 `presets/actions.json`（平行独立的动作与装扮预设）
+
+顶层键：`schema_version` (`"2.0"`)、`categories`、`actions`。
+- 第一项固定为 `id: "none"`（自由动作，不强制动作或装扮）。
+- 其余动作预设只描述角色姿态、神态、手持物品或穿搭装扮（含 `id`、`label`、`category`、`icon`、`text`），与画面风格和场景预设完全独立、可任意自由组合，且自动受角色解剖护栏保护（如无手角色自动将手持道具改为地面/桌面放置，四足角色防止道具悬空）。
+
+### 2.5 `presets/params.json`
 
 顶层键：`schema_version` (`"2.0"`)、`aspect_ratios`、`generation_counts`、`quality_presets`、`caption_styles`、`channels`、`defaults`。
 - **`aspect_ratios`**：固定提供 8 档纯数字比例，宽高均按 64 倍数对齐：`1:1` (1024×1024)、`3:4` (896×1184)、`4:3` (1184×896)、`2:3` (832×1248)、`3:2` (1248×832)、`9:16` (768×1344)、`16:9` (1344×768)、`21:9` (1536×640)。

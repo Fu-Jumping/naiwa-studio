@@ -175,12 +175,14 @@ class TestRepoHygiene(unittest.TestCase):
         variants_data = json.loads((PRESETS_DIR / "variants.json").read_text(encoding="utf-8"))
         styles_data = json.loads((PRESETS_DIR / "styles.json").read_text(encoding="utf-8"))
         scenes_data = json.loads((PRESETS_DIR / "scenes.json").read_text(encoding="utf-8"))
+        actions_data = json.loads((PRESETS_DIR / "actions.json").read_text(encoding="utf-8"))
         params_data = json.loads((PRESETS_DIR / "params.json").read_text(encoding="utf-8"))
 
         for name, data in (
             ("variants.json", variants_data),
             ("styles.json", styles_data),
             ("scenes.json", scenes_data),
+            ("actions.json", actions_data),
             ("params.json", params_data),
         ):
             self.assertEqual(data.get("schema_version"), "2.0", f"{name} must be schema_version 2.0")
@@ -211,12 +213,35 @@ class TestRepoHygiene(unittest.TestCase):
             with Image.open(bp) as im:
                 im.verify()
 
+        # Style-scoped scenes: first is "free", every style owns >= 2 exclusive scenes with no char_id coupling
+        scenes = scenes_data["scenes"]
+        self.assertEqual(scenes[0]["id"], "free")
+        scenes_per_style: dict[str, int] = {sid: 0 for sid in style_ids}
+        for sc in scenes[1:]:
+            self.assertIn(sc.get("style_id"), style_ids, f"Scene {sc.get('id')} references invalid style_id")
+            self.assertNotIn("char_id", sc, f"Style-scoped scene {sc.get('id')} must not hard-bind a character")
+            self.assertTrue(str(sc.get("text") or "").strip())
+            scenes_per_style[sc["style_id"]] += 1
+        for sid, cnt in scenes_per_style.items():
+            self.assertGreaterEqual(cnt, 2, f"Style {sid} should provide at least 2 exclusive scenes")
+
+        # Independent orthogonal action presets: first is "none", zero style/char coupling
+        actions = actions_data["actions"]
+        self.assertEqual(actions[0]["id"], "none")
+        self.assertGreaterEqual(len(actions), 10)
+        for act in actions[1:]:
+            self.assertTrue(str(act.get("label") or "").strip())
+            self.assertTrue(str(act.get("text") or "").strip())
+            self.assertNotIn("style_id", act)
+            self.assertNotIn("char_id", act)
+
         # 8 numeric aspect ratios & 1/2/4 generation counts
         ratios = {r["id"] for r in params_data["aspect_ratios"]}
         self.assertEqual(ratios, {"1:1", "3:4", "4:3", "2:3", "3:2", "9:16", "16:9", "21:9"})
         self.assertEqual(params_data["generation_counts"], [1, 2, 4])
         self.assertIn(params_data["defaults"]["char_id"], variant_ids)
         self.assertIn(params_data["defaults"]["style_id"], style_ids)
+        self.assertIn(params_data["defaults"]["action_id"], {a["id"] for a in actions})
 
     def test_readmes_embed_only_valid_assets_images(self) -> None:
         assets_resolved = ASSETS_DIR.resolve()

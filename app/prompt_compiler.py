@@ -83,6 +83,7 @@ class CompileRequest:
     gen_mode: str = "single"  # "single" | "batch" | "group"
     scene_text: str = ""
     scene_preset_id: str = "free"
+    action_preset_id: str = "none"
     style_mode: str = "world"  # "world" | "custom" | "ref"
     style_id: str | None = None
     custom_style_text: str = ""
@@ -328,8 +329,15 @@ def _compile_single_slice(
     ratio_cfg = presets.get_ratio(req.ratio, strict=True)
     canvas_size = (int(ratio_cfg["width"]), int(ratio_cfg["height"]))
     scene_text = (req.scene_text or "").strip()
+    action_id = (req.action_preset_id or "none").strip() or "none"
+    action_cfg = presets.get_action(action_id, strict=(action_id != "none"))
+    action_text = str(action_cfg.get("text") or "").strip() if action_cfg.get("id") != "none" else ""
+    action_label = str(action_cfg.get("label") or "") if action_text else ""
+    action_clause = f"角色动作与随身装扮：{action_text}；" if action_text else ""
     conflicts: list[dict[str, str]] = []
     slots_used: dict[str, str] = {}
+    if action_label:
+        slots_used["action"] = action_label
 
     # Unified check: style_mode == "ref" MUST have a valid uploaded reference image (even on solid white!)
     if req.style_mode == "ref":
@@ -362,7 +370,8 @@ def _compile_single_slice(
         return p
 
     char_paths = [_resolve_char_sheet(ch) for ch in target_chars]
-    anatomy_clause = _anatomy_guardrail(target_chars, scene_text)
+    combined_behavior = f"{scene_text} {action_text}".strip()
+    anatomy_clause = _anatomy_guardrail(target_chars, combined_behavior)
     is_group = len(target_chars) >= 2
 
     def describe_char_refs(start_idx: int) -> str:
@@ -399,12 +408,22 @@ def _compile_single_slice(
                 if st["id"] in FLAT_MEDIA_STYLES:
                     lighting_tail = "干净平面插画/版画表现，边缘利落无杂乱背景阴影"
 
-        scene_clause = f"动作与表情：{scene_text}" if scene_text else "正面可爱生动表情全身居中特写"
+        if action_text and scene_text:
+            scene_clause = f"动作、装扮与神态：{action_text}；补充细节：{scene_text}"
+        elif action_text:
+            scene_clause = f"动作、装扮与神态：{action_text}"
+        elif scene_text:
+            scene_clause = f"动作与表情：{scene_text}"
+        else:
+            scene_clause = "正面可爱生动表情全身居中特写"
         instruction = (
             f"在 <image1> 的纯净纯白色画布上居中绘制单幅高清表情包立绘："
             f"{describe_char_refs(2)}；{scene_clause}；{anatomy_clause}{style_desc}；"
             f"背景必须保持绝对纯净无杂物的纯白色（#FFFFFF），{lighting_tail}，画面无任何文字或水印。"
         )
+        white_slots = {"background": "纯净纯白底 (#FFFFFF)"}
+        if action_label:
+            white_slots["action"] = action_label
         return CompiledTask(
             target_char_ids=[c["id"] for c in target_chars],
             label=label,
@@ -414,7 +433,7 @@ def _compile_single_slice(
             reference_images=ref_imgs,
             instruction=instruction,
             conflicts_resolved=conflicts,
-            slots_used={"background": "纯净纯白底 (#FFFFFF)"},
+            slots_used=white_slots,
             style_name="纯白底",
         )
 
@@ -426,11 +445,15 @@ def _compile_single_slice(
         instruction = (
             f"在 <image1> 的画布上全新创作一幅完整画面："
             f"{describe_char_refs(2)}；"
-            f"画面内容：{scene_clause}；"
+            f"画面环境与场景：{scene_clause}；"
+            f"{action_clause}"
             f"画面风格与材质完全按用户要求表现：{custom_style}；"
             f"{anatomy_clause}；"
             f"主体与场景光影真实融合，构图饱满协调，画面无杂乱文字或水印。"
         )
+        custom_slots = {"custom_style": custom_style}
+        if action_label:
+            custom_slots["action"] = action_label
         return CompiledTask(
             target_char_ids=[c["id"] for c in target_chars],
             label=label,
@@ -440,7 +463,7 @@ def _compile_single_slice(
             reference_images=char_paths,
             instruction=instruction,
             conflicts_resolved=conflicts,
-            slots_used={"custom_style": custom_style},
+            slots_used=custom_slots,
             style_name=f"自定义：{custom_style[:12]}",
         )
 
@@ -453,11 +476,15 @@ def _compile_single_slice(
         instruction = (
             f"在 <image1> 的画布上全新构图创作："
             f"{describe_char_refs(2)}；"
-            f"画面内容：{scene_clause}；"
+            f"画面环境与场景：{scene_clause}；"
+            f"{action_clause}"
             f"画风、色彩体系与媒介质感严格学习 <image{style_idx}>，但完全按上述画面内容重新搭建场景构图（不要照搬 <image{style_idx}> 原有的具体物体或人物）；"
             f"{anatomy_clause}；"
             f"画面无杂乱文字或水印。"
         )
+        ref_slots = {"style_ref": Path(req.style_ref_path).name}
+        if action_label:
+            ref_slots["action"] = action_label
         return CompiledTask(
             target_char_ids=[c["id"] for c in target_chars],
             label=label,
@@ -467,7 +494,7 @@ def _compile_single_slice(
             reference_images=[*char_paths, Path(req.style_ref_path)],
             instruction=instruction,
             conflicts_resolved=conflicts,
-            slots_used={"style_ref": Path(req.style_ref_path).name},
+            slots_used=ref_slots,
             style_name="风格参考图",
         )
 
@@ -500,16 +527,17 @@ def _compile_single_slice(
 
     if use_direct_embed:
         scene_clause = scene_text or f"在{style['name']}风格的画面环境中自然放松停留"
-        slots_used = {
+        slots_used.update({
             "lighting": slots["lighting"],
             "palette": slots["palette"],
             "texture": slots["texture"],
             "composition": slots["composition"],
-        }
+        })
         instruction = (
             f"参考 <image1> 的【{style['name']}】视觉风格、色彩体系与媒介质感（{slots['texture']}；{slots['palette']}），"
             f"{describe_char_refs(2)}；"
-            f"画面内容：{scene_clause}；"
+            f"画面环境与场景：{scene_clause}；"
+            f"{action_clause}"
             f"光影氛围：{slots['lighting']}；"
             f"{anatomy_clause}；"
             f"角色自然融入环境光影与笔触质感，画面无任何文字、印章或水印。"
@@ -549,16 +577,17 @@ def _compile_single_slice(
             if style["id"] == "neon_rain_cyber"
             else slots["texture"]
         )
-        slots_used = {
+        slots_used.update({
             "lighting": f"已让位给用户描述（{light_kw}）",
             "palette": f"按“{light_kw}”实景自然调色",
             "texture": texture_clause,
             "composition": "按新场景自由构图",
-        }
+        })
         instruction = (
             f"在 <image1> 的画布上全新构图创作一幅完整实景画面："
             f"{describe_char_refs(2)}；"
-            f"画面内容：{scene_clause}；"
+            f"画面环境与场景：{scene_clause}；"
+            f"{action_clause}"
             f"画面严格按用户描述的“{light_kw}”环境真实布光与氛围调色，{avoid_orig_light}；"
             f"镜头与画质保留【{style['name']}】质感（{texture_clause}）；"
             f"{anatomy_clause}；"
@@ -584,26 +613,27 @@ def _compile_single_slice(
             f"完全放弃 <image{style_idx}> 原有的{yield_board_desc}，严格按用户描述的“{light_kw}”环境重新布光与调色"
         )
         palette_part = f"仅继承笔触与媒介质感，色调按“{light_kw}”环境自然调整"
-        slots_used = {
+        slots_used.update({
             "lighting": f"已让位给用户描述（{light_kw}）",
             "palette": f"按“{light_kw}”调整配色",
             "texture": slots["texture"],
             "composition": "按新场景自由构图",
-        }
+        })
     else:
         light_clause = f"光影参考：{slots['lighting']}"
         palette_part = f"配色参考：{slots['palette']}"
-        slots_used = {
+        slots_used.update({
             "lighting": slots["lighting"],
             "palette": slots["palette"],
             "texture": slots["texture"],
             "composition": "按新场景自由构图",
-        }
+        })
 
     instruction = (
         f"在 <image1> 的画布上全新构图创作一幅完整场景："
         f"{describe_char_refs(2)}；"
-        f"画面内容：{scene_clause}；"
+        f"画面环境与场景：{scene_clause}；"
+        f"{action_clause}"
         f"画风与媒介严格继承 <image{style_idx}> 的【{style['name']}】质感（{slots['texture']}；{palette_part}），"
         f"绝对不要沿用 <image{style_idx}> 原有的风景、建筑或空背景构图，必须 100% 按用户描述重新搭建全新场景；"
         f"{light_clause}；"

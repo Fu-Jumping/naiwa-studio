@@ -1610,8 +1610,20 @@ input.toggle-switch-sm:checked::after {
   font-weight: 500;
 }
 
-.attach-chip-icon { padding-inline-start: 12px; }
+.attach-chip-icon { padding-inline-start: 11px; }
 .attach-chip:hover { background: var(--surface-hover); border-color: var(--border-focus); }
+.attach-chip.active {
+  border-color: var(--border-focus);
+  background: var(--surface-hover);
+}
+.attach-chip.active > .ph:first-child {
+  font-family: "Phosphor-Fill" !important;
+  color: var(--accent);
+}
+.attach-chip.active .chip-caret {
+  font-family: "Phosphor" !important;
+  color: var(--text-muted);
+}
 
 .chip-caret {
   font-size: 12px;
@@ -1714,7 +1726,8 @@ input.toggle-switch-sm:checked::after {
   align-items: center;
   justify-content: center;
   gap: 6px;
-  padding: 7px 16px;
+  min-inline-size: 76px;
+  padding: 7px 20px;
   border-radius: 999px;
   border: 1px solid transparent;
   background: var(--accent-bg);
@@ -1886,21 +1899,26 @@ input.toggle-switch-sm:checked::after {
   border-color: var(--border-focus);
 }
 
-.wb-preset-thumb {
-  inline-size: 28px;
-  block-size: 22px;
-  border-radius: 5px;
-  object-fit: cover;
+.wb-preset-icon-tile {
+  inline-size: 26px;
+  block-size: 24px;
+  border-radius: 6px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   flex: 0 0 auto;
 }
 
-.wb-preset-icon {
-  inline-size: 28px;
-  block-size: 22px;
-  border-radius: 5px;
-  background: var(--surface);
-  color: var(--text-muted);
+.wb-preset-icon-tile .ph {
   font-size: 14px;
+}
+
+.wb-select-trigger.has-active .wb-preset-icon-tile .ph {
+  font-family: "Phosphor-Fill" !important;
+  color: var(--accent);
 }
 
 .wb-preset-caret {
@@ -1911,9 +1929,9 @@ input.toggle-switch-sm:checked::after {
 }
 
 .pop-preset-icon-box {
-  inline-size: 36px;
-  block-size: 28px;
-  border-radius: 6px;
+  inline-size: 28px;
+  block-size: 26px;
+  border-radius: 7px;
   background: var(--canvas-bg);
   border: 1px solid var(--border);
   color: var(--text-muted);
@@ -1921,6 +1939,40 @@ input.toggle-switch-sm:checked::after {
   align-items: center;
   justify-content: center;
   flex: 0 0 auto;
+}
+
+.pop-world-btn.active .pop-preset-icon-box {
+  background: rgba(255, 255, 255, 0.08);
+  border-color: transparent;
+}
+
+.pop-world-btn.active .pop-preset-icon-box .ph {
+  font-family: "Phosphor-Fill" !important;
+  color: var(--brand-yellow);
+}
+
+.popover-action-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 5px;
+  max-block-size: 300px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+.popover-action-grid .pop-world-btn {
+  padding: 5px 8px;
+  gap: 7px;
+  font-size: 12.5px;
+}
+
+.pop-preset-empty {
+  padding: 10px 10px 6px;
+  font-size: 12px;
+  color: var(--text-muted);
+  line-height: 1.45;
 }
 
 /* Unified Rounded Custom Select Dropdowns (Modern CSS base-select + graceful chevron fallback) */

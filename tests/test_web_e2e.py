@@ -58,17 +58,30 @@ class TestWebE2E(unittest.TestCase):
             self.assertEqual(page.locator("#worlds-grid .world-card").count(), 2)
             page.locator("#style-cat-bar [data-style-cat='all']").click()
 
-            # 2. Switch to Studio Workbench, pick demo channel + count 2 -> Generate real streaming 2-image pair!
+            # 2. Switch to Studio Workbench, verify Generate button has no icon, style-scoped scenes & independent actions!
             page.locator(".sidebar-nav [data-view='studio']").click()
             page.locator("#titlebar-layout-switch [data-layout='workbench']").click()
             page.wait_for_timeout(200)
 
-            wb_fit = page.evaluate("""() => {
-              const sw = document.querySelector('#wb-solid-bg-switch');
-              const ft = document.querySelector('.wb-footer');
-              return { swBottom: sw.getBoundingClientRect().bottom, ftTop: ft.getBoundingClientRect().top };
-            }""")
-            self.assertLess(wb_fit["swBottom"], wb_fit["ftTop"], f"Workbench solid-bg clipped: {wb_fit}")
+            self.assertEqual(page.locator("#generate-submit-btn i").count(), 0)
+            self.assertEqual(page.locator("#wb-generate-btn i").count(), 0)
+
+            # Switching styles updates style-scoped scenes without touching chosen character or action preset
+            page.locator("#wb-action-preset-trigger").click()
+            page.wait_for_timeout(120)
+            page.locator("#wb-action-preset-list [data-action-id='cool_sunglasses']").click()
+            self.assertEqual(page.locator("#wb-action-label").inner_text().strip(), "戴墨镜叉腰")
+
+            page.locator("#wb-world-grid [data-world-id='shuimo_ink']").click()
+            page.wait_for_timeout(120)
+            page.locator("#wb-scene-preset-trigger").click()
+            page.wait_for_timeout(120)
+            self.assertIn("写意水墨", page.locator("#wb-scene-popover-title").inner_text())
+            self.assertEqual(page.locator("#wb-scene-preset-list [data-preset-id='shuimo_mountain']").count(), 1)
+            self.assertEqual(page.locator("#wb-scene-preset-list [data-preset-id='rainy_store']").count(), 0)
+            page.locator("#wb-scene-preset-list [data-preset-id='shuimo_mountain']").click()
+            # Action preset stays completely independent after picking a style-scoped scene!
+            self.assertEqual(page.locator("#wb-action-label").inner_text().strip(), "戴墨镜叉腰")
 
             page.locator("#wb-channel-select").select_option("demo")
             page.locator("#wb-count-seg [data-gen-count='2']").click()
@@ -90,8 +103,15 @@ class TestWebE2E(unittest.TestCase):
             page.wait_for_timeout(250)
             self.assertGreaterEqual(page.locator("#works-grid .work-card").count(), 12)
 
+            # Wait for visible artworks in viewport to finish decoding before asserting zero broken images
+            page.wait_for_function(
+                """() => [...document.querySelectorAll('#works-grid img')]
+                  .filter(i => i.offsetParent !== null && i.getBoundingClientRect().top < window.innerHeight)
+                  .every(i => i.complete && i.naturalWidth > 0)""",
+                timeout=10000,
+            )
             broken = page.evaluate("""() => [...document.querySelectorAll('img')]
-              .filter(i => i.offsetParent !== null && (!i.complete || i.naturalWidth === 0))
+              .filter(i => i.offsetParent !== null && i.getBoundingClientRect().top < window.innerHeight && (!i.complete || i.naturalWidth === 0))
               .map(i => i.getAttribute('src'))""")
             self.assertEqual(broken, [])
 

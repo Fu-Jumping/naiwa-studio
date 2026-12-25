@@ -30,6 +30,7 @@
     "char_id": "naiwa",
     "style_id": "amber_noir_film",
     "scene_id": "rainy_store",
+    "action_id": "none",
     "ratio": "3:4",
     "gen_mode": "single",
     "gen_count": 1,

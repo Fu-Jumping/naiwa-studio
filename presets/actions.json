@@ -1,0 +1,109 @@
+{
+  "schema_version": "2.0",
+  "categories": [
+    { "id": "all", "label": "全部" },
+    { "id": "prop", "label": "手持与饮食" },
+    { "id": "wear", "label": "穿搭与装扮" },
+    { "id": "pose", "label": "姿态与神态" }
+  ],
+  "actions": [
+    {
+      "id": "none",
+      "label": "自由动作",
+      "category": "all",
+      "icon": "ph-user",
+      "text": null
+    },
+    {
+      "id": "hold_hot_drink",
+      "label": "捧热饮发呆",
+      "category": "prop",
+      "icon": "ph-coffee",
+      "text": "双手捧着一杯冒着热气的温热饮品安静站着发呆，神情温和松弛"
+    },
+    {
+      "id": "sip_milk_tea",
+      "label": "喝奶茶摸鱼",
+      "category": "prop",
+      "icon": "ph-ice-cream",
+      "text": "捧着一杯插着吸管的珍珠奶茶，一脸偷懒惬意地眯眼微笑"
+    },
+    {
+      "id": "eat_noodles",
+      "label": "举筷大口嗦面",
+      "category": "prop",
+      "icon": "ph-bowl-steam",
+      "text": "举起筷子开心大口吃热腾腾的拉面，满脸幸福满足的神情"
+    },
+    {
+      "id": "fishing_pole",
+      "label": "戴草帽垂钓",
+      "category": "wear",
+      "icon": "ph-fish-simple",
+      "text": "头戴宽檐编织草帽，悠闲握着细竹钓竿专注垂钓，神态安逸"
+    },
+    {
+      "id": "wear_headphones",
+      "label": "戴耳机听歌",
+      "category": "wear",
+      "icon": "ph-headphones",
+      "text": "头戴复古头戴式耳机，微微仰头闭眼享受音乐，沉浸放松"
+    },
+    {
+      "id": "overtime_laptop",
+      "label": "趴桌熬夜加班",
+      "category": "prop",
+      "icon": "ph-laptop",
+      "text": "顶着淡淡黑眼圈一脸疲惫趴在笔记本电脑键盘旁，手边放着冰美式咖啡杯"
+    },
+    {
+      "id": "raincoat_snack",
+      "label": "穿雨衣拎夜宵",
+      "category": "wear",
+      "icon": "ph-shopping-bag",
+      "text": "穿着半透明轻薄雨衣，手里拎着一袋热乎乎的便利店夜宵站在原地发呆"
+    },
+    {
+      "id": "cool_sunglasses",
+      "label": "戴墨镜叉腰",
+      "category": "wear",
+      "icon": "ph-sunglasses",
+      "text": "架着一副酷炫黑色墨镜，双手叉腰神气十足地挺着圆肚腩"
+    },
+    {
+      "id": "hold_umbrella",
+      "label": "撑透明雨伞",
+      "category": "prop",
+      "icon": "ph-umbrella",
+      "text": "撑着一把干净的透明长柄雨伞安静停留，微微偏头看向前方"
+    },
+    {
+      "id": "hands_behind",
+      "label": "背手望远方",
+      "category": "pose",
+      "icon": "ph-compass",
+      "text": "双手悠然背在身后，挺直身板带着淡淡笑意眺望远方"
+    },
+    {
+      "id": "wave_hello",
+      "label": "挥手打招呼",
+      "category": "pose",
+      "icon": "ph-hand-waving",
+      "text": "面带明朗治愈的微笑，高高举起一只手热情招手打招呼"
+    },
+    {
+      "id": "hug_gift_box",
+      "label": "抱礼盒微笑",
+      "category": "prop",
+      "icon": "ph-gift",
+      "text": "双手开心地抱着一个系着缎带蝴蝶结的精美礼盒，眼里带着期待笑意"
+    },
+    {
+      "id": "doze_blanket",
+      "label": "裹毛毯打盹",
+      "category": "wear",
+      "icon": "ph-bed",
+      "text": "身上披裹着柔软蓬松的米色小毛毯，微闭双眼香甜惬意地打瞌睡"
+    }
+  ]
+}

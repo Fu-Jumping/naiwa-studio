@@ -309,15 +309,20 @@
                   <i class="ph ph-caret-down chip-caret" aria-hidden="true"></i>
                 </button>
 
+                <button type="button" class="attach-chip attach-chip-icon" id="action-picker-trigger" popovertarget="action-popover">
+                  <i class="ph ph-user" id="chip-action-icon" aria-hidden="true"></i>
+                  <span id="chip-action-label">动作预设</span>
+                  <i class="ph ph-caret-down chip-caret" aria-hidden="true"></i>
+                </button>
+
                 <button type="button" class="attach-chip" id="style-picker-trigger" popovertarget="style-popover">
                   <img class="chip-thumb" id="chip-style-thumb" src="assets/styles/amber_noir_film.jpg" alt="" width="20" height="20" />
                   <span id="chip-style-label">琥珀夜胶片</span>
                   <i class="ph ph-caret-down chip-caret" aria-hidden="true"></i>
                 </button>
 
-                <button type="button" class="attach-chip" id="scene-preset-trigger" popovertarget="scene-preset-popover">
-                  <img class="chip-thumb" id="chip-scene-thumb" src="assets/showcase/rainy_store_naiwa.png" alt="" width="20" height="20" />
-                  <i class="ph ph-image" id="chip-scene-icon" hidden aria-hidden="true"></i>
+                <button type="button" class="attach-chip attach-chip-icon" id="scene-preset-trigger" popovertarget="scene-preset-popover">
+                  <i class="ph ph-storefront" id="chip-scene-icon" aria-hidden="true"></i>
                   <span id="chip-scene-preset-label">场景预设</span>
                   <i class="ph ph-caret-down chip-caret" aria-hidden="true"></i>
                 </button>
@@ -366,7 +371,6 @@
 
                 <button type="submit" class="generate-btn" id="generate-submit-btn">
                   <span id="chat-gen-label">生成</span>
-                  <i class="ph ph-arrow-up" aria-hidden="true"></i>
                 </button>
               </div>
             </form>
@@ -405,24 +409,13 @@
 
             <div class="wb-section">
               <div class="wb-section-head">
-                <span class="wb-title">场景预设</span>
+                <span class="wb-title">动作预设</span>
               </div>
-              <button type="button" class="wb-select-trigger" id="wb-scene-preset-trigger" popovertarget="wb-scene-preset-popover">
-                <img class="wb-preset-thumb" id="wb-preset-thumb" src="assets/showcase/rainy_store_naiwa.png" alt="" />
-                <i class="ph ph-pencil-simple wb-preset-icon" id="wb-preset-icon" hidden aria-hidden="true"></i>
-                <span id="wb-scene-preset-label">雨夜便利店热饮</span>
+              <button type="button" class="wb-select-trigger" id="wb-action-preset-trigger" popovertarget="wb-action-preset-popover">
+                <span class="wb-preset-icon-tile"><i class="ph ph-user" id="wb-action-icon" aria-hidden="true"></i></span>
+                <span id="wb-action-label">自由动作</span>
                 <i class="ph ph-caret-down wb-preset-caret" aria-hidden="true"></i>
               </button>
-            </div>
-
-            <div class="wb-section">
-              <div class="wb-section-head">
-                <label for="wb-scene-input" class="wb-title">画面描述</label>
-                <button type="button" class="icon-btn icon-btn-sm" id="wb-enhance-btn" aria-label="补全光影细节" title="自动补全画面光影与镜头细节">
-                  <i class="ph ph-magic-wand" aria-hidden="true"></i>
-                </button>
-              </div>
-              <textarea id="wb-scene-input" class="wb-textarea" rows="2" placeholder="描述想生成的环境、动作与氛围…"></textarea>
             </div>
 
             <div class="wb-section">
@@ -454,6 +447,27 @@
                 </button>
                 <button type="button" class="mini-action-btn wb-full-btn" id="wb-use-mood-board-btn">选用晴空微风纯氛围板</button>
               </div>
+            </div>
+
+            <div class="wb-section">
+              <div class="wb-section-head">
+                <span class="wb-title" id="wb-scene-section-title">风格场景预设</span>
+              </div>
+              <button type="button" class="wb-select-trigger" id="wb-scene-preset-trigger" popovertarget="wb-scene-preset-popover">
+                <span class="wb-preset-icon-tile"><i class="ph ph-storefront" id="wb-preset-icon" aria-hidden="true"></i></span>
+                <span id="wb-scene-preset-label">雨夜便利店屋檐</span>
+                <i class="ph ph-caret-down wb-preset-caret" aria-hidden="true"></i>
+              </button>
+            </div>
+
+            <div class="wb-section">
+              <div class="wb-section-head">
+                <label for="wb-scene-input" class="wb-title">画面描述</label>
+                <button type="button" class="icon-btn icon-btn-sm" id="wb-enhance-btn" aria-label="补全光影细节" title="自动补全画面光影与镜头细节">
+                  <i class="ph ph-magic-wand" aria-hidden="true"></i>
+                </button>
+              </div>
+              <textarea id="wb-scene-input" class="wb-textarea" rows="2" placeholder="描述想生成的环境、动作与氛围…"></textarea>
             </div>
 
             <div class="wb-section">
@@ -501,7 +515,6 @@
           <div class="wb-footer">
             <button type="button" class="generate-btn wb-gen-btn" id="wb-generate-btn">
               <span id="wb-gen-label">生成</span>
-              <i class="ph ph-arrow-up" aria-hidden="true"></i>
             </button>
           </div>
         </aside>
@@ -675,16 +688,30 @@
     </div>
   </div>
 
+  <div id="action-popover" popover="auto" class="anchored-popover">
+    <div class="popover-head">
+      <span class="popover-title">动作与装扮预设</span>
+    </div>
+    <div class="popover-action-grid" id="action-preset-list"></div>
+  </div>
+
+  <div id="wb-action-preset-popover" popover="auto" class="anchored-popover wb-popover">
+    <div class="popover-head">
+      <span class="popover-title">选择动作与装扮预设</span>
+    </div>
+    <div class="popover-action-grid" id="wb-action-preset-list"></div>
+  </div>
+
   <div id="scene-preset-popover" popover="auto" class="anchored-popover">
     <div class="popover-head">
-      <span class="popover-title">场景预设</span>
+      <span class="popover-title" id="scene-popover-title">风格场景预设</span>
     </div>
     <div class="popover-world-list" id="scene-preset-list"></div>
   </div>
 
   <div id="wb-scene-preset-popover" popover="auto" class="anchored-popover wb-popover">
     <div class="popover-head">
-      <span class="popover-title">选择场景预设</span>
+      <span class="popover-title" id="wb-scene-popover-title">风格场景预设</span>
     </div>
     <div class="popover-world-list" id="wb-scene-preset-list"></div>
   </div>

@@ -48,8 +48,9 @@ nawa/
 2. **风格预设（`presets/styles.json`）**：
    - 保留 12 套原创风格与 4 大分类（`photo` / `painting` / `print` / `craft`）。
    - 每套风格须包含无主体无文字的原创参考板 `board_path`（位于 `assets/styles/`）与非空四槽位 `slots`（`lighting` / `palette` / `texture` / `composition`）。
-3. **场景预设（`presets/scenes.json`）**：
-   - 首项固定为 `id: "free"`；仅当某预设与同风格参考板 3:4 构图天然契合时才标记 `native_embed: true`，避免对自由场景造成背景锁死。
+3. **场景预设（`presets/scenes.json`）与动作预设（`presets/actions.json`）**：
+   - `scenes.json` 首项固定为 `id: "free"`；其余场景严格归属某个 `style_id`（跟着选定风格走，每套风格至少 2 个独有纯环境场景，不得硬绑定角色 `char_id`）；仅当与同风格参考板 3:4 构图天然契合时标记 `native_embed: true`。
+   - `actions.json` 首项固定为 `id: "none"`；其余动作预设与风格/场景完全独立，只控制角色动作、穿搭或手持物品，不得包含 `style_id` 或 `char_id`。
 4. **参数预设（`presets/params.json`）**：
    - 保留 8 档 64 对齐纯数字比例（`1:1`、`3:4`、`4:3`、`2:3`、`3:2`、`9:16`、`16:9`、`21:9`）、`generation_counts: [1, 2, 4]`、`quality_presets`、`caption_styles` 与 `channels`，确保 `defaults` 中所有 ID 真实有效。
 

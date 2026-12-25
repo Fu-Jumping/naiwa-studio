@@ -16,6 +16,8 @@ class PresetBundle:
     style_categories: list[dict[str, Any]]
     styles: list[dict[str, Any]]
     scenes: list[dict[str, Any]]
+    action_categories: list[dict[str, Any]]
+    actions: list[dict[str, Any]]
     aspect_ratios: list[dict[str, Any]]
     generation_counts: list[int]
     quality_presets: list[dict[str, Any]]
@@ -80,6 +82,21 @@ class PresetBundle:
                 return item
         return self.quality_presets[0]
 
+    def get_action(self, action_id: str, strict: bool = False) -> dict[str, Any]:
+        for item in self.actions:
+            if item["id"] == action_id:
+                return item
+        if strict:
+            raise ValueError(f"未知的动作预设：{action_id}")
+        return self.actions[0]
+
+    def get_scenes_for_style(self, style_id: str | None) -> list[dict[str, Any]]:
+        """Return `free` plus scenes belonging exclusively to `style_id`."""
+        return [
+            sc for sc in self.scenes
+            if sc.get("id") == "free" or (style_id and sc.get("style_id") == style_id)
+        ]
+
     def resolve_path(self, rel_or_abs: str | Path) -> Path:
         p = Path(rel_or_abs)
         resolved = p.resolve() if p.is_absolute() else (self.repo_root / p).resolve()
@@ -94,6 +111,8 @@ class PresetBundle:
             "style_categories": self.style_categories,
             "styles": self.styles,
             "scenes": self.scenes,
+            "action_categories": self.action_categories,
+            "actions": self.actions,
             "aspect_ratios": self.aspect_ratios,
             "generation_counts": self.generation_counts,
             "quality_presets": self.quality_presets,
@@ -109,12 +128,14 @@ def load_presets(repo_root: Path) -> PresetBundle:
     variants_raw = json.loads((presets_dir / "variants.json").read_text(encoding="utf-8"))
     styles_raw = json.loads((presets_dir / "styles.json").read_text(encoding="utf-8"))
     scenes_raw = json.loads((presets_dir / "scenes.json").read_text(encoding="utf-8"))
+    actions_raw = json.loads((presets_dir / "actions.json").read_text(encoding="utf-8"))
     params_raw = json.loads((presets_dir / "params.json").read_text(encoding="utf-8"))
 
     for fname, raw in (
         ("variants.json", variants_raw),
         ("styles.json", styles_raw),
         ("scenes.json", scenes_raw),
+        ("actions.json", actions_raw),
         ("params.json", params_raw),
     ):
         if raw.get("schema_version") != "2.0":
@@ -123,11 +144,12 @@ def load_presets(repo_root: Path) -> PresetBundle:
     variants = list(variants_raw["variants"])
     styles = list(styles_raw["styles"])
     scenes = list(scenes_raw["scenes"])
+    actions = list(actions_raw["actions"])
     ratios = list(params_raw["aspect_ratios"])
     qualities = list(params_raw["quality_presets"])
     defaults = dict(params_raw["defaults"])
 
-    if not variants or not styles or not ratios or not qualities:
+    if not variants or not styles or not actions or not ratios or not qualities:
         raise ValueError("预设文件列表不能为空")
 
     bundle = PresetBundle(
@@ -137,6 +159,8 @@ def load_presets(repo_root: Path) -> PresetBundle:
         style_categories=list(styles_raw["categories"]),
         styles=styles,
         scenes=scenes,
+        action_categories=list(actions_raw.get("categories") or []),
+        actions=actions,
         aspect_ratios=ratios,
         generation_counts=[int(x) for x in params_raw["generation_counts"]],
         quality_presets=qualities,
@@ -147,6 +171,7 @@ def load_presets(repo_root: Path) -> PresetBundle:
     # Startup invariant verification
     bundle.get_variant(defaults["char_id"], strict=True)
     bundle.get_style(defaults["style_id"], strict=True)
+    bundle.get_action(defaults.get("action_id", "none"), strict=True)
     bundle.get_ratio(defaults["ratio"], strict=True)
     bundle.get_quality(defaults["quality"], strict=True)
     return bundle

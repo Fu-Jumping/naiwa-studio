@@ -290,7 +290,8 @@ class StudioStorage:
                 "ratio": "3:4",
                 "solidBg": False,
                 "scenePresetId": "rainy_store",
-                "scene": "深夜下着小雨的便利店门口，双手捧着一杯冒热气的热饮站在屋檐下发呆，橱窗暖光倒映在湿漉漉的地面上",
+                "actionPresetId": "hold_hot_drink",
+                "scene": "深夜下着细雨的街角便利店屋檐下，暖琥珀色橱窗灯光倒映在湿漉漉的柏油路面上",
                 "activeRunIndex": 0,
                 "runs": [
                     {
@@ -336,7 +337,8 @@ class StudioStorage:
                 "ratio": "3:4",
                 "solidBg": False,
                 "scenePresetId": "pond_fishing",
-                "scene": "按各自选定艺术流派呈现轻松治愈的日常瞬间，保持标准角色比例与表情神态",
+                "actionPresetId": "fishing_pole",
+                "scene": "开满粉色睡莲的宁静池塘与古朴小木桥，斑驳阳光透过垂柳洒在水面上波光粼粼",
                 "activeRunIndex": 0,
                 "runs": [
                     {
@@ -365,8 +367,9 @@ class StudioStorage:
                 "styleRefUrl": "",
                 "ratio": "3:4",
                 "solidBg": False,
-                "scenePresetId": "free",
-                "scene": "戴着黑色头戴式耳机，坐在晴空白云倒映的浅水湖面小木凳上仰望远处的白色积雨云",
+                "scenePresetId": "azure_lake",
+                "actionPresetId": "wear_headphones",
+                "scene": "清透高调的晴空白云倒映在平静的浅水湖面上，远处微风轻拂水面泛起细碎涟漪",
                 "activeRunIndex": 0,
                 "runs": [
                     {
@@ -394,8 +397,9 @@ class StudioStorage:
                 "styleRefUrl": "",
                 "ratio": "3:4",
                 "solidBg": False,
-                "scenePresetId": "free",
-                "scene": "大奶蛙和奶粉并排坐在晨雾草地的格子野餐布上开心碰杯喝草莓牛奶",
+                "scenePresetId": "pastel_picnic",
+                "actionPresetId": "none",
+                "scene": "清晨柔和薄雾与斜射金光笼罩的开阔草地，地面铺着温柔浅色的格子野餐布，两位角色开心碰杯喝草莓牛奶",
                 "activeRunIndex": 0,
                 "runs": [
                     {
@@ -766,6 +770,7 @@ class StudioStorage:
                 "ratio": ratio,
                 "solidBg": bool(payload.get("solidBg", False)),
                 "scenePresetId": str(payload.get("scenePresetId") or "free")[:40],
+                "actionPresetId": str(payload.get("actionPresetId") or "none")[:40],
                 "scene": str(payload.get("scene") or "")[:1000],
                 "activeRunIndex": 0,
                 "runs": [],
@@ -796,7 +801,7 @@ class StudioStorage:
 
             for k in (
                 "charIds", "genMode", "genCount", "styleMode", "worldId",
-                "customStyleText", "styleRefUrl", "ratio", "solidBg", "scenePresetId", "scene",
+                "customStyleText", "styleRefUrl", "ratio", "solidBg", "scenePresetId", "actionPresetId", "scene",
             ):
                 if k in meta:
                     sess[k] = meta[k]

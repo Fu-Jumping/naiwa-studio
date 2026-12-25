@@ -162,6 +162,8 @@ class JobManager:
 
             scene_text = str(payload.get("scene") or "")[:1000]
             scene_preset_id = str(payload.get("scenePresetId") or "free")[:40]
+            action_preset_id = str(payload.get("actionPresetId") or "none").strip()[:40] or "none"
+            self.presets.get_action(action_preset_id, strict=True)
             solid_bg = bool(payload.get("solidBg", False))
             force_solid_bg = bool(payload.get("forceSolidBg", False))
             force_preset_lighting = bool(payload.get("forcePresetLighting", False))
@@ -186,6 +188,7 @@ class JobManager:
                 gen_mode=("group" if (reroll_work_id and gen_mode == "group" and len(char_ids) >= 2) else ("single" if reroll_work_id else gen_mode)),
                 scene_text=scene_text,
                 scene_preset_id=scene_preset_id,
+                action_preset_id=action_preset_id,
                 style_mode=style_mode,
                 style_id=style_id,
                 custom_style_text=custom_style_text,
@@ -248,6 +251,7 @@ class JobManager:
                         "ratio": ratio,
                         "solidBg": solid_bg,
                         "scenePresetId": scene_preset_id,
+                        "actionPresetId": action_preset_id,
                         "scene": scene_text,
                         "kind": kind,
                     },

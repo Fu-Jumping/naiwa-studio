@@ -61,10 +61,11 @@ class TestPromptCompiler(unittest.TestCase):
         self.assertEqual(compile_generation_tasks(req_tea, self.presets)[0].reference_strategy, "blank_canvas_first")
 
         # Explicit native_embed scene preset at 3:4 uses fast direct embed
+        pond_text = next(p["text"] for p in self.presets.scenes if p["id"] == "pond_fishing")
         req_preset = CompileRequest(
             char_ids=["naiwa"],
             gen_mode="single",
-            scene_text="戴着草帽悠闲坐在睡莲池塘边的小木桥上钓鱼，阳光透过垂柳洒在水面上波光粼粼",
+            scene_text=pond_text,
             scene_preset_id="pond_fishing",
             style_mode="world",
             style_id="impressionist_oil",
@@ -341,6 +342,64 @@ class TestPromptCompiler(unittest.TestCase):
             compile_generation_tasks(CompileRequest(char_ids=["not_a_real_char"]), self.presets)
         with self.assertRaises(ValueError):
             compile_generation_tasks(CompileRequest(char_ids=["naiwa"], ratio="99:1"), self.presets)
+
+    def test_orthogonal_action_presets_combine_with_style_scenes_and_anatomy_guardrails(self) -> None:
+        # Style-scoped scene (shuimo_ink -> shuimo_mountain) + independent Action (cool_sunglasses)
+        shuimo_text = next(p["text"] for p in self.presets.scenes if p["id"] == "shuimo_mountain")
+        t_mix = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["xiaonaiwa"],
+                scene_preset_id="shuimo_mountain",
+                scene_text=shuimo_text,
+                action_preset_id="cool_sunglasses",
+                style_mode="world",
+                style_id="shuimo_ink",
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("黑色墨镜", t_mix.instruction)
+        self.assertIn("青松奇石", t_mix.instruction)
+        self.assertEqual(t_mix.slots_used.get("action"), "戴墨镜叉腰")
+
+        # Action preset alone on pure-white sticker mode MUST NOT trigger location yield
+        t_sticker = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naidan"],
+                scene_text="",
+                action_preset_id="hold_hot_drink",
+                solid_bg=True,
+                ratio="1:1",
+            ),
+            self.presets,
+        )[0]
+        self.assertEqual(t_sticker.reference_strategy, "solid_white_canvas")
+        self.assertIn("温热饮品", t_sticker.instruction)
+        # Armless guardrail triggers from action_preset_id even when scene_text is empty!
+        self.assertIn("绝对严禁长出任何手臂", t_sticker.instruction)
+        self.assertIn("自然平放在身前地面或桌面上", t_sticker.instruction)
+
+        # Quadruped + hold_umbrella action preset triggers anti-floating umbrella guardrail
+        t_cat_umb = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naimao"],
+                scene_text="",
+                action_preset_id="hold_umbrella",
+                style_mode="world",
+                style_id="pastel_mist",
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("透明长柄雨伞", t_cat_umb.instruction)
+        self.assertIn("绝对不要悬空漂浮", t_cat_umb.instruction)
+
+        # Unknown action_preset_id strictly rejected
+        with self.assertRaises(ValueError):
+            compile_generation_tasks(
+                CompileRequest(char_ids=["naiwa"], action_preset_id="nonexistent_action"),
+                self.presets,
+            )
 
 
 if __name__ == "__main__":

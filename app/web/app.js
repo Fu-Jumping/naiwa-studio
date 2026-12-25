@@ -8,6 +8,7 @@
   let characters = [];
   let styleWorlds = [];
   let scenePresets = [];
+  let actionPresets = [];
   let aspectRatios = ["1:1", "3:4", "4:3", "2:3", "3:2", "9:16", "16:9", "21:9"];
   let sessions = [];
   let environment = null;
@@ -57,6 +58,7 @@
     styleRefUrl: "",
     styleRefName: "",
     scenePresetId: "rainy_store",
+    actionPresetId: "none",
     solidBgRequested: false,
     ratio: "3:4",
     channel: "local_qwen",
@@ -788,6 +790,7 @@
     });
 
     syncStyleRefPreviews();
+    renderScenePresetsForCurrentStyle();
   }
 
   // =========================================================================
@@ -940,24 +943,32 @@
 
     syncStyleModeControls();
 
-    const preset = scenePresets.find((p) => p.id === state.scenePresetId) || scenePresets[0];
+    const styleScopedScenes = getStyleScopedScenes();
+    const preset = styleScopedScenes.find((p) => p.id === state.scenePresetId) || styleScopedScenes[0];
     if (preset) {
-      $("#chip-scene-preset-label").textContent = preset.id === "free" ? "场景预设" : preset.label;
+      if (state.scenePresetId !== preset.id) state.scenePresetId = preset.id;
+      const isCustomScene = preset.id === "free";
+      $("#chip-scene-preset-label").textContent = isCustomScene ? "场景预设" : preset.label;
       $("#wb-scene-preset-label").textContent = preset.label;
-      if (preset.thumb) {
-        $("#chip-scene-thumb").src = preset.thumb;
-        $("#chip-scene-thumb").hidden = false;
-        $("#chip-scene-icon").hidden = true;
-        $("#wb-preset-thumb").src = preset.thumb;
-        $("#wb-preset-thumb").hidden = false;
-        $("#wb-preset-icon").hidden = true;
-      } else {
-        $("#chip-scene-thumb").hidden = true;
-        $("#chip-scene-icon").hidden = false;
-        $("#wb-preset-thumb").hidden = true;
-        $("#wb-preset-icon").hidden = false;
-      }
+      const iconCls = `ph ${preset.icon || "ph-pencil-simple"}`;
+      $("#chip-scene-icon").className = iconCls;
+      $("#wb-preset-icon").className = iconCls;
+      $("#scene-preset-trigger").classList.toggle("active", !isCustomScene);
+      $("#wb-scene-preset-trigger").classList.toggle("has-active", !isCustomScene);
       $$("[data-preset-id]").forEach((o) => o.classList.toggle("active", o.dataset.presetId === preset.id));
+    }
+
+    const action = actionPresets.find((a) => a.id === state.actionPresetId) || actionPresets[0];
+    if (action) {
+      const hasAction = action.id !== "none";
+      $("#chip-action-label").textContent = hasAction ? action.label : "动作预设";
+      $("#wb-action-label").textContent = action.label;
+      const actCls = `ph ${action.icon || "ph-user"}`;
+      $("#chip-action-icon").className = actCls;
+      $("#wb-action-icon").className = actCls;
+      $("#action-picker-trigger").classList.toggle("active", hasAction);
+      $("#wb-action-preset-trigger").classList.toggle("has-active", hasAction);
+      $$("[data-action-id]").forEach((o) => o.classList.toggle("active", o.dataset.actionId === action.id));
     }
 
     $("#solid-bg-switch").checked = state.solidBgRequested;
@@ -1232,6 +1243,7 @@
     state.ratio = sess.ratio || "3:4";
     state.solidBgRequested = Boolean(sess.solidBg);
     state.scenePresetId = sess.scenePresetId || "free";
+    state.actionPresetId = sess.actionPresetId || "none";
     $("#scene-input").value = sess.scene || "";
     $("#wb-scene-input").value = sess.scene || "";
     $("#custom-style-input").value = state.customStyleText;
@@ -1243,29 +1255,94 @@
     syncStudioUI();
   }
 
-  function renderScenePresetsAndRatios() {
+  function getStyleScopedScenes() {
+    if (!scenePresets.length) return [];
+    const freeItem = scenePresets.find((p) => p.id === "free") || scenePresets[0];
+    if (state.styleMode !== "world") return freeItem ? [freeItem] : [];
+    const matched = scenePresets.filter((p) => p.id !== "free" && p.style_id === state.worldId);
+    return freeItem ? [freeItem, ...matched] : matched;
+  }
+
+  function renderScenePresetsForCurrentStyle() {
+    const scoped = getStyleScopedScenes();
+    const isWorld = state.styleMode === "world";
+    const world = isWorld ? getWorld(state.worldId) : null;
+    const titleText = world ? `${world.name} · 专属场景` : "场景预设";
+    if ($("#scene-popover-title")) $("#scene-popover-title").textContent = titleText;
+    if ($("#wb-scene-popover-title")) $("#wb-scene-popover-title").textContent = titleText;
+    if ($("#wb-scene-section-title")) $("#wb-scene-section-title").textContent = world ? `场景预设（${world.name}）` : "场景预设";
+
+    // If previously chosen preset belonged to another style, reset active preset ID to "free" without clobbering user's text!
+    if (state.scenePresetId !== "free" && !scoped.some((p) => p.id === state.scenePresetId)) {
+      state.scenePresetId = "free";
+    }
+    const activePreset = scoped.find((p) => p.id === state.scenePresetId) || scoped[0];
+    if (activePreset) {
+      const isFree = activePreset.id === "free";
+      $("#chip-scene-preset-label").textContent = isFree ? "场景预设" : activePreset.label;
+      $("#wb-scene-preset-label").textContent = activePreset.label;
+      const iconCls = `ph ${activePreset.icon || "ph-pencil-simple"}`;
+      $("#chip-scene-icon").className = iconCls;
+      $("#wb-preset-icon").className = iconCls;
+      $("#scene-preset-trigger").classList.toggle("active", !isFree);
+      $("#wb-scene-preset-trigger").classList.toggle("has-active", !isFree);
+    }
+
     const targets = [
       { el: $("#scene-preset-list"), pop: $("#scene-preset-popover") },
       { el: $("#wb-scene-preset-list"), pop: $("#wb-scene-preset-popover") },
     ];
 
     targets.forEach(({ el, pop }) => {
+      if (!el) return;
       el.textContent = "";
-      scenePresets.forEach((p) => {
+      scoped.forEach((p) => {
         const btn = document.createElement("button");
         btn.type = "button";
-        btn.className = "pop-world-btn";
+        btn.className = `pop-world-btn${state.scenePresetId === p.id ? " active" : ""}`;
         btn.dataset.presetId = p.id;
-        btn.innerHTML = p.thumb
-          ? `<img class="pop-world-thumb" src="${escHtml(p.thumb)}" alt="" /><span>${escHtml(p.label)}</span>`
-          : `<span class="pop-preset-icon-box"><i class="ph ph-pencil-simple" aria-hidden="true"></i></span><span>${escHtml(p.label)}</span>`;
+        btn.innerHTML = `<span class="pop-preset-icon-box"><i class="ph ${escHtml(p.icon || "ph-pencil-simple")}" aria-hidden="true"></i></span><span>${escHtml(p.label)}</span>`;
         btn.addEventListener("click", () => {
           applyScenePreset(p.id);
           pop.hidePopover?.();
         });
         el.appendChild(btn);
       });
+      if (!isWorld) {
+        const hint = document.createElement("div");
+        hint.className = "pop-preset-empty";
+        hint.textContent = "当前为自定义或参考图画风，可直接输入任意场景描述；切回风格库即可选用该风格专属场景。";
+        el.appendChild(hint);
+      }
     });
+  }
+
+  function renderActionPresets() {
+    const targets = [
+      { el: $("#action-preset-list"), pop: $("#action-popover") },
+      { el: $("#wb-action-preset-list"), pop: $("#wb-action-preset-popover") },
+    ];
+    targets.forEach(({ el, pop }) => {
+      if (!el) return;
+      el.textContent = "";
+      actionPresets.forEach((act) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `pop-world-btn${state.actionPresetId === act.id ? " active" : ""}`;
+        btn.dataset.actionId = act.id;
+        btn.innerHTML = `<span class="pop-preset-icon-box"><i class="ph ${escHtml(act.icon || "ph-user")}" aria-hidden="true"></i></span><span>${escHtml(act.label)}</span>`;
+        btn.addEventListener("click", () => {
+          applyActionPreset(act.id);
+          pop.hidePopover?.();
+        });
+        el.appendChild(btn);
+      });
+    });
+  }
+
+  function renderScenePresetsAndRatios() {
+    renderScenePresetsForCurrentStyle();
+    renderActionPresets();
 
     const ratioList = $("#ratio-list");
     const wbRatioSel = $("#wb-ratio-select");
@@ -1294,18 +1371,18 @@
 
   function applyScenePreset(presetId) {
     state.scenePresetId = presetId;
-    const preset = scenePresets.find((p) => p.id === presetId);
+    const scoped = getStyleScopedScenes();
+    const preset = scoped.find((p) => p.id === presetId);
     if (preset && preset.text) {
-      if (preset.char_id && state.selectedCharIds.length <= 1) state.selectedCharIds = [preset.char_id];
-      if (preset.style_id) {
-        state.styleMode = "world";
-        state.worldId = preset.style_id;
-      }
+      // Scene presets belong strictly to the selected style & NEVER overwrite chosen Character or Action!
       $("#scene-input").value = preset.text;
       $("#wb-scene-input").value = preset.text;
-      renderCharacterSelectors();
-      renderWorldSelectors();
     }
+    syncStudioUI();
+  }
+
+  function applyActionPreset(actionId) {
+    state.actionPresetId = actionId || "none";
     syncStudioUI();
   }
 
@@ -1843,6 +1920,7 @@
       styleRefUrl: state.styleRefUrl,
       ratio: state.ratio,
       scenePresetId: state.scenePresetId,
+      actionPresetId: state.actionPresetId,
       scene: ($("#scene-input").value || "").trim(),
       solidBg: state.solidBgRequested,
       forceSolidBg: false,
@@ -2424,6 +2502,7 @@
             ratio: state.ratio,
             solidBg: false,
             scenePresetId: "free",
+            actionPresetId: "none",
             scene: "",
           }),
         });
@@ -2447,10 +2526,10 @@
       state.scenePresetId = "free";
       $("#chip-scene-preset-label").textContent = "场景预设";
       $("#wb-scene-preset-label").textContent = "自由描述";
-      $("#chip-scene-thumb").hidden = true;
-      $("#chip-scene-icon").hidden = false;
-      $("#wb-preset-thumb").hidden = true;
-      $("#wb-preset-icon").hidden = false;
+      $("#chip-scene-icon").className = "ph ph-pencil-simple";
+      $("#wb-preset-icon").className = "ph ph-pencil-simple";
+      $("#scene-preset-trigger").classList.remove("active");
+      $("#wb-scene-preset-trigger").classList.remove("has-active");
       $$("[data-preset-id]").forEach((o) => o.classList.toggle("active", o.dataset.presetId === "free"));
     };
     $("#scene-input").addEventListener("input", (e) => syncSceneInput(e.target.value, "scene-input"));
@@ -3395,6 +3474,7 @@
       characters = [...presets.variants, ...(boot.customCharacters || [])];
       styleWorlds = presets.styles;
       scenePresets = presets.scenes;
+      actionPresets = presets.actions || [];
       aspectRatios = presets.aspect_ratios.map((r) => r.id);
       sessions = boot.sessions || [];
       serverSettings = boot.settings || {};
