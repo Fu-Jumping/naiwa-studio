@@ -75,6 +75,7 @@ PROP_HAND_KEYWORDS: tuple[str, ...] = (
     "钓鱼", "写代码", "看书", "玩手机", "弹吉他", "喝", "吃", "烤",
 )
 HEAD_WEAR_KEYWORDS: tuple[str, ...] = ("帽", "眼镜", "墨镜", "耳机", "皇冠", "发箍", "头巾", "围巾")
+EYE_OCCLUSION_KEYWORDS: tuple[str, ...] = ("墨镜", "太阳镜", "护目镜", "眼罩", "蒙眼", "泳镜")
 
 
 @dataclass
@@ -196,6 +197,7 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
     has_hand_prop = _first_match(scene_text, PROP_HAND_KEYWORDS) is not None
     mentions_umbrella = "伞" in scene_text
     has_headwear = _first_match(scene_text, HEAD_WEAR_KEYWORDS) is not None
+    has_eye_occlusion = _first_match(scene_text, EYE_OCCLUSION_KEYWORDS) is not None
 
     for ch in chars:
         anatomy = ch.get("anatomy", "biped")
@@ -204,7 +206,7 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
         extra = (ch.get("anatomy_hint") or "").strip()
 
         if anatomy == "armless":
-            wear_part = "，头饰或眼镜自然佩戴在头部" if has_headwear else ""
+            wear_part = "，头饰或眼镜自然佩戴在头部对应五官位置" if has_headwear else ""
             if has_hand_prop:
                 hints.append(
                     f"{name}严格保持无手臂光滑圆润体态，身体两侧必须保持完全平滑连续的圆润弧线，绝对严禁长出任何手臂、圆球小手或短爪{wear_part}；"
@@ -241,7 +243,7 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
                 if is_custom:
                     hints.append(f"{name}{action_phrase}，严格忠实参考图中的自创外形特征")
                 elif ch["id"] == "xiaonaiwa":
-                    hints.append(f"{name}{action_phrase}，保持娇小圆胖比例且无多余尾巴")
+                    hints.append(f"{name}{action_phrase}，保持纯暖黄娇小圆胖比例且无多余尾巴")
                 elif ch["id"] == "naishu":
                     hints.append(f"{name}{action_phrase}，保持大圆鼠耳、门牙笑与自然上翘的暖黄细尾巴")
                 elif ch["id"] == "naifen":
@@ -250,6 +252,12 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
                     hints.append(f"{name}{action_phrase}")
             elif extra:
                 hints.append(f"{name}{extra}")
+
+    if has_eye_occlusion:
+        hints.append(
+            "墨镜或眼部护具必须端正、完整地遮盖在参考图原本的双眼位置上（镜片完全遮住眼睛，顺应原本宽眼距与嘴部相对位置），"
+            "绝对严禁在镜框上方额外画出一双露出的眼睛或错位五官"
+        )
     return "；".join(hints)
 
 

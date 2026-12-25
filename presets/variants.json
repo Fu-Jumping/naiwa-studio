@@ -9,7 +9,7 @@
       "sheet_path": "assets/characters/naiwa/sheet.png",
       "thumb_path": "assets/characters/naiwa/front.png",
       "sample_image": "assets/showcase/oil_pond_naiwa.png",
-      "identity_anchor": "暖黄色圆润大奶蛙，浅米白大肚皮，绿色圆眼，棕褐色手掌脚掌，呆萌平静神态",
+      "identity_anchor": "大奶蛙，暖黄圆润体型、浅米白肚皮、棕褐手脚与五官位置严格忠实参考图",
       "anatomy_hint": "双足直立站姿或坐姿，圆短双臂自然持物或下垂",
       "default_style": "amber_noir_film"
     },
@@ -21,7 +21,7 @@
       "sheet_path": "assets/characters/xiaonaiwa/sheet.png",
       "thumb_path": "assets/characters/xiaonaiwa/front.png",
       "sample_image": "assets/showcase/azure_xiaonaiwa.png",
-      "identity_anchor": "娇小圆胖的暖黄色小奶蛙，浅米白圆肚皮，绿色圆眼，温和微笑，无尾短圆四肢",
+      "identity_anchor": "通体暖黄色小奶蛙，娇小圆胖比例、无尾短圆四肢与宽眼距五官位置严格忠实参考图",
       "anatomy_hint": "双足直立或乖巧坐姿，比例紧凑圆润，无多余尾巴",
       "default_style": "azure_horizon"
     },
@@ -33,7 +33,7 @@
       "sheet_path": "assets/characters/naidan/sheet.png",
       "thumb_path": "assets/characters/naidan/front.png",
       "sample_image": "assets/showcase/felt_naidan.png",
-      "identity_anchor": "光滑暖黄色椭圆蛋形奶蛋，浅绿圆眼与平和微笑，完全无手臂无腿脚",
+      "identity_anchor": "光滑暖黄色无手无脚椭圆蛋形奶蛋，体型与五官位置严格忠实参考图",
       "anatomy_hint": "严格保持无手臂无腿脚光滑蛋形身材，道具自然佩戴在头顶或摆放在身旁，绝对不要长出手臂或脚",
       "default_style": "needle_felt_craft"
     },
@@ -45,7 +45,7 @@
       "sheet_path": "assets/characters/naishu/sheet.png",
       "thumb_path": "assets/characters/naishu/front.png",
       "sample_image": "assets/showcase/shuimo_naishu.png",
-      "identity_anchor": "暖黄色大圆耳奶鼠，浅米白圆肚皮，绿色圆眼，小门牙微笑与卷翘小尾巴",
+      "identity_anchor": "暖黄色大圆耳带细尾奶鼠，浅米白肚皮、小门牙与五官位置严格忠实参考图",
       "anatomy_hint": "双足站立或坐姿，保持大圆鼠耳、门牙笑与自然上翘的暖黄细尾巴",
       "default_style": "shuimo_ink"
     },
@@ -57,7 +57,7 @@
       "sheet_path": "assets/characters/naidou/sheet.png",
       "thumb_path": "assets/characters/naidou/front.png",
       "sample_image": "assets/showcase/lego_naidou.png",
-      "identity_anchor": "暖黄色圆球状奶豆，浅绿圆眼与温和微笑，无手臂，一对短短小圆脚",
+      "identity_anchor": "暖黄色无手短脚圆球奶豆，体型与五官位置严格忠实参考图",
       "anatomy_hint": "严格保持无手臂圆球身材与短短小圆脚，道具自然戴在头上或放在旁边，不要长出手臂",
       "default_style": "biscuit_softbox"
     },
@@ -69,7 +69,7 @@
       "sheet_path": "assets/characters/naigou/sheet.png",
       "thumb_path": "assets/characters/naigou/front.png",
       "sample_image": "assets/showcase/riso_naigou.png",
-      "identity_anchor": "暖黄色圆润奶狗，一对棕色垂耳，小黑鼻头，绿色圆眼与上翘暖黄狗尾",
+      "identity_anchor": "暖黄色棕垂耳四足奶狗，浅米白胸肚、上翘尾巴与五官神态严格忠实参考图",
       "anatomy_hint": "保持四足圆润小狗体态与清晰上翘尾巴；遇雨伞、杯子等道具时自然戴雨帽、摆在身旁地面或用嘴轻衔，绝不要凭空悬浮",
       "default_style": "risograph_zine"
     },
@@ -81,7 +81,7 @@
       "sheet_path": "assets/characters/naimao/sheet.png",
       "thumb_path": "assets/characters/naimao/front.png",
       "sample_image": "assets/showcase/ukiyoe_naimao.png",
-      "identity_anchor": "暖黄色圆胖奶猫，尖猫耳，绿色大眼，小胡须与优雅弯翘长猫尾",
+      "identity_anchor": "暖黄色尖耳弯尾四足奶猫，圆胖体型与五官位置严格忠实参考图",
       "anatomy_hint": "保持圆胖小猫体态与清晰弯翘猫尾，可自然蹲坐或趴坐，道具自然稳稳托住或置放身前",
       "default_style": "ukiyoe_woodblock"
     },
@@ -93,7 +93,7 @@
       "sheet_path": "assets/characters/naifen/sheet.png",
       "thumb_path": "assets/characters/naifen/front.png",
       "sample_image": "assets/showcase/picnic_group.png",
-      "identity_anchor": "柔粉色圆润奶粉，浅粉白大肚皮，绿色圆眼，深灰色手掌脚掌，平静可爱神态",
+      "identity_anchor": "柔粉色圆润奶粉，浅粉白肚皮、深灰手脚与五官位置严格忠实参考图",
       "anatomy_hint": "双足直立或坐姿，严格保持柔粉色皮肤与深灰色手脚，不要串成黄色",
       "default_style": "pastel_mist"
     }

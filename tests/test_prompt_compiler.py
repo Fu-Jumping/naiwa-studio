@@ -361,6 +361,17 @@ class TestPromptCompiler(unittest.TestCase):
         self.assertIn("黑色墨镜", t_mix.instruction)
         self.assertIn("青松奇石", t_mix.instruction)
         self.assertEqual(t_mix.slots_used.get("action"), "戴墨镜叉腰")
+        # Must NOT force visible green eyes or non-existent cream belly on xiaonaiwa when wearing sunglasses!
+        self.assertNotIn("绿色圆眼", t_mix.instruction)
+        self.assertNotIn("浅米白圆肚皮", t_mix.instruction)
+        self.assertIn("绝对严禁在镜框上方额外画出一双露出的眼睛", t_mix.instruction)
+
+        # Verify all 8 character identity anchors rely on 3-view sheets rather than conflicting eye-color essays
+        for v in self.presets.variants:
+            anc = v["identity_anchor"]
+            self.assertNotIn("绿色圆眼", anc, f"Hardcoded eye essay in {v['id']} breaks sunglasses/closed-eye prompts")
+            self.assertNotIn("浅绿圆眼", anc)
+            self.assertNotIn("绿色大眼", anc)
 
         # Action preset alone on pure-white sticker mode MUST NOT trigger location yield
         t_sticker = compile_generation_tasks(
