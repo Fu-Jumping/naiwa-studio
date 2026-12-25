@@ -94,6 +94,40 @@ def _prepare_scaled_ref(tmp_dir: Path, src_path: Path, max_long_edge: int) -> Pa
         return out
 
 
+def _prepare_style_texture_swatch(
+    tmp_dir: Path,
+    board_path: Path,
+    canvas_size: tuple[int, int],
+    max_long_edge: int,
+) -> Path:
+    """Crop style board into a non-matching aspect-ratio texture swatch for blank_canvas_first.
+
+    Prevents a 3:4 style board from hijacking spatial attention on a 3:4 blank canvas (e.g. pond
+    bleeding over an indoor desk), while preserving 100% of brushwork, paper grain, and color palette.
+    """
+    with Image.open(board_path) as raw:
+        rgb = _composite_white_rgb(raw)
+    w, h = rgb.size
+    canvas_is_square = abs(canvas_size[0] - canvas_size[1]) <= max(16, int(min(canvas_size) * 0.05))
+    if canvas_is_square:
+        # Target 4:3 swatch so it differs from 1:1 canvas
+        target_w = w
+        target_h = min(h, max(64, int(w * 0.75)))
+    else:
+        # Target 1:1 center swatch so it never matches 3:4 / 2:3 / 9:16 / 16:9 canvas framing
+        side = min(w, h)
+        target_w = side
+        target_h = side
+    left = max(0, (w - target_w) // 2)
+    top = max(0, (h - target_h) // 2)
+    swatch = rgb.crop((left, top, left + target_w, top + target_h))
+    swatch.thumbnail((max_long_edge, max_long_edge), Image.Resampling.LANCZOS)
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    out = tmp_dir / f"style_swatch_{uuid.uuid4().hex[:8]}.png"
+    swatch.save(out, "PNG")
+    return out
+
+
 def _find_valley_x(rgb: Image.Image, frac_lo: float, frac_hi: float) -> int:
     """Locate the cleanest pure-white vertical valley separating adjacent poses in a 3-view sheet."""
     w, h = rgb.size
@@ -552,15 +586,25 @@ class LocalQwenBackend:
                 raw_inputs = [tmp_canvas, *task.reference_images]
 
             n_imgs = len(raw_inputs)
-            # Tune auxiliary reference cap tightly for 8 GB VRAM stability (zero PCIe RAM thrashing on 3-4 refs!)
-            aux_cap = 512 if n_imgs >= 4 else (576 if n_imgs == 3 else 768)
-            is_landscape_or_group = (task.canvas_size[0] > task.canvas_size[1]) or (len(task.target_char_ids) >= 2)
+            # Tune auxiliary reference cap tightly for 8 GB VRAM stability (avoid WDDM PCIe RAM swap on 3-6 refs!)
+            aux_cap = 384 if n_imgs >= 5 else (448 if n_imgs == 4 else (512 if n_imgs == 3 else 640))
+            board_swatch_cap = 320 if n_imgs >= 5 else 384
+            is_landscape_or_group = (task.canvas_size[0] >= task.canvas_size[1]) or (len(task.target_char_ids) >= 2)
             char_ref_count = len(task.target_char_ids)
             char_start_idx = 1  # In both direct_style_embed ([board, char]) and blank_canvas ([canvas, char..., board?]), chars start at idx 1
+            style_board_idx = (
+                char_start_idx + char_ref_count
+                if (task.reference_strategy == "blank_canvas_first" and n_imgs > char_start_idx + char_ref_count)
+                else -1
+            )
 
             for idx, img_p in enumerate(raw_inputs):
                 if idx == 0:
                     image_inputs.append(img_p)
+                elif idx == style_board_idx:
+                    swatch = _prepare_style_texture_swatch(self.tmp_dir, img_p, task.canvas_size, board_swatch_cap)
+                    tmp_files.append(swatch)
+                    image_inputs.append(swatch)
                 elif is_landscape_or_group and char_start_idx <= idx < char_start_idx + char_ref_count:
                     cropped = _prepare_single_pose_char_ref(self.tmp_dir, img_p, aux_cap)
                     if cropped is not None:

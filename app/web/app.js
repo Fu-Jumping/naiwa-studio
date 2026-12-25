@@ -488,25 +488,27 @@
       row.className = "conflict-banner-item";
       const msgSpan = document.createElement("span");
       msgSpan.textContent = c.message;
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "mini-action-btn";
-      btn.textContent = c.override_label || "按原设置重画";
-      btn.addEventListener("click", async () => {
-        const prevCtx = state.lastConflictContext;
-        const overridePayload = { ...ctx.payload, replaceActive: true };
-        if (c.override_key === "force_solid_bg") overridePayload.forceSolidBg = true;
-        if (c.override_key === "force_preset_lighting") overridePayload.forcePresetLighting = true;
-        state.lastConflictContext = null;
-        renderConflictBanner();
-        const ok = await runRealGeneration(overridePayload);
-        if (!ok && !state.lastConflictContext) {
-          state.lastConflictContext = prevCtx;
-          renderConflictBanner();
-        }
-      });
       row.appendChild(msgSpan);
-      row.appendChild(btn);
+      if (c.override_key) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "mini-action-btn";
+        btn.textContent = c.override_label || "按原设置重画";
+        btn.addEventListener("click", async () => {
+          const prevCtx = state.lastConflictContext;
+          const overridePayload = { ...ctx.payload, replaceActive: true };
+          if (c.override_key === "force_solid_bg") overridePayload.forceSolidBg = true;
+          if (c.override_key === "force_preset_lighting") overridePayload.forcePresetLighting = true;
+          state.lastConflictContext = null;
+          renderConflictBanner();
+          const ok = await runRealGeneration(overridePayload);
+          if (!ok && !state.lastConflictContext) {
+            state.lastConflictContext = prevCtx;
+            renderConflictBanner();
+          }
+        });
+        row.appendChild(btn);
+      }
       list.appendChild(row);
     });
   }

@@ -502,6 +502,30 @@ class TestBackendAPI(unittest.TestCase):
         self.assertEqual((w_out, h_out), (64, 64))
         self.assertLess(elapsed, 2.0, f"stdout.close() deadlocked on inherited pipe handle ({elapsed:.2f}s)")
 
+        # 6. Style texture swatch & single-pose crop break 3:4 background lock-in and 16:9 turnaround cloning
+        from app.backends import _prepare_single_pose_char_ref, _prepare_style_texture_swatch
+
+        board_34 = REPO_ROOT / "assets" / "styles" / "impressionist_oil.jpg"
+        sw_portrait = _prepare_style_texture_swatch(self.data_dir / "tmp", board_34, (896, 1184), 384)
+        with Image.open(sw_portrait) as im_p:
+            self.assertEqual(im_p.size[0], im_p.size[1])
+            self.assertLessEqual(max(im_p.size), 384)
+
+        sw_square = _prepare_style_texture_swatch(self.data_dir / "tmp", board_34, (1024, 1024), 384)
+        with Image.open(sw_square) as im_s:
+            self.assertGreater(im_s.size[0], im_s.size[1])
+            self.assertLessEqual(max(im_s.size), 384)
+
+        char_crop = _prepare_single_pose_char_ref(
+            self.data_dir / "tmp",
+            REPO_ROOT / "assets" / "characters" / "naimao" / "sheet.png",
+            480,
+        )
+        assert char_crop is not None
+        with Image.open(char_crop) as im_c:
+            self.assertEqual(im_c.size[0], im_c.size[1])
+            self.assertLessEqual(max(im_c.size), 480)
+
 
 if __name__ == "__main__":
     unittest.main()

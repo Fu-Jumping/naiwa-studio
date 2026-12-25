@@ -18,6 +18,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from pathlib import Path
+import re
 from typing import Any
 
 from app.presets_loader import PresetBundle
@@ -57,6 +58,11 @@ DAY_LIGHTING_KEYWORDS: tuple[str, ...] = EXPLICIT_DAY_KEYWORDS + AMBIENT_DAY_KEY
 WEATHER_KEYWORDS: tuple[str, ...] = (
     "暴雨", "大雨", "小雨", "下雨", "雨夜", "暴雪", "大雪", "飘雪", "下雪", "雪夜", "雷雨", "大雾", "阴天",
 )
+INDOOR_SCENE_KEYWORDS: tuple[str, ...] = (
+    "室内", "屋里", "房间", "书房", "书桌", "课桌", "教室", "办公室", "工位", "卧室", "客厅",
+    "厨房", "后厨", "宿舍", "图书馆", "便利店", "超市", "咖啡馆", "奶茶店", "甜品店", "书店",
+    "医院", "地铁车厢", "车厢", "电梯", "电影院", "网吧", "酒吧", "火锅店", "餐馆", "展厅",
+)
 
 NIGHT_STYLES = {"amber_noir_film", "neon_rain_cyber"}
 DAY_STYLES = {"azure_horizon", "pastel_mist", "impressionist_oil", "needle_felt_craft", "risograph_zine"}
@@ -74,9 +80,40 @@ PROP_HAND_KEYWORDS: tuple[str, ...] = (
     "托着", "双手", "单手", "手里", "挥着", "挥手", "比心", "筷子", "碰杯", "抱着", "抓着",
     "钓鱼", "写代码", "看书", "玩手机", "弹吉他", "喝", "吃", "烤",
 )
-HEAD_WEAR_KEYWORDS: tuple[str, ...] = ("帽", "眼镜", "墨镜", "耳机", "皇冠", "发箍", "头巾", "围巾")
+HEAD_WEAR_KEYWORDS: tuple[str, ...] = ("帽", "头盔", "眼镜", "墨镜", "耳机", "皇冠", "发箍", "头巾", "围巾")
 EYE_OCCLUSION_KEYWORDS: tuple[str, ...] = ("墨镜", "太阳镜", "护目镜", "眼罩", "蒙眼", "泳镜")
 EYE_EXPRESSION_KEYWORDS: tuple[str, ...] = ("闭眼", "微闭", "眯眼", "打瞌睡", "睡觉", "睡着", "打盹", "眨眼", "流泪", "大哭")
+
+EXPLICIT_TEXT_KEYWORDS: tuple[str, ...] = (
+    "写着", "写有", "印着", "印有", "刻着", "挂着写有", "字样", "大字", "小字", "题字",
+    "标语", "横幅", "对联", "春联", "条幅", "手举牌", "字牌", "牌匾", "牌子上写", "招牌上写",
+    "黑板上写", "纸条上写", "卷轴上写", "slogan", "text reading", "sign reading", "written on",
+)
+EXPLICIT_QUOTED_TEXT_RE = re.compile(
+    r"(?:写|印|刻|字|牌|幅|匾|联|标|语|纸|黑板|卷轴|sign|banner|word|text|says?|read(?:s|ing)?).{0,16}[“「『\"'].{1,28}[”」』\"']",
+    re.IGNORECASE,
+)
+STYLE_NO_TEXT_RE = re.compile(r"[，,；;]\s*(?:画面绝对无(?:书法文字或红色印章|任何文字或方章|文字或字母)|背景灯箱纯色发光无杂乱乱码文字)")
+
+ARMLESS_HAND_VERB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"(?:用)?(?:双手|单手|两手|手里|手中)?(?:高高地?|紧紧地?|开心地?|轻轻地?|稳稳地?)?(?:高举着|举着|举起|捧着|端着|托着|拿着|握着|提着|拎着|抓着|抱着)"),
+        "身旁紧挨着稳稳放着",
+    ),
+    (re.compile(r"(?:双手|两手)?叉腰"), "挺直光滑圆润身板"),
+    (re.compile(r"(?:高高地?)?(?:举手|挥着手|挥手|招手|比心|鼓掌|拍手)"), "欢快地微微侧倾圆润身子"),
+    (re.compile(r"(?:手里|手中)?(?:撑着|打着)(?=[^，。；！？]{0,8}伞)"), "身旁稳稳斜靠立着"),
+    (re.compile(r"打伞"), "头戴透明小雨帽且身旁斜靠着雨伞"),
+)
+
+QUADRUPED_HAND_VERB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"(?:用)?(?:双手|两手|手里|手中)(?:高高地?|紧紧地?|开心地?|轻轻地?|稳稳地?)?(?:高举着|举着|举起|捧着|端着|托着|拿着|握着|提着|拎着|抓着|抱着)"),
+        "四足乖巧待在旁边，身前稳稳摆放着",
+    ),
+    (re.compile(r"(?:用)?(?:双手|单手|手里|手中)?(?:举起|拿着|握着)筷子"), "四足趴在碗边低头大口"),
+    (re.compile(r"(?:双手|两手)叉腰"), "四足稳稳挺立"),
+)
 
 
 @dataclass
@@ -193,6 +230,74 @@ def _is_explicit_native_preset(req: CompileRequest, style: dict[str, Any], prese
     return bool(preset_txt and cleaned == preset_txt)
 
 
+def _has_explicit_text_request(text: str) -> bool:
+    if not text:
+        return False
+    low = text.lower()
+    if any(kw in low for kw in EXPLICIT_TEXT_KEYWORDS):
+        return True
+    return EXPLICIT_QUOTED_TEXT_RE.search(text) is not None
+
+
+def _strip_no_text_clause(texture: str, wants_text: bool) -> str:
+    if not wants_text or not texture:
+        return texture
+    return STYLE_NO_TEXT_RE.sub("", texture).strip(" ，,；;")
+
+
+def _text_tail_clause(wants_text: bool, strict_seal: bool = False, solid_white: bool = False) -> str:
+    if wants_text:
+        return "严格按用户要求清晰、笔画准确地呈现出画面中的指定文字内容，其余无关背景区域绝不出现多余乱码文字或水印"
+    if strict_seal:
+        return "画面干净完整，绝对无任何文字、字母、印章或水印"
+    if solid_white:
+        return "画面无任何文字或水印"
+    return "画面无杂乱文字或水印"
+
+
+def _adapt_scene_text_for_anatomy(
+    scene_text: str,
+    target_chars: list[dict[str, Any]],
+) -> tuple[str, list[dict[str, str]]]:
+    """Neutralize impossible positive hand verbs in free-text prompts for armless / quadruped chars."""
+    if not scene_text or not target_chars:
+        return scene_text, []
+    anatomies = {str(c.get("anatomy") or "biped") for c in target_chars}
+    if len(anatomies) != 1:
+        return scene_text, []
+    only = next(iter(anatomies))
+    if only == "armless":
+        rules = ARMLESS_HAND_VERB_RULES
+        role_label = "无手"
+    elif only == "quadruped":
+        rules = QUADRUPED_HAND_VERB_RULES
+        role_label = "四足"
+    else:
+        return scene_text, []
+
+    adapted = scene_text
+    matched_phrases: list[str] = []
+    for pattern, repl in rules:
+        def _sub(m: re.Match[str], _r: str = repl) -> str:
+            token = m.group(0)
+            if token and token not in matched_phrases:
+                matched_phrases.append(token)
+            return _r
+
+        adapted = pattern.sub(_sub, adapted)
+
+    if not matched_phrases:
+        return scene_text, []
+
+    names = "、".join(c["name"] for c in target_chars)
+    shown = "、".join(matched_phrases[:2])
+    notice = {
+        "type": "anatomy_action_adapted",
+        "message": f"检测到{role_label}角色“{names}”搭配手部动作“{shown}”，已自动转为贴合体态的摆放方式以防长出多余手臂",
+    }
+    return adapted, [notice]
+
+
 def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
     hints: list[str] = []
     has_hand_prop = _first_match(scene_text, PROP_HAND_KEYWORDS) is not None
@@ -208,7 +313,7 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
         extra = (ch.get("anatomy_hint") or "").strip()
 
         if anatomy == "armless":
-            wear_part = "，头饰或眼镜自然佩戴在头部对应五官位置" if has_headwear else ""
+            wear_part = "，头饰、头盔或眼镜自然佩戴在头部对应位置" if has_headwear else ""
             if has_hand_prop:
                 hints.append(
                     f"{name}严格保持无手臂光滑圆润体态，身体两侧必须保持完全平滑连续的圆润弧线，绝对严禁长出任何手臂、圆球小手或短爪{wear_part}；"
@@ -221,11 +326,16 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
         elif anatomy == "quadruped":
             if ch["id"] == "naimao":
                 eye_lock = (
-                    "，且必须保持参考图原本睁开的宽眼距绿色圆眼、无三角形猫鼻头、无猫胡须的呆萌奶猫脸型，绝对不要画成闭眼普通卡通猫"
+                    "，且必须保持参考图原本睁开的宽眼距绿色圆眼、简单微笑嘴型、无三角形猫鼻头、无猫胡须的呆萌奶猫脸型，绝对不要画成闭眼普通卡通猫"
                     if not has_eye_change
-                    else "，保持无三角形猫鼻头、无猫胡须的奶猫脸型，不要画成普通写实猫咪"
+                    else "，保持简单嘴型、无三角形猫鼻头、无猫胡须的呆萌奶猫脸型，不要画成普通写实猫咪"
                 )
                 base_tail = f"保持圆胖奶猫体态与清晰弯翘长猫尾{eye_lock}"
+            elif ch["id"] == "naigou":
+                base_tail = (
+                    "严格保持参考图无黑色狗鼻子、棕褐色垂耳、棕褐色爪尖、浅米白胸肚与上翘暖黄尾巴的独特奶狗脸型与四足圆润体态，"
+                    "绝对严禁画出黑色狗鼻头或画成普通写实小狗、柴犬；即使表达委屈、流泪等情绪也必须保留光滑无黑鼻的呆萌奶狗面部特征"
+                )
             else:
                 base_tail = "严格保持四足圆润体态与清晰自然的上翘尾巴"
             prop_rules: list[str] = []
@@ -238,20 +348,20 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
             if prop_rules:
                 hints.append(f"{name}{base_tail}，{'；'.join(prop_rules)}")
             else:
-                hints.append(f"{name}{base_tail if ch['id'] == 'naimao' else (extra or base_tail)}")
+                hints.append(f"{name}{base_tail if ch['id'] in ('naimao', 'naigou') else (extra or base_tail)}")
         else:
             if scene_text:
                 action_phrase = (
-                    "严格做出用户描述的动作与手持道具互动"
+                    "自然伸展圆短手臂真实握持或触碰用户描述的道具并做出对应动作，手臂数量严格保持正常双臂绝不出现多余第三只手或悬空手掌，头部与身体轮廓保持完整圆润平滑，绝不把头顶变成挂环吊饰或让身体与背景物体异常粘连"
                     if has_hand_prop
-                    else "自然做出用户描述的姿态与表情，不要僵硬照搬三视图默认静止站姿或坐姿"
+                    else "自然做出用户描述的姿态与表情，不要僵硬照搬三视图默认静止站姿或坐姿，头部与身体轮廓保持完整平滑不与背景物体粘连"
                 )
                 if is_custom:
                     hints.append(f"{name}{action_phrase}，严格忠实参考图中的自创外形特征")
                 elif ch["id"] == "xiaonaiwa":
                     hints.append(f"{name}{action_phrase}，保持纯暖黄娇小圆胖比例且无多余尾巴")
                 elif ch["id"] == "naishu":
-                    hints.append(f"{name}{action_phrase}，保持大圆鼠耳、门牙笑与自然上翘的暖黄细尾巴")
+                    hints.append(f"{name}{action_phrase}，保持大圆鼠耳、门牙笑与自然上翘的暖黄细尾巴，不要画成带长胡须的普通写实老鼠")
                 elif ch["id"] == "naifen":
                     hints.append(f"{name}{action_phrase}，严格保持柔粉色皮肤与深灰色手脚不串色")
                 else:
@@ -375,7 +485,7 @@ def _compile_single_slice(
 ) -> CompiledTask:
     ratio_cfg = presets.get_ratio(req.ratio, strict=True)
     canvas_size = (int(ratio_cfg["width"]), int(ratio_cfg["height"]))
-    scene_text = (req.scene_text or "").strip()
+    raw_scene_text = (req.scene_text or "").strip()
     action_id = (req.action_preset_id or "none").strip() or "none"
     action_cfg = presets.get_action(action_id, strict=(action_id != "none"))
     action_text = _resolve_action_text_for_chars(action_cfg, target_chars)
@@ -385,6 +495,10 @@ def _compile_single_slice(
     slots_used: dict[str, str] = {}
     if action_label:
         slots_used["action"] = action_label
+
+    scene_text, anatomy_notices = _adapt_scene_text_for_anatomy(raw_scene_text, target_chars)
+    conflicts.extend(anatomy_notices)
+    wants_explicit_text = _has_explicit_text_request(f"{raw_scene_text} {action_text}")
 
     # Unified check: style_mode == "ref" MUST have a valid uploaded reference image (even on solid white!)
     if req.style_mode == "ref":
@@ -417,7 +531,7 @@ def _compile_single_slice(
         return p
 
     char_paths = [_resolve_char_sheet(ch) for ch in target_chars]
-    combined_behavior = f"{scene_text} {action_text}".strip()
+    combined_behavior = f"{raw_scene_text} {action_text}".strip()
     anatomy_clause = _anatomy_guardrail(target_chars, combined_behavior)
     is_group = len(target_chars) >= 2
 
@@ -459,7 +573,8 @@ def _compile_single_slice(
         elif req.style_mode == "world" and req.style_id:
             st = presets.get_style(req.style_id, strict=True)
             if st["id"] in NON_PHOTO_MATERIAL_STYLES:
-                style_desc = f"，主体材质与笔触呈现{st['name']}风格（{st['slots']['texture']}）"
+                tex = _strip_no_text_clause(st["slots"]["texture"], wants_explicit_text)
+                style_desc = f"，主体材质与笔触呈现{st['name']}风格（{tex}）"
                 if st["id"] in FLAT_MEDIA_STYLES:
                     lighting_tail = "干净平面插画/版画表现，边缘利落无杂乱背景阴影"
 
@@ -474,7 +589,7 @@ def _compile_single_slice(
         instruction = (
             f"在 <image1> 的纯净纯白色画布上居中绘制单幅高清表情包立绘："
             f"{describe_char_refs(2)}；{scene_clause}；{anatomy_clause}{style_desc}；"
-            f"背景必须保持绝对纯净无杂物的纯白色（#FFFFFF），{lighting_tail}，画面无任何文字或水印。"
+            f"背景必须保持绝对纯净无杂物的纯白色（#FFFFFF），{lighting_tail}，{_text_tail_clause(wants_explicit_text, solid_white=True)}。"
         )
         white_slots = {"background": "纯净纯白底 (#FFFFFF)"}
         if action_label:
@@ -504,7 +619,7 @@ def _compile_single_slice(
             f"{action_clause}"
             f"画面风格与材质完全按用户要求表现：{custom_style}；"
             f"{anatomy_clause}；"
-            f"主体与场景光影真实融合，构图饱满协调，画面无杂乱文字或水印。"
+            f"主体与场景光影真实融合，构图饱满协调，{_text_tail_clause(wants_explicit_text)}。"
         )
         custom_slots = {"custom_style": custom_style}
         if action_label:
@@ -527,15 +642,15 @@ def _compile_single_slice(
         assert req.style_ref_path is not None
         style_idx = 2 + len(char_paths)
         scene_clause = scene_text or "在符合参考图色调与氛围的环境中悠闲停留"
-        bucket, _, _ = _classify_scene_lighting(scene_text)
+        bucket, _, _ = _classify_scene_lighting(raw_scene_text)
         instruction = (
-            f"在 <image1> 的画布上全新构图创作："
+            f"在 <image1> 的画布上全新构图创作，整幅画面（包括主角表面材质与全部场景背景）必须彻底转化并严格复刻 <image{style_idx}> 的艺术画风、绘画/拍摄媒介、笔触肌理、纸张/颗粒质感与配色体系，"
+            f"彻底脱离角色参考图原本的3D软胶影棚写实质感；"
             f"{describe_char_refs(2)}；"
-            f"画面环境与场景：{scene_clause}；"
+            f"画面环境与场景：{scene_clause}（完全按上述场景重新构图搭建，绝对不要照搬 <image{style_idx}> 原有的风景、建筑或物体结构）；"
             f"{action_clause}"
-            f"画风、色彩体系与媒介质感严格学习 <image{style_idx}>，但完全按上述画面内容重新搭建场景构图（不要照搬 <image{style_idx}> 原有的具体物体或人物）；"
             f"{anatomy_clause}；"
-            f"画面无杂乱文字或水印。"
+            f"{_text_tail_clause(wants_explicit_text)}。"
         )
         ref_slots = {"style_ref": Path(req.style_ref_path).name}
         if action_label:
@@ -582,20 +697,21 @@ def _compile_single_slice(
 
     if use_direct_embed:
         scene_clause = scene_text or f"在{style['name']}风格的画面环境中自然放松停留"
+        tex_clean = _strip_no_text_clause(slots["texture"], wants_explicit_text)
         slots_used.update({
             "lighting": slots["lighting"],
             "palette": slots["palette"],
-            "texture": slots["texture"],
+            "texture": tex_clean,
             "composition": slots["composition"],
         })
         instruction = (
-            f"参考 <image1> 的【{style['name']}】视觉风格、色彩体系与媒介质感（{slots['texture']}；{slots['palette']}），"
+            f"参考 <image1> 的【{style['name']}】视觉风格、色彩体系与媒介质感（{tex_clean}；{slots['palette']}），"
             f"{describe_char_refs(2)}；"
             f"画面环境与场景：{scene_clause}；"
             f"{action_clause}"
             f"光影氛围：{slots['lighting']}；"
             f"{anatomy_clause}；"
-            f"角色自然融入环境光影与笔触质感，画面无任何文字、印章或水印。"
+            f"角色自然融入环境光影与笔触质感，{_text_tail_clause(wants_explicit_text, strict_seal=True)}。"
         )
         return CompiledTask(
             target_char_ids=[c["id"] for c in target_chars],
@@ -630,7 +746,7 @@ def _compile_single_slice(
         texture_clause = (
             "细腻高清电影级实景摄影质感"
             if style["id"] == "neon_rain_cyber"
-            else slots["texture"]
+            else _strip_no_text_clause(slots["texture"], wants_explicit_text)
         )
         slots_used.update({
             "lighting": f"已让位给用户描述（{light_kw}）",
@@ -646,7 +762,7 @@ def _compile_single_slice(
             f"画面严格按用户描述的“{light_kw}”环境真实布光与氛围调色，{avoid_orig_light}；"
             f"镜头与画质保留【{style['name']}】质感（{texture_clause}）；"
             f"{anatomy_clause}；"
-            f"主体与场景光影自然融合，画面干净完整，绝对无任何文字、字母、印章或水印。"
+            f"主体与场景光影自然融合，{_text_tail_clause(wants_explicit_text, strict_seal=True)}。"
         )
         return CompiledTask(
             target_char_ids=[c["id"] for c in target_chars],
@@ -663,6 +779,7 @@ def _compile_single_slice(
 
     # [blank_canvas(W,H) (<image1>), char_sheet(s) (<image2..N>), style_board (<imageN+1>)]
     style_idx = 2 + len(char_paths)
+    tex_clean = _strip_no_text_clause(slots["texture"], wants_explicit_text)
     if yield_lighting:
         light_clause = (
             f"完全放弃 <image{style_idx}> 原有的{yield_board_desc}，严格按用户描述的“{light_kw}”环境重新布光与调色"
@@ -671,16 +788,21 @@ def _compile_single_slice(
         slots_used.update({
             "lighting": f"已让位给用户描述（{light_kw}）",
             "palette": f"按“{light_kw}”调整配色",
-            "texture": slots["texture"],
+            "texture": tex_clean,
             "composition": "按新场景自由构图",
         })
     else:
-        light_clause = f"光影参考：{slots['lighting']}"
+        adapted_lighting = (
+            slots["lighting"].replace("户外", "室内窗边")
+            if (_first_match(raw_scene_text, INDOOR_SCENE_KEYWORDS) is not None and "户外" in slots["lighting"])
+            else slots["lighting"]
+        )
+        light_clause = f"光影参考：{adapted_lighting}"
         palette_part = f"配色参考：{slots['palette']}"
         slots_used.update({
-            "lighting": slots["lighting"],
+            "lighting": adapted_lighting,
             "palette": slots["palette"],
-            "texture": slots["texture"],
+            "texture": tex_clean,
             "composition": "按新场景自由构图",
         })
 
@@ -689,11 +811,11 @@ def _compile_single_slice(
         f"{describe_char_refs(2)}；"
         f"画面环境与场景：{scene_clause}；"
         f"{action_clause}"
-        f"画风与媒介严格继承 <image{style_idx}> 的【{style['name']}】质感（{slots['texture']}；{palette_part}），"
+        f"画风与媒介严格继承 <image{style_idx}> 的【{style['name']}】质感（{tex_clean}；{palette_part}），"
         f"绝对不要沿用 <image{style_idx}> 原有的风景、建筑或空背景构图，必须 100% 按用户描述重新搭建全新场景；"
         f"{light_clause}；"
         f"{anatomy_clause}；"
-        f"画面干净完整，绝对无任何文字、字母、印章或水印。"
+        f"{_text_tail_clause(wants_explicit_text, strict_seal=True)}。"
     )
     return CompiledTask(
         target_char_ids=[c["id"] for c in target_chars],

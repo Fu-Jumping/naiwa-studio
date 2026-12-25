@@ -309,7 +309,7 @@ class TestPromptCompiler(unittest.TestCase):
             CompileRequest(char_ids=["naidan"], scene_text="戴着草帽喝珍珠奶茶", style_id="pastel_mist"),
             self.presets,
         )[0]
-        self.assertIn("头饰或眼镜自然佩戴在头部", t_egg.instruction)
+        self.assertIn("头饰、头盔或眼镜自然佩戴在头部", t_egg.instruction)
         self.assertIn("自然平放在身前地面或桌面上", t_egg.instruction)
 
         # Quadruped naimao preserves cat tail even when both umbrella and prop are present
@@ -461,6 +461,97 @@ class TestPromptCompiler(unittest.TestCase):
                 CompileRequest(char_ids=["naiwa"], action_preset_id="nonexistent_action"),
                 self.presets,
             )
+
+    def test_creative_free_text_guardrails_ref_transfer_and_explicit_text_intent(self) -> None:
+        # 1. Armless free-text hand verbs are rewritten cleanly without losing user props/emotions
+        t_naidan = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naidan"],
+                scene_text="头戴金色迷你小皇冠，双手高高举着一座闪亮金奖杯开心欢呼庆祝",
+                solid_bg=True,
+                ratio="1:1",
+            ),
+            self.presets,
+        )[0]
+        self.assertNotIn("双手高高举着", t_naidan.instruction)
+        self.assertIn("金奖杯", t_naidan.instruction)
+        self.assertIn("小皇冠", t_naidan.instruction)
+        self.assertIn("身旁紧挨着稳稳放着", t_naidan.instruction)
+        self.assertTrue(any(c["type"] == "anatomy_action_adapted" for c in t_naidan.conflicts_resolved))
+
+        # 2. Quadruped naigou locks anti-black-nose & brown-paw identity even during crying scenes,
+        #    and indoor desk scene adapts impressionist_oil's outdoor sunlight slot cleanly!
+        t_naigou = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naigou"],
+                scene_text="午后阳光洒进木质书房书桌，奶狗趴在书桌前对着空白试卷委屈巴巴眼眶泛泪发愁",
+                style_mode="world",
+                style_id="impressionist_oil",
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("无黑色狗鼻子", t_naigou.instruction)
+        self.assertIn("棕褐色爪尖", t_naigou.instruction)
+        self.assertIn("室内窗边", t_naigou.instruction)
+        self.assertNotIn("印象派户外斑驳阳光", t_naigou.instruction)
+
+        # 3. style_mode="ref" elevates artistic medium transformation to prevent 3D photoreal fallback
+        ref_board = REPO_ROOT / "assets" / "styles" / "shuimo_ink.jpg"
+        t_ref = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naimao"],
+                scene_text="竹林石桌旁品茶赏竹",
+                style_mode="ref",
+                style_ref_path=ref_board,
+                ratio="4:3",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("彻底转化并严格复刻 <image3>", t_ref.instruction)
+        self.assertIn("彻底脱离角色参考图原本的3D软胶影棚写实质感", t_ref.instruction)
+        self.assertIn("简单微笑嘴型", t_ref.instruction)
+
+        # 4. Biped hand-prop scenes forbid head-to-keychain fusion artifacts
+        t_subway = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["xiaonaiwa"],
+                scene_text="早高峰地铁车厢里抓着头顶金属拉环站着灵魂出窍",
+                style_mode="world",
+                style_id="shuimo_ink",
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("绝不把头顶变成挂环吊饰", t_subway.instruction)
+
+        # 5. Explicit user text intent suspends conflicting "no text" bans even on shuimo_ink!
+        t_text = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="双手举着一幅宣纸条幅，上面清楚写着“带薪摸鱼”四个大字",
+                style_mode="world",
+                style_id="shuimo_ink",
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertNotIn("绝对无书法文字", t_text.instruction)
+        self.assertNotIn("绝对无任何文字", t_text.instruction)
+        self.assertIn("清晰、笔画准确地呈现出画面中的指定文字内容", t_text.instruction)
+
+        # Normal scene without text intent still strictly blocks garbled text/seals
+        t_notext = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="站在江南雨巷青石桥上发呆看细雨",
+                style_mode="world",
+                style_id="shuimo_ink",
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("绝对无任何文字、字母、印章或水印", t_notext.instruction)
 
 
 if __name__ == "__main__":
