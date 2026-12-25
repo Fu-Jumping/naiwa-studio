@@ -110,29 +110,120 @@ class TestDesktopPackaging(unittest.TestCase):
             self.assertTrue(win.destroyed)
 
     def test_desktop_server_port_fallback(self) -> None:
-        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
-            # Occupy preferred desktop port first -> second desktop server MUST fall back to ephemeral port cleanly!
-            s1 = desktop._create_desktop_server(REPO_ROOT, Path(tmp1), requested_port=None)
-            try:
-                s2 = desktop._create_desktop_server(REPO_ROOT, Path(tmp2), requested_port=None)
+        with tempfile.TemporaryDirectory() as tmp1:
+            real_create = desktop.create_server
+            seen_ports: list[int] = []
+
+            def _fake_create_server(host: str = "127.0.0.1", port: int = 8765, repo_root: Path | None = None, data_dir: Path | None = None):
+                seen_ports.append(port)
+                if port == desktop.PREFERRED_DESKTOP_PORT:
+                    raise OSError("preferred desktop port busy")
+                return real_create(host=host, port=port, repo_root=repo_root, data_dir=data_dir)
+
+            with mock.patch.object(desktop, "create_server", side_effect=_fake_create_server):
+                srv = desktop._create_desktop_server(REPO_ROOT, Path(tmp1), requested_port=None)
                 try:
-                    self.assertNotEqual(s1.server_address[1], s2.server_address[1])
-                    self.assertGreater(s2.server_address[1], 0)
+                    self.assertEqual(seen_ports, [desktop.PREFERRED_DESKTOP_PORT, 0])
+                    self.assertGreater(srv.server_address[1], 0)
+                    self.assertNotEqual(srv.server_address[1], desktop.PREFERRED_DESKTOP_PORT)
                 finally:
-                    s2.server_close()
-            finally:
-                s1.server_close()
+                    srv.shutdown_workers(timeout=2.0)
+                    srv.server_close()
 
     def test_windows_app_icon_is_valid_multi_size_ico(self) -> None:
-        ico_path = REPO_ROOT / "assets" / "naiwa_studio.ico"
-        if not ico_path.is_file():
-            import build_desktop
+        import build_desktop
 
-            build_desktop.ensure_app_icon()
-        self.assertTrue(ico_path.is_file())
-        with Image.open(ico_path) as im:
-            self.assertEqual(im.format, "ICO")
-            self.assertGreaterEqual(im.size[0], 128)
+        with tempfile.TemporaryDirectory() as tmp:
+            ico_path = build_desktop.ensure_app_icon(dst_ico=Path(tmp) / "test_naiwa_studio.ico")
+            self.assertTrue(ico_path.is_file())
+            with Image.open(ico_path) as im:
+                self.assertEqual(im.format, "ICO")
+                self.assertGreaterEqual(im.size[0], 128)
+                sizes = set(im.info.get("sizes") or set())
+                for expected_sz in ((16, 16), (32, 32), (48, 48), (128, 128), (256, 256)):
+                    self.assertIn(expected_sz, sizes, f"Missing ICO entry size {expected_sz}: {sizes}")
+
+    def test_h4_h6_m10_file_picker_shutdown_and_env_data_dir(self) -> None:
+        import types
+        import start as launcher
+        from app.server import create_server
+
+        # --- H4: DesktopWindowAPI.pick_qil_file() uses valid *.exe wildcard filter ---
+        class _PickerWindow(_FakeWindow):
+            def __init__(self) -> None:
+                super().__init__()
+                self.captured_file_types: tuple[str, ...] = ()
+
+            def create_file_dialog(self, dialog_type, allow_multiple: bool = False, file_types: tuple[str, ...] = ()):
+                self.captured_file_types = tuple(file_types)
+                return ("C:\\qwen-image-local\\qil.exe",)
+
+        fake_webview = types.ModuleType("webview")
+        fake_webview.OPEN_DIALOG = 10
+        with tempfile.TemporaryDirectory() as tmp:
+            api = desktop.DesktopWindowAPI(data_dir=Path(tmp))
+            pwin = _PickerWindow()
+            api.attach(pwin)
+            try:
+                import webview as real_webview  # type: ignore[import-not-found]
+                selected = api.pick_qil_file()
+                parse_fn = getattr(getattr(real_webview, "util", None), "parse_file_type", None)
+                if callable(parse_fn):
+                    for ft in pwin.captured_file_types:
+                        parse_fn(ft)
+            except ImportError:
+                with mock.patch.dict(sys.modules, {"webview": fake_webview}):
+                    selected = api.pick_qil_file()
+            self.assertEqual(selected, "C:\\qwen-image-local\\qil.exe")
+            if os.name == "nt":
+                self.assertTrue(any("(*.exe)" in ft for ft in pwin.captured_file_types), f"Bad filter: {pwin.captured_file_types}")
+
+        # --- H6: JobManager.shutdown & NaiwaServer.shutdown_workers exit worker thread cleanly ---
+        with tempfile.TemporaryDirectory() as tmp_srv:
+            srv = create_server(host="127.0.0.1", port=0, repo_root=REPO_ROOT, data_dir=Path(tmp_srv) / "sd")
+            try:
+                self.assertTrue(srv.jobs._worker.is_alive())
+                srv.shutdown_workers(timeout=2.0)
+                self.assertFalse(srv.jobs._worker.is_alive())
+                self.assertTrue(srv.jobs._shutdown.is_set())
+            finally:
+                srv.server_close()
+
+        # --- M10: start.py loads .env NAIWA_DATA_DIR BEFORE calling get_default_data_dir() ---
+        with tempfile.TemporaryDirectory() as tmp_env:
+            app_root = Path(tmp_env) / "app"
+            app_root.mkdir()
+            custom_data = (Path(tmp_env) / "custom_studio_data").resolve()
+            (app_root / ".env").write_text(f"NAIWA_DATA_DIR={custom_data}\n", encoding="utf-8")
+
+            captured_data_dirs: list[Path | None] = []
+
+            class _StopLoopServer:
+                server_address = ("127.0.0.1", 19999)
+
+                def serve_forever(self) -> None:
+                    return None
+
+                def shutdown_workers(self, timeout: float = 3.0) -> None:
+                    return None
+
+                def server_close(self) -> None:
+                    return None
+
+            def _fake_create_srv(host="127.0.0.1", port=8765, repo_root=None, data_dir=None):
+                captured_data_dirs.append(data_dir)
+                return _StopLoopServer()
+
+            with (
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(launcher, "get_resource_root", return_value=app_root),
+                mock.patch.object(launcher, "get_app_dir", return_value=app_root),
+                mock.patch.object(launcher, "create_server", side_effect=_fake_create_srv),
+            ):
+                os.environ.pop("NAIWA_DATA_DIR", None)
+                rc = launcher.main(["--port", "0", "--no-browser"])
+            self.assertEqual(rc, 0)
+            self.assertEqual(captured_data_dirs, [custom_data])
 
     def test_windows_manifest_and_per_monitor_v2_dpi_awareness(self) -> None:
         import xml.etree.ElementTree as ET

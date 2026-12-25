@@ -47,8 +47,10 @@ class TestBackendAPI(unittest.TestCase):
         r = requests.get(f"{self.base}/api/bootstrap", timeout=5)
         self.assertEqual(r.status_code, 200)
         data = r.json()
+        expected_styles = len(json.loads((REPO_ROOT / "presets" / "styles.json").read_text(encoding="utf-8"))["styles"])
+        self.assertEqual(expected_styles, 18)
         self.assertEqual(len(data["presets"]["variants"]), 8)
-        self.assertEqual(len(data["presets"]["styles"]), 12)
+        self.assertEqual(len(data["presets"]["styles"]), expected_styles)
         self.assertGreaterEqual(len(data["sessions"]), 4)
         self.assertNotIn("cloud_api_key", data["settings"])
 
@@ -282,30 +284,108 @@ class TestBackendAPI(unittest.TestCase):
         )
         self.assertEqual(bad_sfs.status_code, 403)
 
-        # 2b. SSRF guard blocks CGNAT 100.64.0.0/10, invalid port URLs, and 307 redirects on CloudRefBackend
+        # 2b. SSRF guard blocks CGNAT 100.64.0.0/10, invalid port URLs, private/metadata IPs, and 307 redirects on CloudRefBackend
         from app.backends import CloudRefBackend, _is_safe_public_url
         from app.prompt_compiler import CompiledTask
 
         self.assertFalse(_is_safe_public_url("http://100.64.0.1/img.png"))
         self.assertFalse(_is_safe_public_url("https://cdn.example.com:99999/img.png"))
         fake_resp = mock.Mock(status_code=307, text="redirect", headers={"Location": "http://127.0.0.1:8188/"})
-        with mock.patch("app.backends.requests.post", return_value=fake_resp) as m_post:
-            cb = CloudRefBackend(
-                {"cloud_api_base": "https://api.example.com/v1", "cloud_api_key": "sk-test-12345678", "cloud_model": "gpt-image-1"},
-                tmp_dir=self.data_dir / "tmp",
-            )
-            dummy_task = CompiledTask(
-                target_char_ids=["naiwa"],
-                label="大奶蛙",
-                reference_strategy="solid_white_canvas",
-                canvas_size=(512, 512),
-                canvas_color=(255, 255, 255),
-                reference_images=[REPO_ROOT / "assets/characters/naiwa/sheet.png"],
-                instruction="test",
-            )
+        cb = CloudRefBackend(
+            {"cloud_api_base": "https://api.example.com/v1", "cloud_api_key": "sk-test-12345678", "cloud_model": "gpt-image-1"},
+            tmp_dir=self.data_dir / "tmp",
+        )
+        dummy_task = CompiledTask(
+            target_char_ids=["naiwa"],
+            label="大奶蛙",
+            reference_strategy="solid_white_canvas",
+            canvas_size=(512, 512),
+            canvas_color=(255, 255, 255),
+            reference_images=[REPO_ROOT / "assets/characters/naiwa/sheet.png"],
+            instruction="test",
+        )
+        with (
+            mock.patch("app.backends._is_safe_public_url", return_value=True),
+            mock.patch("app.backends.requests.post", return_value=fake_resp) as m_post,
+        ):
             with self.assertRaises(RuntimeError):
                 cb.generate_image(dummy_task, self.data_dir / "tmp" / "out.png")
             self.assertEqual(m_post.call_args.kwargs.get("allow_redirects"), False)
+
+        # H1: Private/metadata IP blocked BEFORE requests.post is ever called
+        cb_ssrf = CloudRefBackend(
+            {"cloud_api_base": "https://169.254.169.254/v1", "cloud_api_key": "sk-test-12345678", "cloud_model": "gpt-image-1"},
+            tmp_dir=self.data_dir / "tmp",
+        )
+        with mock.patch("app.backends.requests.post") as m_post_ssrf:
+            with self.assertRaises(RuntimeError) as ctx_ssrf:
+                cb_ssrf.generate_image(dummy_task, self.data_dir / "tmp" / "out_ssrf.png")
+            self.assertIn("安全校验", str(ctx_ssrf.exception))
+            m_post_ssrf.assert_not_called()
+
+        # H1: Monotonic loopback latch (external -> loopback blocked) & https -> http downgrade blocked
+        redir_to_loopback = mock.MagicMock()
+        redir_to_loopback.__enter__.return_value = redir_to_loopback
+        redir_to_loopback.status_code = 307
+        redir_to_loopback.headers = {"Location": "http://127.0.0.1:8188/system_stats"}
+        with (
+            mock.patch("app.backends._is_safe_public_url", side_effect=[True, False]) as m_safe,
+            mock.patch("app.backends.requests.get", return_value=redir_to_loopback),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_latch:
+                cb._download_cloud_image("http://cdn.example.com/a.png", allow_loopback=False, cancel_event=None)
+            self.assertIn("安全校验", str(ctx_latch.exception))
+            self.assertFalse(m_safe.call_args_list[1].kwargs["allow_loopback"])
+
+        # Loopback origin redirecting to external and back to loopback MUST NOT retain allow_loopback=True
+        redir_ext = mock.MagicMock()
+        redir_ext.__enter__.return_value = redir_ext
+        redir_ext.status_code = 302
+        redir_ext.headers = {"Location": "http://cdn.example.com/bounce"}
+        with (
+            mock.patch("app.backends._is_loopback_host", side_effect=[True, False, True]),
+            mock.patch("app.backends._is_safe_public_url", side_effect=[True, True, False]) as m_safe2,
+            mock.patch("app.backends.requests.get", side_effect=[redir_ext, redir_to_loopback]),
+        ):
+            with self.assertRaises(RuntimeError):
+                cb._download_cloud_image("http://127.0.0.1:9000/start", allow_loopback=True, cancel_event=None)
+            self.assertFalse(m_safe2.call_args_list[2].kwargs["allow_loopback"])
+
+        # HTTPS -> HTTP downgrade redirect rejected cleanly
+        redir_downgrade = mock.MagicMock()
+        redir_downgrade.__enter__.return_value = redir_downgrade
+        redir_downgrade.status_code = 302
+        redir_downgrade.headers = {"Location": "http://cdn.example.com/plain.png"}
+        with (
+            mock.patch("app.backends._is_safe_public_url", return_value=True),
+            mock.patch("app.backends.requests.get", return_value=redir_downgrade),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_dg:
+                cb._download_cloud_image("https://cdn.example.com/start.png", allow_loopback=False, cancel_event=None)
+            self.assertIn("HTTPS 到 HTTP 降级", str(ctx_dg.exception))
+
+        # H1: Loaded settings.json URL sanitization falls back to safe defaults on malicious URLs
+        from app.presets_loader import load_presets
+        from app.storage import DEFAULT_CLOUD_API_BASE, StudioStorage
+
+        with tempfile.TemporaryDirectory() as tmp_cfg:
+            cfg_dir = Path(tmp_cfg) / "data"
+            cfg_dir.mkdir(parents=True, exist_ok=True)
+            (cfg_dir / "settings.json").write_text(
+                json.dumps(
+                    {
+                        "cloud_api_base": "http://169.254.169.254/v1",
+                        "cloud_api_key": "sk-leaked-on-bad-base",
+                        "local_endpoint": "https://evil.example:8188",
+                    }
+                ),
+                encoding="utf-8",
+            )
+            st_loaded = StudioStorage(REPO_ROOT, load_presets(REPO_ROOT), data_dir=cfg_dir)
+            internal_cfg = st_loaded.get_internal_settings()
+            self.assertEqual(internal_cfg["cloud_api_base"], DEFAULT_CLOUD_API_BASE)
+            self.assertEqual(internal_cfg["cloud_api_key"], "")
+            self.assertEqual(internal_cfg["local_endpoint"], "http://127.0.0.1:8188")
 
         # 3. HEAD requests work cleanly without body
         head_res = requests.head(f"{self.base}/api/health", timeout=5)
@@ -525,6 +605,290 @@ class TestBackendAPI(unittest.TestCase):
         with Image.open(char_crop) as im_c:
             self.assertEqual(im_c.size[0], im_c.size[1])
             self.assertLessEqual(max(im_c.size), 480)
+
+    def test_m8_m9_l17_l19_l24_m14_m13_server_storage_captioner_and_backends(self) -> None:
+        import sys
+        from unittest import mock
+        from PIL import ImageFont
+        from app import captioner
+        from app.backends import CloudRefBackend, DemoBackend, LocalQwenBackend
+        from app.prompt_compiler import CompileRequest, compile_generation_tasks
+
+        # --- M8: keep_versions=False replacing an active empty running job walks back to last non-empty run ---
+        sess = requests.post(f"{self.base}/api/sessions", json={"title": "M8测试"}, timeout=5).json()
+        sid = sess["id"]
+        g1 = requests.post(
+            f"{self.base}/api/generate",
+            json={"sessionId": sid, "charIds": ["naiwa"], "genCount": 1, "scene": "版本一", "channel": "demo"},
+            timeout=5,
+        )
+        j1 = self._wait_job(g1.json()["id"])
+        r1_id = j1["runId"]
+        # Simulate an active empty running run created right after r1
+        _, empty_run_id, _, _ = self.server.storage.begin_run_in_session(
+            sid, {"scene": "进行中空版本"}, keep_versions=False, target_replace_run_id=r1_id
+        )
+        # Starting another run while activeRunIndex points at empty_run_id MUST walk back to r1_id!
+        _, r3_id, _, replace_target = self.server.storage.begin_run_in_session(
+            sid, {"scene": "替换版本"}, keep_versions=False, target_replace_run_id=empty_run_id
+        )
+        self.assertEqual(replace_target, r1_id)
+        self.assertTrue(self.server.storage.append_item_to_run(
+            sid, r3_id,
+            {"id": "w_m8_ok", "charId": "naiwa", "label": "大奶蛙", "image": "assets/showcase/rainy_store_naiwa.png"},
+            replace_run_id=replace_target,
+        ))
+        self.server.storage.discard_empty_run(sid, empty_run_id)
+        s_after = self.server.storage.get_session(sid)
+        assert s_after is not None
+        self.assertEqual([r["id"] for r in s_after["runs"]], [r3_id])
+
+        # --- M9: DELETE /api/custom-characters/<cid> cancels and waits for active jobs referencing cid ---
+        prev = requests.post(
+            f"{self.base}/api/custom-characters/preview",
+            json={"name": "卡皮", "trait": "头顶小橘子", "baseCharId": "naiwa", "channel": "demo"},
+            timeout=5,
+        ).json()
+        cc = requests.post(
+            f"{self.base}/api/custom-characters/save",
+            json={
+                "name": prev["name"],
+                "trait": prev["trait"],
+                "baseCharId": prev["baseCharId"],
+                "previewUrl": prev["previewUrl"],
+            },
+            timeout=5,
+        ).json()
+        cid = cc["id"]
+        started_ev = threading.Event()
+
+        def _slow_demo_gen(self_b, task, output_path, quality="turbo", seed=None, progress_cb=None, cancel_event=None, proc_register=None):
+            started_ev.set()
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                if cancel_event and cancel_event.is_set():
+                    raise InterruptedError("cancelled")
+                time.sleep(0.03)
+            raise RuntimeError("did not cancel")
+
+        with mock.patch.object(DemoBackend, "generate_image", _slow_demo_gen):
+            gen_cc = requests.post(
+                f"{self.base}/api/generate",
+                json={"charIds": [cid], "genCount": 1, "scene": "散步", "channel": "demo"},
+                timeout=5,
+            )
+            self.assertEqual(gen_cc.status_code, 202)
+            job_cc_id = gen_cc.json()["id"]
+            self.assertTrue(started_ev.wait(timeout=3.0))
+            del_cc = requests.delete(f"{self.base}/api/custom-characters/{cid}", timeout=5)
+            self.assertEqual(del_cc.status_code, 200)
+            self.assertTrue(del_cc.json()["deleted"])
+            final_cc_job = self._wait_job(job_cc_id, timeout=5.0)
+            self.assertEqual(final_cc_job["status"], "cancelled")
+            self.assertFalse((self.server.storage.custom_chars_dir / cid).exists())
+
+        # --- L17: Cancelled cloud_ref network error marks job as "cancelled", NOT "failed" ---
+        cancel_ev = threading.Event()
+        cb_l17 = CloudRefBackend(
+            {"cloud_api_base": "https://api.example.com/v1", "cloud_api_key": "sk-test-12345678", "cloud_model": "gpt-image-1"},
+            tmp_dir=self.data_dir / "tmp",
+        )
+        dummy_task_l17 = compile_generation_tasks(
+            CompileRequest(char_ids=["naiwa"], solid_bg=True),
+            self.server.presets,
+        )[0]
+
+        def _aborting_post(*args, **kwargs):
+            cancel_ev.set()
+            raise requests.ConnectionError("socket closed on cancel")
+
+        with (
+            mock.patch("app.backends._is_safe_public_url", return_value=True),
+            mock.patch("app.backends.requests.post", side_effect=_aborting_post),
+        ):
+            with self.assertRaises(InterruptedError):
+                cb_l17.generate_image(dummy_task_l17, self.data_dir / "tmp" / "l17.png", cancel_event=cancel_ev)
+
+        # Also verify end-to-end via JobManager -> job["status"] == "cancelled"
+        requests.put(
+            f"{self.base}/api/settings",
+            json={"cloud_api_base": "https://api.example.com/v1", "cloud_api_key": "sk-test-12345678"},
+            timeout=5,
+        )
+        in_post_ev = threading.Event()
+        release_post_ev = threading.Event()
+        orig_requests_post = requests.post
+
+        def _blocking_cloud_post(url, *args, **kwargs):
+            if str(url).startswith("https://api.example.com"):
+                in_post_ev.set()
+                release_post_ev.wait(timeout=3.0)
+                raise requests.ConnectionError("aborted")
+            return orig_requests_post(url, *args, **kwargs)
+
+        with (
+            mock.patch("app.backends._is_safe_public_url", return_value=True),
+            mock.patch("app.backends.requests.post", side_effect=_blocking_cloud_post),
+        ):
+            g_cloud = orig_requests_post(
+                f"{self.base}/api/generate",
+                json={"charIds": ["naiwa"], "solidBg": True, "channel": "cloud_ref"},
+                timeout=5,
+            )
+            self.assertEqual(g_cloud.status_code, 202)
+            jid_cloud = g_cloud.json()["id"]
+            self.assertTrue(in_post_ev.wait(timeout=3.0))
+            orig_requests_post(f"{self.base}/api/jobs/{jid_cloud}/cancel", json={}, timeout=5)
+            release_post_ev.set()
+            j_cloud = self._wait_job(jid_cloud, timeout=5.0)
+            self.assertEqual(j_cloud["status"], "cancelled")
+
+        # --- L19: Input validation alignment (charIds>8, group>4, \x00 in /save, strict optional bools) ---
+        nine_chars = ["naiwa"] * 9
+        self.assertEqual(
+            requests.post(f"{self.base}/api/generate", json={"charIds": nine_chars, "channel": "demo"}, timeout=5).status_code,
+            400,
+        )
+        self.assertEqual(
+            requests.post(f"{self.base}/api/sessions", json={"charIds": nine_chars}, timeout=5).status_code,
+            400,
+        )
+        self.assertEqual(
+            requests.post(
+                f"{self.base}/api/generate",
+                json={"charIds": ["naiwa", "xiaonaiwa", "naidan", "naishu", "naidou"], "genMode": "group", "channel": "demo"},
+                timeout=5,
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            requests.post(
+                f"{self.base}/api/custom-characters/save",
+                json={"name": "奶\x00蛙", "trait": "测试", "baseCharId": "naiwa", "previewUrl": "data/tmp/cc_prev_abc.png"},
+                timeout=5,
+            ).status_code,
+            400,
+        )
+        for bad_bool_field in ("solidBg", "forceSolidBg", "forcePresetLighting", "replaceActive"):
+            self.assertEqual(
+                requests.post(
+                    f"{self.base}/api/generate",
+                    json={"charIds": ["naiwa"], "channel": "demo", bad_bool_field: "yes"},
+                    timeout=5,
+                ).status_code,
+                400,
+            )
+        self.assertEqual(
+            requests.post(f"{self.base}/api/sessions", json={"solidBg": "false"}, timeout=5).status_code,
+            400,
+        )
+        self.assertEqual(
+            requests.post(f"{self.base}/api/works/w_seed_101/star", json={"starred": "yes"}, timeout=5).status_code,
+            400,
+        )
+        self.assertEqual(
+            requests.post(f"{self.base}/api/works/batch-star", json={"workIds": ["w_seed_101"], "starred": 1}, timeout=5).status_code,
+            400,
+        )
+        # starred: None still toggles cleanly
+        star_ok = requests.post(f"{self.base}/api/works/w_seed_101/star", json={"starred": None}, timeout=5)
+        self.assertEqual(star_ok.status_code, 200)
+
+        # --- L24: Transactional StudioStorage state & orphan cleanup ---
+        # 1. apply_work_caption failure leaves captionStyle/captionText/captionedImage untouched
+        before_work = self.server.storage.find_work("w_seed_101")[2].copy()
+        with mock.patch("app.storage.render_captioned_image", side_effect=RuntimeError("render fail")):
+            with self.assertRaises(RuntimeError):
+                self.server.storage.apply_work_caption("w_seed_101", "redbar", "失败回滚检查")
+        after_work = self.server.storage.find_work("w_seed_101")[2]
+        self.assertEqual(after_work["captionStyle"], before_work["captionStyle"])
+        self.assertEqual(after_work["captionText"], before_work["captionText"])
+        self.assertEqual(after_work["captionedImage"], before_work["captionedImage"])
+
+        # 2. save_custom_character cleans up cdir on error
+        prev2 = requests.post(
+            f"{self.base}/api/custom-characters/preview",
+            json={"name": "企鹅二", "trait": "测试清理", "baseCharId": "naiwa", "channel": "demo"},
+            timeout=5,
+        ).json()
+        prev2_path = self.server.storage.resolve_media_url(prev2["previewUrl"])
+        assert prev2_path is not None
+        before_cdirs = set(self.server.storage.custom_chars_dir.iterdir())
+        with mock.patch("app.storage.crop_square_front_thumb", side_effect=OSError("disk error")):
+            with self.assertRaises(OSError):
+                self.server.storage.save_custom_character("奶企鹅二", "测试清理", "naiwa", prev2_path)
+        self.assertEqual(set(self.server.storage.custom_chars_dir.iterdir()), before_cdirs)
+
+        # 3. sessions.json preserved on OSError during load
+        from app.presets_loader import load_presets
+        from app.storage import StudioStorage
+
+        with tempfile.TemporaryDirectory() as tmp_sess:
+            sd_dir = Path(tmp_sess) / "sd"
+            st_a = StudioStorage(REPO_ROOT, load_presets(REPO_ROOT), data_dir=sd_dir)
+            sentinel = '[{"id":"s_sentinel","title":"keep","runs":[]}]'
+            st_a._sessions_file.write_text(sentinel, encoding="utf-8")
+            orig_read_text = Path.read_text
+
+            def _fail_sessions_read(p_self: Path, *args, **kwargs):
+                if p_self == st_a._sessions_file:
+                    raise PermissionError("locked")
+                return orig_read_text(p_self, *args, **kwargs)
+
+            with mock.patch.object(Path, "read_text", _fail_sessions_read):
+                StudioStorage(REPO_ROOT, load_presets(REPO_ROOT), data_dir=sd_dir)
+            self.assertEqual(st_a._sessions_file.read_text(encoding="utf-8"), sentinel)
+
+        # --- M14: captioner redbar small-canvas non-overflow & supports_cjk ---
+        small_src = self.data_dir / "small_180.png"
+        Image.new("RGB", (180, 180), (50, 90, 140)).save(small_src, "PNG")
+        small_out = self.data_dir / "small_180_cap.png"
+        captioner.render_captioned_image(small_src, small_out, "redbar", "小画布超长多行配字测试不要溢出红底圆角框外边")
+        with Image.open(small_out) as im_sm:
+            self.assertEqual(im_sm.size, (180, 180))
+        self.assertEqual(captioner._safe_text_for_font("测试ABC", supports_cjk=False), "??ABC")
+        self.assertEqual(captioner._safe_text_for_font("测试ABC", supports_cjk=True), "测试ABC")
+        self.assertFalse(captioner._font_supports_cjk(ImageFont.load_default()))
+
+        # --- M13: LocalQwenBackend preserves full user style_mode="ref" image vs swatch-cropping built-in board ---
+        user_ref = self.data_dir / "user_ref_tall.png"
+        Image.new("RGB", (720, 960), (200, 120, 60)).save(user_ref, "PNG")
+        lb = LocalQwenBackend({}, self.data_dir / "tmp", presets=self.server.presets)
+        fake_ok_qil = self.data_dir / "ok_qil.py"
+        fake_ok_qil.write_text(
+            "import sys; from PIL import Image; Image.new('RGB', (64, 64), (1, 2, 3)).save(sys.argv[sys.argv.index('--out')+1])",
+            encoding="utf-8",
+        )
+        t_ref = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="在竹林石桌旁喝茶",
+                style_mode="ref",
+                style_ref_path=user_ref,
+                ratio="3:4",
+            ),
+            self.server.presets,
+        )[0]
+        t_world = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="在竹林石桌旁喝茶",
+                style_mode="world",
+                style_id="impressionist_oil",
+                ratio="3:4",
+            ),
+            self.server.presets,
+        )[0]
+
+        with (
+            mock.patch.object(lb, "_require_qil", return_value=Path(sys.executable)),
+            mock.patch("app.backends._prepare_style_texture_swatch", wraps=__import__("app.backends", fromlist=["_prepare_style_texture_swatch"])._prepare_style_texture_swatch) as m_swatch,
+            mock.patch.object(lb, "_run_qil_command", return_value=(64, 64)),
+        ):
+            lb.generate_image(t_ref, self.data_dir / "tmp" / "m13_ref.png")
+            m_swatch.assert_not_called()
+            lb.generate_image(t_world, self.data_dir / "tmp" / "m13_world.png")
+            m_swatch.assert_called_once()
 
 
 if __name__ == "__main__":

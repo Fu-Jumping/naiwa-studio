@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import tempfile
 import threading
 import unittest
@@ -47,15 +48,21 @@ class TestWebE2E(unittest.TestCase):
             page.goto(self.url, wait_until="networkidle")
             page.wait_for_timeout(300)
 
-            # 1. Verify Asset Library (8 chars + 12 styles + category filters)
+            # 1. Verify Asset Library (8 chars + 18 styles + category filters)
+            styles_cfg = json.loads((REPO_ROOT / "presets" / "styles.json").read_text(encoding="utf-8"))["styles"]
+            expected_styles_count = len(styles_cfg)
+            expected_painting_count = sum(1 for s in styles_cfg if s.get("category") == "painting")
+            self.assertEqual(expected_styles_count, 18)
+            self.assertEqual(expected_painting_count, 4)
+
             page.locator(".sidebar-nav [data-view='assets']").click()
             page.wait_for_timeout(200)
             self.assertEqual(page.locator("#characters-grid .char-card").count(), 8)
             page.locator("#assets-tab-seg [data-asset-tab='styles']").click()
             page.wait_for_timeout(200)
-            self.assertEqual(page.locator("#worlds-grid .world-card").count(), 12)
+            self.assertEqual(page.locator("#worlds-grid .world-card").count(), expected_styles_count)
             page.locator("#style-cat-bar [data-style-cat='painting']").click()
-            self.assertEqual(page.locator("#worlds-grid .world-card").count(), 2)
+            self.assertEqual(page.locator("#worlds-grid .world-card").count(), expected_painting_count)
             page.locator("#style-cat-bar [data-style-cat='all']").click()
 
             # 2. Switch to Studio Workbench, verify Generate button has no icon, style-scoped scenes & independent actions!
@@ -139,12 +146,36 @@ class TestWebE2E(unittest.TestCase):
 
             # 5. Works detail prev/next navigation + nested dialog top-layer toast parenting
             page.locator("#works-grid .work-card-media").first.click()
-            page.wait_for_timeout(180)
-            self.assertTrue(page.locator("#work-detail-dialog").evaluate("el => el.open"))
+            page.wait_for_function("() => document.querySelector('#work-detail-dialog')?.open === true", timeout=5000)
             first_title = page.locator("#work-detail-title").inner_text()
-            page.locator("#work-next-btn").click()
-            page.wait_for_timeout(150)
+            first_img_src = page.locator("#work-detail-img").get_attribute("src") or ""
             self.assertNotEqual(first_title, "")
+            page.locator("#work-next-btn").click()
+            page.wait_for_function(
+                """([prevTitle, prevSrc]) => {
+                  const t = document.querySelector('#work-detail-title')?.textContent || '';
+                  const s = document.querySelector('#work-detail-img')?.getAttribute('src') || '';
+                  return t !== prevTitle || s !== prevSrc;
+                }""",
+                arg=[first_title, first_img_src],
+                timeout=5000,
+            )
+            next_title = page.locator("#work-detail-title").inner_text()
+            next_img_src = page.locator("#work-detail-img").get_attribute("src") or ""
+            self.assertTrue(
+                next_title != first_title or next_img_src != first_img_src,
+                "Expected #work-next-btn to advance to a different work item",
+            )
+            page.locator("#work-prev-btn").click()
+            page.wait_for_function(
+                """([prevTitle, prevSrc]) => {
+                  const t = document.querySelector('#work-detail-title')?.textContent || '';
+                  const s = document.querySelector('#work-detail-img')?.getAttribute('src') || '';
+                  return t === prevTitle && s === prevSrc;
+                }""",
+                arg=[first_title, first_img_src],
+                timeout=5000,
+            )
             # Open nested Post-Caption dialog on top of Work Detail -> toast host MUST be post-caption-dialog!
             page.locator("#work-detail-caption-btn").click()
             page.wait_for_timeout(180)
@@ -202,13 +233,27 @@ class TestWebE2E(unittest.TestCase):
             page.locator(".settings-nav [data-settings-tab='engine']").click()
             page.wait_for_timeout(120)
             # Test local engine detection button runs cleanly without errors
-            page.locator("#test-engine-btn").click()
-            page.wait_for_timeout(350)
+            with page.expect_response("**/api/setup/test-engine", timeout=10000):
+                page.locator("#test-engine-btn").click()
+            page.wait_for_function(
+                """() => {
+                  const btn = document.querySelector('#test-engine-btn');
+                  const badge = document.querySelector('#setting-local-badge');
+                  return btn && !btn.disabled && badge && badge.textContent.trim().length > 0;
+                }""",
+                timeout=10000,
+            )
             # Test cloud connectivity button with empty key shows clear validation result cleanly
             page.locator("#cloud-url-input").fill("https://api.openai.com/v1")
             page.locator("#cloud-key-input").fill("")
             page.locator("#test-cloud-btn").click()
-            page.wait_for_timeout(250)
+            page.wait_for_function(
+                """() => {
+                  const box = document.querySelector('#cloud-test-result');
+                  return box && !box.hidden && box.classList.contains('err') && box.textContent.includes('API Key');
+                }""",
+                timeout=5000,
+            )
             self.assertFalse(page.locator("#cloud-test-result").is_hidden())
             self.assertIn("API Key", page.locator("#cloud-test-result").inner_text())
 
@@ -264,18 +309,32 @@ class TestWebE2E(unittest.TestCase):
 
             # 9. Post-caption burn-in and clear back to none
             page.locator("#open-post-caption-btn").click()
-            page.wait_for_timeout(180)
+            page.wait_for_function("() => document.querySelector('#post-caption-dialog')?.open === true", timeout=5000)
             page.locator("#post-caption-style-row [data-post-cap='redbar']").click()
             page.locator("#post-caption-input").fill("打工人永不认输")
             page.locator("#apply-post-caption-btn").click()
-            page.wait_for_timeout(350)
+            page.wait_for_function(
+                """() => {
+                  const dlg = document.querySelector('#post-caption-dialog');
+                  const src = document.querySelector('#stage-image')?.getAttribute('src') || '';
+                  return dlg && !dlg.open && src.includes('data/captioned/');
+                }""",
+                timeout=10000,
+            )
             self.assertIn("data/captioned/", page.locator("#stage-image").get_attribute("src") or "")
 
             page.locator("#open-post-caption-btn").click()
-            page.wait_for_timeout(180)
+            page.wait_for_function("() => document.querySelector('#post-caption-dialog')?.open === true", timeout=5000)
             page.locator("#post-caption-style-row [data-post-cap='none']").click()
             page.locator("#apply-post-caption-btn").click()
-            page.wait_for_timeout(300)
+            page.wait_for_function(
+                """() => {
+                  const dlg = document.querySelector('#post-caption-dialog');
+                  const src = document.querySelector('#stage-image')?.getAttribute('src') || '';
+                  return dlg && !dlg.open && !src.includes('data/captioned/');
+                }""",
+                timeout=10000,
+            )
             self.assertNotIn("data/captioned/", page.locator("#stage-image").get_attribute("src") or "")
 
             # 10. Single-image empty stage preserves full progress frame size (NEVER collapses to 2x2!)

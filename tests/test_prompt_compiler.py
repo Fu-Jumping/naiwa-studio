@@ -1,10 +1,18 @@
 from __future__ import annotations
 
+import json
+import shutil
+import tempfile
 import unittest
 from pathlib import Path
 
 from app.presets_loader import load_presets
-from app.prompt_compiler import CompileRequest, compile_generation_tasks, enhance_scene_prompt
+from app.prompt_compiler import (
+    LIGHTING_BOARD_DROP_STYLES,
+    CompileRequest,
+    compile_generation_tasks,
+    enhance_scene_prompt,
+)
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -552,6 +560,290 @@ class TestPromptCompiler(unittest.TestCase):
             self.presets,
         )[0]
         self.assertIn("绝对无任何文字、字母、印章或水印", t_notext.instruction)
+
+    def test_six_new_styles_lighting_flatness_and_no_text_clauses(self) -> None:
+        # 1. luminous_watercolor & clay_stopmotion are DAY_STYLES -> night prompt yields lighting while keeping art board
+        for sid in ("luminous_watercolor", "clay_stopmotion"):
+            t_night = compile_generation_tasks(
+                CompileRequest(
+                    char_ids=["naiwa"],
+                    scene_text="深夜在河边木桥上看月亮",
+                    style_mode="world",
+                    style_id=sid,
+                    ratio="3:4",
+                ),
+                self.presets,
+            )[0]
+            self.assertEqual(t_night.reference_strategy, "blank_canvas_first")
+            self.assertTrue(t_night.style_ref_is_board)
+            self.assertTrue(any(c["type"] == "lighting_yielded" for c in t_night.conflicts_resolved))
+            self.assertEqual(t_night.canvas_color, (24, 28, 36))
+
+        # 2. baroque_chiaroscuro yields dramatic dark lighting on daytime prompts WITHOUT mentioning "霓虹"
+        t_baroque_day = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="大晴天午后在阳光草地上吃草莓蛋糕",
+                style_mode="world",
+                style_id="baroque_chiaroscuro",
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertEqual(t_baroque_day.reference_strategy, "blank_canvas_first")
+        self.assertTrue(t_baroque_day.style_ref_is_board)
+        self.assertTrue(any(c["type"] == "lighting_yielded" for c in t_baroque_day.conflicts_resolved))
+        self.assertIn("暗调戏剧聚光", t_baroque_day.instruction)
+        self.assertNotIn("霓虹", t_baroque_day.instruction)
+
+        # 3. cyanotype_blueprint, art_nouveau_litho, pixel_16bit are lighting-neutral & flat-media
+        for sid in ("cyanotype_blueprint", "art_nouveau_litho", "pixel_16bit"):
+            for scene_txt in ("大晴天在花园散步", "深夜在海岸灯塔下看星空"):
+                t_neu = compile_generation_tasks(
+                    CompileRequest(
+                        char_ids=["xiaonaiwa"],
+                        scene_text=scene_txt,
+                        style_mode="world",
+                        style_id=sid,
+                        ratio="3:4",
+                    ),
+                    self.presets,
+                )[0]
+                self.assertEqual(t_neu.reference_strategy, "blank_canvas_first")
+                self.assertTrue(t_neu.style_ref_is_board)
+                self.assertFalse(any(c["type"] == "lighting_yielded" for c in t_neu.conflicts_resolved))
+
+        # Flat-media styles strip "绝对无..." clauses when explicit user text is requested
+        for sid in (
+            "luminous_watercolor",
+            "baroque_chiaroscuro",
+            "cyanotype_blueprint",
+            "art_nouveau_litho",
+            "clay_stopmotion",
+            "pixel_16bit",
+        ):
+            t_txt = compile_generation_tasks(
+                CompileRequest(
+                    char_ids=["naiwa"],
+                    scene_text="举着一块木牌，上面写着“今日摸鱼”四个大字",
+                    style_mode="world",
+                    style_id=sid,
+                    ratio="3:4",
+                ),
+                self.presets,
+            )[0]
+            self.assertNotIn("绝对无任何文字", t_txt.instruction, f"{sid} leaked no-text clause when text requested")
+            self.assertNotIn("绝对无界面血条", t_txt.instruction)
+            self.assertIn("清晰、笔画准确地呈现出画面中的指定文字内容", t_txt.instruction)
+
+    def test_six_new_orthogonal_actions_across_all_anatomies(self) -> None:
+        new_actions = [
+            ("facepalm_sigh", "捂住额头", "闭眼皱眉", "垂下耳朵"),
+            ("thumbs_up_wink", "竖起大拇指", "挺起光滑圆润身板", "轻扬尾巴"),
+            ("point_dramatic", "单手指向前方", "微微前倾", "抬起一只小前爪"),
+            ("magnifying_clue", "手里拿着一把复古圆框放大镜", "身旁立架稳稳架着", "身旁地面支架稳稳立着"),
+            ("propeller_cap_blank", "竹蜻蜓", "无手臂光滑圆润体态", "四足乖巧蹲坐"),
+            ("chef_hat_pan", "熟练颠锅", "身前灶台稳稳放着", "台面稳稳放着"),
+        ]
+        for action_id, biped_tok, armless_tok, quad_tok in new_actions:
+            t_bi = compile_generation_tasks(
+                CompileRequest(char_ids=["naiwa"], action_preset_id=action_id, style_id="pastel_mist"),
+                self.presets,
+            )[0]
+            self.assertIn(biped_tok, t_bi.instruction, f"{action_id} missing biped text")
+
+            t_arm = compile_generation_tasks(
+                CompileRequest(char_ids=["naidan"], action_preset_id=action_id, style_id="pastel_mist"),
+                self.presets,
+            )[0]
+            self.assertIn(armless_tok, t_arm.instruction, f"{action_id} missing armless text")
+            self.assertIn("绝对严禁长出任何手臂", t_arm.instruction)
+
+            t_quad = compile_generation_tasks(
+                CompileRequest(char_ids=["naigou"], action_preset_id=action_id, style_id="pastel_mist"),
+                self.presets,
+            )[0]
+            self.assertIn(quad_tok, t_quad.instruction, f"{action_id} missing quadruped text")
+            self.assertIn("四足", t_quad.instruction)
+
+    def test_h2_solid_bg_yields_on_official_environment_scenes(self) -> None:
+        # Official non-"free" environment scenes auto-yield solid_bg even if keyword matching varies
+        for scene_id, style_id in (
+            ("oil_garden", "impressionist_oil"),
+            ("ukiyoe_waves", "ukiyoe_woodblock"),
+            ("cyber_rain", "neon_rain_cyber"),
+            ("wc_greenhouse", "luminous_watercolor"),
+        ):
+            sc_text = next(sc["text"] for sc in self.presets.scenes if sc["id"] == scene_id)
+            t = compile_generation_tasks(
+                CompileRequest(
+                    char_ids=["naidan"],
+                    scene_preset_id=scene_id,
+                    scene_text=sc_text,
+                    style_mode="world",
+                    style_id=style_id,
+                    solid_bg=True,
+                    force_solid_bg=False,
+                    ratio="3:4",
+                ),
+                self.presets,
+            )[0]
+            self.assertNotEqual(t.reference_strategy, "solid_white_canvas", f"{scene_id} failed to yield solid_bg")
+            self.assertTrue(any(c["type"] == "solid_bg_yielded" for c in t.conflicts_resolved))
+
+        # Action-only on "free" scene with empty scene_text preserves solid_white_canvas
+        t_keep = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naidan"],
+                scene_preset_id="free",
+                scene_text="",
+                action_preset_id="thumbs_up_wink",
+                solid_bg=True,
+                ratio="1:1",
+            ),
+            self.presets,
+        )[0]
+        self.assertEqual(t_keep.reference_strategy, "solid_white_canvas")
+
+    def test_h3_mixed_anatomy_group_free_text_adaptation(self) -> None:
+        # 1. Armless + Quadruped mixed group rewrites positive hand verbs via NON_BIPED_MIXED_HAND_VERB_RULES
+        t_non_biped = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naidan", "naigou"],
+                gen_mode="group",
+                scene_text="在草地上双手举着奖杯开心合影",
+                style_id="pastel_mist",
+            ),
+            self.presets,
+        )[0]
+        self.assertNotIn("双手举着", t_non_biped.instruction)
+        self.assertIn("身旁紧挨着稳稳摆放着", t_non_biped.instruction)
+        self.assertTrue(any(c["type"] == "anatomy_action_adapted" for c in t_non_biped.conflicts_resolved))
+
+        # 2. Biped + Armless mixed group keeps bipeds' hand action while adding scoped grounding clause for armless
+        t_mixed = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa", "naidan"],
+                gen_mode="group",
+                scene_text="一起举着小彩旗在草地上欢呼",
+                style_id="pastel_mist",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("大奶蛙可正常做出手部动作", t_mixed.instruction)
+        self.assertIn("奶蛋严格保持无手臂原貌", t_mixed.instruction)
+        self.assertIn("绝不长出多余手臂或让道具悬空", t_mixed.instruction)
+        self.assertTrue(any(c["type"] == "anatomy_action_adapted" for c in t_mixed.conflicts_resolved))
+
+    def test_m12_quadruped_hand_verb_rules_ordering_and_coverage(self) -> None:
+        # 1. Chopsticks matched BEFORE generic "举起" -> zero "摆放着筷子" leak
+        t_chopsticks = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naimao"],
+                scene_text="举起筷子大口吃拉面",
+                style_id="ukiyoe_woodblock",
+            ),
+            self.presets,
+        )[0]
+        self.assertNotIn("举起筷子", t_chopsticks.instruction)
+        self.assertNotIn("摆放着筷子", t_chopsticks.instruction)
+        self.assertIn("四足乖巧趴在碗边低头", t_chopsticks.instruction)
+
+        # 2. Umbrella matched BEFORE generic hand verbs
+        t_umb = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naigou"],
+                scene_text="雨夜撑着透明雨伞在路灯下等车",
+                style_id="amber_noir_film",
+            ),
+            self.presets,
+        )[0]
+        self.assertNotIn("撑着透明雨伞", t_umb.instruction)
+        self.assertIn("头戴小雨帽且身旁地面稳稳斜靠着", t_umb.instruction)
+
+        # 3. Omitted-subject hand verb ("举着") + wave ("挥手") adapted cleanly
+        t_wave = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naigou"],
+                scene_text="举着小红旗热情挥手打招呼",
+                style_id="pastel_mist",
+            ),
+            self.presets,
+        )[0]
+        self.assertNotIn("举着小红旗", t_wave.instruction)
+        self.assertIn("四足乖巧待在旁边，身前稳稳摆放着", t_wave.instruction)
+        self.assertIn("四足乖巧坐好并轻抬小前爪互动", t_wave.instruction)
+
+    def test_m13_l20_style_ref_is_board_ccd_and_solid_default_fallback(self) -> None:
+        # M13: style_ref_is_board=True for world blank_canvas_first vs False for style_mode="ref"
+        t_world = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="坐在咖啡馆木桌旁发呆",
+                style_mode="world",
+                style_id="impressionist_oil",
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertEqual(t_world.reference_strategy, "blank_canvas_first")
+        self.assertTrue(t_world.style_ref_is_board)
+
+        ref_board = REPO_ROOT / "assets" / "styles" / "shuimo_ink.jpg"
+        t_user_ref = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="坐在咖啡馆木桌旁发呆",
+                style_mode="ref",
+                style_ref_path=ref_board,
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertEqual(t_user_ref.reference_strategy, "blank_canvas_first")
+        self.assertFalse(t_user_ref.style_ref_is_board)
+
+        # L20: retro_ccd_flash removed from LIGHTING_BOARD_DROP_STYLES & solid_bg handles style_id=None fallback
+        self.assertNotIn("retro_ccd_flash", LIGHTING_BOARD_DROP_STYLES)
+        t_solid_default = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                solid_bg=True,
+                style_mode="world",
+                style_id=None,
+                ratio="1:1",
+            ),
+            self.presets,
+        )[0]
+        self.assertEqual(t_solid_default.reference_strategy, "solid_white_canvas")
+
+    def test_l21_presets_loader_cross_reference_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            shutil.copytree(REPO_ROOT / "presets", tmp_root / "presets")
+
+            # Valid copy loads cleanly
+            bundle = load_presets(tmp_root)
+            self.assertEqual(len(bundle.styles), 18)
+
+            def _mutate_json(fname: str, mutator) -> None:
+                p = tmp_root / "presets" / fname
+                orig = p.read_text(encoding="utf-8")
+                try:
+                    data = json.loads(orig)
+                    mutator(data)
+                    p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                    with self.assertRaises(ValueError, msg=f"Expected ValueError for mutated {fname}"):
+                        load_presets(tmp_root)
+                finally:
+                    p.write_text(orig, encoding="utf-8")
+
+            _mutate_json("styles.json", lambda d: d["styles"][0]["slots"].__setitem__("texture", "   "))
+            _mutate_json("scenes.json", lambda d: d["scenes"][0].__setitem__("id", "not_free"))
+            _mutate_json("scenes.json", lambda d: d["scenes"][1].__setitem__("style_id", "unknown_style"))
+            _mutate_json("actions.json", lambda d: d["actions"][0].__setitem__("id", "not_none"))
+            _mutate_json("variants.json", lambda d: d["variants"][0].__setitem__("default_style", "unknown_style"))
+            _mutate_json("params.json", lambda d: d["defaults"].__setitem__("scene_id", "unknown_scene"))
 
 
 if __name__ == "__main__":

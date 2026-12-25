@@ -85,6 +85,8 @@ class TestSetupConfiguration(unittest.TestCase):
     def test_qil_path_normalization_and_precise_error_messages(self) -> None:
         fake_qil = Path(self._tmp.name) / "qil.exe"
         fake_qil.write_bytes(b"MZ")
+        if os.name != "nt":
+            fake_qil.chmod(0o755)
         fake_other = Path(self._tmp.name) / "notepad.exe"
         fake_other.write_bytes(b"MZ")
 
@@ -155,6 +157,8 @@ class TestSetupConfiguration(unittest.TestCase):
         # Same GPU when qil.exe exists BUT weights are missing -> qil_found=True, local_ready=False, recommended="demo"
         fake_qil = Path(self._tmp.name) / "qil.exe"
         fake_qil.write_bytes(b"MZ")
+        if os.name != "nt":
+            fake_qil.chmod(0o755)
         partial_doc = {
             "checked": True, "ready": False, "profile": "compact", "models_dir": "",
             "runtime_dir": "", "installed_count": 2, "total_count": 7,
@@ -273,6 +277,8 @@ class TestSetupConfiguration(unittest.TestCase):
         # Quoted valid qil.exe accepted cleanly by both PUT /api/settings and POST /api/setup/test-engine
         fake_qil = Path(self._tmp.name) / "qil.exe"
         fake_qil.write_bytes(b"MZ")
+        if os.name != "nt":
+            fake_qil.chmod(0o755)
         res_put = requests.put(
             f"{self.base}/api/settings",
             json={"local_qil_path": f'"{fake_qil}"'},
@@ -293,19 +299,110 @@ class TestSetupConfiguration(unittest.TestCase):
         if (REPO_ROOT / ".env").is_file():
             import start as launcher
 
-            launcher.load_dotenv(REPO_ROOT / ".env")
-            real_qil = os.environ.get("NAIWA_QIL_PATH", "").strip()
-            if real_qil and Path(real_qil).is_file():
-                real_res = requests.post(
-                    f"{self.base}/api/setup/test-engine",
-                    json={"local_qil_path": real_qil},
-                    timeout=10,
-                )
-                self.assertEqual(real_res.status_code, 200)
-                rd = real_res.json()
-                self.assertTrue(rd["qil_found"])
-                self.assertIsNotNone(rd["qil_doctor"])
-                self.assertTrue(rd["qil_doctor"]["checked"])
+            with mock.patch.dict(os.environ, {}, clear=False):
+                launcher.load_dotenv(REPO_ROOT / ".env")
+                real_qil = os.environ.get("NAIWA_QIL_PATH", "").strip()
+                if real_qil and Path(real_qil).is_file():
+                    real_res = requests.post(
+                        f"{self.base}/api/setup/test-engine",
+                        json={"local_qil_path": real_qil},
+                        timeout=10,
+                    )
+                    self.assertEqual(real_res.status_code, 200)
+                    rd = real_res.json()
+                    self.assertTrue(rd["qil_found"])
+                    self.assertIsNotNone(rd["qil_doctor"])
+                    self.assertTrue(rd["qil_doctor"]["checked"])
+
+    def test_m11_l18_l19_drive_probe_symlink_utf8_stream_and_doctor_fallback(self) -> None:
+        import subprocess
+        import sys
+        import time
+
+        # --- M11: _win_drive_type checked BEFORE Path.exists() for remote drives ---
+        probed_exists: list[str] = []
+        orig_exists = Path.exists
+
+        def _track_exists(p_self: Path) -> bool:
+            probed_exists.append(str(p_self))
+            if str(p_self) == "Z:\\":
+                raise AssertionError("Path.exists() called on DRIVE_REMOTE drive before _win_drive_type check!")
+            return False
+
+        def _fake_drive_type(root: str) -> int:
+            return setup_manager.DRIVE_REMOTE if root == "Z:\\" else setup_manager.DRIVE_FIXED
+
+        with (
+            mock.patch.object(setup_manager.platform, "system", return_value="Windows"),
+            mock.patch.object(setup_manager, "_win_drive_type", side_effect=_fake_drive_type),
+            mock.patch.object(setup_manager, "is_safe_qil_path", return_value=False),
+            mock.patch.object(setup_manager.shutil, "which", return_value=None),
+            mock.patch.object(setup_manager.shutil, "disk_usage", side_effect=OSError("no disk")),
+            mock.patch.object(Path, "exists", _track_exists),
+        ):
+            setup_manager.find_qil_executable(None, app_dir=Path(self._tmp.name))
+            setup_manager._detect_disk_recommendation(REPO_ROOT)
+        self.assertNotIn("Z:\\", probed_exists)
+        _ = orig_exists  # keep reference clarity
+
+        # --- M11: _is_safe_models_dir blocks UNC, DRIVE_REMOTE, and symlink ancestors ---
+        self.assertFalse(setup_manager._is_safe_models_dir(r"\\evil-server\share\models"))
+        real_sub = Path(self._tmp.name) / "real_models"
+        real_sub.mkdir()
+        link_sub = Path(self._tmp.name) / "link_models"
+        with mock.patch.object(setup_manager, "_win_drive_type", return_value=setup_manager.DRIVE_REMOTE):
+            if real_sub.drive:
+                self.assertFalse(setup_manager._is_safe_models_dir(str(real_sub)))
+        # Symlink ancestor blocked (use real symlink if OS permits, else mock Path.is_symlink)
+        try:
+            link_sub.symlink_to(real_sub, target_is_directory=True)
+            self.assertFalse(setup_manager._is_safe_models_dir(str(link_sub / "sub")))
+        except OSError:
+            with mock.patch.object(Path, "is_symlink", return_value=True):
+                self.assertFalse(setup_manager._is_safe_models_dir(str(real_sub / "sub")))
+
+        # --- L19: inspect_qil_doctor fallback schema includes driver_ok, download_text, problems ---
+        for exc in (OSError("spawn failed"), subprocess.TimeoutExpired(cmd="qil", timeout=5)):
+            with mock.patch.object(setup_manager.subprocess, "run", side_effect=exc):
+                fb = setup_manager.inspect_qil_doctor(Path(self._tmp.name) / "qil.exe")
+            self.assertFalse(fb["checked"])
+            self.assertFalse(fb["ready"])
+            self.assertTrue(fb["driver_ok"])
+            self.assertEqual(fb["download_text"], "")
+            self.assertEqual(fb["problems"], [])
+
+        # --- L18: LocalSetupRunner decodes split multi-byte UTF-8 CJK characters without U+FFFD ---
+        split_script = Path(self._tmp.name) / "split_utf8_qil.py"
+        split_script.write_text(
+            "import os, sys, time\n"
+            "payload = '✓ model:中文权重测试\\n'.encode('utf-8')\n"
+            "# Cut right inside the 3-byte UTF-8 sequence of '中'\n"
+            "cut = payload.index('中'.encode('utf-8')) + 1\n"
+            "fd = sys.stdout.fileno()\n"
+            "os.write(fd, payload[:cut])\n"
+            "time.sleep(0.06)\n"
+            "os.write(fd, payload[cut:])\n",
+            encoding="utf-8",
+        )
+        orig_popen = subprocess.Popen
+
+        def _redirect_popen(cmd, **kwargs):
+            return orig_popen([sys.executable, str(split_script)], **kwargs)
+
+        runner = setup_manager.LocalSetupRunner()
+        models_dst = Path(self._tmp.name) / "models_l18"
+        with mock.patch.object(setup_manager.subprocess, "Popen", side_effect=_redirect_popen):
+            runner.start(Path(self._tmp.name) / "qil.exe", models_dir=str(models_dst))
+            deadline = time.time() + 5.0
+            while time.time() < deadline:
+                st = runner.get_status()
+                if st["status"] in ("completed", "failed", "cancelled"):
+                    break
+                time.sleep(0.05)
+        final_st = runner.get_status()
+        self.assertEqual(final_st["status"], "completed")
+        self.assertIn("中文权重测试", final_st["lastLine"])
+        self.assertNotIn("\ufffd", final_st["lastLine"])
 
 
 if __name__ == "__main__":
