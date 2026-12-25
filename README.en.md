@@ -17,7 +17,7 @@ Reference-locked character identity · Blank-Canvas-First free scene composition
 
 ### Desktop-Style Local Studio (Dark/Light Modes & Chat/Workbench Dual Layouts)
 
-> Double-click [`启动NaiwaStudio.bat`](启动NaiwaStudio.bat) on Windows or run `python start.py` to launch locally. Switch seamlessly between the streamlined Chat layout and the full Workbench sidebar, stream 1 / 2 / 4 variations per run, generate multi-character sets or co-starring group shots, burn clean Chinese captions offline, and export ZIP packs.
+> Double-click [`启动NaiwaStudio.bat`](启动NaiwaStudio.bat) on Windows (launches as a native frameless desktop window when `pywebview` is installed, or falls back to your browser), or run `python desktop.py` / `python start.py`. Switch seamlessly between the streamlined Chat layout and the full Workbench sidebar, stream 1 / 2 / 4 variations per run, generate multi-character sets or co-starring group shots, burn clean Chinese captions offline, and export ZIP packs.
 
 | Chat Layout · Dark Mode (Streamlined Composer + Vertical Version Rail) | Workbench Layout · Light Mode (Side Inspector + 4-Up Comparison Grid) |
 | :---: | :---: |
@@ -54,21 +54,33 @@ Reference-locked character identity · Blank-Canvas-First free scene composition
 
 ---
 
-## 🚀 Quickstart
+## 🚀 Quickstart (Desktop Window, Standalone `.exe`, or Browser)
 
-### 1. Install Minimal Dependencies (Python 3.12+)
+### Option 1: Native Frameless Desktop Window (Recommended on Windows)
+
+Uses lightweight `pywebview` (reusing the built-in Windows Edge WebView2 runtime) with real minimize/maximize/close buttons, titlebar dragging, double-click maximize, and automatic clean backend shutdown on window close:
+
+```bash
+pip install -r requirements-desktop.txt
+python desktop.py
+```
+
+### Option 2: Build Standalone Windows `.exe` & Portable ZIP (No Python Required)
+
+```bash
+python build_desktop.py
+```
+
+This generates `dist/NaiwaStudio/NaiwaStudio.exe` and `dist/NaiwaStudio-Windows-Portable.zip` (git-ignored). In `.exe` mode, user creations and settings persist safely in `%LOCALAPPDATA%\NaiwaStudio\studio_data` across upgrades (or place an empty `portable.flag` next to `NaiwaStudio.exe` to keep `studio_data/` beside the executable).
+
+### Option 3: Minimal Browser Mode (Cross-Platform, 2 Dependencies Only)
 
 ```bash
 pip install -r requirements.txt
-```
-
-### 2. Launch Naiwa Studio
-
-```bash
 python start.py
 ```
 
-Or simply double-click `启动NaiwaStudio.bat` on Windows. The browser opens automatically at `http://127.0.0.1:8765`, and clicking **「配置向导」** in the top-right bar inspects your local GPU and engine availability.
+Or double-click `启动NaiwaStudio.bat` on Windows (auto-selects desktop window if `pywebview` is installed; pass `--browser` to force browser mode).
 
 Useful flags:
 - Custom port: `python start.py --port 9000`

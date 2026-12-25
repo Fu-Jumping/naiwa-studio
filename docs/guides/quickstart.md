@@ -4,27 +4,42 @@
 
 ---
 
-## 一、首次安装与启动（两种方式任选）
+## 一、首次安装与启动（桌面独立窗口 / 独立 EXE / 浏览器任选）
 
-### 准备环境（仅首次需要）
+### 方式 A：直接使用独立桌面窗口（推荐 Windows 用户）
 
 1. 确认电脑已安装 **Python 3.12+**（在终端运行 `python --version` 查看）。
-2. 在项目根目录执行一次依赖安装（仅安装 `Pillow` 和 `requests` 两个基础组件，几秒即可完成）：
+2. 在项目根目录安装桌面版依赖（`Pillow`、`requests`、`pywebview` 与 `PyInstaller`）：
+   ```bash
+   pip install -r requirements-desktop.txt
+   ```
+3. 直接双击根目录 **`启动NaiwaStudio.bat`**（或在终端运行 `python desktop.py`），即可打开原生无边框独立软件窗口：
+   - 标题栏空白处支持鼠标按住拖动窗口、双击放大或还原；
+   - 右上角最小化、最大化/还原、关闭按钮均为真窗口操作，关闭窗口时会自动退出后台服务；
+   - 在 **「设置 → 存储与向导」** 中点击数据目录标签可直接打开作品保存文件夹。
+
+### 方式 B：一键打包成免装 Python 的独立 `.exe` 桌面程序
+
+在根目录运行打包脚本：
+
+```bash
+python build_desktop.py
+```
+
+打包完成后会产出：
+- `dist/NaiwaStudio/NaiwaStudio.exe`：直接双击即可运行独立窗口，免装 Python。
+- `dist/NaiwaStudio-Windows-Portable.zip`：绿色压缩包，发给他人解压即可使用。
+- 打包版默认把作品与设置存放在 `%LOCALAPPDATA%\NaiwaStudio\studio_data`，以后替换新版 `.exe` 不会丢失作品；如需把作品存在程序同级文件夹（U 盘便携模式），在 `NaiwaStudio.exe` 旁边新建一个名为 `portable.flag` 的空文件即可。
+
+### 方式 C：极简浏览器网页模式（Windows / macOS / Linux 通用）
+
+1. 仅安装 2 个基础依赖：
    ```bash
    pip install -r requirements.txt
    ```
+2. 在终端运行 `python start.py`（或 Windows 下运行 `启动NaiwaStudio.bat --browser`）。终端显示 `Naiwa Studio ready at http://127.0.0.1:8765` 后，系统默认浏览器会自动弹出界面。
 
-### 启动 Naiwa Studio
-
-- **Windows 最省事方法**：直接双击项目根目录里的 **`启动NaiwaStudio.bat`**。
-- **命令行方法**（Windows / macOS / Linux 通用）：
-  ```bash
-  python start.py
-  ```
-
-终端显示 `Naiwa Studio ready at http://127.0.0.1:8765` 后，系统默认浏览器会自动弹出 Naiwa Studio 界面。
-
-> 如果 `8765` 端口被其他软件占用，可运行 `python start.py --port 9000` 换一个端口。
+> 如果 `8765` 端口被其他软件占用，可运行 `python start.py --port 9000` 换一个端口；桌面窗口版默认优先使用 `18765` 端口，若被占用会自动切换到空闲端口，不会报错。
 
 ---
 

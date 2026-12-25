@@ -17,7 +17,7 @@
 
 ### 桌面级本地创作台实拍（支持深色 / 浅色与对话 / 工作台双布局）
 
-> 双击根目录 [`启动NaiwaStudio.bat`](启动NaiwaStudio.bat) 或运行 `python start.py` 即可在浏览器中启动完整工作台。支持对话式极简布局与侧边参数工作台一键切换、单次多张（1 / 2 / 4 张）流式出图、角色套图、多人同框、后期配字与 ZIP 批量打包导出。
+> 双击根目录 [`启动NaiwaStudio.bat`](启动NaiwaStudio.bat) 即可启动（已安装桌面组件时自动弹出无边框独立软件窗口，未安装时自动在浏览器中打开），或运行 `python desktop.py` / `python start.py`。支持对话式极简布局与侧边参数工作台一键切换、单次多张（1 / 2 / 4 张）流式出图、角色套图、多人同框、后期配字与 ZIP 批量打包导出。
 
 | 对话布局 · 深色模式（极简创作台 + 左侧竖排版本条） | 工作台布局 · 浅色模式（侧边参数面板 + 4 张候选对比网格） |
 | :---: | :---: |
@@ -80,31 +80,48 @@
 
 ---
 
-## 🚀 快速开始（1 分钟跑起来）
+## 🚀 快速开始（独立桌面窗口 / 浏览器 / 打包 EXE）
 
-### 方式一：Windows 一键启动（推荐新手）
+### 方式一：原生独立桌面窗口运行（推荐 Windows 用户）
 
-1. 确认本机已安装 **Python 3.12+**。
-2. 在项目根目录执行一次依赖安装（仅 `Pillow` 和 `requests` 两个轻量包）：
-   ```bash
-   pip install -r requirements.txt
-   ```
-3. 直接双击根目录的 **`启动NaiwaStudio.bat`**（或在终端运行 `python start.py`），浏览器会自动打开 `http://127.0.0.1:8765`。点击右上角 **「配置向导」** 即可进行硬件环境体检，一键选择本地模型、云端接口或演示模式。
-
-### 方式二：命令行自定义启动
+基于轻量桌面外壳 `pywebview`（直接复用 Windows 自带 Edge WebView2 内核），拥有完整的无边框圆角标题栏、拖拽移动、双击放大与右上角真窗口控制按钮，关闭窗口自动回收后台服务：
 
 ```bash
-# 默认端口 8765 并自动打开浏览器
-python start.py
+# 1. 安装桌面版依赖（含 Pillow、requests、pywebview、PyInstaller）
+pip install -r requirements-desktop.txt
 
-# 指定端口（例如 9000）
-python start.py --port 9000
-
-# 仅启动服务不自动弹浏览器（适合脚本/后台运行）
-python start.py --no-browser --port 8765
+# 2. 启动独立桌面软件窗口（或直接双击根目录 启动NaiwaStudio.bat）
+python desktop.py
 ```
 
-更多详细图文步骤、首次引导配置与故障排查，请参阅 [零基础快速上手指南](docs/guides/quickstart.md)。
+### 方式二：打包成免装 Python 的 Windows 独立 `.exe` 程序
+
+```bash
+# 一键生成图标、构建免解压秒开的独立程序目录与绿色压缩包
+python build_desktop.py
+```
+
+构建完成后会在 `dist/` 目录生成（已被 `.gitignore` 忽略）：
+- `dist/NaiwaStudio/NaiwaStudio.exe`：直接双击打开独立软件窗口，无需安装 Python。
+- `dist/NaiwaStudio-Windows-Portable.zip`：可直接发给朋友解压即用的绿色便携包。
+- **作品持久化说明**：独立 `.exe` 默认将作品、收藏与设置保存在 `%LOCALAPPDATA%\NaiwaStudio\studio_data`（升级替换程序不丢图）；若希望以 U 盘绿色模式保存在程序旁边，在 `NaiwaStudio.exe` 同级新建一个空文件 `portable.flag` 即可。
+
+### 方式三：极简浏览器网页模式（跨平台 / 仅需 2 个轻量依赖）
+
+```bash
+# 仅安装核心依赖（Pillow, requests）
+pip install -r requirements.txt
+
+# 启动本地服务并自动打开默认浏览器（默认 8765 端口）
+python start.py
+
+# 常用参数：自定义端口 / 后台无浏览器启动 / Windows 脚本强制走浏览器模式
+python start.py --port 9000
+python start.py --no-browser --port 8765
+启动NaiwaStudio.bat --browser
+```
+
+更多详细步骤、首次引导配置与故障排查，请参阅 [零基础快速上手指南](docs/guides/quickstart.md)。
 
 ---
 
@@ -132,9 +149,12 @@ NAIWA_CLOUD_MODEL=gpt-image-1
 
 ```text
 nawa/
-├── start.py                     # 一键启动入口（含零依赖 .env 加载）
-├── 启动NaiwaStudio.bat          # Windows 双击启动脚本
-├── requirements.txt             # 极简依赖（Pillow, requests）
+├── desktop.py                   # 原生无边框桌面窗口入口（pywebview + 真窗口控制桥接）
+├── build_desktop.py             # Windows 独立 .exe 与绿色便携压缩包一键打包脚本
+├── start.py                     # 浏览器/后台服务启动入口（含零依赖 .env 加载）
+├── 启动NaiwaStudio.bat          # Windows 双击启动脚本（自动优先独立窗口，支持 --browser）
+├── requirements.txt             # 核心极简依赖（Pillow, requests）
+├── requirements-desktop.txt     # 桌面窗口与打包依赖（含 pywebview, PyInstaller）
 ├── .env.example                 # 引擎配置模板（不含任何敏感信息）
 ├── presets/                     # V2 四层预设配置（schema_version: 2.0）
 │   ├── variants.json            # 8 位标准角色与解剖护栏
@@ -142,6 +162,7 @@ nawa/
 │   ├── scenes.json              # 场景预设与原生嵌入标记
 │   └── params.json              # 8 档比例、1/2/4 数量、画质、配字与通道配置
 ├── app/                         # V2 后端与零构建桌面级前端
+│   ├── runtime_paths.py         # 源码 / 独立 EXE 路径与持久化数据目录分离器
 │   ├── server.py                # 本地 HTTP 服务与流式多图任务队列
 │   ├── prompt_compiler.py       # 五层自由编译器、防冲突四槽让位与空白画布路由
 │   ├── backends.py              # 本地千问（含 8 GB 显存加速）/ 云端多图 / 演示引擎
@@ -150,9 +171,9 @@ nawa/
 │   ├── storage.py               # 原子持久化存储、安全传图校验与 ZIP 打包
 │   ├── presets_loader.py        # 预设加载与索引器
 │   └── web/                     # 零编译原生 HTML/CSS/JS 与离线 Phosphor 图标库
-├── assets/                      # 受版本控制的 8 角色三视图、12 风格板、实拍样图与界面截图
+├── assets/                      # 受版本控制的 8 角色三视图、12 风格板、应用图标、实拍样图与界面截图
 ├── docs/                        # 中文架构设计、预设规范与快速上手指南
-├── tests/                       # 自动化校验（仓规边界、编译器、后端安全、浏览器全流程）
+├── tests/                       # 自动化校验（仓规边界、编译器、后端安全、桌面打包、浏览器全流程）
 ├── .agents/skills/nawa-collab/  # 项目协作规范 Skill
 ├── CONTRIBUTING.md
 ├── COMMIT_CONVENTION.md
