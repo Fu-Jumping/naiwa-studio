@@ -506,12 +506,13 @@ class StudioStorage:
             if "local_qil_path" in patch:
                 if not isinstance(patch["local_qil_path"], str):
                     raise ValueError("本地千问程序路径必须是字符串")
-                qpath = patch["local_qil_path"].strip()
-                if qpath:
-                    from app.setup_manager import is_safe_qil_path
+                from app.setup_manager import describe_qil_path_error, normalize_qil_path_input
 
-                    if not is_safe_qil_path(qpath):
-                        raise ValueError("本地千问程序路径必须是本机已存在的 qil 或 qil.exe（不支持网络路径或目录联接）")
+                qpath = normalize_qil_path_input(patch["local_qil_path"])
+                if qpath:
+                    err_msg = describe_qil_path_error(qpath)
+                    if err_msg:
+                        raise ValueError(err_msg)
                 cand["local_qil_path"] = qpath
 
             if "local_endpoint" in patch:

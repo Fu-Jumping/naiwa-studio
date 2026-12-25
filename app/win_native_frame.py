@@ -25,12 +25,17 @@ WS_SYSMENU = 0x00080000
 SWP_NOSIZE = 0x0001
 SWP_NOMOVE = 0x0002
 SWP_NOZORDER = 0x0004
+SWP_NOACTIVATE = 0x0010
 SWP_FRAMECHANGED = 0x0020
 
 WM_NCDESTROY = 0x0082
 WM_NCCALCSIZE = 0x0083
 WM_NCLBUTTONDOWN = 0x00A1
 WM_SYSCOMMAND = 0x0112
+WM_DPICHANGED = 0x02E0
+
+DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 = ctypes.c_void_p(-4)
+PROCESS_PER_MONITOR_DPI_AWARE = 2
 
 HTCAPTION = 2
 HTTOP = 12
@@ -93,6 +98,81 @@ class _POINT(ctypes.Structure):
 
 # Keep references to installed WndProc callbacks so GC never collects active delegates
 _ACTIVE_HOOKS: dict[int, dict[str, Any]] = {}
+
+
+def enable_per_monitor_dpi_awareness() -> str:
+    """Enable native Windows Per-Monitor V2 DPI awareness BEFORE any GUI / WinForms / WebView2 init.
+
+    Prevents Windows DWM bitmap-stretching blur when dragging the window across monitors with
+    different DPI scaling factors (e.g. 1080p @ 100%/125% <-> 2K/4K @ 125%/150%).
+    """
+    if os.name != "nt":
+        return "non_windows"
+
+    mode = "unknown"
+    try:
+        user32 = ctypes.windll.user32
+        user32.SetProcessDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.SetProcessDpiAwarenessContext.restype = wt.BOOL
+        if user32.SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2):
+            mode = "per_monitor_v2"
+    except Exception:
+        pass
+
+    if mode == "unknown":
+        try:
+            shcore = ctypes.windll.shcore
+            shcore.SetProcessDpiAwareness.argtypes = [ctypes.c_int]
+            shcore.SetProcessDpiAwareness.restype = ctypes.c_long
+            hr = shcore.SetProcessDpiAwareness(PROCESS_PER_MONITOR_DPI_AWARE)
+            if hr in (0, -2147024891):  # S_OK or E_ACCESSDENIED (already set via EXE manifest)
+                mode = "per_monitor"
+        except Exception:
+            try:
+                ctypes.windll.user32.SetProcessDPIAware()
+                mode = "system"
+            except Exception:
+                pass
+
+    # Query actual active context in case EXE manifest already locked PerMonitorV2 before main()
+    actual = query_process_dpi_awareness()
+    return actual if actual != "unknown" else mode
+
+
+def query_process_dpi_awareness() -> str:
+    """Return active Windows DPI awareness level for diagnostics and tests."""
+    if os.name != "nt":
+        return "non_windows"
+    try:
+        user32 = ctypes.windll.user32
+        user32.GetThreadDpiAwarenessContext.restype = ctypes.c_void_p
+        user32.AreDpiAwarenessContextsEqual.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        user32.AreDpiAwarenessContextsEqual.restype = wt.BOOL
+        user32.GetAwarenessFromDpiAwarenessContext.argtypes = [ctypes.c_void_p]
+        user32.GetAwarenessFromDpiAwarenessContext.restype = ctypes.c_int
+
+        ctx = user32.GetThreadDpiAwarenessContext()
+        if user32.AreDpiAwarenessContextsEqual(ctx, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2):
+            return "per_monitor_v2"
+        level = int(user32.GetAwarenessFromDpiAwarenessContext(ctx))
+        return {0: "unaware", 1: "system", 2: "per_monitor"}.get(level, "unknown")
+    except Exception:
+        return "unknown"
+
+
+def configure_dotnet_dpi_scaling() -> None:
+    """Ensure .NET Framework 4.8 WinForms scales controls cleanly on WM_DPICHANGED."""
+    if os.name != "nt":
+        return
+    try:
+        import clr  # type: ignore[import-untyped]
+
+        clr.AddReference("System")
+        import System  # type: ignore[import-not-found]
+
+        System.AppContext.SetSwitch("Switch.System.Windows.Forms.DoNotScaleControlOnDpiChange", False)
+    except Exception:
+        pass
 
 
 def _configure_win32_apis() -> tuple[Any, Any]:
@@ -180,7 +260,32 @@ def install_native_frameless_snap(pywebview_window: Any) -> bool:
         user32.SetWindowLongW(hwnd, GWL_STYLE, snap_style)
 
         wndproc_type = ctypes.WINFUNCTYPE(ctypes.c_ssize_t, wt.HWND, wt.UINT, ctypes.c_size_t, ctypes.c_ssize_t)
-        state: dict[str, Any] = {"orig": 0}
+        logical_min = getattr(pywebview_window, "min_size", (820, 620)) or (820, 620)
+        state: dict[str, Any] = {
+            "orig": 0,
+            "form": form,
+            "min_w": int(logical_min[0]),
+            "min_h": int(logical_min[1]),
+        }
+
+        def _sync_webview_dpi_layout(new_dpi: int) -> None:
+            """Rescale WinForms minimum size and refresh WebView2 client bounds after a monitor DPI switch."""
+            try:
+                from System.Drawing import Size  # type: ignore[import-not-found]
+
+                scale = max(0.5, float(new_dpi or 96) / 96.0)
+                form.MinimumSize = Size(int(state["min_w"] * scale), int(state["min_h"] * scale))
+            except Exception:
+                pass
+            try:
+                form.PerformLayout()
+                wv = getattr(form, "webview", None)
+                if wv is not None:
+                    wv.Bounds = form.ClientRectangle
+                    wv.PerformLayout()
+                    wv.Update()
+            except Exception:
+                pass
 
         def _wndproc(h: int, msg: int, wp: int, lp: int) -> int:
             if msg == WM_NCCALCSIZE and wp:
@@ -206,6 +311,26 @@ def install_native_frameless_snap(pywebview_window: Any) -> bool:
                     params.rgrc[0].right -= fx
                     params.rgrc[0].bottom -= fy
                     return 0
+            elif msg == WM_DPICHANGED:
+                new_dpi = int(wp & 0xFFFF) or 96
+                user32.CallWindowProcW(state["orig"], h, msg, wp, lp)
+                if user32.IsZoomed(h):
+                    user32.SetWindowPos(
+                        h, 0, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    )
+                elif lp:
+                    suggested = ctypes.cast(lp, ctypes.POINTER(_RECT)).contents
+                    w = max(320, int(suggested.right - suggested.left))
+                    ht = max(240, int(suggested.bottom - suggested.top))
+                    user32.SetWindowPos(
+                        h, 0,
+                        int(suggested.left), int(suggested.top),
+                        w, ht,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+                    )
+                _sync_webview_dpi_layout(new_dpi)
+                return 0
             elif msg == WM_NCDESTROY:
                 orig_proc = state["orig"]
                 if orig_proc:

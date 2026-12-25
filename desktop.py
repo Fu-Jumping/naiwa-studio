@@ -46,6 +46,7 @@ class DesktopWindowAPI:
         return {
             "desktop": True,
             "nativeSnap": os.name == "nt",
+            "dpiAwareness": win_native_frame.query_process_dpi_awareness(),
             "maximized": self._maximized,
             "dataDir": str(self._data_dir),
         }
@@ -101,6 +102,26 @@ class DesktopWindowAPI:
         except OSError:
             return False
 
+    def pick_qil_file(self) -> str:
+        """Open a native OS file picker so users can select qil.exe without typing Windows paths."""
+        if self._window is None:
+            return ""
+        try:
+            import webview
+
+            dialog_type = getattr(getattr(webview, "FileDialog", None), "OPEN", None)
+            if dialog_type is None:
+                dialog_type = getattr(webview, "OPEN_DIALOG", 10)
+            file_types = ("本地千问程序 (qil.exe)", "所有文件 (*.*)") if os.name == "nt" else ("qil 可执行文件 (*)",)
+            selected = self._window.create_file_dialog(dialog_type, allow_multiple=False, file_types=file_types)
+            if isinstance(selected, (list, tuple)) and selected:
+                return str(selected[0])
+            if isinstance(selected, str):
+                return selected
+        except Exception:
+            pass
+        return ""
+
 
 def _create_desktop_server(repo_root: Path, data_dir: Path, requested_port: int | None) -> NaiwaServer:
     """Bind on requested port, or try preferred desktop port and fall back cleanly to an ephemeral port."""
@@ -134,6 +155,10 @@ def main(argv: list[str] | None = None) -> int:
         print("端口号必须在 0 到 65535 之间。", file=sys.stderr, flush=True)
         return 2
 
+    # Enable true Per-Monitor V2 DPI awareness BEFORE importing pywebview / WinForms / WebView2
+    # so dragging across 1080p <-> 2K/4K monitors renders crisp native pixels instead of DWM blur!
+    win_native_frame.enable_per_monitor_dpi_awareness()
+
     try:
         import webview
     except ImportError:
@@ -143,6 +168,8 @@ def main(argv: list[str] | None = None) -> int:
             flush=True,
         )
         return 1
+
+    win_native_frame.configure_dotnet_dpi_scaling()
 
     repo_root = get_resource_root(Path(__file__))
     data_dir = get_default_data_dir(repo_root)
@@ -204,6 +231,7 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         try:
             server.jobs.cancel_all_pending()
+            server.setup_runner.cancel()
         except Exception:
             pass
         try:

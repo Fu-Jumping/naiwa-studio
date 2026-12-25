@@ -9,7 +9,7 @@ from unittest import mock
 
 from PIL import Image
 
-from app import runtime_paths
+from app import runtime_paths, win_native_frame
 import desktop
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -133,6 +133,23 @@ class TestDesktopPackaging(unittest.TestCase):
         with Image.open(ico_path) as im:
             self.assertEqual(im.format, "ICO")
             self.assertGreaterEqual(im.size[0], 128)
+
+    def test_windows_manifest_and_per_monitor_v2_dpi_awareness(self) -> None:
+        import xml.etree.ElementTree as ET
+
+        manifest = REPO_ROOT / "app" / "naiwa_desktop.manifest"
+        self.assertTrue(manifest.is_file(), "Missing Windows Per-Monitor V2 DPI manifest")
+        raw = manifest.read_text(encoding="utf-8")
+        # Must parse as valid XML and declare both legacy true/pm and Windows 10/11 PerMonitorV2
+        ET.fromstring(raw)
+        self.assertIn(">true/pm<", raw)
+        self.assertIn("PerMonitorV2", raw)
+        self.assertIn("longPathAware", raw)
+
+        if os.name == "nt":
+            mode = win_native_frame.enable_per_monitor_dpi_awareness()
+            self.assertIn(mode, ("per_monitor_v2", "per_monitor"))
+            self.assertEqual(win_native_frame.query_process_dpi_awareness(), mode)
 
 
 if __name__ == "__main__":

@@ -25,7 +25,14 @@ from app import APP_VERSION
 from app.backends import CloudRefBackend, DemoBackend, LocalQwenBackend
 from app.presets_loader import PresetBundle, load_presets
 from app.prompt_compiler import CompileRequest, compile_generation_tasks, enhance_scene_prompt
-from app.setup_manager import inspect_environment, is_safe_qil_path
+from app.setup_manager import (
+    LocalSetupRunner,
+    describe_qil_path_error,
+    find_qil_executable,
+    inspect_environment,
+    normalize_qil_path_input,
+    test_cloud_connection,
+)
 from app.storage import StudioStorage
 
 VALID_CHANNELS = {"local_qwen", "cloud_ref", "demo"}
@@ -559,6 +566,7 @@ class NaiwaServer(ThreadingHTTPServer):
         self.presets = load_presets(self.repo_root)
         self.storage = StudioStorage(self.repo_root, self.presets, data_dir=data_dir)
         self.gpu_lock = threading.Lock()
+        self.setup_runner = LocalSetupRunner()
         # Bind socket BEFORE spawning background worker thread so port-in-use OSError leaves zero orphan threads
         super().__init__(server_address, NaiwaRequestHandler)
         self.jobs = JobManager(self.presets, self.storage, gpu_lock=self.gpu_lock)
@@ -793,6 +801,10 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                     data_dir=self.server.storage.data_dir,
                 )
                 self._send_json(HTTPStatus.OK, env_info, head_only=head_only)
+                return
+
+            if path == "/api/setup/install-status":
+                self._send_json(HTTPStatus.OK, self.server.setup_runner.get_status(), head_only=head_only)
                 return
 
             if path == "/api/settings":
@@ -1051,12 +1063,13 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/setup/test-engine":
                 eff_settings = self.server.storage.get_internal_settings()
-                # Allow testing an unsaved local_qil_path (including empty string to test auto-detect!)
+                # Allow testing an unsaved local_qil_path (auto-strips Windows quotes; empty string tests auto-detect!)
                 if "local_qil_path" in body and isinstance(body.get("local_qil_path"), str):
-                    probe_qil = body["local_qil_path"].strip()
+                    probe_qil = normalize_qil_path_input(body["local_qil_path"])
                     if probe_qil:
-                        if not is_safe_qil_path(probe_qil):
-                            raise ValueError("输入的本地千问程序路径无效或不是本机 qil.exe")
+                        err_msg = describe_qil_path_error(probe_qil)
+                        if err_msg:
+                            raise ValueError(err_msg)
                         eff_settings["local_qil_path"] = probe_qil
                     else:
                         eff_settings["local_qil_path"] = ""
@@ -1066,6 +1079,70 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                     data_dir=self.server.storage.data_dir,
                 )
                 self._send_json(HTTPStatus.OK, env_info)
+                return
+
+            if path == "/api/setup/test-cloud":
+                internal = self.server.storage.get_internal_settings()
+                saved_base = str(internal.get("cloud_api_base") or "").strip().rstrip("/")
+                raw_base = body.get("cloud_api_base")
+                req_base = (str(raw_base).strip().rstrip("/") if isinstance(raw_base, str) else saved_base)
+                raw_model = body.get("cloud_model")
+                req_model = (str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() else str(internal.get("cloud_model") or "gpt-image-1"))
+                raw_key = body.get("cloud_api_key")
+                req_key = str(raw_key).strip() if isinstance(raw_key, str) else ""
+                if not req_key or "****" in req_key:
+                    # Only reuse stored API key when target Base URL matches saved Base URL (prevents key exfiltration!)
+                    if req_base == saved_base:
+                        req_key = str(internal.get("cloud_api_key") or "").strip()
+                    else:
+                        raise ValueError("接口地址已变更，请先输入新地址对应的 API Key 再测试连通")
+                res_cloud = test_cloud_connection(req_base, req_key, req_model)
+                self._send_json(HTTPStatus.OK, res_cloud)
+                return
+
+            if path == "/api/setup/install-local":
+                eff_settings = self.server.storage.get_internal_settings()
+                if "local_qil_path" in body and isinstance(body.get("local_qil_path"), str):
+                    probe_qil = normalize_qil_path_input(body["local_qil_path"])
+                    if probe_qil:
+                        err_msg = describe_qil_path_error(probe_qil)
+                        if err_msg:
+                            raise ValueError(err_msg)
+                        eff_settings["local_qil_path"] = probe_qil
+                qil = find_qil_executable(eff_settings.get("local_qil_path"))
+                if not qil:
+                    raise ValueError("尚未定位到本机 qil.exe，请先安装或指定 qil.exe 路径后再下载模型")
+                env_snap = inspect_environment(self.server.repo_root, eff_settings, data_dir=self.server.storage.data_dir)
+                # Accept either unified installDir (puts BOTH runtime & models on non-C drive!) or explicit modelsDir/runtimeDir
+                raw_install_dir = str(body.get("installDir") or "").strip()
+                if raw_install_dir:
+                    base_p = Path(normalize_qil_path_input(raw_install_dir))
+                    models_dir = str(base_p / "models")
+                    # Reuse existing runtime dir if ComfyUI/deps already exist there; otherwise keep runtime off C: drive too!
+                    existing_rt = str((env_snap.get("qil_doctor") or {}).get("runtime_dir") or "").strip()
+                    runtime_dir = (
+                        existing_rt
+                        if existing_rt and (Path(existing_rt) / "ComfyUI" / "main.py").is_file()
+                        else str(base_p / "runtime")
+                    )
+                else:
+                    models_dir = str(body.get("modelsDir") or env_snap.get("recommended_models_dir") or "").strip()
+                    runtime_dir = str(body.get("runtimeDir") or env_snap.get("recommended_runtime_dir") or "").strip()
+                source = str(body.get("source") or "mirror").strip()
+                speed = str(body.get("speed") or "turbo").strip()
+                st = self.server.setup_runner.start(
+                    qil,
+                    models_dir=models_dir,
+                    runtime_dir=runtime_dir or None,
+                    source=source,
+                    speed=speed,
+                )
+                self._send_json(HTTPStatus.ACCEPTED, st)
+                return
+
+            if path == "/api/setup/install-cancel":
+                ok = self.server.setup_runner.cancel()
+                self._send_json(HTTPStatus.OK, {"cancelled": ok, "status": self.server.setup_runner.get_status()})
                 return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"未知接口：{path}"})

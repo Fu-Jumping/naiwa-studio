@@ -73,7 +73,7 @@
               <span>配置向导</span>
             </button>
             <button type="button" class="pill-btn" id="open-engine-btn" title="切换或配置生图引擎">
-              <span class="status-dot" aria-hidden="true"></span>
+              <span class="status-dot" id="engine-status-dot" aria-hidden="true"></span>
               <span id="engine-label">本地模型</span>
             </button>
           </div>
@@ -920,13 +920,14 @@
               </div>
             </div>
 
-            <div class="settings-block" data-search-text="本地 显卡 质量 快速 标准精绘 qil 路径">
+            <div class="settings-block" data-search-text="本地 显卡 质量 快速 标准精绘 qil 路径 模型 安装">
               <div class="settings-block-title">本地引擎设置</div>
               <div class="settings-card-group">
                 <div class="settings-row">
                   <div class="settings-row-text">
                     <strong>显卡与模型状态</strong>
                     <span id="setting-gpu-status-text">正在检测本机显卡与模型状态…</span>
+                    <span id="setting-qil-checklist" class="settings-diag-note" hidden></span>
                   </div>
                   <span class="status-pill ok" id="setting-local-badge">检测中</span>
                 </div>
@@ -941,14 +942,52 @@
                   </div>
                 </div>
                 <div class="settings-row settings-row-col">
-                  <label for="local-qil-path-input" class="wb-row-label">本地千问程序路径（可选，留空自动检测）</label>
-                  <input type="text" id="local-qil-path-input" class="popover-input" placeholder="例如：D:\qwen-image-local\qil.exe（留空自动查找）" />
+                  <label for="local-qil-path-input" class="wb-row-label">本地千问程序路径（支持直接粘贴带引号路径，留空自动检测）</label>
+                  <div class="input-with-action">
+                    <input type="text" id="local-qil-path-input" class="popover-input" placeholder="例如：D:\qwen-image-local\qil.exe（留空自动查找）" />
+                    <button type="button" class="pill-btn" id="browse-qil-btn" hidden>浏览…</button>
+                    <button type="button" class="pill-btn" id="test-engine-btn">检测本地引擎</button>
+                  </div>
+                </div>
+                <div class="settings-row settings-row-col local-install-box" id="local-install-box" hidden>
+                  <div id="local-doctor-problems" class="cloud-test-result err" hidden role="alert"></div>
+                  <div class="settings-key-head">
+                    <label for="install-models-dir-input" class="wb-row-label" id="local-install-heading">一键安装目录（运行环境 + 权重统一存放于此，不占 C 盘，支持断点续传）</label>
+                    <div class="install-select-group">
+                      <select id="install-speed-select" class="native-select native-select-compact" aria-label="安装模型版本">
+                        <option value="turbo">Turbo 8步（快3倍·推荐）</option>
+                        <option value="base">标准精绘（20-40步）</option>
+                      </select>
+                      <select id="install-source-select" class="native-select native-select-compact" aria-label="下载源">
+                        <option value="mirror">国内镜像 (hf-mirror)</option>
+                        <option value="official">官方源 (HuggingFace)</option>
+                      </select>
+                    </div>
+                  </div>
+                  <div class="input-with-action">
+                    <input type="text" id="install-models-dir-input" class="popover-input" placeholder="D:\qwen-image-local" />
+                    <button type="button" class="pill-btn pill-btn-accent" id="install-local-models-btn">一键安装运行环境与模型</button>
+                    <button type="button" class="pill-btn" id="cancel-local-install-btn" hidden>取消</button>
+                  </div>
+                  <div class="install-progress-wrap" id="local-install-progress-wrap" hidden>
+                    <div class="onboard-progress-head">
+                      <span id="local-install-status-text">准备中…</span>
+                      <span id="local-install-pct">0%</span>
+                    </div>
+                    <div class="progress-bar-track onboard-track">
+                      <div class="progress-bar-fill" id="local-install-bar-fill"></div>
+                    </div>
+                  </div>
+                  <div class="doctor-checklist-grid" id="local-doctor-checklist" hidden></div>
                 </div>
               </div>
             </div>
 
-            <div class="settings-block" data-search-text="云端 API Key 接口地址 Base URL 清除密钥">
-              <div class="settings-block-title">云端接口配置</div>
+            <div class="settings-block" data-search-text="云端 API Key 接口地址 Base URL 清除密钥 连通 测试">
+              <div class="settings-block-head">
+                <div class="settings-block-title">云端接口配置</div>
+                <span class="status-pill" id="setting-cloud-badge">未配置</span>
+              </div>
               <div class="settings-card-group">
                 <div class="settings-row settings-row-col">
                   <label for="cloud-url-input" class="wb-row-label">接口地址（Base URL，需支持参考图上传）</label>
@@ -965,8 +1004,9 @@
                   </div>
                   <input type="password" id="cloud-key-input" class="popover-input" placeholder="请输入 API Key（留空保持原有密钥）" />
                 </div>
+                <div id="cloud-test-result" class="cloud-test-result" hidden role="status" aria-live="polite"></div>
                 <div class="settings-save-bar">
-                  <button type="button" class="pill-btn" id="test-engine-btn">重新检测本机环境</button>
+                  <button type="button" class="pill-btn" id="test-cloud-btn">测试云端连通</button>
                   <button type="button" class="pill-btn pill-btn-accent" id="save-engine-settings-btn">保存引擎配置</button>
                 </div>
               </div>
@@ -1183,20 +1223,27 @@
           <div class="scan-item"><span class="scan-k">已有模型</span><strong class="scan-v ok-text" id="onboard-scan-engine">检测中…</strong></div>
         </div>
       </div>
-      <div class="onboard-routes">
+      <div class="onboard-routes onboard-routes-3">
         <button type="button" class="layout-option-card active" data-onboard-route="local">
           <div class="route-card-head">
-            <span class="card-title-row"><i class="ph ph-cpu card-icon-sm" aria-hidden="true"></i><strong>本地模型（推荐）</strong></span>
+            <span class="card-title-row"><i class="ph ph-cpu card-icon-sm" aria-hidden="true"></i><strong>本地模型</strong></span>
             <span class="status-pill ok" id="onboard-local-badge">检测中</span>
           </div>
-          <span>复用本机已安装的千问模型；如尚未安装，可在设置中填写 qil.exe 路径或改用云端 / 演示模式。</span>
+          <span>离线免费运行本机千问模型；如尚未定位程序或缺少权重，可一步配置或补齐。</span>
         </button>
         <button type="button" class="layout-option-card" data-onboard-route="cloud">
           <div class="route-card-head">
             <span class="card-title-row"><i class="ph ph-cloud card-icon-sm" aria-hidden="true"></i><strong>云端接口</strong></span>
-            <span class="status-pill">轻薄本首选</span>
+            <span class="status-pill" id="onboard-cloud-badge">轻薄本首选</span>
           </div>
-          <span>无需独立显卡，填入 API Key 即可 5–15 秒出高清图。</span>
+          <span>无需独立显卡，填入 API Key 并连通测试通过后即可 5–15 秒出高清图。</span>
+        </button>
+        <button type="button" class="layout-option-card" data-onboard-route="demo">
+          <div class="route-card-head">
+            <span class="card-title-row"><i class="ph ph-sparkle card-icon-sm" aria-hidden="true"></i><strong>演示模式</strong></span>
+            <span class="status-pill ok">零配置</span>
+          </div>
+          <span>无需显卡与密钥，立即体验全部构图、套图、后期配字与打包导出交互。</span>
         </button>
       </div>
       <div class="onboard-progress-box" id="onboard-progress-box" hidden>
@@ -1205,8 +1252,9 @@
       </div>
     </div>
     <div class="dialog-footer">
+      <button type="button" class="pill-btn" id="onboard-browse-qil-btn" hidden>浏览定位 qil.exe</button>
       <button type="button" class="pill-btn" data-close-dialog="onboarding-dialog">跳过</button>
-      <button type="button" class="pill-btn pill-btn-accent" id="start-onboard-btn">开始配置</button>
+      <button type="button" class="pill-btn pill-btn-accent" id="start-onboard-btn">确认并启用</button>
     </div>
   </dialog>
 

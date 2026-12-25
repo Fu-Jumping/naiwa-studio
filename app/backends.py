@@ -246,12 +246,16 @@ class LocalQwenBackend:
             output_path.unlink(missing_ok=True)
             attempt_t0 = time.time()
 
+            popen_kwargs: dict[str, Any] = {}
+            if os.name == "nt":
+                popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
                 env=env,
+                **popen_kwargs,
             )
 
             stop_helpers = threading.Event()

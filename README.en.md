@@ -58,20 +58,20 @@ Reference-locked character identity · Blank-Canvas-First free scene composition
 
 ### Option 1: Native Frameless Desktop Window (Recommended on Windows)
 
-Uses lightweight `pywebview` (reusing the built-in Windows Edge WebView2 runtime) with real minimize/maximize/close buttons, titlebar dragging, double-click maximize, and automatic clean backend shutdown on window close:
+Uses lightweight `pywebview` (reusing the built-in Windows Edge WebView2 runtime) with real minimize/maximize/close buttons, native Windows 10/11 Aero Snap & `Win + Arrow` tiling, native **Per-Monitor V2** crisp scaling across mixed-DPI monitors (e.g. 1080p ↔ 2K/4K), titlebar dragging, double-click maximize, and automatic clean backend shutdown on window close:
 
 ```bash
 pip install -r requirements-desktop.txt
 python desktop.py
 ```
 
-### Option 2: Build Standalone Windows `.exe` & Portable ZIP (No Python Required)
+### Option 2: Build Turnkey Standalone Windows `.exe` & Portable ZIP (Zero-Setup PCs)
 
 ```bash
 python build_desktop.py
 ```
 
-This generates `dist/NaiwaStudio/NaiwaStudio.exe` and `dist/NaiwaStudio-Windows-Portable.zip` (git-ignored). In `.exe` mode, user creations and settings persist safely in `%LOCALAPPDATA%\NaiwaStudio\studio_data` across upgrades (or place an empty `portable.flag` next to `NaiwaStudio.exe` to keep `studio_data/` beside the executable).
+This embeds the Windows `PerMonitorV2` DPI manifest, optionally bundles the MIT-licensed `qil.exe` launcher (~5.24 MB, with `THIRD_PARTY_LICENSES.txt`; pass `--no-bundle-qil` to omit), and outputs `dist/NaiwaStudio/NaiwaStudio.exe` and `dist/NaiwaStudio-Windows-Portable.zip` (git-ignored). On a brand-new Windows PC with an 8 GB+ NVIDIA GPU (driver 580+), users simply unzip, launch `NaiwaStudio.exe`, and click **Settings → Generation Engine → One-Click Install** to download the isolated runtime and model weights onto a spacious non-C drive (resumable, with `hf-mirror` China mirror & Turbo 8-step options)—no manual Python, Git, CUDA, or ComfyUI installation required. In `.exe` mode, user creations and settings persist safely in `%LOCALAPPDATA%\NaiwaStudio\studio_data` across upgrades (or place an empty `portable.flag` next to `NaiwaStudio.exe` to keep `studio_data/` beside the executable).
 
 ### Option 3: Minimal Browser Mode (Cross-Platform, 2 Dependencies Only)
 
@@ -88,9 +88,9 @@ Useful flags:
 
 ---
 
-## ⚙️ Engine Configuration (Settings UI or `.env`)
+## ⚙️ Engine Configuration (Guided Setup, One-Click Install, or `.env`)
 
-Configure directly in **Settings → Generation Engine**, or copy [`.env.example`](.env.example) to `.env`:
+Configure directly in the **Setup Wizard** or **Settings → Generation Engine**—featuring live 7-item `qil doctor` diagnostics, NVIDIA GPU/driver checks, native desktop file browsing, resumable one-click non-C-drive local model installation, and a zero-charge **Test Cloud Connection** button—or copy [`.env.example`](.env.example) to `.env`:
 
 ```env
 # Option 1: Local Qwen-Image-2.1 CLI (Recommended for 8 GB+ NVIDIA GPUs)

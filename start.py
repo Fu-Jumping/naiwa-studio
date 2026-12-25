@@ -120,6 +120,7 @@ def main(argv: list[str] | None = None) -> int:
             timer.cancel()
         try:
             server.jobs.cancel_all_pending()
+            server.setup_runner.cancel()
         except Exception:
             pass
         server.server_close()

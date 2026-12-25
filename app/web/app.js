@@ -555,32 +555,154 @@
     if (!environment) return;
     const gpu = environment.gpu || {};
     const disk = environment.disk || {};
-    const gpuText = gpu.detected ? `${gpu.name} · ${gpu.vram_gb} GB 显存` : "未检测到独立 NVIDIA 显卡";
+    const doc = environment.qil_doctor || null;
+    const gpuText = gpu.detected
+      ? `${gpu.name} · ${gpu.vram_gb} GB 显存（可用 ${gpu.free_vram_gb ?? "--"} GB）`
+      : "未检测到独立 NVIDIA 显卡";
     $("#setting-gpu-status-text").textContent = environment.local_status_text || gpuText;
-    $("#setting-local-badge").textContent = environment.local_ready ? "已连接" : "未检测到";
-    $("#setting-local-badge").classList.toggle("ok", !!environment.local_ready);
+
+    const badge = $("#setting-local-badge");
+    badge.classList.remove("ok", "warn");
+    if (environment.local_ready) {
+      badge.textContent = "已就绪";
+      badge.classList.add("ok");
+    } else if (environment.qil_found) {
+      badge.textContent = "待补齐模型";
+      badge.classList.add("warn");
+    } else {
+      badge.textContent = "未检测到";
+    }
+
+    const chkEl = $("#setting-qil-checklist");
+    if (chkEl) {
+      if (doc && doc.total_count > 0) {
+        const missing = (doc.missing_items || []).slice(0, 3);
+        const dirNote = doc.models_dir ? ` · 模型目录：${doc.models_dir}` : "";
+        chkEl.textContent = environment.models_ready
+          ? `体检通过：${doc.installed_count}/${doc.total_count} 项组件就绪${dirNote}`
+          : `组件进度：${doc.installed_count}/${doc.total_count}，缺少：${missing.join("、")}`;
+        chkEl.hidden = false;
+      } else if (environment.qil_path) {
+        chkEl.textContent = `当前程序：${environment.qil_path}`;
+        chkEl.hidden = false;
+      } else {
+        chkEl.hidden = true;
+      }
+    }
+
+    // Show one-click local runtime + model install box when qil.exe is found (or bundled!) but not yet ready
+    const installBox = $("#local-install-box");
+    if (installBox) {
+      installBox.hidden = !(environment.qil_found && !environment.models_ready);
+      const dirInput = $("#install-models-dir-input");
+      if (dirInput && !dirInput.value.trim() && (environment.recommended_install_dir || environment.recommended_models_dir)) {
+        dirInput.value = environment.recommended_install_dir || environment.recommended_models_dir;
+      }
+      const headEl = $("#local-install-heading");
+      if (headEl) {
+        const dlNote = doc?.download_text ? `预计还需下载约 ${doc.download_text}` : "预计需下载约 17 GB";
+        headEl.textContent = `一键安装目录（运行环境 + 权重统一存放于此，不占 C 盘；${dlNote}，支持断点续传）`;
+      }
+      const probBox = $("#local-doctor-problems");
+      if (probBox) {
+        const probs = doc?.problems || [];
+        if (probs.length > 0) {
+          probBox.textContent = probs.join("；");
+          probBox.hidden = false;
+        } else {
+          probBox.hidden = true;
+        }
+      }
+      const chkGrid = $("#local-doctor-checklist");
+      if (chkGrid) {
+        const list = doc?.checklist || [];
+        chkGrid.textContent = "";
+        if (list.length > 0) {
+          list.forEach((it) => {
+            const chip = document.createElement("span");
+            chip.className = `doc-chip${it.ok ? " ok" : ""}`;
+            chip.textContent = `${it.ok ? "✓" : "○"} ${it.label}`;
+            chkGrid.appendChild(chip);
+          });
+          chkGrid.hidden = false;
+        } else {
+          chkGrid.hidden = true;
+        }
+      }
+    }
+
+    const cloudBadge = $("#setting-cloud-badge");
+    if (cloudBadge) {
+      cloudBadge.textContent = environment.cloud_configured ? "已配置" : "未配置";
+      cloudBadge.classList.toggle("ok", !!environment.cloud_configured);
+    }
+
     $("#setting-data-dir-pill").textContent = environment.data_dir || "_local/studio_data";
 
-    $("#onboard-scan-gpu").textContent = gpuText;
+    $("#onboard-scan-gpu").textContent = gpu.detected ? `${gpu.name} · ${gpu.vram_gb} GB` : "无独立 NVIDIA 显卡";
     $("#onboard-scan-disk").textContent = `${disk.recommended_drive || "默认目录"}（剩余 ${disk.recommended_free_gb ?? "--"} GB）`;
-    $("#onboard-scan-engine").textContent = environment.local_ready
-      ? "已检测本地千问模型（免重复下载）"
-      : environment.cloud_configured
-        ? "已配置云端多图参考接口"
-        : "未安装本地引擎（可先体验演示模式）";
-    const onboardBadge = $("#onboard-local-badge");
-    if (onboardBadge) {
-      onboardBadge.textContent = environment.local_ready ? "可直接使用" : "未检测到引擎";
-      onboardBadge.classList.toggle("ok", !!environment.local_ready);
+    const scanEng = $("#onboard-scan-engine");
+    if (environment.local_ready) {
+      scanEng.textContent = "本地千问与权重已就绪";
+      scanEng.classList.add("ok-text");
+    } else if (environment.qil_found) {
+      scanEng.textContent = "已找到 qil.exe（待下载模型）";
+      scanEng.classList.remove("ok-text");
+    } else if (environment.cloud_configured) {
+      scanEng.textContent = "已配置云端多图参考接口";
+      scanEng.classList.add("ok-text");
+    } else {
+      scanEng.textContent = "尚未配置本地/云端（可直接体验演示模式）";
+      scanEng.classList.remove("ok-text");
+    }
+
+    const onboardLocalBadge = $("#onboard-local-badge");
+    if (onboardLocalBadge) {
+      onboardLocalBadge.classList.remove("ok", "warn");
+      if (environment.local_ready) {
+        onboardLocalBadge.textContent = "已就绪";
+        onboardLocalBadge.classList.add("ok");
+      } else if (environment.qil_found) {
+        onboardLocalBadge.textContent = "待补模型";
+        onboardLocalBadge.classList.add("warn");
+      } else if (environment.can_run_local) {
+        onboardLocalBadge.textContent = "显卡满足条件";
+        onboardLocalBadge.classList.add("warn");
+      } else {
+        onboardLocalBadge.textContent = "未检测到";
+      }
+    }
+    const onboardCloudBadge = $("#onboard-cloud-badge");
+    if (onboardCloudBadge) {
+      onboardCloudBadge.textContent = environment.cloud_configured ? "已配置" : "轻薄本首选";
+      onboardCloudBadge.classList.toggle("ok", !!environment.cloud_configured);
     }
 
     if (hydrateInputs) hydrateEngineInputsFromSettings();
+    syncChannelUI();
+  }
+
+  function isChannelConfigured(channel) {
+    if (channel === "demo") return true;
+    if (!environment) return true;
+    if (channel === "local_qwen") return Boolean(environment.local_ready);
+    if (channel === "cloud_ref") return Boolean(environment.cloud_configured);
+    return true;
   }
 
   function syncChannelUI() {
     const info = CHANNEL_LABELS[state.channel] || CHANNEL_LABELS.local_qwen;
+    const ready = isChannelConfigured(state.channel);
     const tb = $("#engine-label");
     if (tb) tb.textContent = info.titlebar;
+    const dot = $("#engine-status-dot");
+    if (dot) dot.classList.toggle("warn", !ready);
+    const engBtn = $("#open-engine-btn");
+    if (engBtn) {
+      engBtn.title = ready
+        ? `当前引擎：${info.titlebar}（已就绪，点击切换或配置）`
+        : `当前引擎：${info.titlebar}（尚未配置完成，点击立即配置）`;
+    }
     $("#chat-channel-label").textContent = info.short;
     $("#wb-channel-select").value = state.channel;
     $$("#channel-list .popover-option").forEach((o) => o.classList.toggle("active", o.dataset.channel === state.channel));
@@ -1675,6 +1797,26 @@
   // =========================================================================
   async function runRealGeneration(extraOverrides = {}) {
     if (state.isSubmitting) return false;
+    const targetChannel = extraOverrides.channel || state.channel;
+    if (targetChannel === "local_qwen" && environment && !environment.local_ready) {
+      showToast(
+        environment.qil_found
+          ? "已找到 qil.exe，但模型权重尚未安装完成，请先补齐后再生成"
+          : "本机尚未配置本地千问引擎（qil.exe），可先切换演示模式或配置路径",
+        "去配置",
+        () => {
+          $("#open-engine-btn")?.click();
+        }
+      );
+      return false;
+    }
+    if (targetChannel === "cloud_ref" && environment && !environment.cloud_configured) {
+      showToast("云端接口地址或 API Key 尚未填写保存", "去配置", () => {
+        $("#open-engine-btn")?.click();
+      });
+      return false;
+    }
+
     const hasRunning = Boolean(
       state.activeJob && (state.activeJob.status === "queued" || state.activeJob.status === "running")
     );
@@ -2105,6 +2247,10 @@
       if (!api) return;
       const dirPill = $("#setting-data-dir-pill");
       if (dirPill) dirPill.title = "点击在资源管理器中打开本地数据目录";
+      const browseBtn = $("#browse-qil-btn");
+      if (browseBtn) browseBtn.hidden = typeof api.pick_qil_file !== "function";
+      const obBrowse = $("#onboard-browse-qil-btn");
+      if (obBrowse) obBrowse.hidden = typeof api.pick_qil_file !== "function";
       try {
         const st = await api.get_window_state();
         if (st && typeof st.nativeSnap === "boolean") hasNativeSnap = st.nativeSnap;
@@ -2708,15 +2854,20 @@
     });
 
     // Settings Dialog
+    let resumeLocalInstallIfRunning = () => {};
     const openSettingsAt = (tabId = "general") => {
       applyScheme(getCurrentScheme(), false);
       switchSettingsTab(tabId);
       syncEnvironmentUI(true);
       openDialogModal($("#settings-dialog"));
+      if (tabId === "engine") resumeLocalInstallIfRunning();
     };
     $("#open-settings-btn").addEventListener("click", () => openSettingsAt("general"));
     $("#open-engine-btn").addEventListener("click", () => openSettingsAt("engine"));
-    $$(".settings-nav-item").forEach((b) => b.addEventListener("click", () => switchSettingsTab(b.dataset.settingsTab)));
+    $$(".settings-nav-item").forEach((b) => b.addEventListener("click", () => {
+      switchSettingsTab(b.dataset.settingsTab);
+      if (b.dataset.settingsTab === "engine") resumeLocalInstallIfRunning();
+    }));
 
     $("#settings-search").addEventListener("input", (e) => {
       const q = e.target.value.trim().toLowerCase();
@@ -2784,11 +2935,45 @@
         serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify({ clear_cloud_api_key: true }) });
         environment = await apiJson("/api/setup/inspect");
         syncEnvironmentUI(true);
+        const resBox = $("#cloud-test-result");
+        if (resBox) resBox.hidden = true;
         showToast("已清除本地保存的云端 API Key");
       } catch (err) {
         showToast(err.message);
       }
     });
+
+    const pickLocalQilWithNativeDialog = async (autoSave = false) => {
+      const api = getDesktopApi();
+      if (!api || typeof api.pick_qil_file !== "function") return;
+      try {
+        const picked = await api.pick_qil_file();
+        if (!picked) return;
+        $("#local-qil-path-input").value = picked;
+        environment = await apiJson("/api/setup/test-engine", {
+          method: "POST",
+          body: JSON.stringify({ local_qil_path: picked }),
+        });
+        if (autoSave) {
+          serverSettings = await apiJson("/api/settings", {
+            method: "PUT",
+            body: JSON.stringify({ local_qil_path: picked }),
+          });
+        }
+        syncEnvironmentUI(autoSave);
+        showToast(
+          environment.local_ready
+            ? "已定位本地千问引擎且体检通过"
+            : environment.qil_found
+              ? "已找到 qil.exe，请继续补齐模型权重"
+              : "所选路径未能识别为有效的 qil.exe"
+        );
+      } catch (err) {
+        showToast(err.message);
+      }
+    };
+    $("#browse-qil-btn")?.addEventListener("click", () => pickLocalQilWithNativeDialog(false));
+    $("#onboard-browse-qil-btn")?.addEventListener("click", () => pickLocalQilWithNativeDialog(true));
 
     $("#save-engine-settings-btn").addEventListener("click", async () => {
       const hadKey = Boolean(serverSettings.cloud_api_key_set);
@@ -2816,6 +3001,8 @@
     });
 
     $("#test-engine-btn").addEventListener("click", async () => {
+      const btn = $("#test-engine-btn");
+      btn.disabled = true;
       try {
         const probePath = ($("#local-qil-path-input").value || "").trim();
         environment = await apiJson("/api/setup/test-engine", {
@@ -2823,13 +3010,152 @@
           body: JSON.stringify({ local_qil_path: probePath }),
         });
         syncEnvironmentUI(false);
-        showToast(environment.local_ready ? "本机千问引擎检测通过，可直接出图" : "未检测到本机千问引擎，可改用云端或演示模式");
+        if (environment.local_ready) {
+          showToast("本机千问引擎与模型权重检测通过，可直接出图");
+        } else if (environment.qil_found) {
+          showToast("已找到 qil.exe，但缺少部分运行组件或模型权重，可点击「一键安装模型」补齐");
+        } else {
+          showToast("未检测到本机 qil.exe，可浏览指定路径，或改用云端接口 / 演示模式");
+        }
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    $("#test-cloud-btn")?.addEventListener("click", async () => {
+      const btn = $("#test-cloud-btn");
+      const resBox = $("#cloud-test-result");
+      const baseVal = ($("#cloud-url-input").value || "").trim();
+      const keyVal = ($("#cloud-key-input").value || "").trim();
+      if (!baseVal) {
+        const msg = "请先填写云端接口地址（例如 https://api.openai.com/v1）";
+        if (resBox) { resBox.hidden = false; resBox.className = "cloud-test-result err"; resBox.textContent = msg; }
+        showToast(msg);
+        return;
+      }
+      if (!keyVal && !serverSettings.cloud_api_key_set) {
+        const msg = "请先填写云端 API Key 后再测试连通";
+        if (resBox) { resBox.hidden = false; resBox.className = "cloud-test-result err"; resBox.textContent = msg; }
+        showToast(msg);
+        return;
+      }
+      btn.disabled = true;
+      if (resBox) {
+        resBox.hidden = false;
+        resBox.className = "cloud-test-result";
+        resBox.textContent = "正在测试云端接口连通与密钥有效性…";
+      }
+      try {
+        const payload = {
+          cloud_api_base: baseVal,
+          cloud_model: ($("#cloud-model-input").value || "").trim() || "gpt-image-1",
+          cloud_api_key: keyVal,
+        };
+        const res = await apiJson("/api/setup/test-cloud", { method: "POST", body: JSON.stringify(payload) });
+        if (resBox) {
+          resBox.className = `cloud-test-result ${res.ok ? "ok" : "err"}`;
+          resBox.textContent = res.message;
+        }
+        showToast(res.ok ? "云端接口测试通过（记得点“保存引擎配置”）" : res.message);
+      } catch (err) {
+        if (resBox) {
+          resBox.className = "cloud-test-result err";
+          resBox.textContent = err.message;
+        }
+        showToast(err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    let installPollTimer = null;
+    const renderLocalInstallProgress = (st) => {
+      const wrap = $("#local-install-progress-wrap");
+      const txt = $("#local-install-status-text");
+      const pctEl = $("#local-install-pct");
+      const barEl = $("#local-install-bar-fill");
+      const startBtn = $("#install-local-models-btn");
+      const cancelBtn = $("#cancel-local-install-btn");
+      if (wrap) wrap.hidden = false;
+      const pct = Math.max(0, Math.min(100, Number(st.progressPct) || 0));
+      const dlSuffix = st.downloadedGb > 0 ? `（已下载权重 ${st.downloadedGb} GB）` : "";
+      if (txt) {
+        txt.textContent = st.error
+          ? `${st.stageText}：${st.error}`
+          : `${st.stageText || "正在安装…"}${dlSuffix}`;
+      }
+      if (pctEl) pctEl.textContent = `${pct}%`;
+      if (barEl) barEl.style.inlineSize = `${pct}%`;
+      if (startBtn) startBtn.disabled = Boolean(st.running);
+      if (cancelBtn) cancelBtn.hidden = !st.running;
+    };
+    const pollLocalInstall = async () => {
+      clearTimeout(installPollTimer);
+      try {
+        const st = await apiJson("/api/setup/install-status");
+        renderLocalInstallProgress(st);
+        if (st.running) {
+          installPollTimer = setTimeout(pollLocalInstall, 1000);
+          return;
+        }
+        environment = await apiJson("/api/setup/inspect");
+        if (st.status === "completed" && environment.local_ready) {
+          await persistSettingPatch({ channel: "local_qwen", onboarding_done: true });
+          setChannel("local_qwen", false);
+          syncEnvironmentUI(false);
+          showToast("本地运行环境与模型安装完成，已自动切换为【本地模型】，现在就可以直接生成啦！");
+        } else {
+          syncEnvironmentUI(false);
+          showToast(st.error || st.stageText || "安装已结束");
+        }
+      } catch (err) {
+        showToast(err.message);
+      }
+    };
+    resumeLocalInstallIfRunning = async () => {
+      try {
+        const st = await apiJson("/api/setup/install-status");
+        if (st.running) {
+          renderLocalInstallProgress(st);
+          clearTimeout(installPollTimer);
+          installPollTimer = setTimeout(pollLocalInstall, 1000);
+        } else if (st.status && st.status !== "idle") {
+          renderLocalInstallProgress(st);
+        }
+      } catch (_) {}
+    };
+    $("#install-local-models-btn")?.addEventListener("click", async () => {
+      clearTimeout(installPollTimer);
+      try {
+        await apiJson("/api/setup/install-local", {
+          method: "POST",
+          body: JSON.stringify({
+            local_qil_path: ($("#local-qil-path-input").value || "").trim(),
+            installDir: ($("#install-models-dir-input").value || "").trim(),
+            source: $("#install-source-select")?.value || "mirror",
+            speed: $("#install-speed-select")?.value || "turbo",
+          }),
+        });
+        showToast("已启动本地运行环境与模型一键安装（支持断点续传）");
+        pollLocalInstall();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+    $("#cancel-local-install-btn")?.addEventListener("click", async () => {
+      try {
+        await apiJson("/api/setup/install-cancel", { method: "POST", body: "{}" });
       } catch (err) {
         showToast(err.message);
       }
     });
 
-    // Onboarding Wizard (Honest Detection & Clean Error Reset!)
+    // Onboarding Wizard (3 Honest Routes: Local / Cloud / Demo)
+    const selectOnboardRoute = (route) => {
+      $$("[data-onboard-route]").forEach((x) => x.classList.toggle("active", x.dataset.onboardRoute === route));
+    };
     const openOnboarding = async () => {
       closeDialogSmooth($("#settings-dialog"));
       $("#onboard-progress-box").hidden = true;
@@ -2838,6 +3164,14 @@
       try {
         environment = await apiJson("/api/setup/inspect");
         syncEnvironmentUI(false);
+        const defaultRoute = environment.local_ready
+          ? "local"
+          : environment.cloud_configured
+            ? "cloud"
+            : environment.can_run_local
+              ? "local"
+              : "demo";
+        selectOnboardRoute(defaultRoute);
       } catch (err) {
         $("#onboard-scan-gpu").textContent = "检测失败";
         $("#onboard-scan-engine").textContent = err.message;
@@ -2845,22 +3179,34 @@
     };
     $("#open-onboarding-btn").addEventListener("click", openOnboarding);
     $("#reopen-onboarding-btn").addEventListener("click", openOnboarding);
-    $$("[data-onboard-route]").forEach((c) => c.addEventListener("click", () => {
-      $$("[data-onboard-route]").forEach((x) => x.classList.toggle("active", x === c));
-    }));
+    $$("[data-onboard-route]").forEach((c) => c.addEventListener("click", () => selectOnboardRoute(c.dataset.onboardRoute)));
     $("#start-onboard-btn").addEventListener("click", async () => {
       if (isOnboardingRunning) return;
       isOnboardingRunning = true;
       $("#start-onboard-btn").disabled = true;
-      const selectedRoute = document.querySelector("[data-onboard-route].active")?.dataset.onboardRoute || "local";
+      const selectedRoute = document.querySelector("[data-onboard-route].active")?.dataset.onboardRoute || "demo";
       $("#onboard-progress-box").hidden = false;
-      $("#onboard-progress-text").textContent = "正在验证本机显卡与生图通道…";
-      $("#onboard-progress-pct").textContent = "40%";
-      $("#onboard-progress-fill").style.inlineSize = "40%";
+      $("#onboard-progress-text").textContent = "正在核验当前通道与硬件状态…";
+      $("#onboard-progress-pct").textContent = "45%";
+      $("#onboard-progress-fill").style.inlineSize = "45%";
       try {
         environment = await apiJson("/api/setup/test-engine", { method: "POST", body: "{}" });
         if (!$("#onboarding-dialog").open) return;
         syncEnvironmentUI(false);
+
+        if (selectedRoute === "demo") {
+          await persistSettingPatch({ onboarding_done: true, channel: "demo" });
+          if (!$("#onboarding-dialog").open) return;
+          setChannel("demo", false);
+          $("#onboard-progress-text").textContent = "演示模式已就绪";
+          $("#onboard-progress-pct").textContent = "100%";
+          $("#onboard-progress-fill").style.inlineSize = "100%";
+          await new Promise((r) => setTimeout(r, 180));
+          if (!$("#onboarding-dialog").open) return;
+          await closeDialogSmooth($("#onboarding-dialog"));
+          showToast("已切换至【演示模式】，现在就可以直接创作体验");
+          return;
+        }
 
         if (selectedRoute === "cloud" && !environment.cloud_configured) {
           await persistSettingPatch({ onboarding_done: true, channel: "cloud_ref" });
@@ -2868,30 +3214,34 @@
           setChannel("cloud_ref", false);
           await closeDialogSmooth($("#onboarding-dialog"));
           openSettingsAt("engine");
-          showToast("请先填写云端接口地址与 API Key 后保存即可使用");
+          showToast("请填写云端接口地址与 API Key，点「测试云端连通」通过后保存即可");
           return;
         }
 
-        const chosenChannel =
-          selectedRoute === "cloud"
-            ? "cloud_ref"
-            : environment.local_ready
-              ? "local_qwen"
-              : "demo";
+        if (selectedRoute === "local" && !environment.local_ready) {
+          await persistSettingPatch({ onboarding_done: true });
+          if (!$("#onboarding-dialog").open) return;
+          await closeDialogSmooth($("#onboarding-dialog"));
+          openSettingsAt("engine");
+          showToast(
+            environment.qil_found
+              ? "已找到 qil.exe，请点击「一键安装模型」补齐运行权重"
+              : "尚未定位到 qil.exe，请浏览选择程序路径，或先切换云端接口 / 演示模式"
+          );
+          return;
+        }
+
+        const chosenChannel = selectedRoute === "cloud" ? "cloud_ref" : "local_qwen";
         await persistSettingPatch({ onboarding_done: true, channel: chosenChannel });
         if (!$("#onboarding-dialog").open) return;
         setChannel(chosenChannel, false);
         $("#onboard-progress-text").textContent = "环境体检完成";
         $("#onboard-progress-pct").textContent = "100%";
         $("#onboard-progress-fill").style.inlineSize = "100%";
-        await new Promise((r) => setTimeout(r, 240));
+        await new Promise((r) => setTimeout(r, 200));
         if (!$("#onboarding-dialog").open) return;
         await closeDialogSmooth($("#onboarding-dialog"));
-        if (selectedRoute === "local" && !environment.local_ready) {
-          showToast("本机尚未检测到 qil.exe，已暂时切换至【演示模式】，可在设置中配置路径");
-        } else {
-          showToast(`已就绪：当前通道【${CHANNEL_LABELS[chosenChannel]?.short}】`);
-        }
+        showToast(`已就绪：当前通道【${CHANNEL_LABELS[chosenChannel]?.short}】`);
       } catch (err) {
         $("#onboard-progress-box").hidden = true;
         $("#onboard-progress-fill").style.inlineSize = "0%";

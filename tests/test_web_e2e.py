@@ -161,20 +161,37 @@ class TestWebE2E(unittest.TestCase):
                 timeout=10000,
             )
             page.locator("#cc-confirm-save-btn").click()
-            page.wait_for_timeout(250)
+            page.wait_for_function(
+                "() => document.querySelectorAll('#characters-grid .char-card').length === 9",
+                timeout=10000,
+            )
             self.assertEqual(page.locator("#characters-grid .char-card").count(), 9)
 
             # Delete newly created custom char with confirm dialog accepted
             page.once("dialog", lambda d: d.accept())
             page.locator("[data-del-custom-char]").first.click()
-            page.wait_for_timeout(250)
+            page.wait_for_function(
+                "() => document.querySelectorAll('#characters-grid .char-card').length === 8",
+                timeout=10000,
+            )
             self.assertEqual(page.locator("#characters-grid .char-card").count(), 8)
 
-            # 7. Settings dialog search, empty state, and exact active tab restore after clear
+            # 7. Settings dialog search, empty state, exact active tab restore, & Engine setup UI checks
             page.locator("#open-settings-btn").click()
             page.wait_for_timeout(180)
             page.locator(".settings-nav [data-settings-tab='engine']").click()
             page.wait_for_timeout(120)
+            # Test local engine detection button runs cleanly without errors
+            page.locator("#test-engine-btn").click()
+            page.wait_for_timeout(350)
+            # Test cloud connectivity button with empty key shows clear validation result cleanly
+            page.locator("#cloud-url-input").fill("https://api.openai.com/v1")
+            page.locator("#cloud-key-input").fill("")
+            page.locator("#test-cloud-btn").click()
+            page.wait_for_timeout(250)
+            self.assertFalse(page.locator("#cloud-test-result").is_hidden())
+            self.assertIn("API Key", page.locator("#cloud-test-result").inner_text())
+
             page.locator("#settings-search").fill("完全不存在的设置项zzz")
             page.wait_for_timeout(120)
             self.assertFalse(page.locator("#settings-empty-state").is_hidden())
@@ -184,6 +201,16 @@ class TestWebE2E(unittest.TestCase):
             self.assertEqual(page.locator("#settings-section-title").inner_text(), "生图引擎")
             page.keyboard.press("Escape")
             page.wait_for_timeout(150)
+
+            # 7b. Onboarding Wizard shows all 3 routes (local / cloud / demo) and applies Demo cleanly
+            page.locator("#open-onboarding-btn").click()
+            page.wait_for_timeout(200)
+            self.assertEqual(page.locator("[data-onboard-route]").count(), 3)
+            page.locator("[data-onboard-route='demo']").click()
+            page.locator("#start-onboard-btn").click()
+            page.wait_for_function("() => !document.querySelector('#onboarding-dialog').open", timeout=10000)
+            self.assertEqual(page.locator("#engine-label").inner_text().strip(), "演示模式")
+            self.assertFalse(page.locator("#engine-status-dot").evaluate("el => el.classList.contains('warn')"))
 
             # 8. New creation starts genuinely EMPTY (zero pre-filled sample artwork), then conflict override works
             page.locator(".sidebar-nav [data-view='studio']").click()
