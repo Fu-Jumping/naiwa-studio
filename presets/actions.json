@@ -126,6 +126,60 @@
       "category": "wear",
       "icon": "ph-bed",
       "text": "身上披裹着柔软蓬松的米色小毛毯，微闭双眼香甜惬意地打瞌睡"
+    },
+    {
+      "id": "facepalm_sigh",
+      "label": "捂脸叹气",
+      "category": "pose",
+      "icon": "ph-smiley-nervous",
+      "text": "抬起一只手捂住额头闭眼无奈叹气，一副崩溃又好笑的神情",
+      "armless_text": "闭眼皱眉微微晃着圆润身子无奈叹气，保持无手臂光滑圆润体态，一副崩溃又好笑的神情",
+      "quadruped_text": "四足乖巧蹲地，垂下耳朵闭眼皱眉无奈叹气，一副崩溃又好笑的神情"
+    },
+    {
+      "id": "thumbs_up_wink",
+      "label": "竖大拇指眨眼",
+      "category": "pose",
+      "icon": "ph-thumbs-up",
+      "text": "面向前方俏皮地单眼眨眼（wink），同时抬手竖起大拇指比赞，神采飞扬",
+      "armless_text": "面向前方俏皮地单眼眨眼（wink），开心挺起光滑圆润身板传递赞许，保持无手臂光滑圆润体态",
+      "quadruped_text": "四足稳稳站立，面向前方俏皮地单眼眨眼（wink）并轻扬尾巴表示认可，保持参考图萌系脸型"
+    },
+    {
+      "id": "point_dramatic",
+      "label": "戏剧性单手指认",
+      "category": "pose",
+      "icon": "ph-hand-pointing",
+      "text": "身体微微前倾，气势十足地单手指向前方，眼神犀利充满戏剧张力",
+      "armless_text": "光滑圆润身子充满气势地微微前倾，眼神坚定锐利地直视前方，保持无手臂光滑圆润体态",
+      "quadruped_text": "四足弓起蓄势前倾，坚定抬起一只小前爪指向前方，眼神锐利充满戏剧张力"
+    },
+    {
+      "id": "magnifying_clue",
+      "label": "拿放大镜查案",
+      "category": "prop",
+      "icon": "ph-magnifying-glass",
+      "text": "手里拿着一把复古圆框放大镜凑近眼睛认真观察细节，神情专注像小侦探",
+      "armless_text": "身旁立架稳稳架着一把复古圆框放大镜，保持无手臂光滑圆润体态凑近镜片认真查案观察",
+      "quadruped_text": "身旁地面支架稳稳立着一把复古圆框放大镜（绝不悬空），四足俯身凑近鼻尖认真查案观察"
+    },
+    {
+      "id": "propeller_cap_blank",
+      "label": "戴竹蜻蜓帽放空",
+      "category": "wear",
+      "icon": "ph-fan",
+      "text": "头顶戴着一顶彩色拼接带迷你竹蜻蜓螺旋桨的小圆帽，眼神呆滞放空发呆",
+      "armless_text": "头顶戴着一顶彩色拼接带迷你竹蜻蜓螺旋桨的小圆帽，保持无手臂光滑圆润体态呆萌放空发呆",
+      "quadruped_text": "头顶稳稳戴着一顶彩色拼接带迷你竹蜻蜓螺旋桨的小圆帽，四足乖巧蹲坐呆萌放空发呆"
+    },
+    {
+      "id": "chef_hat_pan",
+      "label": "戴厨师帽颠锅",
+      "category": "wear",
+      "icon": "ph-chef-hat",
+      "text": "头戴高高的白色蓬松厨师帽，手握黑色平底锅熟练颠锅翻炒美食，架势十足",
+      "armless_text": "头戴高高的白色蓬松厨师帽，身前灶台稳稳放着一口热气腾腾的平底锅，保持无手臂光滑圆润体态专注看锅",
+      "quadruped_text": "头戴高高的白色蓬松厨师帽，四足站在灶台前，台面稳稳放着一口热气腾腾的平底锅专注备餐"
     }
   ]
 }

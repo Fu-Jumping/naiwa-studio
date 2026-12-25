@@ -10,6 +10,7 @@ import mimetypes
 import os
 import queue
 import socket
+import subprocess
 import threading
 import time
 import urllib.parse
@@ -19,7 +20,7 @@ from email.policy import default as email_default_policy
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from app import APP_VERSION
 from app.backends import CloudRefBackend, DemoBackend, LocalQwenBackend
@@ -77,6 +78,14 @@ def _parse_int_enum(raw: Any, valid: set[int], field_name: str) -> int:
     return raw
 
 
+def _parse_optional_bool(raw: Any, field_name: str, default: bool | None = None) -> bool | None:
+    if raw is None:
+        return default
+    if not isinstance(raw, bool):
+        raise ValueError(f"{field_name} 必须是布尔值（true/false）")
+    return raw
+
+
 def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"JSON 包含非法数值常量：{token}")
 
@@ -100,13 +109,29 @@ class JobManager:
         self.presets = presets
         self.storage = storage
         self.gpu_lock = gpu_lock
-        self._queue: queue.Queue[str] = queue.Queue()
+        self._queue: queue.Queue[str | None] = queue.Queue()
         self._jobs: dict[str, dict[str, Any]] = {}
         self._cancels: dict[str, threading.Event] = {}
         self._lock = threading.RLock()
-        self._submit_lock = threading.Lock()
+        self._submit_lock = threading.RLock()
+        self._proc_lock = threading.Lock()
+        self._active_procs: set[subprocess.Popen[Any]] = set()
+        self._shutdown = threading.Event()
         self._worker = threading.Thread(target=self._run_loop, name="naiwa-gen-worker", daemon=True)
         self._worker.start()
+
+    @staticmethod
+    def _terminate_proc(proc: Any) -> None:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
 
     def _prune_terminal_jobs_locked(self) -> None:
         terminal = [
@@ -123,6 +148,8 @@ class JobManager:
 
     def submit_generation(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._submit_lock:
+            if self._shutdown.is_set():
+                raise ValueError("服务正在关闭，无法提交新任务")
             settings = self.storage.get_internal_settings()
             custom_chars = self.storage.list_custom_characters()
 
@@ -145,12 +172,19 @@ class JobManager:
                 char_ids = [self.presets.defaults["char_id"]]
             else:
                 char_ids = _parse_str_list(raw_char_ids, "charIds")
+            if len(char_ids) > 8:
+                raise ValueError("单次最多选择 8 位角色")
+            if gen_mode == "group" and len(char_ids) > 4:
+                raise ValueError("多人同框最多同时选择 4 位角色")
 
             style_mode = str(payload.get("styleMode") or "world").strip()
             if style_mode not in VALID_STYLE_MODES:
                 raise ValueError(f"不支持的风格模式：{style_mode}")
 
-            style_id = str(payload.get("worldId") or self.presets.defaults["style_id"]).strip()
+            raw_world_id = payload.get("worldId")
+            if raw_world_id is not None and not isinstance(raw_world_id, str):
+                raise ValueError("worldId 必须是字符串")
+            style_id = (raw_world_id if isinstance(raw_world_id, str) else "").strip() or self.presets.defaults["style_id"]
             if style_mode == "world":
                 self.presets.get_style(style_id, strict=True)
 
@@ -164,11 +198,11 @@ class JobManager:
             scene_preset_id = str(payload.get("scenePresetId") or "free")[:40]
             action_preset_id = str(payload.get("actionPresetId") or "none").strip()[:40] or "none"
             self.presets.get_action(action_preset_id, strict=True)
-            solid_bg = bool(payload.get("solidBg", False))
-            force_solid_bg = bool(payload.get("forceSolidBg", False))
-            force_preset_lighting = bool(payload.get("forcePresetLighting", False))
+            solid_bg = bool(_parse_optional_bool(payload.get("solidBg"), "solidBg", False))
+            force_solid_bg = bool(_parse_optional_bool(payload.get("forceSolidBg"), "forceSolidBg", False))
+            force_preset_lighting = bool(_parse_optional_bool(payload.get("forcePresetLighting"), "forcePresetLighting", False))
             reroll_work_id = str(payload.get("rerollWorkId") or "").strip() or None
-            replace_existing = bool(payload.get("replaceActive", False))
+            replace_existing = bool(_parse_optional_bool(payload.get("replaceActive"), "replaceActive", False))
             active_run_id_hint = str(payload.get("activeRunId") or "").strip() or None
 
             session_id = str(payload.get("sessionId") or "").strip() or None
@@ -285,6 +319,7 @@ class JobManager:
                 "createdAt": time.time(),
                 "finishedAt": None,
                 "_units": units,
+                "_charIds": list(char_ids),
                 "_replaceRunId": replace_run_id,
             }
             with self._lock:
@@ -360,6 +395,48 @@ class JobManager:
         for jid in to_cancel:
             self.cancel_job(jid)
 
+    def wait_for_jobs_for_char(self, cid: str, timeout: float = 3.0) -> bool:
+        """Cancel queued/running jobs referencing `cid` and wait up to `timeout` for active ones to exit."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._submit_lock:
+            matching_ids: list[str] = []
+            with self._lock:
+                for jid, job in self._jobs.items():
+                    if job.get("status") not in ("queued", "running"):
+                        continue
+                    units = job.get("_units") or []
+                    unit_match = any(cid in (u["task"].target_char_ids or []) for u in units if u.get("task"))
+                    cid_match = cid in (job.get("_charIds") or [])
+                    if unit_match or cid_match:
+                        matching_ids.append(jid)
+            for jid in matching_ids:
+                self.cancel_job(jid)
+            while True:
+                with self._lock:
+                    still_active = any(
+                        (self._jobs.get(jid) or {}).get("status") in ("queued", "running")
+                        for jid in matching_ids
+                    )
+                if not still_active:
+                    return True
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.04)
+
+    def shutdown(self, timeout: float = 3.0) -> None:
+        self._shutdown.set()
+        self.cancel_all_pending()
+        with self._proc_lock:
+            procs = list(self._active_procs)
+        for proc in procs:
+            try:
+                self._terminate_proc(proc)
+            except OSError:
+                pass
+        self._queue.put(None)
+        if self._worker.is_alive():
+            self._worker.join(timeout=timeout)
+
     def _make_backend(self, channel: str) -> Any:
         settings = self.storage.get_internal_settings()
         if channel == "local_qwen":
@@ -371,6 +448,9 @@ class JobManager:
     def _run_loop(self) -> None:
         while True:
             job_id = self._queue.get()
+            if job_id is None:
+                self._queue.task_done()
+                break
             try:
                 self._execute_job(job_id)
             except Exception as exc:
@@ -464,6 +544,23 @@ class JobManager:
                     if not self._acquire_gpu_cancellable(cancel_ev):
                         self._finalize_cancelled(job)
                         return
+
+                    last_proc: list[Any] = [None]
+
+                    def _proc_register(proc: Any | None) -> None:
+                        with self._proc_lock:
+                            if last_proc[0] is not None:
+                                self._active_procs.discard(last_proc[0])
+                                last_proc[0] = None
+                            if proc is not None:
+                                self._active_procs.add(proc)
+                                last_proc[0] = proc
+                                if self._shutdown.is_set() or cancel_ev.is_set():
+                                    try:
+                                        self._terminate_proc(proc)
+                                    except OSError:
+                                        pass
+
                     try:
                         res = backend.generate_image(
                             task=task,
@@ -471,8 +568,10 @@ class JobManager:
                             quality=quality,
                             progress_cb=on_progress,
                             cancel_event=cancel_ev,
+                            proc_register=_proc_register,
                         )
                     finally:
+                        _proc_register(None)
                         self.gpu_lock.release()
                 else:
                     res = backend.generate_image(
@@ -571,9 +670,44 @@ class NaiwaServer(ThreadingHTTPServer):
         self.storage = StudioStorage(self.repo_root, self.presets, data_dir=data_dir)
         self.gpu_lock = threading.Lock()
         self.setup_runner = LocalSetupRunner()
+        self._shutdown_event = threading.Event()
+        self._preview_lock = threading.Lock()
+        self._preview_procs: set[Any] = set()
         # Bind socket BEFORE spawning background worker thread so port-in-use OSError leaves zero orphan threads
         super().__init__(server_address, NaiwaRequestHandler)
         self.jobs = JobManager(self.presets, self.storage, gpu_lock=self.gpu_lock)
+
+    def _make_preview_proc_register(self) -> Callable[[Any | None], None]:
+        last: list[Any] = [None]
+
+        def _reg(proc: Any | None) -> None:
+            with self._preview_lock:
+                if last[0] is not None:
+                    self._preview_procs.discard(last[0])
+                    last[0] = None
+                if proc is not None:
+                    self._preview_procs.add(proc)
+                    last[0] = proc
+                    if self._shutdown_event.is_set():
+                        try:
+                            JobManager._terminate_proc(proc)
+                        except OSError:
+                            pass
+
+        return _reg
+
+    def shutdown_workers(self, timeout: float = 3.0) -> None:
+        deadline = time.monotonic() + max(0.2, timeout)
+        self._shutdown_event.set()
+        with self._preview_lock:
+            preview_procs = list(self._preview_procs)
+        for proc in preview_procs:
+            try:
+                JobManager._terminate_proc(proc)
+            except OSError:
+                pass
+        self.jobs.shutdown(timeout=max(0.2, deadline - time.monotonic()))
+        self.setup_runner.shutdown(timeout=max(0.2, deadline - time.monotonic()))
 
     def server_bind(self) -> None:
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -932,7 +1066,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/works/batch-star":
                 ids = _parse_str_list(body.get("workIds"), "workIds", allow_empty=True)
-                starred = bool(body.get("starred", True))
+                starred = bool(_parse_optional_bool(body.get("starred"), "starred", True))
                 count = self.server.storage.batch_star_works(ids, starred)
                 self._send_json(HTTPStatus.OK, {"updated": count})
                 return
@@ -962,7 +1096,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 if not work_id:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的作品编号"})
                     return
-                starred = body.get("starred")
+                starred = _parse_optional_bool(body.get("starred"), "starred", None)
                 item = self.server.storage.toggle_work_star(work_id, starred=starred)
                 if not item:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到该作品"})
@@ -1005,37 +1139,55 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 preview_path = self.server.storage.tmp_dir / preview_name
                 is_demo_placeholder = False
 
-                if channel == "local_qwen":
-                    if not self.server.gpu_lock.acquire(timeout=0.5):
-                        self._send_json(
-                            HTTPStatus.CONFLICT,
-                            {"error": "本地显卡正在执行生图任务，请等待当前任务完成或取消后再生成自创角色预览。"},
-                        )
-                        return
-                    try:
+                try:
+                    if self.server._shutdown_event.is_set():
+                        raise InterruptedError("服务正在关闭，已取消预览生成")
+                    if channel == "local_qwen":
+                        if not self.server.gpu_lock.acquire(timeout=0.5):
+                            self._send_json(
+                                HTTPStatus.CONFLICT,
+                                {"error": "本地显卡正在执行生图任务，请等待当前任务完成或取消后再生成自创角色预览。"},
+                            )
+                            return
+                        proc_reg = self.server._make_preview_proc_register()
+                        try:
+                            prompt = self.server.presets.custom_template["sheet_prompt_pattern"].format(
+                                name=full_name, trait=trait
+                            )
+                            backend = LocalQwenBackend(
+                                self.server.storage.get_internal_settings(),
+                                self.server.storage.tmp_dir,
+                                presets=self.server.presets,
+                            )
+                            backend.generate_custom_sheet(
+                                base_sheet,
+                                prompt,
+                                preview_path,
+                                cancel_event=self.server._shutdown_event,
+                                proc_register=proc_reg,
+                            )
+                        finally:
+                            proc_reg(None)
+                            self.server.gpu_lock.release()
+                    elif channel == "cloud_ref":
                         prompt = self.server.presets.custom_template["sheet_prompt_pattern"].format(
                             name=full_name, trait=trait
                         )
-                        backend = LocalQwenBackend(
-                            self.server.storage.get_internal_settings(),
-                            self.server.storage.tmp_dir,
-                            presets=self.server.presets,
-                        )
+                        backend = CloudRefBackend(self.server.storage.get_internal_settings(), tmp_dir=self.server.storage.tmp_dir)
                         backend.generate_custom_sheet(base_sheet, prompt, preview_path)
-                    finally:
-                        self.server.gpu_lock.release()
-                elif channel == "cloud_ref":
-                    prompt = self.server.presets.custom_template["sheet_prompt_pattern"].format(
-                        name=full_name, trait=trait
-                    )
-                    backend = CloudRefBackend(self.server.storage.get_internal_settings(), tmp_dir=self.server.storage.tmp_dir)
-                    backend.generate_custom_sheet(base_sheet, prompt, preview_path)
-                else:
-                    is_demo_placeholder = True
-                    from PIL import Image as _Img
+                    else:
+                        is_demo_placeholder = True
+                        from PIL import Image as _Img
 
-                    with _Img.open(base_sheet) as im:
-                        im.convert("RGB").save(preview_path, "PNG")
+                        with _Img.open(base_sheet) as im:
+                            im.convert("RGB").save(preview_path, "PNG")
+                except InterruptedError as exc:
+                    preview_path.unlink(missing_ok=True)
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
+                    return
+                except Exception:
+                    preview_path.unlink(missing_ok=True)
+                    raise
 
                 self._send_json(
                     HTTPStatus.OK,
@@ -1054,8 +1206,8 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 trait = str(body.get("trait") or "").strip()
                 base_id = str(body.get("baseCharId") or "naiwa").strip()
                 preview_url = str(body.get("previewUrl") or "").strip().lstrip("/")
-                if not name or len(name) > 24 or len(trait) > 300:
-                    raise ValueError("角色名或特征描述长度不合法")
+                if not name or not trait or "\x00" in name or "\x00" in trait or len(name) > 24 or len(trait) > 300:
+                    raise ValueError("角色名或特征描述不合法")
                 if not preview_url.startswith("data/tmp/cc_prev_"):
                     raise ValueError("无效的角色预览地址")
                 preview_path = self.server.storage.resolve_media_url(preview_url)
@@ -1213,7 +1365,9 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 if not cid:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的角色编号"})
                     return
-                ok = self.server.storage.delete_custom_character(cid)
+                with self.server.jobs._submit_lock:
+                    self.server.jobs.wait_for_jobs_for_char(cid, timeout=3.0)
+                    ok = self.server.storage.delete_custom_character(cid)
                 if not ok:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到该自创角色"})
                     return

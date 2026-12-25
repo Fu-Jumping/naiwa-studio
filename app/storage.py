@@ -6,10 +6,12 @@ run replacement, orphan media cleanup, EXIF/alpha-safe uploads, and lock-free ZI
 
 from __future__ import annotations
 
+import copy
 import io
 import json
 import os
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -157,12 +159,31 @@ class StudioStorage:
         self._custom_chars = self._load_or_init_custom_chars()
         self._sessions = self._load_or_init_sessions()
         self._prune_stale_tmp_files()
+        self._prune_stale_upload_files()
 
     def _prune_stale_tmp_files(self, max_age_sec: float = 24 * 3600) -> None:
         now = time.time()
         try:
             for p in self.tmp_dir.iterdir():
                 if p.is_file():
+                    try:
+                        if (now - p.stat().st_mtime) > max_age_sec:
+                            p.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+        except OSError:
+            pass
+
+    def _prune_stale_upload_files(self, max_age_sec: float = 24 * 3600) -> None:
+        now = time.time()
+        with self._lock:
+            active_refs = self._collect_referenced_data_urls_locked()
+        try:
+            for p in self.uploads_dir.iterdir():
+                if p.is_file():
+                    rel_url = f"data/uploads/{p.name}"
+                    if rel_url in active_refs:
+                        continue
                     try:
                         if (now - p.stat().st_mtime) > max_age_sec:
                             p.unlink(missing_ok=True)
@@ -229,13 +250,30 @@ class StudioStorage:
         for sk in ("local_qil_path", "local_endpoint", "cloud_api_base", "cloud_model", "cloud_api_key"):
             if isinstance(raw.get(sk), str):
                 out[sk] = raw[sk].strip()
+        try:
+            out["local_endpoint"] = _validate_local_endpoint(str(out.get("local_endpoint") or ""))
+        except ValueError:
+            out["local_endpoint"] = base.get("local_endpoint", "http://127.0.0.1:8188")
+        try:
+            out["cloud_api_base"] = _validate_cloud_base_url(str(out.get("cloud_api_base") or ""))
+        except ValueError:
+            out["cloud_api_base"] = base.get("cloud_api_base", DEFAULT_CLOUD_API_BASE)
+            out["cloud_api_key"] = ""
         if not out.get("cloud_model"):
             out["cloud_model"] = "gpt-image-1"
         return out
 
     def _load_or_init_settings(self) -> dict[str, Any]:
-        env_local_ep = os.environ.get("NAIWA_LOCAL_ENDPOINT", "").strip() or "http://127.0.0.1:8188"
-        env_cloud_base = os.environ.get("NAIWA_CLOUD_API_BASE", "").strip() or DEFAULT_CLOUD_API_BASE
+        raw_local_ep = os.environ.get("NAIWA_LOCAL_ENDPOINT", "").strip()
+        try:
+            env_local_ep = _validate_local_endpoint(raw_local_ep) or "http://127.0.0.1:8188"
+        except ValueError:
+            env_local_ep = "http://127.0.0.1:8188"
+        raw_cloud_base = os.environ.get("NAIWA_CLOUD_API_BASE", "").strip()
+        try:
+            env_cloud_base = _validate_cloud_base_url(raw_cloud_base) or DEFAULT_CLOUD_API_BASE
+        except ValueError:
+            env_cloud_base = DEFAULT_CLOUD_API_BASE
         env_cloud_model = os.environ.get("NAIWA_CLOUD_MODEL", "").strip() or "gpt-image-1"
         defaults = {
             "layout": "chat",
@@ -420,7 +458,10 @@ class StudioStorage:
                 saved = json.loads(self._sessions_file.read_text(encoding="utf-8"))
                 if isinstance(saved, list) and len(saved) > 0:
                     return saved
-            except (OSError, json.JSONDecodeError):
+            except OSError:
+                # Never overwrite existing sessions.json on transient read/permission errors
+                return self._seed_default_sessions()
+            except json.JSONDecodeError:
                 pass
         seeded = self._seed_default_sessions()
         self._atomic_write_json(self._sessions_file, seeded)
@@ -587,35 +628,39 @@ class StudioStorage:
         cid = f"custom_{uuid.uuid4().hex[:10]}"
         cdir = self.custom_chars_dir / cid
         cdir.mkdir(parents=True, exist_ok=True)
-        sheet_dst = cdir / "sheet.png"
-        thumb_dst = cdir / "front.png"
-        with Image.open(preview_sheet_path) as im:
-            _composite_to_white_rgb(im).save(sheet_dst, "PNG")
-        crop_square_front_thumb(sheet_dst, thumb_dst)
+        try:
+            sheet_dst = cdir / "sheet.png"
+            thumb_dst = cdir / "front.png"
+            with Image.open(preview_sheet_path) as im:
+                _composite_to_white_rgb(im).save(sheet_dst, "PNG")
+            crop_square_front_thumb(sheet_dst, thumb_dst)
 
-        anatomy = base_char.get("anatomy", "biped")
-        generic_hints = {
-            "armless": "严格保持无手臂光滑圆润体态",
-            "quadruped": "保持四足圆润体态",
-            "biped": "保持自然可爱的双足圆润比例",
-        }
-        record = {
-            "id": cid,
-            "name": name,
-            "en_name": cid,
-            "anatomy": anatomy,
-            "sheet_path": f"data/custom_chars/{cid}/sheet.png",
-            "thumb_path": f"data/custom_chars/{cid}/front.png",
-            "sample_image": f"data/custom_chars/{cid}/front.png",
-            "identity_anchor": f"名为{name}的自创奶家族角色，融合{trait}特征",
-            "anatomy_hint": generic_hints.get(anatomy, "保持自然可爱的圆润比例"),
-            "default_style": base_char.get("default_style", "amber_noir_film"),
-            "is_custom": True,
-        }
-        with self._lock:
-            next_list = [*self._custom_chars, record]
-            self._atomic_write_json(self._custom_chars_file, next_list)
-            self._custom_chars = next_list
+            anatomy = base_char.get("anatomy", "biped")
+            generic_hints = {
+                "armless": "严格保持无手臂光滑圆润体态",
+                "quadruped": "保持四足圆润体态",
+                "biped": "保持自然可爱的双足圆润比例",
+            }
+            record = {
+                "id": cid,
+                "name": name,
+                "en_name": cid,
+                "anatomy": anatomy,
+                "sheet_path": f"data/custom_chars/{cid}/sheet.png",
+                "thumb_path": f"data/custom_chars/{cid}/front.png",
+                "sample_image": f"data/custom_chars/{cid}/front.png",
+                "identity_anchor": f"名为{name}的自创奶家族角色，融合{trait}特征",
+                "anatomy_hint": generic_hints.get(anatomy, "保持自然可爱的圆润比例"),
+                "default_style": base_char.get("default_style", "amber_noir_film"),
+                "is_custom": True,
+            }
+            with self._lock:
+                next_list = [*self._custom_chars, record]
+                self._atomic_write_json(self._custom_chars_file, next_list)
+                self._custom_chars = next_list
+        except Exception:
+            shutil.rmtree(cdir, ignore_errors=True)
+            raise
         # Clean up consumed preview file in tmp_dir
         try:
             if preview_sheet_path.resolve().is_relative_to(self.tmp_dir):
@@ -727,9 +772,15 @@ class StudioStorage:
         if raw_cids is None:
             char_ids = [self.presets.defaults["char_id"]]
         elif isinstance(raw_cids, list) and all(isinstance(x, str) and x.strip() for x in raw_cids) and raw_cids:
-            char_ids = [x.strip() for x in raw_cids[:8]]
+            if len(raw_cids) > 8:
+                raise ValueError("单次最多选择 8 位角色")
+            char_ids = [x.strip() for x in raw_cids]
         else:
             raise ValueError("charIds 必须是非空字符串列表")
+
+        raw_solid_bg = payload.get("solidBg")
+        if raw_solid_bg is not None and not isinstance(raw_solid_bg, bool):
+            raise ValueError("solidBg 必须是布尔值（true/false）")
 
         raw_cnt = payload.get("genCount", 1)
         if raw_cnt is None:
@@ -768,7 +819,7 @@ class StudioStorage:
                 "customStyleText": str(payload.get("customStyleText") or "")[:300],
                 "styleRefUrl": style_ref_url,
                 "ratio": ratio,
-                "solidBg": bool(payload.get("solidBg", False)),
+                "solidBg": bool(raw_solid_bg) if raw_solid_bg is not None else False,
                 "scenePresetId": str(payload.get("scenePresetId") or "free")[:40],
                 "actionPresetId": str(payload.get("actionPresetId") or "none")[:40],
                 "scene": str(payload.get("scene") or "")[:1000],
@@ -789,10 +840,15 @@ class StudioStorage:
     ) -> tuple[str, str, int, str | None]:
         """Append a fresh run cleanly. When `keep_versions=False`, defer replacing the old run until image #1 lands."""
         with self._lock:
-            sess = self.get_session(session_id) if session_id else (self._sessions[0] if self._sessions else None)
-            if sess is None:
+            existing_sess = self.get_session(session_id) if session_id else (self._sessions[0] if self._sessions else None)
+            if existing_sess is None:
                 created = self.create_session(run_meta)
-                sess = self.get_session(created["id"])
+                target_sid = created["id"]
+            else:
+                target_sid = existing_sess["id"]
+
+            cand_sessions = copy.deepcopy(self._sessions)
+            sess = next((s for s in cand_sessions if s["id"] == target_sid), None)
             assert sess is not None
 
             meta = dict(run_meta)
@@ -812,12 +868,25 @@ class StudioStorage:
                 sess["title"] = f"{scene_str[:12]} · {ch['name']}"
 
             replace_run_id: str | None = None
-            if not keep_versions and sess["runs"]:
-                if target_replace_run_id and any(r["id"] == target_replace_run_id for r in sess["runs"]):
-                    replace_run_id = target_replace_run_id
+            runs = sess["runs"]
+            if not keep_versions and runs:
+                start_idx: int | None = None
+                if target_replace_run_id:
+                    start_idx = next((i for i, r in enumerate(runs) if r["id"] == target_replace_run_id), None)
+                if start_idx is None:
+                    start_idx = max(0, min(int(sess.get("activeRunIndex", 0)), len(runs) - 1))
+                if runs[start_idx].get("items"):
+                    replace_run_id = runs[start_idx]["id"]
                 else:
-                    idx = max(0, min(int(sess.get("activeRunIndex", 0)), len(sess["runs"]) - 1))
-                    replace_run_id = sess["runs"][idx]["id"]
+                    for i in range(start_idx - 1, -1, -1):
+                        if runs[i].get("items"):
+                            replace_run_id = runs[i]["id"]
+                            break
+                    if replace_run_id is None:
+                        for i in range(len(runs) - 1, -1, -1):
+                            if runs[i].get("items"):
+                                replace_run_id = runs[i]["id"]
+                                break
 
             run_id = f"r_{uuid.uuid4().hex[:10]}"
             new_run = {
@@ -828,7 +897,8 @@ class StudioStorage:
             }
             sess["runs"].append(new_run)
             sess["activeRunIndex"] = len(sess["runs"]) - 1
-            self._atomic_write_json(self._sessions_file, self._sessions)
+            self._atomic_write_json(self._sessions_file, cand_sessions)
+            self._sessions = cand_sessions
             return sess["id"], run_id, sess["activeRunIndex"], replace_run_id
 
     def append_item_to_run(
@@ -840,7 +910,8 @@ class StudioStorage:
     ) -> bool:
         """Append generated item to run; atomically retire `replace_run_id` when the first item lands."""
         with self._lock:
-            sess = self.get_session(session_id)
+            cand_sessions = copy.deepcopy(self._sessions)
+            sess = next((s for s in cand_sessions if s["id"] == session_id), None)
             if not sess:
                 return False
             run = next((r for r in sess["runs"] if r["id"] == run_id), None)
@@ -861,7 +932,8 @@ class StudioStorage:
                     new_idx = next((i for i, r in enumerate(sess["runs"]) if r["id"] == run_id), len(sess["runs"]) - 1)
                     sess["activeRunIndex"] = new_idx
 
-            self._atomic_write_json(self._sessions_file, self._sessions)
+            self._atomic_write_json(self._sessions_file, cand_sessions)
+            self._sessions = cand_sessions
             self._safe_unlink_data_urls_locked(stale_urls)
             return True
 
@@ -870,10 +942,11 @@ class StudioStorage:
         if not session_id or not run_id:
             return False
         with self._lock:
-            si = next((i for i, s in enumerate(self._sessions) if s["id"] == session_id), -1)
+            cand_sessions = copy.deepcopy(self._sessions)
+            si = next((i for i, s in enumerate(cand_sessions) if s["id"] == session_id), -1)
             if si < 0:
                 return False
-            sess = self._sessions[si]
+            sess = cand_sessions[si]
             idx = next((i for i, r in enumerate(sess["runs"]) if r["id"] == run_id and not r.get("items")), -1)
             if idx < 0:
                 return False
@@ -887,7 +960,8 @@ class StudioStorage:
                 # Fresh/empty session whose first run failed or was cancelled cleanly returns to empty canvas
                 sess["runs"].pop(idx)
                 sess["activeRunIndex"] = 0
-            self._atomic_write_json(self._sessions_file, self._sessions)
+            self._atomic_write_json(self._sessions_file, cand_sessions)
+            self._sessions = cand_sessions
             return True
 
     def replace_work_image(
@@ -897,7 +971,8 @@ class StudioStorage:
         extra_fields: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         with self._lock:
-            for sess in self._sessions:
+            cand_sessions = copy.deepcopy(self._sessions)
+            for sess in cand_sessions:
                 for run in sess["runs"]:
                     for item in run["items"]:
                         if item["id"] == work_id:
@@ -908,9 +983,16 @@ class StudioStorage:
                                 for k in ("seed", "elapsedSec", "channel", "strategy", "charIds"):
                                     if k in extra_fields and extra_fields[k] is not None:
                                         item[k] = extra_fields[k]
+                            new_cap_path: Path | None = None
                             if item.get("captionStyle", "none") != "none" and item.get("captionText"):
-                                self._render_caption_locked(item)
-                            self._atomic_write_json(self._sessions_file, self._sessions)
+                                new_cap_path = self._render_caption_locked(item)
+                            try:
+                                self._atomic_write_json(self._sessions_file, cand_sessions)
+                            except Exception:
+                                if new_cap_path is not None:
+                                    new_cap_path.unlink(missing_ok=True)
+                                raise
+                            self._sessions = cand_sessions
                             self._safe_unlink_data_urls_locked(stale_urls)
                             return dict(item)
             return None
@@ -926,30 +1008,35 @@ class StudioStorage:
 
     def toggle_work_star(self, work_id: str, starred: bool | None = None) -> dict[str, Any] | None:
         with self._lock:
-            found = self.find_work(work_id)
-            if not found:
-                return None
-            _, _, item = found
-            item["starred"] = (not item.get("starred", False)) if starred is None else bool(starred)
-            self._atomic_write_json(self._sessions_file, self._sessions)
-            return dict(item)
+            cand_sessions = copy.deepcopy(self._sessions)
+            for sess in cand_sessions:
+                for run in sess["runs"]:
+                    for item in run["items"]:
+                        if item["id"] == work_id:
+                            item["starred"] = (not item.get("starred", False)) if starred is None else bool(starred)
+                            self._atomic_write_json(self._sessions_file, cand_sessions)
+                            self._sessions = cand_sessions
+                            return dict(item)
+            return None
 
     def batch_star_works(self, work_ids: list[str], starred: bool) -> int:
         id_set = set(work_ids)
         changed = 0
         with self._lock:
-            for sess in self._sessions:
+            cand_sessions = copy.deepcopy(self._sessions)
+            for sess in cand_sessions:
                 for run in sess["runs"]:
                     for item in run["items"]:
                         if item["id"] in id_set:
                             item["starred"] = bool(starred)
                             changed += 1
             if changed:
-                self._atomic_write_json(self._sessions_file, self._sessions)
+                self._atomic_write_json(self._sessions_file, cand_sessions)
+                self._sessions = cand_sessions
         return changed
 
-    def _render_caption_locked(self, item: dict[str, Any]) -> None:
-        old_cap = str(item.get("captionedImage") or "")
+    def _render_caption_locked(self, item: dict[str, Any]) -> Path | None:
+        """Render caption PNG onto disk for a candidate item copy; returns created Path (if any) without deleting old files prematurely."""
         style = str(item.get("captionStyle", "none"))
         text = str(item.get("captionText", "")).strip()
         if style == "none" or not text:
@@ -957,39 +1044,56 @@ class StudioStorage:
             if style == "none":
                 item["captionText"] = ""
             item["captionedImage"] = ""
-            if old_cap:
-                self._safe_unlink_data_urls_locked([old_cap])
-            return
+            return None
         src = self.resolve_media_url(item["image"])
         if not src:
             item["captionedImage"] = ""
-            return
+            return None
         safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(item["id"]))[:32] or "work"
         fname = f"cap_{safe_id}_{uuid.uuid4().hex[:6]}.png"
         dst = self.captioned_dir / fname
         render_captioned_image(src, dst, style, text)
         item["captionedImage"] = f"data/captioned/{fname}"
-        if old_cap:
-            self._safe_unlink_data_urls_locked([old_cap])
+        return dst
 
     def apply_work_caption(self, work_id: str, style: str, text: str) -> dict[str, Any] | None:
         if style not in VALID_CAPTION_STYLES:
             raise ValueError(f"不支持的后期配字样式：{style}")
         with self._lock:
-            found = self.find_work(work_id)
-            if not found:
+            cand_sessions = copy.deepcopy(self._sessions)
+            target_item: dict[str, Any] | None = None
+            for sess in cand_sessions:
+                for run in sess["runs"]:
+                    for item in run["items"]:
+                        if item["id"] == work_id:
+                            target_item = item
+                            break
+                    if target_item is not None:
+                        break
+                if target_item is not None:
+                    break
+            if target_item is None:
                 return None
-            _, _, item = found
+
+            old_cap = str(target_item.get("captionedImage") or "")
             clean_text = (text or "").strip()[:80]
             if style == "none" or not clean_text:
-                item["captionStyle"] = "none"
-                item["captionText"] = ""
+                target_item["captionStyle"] = "none"
+                target_item["captionText"] = ""
             else:
-                item["captionStyle"] = style
-                item["captionText"] = clean_text
-            self._render_caption_locked(item)
-            self._atomic_write_json(self._sessions_file, self._sessions)
-            return dict(item)
+                target_item["captionStyle"] = style
+                target_item["captionText"] = clean_text
+            new_cap_path = self._render_caption_locked(target_item)
+            try:
+                self._atomic_write_json(self._sessions_file, cand_sessions)
+            except Exception:
+                if new_cap_path is not None:
+                    new_cap_path.unlink(missing_ok=True)
+                raise
+            self._sessions = cand_sessions
+            if old_cap:
+                self._safe_unlink_data_urls_locked([old_cap])
+            return dict(target_item)
 
     def delete_works(self, work_ids: list[str]) -> tuple[int, list[str]]:
         """Delete works safely without disturbing active generating runs; returns `(removed_count, removed_run_ids)`."""
@@ -998,8 +1102,9 @@ class StudioStorage:
         removed_run_ids: list[str] = []
         stale_urls: list[str] = []
         with self._lock:
-            for si in range(len(self._sessions) - 1, -1, -1):
-                sess = self._sessions[si]
+            cand_sessions = copy.deepcopy(self._sessions)
+            for si in range(len(cand_sessions) - 1, -1, -1):
+                sess = cand_sessions[si]
                 for ri in range(len(sess["runs"]) - 1, -1, -1):
                     run = sess["runs"][ri]
                     before = len(run["items"])
@@ -1024,9 +1129,9 @@ class StudioStorage:
                             if ri < active:
                                 active -= 1
                             sess["activeRunIndex"] = max(0, min(active, len(sess["runs"]) - 1))
-                        elif len(self._sessions) > 1:
+                        elif len(cand_sessions) > 1:
                             removed_run_ids.append(run["id"])
-                            self._sessions.pop(si)
+                            cand_sessions.pop(si)
                             break
                         else:
                             # Last remaining session cleanly becomes an empty creation canvas
@@ -1034,7 +1139,8 @@ class StudioStorage:
                             sess["runs"].pop(ri)
                             sess["activeRunIndex"] = 0
             if removed:
-                self._atomic_write_json(self._sessions_file, self._sessions)
+                self._atomic_write_json(self._sessions_file, cand_sessions)
+                self._sessions = cand_sessions
                 self._safe_unlink_data_urls_locked(stale_urls)
         return removed, removed_run_ids
 
@@ -1042,7 +1148,8 @@ class StudioStorage:
         """Delete a run; returns `'deleted'`, `'not_found'`, or `'last_run'`."""
         stale_urls: list[str] = []
         with self._lock:
-            sess = self.get_session(session_id)
+            cand_sessions = copy.deepcopy(self._sessions)
+            sess = next((s for s in cand_sessions if s["id"] == session_id), None)
             if not sess:
                 return "not_found"
             idx = next((i for i, r in enumerate(sess["runs"]) if r["id"] == run_id), -1)
@@ -1059,7 +1166,8 @@ class StudioStorage:
             if idx < active:
                 active -= 1
             sess["activeRunIndex"] = max(0, min(active, len(sess["runs"]) - 1))
-            self._atomic_write_json(self._sessions_file, self._sessions)
+            self._atomic_write_json(self._sessions_file, cand_sessions)
+            self._sessions = cand_sessions
             self._safe_unlink_data_urls_locked(stale_urls)
             return "deleted"
 

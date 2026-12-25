@@ -266,6 +266,124 @@
       "icon": "ph-buildings",
       "thumb": null,
       "text": "未来感高楼雨夜天台与护栏边缘，远处层叠摩天楼在霓虹雨雾中闪烁冷暖光斑"
+    },
+    {
+      "id": "wc_lakeside_meadow",
+      "label": "阳光水彩湖畔草地",
+      "style_id": "luminous_watercolor",
+      "icon": "ph-sun-horizon",
+      "thumb": null,
+      "native_embed": true,
+      "text": "清透阳光洒在翠绿水彩草坡与波光粼粼的宁静湖面上，远处层叠浅蓝青山与洁白水彩云朵融为一体"
+    },
+    {
+      "id": "wc_cafe_terrace",
+      "label": "河畔水彩露天咖啡座",
+      "style_id": "luminous_watercolor",
+      "icon": "ph-coffee",
+      "thumb": null,
+      "text": "阳光透过树影洒在河畔石板路的露天咖啡座木桌椅上，空气中飘着清甜咖啡香与轻盈水彩氛围"
+    },
+    {
+      "id": "wc_greenhouse",
+      "label": "透明水彩玻璃花房",
+      "style_id": "luminous_watercolor",
+      "icon": "ph-plant",
+      "thumb": null,
+      "text": "通透明亮的复古玻璃花房内部，阳光穿过玻璃顶棚照亮满室郁郁葱葱的盆栽与湿润花草"
+    },
+    {
+      "id": "baroque_candle_desk",
+      "label": "烛光丝绒胡桃木书桌",
+      "style_id": "baroque_chiaroscuro",
+      "icon": "ph-flame",
+      "thumb": null,
+      "native_embed": true,
+      "text": "深沉典雅的暗调古典室内一角，铜烛台摇曳暖金火光映照在深红天鹅绒帷幔与胡桃木书桌上"
+    },
+    {
+      "id": "baroque_library",
+      "label": "烛光古典木质书阁",
+      "style_id": "baroque_chiaroscuro",
+      "icon": "ph-books",
+      "thumb": null,
+      "text": "高大古朴的深胡桃木顶天立地古典书架书阁，几盏暖金烛火在浓郁暗影中照亮复古皮面典籍"
+    },
+    {
+      "id": "cyano_botanical",
+      "label": "普鲁士蓝植物标本印",
+      "style_id": "cyanotype_blueprint",
+      "icon": "ph-leaf",
+      "thumb": null,
+      "native_embed": true,
+      "text": "深邃普鲁士蓝手工蓝晒棉浆纸上印着纤细精致的象牙白蕨类与野花植物标本剪影，四周带着化学药液刷痕边框"
+    },
+    {
+      "id": "cyano_coastal_wind",
+      "label": "蓝晒海风海岸灯塔",
+      "style_id": "cyanotype_blueprint",
+      "icon": "ph-lighthouse",
+      "thumb": null,
+      "text": "海风吹拂的悬崖海岸边矗立着一座静谧灯塔，整幅画面化作普鲁士蓝与象牙白交织的复古蓝晒光影印画"
+    },
+    {
+      "id": "nouveau_willow_river",
+      "label": "鸢尾垂柳金色河湾",
+      "style_id": "art_nouveau_litho",
+      "icon": "ph-flower-lotus",
+      "thumb": null,
+      "native_embed": true,
+      "text": "柔和金黄暮色下的宁静河湾，两岸盛开优雅紫色鸢尾花并垂落细密柳枝，四周环绕着新艺术曲线装饰花框"
+    },
+    {
+      "id": "nouveau_conservatory",
+      "label": "彩绘玻璃新艺术花厅",
+      "style_id": "art_nouveau_litho",
+      "icon": "ph-sparkle",
+      "thumb": null,
+      "text": "充满曲线铁艺拱窗与彩绘玻璃穹顶的典雅新艺术花厅，柔和暖光穿过彩色玻璃照亮四周藤蔓花枝"
+    },
+    {
+      "id": "clay_woodland",
+      "label": "黏土蘑菇苔藓林地",
+      "style_id": "clay_stopmotion",
+      "icon": "ph-tree",
+      "thumb": null,
+      "native_embed": true,
+      "text": "手工捏塑的苔藓绿黏土林地小径，路旁点缀着红白斑点黏土小蘑菇、圆润松树与悬吊棉花感黏土白云"
+    },
+    {
+      "id": "clay_bakery",
+      "label": "定格黏土迷你面包铺",
+      "style_id": "clay_stopmotion",
+      "icon": "ph-bread",
+      "thumb": null,
+      "text": "温暖治愈的微缩手工黏土面包小铺柜台前，木架上摆满胖乎乎的黏土牛角包与法棍，散发温柔暖光"
+    },
+    {
+      "id": "clay_campsite",
+      "label": "黏土微缩夜晚篝火营地",
+      "style_id": "clay_stopmotion",
+      "icon": "ph-campfire",
+      "thumb": null,
+      "text": "定格动画微缩森林空地上搭着可爱小帐篷，中央燃起橘黄暖光黏土篝火，头顶是深蓝夜空"
+    },
+    {
+      "id": "pixel_coastal_pier",
+      "label": "暮色像素悬崖木栈桥",
+      "style_id": "pixel_16bit",
+      "icon": "ph-waves",
+      "thumb": null,
+      "native_embed": true,
+      "text": "夕阳余晖洒在暮紫与暖橘交织的复古像素天际线上，悬崖下方是浪花拍岸的深蓝大海与木质海边栈桥"
+    },
+    {
+      "id": "pixel_arcade",
+      "label": "复古像素夜景游戏街角",
+      "style_id": "pixel_16bit",
+      "icon": "ph-game-controller",
+      "thumb": null,
+      "text": "霓虹点阵闪烁的复古像素风夜晚游戏厅街角，色彩明快的点阵店铺门面与发光像素街灯营造怀旧氛围"
     }
   ]
 }

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from app import win_native_frame
-from app.runtime_paths import get_default_data_dir, get_dotenv_candidates, get_resource_root
+from app.runtime_paths import get_app_dir, get_default_data_dir, get_dotenv_candidates, get_resource_root
 from app.server import NaiwaServer, create_server
 from start import load_dotenv
 
@@ -112,14 +112,14 @@ class DesktopWindowAPI:
             dialog_type = getattr(getattr(webview, "FileDialog", None), "OPEN", None)
             if dialog_type is None:
                 dialog_type = getattr(webview, "OPEN_DIALOG", 10)
-            file_types = ("本地千问程序 (qil.exe)", "所有文件 (*.*)") if os.name == "nt" else ("qil 可执行文件 (*)",)
+            file_types = ("本地千问程序 (*.exe)", "所有文件 (*.*)") if os.name == "nt" else ("所有文件 (*.*)",)
             selected = self._window.create_file_dialog(dialog_type, allow_multiple=False, file_types=file_types)
             if isinstance(selected, (list, tuple)) and selected:
                 return str(selected[0])
             if isinstance(selected, str):
                 return selected
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"打开文件选择框失败：{exc}", file=sys.stderr, flush=True)
         return ""
 
 
@@ -172,10 +172,13 @@ def main(argv: list[str] | None = None) -> int:
     win_native_frame.configure_dotnet_dpi_scaling()
 
     repo_root = get_resource_root(Path(__file__))
+    app_env = get_app_dir(repo_root) / ".env"
+    load_dotenv(app_env)
     data_dir = get_default_data_dir(repo_root)
     data_dir.mkdir(parents=True, exist_ok=True)
     for env_path in get_dotenv_candidates(repo_root, data_dir):
-        load_dotenv(env_path)
+        if env_path != app_env:
+            load_dotenv(env_path)
 
     server = _create_desktop_server(repo_root=repo_root, data_dir=data_dir, requested_port=args.port)
     actual_port = server.server_address[1]
@@ -230,8 +233,7 @@ def main(argv: list[str] | None = None) -> int:
         )
     finally:
         try:
-            server.jobs.cancel_all_pending()
-            server.setup_runner.cancel()
+            server.shutdown_workers(timeout=3.0)
         except Exception:
             pass
         try:

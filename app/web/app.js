@@ -89,6 +89,7 @@
   let pollSeq = 0;
   let pollAbort = null;
   let pollFailCount = 0;
+  const queuedJobRunIds = new Map();
   let wakeLockSentinel = null;
   let enhanceToken = 0;
   let ccPreviewSeq = 0;
@@ -1556,6 +1557,8 @@
           characters = characters.filter((c) => c.id !== cid);
           state.selectedCharIds = state.selectedCharIds.filter((id) => id !== cid);
           if (!state.selectedCharIds.length && characters.length) state.selectedCharIds = [characters[0].id];
+          if (state.selectedCharIds.length < 2 && state.genMode !== "single") state.genMode = "single";
+          if (state.worksCharFilter === cid) state.worksCharFilter = "all";
           renderAssetsView();
           renderCharacterSelectors();
           syncStudioUI();
@@ -1797,7 +1800,7 @@
       document.body.appendChild(a);
       a.click();
       a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 1500);
+      setTimeout(() => URL.revokeObjectURL(url), 30000);
       showToast(`已打包下载 ${workIds.length} 张作品（ZIP）`);
     } catch (err) {
       showToast(err.message);
@@ -1952,6 +1955,7 @@
       if (hasRunning && !isReplaceMode) {
         // Real queue mode: keep tracking current active job and queue the new job ID!
         state.queuedJobIds.push(job.id);
+        if (job.runId) queuedJobRunIds.set(job.id, job.runId);
         mergeSessionsFromServer(resSess.sessions);
         renderHistory();
         syncStudioUI();
@@ -1961,6 +1965,7 @@
 
       if (isReplaceMode) {
         state.queuedJobIds = [];
+        queuedJobRunIds.clear();
       }
 
       state.activeJob = job;
@@ -2149,6 +2154,7 @@
         // Step automatically to next queued job if user queued additional runs
         if (state.queuedJobIds.length > 0) {
           const nextJobId = state.queuedJobIds.shift();
+          queuedJobRunIds.delete(nextJobId);
           state.jobStartedAt = Date.now();
           startPollingJob(nextJobId, { fromQueue: true });
         } else {
@@ -2163,9 +2169,16 @@
         }
         state.activeJob = null;
         state.jobStartedAt = 0;
-        releaseWakeLock();
         syncStudioUI();
         showToast(`查询生成进度中断：${err.message}`);
+        if (state.queuedJobIds.length > 0) {
+          const nextJobId = state.queuedJobIds.shift();
+          queuedJobRunIds.delete(nextJobId);
+          state.jobStartedAt = Date.now();
+          startPollingJob(nextJobId, { fromQueue: true });
+        } else {
+          releaseWakeLock();
+        }
       }
     };
     pollTimer = setTimeout(poll, 220);
@@ -2627,6 +2640,13 @@
       }
       try {
         const res = await apiJson(`/api/sessions/${encodeURIComponent(sess.id)}/runs/${encodeURIComponent(run.id)}`, { method: "DELETE" });
+        state.queuedJobIds = state.queuedJobIds.filter((jid) => {
+          if (queuedJobRunIds.get(jid) === run.id) {
+            queuedJobRunIds.delete(jid);
+            return false;
+          }
+          return true;
+        });
         mergeSessionsFromServer(res.sessions);
         lastMultiStageSig = "";
         renderHistory();
@@ -2638,6 +2658,7 @@
         if (deletedActiveJob) {
           if (state.queuedJobIds.length > 0) {
             const nextJobId = state.queuedJobIds.shift();
+            queuedJobRunIds.delete(nextJobId);
             state.jobStartedAt = Date.now();
             startPollingJob(nextJobId, { fromQueue: true });
           } else {
@@ -3053,7 +3074,7 @@
         showToast(err.message);
       }
     };
-    $("#browse-qil-btn")?.addEventListener("click", () => pickLocalQilWithNativeDialog(false));
+    $("#browse-qil-btn")?.addEventListener("click", () => pickLocalQilWithNativeDialog(true));
     $("#onboard-browse-qil-btn")?.addEventListener("click", () => pickLocalQilWithNativeDialog(true));
 
     $("#save-engine-settings-btn").addEventListener("click", async () => {
@@ -3090,7 +3111,16 @@
           method: "POST",
           body: JSON.stringify({ local_qil_path: probePath }),
         });
-        syncEnvironmentUI(false);
+        const prevSavedPath = (serverSettings.saved_local_qil_path || "").trim();
+        if (probePath && environment.qil_found && probePath !== prevSavedPath) {
+          serverSettings = await apiJson("/api/settings", {
+            method: "PUT",
+            body: JSON.stringify({ local_qil_path: probePath }),
+          });
+          syncEnvironmentUI(true);
+        } else {
+          syncEnvironmentUI(false);
+        }
         if (environment.local_ready) {
           showToast("本机千问引擎与模型权重检测通过，可直接出图");
         } else if (environment.qil_found) {
@@ -3152,6 +3182,7 @@
     });
 
     let installPollTimer = null;
+    let installPollFailCount = 0;
     const renderLocalInstallProgress = (st) => {
       const wrap = $("#local-install-progress-wrap");
       const txt = $("#local-install-status-text");
@@ -3176,6 +3207,7 @@
       clearTimeout(installPollTimer);
       try {
         const st = await apiJson("/api/setup/install-status");
+        installPollFailCount = 0;
         renderLocalInstallProgress(st);
         if (st.running) {
           installPollTimer = setTimeout(pollLocalInstall, 1000);
@@ -3192,13 +3224,21 @@
           showToast(st.error || st.stageText || "安装已结束");
         }
       } catch (err) {
-        showToast(err.message);
+        installPollFailCount += 1;
+        if (installPollFailCount <= 3) {
+          installPollTimer = setTimeout(pollLocalInstall, 1200);
+          return;
+        }
+        if ($("#install-local-models-btn")) $("#install-local-models-btn").disabled = false;
+        if ($("#cancel-local-install-btn")) $("#cancel-local-install-btn").hidden = true;
+        showToast(`查询安装进度失败：${err.message}`);
       }
     };
     resumeLocalInstallIfRunning = async () => {
       try {
         const st = await apiJson("/api/setup/install-status");
         if (st.running) {
+          installPollFailCount = 0;
           renderLocalInstallProgress(st);
           clearTimeout(installPollTimer);
           installPollTimer = setTimeout(pollLocalInstall, 1000);
@@ -3209,7 +3249,17 @@
     };
     $("#install-local-models-btn")?.addEventListener("click", async () => {
       clearTimeout(installPollTimer);
+      installPollFailCount = 0;
       try {
+        const customQilPath = ($("#local-qil-path-input").value || "").trim();
+        const prevSavedPath = (serverSettings.saved_local_qil_path || "").trim();
+        if (customQilPath && customQilPath !== prevSavedPath) {
+          serverSettings = await apiJson("/api/settings", {
+            method: "PUT",
+            body: JSON.stringify({ local_qil_path: customQilPath }),
+          });
+          syncEnvironmentUI(true);
+        }
         await apiJson("/api/setup/install-local", {
           method: "POST",
           body: JSON.stringify({

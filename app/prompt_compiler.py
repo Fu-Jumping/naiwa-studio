@@ -24,14 +24,17 @@ from typing import Any
 from app.presets_loader import PresetBundle
 
 SCENE_LOCATION_KEYWORDS: tuple[str, ...] = (
-    "便利店", "地铁", "海边", "雪地", "超市", "后厨", "厨房", "咖啡", "咖啡馆", "湖面",
-    "街头", "街角", "教室", "工位", "办公室", "走廊", "公园", "山坡", "草地", "屋檐",
-    "车厢", "火锅", "餐馆", "拉面", "拉面摊", "书桌", "卧室", "阳台", "露营", "篝火",
-    "公交", "站台", "石桥", "江南", "温泉", "森林", "操场", "图书馆", "沙漠", "雪山",
+    "便利店", "地铁", "海边", "雪地", "超市", "后厨", "厨房", "咖啡", "咖啡馆", "咖啡座", "湖面", "湖畔",
+    "街头", "街角", "教室", "工位", "办公室", "走廊", "公园", "山坡", "草坡", "草地", "屋檐",
+    "车厢", "火锅", "餐馆", "拉面", "拉面摊", "书桌", "桌面", "卧室", "阳台", "露营", "营地", "篝火",
+    "公交", "站台", "石桥", "小桥", "江南", "温泉", "森林", "林地", "操场", "图书馆", "书阁", "沙漠", "雪山",
     "商场", "酒吧", "电影院", "机场", "高铁", "海滩", "太空", "月球", "火星", "池塘",
-    "夜市", "天台", "电梯", "菜市场", "游乐场", "花海", "竹林", "木屋", "客厅", "窗边",
-    "书房", "游轮", "甲板", "宇宙", "空间站", "宿舍", "奶茶店", "甜品店", "书店", "医院",
-    "学校", "教堂", "古堡", "草原", "泳池", "飞机", "火车", "舞台", "雪道", "滑雪场", "网吧", "游艇",
+    "夜市", "天台", "电梯", "菜市场", "游乐场", "游戏厅", "花海", "花园", "花架", "花房", "花厅",
+    "竹林", "木屋", "客厅", "窗边", "书房", "游轮", "甲板", "宇宙", "空间站", "宿舍", "奶茶店",
+    "甜品店", "书店", "面包铺", "医院", "学校", "教堂", "古堡", "草原", "麦田", "泳池", "飞机",
+    "火车", "舞台", "雪道", "滑雪场", "网吧", "游艇", "木栈道", "栈桥", "展墙", "展台", "展示台",
+    "画廊", "山巅", "崖畔", "悬崖", "海浪", "礁石", "山丘", "雨巷", "灯塔", "拱门", "壁龛",
+    "河湾", "村庄", "标本", "小径", "长椅", "小院", "柜台", "沙发",
 )
 
 # Explicit time-of-day words outweigh ambient objects like "路灯" / "晴朗"
@@ -65,22 +68,34 @@ INDOOR_SCENE_KEYWORDS: tuple[str, ...] = (
 )
 
 NIGHT_STYLES = {"amber_noir_film", "neon_rain_cyber"}
-DAY_STYLES = {"azure_horizon", "pastel_mist", "impressionist_oil", "needle_felt_craft", "risograph_zine"}
+DAY_STYLES = {
+    "azure_horizon", "pastel_mist", "impressionist_oil", "needle_felt_craft",
+    "risograph_zine", "luminous_watercolor", "clay_stopmotion",
+}
+DRAMATIC_DARK_STYLES = {"baroque_chiaroscuro"}
 STUDIO_STYLES = {"cobalt_gallery", "biscuit_softbox"}
 # Styles whose reference board carries strong real-world lighting rather than flat brushwork/craft texture
 LIGHTING_BOARD_DROP_STYLES = {
-    "azure_horizon", "amber_noir_film", "retro_ccd_flash", "pastel_mist",
+    "azure_horizon", "amber_noir_film", "pastel_mist",
     "cobalt_gallery", "biscuit_softbox", "neon_rain_cyber",
 }
-FLAT_MEDIA_STYLES = {"shuimo_ink", "ukiyoe_woodblock", "risograph_zine"}
-NON_PHOTO_MATERIAL_STYLES = {"impressionist_oil", "shuimo_ink", "ukiyoe_woodblock", "risograph_zine", "needle_felt_craft"}
+FLAT_MEDIA_STYLES = {
+    "shuimo_ink", "ukiyoe_woodblock", "risograph_zine",
+    "luminous_watercolor", "cyanotype_blueprint", "art_nouveau_litho", "pixel_16bit",
+}
+NON_PHOTO_MATERIAL_STYLES = {
+    "impressionist_oil", "shuimo_ink", "ukiyoe_woodblock", "risograph_zine", "needle_felt_craft",
+    "luminous_watercolor", "baroque_chiaroscuro", "cyanotype_blueprint",
+    "art_nouveau_litho", "clay_stopmotion", "pixel_16bit",
+}
 
 PROP_HAND_KEYWORDS: tuple[str, ...] = (
     "拿着", "举着", "举起", "举杯", "捧着", "撑着", "打着", "打伞", "端着", "握着", "提着", "拎着",
     "托着", "双手", "单手", "手里", "挥着", "挥手", "比心", "筷子", "碰杯", "抱着", "抓着",
     "钓鱼", "写代码", "看书", "玩手机", "弹吉他", "喝", "吃", "烤",
+    "捂脸", "竖起", "大拇指", "指着", "单手指向", "指向", "放大镜", "颠锅", "平底锅", "锅",
 )
-HEAD_WEAR_KEYWORDS: tuple[str, ...] = ("帽", "头盔", "眼镜", "墨镜", "耳机", "皇冠", "发箍", "头巾", "围巾")
+HEAD_WEAR_KEYWORDS: tuple[str, ...] = ("帽", "头盔", "眼镜", "墨镜", "耳机", "皇冠", "发箍", "头巾", "围巾", "竹蜻蜓", "厨师帽")
 EYE_OCCLUSION_KEYWORDS: tuple[str, ...] = ("墨镜", "太阳镜", "护目镜", "眼罩", "蒙眼", "泳镜")
 EYE_EXPRESSION_KEYWORDS: tuple[str, ...] = ("闭眼", "微闭", "眯眼", "打瞌睡", "睡觉", "睡着", "打盹", "眨眼", "流泪", "大哭")
 
@@ -93,7 +108,12 @@ EXPLICIT_QUOTED_TEXT_RE = re.compile(
     r"(?:写|印|刻|字|牌|幅|匾|联|标|语|纸|黑板|卷轴|sign|banner|word|text|says?|read(?:s|ing)?).{0,16}[“「『\"'].{1,28}[”」』\"']",
     re.IGNORECASE,
 )
-STYLE_NO_TEXT_RE = re.compile(r"[，,；;]\s*(?:画面绝对无(?:书法文字或红色印章|任何文字或方章|文字或字母)|背景灯箱纯色发光无杂乱乱码文字)")
+STYLE_NO_TEXT_RE = re.compile(
+    r"[，,；;]\s*(?:"
+    r"(?:画面)?绝对无(?:界面血条、对话框或)?(?:书法文字或红色印章|任何文字[、或](?:方章|签名或水印|签名|标签或字母|标题栏或字母|水印)|文字或字母|任何文字)"
+    r"|背景灯箱纯色发光无杂乱乱码文字"
+    r")"
+)
 
 ARMLESS_HAND_VERB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (
@@ -108,11 +128,40 @@ ARMLESS_HAND_VERB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
 
 QUADRUPED_HAND_VERB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (
-        re.compile(r"(?:用)?(?:双手|两手|手里|手中)(?:高高地?|紧紧地?|开心地?|轻轻地?|稳稳地?)?(?:高举着|举着|举起|捧着|端着|托着|拿着|握着|提着|拎着|抓着|抱着)"),
+        re.compile(r"(?:用)?(?:双手|单手|两手|手里|手中)?(?:高举着|举着|举起|拿起|拿着|拿|握着|握|使用|用)[^，。；！？]{0,8}筷子"),
+        "四足乖巧趴在碗边低头",
+    ),
+    (
+        re.compile(r"(?<!放着)(?<!摆着)(?<!搁着)(?:使用|夹着)?筷子"),
+        "四足乖巧趴在碗边低头",
+    ),
+    (re.compile(r"(?:手里|手中)?(?:撑着|打着)(?=[^，。；！？]{0,8}伞)"), "头戴小雨帽且身旁地面稳稳斜靠着"),
+    (re.compile(r"打伞"), "头戴透明小雨帽且身旁地面稳稳斜靠着雨伞"),
+    (
+        re.compile(r"(?:用)?(?:双手|单手|两手|手里|手中)?(?:高高地?|紧紧地?|开心地?|轻轻地?|稳稳地?)?(?:高举着|举着|举起|捧着|端着|托着|拿着|握着|提着|拎着|抓着|抱着)"),
         "四足乖巧待在旁边，身前稳稳摆放着",
     ),
-    (re.compile(r"(?:用)?(?:双手|单手|手里|手中)?(?:举起|拿着|握着)筷子"), "四足趴在碗边低头大口"),
-    (re.compile(r"(?:双手|两手)叉腰"), "四足稳稳挺立"),
+    (re.compile(r"(?:双手|两手)?叉腰"), "四足稳稳挺立"),
+    (re.compile(r"(?:高高地?)?(?:举手|挥着手|挥手|招手|比心|鼓掌|拍手)"), "四足乖巧坐好并轻抬小前爪互动"),
+)
+
+NON_BIPED_MIXED_HAND_VERB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"(?:用)?(?:双手|单手|两手|手里|手中)?(?:举起|拿起|拿着|握着|用)[^，。；！？]{0,6}筷子"),
+        "低头凑近碗边不用手",
+    ),
+    (
+        re.compile(r"(?:用)?(?:双手|单手|手里|手中)?(?:高举着|举着|举起|拿着|握着|用)?筷子"),
+        "低头凑近碗边",
+    ),
+    (re.compile(r"(?:手里|手中)?(?:撑着|打着)(?=[^，。；！？]{0,8}伞)"), "身旁地面稳稳斜靠着"),
+    (re.compile(r"打伞"), "头戴透明小雨帽且身旁地面稳稳斜靠着雨伞"),
+    (
+        re.compile(r"(?:用)?(?:双手|单手|两手|手里|手中)?(?:高高地?|紧紧地?|开心地?|轻轻地?|稳稳地?)?(?:高举着|举着|举起|捧着|端着|托着|拿着|握着|提着|拎着|抓着|抱着)"),
+        "身旁紧挨着稳稳摆放着",
+    ),
+    (re.compile(r"(?:双手|两手)?叉腰"), "稳稳挺立"),
+    (re.compile(r"(?:高高地?)?(?:举手|挥着手|挥手|招手|比心|鼓掌|拍手)"), "欢快地凑近互动"),
 )
 
 
@@ -149,6 +198,7 @@ class CompiledTask:
     conflicts_resolved: list[dict[str, str]] = field(default_factory=list)
     slots_used: dict[str, str] = field(default_factory=dict)
     style_name: str = ""
+    style_ref_is_board: bool = False
 
 
 def _first_match(text: str, keywords: tuple[str, ...]) -> str | None:
@@ -205,6 +255,11 @@ def _detect_lighting_conflict(scene_text: str, style_id: str | None) -> tuple[bo
     elif style_id in NIGHT_STYLES:
         if bucket in ("day", "sunset"):
             return True, time_kw, bucket
+    elif style_id in DRAMATIC_DARK_STYLES:
+        if bucket in ("day", "sunset"):
+            return True, time_kw, bucket
+        if effective_weather:
+            return True, effective_weather, bucket
     elif style_id in STUDIO_STYLES:
         if bucket in ("night", "sunset", "day"):
             return True, time_kw, bucket
@@ -259,24 +314,57 @@ def _adapt_scene_text_for_anatomy(
     scene_text: str,
     target_chars: list[dict[str, Any]],
 ) -> tuple[str, list[dict[str, str]]]:
-    """Neutralize impossible positive hand verbs in free-text prompts for armless / quadruped chars."""
+    """Neutralize impossible positive hand verbs in free-text prompts for armless / quadruped / mixed-anatomy chars."""
     if not scene_text or not target_chars:
         return scene_text, []
     anatomies = {str(c.get("anatomy") or "biped") for c in target_chars}
-    if len(anatomies) != 1:
-        return scene_text, []
-    only = next(iter(anatomies))
-    if only == "armless":
-        rules = ARMLESS_HAND_VERB_RULES
-        role_label = "无手"
-    elif only == "quadruped":
-        rules = QUADRUPED_HAND_VERB_RULES
-        role_label = "四足"
+    if len(anatomies) == 1:
+        only = next(iter(anatomies))
+        if only == "armless":
+            rules = ARMLESS_HAND_VERB_RULES
+            role_label = "无手"
+        elif only == "quadruped":
+            rules = QUADRUPED_HAND_VERB_RULES
+            role_label = "四足"
+        else:
+            return scene_text, []
+    elif "biped" not in anatomies:
+        rules = NON_BIPED_MIXED_HAND_VERB_RULES
+        role_label = "无手及四足"
     else:
-        return scene_text, []
+        # Mixed biped + non-biped group: keep bipeds' hand action intact while grounding non-bipeds
+        matched_phrases: list[str] = []
+        for pattern, _ in (*ARMLESS_HAND_VERB_RULES, *QUADRUPED_HAND_VERB_RULES):
+            for m in pattern.finditer(scene_text):
+                token = m.group(0)
+                if token and token not in matched_phrases:
+                    matched_phrases.append(token)
+        if not matched_phrases:
+            return scene_text, []
+        bipeds = [c["name"] for c in target_chars if (c.get("anatomy") or "biped") == "biped"]
+        non_bipeds = [c for c in target_chars if (c.get("anatomy") or "biped") != "biped"]
+        non_biped_names = "、".join(c["name"] for c in non_bipeds)
+        biped_names = "、".join(bipeds)
+        shown = "、".join(matched_phrases[:2])
+        non_biped_anatomies = {str(c.get("anatomy") or "biped") for c in non_bipeds}
+        if non_biped_anatomies == {"armless"}:
+            role_tag = "无手臂"
+        elif non_biped_anatomies == {"quadruped"}:
+            role_tag = "四足"
+        else:
+            role_tag = "无手臂/四足"
+        scoped = (
+            f"{scene_text}（其中{biped_names}可正常做出手部动作，但{non_biped_names}严格保持{role_tag}原貌、"
+            f"绝不长出多余手臂或让道具悬空，相关道具稳稳摆放在{non_biped_names}身旁地面或桌面上）"
+        )
+        notice = {
+            "type": "anatomy_action_adapted",
+            "message": f"检测到混合体态同框中{role_tag}角色“{non_biped_names}”搭配手部动作“{shown}”，已补充局部落地约束以防长出多余手臂或道具悬空",
+        }
+        return scoped, [notice]
 
     adapted = scene_text
-    matched_phrases: list[str] = []
+    matched_phrases = []
     for pattern, repl in rules:
         def _sub(m: re.Match[str], _r: str = repl) -> str:
             token = m.group(0)
@@ -507,13 +595,15 @@ def _compile_single_slice(
 
     # Layer 1 & Layer 2 conflict check: solid white background vs explicit scene description
     matched_loc = _first_match(scene_text, SCENE_LOCATION_KEYWORDS)
+    has_official_env_scene = bool(req.scene_preset_id and req.scene_preset_id != "free" and raw_scene_text)
     effective_solid_bg = bool(req.solid_bg)
-    if effective_solid_bg and matched_loc and req.auto_yield_bg and not req.force_solid_bg:
+    if effective_solid_bg and (matched_loc or has_official_env_scene) and req.auto_yield_bg and not req.force_solid_bg:
         effective_solid_bg = False
+        yield_reason = f"场景词“{matched_loc}”" if matched_loc else "预设环境场景"
         conflicts.append(
             {
                 "type": "solid_bg_yielded",
-                "message": f"检测到场景词“{matched_loc}”，已自动让位关闭纯白底以渲染完整环境",
+                "message": f"检测到{yield_reason}，已自动让位关闭纯白底以渲染完整环境",
                 "override_key": "force_solid_bg",
                 "override_label": "强制纯白底",
             }
@@ -570,8 +660,8 @@ def _compile_single_slice(
             style_idx = 2 + len(char_paths)
             ref_imgs.append(Path(req.style_ref_path))
             style_desc = f"，主体笔触与材质风格参考 <image{style_idx}>，但完全去掉其原有背景只保留纯白底"
-        elif req.style_mode == "world" and req.style_id:
-            st = presets.get_style(req.style_id, strict=True)
+        elif req.style_mode == "world":
+            st = presets.get_style(req.style_id or presets.defaults["style_id"], strict=True)
             if st["id"] in NON_PHOTO_MATERIAL_STYLES:
                 tex = _strip_no_text_clause(st["slots"]["texture"], wants_explicit_text)
                 style_desc = f"，主体材质与笔触呈现{st['name']}风格（{tex}）"
@@ -730,7 +820,10 @@ def _compile_single_slice(
     # When a photographic/neon-lighting board clashes with requested lighting/weather,
     # drop the clashing board completely (halves 8 GB VRAM latency & prevents sky/neon bleed!)
     scene_clause = scene_text or f"展现{style['name']}艺术氛围的轻松治愈日常场景"
-    if style["id"] in NIGHT_STYLES:
+    if style["id"] in DRAMATIC_DARK_STYLES:
+        avoid_orig_light = "不要出现违和的暗调戏剧聚光或黑底背景"
+        yield_board_desc = "暗调戏剧聚光"
+    elif style["id"] in NIGHT_STYLES:
         avoid_orig_light = "不要出现违和的暗夜霓虹、湿漉雨夜或夜间暗光"
         yield_board_desc = "暗夜或霓虹光照"
     elif style["id"] in STUDIO_STYLES:
@@ -828,6 +921,7 @@ def _compile_single_slice(
         conflicts_resolved=conflicts,
         slots_used=slots_used,
         style_name=style["name"],
+        style_ref_is_board=True,
     )
 
 

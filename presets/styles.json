@@ -199,6 +199,102 @@
         "texture": "潮湿沥青镜面水洼、清晰雨丝与电影级高反差夜景写实质感，背景灯箱纯色发光无杂乱乱码文字",
         "composition": "纵深感雨巷透视与前景水洼倒影构图"
       }
+    },
+    {
+      "id": "luminous_watercolor",
+      "name": "澄光水彩",
+      "en_name": "Luminous Watercolor",
+      "category": "painting",
+      "board_path": "assets/styles/luminous_watercolor.jpg",
+      "sample_image": "assets/showcase/watercolor_naiwa.png",
+      "recommended_ratio": "3:4",
+      "scene_affinity": ["湖畔", "草地", "花园", "花房", "咖啡", "阳光", "清晨"],
+      "slots": {
+        "lighting": "通透饱满的户外晴朗日光，高光保留自然纸白留白，柔和透明阴影泛着冷蓝浅紫水彩反射",
+        "palette": "明亮澄澈天蓝、暖蜜桃金、嫩草绿与透明钴蓝颜料层次晕染",
+        "texture": "冷压全棉水彩纸肌理、湿画法透明颜料水痕边缘、自然混色晕染与飞白质感，画面绝对无任何文字、签名或水印",
+        "composition": "通透轻盈的水彩风景插画构图，保留呼吸感纸白留白"
+      }
+    },
+    {
+      "id": "baroque_chiaroscuro",
+      "name": "巴洛克明暗",
+      "en_name": "Baroque Chiaroscuro",
+      "category": "painting",
+      "board_path": "assets/styles/baroque_chiaroscuro.jpg",
+      "sample_image": "assets/showcase/baroque_xiaonaiwa.png",
+      "recommended_ratio": "3:4",
+      "scene_affinity": ["烛光", "木桌", "书阁", "丝绒", "古典", "油画", "室内"],
+      "slots": {
+        "lighting": "伦勃朗式强烈侧向暖金聚光与烛火高光，周围环境沉入深邃浓郁的暗褐投影",
+        "palette": "深胡桃木褐、暗酒红天鹅绒、古铜金高光与厚重暗棕阴影",
+        "texture": "古典亚麻画布细密肌理、多层油画透明罩染光泽与厚实高光笔触，画面绝对无任何文字或签名",
+        "composition": "戏剧性明暗对比强烈的古典静物与室内肖像构图"
+      }
+    },
+    {
+      "id": "cyanotype_blueprint",
+      "name": "蓝晒植物印",
+      "en_name": "Cyanotype Blueprint",
+      "category": "print",
+      "board_path": "assets/styles/cyanotype_blueprint.jpg",
+      "sample_image": "assets/showcase/cyano_naidan.png",
+      "recommended_ratio": "3:4",
+      "scene_affinity": ["植物", "标本", "蕨叶", "海岸", "灯塔", "蓝晒", "复古"],
+      "slots": {
+        "lighting": "经典铁盐日光显影单色成像光感，以普鲁士蓝深浅阶调表现轮廓与剪影层次",
+        "palette": "浓郁普鲁士深蓝底色搭配清透象牙白与浅灰蓝反白成像",
+        "texture": "手工粗纹棉浆纸纤维肌理、铁盐蓝晒药液刷涂毛边与晒印细腻粒感，画面绝对无任何文字、标签或字母",
+        "composition": "中心突出、四周带手工刷液纹理边框的古典植物蓝晒印画构图"
+      }
+    },
+    {
+      "id": "art_nouveau_litho",
+      "name": "新艺术石版",
+      "en_name": "Art Nouveau Litho",
+      "category": "print",
+      "board_path": "assets/styles/art_nouveau_litho.jpg",
+      "sample_image": "assets/showcase/nouveau_naishu.png",
+      "recommended_ratio": "3:4",
+      "scene_affinity": ["花藤", "垂柳", "拱门", "花厅", "彩绘玻璃", "河畔", "装饰画"],
+      "slots": {
+        "lighting": "优雅柔和的古典石版印刷平面装饰光感，以暖金高光与柔和线描区分前后层次",
+        "palette": "温润奶油米纸底色配鼠尾草绿、复古赭金、淡陶红与紫罗兰鸢尾色调",
+        "texture": "流畅蜿蜒的穆夏风装饰墨线勾边、哑光平涂石版油墨与微细石纹纸肌理，画面绝对无任何文字、标题栏或字母",
+        "composition": "对称优雅的新艺术植物涡卷装饰边框构图，主体稳居画面视觉中心"
+      }
+    },
+    {
+      "id": "clay_stopmotion",
+      "name": "黏土定格",
+      "en_name": "Clay Stop-Motion",
+      "category": "craft",
+      "board_path": "assets/styles/clay_stopmotion.jpg",
+      "sample_image": "assets/showcase/clay_naigou.png",
+      "recommended_ratio": "3:4",
+      "scene_affinity": ["森林", "蘑菇", "面包铺", "营地", "草坡", "微缩", "黏土"],
+      "slots": {
+        "lighting": "温暖明亮的微缩摄影棚侧逆光，清晰勾勒手工捏塑边缘立体感与柔焦浅景深",
+        "palette": "饱和温润的苔藓绿、暖木褐、草莓红点缀与柔米白黏土色调",
+        "texture": "角色与全部场景均转化为手工哑光软陶黏土捏塑材质，隐约可见细微指腹捏痕与定格动画微缩景深，画面绝对无任何文字或水印",
+        "composition": "移轴微距定格动画舞台构图，前景与远景柔和虚化"
+      }
+    },
+    {
+      "id": "pixel_16bit",
+      "name": "像素复古风",
+      "en_name": "16-Bit Pixel Art",
+      "category": "craft",
+      "board_path": "assets/styles/pixel_16bit.jpg",
+      "sample_image": "assets/showcase/pixel_naimao.png",
+      "recommended_ratio": "3:4",
+      "scene_affinity": ["海岸", "栈桥", "游戏厅", "复古", "像素", "暮色", "RPG"],
+      "slots": {
+        "lighting": "怀旧 16 位主机游戏像素光影与有序抖动渐变高光过渡",
+        "palette": "高对比度复古像素配色：暮紫蓝夜海、暖橘金霞光、翠绿草丛与亮丽点阵色彩",
+        "texture": "颗粒清晰锐利的 16-Bit 像素点阵艺术，完整呈现在整幅画面与角色轮廓上，绝对无界面血条、对话框或任何文字",
+        "composition": "经典复古横版与俯斜视角 RPG 游戏风景舞台构图"
+      }
     }
   ]
 }

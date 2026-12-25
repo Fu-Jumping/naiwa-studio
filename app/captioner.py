@@ -30,19 +30,35 @@ def _font_candidates() -> tuple[str, ...]:
     )
 
 
-def _load_font(size: int) -> tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool]:
-    """Return `(font, supports_stroke_and_unicode)`."""
+def _font_supports_cjk(font: ImageFont.FreeTypeFont | ImageFont.ImageFont) -> bool:
+    if not isinstance(font, ImageFont.FreeTypeFont):
+        return False
+    try:
+        notdef = font.getmask("\uffff")
+        sample = font.getmask("奶")
+        if sample.size[0] <= 0 or sample.size[1] <= 0:
+            return False
+        if sample.size == notdef.size and bytes(sample) == bytes(notdef):
+            return False
+        return True
+    except Exception:
+        return False
+
+
+def _load_font(size: int) -> tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool]:
+    """Return `(font, supports_stroke, supports_cjk)`."""
     for path in _font_candidates():
         if Path(path).is_file():
             try:
-                return ImageFont.truetype(path, size=size), True
+                f = ImageFont.truetype(path, size=size)
+                return f, True, _font_supports_cjk(f)
             except OSError:
                 continue
     try:
         f = ImageFont.load_default(size=size)
-        return f, isinstance(f, ImageFont.FreeTypeFont)
+        return f, isinstance(f, ImageFont.FreeTypeFont), _font_supports_cjk(f)
     except TypeError:
-        return ImageFont.load_default(), False
+        return ImageFont.load_default(), False, False
 
 
 def _measure_text(
@@ -56,10 +72,10 @@ def _measure_text(
     return draw.textbbox((0, 0), text, font=font)
 
 
-def _safe_text_for_font(text: str, supports_unicode: bool) -> str:
-    if supports_unicode:
+def _safe_text_for_font(text: str, supports_cjk: bool) -> str:
+    if supports_cjk:
         return text
-    # Legacy Pillow 10.0 bitmap fallback only accepts latin-1
+    # Fonts without CJK glyph coverage (e.g. Pillow default bitmap/Latin font) fall back safely
     cleaned = "".join(ch if ord(ch) < 256 else "?" for ch in text)
     return cleaned or "Meme"
 
@@ -124,15 +140,16 @@ def _fit_font_and_lines(
     max_width: int,
     max_block_height: int,
     stroke_ratio: float = 0.0,
-) -> tuple[ImageFont.ImageFont, bool, int, int, list[str]]:
+    line_gap_ratio: float = 0.24,
+) -> tuple[ImageFont.ImageFont, bool, int, int, int, list[str]]:
     """Shrink font size smoothly if needed so multi-line captions never overflow tall/wide canvases."""
     size = max(min_size, base_size)
     while True:
-        font, is_ft = _load_font(size)
-        sw = max(2, int(size * stroke_ratio)) if (stroke_ratio > 0 and is_ft) else 0
-        safe_txt = _safe_text_for_font(text, is_ft)
+        font, supports_stroke, supports_cjk = _load_font(size)
+        sw = max(2, int(size * stroke_ratio)) if (stroke_ratio > 0 and supports_stroke) else 0
+        safe_txt = _safe_text_for_font(text, supports_cjk)
         lines = _wrap_text(draw, safe_txt, font, max_width=max_width, stroke_width=sw)
-        line_gap = max(4, int(size * 0.24))
+        line_gap = max(6, int(size * line_gap_ratio))
         total_h = 0
         for ln in lines:
             bb = _measure_text(draw, ln, font, stroke_width=sw)
@@ -147,12 +164,20 @@ def _fit_font_and_lines(
                     bb = _measure_text(draw, ln, font, stroke_width=sw)
                     lh = max(size, bb[3] - bb[1])
                     if acc_h + lh > max_block_height and kept:
-                        kept[-1] = (kept[-1][:-1] + "…") if len(kept[-1]) > 1 else kept[-1]
+                        prefix = kept[-1][:-1] if len(kept[-1]) > 1 else ""
+                        cand = f"{prefix}…" if prefix else kept[-1]
+                        while len(prefix) > 0:
+                            bb_c = _measure_text(draw, cand, font, stroke_width=sw)
+                            if (bb_c[2] - bb_c[0]) <= max_width:
+                                break
+                            prefix = prefix[:-1]
+                            cand = f"{prefix}…" if prefix else "…"
+                        kept[-1] = cand
                         break
                     kept.append(ln)
                     acc_h += lh + line_gap
                 lines = kept
-            return font, is_ft, size, sw, lines
+            return font, supports_stroke, size, sw, line_gap, lines
         size = max(min_size, int(size * 0.86))
 
 
@@ -187,17 +212,16 @@ def render_captioned_image(src_path: Path, dst_path: Path, style: str, text: str
         margin = max(8, int(short_side * 0.04))
         base_size = max(20, int(short_side * 0.056))
         min_size = max(14, int(short_side * 0.032))
-        pad_x = max(10, int(base_size * 0.6))
-        pad_y = max(8, int(base_size * 0.36))
-        max_text_w = max(48, w - margin * 2 - pad_x * 2)
-        max_text_h = max(36, int(h * 0.32) - pad_y * 2)
+        max_pad_x = max(10, int(base_size * 0.6))
+        max_pad_y = max(8, int(base_size * 0.36))
+        max_text_w = max(24, w - margin * 2 - max_pad_x * 2)
+        max_text_h = max(24, min(int(h * 0.32), h - margin * 2) - max_pad_y * 2)
 
-        font, _, font_size, _, lines = _fit_font_and_lines(
-            draw, clean_text, base_size, min_size, max_text_w, max_text_h
+        font, _, font_size, _, line_gap, lines = _fit_font_and_lines(
+            draw, clean_text, base_size, min_size, max_text_w, max_text_h, line_gap_ratio=0.24
         )
-        pad_x = max(10, int(font_size * 0.58))
-        pad_y = max(8, int(font_size * 0.36))
-        line_gap = max(6, int(font_size * 0.24))
+        pad_x = min(max_pad_x, max(10, int(font_size * 0.58)))
+        pad_y = min(max_pad_y, max(8, int(font_size * 0.36)))
         bboxes = [_measure_text(draw, ln, font) for ln in lines]
         text_w = max(bb[2] - bb[0] for bb in bboxes)
         heights = [max(font_size, bb[3] - bb[1]) for bb in bboxes]
@@ -210,9 +234,13 @@ def render_captioned_image(src_path: Path, dst_path: Path, style: str, text: str
             radius=max(10, int(font_size * 0.28)),
             fill=(220, 38, 38, 245),
         )
-        cur_y = margin + (box_h - total_text_h) // 2
+        cur_y = max(margin + pad_y // 2, margin + (box_h - total_text_h) // 2)
+        pad_left = max(4, (box_w - text_w) // 2)
+        max_y = margin + box_h - 2
         for ln, bb, lh in zip(lines, bboxes, heights):
-            draw.text((margin + pad_x - bb[0], cur_y - bb[1]), ln, font=font, fill=(255, 255, 255, 255))
+            if cur_y + lh > max_y and cur_y > margin + pad_y // 2:
+                break
+            draw.text((margin + pad_left - bb[0], cur_y - bb[1]), ln, font=font, fill=(255, 255, 255, 255))
             cur_y += lh + line_gap
 
     elif style == "whitebar":
@@ -221,11 +249,10 @@ def render_captioned_image(src_path: Path, dst_path: Path, style: str, text: str
         max_text_w = max(48, int(w * 0.88))
         max_text_h = max(40, int(h * 0.34))
 
-        font, _, font_size, _, lines = _fit_font_and_lines(
-            draw, clean_text, base_size, min_size, max_text_w, max_text_h
+        font, _, font_size, _, line_gap, lines = _fit_font_and_lines(
+            draw, clean_text, base_size, min_size, max_text_w, max_text_h, line_gap_ratio=0.26
         )
         pad_y = max(14, int(font_size * 0.52))
-        line_gap = max(6, int(font_size * 0.26))
         bboxes = [_measure_text(draw, ln, font) for ln in lines]
         heights = [max(font_size, bb[3] - bb[1]) for bb in bboxes]
         total_text_h = sum(heights) + line_gap * (len(lines) - 1)
@@ -247,10 +274,9 @@ def render_captioned_image(src_path: Path, dst_path: Path, style: str, text: str
         max_text_w = max(48, int(w * 0.88))
         max_text_h = max(40, int(h * 0.30))
 
-        font, is_ft, font_size, stroke_w, lines = _fit_font_and_lines(
-            draw, clean_text, base_size, min_size, max_text_w, max_text_h, stroke_ratio=0.09
+        font, is_ft, font_size, stroke_w, line_gap, lines = _fit_font_and_lines(
+            draw, clean_text, base_size, min_size, max_text_w, max_text_h, stroke_ratio=0.09, line_gap_ratio=0.24
         )
-        line_gap = max(6, int(font_size * 0.24))
         bboxes = [_measure_text(draw, ln, font, stroke_width=stroke_w) for ln in lines]
         heights = [max(font_size, bb[3] - bb[1]) for bb in bboxes]
         cur_y = max(10, int(h * 0.045))

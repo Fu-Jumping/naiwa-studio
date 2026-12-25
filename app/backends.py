@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import codecs
 import io
 import ipaddress
 import mimetypes
@@ -39,6 +40,26 @@ from app.prompt_compiler import CompiledTask
 from app.setup_manager import find_qil_executable
 
 ProgressCallback = Callable[[int, int, str], None]
+ProcRegisterCallback = Callable[[subprocess.Popen[Any] | None], None]
+
+if os.name == "nt":
+    import ctypes
+    import ctypes.wintypes as _wintypes
+    import msvcrt as _msvcrt
+
+    _KERNEL32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _PEEK_NAMED_PIPE = _KERNEL32.PeekNamedPipe
+    _PEEK_NAMED_PIPE.argtypes = [
+        _wintypes.HANDLE,
+        ctypes.c_void_p,
+        _wintypes.DWORD,
+        ctypes.POINTER(_wintypes.DWORD),
+        ctypes.POINTER(_wintypes.DWORD),
+        ctypes.POINTER(_wintypes.DWORD),
+    ]
+    _PEEK_NAMED_PIPE.restype = _wintypes.BOOL
+else:
+    _PEEK_NAMED_PIPE = None
 
 STEP_RE = re.compile(
     r"(?:(?:step|steps|采样|进度)\s*[:：]?\s*(\d+)\s*/\s*(\d+)|(\d+)\s*/\s*(\d+)\s*\[[^\]]*(?:it/s|s/it))",
@@ -82,9 +103,13 @@ def _create_blank_canvas(tmp_dir: Path, size: tuple[int, int], color: tuple[int,
 def _prepare_scaled_ref(tmp_dir: Path, src_path: Path, max_long_edge: int) -> Path | None:
     """Downscale auxiliary reference images for 8 GB VRAM stability without touching <image1> canvas."""
     with Image.open(src_path) as raw:
+        try:
+            orientation = int(raw.getexif().get(0x0112, 1))
+        except Exception:
+            orientation = 1
         im = _composite_white_rgb(raw)
         w, h = im.size
-        if max(w, h) <= max_long_edge and raw.mode == "RGB":
+        if max(w, h) <= max_long_edge and raw.mode == "RGB" and orientation == 1:
             return None
         if max(w, h) > max_long_edge:
             im.thumbnail((max_long_edge, max_long_edge), Image.Resampling.LANCZOS)
@@ -337,9 +362,12 @@ class LocalQwenBackend:
         timeout_sec: float = 900.0,
         progress_cb: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
+        proc_register: ProcRegisterCallback | None = None,
     ) -> tuple[int, int]:
         env = dict(os.environ)
         env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
         last_tail = ""
 
         for attempt in range(2):
@@ -360,6 +388,11 @@ class LocalQwenBackend:
                 env=env,
                 **popen_kwargs,
             )
+            if proc_register is not None:
+                try:
+                    proc_register(proc)
+                except Exception:
+                    pass
 
             stop_helpers = threading.Event()
             seen_explicit_step = threading.Event()
@@ -395,26 +428,14 @@ class LocalQwenBackend:
 
             def _pipe_bytes_available(fd: int) -> int | None:
                 if os.name == "nt":
-                    import ctypes
-                    import ctypes.wintypes as wintypes
-                    import msvcrt
-
+                    if _PEEK_NAMED_PIPE is None:
+                        return None
                     try:
-                        handle = msvcrt.get_osfhandle(fd)
+                        handle = _msvcrt.get_osfhandle(fd)
                     except OSError:
                         return None
-                    peek = ctypes.windll.kernel32.PeekNamedPipe
-                    peek.argtypes = [
-                        wintypes.HANDLE,
-                        ctypes.c_void_p,
-                        wintypes.DWORD,
-                        ctypes.POINTER(wintypes.DWORD),
-                        ctypes.POINTER(wintypes.DWORD),
-                        ctypes.POINTER(wintypes.DWORD),
-                    ]
-                    peek.restype = wintypes.BOOL
-                    avail = wintypes.DWORD(0)
-                    ok = peek(wintypes.HANDLE(handle), None, 0, None, ctypes.byref(avail), None)
+                    avail = _wintypes.DWORD(0)
+                    ok = _PEEK_NAMED_PIPE(_wintypes.HANDLE(handle), None, 0, None, ctypes.byref(avail), None)
                     if not ok:
                         return None
                     return int(avail.value)
@@ -426,6 +447,7 @@ class LocalQwenBackend:
             def _reader_loop() -> None:
                 assert proc.stdout is not None
                 fd = proc.stdout.fileno()
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                 buf = ""
                 try:
                     while True:
@@ -440,7 +462,7 @@ class LocalQwenBackend:
                         chunk = os.read(fd, min(4096, avail))
                         if not chunk:
                             break
-                        text_chunk = chunk.decode("utf-8", errors="replace")
+                        text_chunk = decoder.decode(chunk, final=False)
                         buf += text_chunk
                         if len(buf) > 16384:
                             buf = buf[-8192:]
@@ -477,6 +499,7 @@ class LocalQwenBackend:
                 except OSError:
                     pass
                 finally:
+                    buf += decoder.decode(b"", final=True)
                     if buf.strip():
                         collected_logs.append(buf.strip()[:400])
 
@@ -525,6 +548,11 @@ class LocalQwenBackend:
                         proc.stdout.close()
                     except OSError:
                         pass
+                if proc_register is not None:
+                    try:
+                        proc_register(None)
+                    except Exception:
+                        pass
 
             if cancel_event and cancel_event.is_set():
                 output_path.unlink(missing_ok=True)
@@ -566,6 +594,7 @@ class LocalQwenBackend:
         seed: int | None = None,
         progress_cb: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
+        proc_register: ProcRegisterCallback | None = None,
     ) -> GenerationResult:
         qil = self._require_qil()
         use_seed = seed if seed is not None else random.randint(100000, 999999999)
@@ -601,7 +630,7 @@ class LocalQwenBackend:
             for idx, img_p in enumerate(raw_inputs):
                 if idx == 0:
                     image_inputs.append(img_p)
-                elif idx == style_board_idx:
+                elif idx == style_board_idx and task.style_ref_is_board:
                     swatch = _prepare_style_texture_swatch(self.tmp_dir, img_p, task.canvas_size, board_swatch_cap)
                     tmp_files.append(swatch)
                     image_inputs.append(swatch)
@@ -638,6 +667,7 @@ class LocalQwenBackend:
                 timeout_sec=900.0,
                 progress_cb=progress_cb,
                 cancel_event=cancel_event,
+                proc_register=proc_register,
             )
 
             return GenerationResult(
@@ -663,6 +693,8 @@ class LocalQwenBackend:
         prompt: str,
         output_path: Path,
         seed: int | None = None,
+        cancel_event: threading.Event | None = None,
+        proc_register: ProcRegisterCallback | None = None,
     ) -> Path:
         qil = self._require_qil()
         use_seed = seed if seed is not None else random.randint(100000, 999999999)
@@ -675,14 +707,45 @@ class LocalQwenBackend:
             "--out", str(output_path),
             "--keep-engine",
         ]
-        self._run_qil_command(
-            qil=qil,
-            cmd=cmd,
-            output_path=output_path,
-            est_total_sec=110.0,
-            timeout_sec=360.0,
-        )
+        try:
+            self._run_qil_command(
+                qil=qil,
+                cmd=cmd,
+                output_path=output_path,
+                est_total_sec=110.0,
+                timeout_sec=360.0,
+                cancel_event=cancel_event,
+                proc_register=proc_register,
+            )
+        except Exception:
+            output_path.unlink(missing_ok=True)
+            raise
         return output_path
+
+
+def _is_loopback_host(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(url)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    except ValueError:
+        return False
+    if not parsed.hostname:
+        return False
+    try:
+        infos = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
+    except (OSError, ValueError):
+        return False
+    if not infos:
+        return False
+    for info in infos:
+        try:
+            ip_obj = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            return False
+        ip_obj = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
+        if not ip_obj.is_loopback:
+            return False
+    return True
 
 
 def _is_safe_public_url(url: str, allow_loopback: bool = False) -> bool:
@@ -760,11 +823,18 @@ class CloudRefBackend:
 
     def _download_cloud_image(self, img_url: str, allow_loopback: bool, cancel_event: threading.Event | None) -> bytes:
         cur_url = img_url
+        cur_allow_loopback = bool(allow_loopback)
+        prev_scheme = urllib.parse.urlparse(cur_url).scheme.lower()
         for _ in range(3):
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("已取消云端生图任务")
-            if not _is_safe_public_url(cur_url, allow_loopback=allow_loopback):
+            cur_scheme = urllib.parse.urlparse(cur_url).scheme.lower()
+            if prev_scheme == "https" and cur_scheme == "http":
+                raise RuntimeError("云端图片下载地址发生 HTTPS 到 HTTP 降级重定向，已拦截。")
+            cur_allow_loopback = cur_allow_loopback and _is_loopback_host(cur_url)
+            if not _is_safe_public_url(cur_url, allow_loopback=cur_allow_loopback):
                 raise RuntimeError("云端返回的图片地址未通过安全校验（已拦截非法或内网地址）。")
+            prev_scheme = cur_scheme
             with requests.get(cur_url, timeout=60, allow_redirects=False, stream=True) as resp:
                 if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
                     cur_url = urllib.parse.urljoin(cur_url, resp.headers["Location"])
@@ -792,6 +862,7 @@ class CloudRefBackend:
         seed: int | None = None,
         progress_cb: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
+        proc_register: ProcRegisterCallback | None = None,
     ) -> GenerationResult:
         if not self.api_base or not self.api_key:
             raise RuntimeError("云端接口尚未填写基础地址或访问密钥（API Key），请先在「设置 → 生图引擎」中配置。")
@@ -811,6 +882,8 @@ class CloudRefBackend:
         url = self._build_edits_url()
         parsed_base = urllib.parse.urlparse(self.api_base)
         allow_loopback = parsed_base.hostname in ("127.0.0.1", "localhost", "::1")
+        if not _is_safe_public_url(url, allow_loopback=allow_loopback):
+            raise RuntimeError("云端接口地址未通过安全校验（已拦截非法或内网地址）。")
         headers = {"Authorization": f"Bearer {self.api_key}"}
 
         tmp_canvas: Path | None = None
@@ -908,6 +981,8 @@ class CloudRefBackend:
         except InterruptedError:
             raise
         except requests.RequestException as exc:
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("已取消云端生图任务") from exc
             raise RuntimeError(self._safe_error(f"连接云端生图接口失败：{exc}")) from exc
         except RuntimeError as exc:
             raise RuntimeError(self._safe_error(str(exc))) from exc
@@ -931,6 +1006,8 @@ class CloudRefBackend:
         prompt: str,
         output_path: Path,
         seed: int | None = None,
+        cancel_event: threading.Event | None = None,
+        proc_register: ProcRegisterCallback | None = None,
     ) -> Path:
         task = CompiledTask(
             target_char_ids=["custom"],
@@ -941,7 +1018,14 @@ class CloudRefBackend:
             reference_images=[base_sheet_path],
             instruction=prompt,
         )
-        self.generate_image(task=task, output_path=output_path, quality="turbo", seed=seed)
+        self.generate_image(
+            task=task,
+            output_path=output_path,
+            quality="turbo",
+            seed=seed,
+            cancel_event=cancel_event,
+            proc_register=proc_register,
+        )
         return output_path
 
 
@@ -959,6 +1043,7 @@ class DemoBackend:
         seed: int | None = None,
         progress_cb: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
+        proc_register: ProcRegisterCallback | None = None,
     ) -> GenerationResult:
         t0 = time.time()
         use_seed = seed if seed is not None else random.randint(100000, 999999999)

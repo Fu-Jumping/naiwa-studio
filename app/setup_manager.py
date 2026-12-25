@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import codecs
 import csv
 import ctypes
 import json
@@ -37,6 +38,23 @@ DRIVE_REMOTE = 4
 
 _CHECKLIST_RE = re.compile(r"^\s*\[(x| )\]\s+(.+?)\s*$", re.IGNORECASE)
 
+if os.name == "nt":
+    import ctypes.wintypes as _wt
+
+    _kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    _PEEK_NAMED_PIPE = _kernel32.PeekNamedPipe
+    _PEEK_NAMED_PIPE.argtypes = [
+        _wt.HANDLE,
+        ctypes.c_void_p,
+        _wt.DWORD,
+        ctypes.POINTER(_wt.DWORD),
+        ctypes.POINTER(_wt.DWORD),
+        ctypes.POINTER(_wt.DWORD),
+    ]
+    _PEEK_NAMED_PIPE.restype = _wt.BOOL
+else:
+    _PEEK_NAMED_PIPE = None
+
 
 def _win_drive_type(root: str) -> int | None:
     if platform.system() != "Windows":
@@ -53,6 +71,11 @@ def _has_junction_or_unc_ancestor(path: Path) -> bool:
     for _ in range(64):
         s = str(cur)
         if s.startswith(("\\\\", "//")):
+            return True
+        try:
+            if os.path.islink(s) or cur.is_symlink():
+                return True
+        except OSError:
             return True
         if isjunction is not None:
             try:
@@ -174,10 +197,10 @@ def find_qil_executable(custom_path: str | None = None, app_dir: Path | None = N
     if platform.system() == "Windows":
         for letter in string.ascii_uppercase:
             root = f"{letter}:\\"
-            if not Path(root).exists():
-                continue
             dtype = _win_drive_type(root)
             if dtype is not None and dtype != DRIVE_FIXED:
+                continue
+            if not Path(root).exists():
                 continue
             candidates.append(f"{root}qwen-image-local\\qil.exe")
             candidates.append(f"{root}qwen-image-local\\out\\qil.exe")
@@ -293,9 +316,12 @@ def inspect_qil_doctor(qil_path: Path) -> dict[str, Any]:
         return {
             "checked": False,
             "ready": False,
+            "driver_ok": True,
             "profile": "",
             "models_dir": "",
             "runtime_dir": "",
+            "download_text": "",
+            "problems": [],
             "installed_count": 0,
             "total_count": 0,
             "missing_items": [],
@@ -379,10 +405,10 @@ def _detect_disk_recommendation(repo_root: Path) -> dict[str, Any]:
         letters = [c for c in string.ascii_uppercase if c != "C"] + ["C"]
         for letter in letters:
             root = f"{letter}:\\"
-            if not Path(root).exists():
-                continue
             dtype = _win_drive_type(root)
             if dtype is not None and dtype != DRIVE_FIXED:
+                continue
+            if not Path(root).exists():
                 continue
             try:
                 usage = shutil.disk_usage(root)
@@ -564,6 +590,25 @@ def _is_safe_models_dir(raw_dir: str) -> bool:
         dtype = _win_drive_type(f"{p.drive}\\")
         if dtype == DRIVE_REMOTE:
             return False
+    # Resolve the deepest existing ancestor to block symlinks/reparse points leading to UNC or DRIVE_REMOTE
+    cur = p
+    for _ in range(64):
+        try:
+            if cur.exists():
+                resolved = cur.resolve(strict=True)
+                resolved_str = str(resolved)
+                if resolved_str.startswith(("\\\\", "//")) or resolved.drive.startswith("\\\\"):
+                    return False
+                if resolved.drive:
+                    dtype = _win_drive_type(f"{resolved.drive}\\")
+                    if dtype == DRIVE_REMOTE:
+                        return False
+                break
+        except OSError:
+            return False
+        if cur.parent == cur:
+            break
+        cur = cur.parent
     return True
 
 
@@ -607,6 +652,8 @@ class LocalSetupRunner:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cancel = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._active_proc: subprocess.Popen[bytes] | None = None
         self._state: dict[str, Any] = {
             "running": False,
             "status": "idle",  # idle | running | completed | failed | cancelled
@@ -629,13 +676,46 @@ class LocalSetupRunner:
         with self._lock:
             return dict(self._state)
 
+    @staticmethod
+    def _terminate_proc(proc: subprocess.Popen[bytes]) -> None:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                try:
+                    proc.wait(timeout=3)
+                except subprocess.TimeoutExpired:
+                    pass
+
     def cancel(self) -> bool:
+        proc: subprocess.Popen[bytes] | None = None
         with self._lock:
             if not self._state["running"]:
                 return False
             self._cancel.set()
             self._state["stageText"] = "正在取消模型安装…"
-            return True
+            proc = self._active_proc
+        if proc is not None:
+            try:
+                self._terminate_proc(proc)
+            except OSError:
+                pass
+        return True
+
+    def shutdown(self, timeout: float = 3.0) -> None:
+        self._cancel.set()
+        with self._lock:
+            proc = self._active_proc
+            th = self._thread
+        if proc is not None:
+            try:
+                self._terminate_proc(proc)
+            except OSError:
+                pass
+        if th is not None and th.is_alive():
+            th.join(timeout=timeout)
 
     def start(
         self,
@@ -684,6 +764,8 @@ class LocalSetupRunner:
             name="naiwa-local-setup",
             daemon=True,
         )
+        with self._lock:
+            self._thread = th
         th.start()
         return self.get_status()
 
@@ -710,6 +792,8 @@ class LocalSetupRunner:
         env = dict(os.environ)
         env["QIL_VERBOSE"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONUTF8"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
 
         kwargs: dict[str, Any] = {}
         if platform.system() == "Windows":
@@ -730,13 +814,47 @@ class LocalSetupRunner:
                 env=env,
                 **kwargs,
             )
+            with self._lock:
+                self._active_proc = proc
+            if self._cancel.is_set():
+                self._terminate_proc(proc)
             assert proc.stdout is not None
             stop_reader = threading.Event()
 
             def _read_stream() -> None:
                 assert proc is not None and proc.stdout is not None
                 fd = proc.stdout.fileno()
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                 buf = ""
+
+                def _consume_line(raw_ln: str) -> None:
+                    clean = raw_ln.strip()
+                    if not clean:
+                        return
+                    last_lines.append(clean[:220])
+                    if len(last_lines) > 40:
+                        del last_lines[:15]
+                    # Parse qil-cli step markers: `… <id> <detail>`, `✓ <id>`, `· <id> already ...`
+                    if clean.startswith(("✓ ", "· ", "… ")):
+                        mark = clean[0]
+                        rest = clean[2:].strip().split(" ", 1)
+                        step_id = rest[0]
+                        detail = rest[1].strip() if len(rest) > 1 else ""
+                        if mark in ("✓", "·") and step_id != "ready.":
+                            done_steps.add(step_id)
+                        friendly = _friendly_setup_step(step_id, detail)
+                        pct = min(96, max(5, int((len(done_steps) / 7.0) * 92) + (4 if mark == "…" else 0)))
+                        with self._lock:
+                            self._state["stepsDone"] = min(7, len(done_steps))
+                            self._state["progressPct"] = max(self._state["progressPct"], pct)
+                            self._state["lastLine"] = clean[:180]
+                            self._state["stageText"] = (
+                                f"已完成：{friendly}" if mark in ("✓", "·") else f"正在进行：{friendly}"
+                            )
+                    else:
+                        with self._lock:
+                            self._state["lastLine"] = clean[:180]
+
                 try:
                     while True:
                         if os.name == "nt":
@@ -747,14 +865,9 @@ class LocalSetupRunner:
                                 handle = msvcrt.get_osfhandle(fd)
                             except OSError:
                                 break
-                            peek = ctypes.windll.kernel32.PeekNamedPipe
-                            peek.argtypes = [
-                                wt.HANDLE, ctypes.c_void_p, wt.DWORD,
-                                ctypes.POINTER(wt.DWORD), ctypes.POINTER(wt.DWORD), ctypes.POINTER(wt.DWORD),
-                            ]
-                            peek.restype = wt.BOOL
+                            assert _PEEK_NAMED_PIPE is not None
                             avail = wt.DWORD(0)
-                            if not peek(wt.HANDLE(handle), None, 0, None, ctypes.byref(avail), None):
+                            if not _PEEK_NAMED_PIPE(wt.HANDLE(handle), None, 0, None, ctypes.byref(avail), None):
                                 break
                             if avail.value == 0:
                                 if stop_reader.is_set():
@@ -772,39 +885,17 @@ class LocalSetupRunner:
                                 continue
                             chunk = os.read(fd, 4096)
                         if not chunk:
+                            buf += decoder.decode(b"", final=True)
                             break
-                        buf += chunk.decode("utf-8", errors="replace")
+                        buf += decoder.decode(chunk, final=False)
                         if len(buf) > 16384:
                             buf = buf[-8192:]
                         parts = re.split(r"[\r\n]+", buf)
                         buf = parts[-1]
                         for ln in parts[:-1]:
-                            clean = ln.strip()
-                            if not clean:
-                                continue
-                            last_lines.append(clean[:220])
-                            if len(last_lines) > 40:
-                                del last_lines[:15]
-                            # Parse qil-cli step markers: `… <id> <detail>`, `✓ <id>`, `· <id> already ...`
-                            if clean.startswith(("✓ ", "· ", "… ")):
-                                mark = clean[0]
-                                rest = clean[2:].strip().split(" ", 1)
-                                step_id = rest[0]
-                                detail = rest[1].strip() if len(rest) > 1 else ""
-                                if mark in ("✓", "·") and step_id != "ready.":
-                                    done_steps.add(step_id)
-                                friendly = _friendly_setup_step(step_id, detail)
-                                pct = min(96, max(5, int((len(done_steps) / 7.0) * 92) + (4 if mark == "…" else 0)))
-                                with self._lock:
-                                    self._state["stepsDone"] = min(7, len(done_steps))
-                                    self._state["progressPct"] = max(self._state["progressPct"], pct)
-                                    self._state["lastLine"] = clean[:180]
-                                    self._state["stageText"] = (
-                                        f"已完成：{friendly}" if mark in ("✓", "·") else f"正在进行：{friendly}"
-                                    )
-                            else:
-                                with self._lock:
-                                    self._state["lastLine"] = clean[:180]
+                            _consume_line(ln)
+                    if buf.strip():
+                        _consume_line(buf)
                 except OSError:
                     pass
 
@@ -814,16 +905,7 @@ class LocalSetupRunner:
             last_disk_tick = 0.0
             while True:
                 if self._cancel.is_set():
-                    if proc.poll() is None:
-                        proc.terminate()
-                        try:
-                            proc.wait(timeout=3)
-                        except subprocess.TimeoutExpired:
-                            proc.kill()
-                            try:
-                                proc.wait(timeout=3)
-                            except subprocess.TimeoutExpired:
-                                pass
+                    self._terminate_proc(proc)
                     break
                 now_t = time.time()
                 if now_t - last_disk_tick >= 1.2:
@@ -886,6 +968,9 @@ class LocalSetupRunner:
                     error=str(exc)[:260],
                     finishedAt=time.time(),
                 )
+        finally:
+            with self._lock:
+                self._active_proc = None
 
 
 def inspect_environment(

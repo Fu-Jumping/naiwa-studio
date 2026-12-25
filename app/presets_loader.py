@@ -168,7 +168,40 @@ def load_presets(repo_root: Path) -> PresetBundle:
         channels=list(params_raw["channels"]),
         defaults=defaults,
     )
-    # Startup invariant verification
+    # Startup invariant verification (L21 cross-reference validation)
+    style_ids = {str(s["id"]) for s in styles}
+    for st in styles:
+        slots = st.get("slots")
+        if not isinstance(slots, dict):
+            raise ValueError(f"风格 {st.get('id')} 缺少 slots 定义")
+        for slot_key in ("lighting", "palette", "texture", "composition"):
+            if not str(slots.get(slot_key) or "").strip():
+                raise ValueError(f"风格 {st.get('id')} 的 slots.{slot_key} 不能为空")
+
+    if scenes[0].get("id") != "free":
+        raise ValueError("scenes.json 第一项必须为 'free'")
+    scene_ids = {str(sc.get("id") or "") for sc in scenes}
+    for sc in scenes[1:]:
+        sc_style = sc.get("style_id")
+        if not sc_style or sc_style not in style_ids:
+            raise ValueError(f"场景 {sc.get('id')} 引用了无效的 style_id：{sc_style}")
+
+    if actions[0].get("id") != "none":
+        raise ValueError("actions.json 第一项必须为 'none'")
+
+    for v in variants:
+        def_style = v.get("default_style")
+        if not def_style or def_style not in style_ids:
+            raise ValueError(f"角色 {v.get('id')} 的 default_style 无效：{def_style}")
+
+    for r in ratios:
+        if int(r.get("width") or 0) <= 0 or int(r.get("height") or 0) <= 0:
+            raise ValueError(f"构图比例 {r.get('id')} 的宽高必须为正整数")
+
+    def_scene = defaults.get("scene_id", "free")
+    if def_scene not in scene_ids:
+        raise ValueError(f"默认场景 defaults.scene_id 无效：{def_scene}")
+
     bundle.get_variant(defaults["char_id"], strict=True)
     bundle.get_style(defaults["style_id"], strict=True)
     bundle.get_action(defaults.get("action_id", "none"), strict=True)

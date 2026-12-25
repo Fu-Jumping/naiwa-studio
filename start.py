@@ -9,7 +9,7 @@ import threading
 import webbrowser
 from pathlib import Path
 
-from app.runtime_paths import get_default_data_dir, get_dotenv_candidates, get_resource_root
+from app.runtime_paths import get_app_dir, get_default_data_dir, get_dotenv_candidates, get_resource_root
 from app.server import create_server
 
 
@@ -87,9 +87,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     repo_root = get_resource_root(Path(__file__))
+    app_env = get_app_dir(repo_root) / ".env"
+    load_dotenv(app_env)
     data_dir = get_default_data_dir(repo_root)
     for env_path in get_dotenv_candidates(repo_root, data_dir):
-        load_dotenv(env_path)
+        if env_path != app_env:
+            load_dotenv(env_path)
 
     try:
         server = create_server(host="127.0.0.1", port=args.port, repo_root=repo_root, data_dir=data_dir)
@@ -119,8 +122,7 @@ def main(argv: list[str] | None = None) -> int:
         if timer is not None:
             timer.cancel()
         try:
-            server.jobs.cancel_all_pending()
-            server.setup_runner.cancel()
+            server.shutdown_workers(timeout=3.0)
         except Exception:
             pass
         server.server_close()
