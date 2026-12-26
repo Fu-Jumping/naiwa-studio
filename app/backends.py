@@ -1002,6 +1002,7 @@ class LocalSDCppBackend:
                 pass
 
         stop_helpers = threading.Event()
+        drain_done = threading.Event()
         seen_explicit_step = threading.Event()
         seen_sampling_step = threading.Event()
         prog_lock = threading.Lock()
@@ -1013,7 +1014,7 @@ class LocalSDCppBackend:
                 return
             clamped = max(0, min(100, int(pct)))
             with prog_lock:
-                if not force and stop_helpers.is_set():
+                if not force and drain_done.is_set():
                     return
                 if not force and clamped < max_reported_pct[0]:
                     clamped = max_reported_pct[0]
@@ -1098,7 +1099,7 @@ class LocalSDCppBackend:
         if progress_cb is not None:
             def _heartbeat() -> None:
                 while not stop_helpers.wait(timeout=1.5):
-                    if proc.poll() is not None or seen_explicit_step.is_set():
+                    if stop_helpers.is_set() or proc.poll() is not None or seen_explicit_step.is_set():
                         continue
                     elapsed = max(1, int(time.time() - attempt_t0))
                     est_pct = min(84, max(3, int(84 * (1.0 - 1.0 / (1.0 + elapsed / (est_total_sec * 0.45))))))
@@ -1129,6 +1130,7 @@ class LocalSDCppBackend:
             if hb_thread is not None:
                 hb_thread.join(timeout=1.0)
             reader_thread.join(timeout=1.5)
+            drain_done.set()
             if proc.stdout is not None:
                 try:
                     proc.stdout.close()

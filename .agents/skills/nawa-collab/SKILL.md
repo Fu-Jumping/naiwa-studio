@@ -46,7 +46,7 @@ nawa/
    - 保留 8 位核心角色 ID：`naiwa`、`xiaonaiwa`、`naidan`、`naishu`、`naidou`、`naigou`、`naimao`、`naifen`。
    - 每项须包含 `id`、`name`、`en_name`、`anatomy`（`biped` / `quadruped` / `armless`）、`sheet_path`、`thumb_path`、`sample_image`、`identity_anchor`、`anatomy_hint`、`default_style`，且全部图片路径须在 `assets/` 下真实存在并通过 Pillow 校验。
 2. **风格预设（`presets/styles.json`）**：
-   - 保留 12 套原创风格与 4 大分类（`photo` / `painting` / `print` / `craft`）。
+   - 保留 18 套原创风格与 4 大分类（`photo` / `painting` / `print` / `craft`）。
    - 每套风格须包含无主体无文字的原创参考板 `board_path`（位于 `assets/styles/`）与非空四槽位 `slots`（`lighting` / `palette` / `texture` / `composition`）。
 3. **场景预设（`presets/scenes.json`）与动作预设（`presets/actions.json`）**：
    - `scenes.json` 首项固定为 `id: "free"`；其余场景严格归属某个 `style_id`（跟着选定风格走，每套风格至少 2 个独有纯环境场景，不得硬绑定角色 `char_id`）；仅当与同风格参考板 3:4 构图天然契合时标记 `native_embed: true`。

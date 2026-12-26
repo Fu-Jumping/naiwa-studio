@@ -21,7 +21,7 @@
 
 | 通道 ID | 适用人群与硬件 | 底层调用方式 | 核心优势与优化点 |
 | --- | --- | --- | --- |
-| **`local_qwen`**（本地千问模型） | 配有 NVIDIA 独立显卡（8 GB+ 显存）的用户 | 调用本机 `qil.exe edit`（`Qwen-Image-2.1`）+ `--keep-engine` 常驻引擎 | 隐私离线、零单张成本；针对 8 GB 显存落地**辅助参考图自适应缩略**（`<image1>` 画布保持全分辨率，辅助参考长边按输入总图数分档控制：`2 图 640px、3 图 512px、4 图 448px、5 图及以上 384px`；内置风格参考板裁为非匹配比例色板，缩略上限 `384px`，`5 图及以上 320px`；横屏或多人同框时对三视图自动裁取中间 3/4 单姿方形参考图）防止爆显存掉速；支持取消事件秒级终止进程与平滑进度反馈。 |
+| **`local_qwen`**（本地千问模型） | 8 GB+ NVIDIA 独显（驱动 580+）走 `qil.exe`；4–6 GB 旧 N 卡、旧驱动 N 卡及 AMD / Intel Vulkan 显卡走 `sd-cli.exe` | **经典引擎**：`LocalQwenBackend` 调用 `qil.exe edit` + `--keep-engine` 常驻引擎；**低显存兼容引擎**：`LocalSDCppBackend` 调用 MIT 开源 `stable-diffusion.cpp`（`sd-cli.exe`），锁定 `--offload-to-cpu --vae-tiling --attn-type flash,vae=off --cfg-scale 1.0 --sampling-method euler --max-vram <budget>`（快速模式附带 Turbo 8 步 `sigmas` 调度） | 隐私离线、零单张成本，两套引擎 **100% 共用同一套 `Qwen-Image-2.1` 权重**（`int8_convrot` + `w4a8` + `vae_bf16`）与统一参考图预处理 `_prepare_local_reference_inputs`（`<image1>` 保持全分辨率，辅助参考长边按总图数缩略控制：`2 图 640px、3 图 512px、4 图 448px、5 图及以上 384px`；内置风格参考板裁为非匹配比例色板，缩略上限 `384px`/`320px`；横屏或多人同框时裁取中心 3/4 单姿参考图）；支持取消事件秒级终止进程与分段进度反馈，低显存版启动前自动释放本机 8188 端口占用的显存。 |
 | **`cloud_ref`**（云端多图参考） | 轻薄本、Mac 或无独显电脑 | OpenAI 兼容 `POST {base}/images/edits` multipart 多图上传 | 零本地显存门槛、数秒出图；同样自动前置目标比例空白画布确保 `<imageK>` 编号严格对齐；强制校验返回 URL 协议且禁用自动重定向，防止密钥外泄。 |
 | **`demo`**（内置演示模式） | 首次体验界面或无显卡/无密钥环境 | 纯本地 Pillow 快速合成引擎 | 零额外依赖、毫秒级出图；真实遵循选定比例、角色、风格色板、多人同框排版与随机种子变化，方便验证全套界面、后期配字与 ZIP 导出流程。 |
 
@@ -59,5 +59,5 @@
 1. **回环地址与跨站写操作防护**：服务仅绑定 `127.0.0.1`，所有接口校验 `Host` 头，所有 `POST`/`PUT`/`DELETE` 写接口校验 `Origin` 与 `Sec-Fetch-Site`，并附加 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。
 2. **媒体访问严格白名单**：`/data/` 静态媒体路由仅放行白名单图片子目录（`outputs`、`captioned`、`uploads`、`custom_chars`、`tmp`）下的图片扩展名（`.png`/`.jpg`/`.jpeg`/`.webp`），彻底封堵读取 `settings.json` 等配置的风险。
 3. **密钥防泄露机制**：API Key 仅保存在本机隔离配置或 `.env`，对外返回自动脱敏，错误响应自动清洗密钥原文；当用户在设置中修改 `cloud_api_base` 而未同时传入新密钥时，自动清空原保存密钥并跳过环境变量回退，防止将旧密钥发送到新地址。
-4. **本地程序路径与上传文件校验**：本地 `qil` 路径仅允许本机已存在且非符号链接、非 UNC 网络路径的 `qil`/`qil.exe`；用户上传风格参考图严格限制 15 MB、2500 万像素上限、单边 10000 像素上限及 PNG/JPEG/WEBP 格式校验。
+4. **本地程序路径、模型目录与上传文件校验**：本地 `qil`/`qil.exe`、`sd-cli`/`sd-cli.exe` 路径与自定义模型权重目录均只允许本机固定硬盘上的绝对路径，拒绝符号链接、目录联接与 UNC 网络共享路径；一键下载 `sd-cli` 压缩包解压时执行路径越界（Zip Slip）防护与字节长度校验；用户上传风格参考图严格限制 15 MB、2500 万像素上限、单边 10000 像素上限及 PNG/JPEG/WEBP 格式校验。
 5. **公开资产零元数据残留**：`assets/` 下所有公开 PNG 在入库前均剥离内部生成提示词元数据，并通过 `tests/test_repo_hygiene.py` 自动化校验。
