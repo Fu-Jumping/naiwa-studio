@@ -71,6 +71,8 @@ MAX_CLOUD_IMAGE_BYTES = 30 * 1024 * 1024  # 30 MB
 MAX_CLOUD_B64_CHARS = 45 * 1024 * 1024
 MAX_CLOUD_PIXELS = 25_000_000
 MAX_CLOUD_AXIS = 10_000
+# Characters whose signature facial features sit cleanly on the front pose (center turnaround pose is near-profile)
+FRONT_REF_PREFERRED_CHAR_IDS: frozenset[str] = frozenset({"naigou"})
 
 
 @dataclass
@@ -181,12 +183,34 @@ def _find_valley_x(rgb: Image.Image, frac_lo: float, frac_hi: float) -> int:
     return max(1, min(w - 1, int(best_x / scale)))
 
 
-def _prepare_single_pose_char_ref(tmp_dir: Path, sheet_path: Path, max_long_edge: int) -> Path | None:
+def _prepare_single_pose_char_ref(
+    tmp_dir: Path,
+    sheet_path: Path,
+    max_long_edge: int,
+    prefer_front: bool = False,
+) -> Path | None:
     """Crop the center 45-degree 3/4 single character out of a 16:9 3-view sheet onto a clean square canvas.
 
     Prevents Qwen-Image-2.1 from cloning 3 side-by-side turnaround copies onto landscape (16:9/21:9/3:2/4:3)
     or multi-character group canvases while keeping face, belly, limbs, and tail 100% visible!
+    When `prefer_front=True` and a sibling `front.png` exists, uses the front pose directly so characters
+    whose signature facial features sit on the front (e.g. naigou's wide smiling mouth) never lose them
+    to a near-profile turnaround crop.
     """
+    if prefer_front and sheet_path.name == "sheet.png":
+        sibling_front = sheet_path.parent / "front.png"
+        if sibling_front.is_file():
+            with Image.open(sibling_front) as raw_f:
+                rgb_f = _composite_white_rgb(raw_f)
+            side_f = min(max_long_edge, max(rgb_f.width, rgb_f.height))
+            rgb_f.thumbnail((side_f, side_f), Image.Resampling.LANCZOS)
+            square_f = Image.new("RGB", (side_f, side_f), (255, 255, 255))
+            square_f.paste(rgb_f, ((side_f - rgb_f.width) // 2, (side_f - rgb_f.height) // 2))
+            tmp_dir.mkdir(parents=True, exist_ok=True)
+            out_f = tmp_dir / f"char_front_{uuid.uuid4().hex[:8]}.png"
+            square_f.save(out_f, "PNG")
+            return out_f
+
     with Image.open(sheet_path) as raw:
         rgb = _composite_white_rgb(raw)
     w, h = rgb.size
@@ -635,7 +659,13 @@ class LocalQwenBackend:
                     tmp_files.append(swatch)
                     image_inputs.append(swatch)
                 elif is_landscape_or_group and char_start_idx <= idx < char_start_idx + char_ref_count:
-                    cropped = _prepare_single_pose_char_ref(self.tmp_dir, img_p, aux_cap)
+                    char_id = task.target_char_ids[idx - char_start_idx]
+                    cropped = _prepare_single_pose_char_ref(
+                        self.tmp_dir,
+                        img_p,
+                        aux_cap,
+                        prefer_front=(char_id in FRONT_REF_PREFERRED_CHAR_IDS),
+                    )
                     if cropped is not None:
                         tmp_files.append(cropped)
                         image_inputs.append(cropped)

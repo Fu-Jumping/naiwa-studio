@@ -606,6 +606,47 @@ class TestBackendAPI(unittest.TestCase):
             self.assertEqual(im_c.size[0], im_c.size[1])
             self.assertLessEqual(max(im_c.size), 480)
 
+        # Front-pose preference for naigou avoids near-profile turnaround crop losing its open mouth
+        naigou_sheet = REPO_ROOT / "assets" / "characters" / "naigou" / "sheet.png"
+        naigou_front = REPO_ROOT / "assets" / "characters" / "naigou" / "front.png"
+        front_crop = _prepare_single_pose_char_ref(self.data_dir / "tmp", naigou_sheet, 480, prefer_front=True)
+        center_crop = _prepare_single_pose_char_ref(self.data_dir / "tmp", naigou_sheet, 480, prefer_front=False)
+        assert front_crop is not None and center_crop is not None
+        with Image.open(front_crop) as im_fc, Image.open(naigou_front) as im_nf, Image.open(center_crop) as im_cc:
+            self.assertEqual(im_fc.size[0], im_fc.size[1])
+            self.assertLessEqual(max(im_fc.size), 480)
+            ref_resized = im_nf.convert("RGB").resize(im_fc.size, Image.Resampling.LANCZOS)
+            px_fc = list(im_fc.resize((16, 16)).get_flattened_data())
+            px_ref = list(ref_resized.resize((16, 16)).get_flattened_data())
+            px_cc = list(im_cc.resize((16, 16)).get_flattened_data())
+            diff_front = sum(abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2]) for a, b in zip(px_fc, px_ref))
+            diff_center = sum(abs(a[0] - b[0]) + abs(a[1] - b[1]) + abs(a[2] - b[2]) for a, b in zip(px_cc, px_ref))
+            self.assertLess(diff_front, diff_center)
+
+        # LocalQwenBackend routes naigou on 4:3 landscape to char_front_*.png (via mocked runner, zero GPU)
+        from unittest import mock as _mock
+        from app.backends import LocalQwenBackend
+        from app.prompt_compiler import CompileRequest, compile_generation_tasks
+
+        captured_cmd: list[str] = []
+
+        def _fake_run(qil, cmd, output_path, **kwargs):
+            captured_cmd.extend(cmd)
+            Image.new("RGB", (64, 64), (255, 255, 255)).save(output_path, "PNG")
+            return (64, 64)
+
+        b_qwen = LocalQwenBackend({"local_qil_path": str(REPO_ROOT / "start.py")}, self.data_dir / "tmp", self.server.presets)
+        t_ng = compile_generation_tasks(
+            CompileRequest(char_ids=["naigou"], ratio="4:3", style_mode="world", style_id="azure_horizon", scene_text="深夜下雨"),
+            self.server.presets,
+        )[0]
+        with _mock.patch("app.backends.find_qil_executable", return_value=REPO_ROOT / "start.py"), _mock.patch.object(
+            b_qwen, "_run_qil_command", side_effect=_fake_run
+        ):
+            b_qwen.generate_image(t_ng, self.data_dir / "tmp" / "ng_out.png", seed=12345)
+        img_args = [captured_cmd[i + 1] for i, tok in enumerate(captured_cmd) if tok == "-i"]
+        self.assertTrue(any("char_front_" in Path(a).name for a in img_args), f"Expected char_front_ ref in {img_args}")
+
     def test_m8_m9_l17_l19_l24_m14_m13_server_storage_captioner_and_backends(self) -> None:
         import sys
         from unittest import mock

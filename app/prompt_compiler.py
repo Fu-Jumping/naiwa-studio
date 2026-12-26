@@ -79,6 +79,9 @@ LIGHTING_BOARD_DROP_STYLES = {
     "azure_horizon", "amber_noir_film", "pastel_mist",
     "cobalt_gallery", "biscuit_softbox", "neon_rain_cyber",
 }
+# Pure craft/material styles whose reference boards contain concrete scenery (pine trees, mushrooms, hills)
+# that bleed into unrelated user scenes or force studio backdrops; render via pure-text material cues on new scenes
+CRAFT_MATERIAL_BOARD_DROP_STYLES = {"clay_stopmotion", "needle_felt_craft"}
 FLAT_MEDIA_STYLES = {
     "shuimo_ink", "ukiyoe_woodblock", "risograph_zine",
     "luminous_watercolor", "cyanotype_blueprint", "art_nouveau_litho", "pixel_16bit",
@@ -401,39 +404,54 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
         extra = (ch.get("anatomy_hint") or "").strip()
 
         if anatomy == "armless":
-            wear_part = "，头饰、头盔或眼镜自然佩戴在头部对应位置" if has_headwear else ""
+            wear_part = "，头饰、头盔或眼镜自然佩戴在头部" if has_headwear else ""
             if has_hand_prop:
                 hints.append(
-                    f"{name}严格保持无手臂光滑圆润体态，身体两侧必须保持完全平滑连续的圆润弧线，绝对严禁长出任何手臂、圆球小手或短爪{wear_part}；"
-                    f"场景中提到的物品必须自然平放在身前地面或桌面上由它低头观看或靠在旁边，绝不要凭空添加未提及的物品"
+                    f"{name}保持无手臂光滑圆润体态，绝对严禁长出任何手臂或短爪{wear_part}；"
+                    f"物品自然平放在身前地面或桌面上，不添未提及物品"
                 )
             else:
                 hints.append(
-                    f"{name}严格保持无手臂光滑圆润体态，身体两侧必须保持完全平滑连续的圆润弧线，绝对严禁长出任何手臂、圆球小手或短爪{wear_part}，不要凭空添加未提及的物品"
+                    f"{name}保持无手臂光滑圆润体态，绝对严禁长出任何手臂或短爪{wear_part}，不添未提及物品"
                 )
         elif anatomy == "quadruped":
             if ch["id"] == "naimao":
                 eye_lock = (
-                    "，且必须保持参考图原本睁开的宽眼距绿色圆眼、简单微笑嘴型、无三角形猫鼻头、无猫胡须的呆萌奶猫脸型，绝对不要画成闭眼普通卡通猫"
+                    "，保留宽眼距绿色圆眼、简单微笑嘴型、无三角形猫鼻头、无猫胡须，绝对不要画成闭眼普通卡通猫"
                     if not has_eye_change
-                    else "，保持简单嘴型、无三角形猫鼻头、无猫胡须的呆萌奶猫脸型，不要画成普通写实猫咪"
+                    else "，保持简单微笑嘴型、无三角形猫鼻头、无猫胡须"
                 )
-                base_tail = f"保持圆胖四足奶猫体态与清晰弯翘长猫尾，四肢总数严格保持四条短腿、绝不长出人类手臂、手指或第五条肢体{eye_lock}"
+                base_tail = f"保持四足奶猫体态与弯翘猫尾，四条短腿绝不长人类手臂或第五肢{eye_lock}"
             elif ch["id"] == "naigou":
-                base_tail = (
-                    "严格保持参考图无黑色狗鼻子、棕褐色垂耳、棕褐色爪尖、浅米白胸肚与上翘暖黄尾巴的独特奶狗脸型与四足圆润体态，"
-                    "四肢总数严格保持四条短腿、绝不长出人类手臂、手指或第五条肢体，"
-                    "绝对严禁画出黑色狗鼻头或画成普通写实小狗、柴犬；即使表达委屈、流泪等情绪也必须保留光滑无黑鼻的呆萌奶狗面部特征"
+                negative_or_occluded = has_eye_occlusion or any(
+                    kw in scene_text for kw in ("委屈", "流泪", "哭", "叹气", "生气", "难过", "疲惫")
                 )
+                if negative_or_occluded:
+                    base_tail = (
+                        "严格保持参考图无黑色狗鼻子、棕褐色垂耳、棕褐色爪尖、浅米白胸肚与上翘暖黄尾巴的独特奶狗脸型与四足圆润体态，"
+                        "四肢总数严格保持四条短腿、绝不长出人类手臂、手指或第五条肢体，"
+                        "绝对严禁画出黑色或棕色狗鼻头或画成普通写实小狗、柴犬；即使表达委屈、流泪等情绪也必须保留光滑无黑鼻的呆萌奶狗面部特征，"
+                        "头部清晰朝前或微侧 3/4 绝不转成遮挡五官的纯侧面"
+                    )
+                else:
+                    base_tail = (
+                        "严格保持参考图无黑色狗鼻子、棕褐色垂耳、棕褐色爪尖、浅米白胸肚与上翘暖黄尾巴的独特奶狗脸型与四足圆润体态，"
+                        "四肢总数严格保持四条短腿、绝不长出人类手臂、手指或第五条肢体，"
+                        "绝对严禁画出黑色或棕色狗鼻头或画成普通写实小狗、柴犬，"
+                        "面部保持弯月眯眼与清晰可见的开心张嘴笑嘴型，头部清晰朝前或微侧 3/4 绝不转成遮挡嘴部的纯侧面"
+                    )
             else:
                 base_tail = "严格保持四足圆润体态与清晰自然的上翘尾巴，四肢总数严格保持四条腿、绝不长出人类手臂或手指"
             prop_rules: list[str] = []
             if mentions_umbrella:
                 prop_rules.append("雨伞可改为自然戴在头顶的雨帽或稳稳立在身旁地面，绝对不要悬空漂浮")
             if has_hand_prop:
-                prop_rules.append("场景中涉及的其他物品必须稳稳立在身旁地面或用嘴自然轻衔贴合，绝对不要悬空漂浮")
+                if ch["id"] == "naimao":
+                    prop_rules.append("四条短腿稳稳着地绝不抬爪抱物，物品稳放地面或用嘴自然轻衔不悬空")
+                else:
+                    prop_rules.append("物品稳放地面或用嘴自然轻衔不悬空")
             if not mentions_umbrella and has_hand_prop:
-                prop_rules.append("不要凭空添加未提及的帽子或雨伞")
+                prop_rules.append("不添未提及帽子或雨伞")
             if prop_rules:
                 hints.append(f"{name}{base_tail}，{'；'.join(prop_rules)}")
             else:
@@ -441,9 +459,9 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
         else:
             if scene_text:
                 action_phrase = (
-                    "自然伸展圆短手臂真实握持或触碰用户描述的道具并做出对应动作，手臂数量严格保持正常双臂绝不出现多余第三只手或悬空手掌，头部与身体轮廓保持完整圆润平滑，绝不把头顶变成挂环吊饰或让身体与背景物体异常粘连"
+                    "双臂自然持物动作且严格双臂无多余手掌，轮廓完整绝不把头顶变成挂环吊饰"
                     if has_hand_prop
-                    else "自然做出用户描述的姿态与表情，不要僵硬照搬三视图默认静止站姿或坐姿，头部与身体轮廓保持完整平滑不与背景物体粘连"
+                    else "自然做出描述中的姿态表情，轮廓完整不与背景粘连"
                 )
                 if is_custom:
                     hints.append(f"{name}{action_phrase}，严格忠实参考图中的自创外形特征")
@@ -640,14 +658,13 @@ def _compile_single_slice(
         }
         positions = slot_layouts.get(len(target_chars), tuple(f"第{i + 1}位" for i in range(len(target_chars))))
         parts = [
-            f"{positions[i]}唯一一只 <image{start_idx + i}> 的{ch['name']}（{ch['identity_anchor']}）"
+            f"{positions[i]}唯一一只 <image{start_idx + i}> 的{ch['name']}（{ch['identity_anchor'].replace('严格忠实参考图', '').strip('，、 ')}）"
             for i, ch in enumerate(target_chars)
         ]
         n_total = len(target_chars)
         return (
-            f"画面中从左到右总共恰好只有 {n_total} 只角色同框（严禁多出第 {n_total + 1} 只或重复出现同一角色）："
-            f"{'、'.join(parts)}；"
-            f"每位角色严格只出现唯一一只完整身体自然互动，严格保持各自肤色与外貌特征不串色，绝对不要保留白底三视图"
+            f"从左到右总共恰好只有 {n_total} 只角色同框（严禁多出第 {n_total + 1} 只或重复）："
+            f"{'、'.join(parts)}；保持各自肤色特征不串色，不要白底三视图"
         )
 
     # ---- CASE 1: Solid Pure White Sticker / Cutout Mode ----
@@ -869,6 +886,56 @@ def _compile_single_slice(
             conflicts_resolved=conflicts,
             slots_used=slots_used,
             style_name=style["name"],
+        )
+
+    if style["id"] in CRAFT_MATERIAL_BOARD_DROP_STYLES and raw_scene_text:
+        tex_clean = _strip_no_text_clause(slots["texture"], wants_explicit_text)
+        if yield_lighting:
+            light_clause = (
+                f"严格按用户描述的“{light_kw}”环境真实布光与氛围调色，{avoid_orig_light}"
+            )
+            palette_clause = f"按“{light_kw}”实景自然配色"
+            slots_used.update({
+                "lighting": f"已让位给用户描述（{light_kw}）",
+                "palette": palette_clause,
+                "texture": tex_clean,
+                "composition": "按新场景自由构图",
+            })
+        else:
+            adapted_lighting = (
+                slots["lighting"].replace("户外", "室内窗边")
+                if (_first_match(raw_scene_text, INDOOR_SCENE_KEYWORDS) is not None and "户外" in slots["lighting"])
+                else slots["lighting"]
+            )
+            light_clause = f"光影：{adapted_lighting}"
+            palette_clause = slots["palette"]
+            slots_used.update({
+                "lighting": adapted_lighting,
+                "palette": palette_clause,
+                "texture": tex_clean,
+                "composition": "按新场景自由构图",
+            })
+        instruction = (
+            f"在 <image1> 上全新构图创作：{describe_char_refs(2)}；"
+            f"场景：{scene_clause}（绝不是纯色摄影棚背景墙，无松树蘑菇）；"
+            f"{action_clause}"
+            f"画风材质：全体转化为【{style['name']}】（{tex_clean}；{palette_clause}）；"
+            f"{light_clause}；"
+            f"{anatomy_clause}；"
+            f"{_text_tail_clause(wants_explicit_text, strict_seal=True)}。"
+        )
+        return CompiledTask(
+            target_char_ids=[c["id"] for c in target_chars],
+            label=label,
+            reference_strategy="custom_single_canvas",
+            canvas_size=canvas_size,
+            canvas_color=canvas_rgb,
+            reference_images=char_paths,
+            instruction=instruction,
+            conflicts_resolved=conflicts,
+            slots_used=slots_used,
+            style_name=style["name"],
+            style_ref_is_board=False,
         )
 
     # [blank_canvas(W,H) (<image1>), char_sheet(s) (<image2..N>), style_board (<imageN+1>)]

@@ -562,8 +562,24 @@ class TestPromptCompiler(unittest.TestCase):
         self.assertIn("绝对无任何文字、字母、印章或水印", t_notext.instruction)
 
     def test_six_new_styles_lighting_flatness_and_no_text_clauses(self) -> None:
-        # 1. luminous_watercolor & clay_stopmotion are DAY_STYLES -> night prompt yields lighting while keeping art board
-        for sid in ("luminous_watercolor", "clay_stopmotion"):
+        # 1. luminous_watercolor keeps blank_canvas_first with board; clay_stopmotion & needle_felt_craft
+        #    drop scenery boards on new scenes (custom_single_canvas) while still yielding lighting cleanly
+        t_wc_night = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="深夜在河边木桥上看月亮",
+                style_mode="world",
+                style_id="luminous_watercolor",
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertEqual(t_wc_night.reference_strategy, "blank_canvas_first")
+        self.assertTrue(t_wc_night.style_ref_is_board)
+        self.assertTrue(any(c["type"] == "lighting_yielded" for c in t_wc_night.conflicts_resolved))
+        self.assertEqual(t_wc_night.canvas_color, (24, 28, 36))
+
+        for sid in ("clay_stopmotion", "needle_felt_craft"):
             t_night = compile_generation_tasks(
                 CompileRequest(
                     char_ids=["naiwa"],
@@ -574,8 +590,8 @@ class TestPromptCompiler(unittest.TestCase):
                 ),
                 self.presets,
             )[0]
-            self.assertEqual(t_night.reference_strategy, "blank_canvas_first")
-            self.assertTrue(t_night.style_ref_is_board)
+            self.assertEqual(t_night.reference_strategy, "custom_single_canvas")
+            self.assertFalse(t_night.style_ref_is_board)
             self.assertTrue(any(c["type"] == "lighting_yielded" for c in t_night.conflicts_resolved))
             self.assertEqual(t_night.canvas_color, (24, 28, 36))
 
@@ -844,6 +860,63 @@ class TestPromptCompiler(unittest.TestCase):
             _mutate_json("actions.json", lambda d: d["actions"][0].__setitem__("id", "not_none"))
             _mutate_json("variants.json", lambda d: d["variants"][0].__setitem__("default_style", "unknown_style"))
             _mutate_json("params.json", lambda d: d["defaults"].__setitem__("scene_id", "unknown_scene"))
+
+    def test_naigou_face_guardrail_and_craft_material_board_drop(self) -> None:
+        # Normal rainy night scene keeps naigou's no-nose + crescent eyes + visible happy mouth + anti-profile lock
+        t_rain = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naigou"],
+                scene_text="深夜下着小雨的便利店门口湿漉漉人行道上",
+                action_preset_id="raincoat_snack",
+                style_mode="world",
+                style_id="azure_horizon",
+                ratio="4:3",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("无黑色狗鼻子", t_rain.instruction)
+        self.assertIn("弯月眯眼", t_rain.instruction)
+        self.assertIn("笑嘴", t_rain.instruction)
+        self.assertIn("纯侧面", t_rain.instruction)
+
+        # Sad/crying scene MUST NOT force a happy open smile, while still forbidding black/brown noses & pure profiles
+        t_sad = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naigou"],
+                scene_text="坐在窗边委屈巴巴眼眶泛泪叹气",
+                style_mode="world",
+                style_id="amber_noir_film",
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("无黑色狗鼻子", t_sad.instruction)
+        self.assertIn("纯侧面", t_sad.instruction)
+        self.assertNotIn("开心张嘴笑嘴型", t_sad.instruction)
+
+        # Craft styles drop studio wording in slots.json & drop scenery boards on free group scenes
+        for sid in ("clay_stopmotion", "needle_felt_craft"):
+            st = self.presets.get_style(sid, strict=True)
+            self.assertNotIn("影棚", st["slots"]["lighting"])
+            self.assertNotIn("摄影棚", st["slots"]["lighting"])
+
+        t_clay = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa", "naidan", "naimao"],
+                gen_mode="group",
+                style_mode="world",
+                style_id="clay_stopmotion",
+                scene_text="三位好朋友一起围在野餐红白格子布上分享切开的大西瓜，大奶蛙开心举起一块西瓜，阳光明媚的草地公园",
+                ratio="16:9",
+            ),
+            self.presets,
+        )[0]
+        self.assertEqual(t_clay.reference_strategy, "custom_single_canvas")
+        self.assertFalse(t_clay.style_ref_is_board)
+        self.assertEqual(len(t_clay.reference_images), 3)
+        self.assertIn("四条短腿稳稳着地绝不抬爪抱物", t_clay.instruction)
+        self.assertIn("绝不是纯色摄影棚背景墙", t_clay.instruction)
+        self.assertLess(len(t_clay.instruction), 780)
 
 
 if __name__ == "__main__":
