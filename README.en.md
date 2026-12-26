@@ -1,14 +1,7 @@
 <div align="center">
 
 <p>
-  <img src="assets/characters/naiwa/front.png" width="64" alt="Big Naiwa" title="Big Naiwa" />
-  <img src="assets/characters/xiaonaiwa/front.png" width="64" alt="Little Naiwa" title="Little Naiwa" />
-  <img src="assets/characters/naidan/front.png" width="64" alt="Naidan" title="Naidan" />
-  <img src="assets/characters/naishu/front.png" width="64" alt="Naishu" title="Naishu" />
-  <img src="assets/characters/naidou/front.png" width="64" alt="Naidou" title="Naidou" />
-  <img src="assets/characters/naigou/front.png" width="64" alt="Naigou" title="Naigou" />
-  <img src="assets/characters/naimao/front.png" width="64" alt="Naimao" title="Naimao" />
-  <img src="assets/characters/naifen/front.png" width="64" alt="Naifen" title="Naifen" />
+  <img src="assets/hero-banner.png" alt="Naiwa Studio Milk-Frog Family Movie Poster Banner" width="100%" />
 </p>
 
 # 🐸 Naiwa Studio · Milk-Frog Abstract Meme Studio
@@ -20,7 +13,15 @@ No prompt witchcraft · Zero background lock-in · Armless Naidan never sprouts 
 
 **[📦 Download Windows Portable (v0.1.0)](https://github.com/Fu-Jumping/naiwa-studio/releases/latest)** · [✨ Showcase](#-studio-screenshots--real-local-gpu-showcase) · [🧩 Meet the Cast](#-built-in-assets-schema_version-20) · [🚀 Quickstart](#-quickstart-desktop-window-standalone-exe-or-browser) · [简体中文](README.md)
 
-`v0.1.0 Ready` · `4 GB GPU / AMD / Intel Ready` · `8 Characters × 18 Styles × 45 Scenes × 19 Actions` · `Zero Build` · [`AGPL-3.0`](LICENSE)
+<p>
+  <a href="https://github.com/Fu-Jumping/naiwa-studio/releases/latest"><img src="assets/badges/release.svg" height="24" alt="Release v0.1.0" /></a>
+  <a href="https://github.com/Fu-Jumping/naiwa-studio/actions"><img src="assets/badges/ci.svg" height="24" alt="CI Win & Ubuntu" /></a>
+  <a href="#-engine-configuration-guided-setup-one-click-install-or-env"><img src="assets/badges/gpu-en.svg" height="24" alt="Local GPU 4GB+ NV/AMD/Intel" /></a>
+  <a href="#-built-in-assets-schema_version-20"><img src="assets/badges/presets-en.svg" height="24" alt="8 Chars 18 Styles 45 Scenes" /></a>
+  <img src="assets/badges/python.svg" height="24" alt="Python 3.12+" />
+  <img src="assets/badges/arch-en.svg" height="24" alt="Frontend Zero Build Offline" />
+  <a href="LICENSE"><img src="assets/badges/license.svg" height="24" alt="License AGPL-3.0" /></a>
+</p>
 
 </div>
 

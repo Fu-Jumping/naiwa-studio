@@ -1,14 +1,7 @@
 <div align="center">
 
 <p>
-  <img src="assets/characters/naiwa/front.png" width="64" alt="大奶蛙" title="大奶蛙" />
-  <img src="assets/characters/xiaonaiwa/front.png" width="64" alt="小奶蛙" title="小奶蛙" />
-  <img src="assets/characters/naidan/front.png" width="64" alt="奶蛋" title="奶蛋" />
-  <img src="assets/characters/naishu/front.png" width="64" alt="奶鼠" title="奶鼠" />
-  <img src="assets/characters/naidou/front.png" width="64" alt="奶豆" title="奶豆" />
-  <img src="assets/characters/naigou/front.png" width="64" alt="奶狗" title="奶狗" />
-  <img src="assets/characters/naimao/front.png" width="64" alt="奶猫" title="奶猫" />
-  <img src="assets/characters/naifen/front.png" width="64" alt="奶粉" title="奶粉" />
+  <img src="assets/hero-banner.png" alt="Naiwa Studio 奶家族电影海报大合影" width="100%" />
 </p>
 
 # 🐸 Naiwa Studio · 奶蛙抽象梗图创作工作台
@@ -20,7 +13,15 @@
 
 **[📦 直接下载 Windows 便携包 (v0.1.0)](https://github.com/Fu-Jumping/naiwa-studio/releases/latest)** · [✨ 实拍效果](#-界面与真机出图效果预览) · [🧩 认识 8 位奶家族](#-内置-8-位角色与-18-套原创风格) · [🚀 快速上手](#-快速开始独立桌面窗口--浏览器--打包-exe) · [English](README.en.md)
 
-`v0.1.0 开箱即用` · `4 GB 旧卡 / AMD / Intel 可跑` · `8 角色 × 18 画风 × 45 场景 × 19 动作` · `零前端编译` · [`AGPL-3.0`](LICENSE)
+<p>
+  <a href="https://github.com/Fu-Jumping/naiwa-studio/releases/latest"><img src="assets/badges/release.svg" height="24" alt="Release v0.1.0" /></a>
+  <a href="https://github.com/Fu-Jumping/naiwa-studio/actions"><img src="assets/badges/ci.svg" height="24" alt="CI Win & Ubuntu" /></a>
+  <a href="#-生图引擎配置界面体检--一键安装--env-均可"><img src="assets/badges/gpu-zh.svg" height="24" alt="本地显卡 4GB+ N/AMD/Intel" /></a>
+  <a href="#-内置-8-位角色与-18-套原创风格"><img src="assets/badges/presets-zh.svg" height="24" alt="8 角色 18 画风 45 场景" /></a>
+  <img src="assets/badges/python.svg" height="24" alt="Python 3.12+" />
+  <img src="assets/badges/arch-zh.svg" height="24" alt="零编译 离线图标" />
+  <a href="LICENSE"><img src="assets/badges/license.svg" height="24" alt="License AGPL-3.0" /></a>
+</p>
 
 </div>
 

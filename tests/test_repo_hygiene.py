@@ -346,6 +346,8 @@ class TestRepoHygiene(unittest.TestCase):
         self.assertIn(params_data["defaults"]["action_id"], {a["id"] for a in actions})
 
     def test_readmes_embed_only_valid_assets_images(self) -> None:
+        import xml.etree.ElementTree as ET
+
         assets_resolved = ASSETS_DIR.resolve()
         for readme_name in ("README.md", "README.en.md"):
             readme_path = REPO_ROOT / readme_name
@@ -358,8 +360,14 @@ class TestRepoHygiene(unittest.TestCase):
                 resolved = (readme_path.parent / target).resolve()
                 self.assertTrue(resolved.is_relative_to(assets_resolved), f"{readme_name} image outside assets/: {target}")
                 self.assertTrue(resolved.is_file(), f"{readme_name} missing image: {resolved}")
-                with Image.open(resolved) as im:
-                    im.verify()
+                if resolved.suffix.lower() == ".svg":
+                    svg_text = resolved.read_text(encoding="utf-8")
+                    self.assertNotIn("<script", svg_text.lower(), f"Unsafe script tag in SVG: {target}")
+                    root = ET.fromstring(svg_text)
+                    self.assertTrue(root.tag.lower().endswith("svg"), f"Invalid SVG root in {target}: {root.tag}")
+                else:
+                    with Image.open(resolved) as im:
+                        im.verify()
 
     def test_commit_convention_and_collaboration_skill(self) -> None:
         for doc in (REPO_ROOT / "COMMIT_CONVENTION.md", REPO_ROOT / ".agents" / "skills" / "nawa-collab" / "SKILL.md"):
