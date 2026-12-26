@@ -78,7 +78,7 @@
       "en_name": "Cobalt Gallery",
       "category": "photo",
       "board_path": "assets/styles/cobalt_gallery.jpg",
-      "sample_image": "assets/showcase/azure_xiaonaiwa.png",
+      "sample_image": "assets/showcase/cobalt_naiwa.png",
       "recommended_ratio": "3:4",
       "scene_affinity": ["画廊", "展厅", "棚拍", "肖像", "海报", "单色"],
       "slots": {
