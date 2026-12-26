@@ -7,7 +7,7 @@
 An open-source, zero-build desktop-style local creation studio for the **"Naiwa (Milk Frog)"** internet meme family—bundled with **8 standardized pure-white 3-view character sheets** and **18 original, copyright-safe art style boards**.<br>
 Reference-locked character identity · Blank-Canvas-First free scene composition · Dual Chat/Workbench layouts · 1 / 2 / 4 multi-image streaming · Supports Local `Qwen-Image-2.1`, Cloud Multi-Image Edit APIs, and zero-config Demo mode.
 
-`Python 3.12+` · `Zero Frontend Build` · `Offline Icons Bundled` · [`MIT License`](LICENSE)
+`Python 3.12+` · `Zero Frontend Build` · `Offline Icons Bundled` · [`AGPL-3.0 License`](LICENSE)
 
 </div>
 
@@ -128,5 +128,5 @@ python -m unittest discover -s tests -v
 
 ## 📄 License & Non-Commercial Notice
 
-- Code, presets, and original style boards are released under the [MIT License](LICENSE).
+- Code, presets, and original style boards are released under the [GNU AGPL-3.0 License](LICENSE).
 - **Non-Commercial Fan Creation Notice**: Intended strictly for open-source technical learning and personal, non-commercial meme entertainment. Do not use generated assets for trademark registration or unauthorized commercial exploitation.
