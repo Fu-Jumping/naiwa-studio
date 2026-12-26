@@ -161,7 +161,7 @@ class TestRepoHygiene(unittest.TestCase):
         self.assertIn("_local", gitignore_text)
         self.assertIn(".env", gitignore_text)
 
-        for probe in ("_local", "_local/studio_data/sessions.json", ".env"):
+        for probe in ("_local/", "_local/studio_data/sessions.json", ".env"):
             res = _run_git("check-ignore", "-q", probe)
             self.assertEqual(res.returncode, 0, f"Expected git check-ignore to match '{probe}'")
 

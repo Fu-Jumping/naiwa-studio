@@ -932,6 +932,7 @@ class TestBackendAPI(unittest.TestCase):
             m_swatch.assert_called_once()
 
     def test_local_sdcpp_backend_flags_progress_and_server_dispatch(self) -> None:
+        import os
         import sys
         from unittest import mock
         from app.backends import LocalSDCppBackend, TURBO_8STEP_SIGMAS
@@ -943,6 +944,8 @@ class TestBackendAPI(unittest.TestCase):
         fake_sd = fake_dir / "sd-cli.exe"
         fake_dir.mkdir(parents=True, exist_ok=True)
         fake_sd.write_bytes(b"MZ")
+        if os.name != "nt":
+            fake_sd.chmod(0o755)
         models_dir = fake_dir / "models"
         (models_dir / "diffusion_models").mkdir(parents=True, exist_ok=True)
         (models_dir / "text_encoders").mkdir(parents=True, exist_ok=True)

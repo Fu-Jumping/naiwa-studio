@@ -281,6 +281,8 @@ class TestDesktopPackaging(unittest.TestCase):
             fake_sd_src_dir.mkdir(parents=True)
             fake_sd_exe = fake_sd_src_dir / "sd-cli.exe"
             fake_sd_exe.write_bytes(b"MZ-SD")
+            if os.name != "nt":
+                fake_sd_exe.chmod(0o755)
             (fake_sd_src_dir / "helper.dll").write_bytes(b"DLL")
             with mock.patch.object(build_desktop, "DIST_APP_DIR", fake_dist):
                 bundled = build_desktop._bundle_sdcpp_if_available(explicit_sdcpp=str(fake_sd_exe))
