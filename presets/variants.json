@@ -69,7 +69,7 @@
       "sheet_path": "assets/characters/naigou/sheet.png",
       "thumb_path": "assets/characters/naigou/front.png",
       "sample_image": "assets/showcase/riso_naigou.png",
-      "identity_anchor": "暖黄色棕垂耳四足奶狗，浅米白胸肚、棕褐色爪尖、上翘暖黄尾巴，面部保持弯月眯眼、清晰可见的开心笑嘴与完全光滑无狗鼻头",
+      "identity_anchor": "暖黄色棕垂耳四足奶狗，浅米白胸肚、棕褐色爪尖、上翘暖黄尾巴，面部完全光滑无狗鼻头，五官位置严格忠实参考图",
       "anatomy_hint": "保持四足圆润小狗体态与清晰上翘尾巴；遇雨伞、杯子等道具时自然戴雨帽、摆在身旁地面或用嘴轻衔，绝不要凭空悬浮",
       "default_style": "risograph_zine"
     },

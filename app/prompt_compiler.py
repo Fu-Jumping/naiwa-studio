@@ -97,8 +97,11 @@ EARLESS_CHAR_IDS: frozenset[str] = frozenset({"naiwa", "xiaonaiwa", "naidan", "n
 PROP_HAND_KEYWORDS: tuple[str, ...] = (
     "拿着", "举着", "举起", "举杯", "捧着", "撑着", "打着", "打伞", "端着", "握着", "提着", "拎着",
     "托着", "双手", "单手", "手里", "挥着", "挥手", "比心", "筷子", "碰杯", "抱着", "抓着",
-    "钓鱼", "写代码", "看书", "玩手机", "弹吉他", "喝", "吃", "烤",
-    "捂脸", "竖起", "大拇指", "指着", "单手指向", "指向", "放大镜", "颠锅", "平底锅", "锅",
+    "钓鱼", "写代码", "看书", "玩手机", "弹吉他", "烤",
+    "捂脸", "竖起", "大拇指", "指着", "单手指向", "指向", "放大镜", "颠锅", "平底锅",
+)
+_HAND_PROP_EXTRA_RE = re.compile(
+    r"(?<![小好难爱])吃(?!惊|醋|亏|苦|力|紧)|喝(?!彩|倒彩|西北风|斥|令|止|问)|(?<!火)锅(?!店|馆|摊)"
 )
 HEAD_WEAR_KEYWORDS: tuple[str, ...] = ("帽", "头盔", "眼镜", "墨镜", "耳机", "皇冠", "发箍", "头巾", "围巾", "竹蜻蜓", "厨师帽")
 EYE_OCCLUSION_KEYWORDS: tuple[str, ...] = ("墨镜", "太阳镜", "护目镜", "眼罩", "蒙眼", "泳镜")
@@ -106,7 +109,7 @@ EYE_EXPRESSION_KEYWORDS: tuple[str, ...] = ("闭眼", "微闭", "眯眼", "打�
 
 EXPLICIT_TEXT_KEYWORDS: tuple[str, ...] = (
     "写着", "写有", "印着", "印有", "刻着", "挂着写有", "字样", "大字", "小字", "题字",
-    "标语", "横幅", "对联", "春联", "条幅", "手举牌", "字牌", "牌匾", "牌子上写", "招牌上写",
+    "标语", "横幅", "对联", "春联", "条幅", "手举牌", "字牌", "牌匾上写", "牌子上写", "招牌上写",
     "黑板上写", "纸条上写", "卷轴上写", "slogan", "text reading", "sign reading", "written on",
 )
 EXPLICIT_QUOTED_TEXT_RE = re.compile(
@@ -120,30 +123,48 @@ STYLE_NO_TEXT_RE = re.compile(
     r")"
 )
 
+_ABSTRACT_HOLD_OBJECT = r"(?!希望|梦想|期待|幻想|心态|想法|侥幸|目的|态度|信心|决心|怀疑|好奇|善意|恶意)"
+_VALID_STYLE_MODES = frozenset({"world", "custom", "ref"})
+_VALID_GEN_MODES = frozenset({"single", "batch", "group"})
+
 ARMLESS_HAND_VERB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (
-        re.compile(r"(?:用)?(?:双手|单手|两手|手里|手中)?(?:高高地?|紧紧地?|开心地?|轻轻地?|稳稳地?)?(?:高举着|举着|举起|捧着|端着|托着|拿着|握着|提着|拎着|抓着|抱着)"),
+        re.compile(r"(?:用)?(?:双手|单手|两手|右手|左手|手里|手中)?(?:高举着|举着|举起|拿起|拿着|拿|握着|握|夹着|使用|用)[^，。；！？]{0,14}筷子"),
+        "身旁放着筷子并低头凑近碗边",
+    ),
+    (
+        re.compile(r"(?:使用|夹着)筷子|筷子(?=吃|夹|挑|嗦|捞)"),
+        "身旁放着筷子并低头凑近碗边",
+    ),
+    (re.compile(r"(?<![不没别未无])(?:手里|手中)?(?:撑着|打着)(?=[^，。；！？]{0,8}伞)"), "身旁稳稳斜靠立着"),
+    (re.compile(r"(?<![不没别未无])打伞"), "头戴透明小雨帽且身旁斜靠着雨伞"),
+    (
+        re.compile(
+            r"(?:用)?(?:双手|单手|两手|右手|左手|手里|手中)?(?:高高地?|紧紧地?|开心地?|轻轻地?|稳稳地?)?"
+            rf"(?:高举着|举着|举起|捧着|捧起|端着|端起|托着|托起|拿着|拿起|握着|握起|提着|提起|拎着|拎起|抓着|抓起|抱着{_ABSTRACT_HOLD_OBJECT}|抱起)"
+        ),
         "身旁紧挨着稳稳放着",
     ),
     (re.compile(r"(?:双手|两手)?叉腰"), "挺直光滑圆润身板"),
     (re.compile(r"(?:高高地?)?(?:举手|挥着手|挥手|招手|比心|鼓掌|拍手)"), "欢快地微微侧倾圆润身子"),
-    (re.compile(r"(?:手里|手中)?(?:撑着|打着)(?=[^，。；！？]{0,8}伞)"), "身旁稳稳斜靠立着"),
-    (re.compile(r"打伞"), "头戴透明小雨帽且身旁斜靠着雨伞"),
 )
 
 QUADRUPED_HAND_VERB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (
-        re.compile(r"(?:用)?(?:双手|单手|两手|手里|手中)?(?:高举着|举着|举起|拿起|拿着|拿|握着|握|使用|用)[^，。；！？]{0,8}筷子"),
+        re.compile(r"(?:用)?(?:双手|单手|两手|右手|左手|手里|手中)?(?:高举着|举着|举起|拿起|拿着|拿|握着|握|夹着|使用|用)[^，。；！？]{0,14}筷子"),
         "四足乖巧趴在碗边低头",
     ),
     (
-        re.compile(r"(?<!放着)(?<!摆着)(?<!搁着)(?:使用|夹着)?筷子"),
+        re.compile(r"(?:使用|夹着)筷子|筷子(?=吃|夹|挑|嗦|捞)"),
         "四足乖巧趴在碗边低头",
     ),
-    (re.compile(r"(?:手里|手中)?(?:撑着|打着)(?=[^，。；！？]{0,8}伞)"), "头戴小雨帽且身旁地面稳稳斜靠着"),
-    (re.compile(r"打伞"), "头戴透明小雨帽且身旁地面稳稳斜靠着雨伞"),
+    (re.compile(r"(?<![不没别未无])(?:手里|手中)?(?:撑着|打着)(?=[^，。；！？]{0,8}伞)"), "头戴小雨帽且身旁地面稳稳斜靠着"),
+    (re.compile(r"(?<![不没别未无])打伞"), "头戴透明小雨帽且身旁地面稳稳斜靠着雨伞"),
     (
-        re.compile(r"(?:用)?(?:双手|单手|两手|手里|手中)?(?:高高地?|紧紧地?|开心地?|轻轻地?|稳稳地?)?(?:高举着|举着|举起|捧着|端着|托着|拿着|握着|提着|拎着|抓着|抱着)"),
+        re.compile(
+            r"(?:用)?(?:双手|单手|两手|右手|左手|手里|手中)?(?:高高地?|紧紧地?|开心地?|轻轻地?|稳稳地?)?"
+            rf"(?:高举着|举着|举起|捧着|捧起|端着|端起|托着|托起|拿着|拿起|握着|握起|提着|提起|拎着|拎起|抓着|抓起|抱着{_ABSTRACT_HOLD_OBJECT}|抱起)"
+        ),
         "四足乖巧待在旁边，身前稳稳摆放着",
     ),
     (re.compile(r"(?:双手|两手)?叉腰"), "四足稳稳挺立"),
@@ -152,17 +173,20 @@ QUADRUPED_HAND_VERB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
 
 NON_BIPED_MIXED_HAND_VERB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
     (
-        re.compile(r"(?:用)?(?:双手|单手|两手|手里|手中)?(?:举起|拿起|拿着|握着|用)[^，。；！？]{0,6}筷子"),
+        re.compile(r"(?:用)?(?:双手|单手|两手|右手|左手|手里|手中)?(?:高举着|举着|举起|拿起|拿着|拿|握着|握|夹着|使用|用)[^，。；！？]{0,14}筷子"),
         "低头凑近碗边不用手",
     ),
     (
-        re.compile(r"(?:用)?(?:双手|单手|手里|手中)?(?:高举着|举着|举起|拿着|握着|用)?筷子"),
+        re.compile(r"(?:使用|夹着)筷子|筷子(?=吃|夹|挑|嗦|捞)"),
         "低头凑近碗边",
     ),
-    (re.compile(r"(?:手里|手中)?(?:撑着|打着)(?=[^，。；！？]{0,8}伞)"), "身旁地面稳稳斜靠着"),
-    (re.compile(r"打伞"), "头戴透明小雨帽且身旁地面稳稳斜靠着雨伞"),
+    (re.compile(r"(?<![不没别未无])(?:手里|手中)?(?:撑着|打着)(?=[^，。；！？]{0,8}伞)"), "身旁地面稳稳斜靠着"),
+    (re.compile(r"(?<![不没别未无])打伞"), "头戴透明小雨帽且身旁地面稳稳斜靠着雨伞"),
     (
-        re.compile(r"(?:用)?(?:双手|单手|两手|手里|手中)?(?:高高地?|紧紧地?|开心地?|轻轻地?|稳稳地?)?(?:高举着|举着|举起|捧着|端着|托着|拿着|握着|提着|拎着|抓着|抱着)"),
+        re.compile(
+            r"(?:用)?(?:双手|单手|两手|右手|左手|手里|手中)?(?:高高地?|紧紧地?|开心地?|轻轻地?|稳稳地?)?"
+            rf"(?:高举着|举着|举起|捧着|捧起|端着|端起|托着|托起|拿着|拿起|握着|握起|提着|提起|拎着|拎起|抓着|抓起|抱着{_ABSTRACT_HOLD_OBJECT}|抱起)"
+        ),
         "身旁紧挨着稳稳摆放着",
     ),
     (re.compile(r"(?:双手|两手)?叉腰"), "稳稳挺立"),
@@ -391,9 +415,34 @@ def _adapt_scene_text_for_anatomy(
     return adapted, [notice]
 
 
+def _has_hand_prop_cue(text: str) -> bool:
+    if not text:
+        return False
+    return (_first_match(text, PROP_HAND_KEYWORDS) is not None) or (_HAND_PROP_EXTRA_RE.search(text) is not None)
+
+
+def _adapt_slot_lighting(lighting: str, raw_scene_text: str) -> str:
+    if (
+        _first_match(raw_scene_text, INDOOR_SCENE_KEYWORDS) is not None
+        and "户外" in lighting
+        and "室内" not in lighting
+    ):
+        return lighting.replace("户外", "室内窗边")
+    return lighting
+
+
+def _compact_group_anchor(ch: dict[str, Any]) -> str:
+    cleaned = str(ch.get("identity_anchor") or "").replace("严格忠实参考图", "").strip("，、 ")
+    name = str(ch.get("name") or "")
+    if name and cleaned.startswith(f"{name}，"):
+        cleaned = cleaned[len(name) + 1 :].strip("，、 ")
+    cleaned = re.sub(r"(?:[，,、]\s*体型|[与、]?五官位置)+$", "", cleaned).strip("，、 ")
+    return cleaned
+
+
 def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
     hints: list[str] = []
-    has_hand_prop = _first_match(scene_text, PROP_HAND_KEYWORDS) is not None
+    has_hand_prop = _has_hand_prop_cue(scene_text)
     mentions_umbrella = "伞" in scene_text
     has_headwear = _first_match(scene_text, HEAD_WEAR_KEYWORDS) is not None
     has_eye_occlusion = _first_match(scene_text, EYE_OCCLUSION_KEYWORDS) is not None
@@ -427,21 +476,27 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
                 )
                 base_tail = f"保持四足奶猫体态与弯翘猫尾，四条短腿绝不长人类手臂或第五肢{eye_lock}"
             elif ch["id"] == "naigou":
-                negative_or_occluded = has_eye_occlusion or any(
+                negative_emotion = any(
                     kw in scene_text for kw in ("委屈", "流泪", "哭", "叹气", "生气", "难过", "疲惫")
                 )
-                if negative_or_occluded:
+                naigou_base = (
+                    "严格保持参考图无黑色狗鼻子、棕褐色垂耳、棕褐色爪尖、浅米白胸肚与上翘暖黄尾巴的独特奶狗脸型与四足圆润体态，"
+                    "四肢总数严格保持四条短腿、绝不长出人类手臂、手指或第五条肢体，"
+                    "绝对严禁画出黑色或棕色狗鼻头或画成普通写实小狗、柴犬"
+                )
+                if negative_emotion:
                     base_tail = (
-                        "严格保持参考图无黑色狗鼻子、棕褐色垂耳、棕褐色爪尖、浅米白胸肚与上翘暖黄尾巴的独特奶狗脸型与四足圆润体态，"
-                        "四肢总数严格保持四条短腿、绝不长出人类手臂、手指或第五条肢体，"
-                        "绝对严禁画出黑色或棕色狗鼻头或画成普通写实小狗、柴犬；即使表达委屈、流泪等情绪也必须保留光滑无黑鼻的呆萌奶狗面部特征，"
+                        f"{naigou_base}；即使表达委屈、流泪等情绪也必须保留光滑无黑鼻的呆萌奶狗面部特征，"
+                        "头部清晰朝前或微侧 3/4 绝不转成遮挡五官的纯侧面"
+                    )
+                elif has_eye_change:
+                    base_tail = (
+                        f"{naigou_base}；顺应当前描述的眼部遮挡、闭眼或眨眼状态并保持光滑无黑鼻的呆萌奶狗面部特征，"
                         "头部清晰朝前或微侧 3/4 绝不转成遮挡五官的纯侧面"
                     )
                 else:
                     base_tail = (
-                        "严格保持参考图无黑色狗鼻子、棕褐色垂耳、棕褐色爪尖、浅米白胸肚与上翘暖黄尾巴的独特奶狗脸型与四足圆润体态，"
-                        "四肢总数严格保持四条短腿、绝不长出人类手臂、手指或第五条肢体，"
-                        "绝对严禁画出黑色或棕色狗鼻头或画成普通写实小狗、柴犬，"
+                        f"{naigou_base}，"
                         "面部保持弯月眯眼与清晰可见的开心张嘴笑嘴型，头部清晰朝前或微侧 3/4 绝不转成遮挡嘴部的纯侧面"
                     )
             else:
@@ -594,8 +649,12 @@ def _compile_single_slice(
     label: str,
     media_resolver: Any | None = None,
 ) -> CompiledTask:
+    if req.style_mode not in _VALID_STYLE_MODES:
+        raise ValueError(f"不支持的风格模式：{req.style_mode}")
+
     ratio_cfg = presets.get_ratio(req.ratio, strict=True)
     canvas_size = (int(ratio_cfg["width"]), int(ratio_cfg["height"]))
+    norm_style_id = (req.style_id or "").strip() or presets.defaults["style_id"]
     raw_scene_text = (req.scene_text or "").strip()
     action_id = (req.action_preset_id or "none").strip() or "none"
     action_cfg = presets.get_action(action_id, strict=(action_id != "none"))
@@ -646,6 +705,7 @@ def _compile_single_slice(
     char_paths = [_resolve_char_sheet(ch) for ch in target_chars]
     combined_behavior = f"{raw_scene_text} {action_text}".strip()
     anatomy_clause = _anatomy_guardrail(target_chars, combined_behavior)
+    anatomy_part = f"{anatomy_clause}；" if anatomy_clause else ""
     is_group = len(target_chars) >= 2
 
     def describe_char_refs(start_idx: int) -> str:
@@ -661,10 +721,11 @@ def _compile_single_slice(
             4: ("最左侧", "中左侧", "中右侧", "最右侧"),
         }
         positions = slot_layouts.get(len(target_chars), tuple(f"第{i + 1}位" for i in range(len(target_chars))))
-        parts = [
-            f"{positions[i]}唯一一只 <image{start_idx + i}> 的{ch['name']}（{ch['identity_anchor'].replace('严格忠实参考图', '').strip('，、 ')}）"
-            for i, ch in enumerate(target_chars)
-        ]
+        parts: list[str] = []
+        for i, ch in enumerate(target_chars):
+            anc = _compact_group_anchor(ch)
+            desc = f"（{anc}）" if anc else ""
+            parts.append(f"{positions[i]}唯一一只 <image{start_idx + i}> 的{ch['name']}{desc}")
         n_total = len(target_chars)
         return (
             f"从左到右总共恰好只有 {n_total} 只角色同框（严禁多出第 {n_total + 1} 只或重复）："
@@ -683,7 +744,7 @@ def _compile_single_slice(
             ref_imgs.append(Path(req.style_ref_path))
             style_desc = f"，主体笔触与材质风格参考 <image{style_idx}>，但完全去掉其原有背景只保留纯白底"
         elif req.style_mode == "world":
-            st = presets.get_style(req.style_id or presets.defaults["style_id"], strict=True)
+            st = presets.get_style(norm_style_id, strict=True)
             if st["id"] in NON_PHOTO_MATERIAL_STYLES:
                 tex = _strip_no_text_clause(st["slots"]["texture"], wants_explicit_text)
                 style_desc = f"，主体材质与笔触呈现{st['name']}风格（{tex}）"
@@ -698,9 +759,17 @@ def _compile_single_slice(
             scene_clause = f"动作与表情：{scene_text}"
         else:
             scene_clause = "正面可爱生动表情全身居中特写"
+        if anatomy_clause and style_desc:
+            solid_body_tail = f"{anatomy_clause}{style_desc}；"
+        elif anatomy_clause:
+            solid_body_tail = f"{anatomy_clause}；"
+        elif style_desc:
+            solid_body_tail = f"{style_desc.lstrip('，')}；"
+        else:
+            solid_body_tail = ""
         instruction = (
             f"在 <image1> 的纯净纯白色画布上居中绘制单幅高清表情包立绘："
-            f"{describe_char_refs(2)}；{scene_clause}；{anatomy_clause}{style_desc}；"
+            f"{describe_char_refs(2)}；{scene_clause}；{solid_body_tail}"
             f"背景必须保持绝对纯净无杂物的纯白色（#FFFFFF），{lighting_tail}，{_text_tail_clause(wants_explicit_text, solid_white=True)}。"
         )
         white_slots = {"background": "纯净纯白底 (#FFFFFF)"}
@@ -730,7 +799,7 @@ def _compile_single_slice(
             f"画面环境与场景：{scene_clause}；"
             f"{action_clause}"
             f"画面风格与材质完全按用户要求表现：{custom_style}；"
-            f"{anatomy_clause}；"
+            f"{anatomy_part}"
             f"主体与场景光影真实融合，构图饱满协调，{_text_tail_clause(wants_explicit_text)}。"
         )
         custom_slots = {"custom_style": custom_style}
@@ -761,7 +830,7 @@ def _compile_single_slice(
             f"{describe_char_refs(2)}；"
             f"画面环境与场景：{scene_clause}（完全按上述场景重新构图搭建，绝对不要照搬 <image{style_idx}> 原有的风景、建筑或物体结构）；"
             f"{action_clause}"
-            f"{anatomy_clause}；"
+            f"{anatomy_part}"
             f"{_text_tail_clause(wants_explicit_text)}。"
         )
         ref_slots = {"style_ref": Path(req.style_ref_path).name}
@@ -781,7 +850,7 @@ def _compile_single_slice(
         )
 
     # ---- CASE 4: Curated 12 Original Desensitized Style Library ----
-    style = presets.get_style(req.style_id or presets.defaults["style_id"], strict=True)
+    style = presets.get_style(norm_style_id, strict=True)
     board_path = presets.resolve_path(style["board_path"])
     slots = dict(style["slots"])
 
@@ -822,7 +891,7 @@ def _compile_single_slice(
             f"画面环境与场景：{scene_clause}；"
             f"{action_clause}"
             f"光影氛围：{slots['lighting']}；"
-            f"{anatomy_clause}；"
+            f"{anatomy_part}"
             f"角色自然融入环境光影与笔触质感，{_text_tail_clause(wants_explicit_text, strict_seal=True)}。"
         )
         return CompiledTask(
@@ -876,7 +945,7 @@ def _compile_single_slice(
             f"{action_clause}"
             f"画面严格按用户描述的“{light_kw}”环境真实布光与氛围调色，{avoid_orig_light}；"
             f"镜头与画质保留【{style['name']}】质感（{texture_clause}）；"
-            f"{anatomy_clause}；"
+            f"{anatomy_part}"
             f"主体与场景光影自然融合，{_text_tail_clause(wants_explicit_text, strict_seal=True)}。"
         )
         return CompiledTask(
@@ -906,11 +975,7 @@ def _compile_single_slice(
                 "composition": "按新场景自由构图",
             })
         else:
-            adapted_lighting = (
-                slots["lighting"].replace("户外", "室内窗边")
-                if (_first_match(raw_scene_text, INDOOR_SCENE_KEYWORDS) is not None and "户外" in slots["lighting"])
-                else slots["lighting"]
-            )
+            adapted_lighting = _adapt_slot_lighting(slots["lighting"], raw_scene_text)
             light_clause = f"光影：{adapted_lighting}"
             palette_clause = slots["palette"]
             slots_used.update({
@@ -919,13 +984,17 @@ def _compile_single_slice(
                 "texture": tex_clean,
                 "composition": "按新场景自由构图",
             })
+        if any(kw in raw_scene_text for kw in ("松树", "蘑菇", "林")):
+            craft_bg_note = "绝不是纯色摄影棚背景墙，不要照搬无关背景装饰物"
+        else:
+            craft_bg_note = "绝不是纯色摄影棚背景墙，无松树蘑菇"
         instruction = (
             f"在 <image1> 上全新构图创作：{describe_char_refs(2)}；"
-            f"场景：{scene_clause}（绝不是纯色摄影棚背景墙，无松树蘑菇）；"
+            f"场景：{scene_clause}（{craft_bg_note}）；"
             f"{action_clause}"
             f"画风材质：全体转化为【{style['name']}】（{tex_clean}；{palette_clause}）；"
             f"{light_clause}；"
-            f"{anatomy_clause}；"
+            f"{anatomy_part}"
             f"{_text_tail_clause(wants_explicit_text, strict_seal=True)}。"
         )
         return CompiledTask(
@@ -957,11 +1026,7 @@ def _compile_single_slice(
             "composition": "按新场景自由构图",
         })
     else:
-        adapted_lighting = (
-            slots["lighting"].replace("户外", "室内窗边")
-            if (_first_match(raw_scene_text, INDOOR_SCENE_KEYWORDS) is not None and "户外" in slots["lighting"])
-            else slots["lighting"]
-        )
+        adapted_lighting = _adapt_slot_lighting(slots["lighting"], raw_scene_text)
         light_clause = f"光影参考：{adapted_lighting}"
         palette_part = f"配色参考：{slots['palette']}"
         slots_used.update({
@@ -979,7 +1044,7 @@ def _compile_single_slice(
         f"画风与媒介严格继承 <image{style_idx}> 的【{style['name']}】质感（{tex_clean}；{palette_part}），"
         f"绝对不要沿用 <image{style_idx}> 原有的风景、建筑或空背景构图，必须 100% 按用户描述重新搭建全新场景；"
         f"{light_clause}；"
-        f"{anatomy_clause}；"
+        f"{anatomy_part}"
         f"{_text_tail_clause(wants_explicit_text, strict_seal=True)}。"
     )
     return CompiledTask(
@@ -1004,6 +1069,11 @@ def compile_generation_tasks(
     media_resolver: Any | None = None,
 ) -> list[CompiledTask]:
     """Compile a user request into one or more atomic generation tasks (single / batch / group)."""
+    if req.gen_mode not in _VALID_GEN_MODES:
+        raise ValueError(f"不支持的生成模式：{req.gen_mode}")
+    if req.style_mode not in _VALID_STYLE_MODES:
+        raise ValueError(f"不支持的风格模式：{req.style_mode}")
+
     raw_ids = req.char_ids or [presets.defaults["char_id"]]
     chars: list[dict[str, Any]] = []
     seen_resolved: set[str] = set()
@@ -1020,9 +1090,10 @@ def compile_generation_tasks(
         return [_compile_single_slice(req, [ch], presets, label=ch["name"], media_resolver=media_resolver) for ch in chars]
 
     if req.gen_mode == "group" and len(chars) >= 2:
-        group_chars = chars[:4]
-        label = " + ".join(c["name"] for c in group_chars[:2]) + (f" 等{len(group_chars)}位" if len(group_chars) > 2 else "")
-        return [_compile_single_slice(req, group_chars, presets, label=label, media_resolver=media_resolver)]
+        if len(chars) > 4:
+            raise ValueError("多人同框最多同时选择 4 位角色")
+        label = " + ".join(c["name"] for c in chars[:2]) + (f" 等{len(chars)}位" if len(chars) > 2 else "")
+        return [_compile_single_slice(req, chars, presets, label=label, media_resolver=media_resolver)]
 
     ch = chars[0]
     return [_compile_single_slice(req, [ch], presets, label=ch["name"], media_resolver=media_resolver)]

@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import binascii
 import codecs
+import contextlib
 import io
 import ipaddress
 import mimetypes
@@ -432,11 +433,14 @@ def _release_comfyui_vram_if_running(endpoint: str) -> None:
     except ValueError:
         port = 8188
     if platform.system() == "Windows":
+        if not (1 <= port <= 65535):
+            return
         pwsh = shutil.which("pwsh")
         if pwsh:
+            port_re = rf"(?:--port(?:\s+|=)){port}(?:\s|$)"
             ps_cmd = (
                 "Get-CimInstance Win32_Process | "
-                f"Where-Object {{ $_.ProcessId -ne $PID -and $_.Name -like 'python*' -and $_.CommandLine -match 'ComfyUI' -and $_.CommandLine -match '{port}' }} | "
+                f"Where-Object {{ $_.ProcessId -ne $PID -and $_.Name -like 'python*' -and $_.CommandLine -match 'ComfyUI' -and $_.CommandLine -match '{port_re}' }} | "
                 "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
             )
             try:
@@ -1318,35 +1322,127 @@ def _is_loopback_host(url: str) -> bool:
     return True
 
 
-def _is_safe_public_url(url: str, allow_loopback: bool = False) -> bool:
+def _resolve_safe_public_ips(url: str, allow_loopback: bool = False) -> list[str]:
+    """Resolve DNS once and return validated global IPs (or loopback IPs only when explicitly allowed)."""
     try:
         parsed = urllib.parse.urlparse(url)
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
     except ValueError:
-        return False
+        return []
     if parsed.scheme not in ("https", "http") or not parsed.hostname:
-        return False
+        return []
     host = parsed.hostname
     try:
         infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
     except (OSError, ValueError):
-        return False
+        return []
     if not infos:
-        return False
+        return []
+    validated: list[str] = []
     for info in infos:
         ip_str = info[4][0]
         try:
             ip_obj = ipaddress.ip_address(ip_str)
         except ValueError:
-            return False
+            return []
         ip_obj = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
         if ip_obj.is_loopback:
             if not allow_loopback:
-                return False
-            continue
-        if not ip_obj.is_global:
-            return False
-    return True
+                return []
+        elif not ip_obj.is_global:
+            return []
+        if ip_str not in validated:
+            validated.append(ip_str)
+    return validated
+
+
+def _is_safe_public_url(url: str, allow_loopback: bool = False) -> bool:
+    return bool(_resolve_safe_public_ips(url, allow_loopback=allow_loopback))
+
+
+class _PinnedIPAdapter(requests.adapters.HTTPAdapter):
+    """HTTPAdapter that pins TLS SNI and certificate hostname verification to `orig_host`."""
+
+    def __init__(self, orig_host: str, is_https: bool, **kwargs: Any) -> None:
+        self._orig_host = orig_host
+        self._is_https = is_https
+        super().__init__(**kwargs)
+
+    def init_poolmanager(self, connections: int, maxsize: int, block: bool = False, **pool_kwargs: Any) -> None:
+        if self._is_https:
+            pool_kwargs["assert_hostname"] = self._orig_host
+            pool_kwargs["server_hostname"] = self._orig_host
+        super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
+
+
+def _should_use_proxy(url: str) -> bool:
+    try:
+        proxies = requests.utils.get_environ_proxies(url)
+        return bool(requests.utils.select_proxy(url, proxies))
+    except Exception:
+        return False
+
+
+def _prepare_pinned_url_and_headers(
+    url: str,
+    pinned_ip: str,
+    headers: dict[str, str] | None,
+) -> tuple[str, str, bool, dict[str, str]]:
+    parsed = urllib.parse.urlsplit(url)
+    orig_host = parsed.hostname or ""
+    orig_netloc = parsed.netloc
+    is_https = parsed.scheme.lower() == "https"
+    ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
+    pinned_netloc = f"{ip_host}:{parsed.port}" if parsed.port is not None else ip_host
+    pinned_url = urllib.parse.urlunsplit((parsed.scheme, pinned_netloc, parsed.path, parsed.query, ""))
+    merged_headers = dict(headers) if headers else {}
+    merged_headers["Host"] = orig_netloc
+    return pinned_url, orig_host, is_https, merged_headers
+
+
+@contextlib.contextmanager
+def _safe_http_stream(
+    method: str,
+    url: str,
+    *,
+    pinned_ip: str,
+    headers: dict[str, str] | None = None,
+    **kwargs: Any,
+):
+    """Send a single-hop request pinned to `pinned_ip` for direct connections (preserving proxies if configured)."""
+    kwargs["allow_redirects"] = False
+    if _should_use_proxy(url):
+        # User-configured HTTP/HTTPS proxy performs its own DNS resolution; keep proxy support intact.
+        with requests.request(method, url, headers=headers, stream=True, **kwargs) as resp:
+            yield resp
+        return
+    pinned_url, orig_host, is_https, merged_headers = _prepare_pinned_url_and_headers(url, pinned_ip, headers)
+    scheme_key = "https://" if is_https else "http://"
+    with requests.Session() as sess:
+        sess.trust_env = False
+        sess.mount(scheme_key, _PinnedIPAdapter(orig_host, is_https=is_https))
+        with sess.request(method, pinned_url, headers=merged_headers, stream=True, **kwargs) as resp:
+            yield resp
+
+
+def _safe_http_request(
+    method: str,
+    url: str,
+    *,
+    pinned_ip: str,
+    headers: dict[str, str] | None = None,
+    **kwargs: Any,
+) -> requests.Response:
+    """Send a buffered single-hop request pinned to `pinned_ip` for direct connections."""
+    kwargs["allow_redirects"] = False
+    if _should_use_proxy(url):
+        return requests.request(method, url, headers=headers, **kwargs)
+    pinned_url, orig_host, is_https, merged_headers = _prepare_pinned_url_and_headers(url, pinned_ip, headers)
+    scheme_key = "https://" if is_https else "http://"
+    with requests.Session() as sess:
+        sess.trust_env = False
+        sess.mount(scheme_key, _PinnedIPAdapter(orig_host, is_https=is_https))
+        return sess.request(method, pinned_url, headers=merged_headers, **kwargs)
 
 
 def _decode_safe_image_bytes(raw_bytes: bytes, output_path: Path) -> tuple[int, int]:
@@ -1402,10 +1498,11 @@ class CloudRefBackend:
             if prev_scheme == "https" and cur_scheme == "http":
                 raise RuntimeError("云端图片下载地址发生 HTTPS 到 HTTP 降级重定向，已拦截。")
             cur_allow_loopback = cur_allow_loopback and _is_loopback_host(cur_url)
-            if not _is_safe_public_url(cur_url, allow_loopback=cur_allow_loopback):
+            safe_ips = _resolve_safe_public_ips(cur_url, allow_loopback=cur_allow_loopback)
+            if not safe_ips:
                 raise RuntimeError("云端返回的图片地址未通过安全校验（已拦截非法或内网地址）。")
             prev_scheme = cur_scheme
-            with requests.get(cur_url, timeout=60, allow_redirects=False, stream=True) as resp:
+            with _safe_http_stream("GET", cur_url, pinned_ip=safe_ips[0], timeout=60) as resp:
                 if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
                     cur_url = urllib.parse.urljoin(cur_url, resp.headers["Location"])
                     continue
@@ -1452,7 +1549,8 @@ class CloudRefBackend:
         url = self._build_edits_url()
         parsed_base = urllib.parse.urlparse(self.api_base)
         allow_loopback = parsed_base.hostname in ("127.0.0.1", "localhost", "::1")
-        if not _is_safe_public_url(url, allow_loopback=allow_loopback):
+        safe_ips = _resolve_safe_public_ips(url, allow_loopback=allow_loopback)
+        if not safe_ips:
             raise RuntimeError("云端接口地址未通过安全校验（已拦截非法或内网地址）。")
         headers = {"Authorization": f"Bearer {self.api_key}"}
 
@@ -1484,13 +1582,14 @@ class CloudRefBackend:
             if is_gpt_image:
                 data["quality"] = "medium" if quality == "turbo" else "high"
 
-            resp = requests.post(
+            resp = _safe_http_request(
+                "POST",
                 url,
+                pinned_ip=safe_ips[0],
                 headers=headers,
                 data=data,
                 files=multipart_files,
                 timeout=180,
-                allow_redirects=False,
             )
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("已取消云端生图任务")

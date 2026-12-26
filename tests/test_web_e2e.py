@@ -29,7 +29,9 @@ class TestWebE2E(unittest.TestCase):
 
     def tearDown(self) -> None:
         self.server.shutdown()
+        self.server.shutdown_workers(timeout=3.0)
         self.server.server_close()
+        self.thread.join(timeout=3.0)
         self._tmp.cleanup()
 
     def test_studio_assets_works_and_multi_gen_end_to_end(self) -> None:
@@ -39,369 +41,465 @@ class TestWebE2E(unittest.TestCase):
 
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
-            ctx = browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="dark")
-            page = ctx.new_page()
-            page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
-            page.on("pageerror", lambda e: page_errors.append(str(e)))
-            page.on("response", lambda r: failed_reqs.append(f"{r.status} {r.url}") if r.status >= 400 else None)
+            ctx = None
+            try:
+                ctx = browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="dark")
+                page = ctx.new_page()
+                page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+                page.on("pageerror", lambda e: page_errors.append(str(e)))
+                page.on("response", lambda r: failed_reqs.append(f"{r.status} {r.url}") if r.status >= 400 else None)
 
-            page.goto(self.url, wait_until="networkidle")
-            page.wait_for_timeout(300)
+                page.goto(self.url, wait_until="networkidle")
+                page.wait_for_timeout(300)
 
-            # 1. Verify Asset Library (8 chars + 18 styles + category filters)
-            styles_cfg = json.loads((REPO_ROOT / "presets" / "styles.json").read_text(encoding="utf-8"))["styles"]
-            expected_styles_count = len(styles_cfg)
-            expected_painting_count = sum(1 for s in styles_cfg if s.get("category") == "painting")
-            self.assertEqual(expected_styles_count, 18)
-            self.assertEqual(expected_painting_count, 4)
+                # 1. Verify Asset Library (8 chars + 18 styles + category filters)
+                styles_cfg = json.loads((REPO_ROOT / "presets" / "styles.json").read_text(encoding="utf-8"))["styles"]
+                expected_styles_count = len(styles_cfg)
+                expected_painting_count = sum(1 for s in styles_cfg if s.get("category") == "painting")
+                self.assertEqual(expected_styles_count, 18)
+                self.assertEqual(expected_painting_count, 4)
 
-            page.locator(".sidebar-nav [data-view='assets']").click()
-            page.wait_for_timeout(200)
-            self.assertEqual(page.locator("#characters-grid .char-card").count(), 8)
-            page.locator("#assets-tab-seg [data-asset-tab='styles']").click()
-            page.wait_for_timeout(200)
-            self.assertEqual(page.locator("#worlds-grid .world-card").count(), expected_styles_count)
-            page.locator("#style-cat-bar [data-style-cat='painting']").click()
-            self.assertEqual(page.locator("#worlds-grid .world-card").count(), expected_painting_count)
-            page.locator("#style-cat-bar [data-style-cat='all']").click()
+                page.locator(".sidebar-nav [data-view='assets']").click()
+                page.wait_for_timeout(200)
+                self.assertEqual(page.locator("#characters-grid .char-card").count(), 8)
+                page.locator("#assets-tab-seg [data-asset-tab='styles']").click()
+                page.wait_for_timeout(200)
+                self.assertEqual(page.locator("#worlds-grid .world-card").count(), expected_styles_count)
+                page.locator("#style-cat-bar [data-style-cat='painting']").click()
+                self.assertEqual(page.locator("#worlds-grid .world-card").count(), expected_painting_count)
+                page.locator("#style-cat-bar [data-style-cat='all']").click()
 
-            # 2. Switch to Studio Workbench, verify Generate button has no icon, style-scoped scenes & independent actions!
-            page.locator(".sidebar-nav [data-view='studio']").click()
-            page.locator("#titlebar-layout-switch [data-layout='workbench']").click()
-            page.wait_for_timeout(200)
+                # 2. Switch to Studio Workbench, verify Generate button has no icon, style-scoped scenes & independent actions!
+                page.locator(".sidebar-nav [data-view='studio']").click()
+                page.locator("#titlebar-layout-switch [data-layout='workbench']").click()
+                page.wait_for_timeout(200)
 
-            self.assertEqual(page.locator("#generate-submit-btn i").count(), 0)
-            self.assertEqual(page.locator("#wb-generate-btn i").count(), 0)
+                self.assertEqual(page.locator("#generate-submit-btn i").count(), 0)
+                self.assertEqual(page.locator("#wb-generate-btn i").count(), 0)
 
-            # Switching styles updates style-scoped scenes without touching chosen character or action preset
-            page.locator("#wb-action-preset-trigger").click()
-            page.wait_for_timeout(120)
-            page.locator("#wb-action-preset-list [data-action-id='cool_sunglasses']").click()
-            self.assertEqual(page.locator("#wb-action-label").inner_text().strip(), "戴墨镜叉腰")
+                # Switching styles updates style-scoped scenes without touching chosen character or action preset
+                page.locator("#wb-action-preset-trigger").click()
+                page.wait_for_timeout(120)
+                page.locator("#wb-action-preset-list [data-action-id='cool_sunglasses']").click()
+                self.assertEqual(page.locator("#wb-action-label").inner_text().strip(), "戴墨镜叉腰")
 
-            page.locator("#wb-world-grid [data-world-id='shuimo_ink']").click()
-            page.wait_for_timeout(120)
-            page.locator("#wb-scene-preset-trigger").click()
-            page.wait_for_timeout(120)
-            self.assertIn("写意水墨", page.locator("#wb-scene-popover-title").inner_text())
-            self.assertEqual(page.locator("#wb-scene-preset-list [data-preset-id='shuimo_mountain']").count(), 1)
-            self.assertEqual(page.locator("#wb-scene-preset-list [data-preset-id='rainy_store']").count(), 0)
-            page.locator("#wb-scene-preset-list [data-preset-id='shuimo_mountain']").click()
-            # Action preset stays completely independent after picking a style-scoped scene!
-            self.assertEqual(page.locator("#wb-action-label").inner_text().strip(), "戴墨镜叉腰")
+                page.locator("#wb-world-grid [data-world-id='shuimo_ink']").click()
+                page.wait_for_timeout(120)
+                page.locator("#wb-scene-preset-trigger").click()
+                page.wait_for_timeout(120)
+                self.assertIn("写意水墨", page.locator("#wb-scene-popover-title").inner_text())
+                self.assertEqual(page.locator("#wb-scene-preset-list [data-preset-id='shuimo_mountain']").count(), 1)
+                self.assertEqual(page.locator("#wb-scene-preset-list [data-preset-id='rainy_store']").count(), 0)
+                page.locator("#wb-scene-preset-list [data-preset-id='shuimo_mountain']").click()
+                # Action preset stays completely independent after picking a style-scoped scene!
+                self.assertEqual(page.locator("#wb-action-label").inner_text().strip(), "戴墨镜叉腰")
 
-            page.locator("#wb-channel-select").select_option("demo")
-            page.locator("#wb-count-seg [data-gen-count='2']").click()
-            page.locator("#wb-generate-btn").click()
+                page.locator("#wb-channel-select").select_option("demo")
+                page.locator("#wb-count-seg [data-gen-count='2']").click()
+                page.locator("#wb-generate-btn").click()
 
-            # Wait for 2 real generated cards to appear
-            page.wait_for_function(
-                "() => document.querySelectorAll('#batch-stage-grid .batch-item-card:not(.pending-slot)').length === 2",
-                timeout=15000,
-            )
-            page.wait_for_timeout(300)
+                # Wait for 2 real generated cards to appear
+                page.wait_for_function(
+                    "() => document.querySelectorAll('#batch-stage-grid .batch-item-card:not(.pending-slot)').length === 2",
+                    timeout=15000,
+                )
+                page.wait_for_timeout(300)
 
-            # Switch to Focus View
-            page.locator("#multi-view-seg [data-multi-view='focus']").click()
-            self.assertFalse(page.locator("#multi-focus-stage").is_hidden())
+                # Switch to Focus View
+                page.locator("#multi-view-seg [data-multi-view='focus']").click()
+                self.assertFalse(page.locator("#multi-focus-stage").is_hidden())
 
-            # 3. Verify Works Library renders all artworks without broken images
-            page.locator(".sidebar-nav [data-view='works']").click()
-            page.wait_for_timeout(250)
-            self.assertGreaterEqual(page.locator("#works-grid .work-card").count(), 12)
+                # 3. Verify Works Library renders all artworks without broken images
+                page.locator(".sidebar-nav [data-view='works']").click()
+                page.wait_for_timeout(250)
+                self.assertGreaterEqual(page.locator("#works-grid .work-card").count(), 12)
 
-            # Wait for visible artworks in viewport to finish decoding before asserting zero broken images
-            page.wait_for_function(
-                """() => [...document.querySelectorAll('#works-grid img')]
-                  .filter(i => i.offsetParent !== null && i.getBoundingClientRect().top < window.innerHeight)
-                  .every(i => i.complete && i.naturalWidth > 0)""",
-                timeout=10000,
-            )
-            broken = page.evaluate("""() => [...document.querySelectorAll('img')]
-              .filter(i => i.offsetParent !== null && i.getBoundingClientRect().top < window.innerHeight && (!i.complete || i.naturalWidth === 0))
-              .map(i => i.getAttribute('src'))""")
-            self.assertEqual(broken, [])
+                # Wait for visible artworks in viewport to finish decoding before asserting zero broken images
+                page.wait_for_function(
+                    """() => [...document.querySelectorAll('#works-grid img')]
+                      .filter(i => i.offsetParent !== null && i.getBoundingClientRect().top < window.innerHeight)
+                      .every(i => i.complete && i.naturalWidth > 0)""",
+                    timeout=10000,
+                )
+                broken = page.evaluate("""() => [...document.querySelectorAll('img')]
+                  .filter(i => i.offsetParent !== null && i.getBoundingClientRect().top < window.innerHeight && (!i.complete || i.naturalWidth === 0))
+                  .map(i => i.getAttribute('src'))""")
+                self.assertEqual(broken, [])
 
-            # 4. Works batch selection contrast & hidden-selection pruning on filter switch
-            page.locator("#works-batch-toggle-btn").click()
-            page.wait_for_timeout(150)
-            page.locator("#works-grid .work-card-media").first.click()
-            page.wait_for_timeout(120)
-            self.assertIn("已选 1 张", page.locator("#works-selected-count").inner_text())
-            badge_colors = page.evaluate("""() => {
-              const b = document.querySelector('#works-grid .work-card.selected .work-select-badge');
-              if (!b) return null;
-              const cs = getComputedStyle(b);
-              return { color: cs.color, bg: cs.backgroundColor };
-            }""")
-            self.assertIsNotNone(badge_colors)
-            self.assertNotEqual(badge_colors["color"], badge_colors["bg"], "Selected checkmark invisible on badge!")
+                # 4. Works batch selection contrast & hidden-selection pruning on filter switch
+                page.locator("#works-batch-toggle-btn").click()
+                page.wait_for_timeout(150)
+                page.locator("#works-grid .work-card-media").first.click()
+                page.wait_for_timeout(120)
+                self.assertIn("已选 1 张", page.locator("#works-selected-count").inner_text())
+                badge_colors = page.evaluate("""() => {
+                  const b = document.querySelector('#works-grid .work-card.selected .work-select-badge');
+                  if (!b) return null;
+                  const cs = getComputedStyle(b);
+                  return { color: cs.color, bg: cs.backgroundColor };
+                }""")
+                self.assertIsNotNone(badge_colors)
+                self.assertNotEqual(badge_colors["color"], badge_colors["bg"], "Selected checkmark invisible on badge!")
 
-            # Switching filter to something with no matching selected work MUST prune hidden selection to 0!
-            page.locator("#works-search-input").fill("绝对搜不到的关键词xyz999")
-            page.wait_for_timeout(150)
-            self.assertIn("已选 0 张", page.locator("#works-selected-count").inner_text())
-            page.locator("#works-search-input").fill("")
-            page.locator("#works-batch-toggle-btn").click()
+                # Switching filter to something with no matching selected work MUST prune hidden selection to 0!
+                page.locator("#works-search-input").fill("绝对搜不到的关键词xyz999")
+                page.wait_for_timeout(150)
+                self.assertIn("已选 0 张", page.locator("#works-selected-count").inner_text())
+                page.locator("#works-search-input").fill("")
+                page.locator("#works-batch-toggle-btn").click()
 
-            # 5. Works detail prev/next navigation + nested dialog top-layer toast parenting
-            page.locator("#works-grid .work-card-media").first.click()
-            page.wait_for_function("() => document.querySelector('#work-detail-dialog')?.open === true", timeout=5000)
-            first_title = page.locator("#work-detail-title").inner_text()
-            first_img_src = page.locator("#work-detail-img").get_attribute("src") or ""
-            self.assertNotEqual(first_title, "")
-            page.locator("#work-next-btn").click()
-            page.wait_for_function(
-                """([prevTitle, prevSrc]) => {
-                  const t = document.querySelector('#work-detail-title')?.textContent || '';
-                  const s = document.querySelector('#work-detail-img')?.getAttribute('src') || '';
-                  return t !== prevTitle || s !== prevSrc;
-                }""",
-                arg=[first_title, first_img_src],
-                timeout=5000,
-            )
-            next_title = page.locator("#work-detail-title").inner_text()
-            next_img_src = page.locator("#work-detail-img").get_attribute("src") or ""
-            self.assertTrue(
-                next_title != first_title or next_img_src != first_img_src,
-                "Expected #work-next-btn to advance to a different work item",
-            )
-            page.locator("#work-prev-btn").click()
-            page.wait_for_function(
-                """([prevTitle, prevSrc]) => {
-                  const t = document.querySelector('#work-detail-title')?.textContent || '';
-                  const s = document.querySelector('#work-detail-img')?.getAttribute('src') || '';
-                  return t === prevTitle && s === prevSrc;
-                }""",
-                arg=[first_title, first_img_src],
-                timeout=5000,
-            )
-            # Open nested Post-Caption dialog on top of Work Detail -> toast host MUST be post-caption-dialog!
-            page.locator("#work-detail-caption-btn").click()
-            page.wait_for_timeout(180)
-            toast_parent_id = page.evaluate("() => document.querySelector('#app-toast')?.parentElement?.id || ''")
-            self.assertEqual(toast_parent_id, "post-caption-dialog")
-            page.keyboard.press("Escape")
-            page.wait_for_timeout(150)
-            page.keyboard.press("Escape")
-            page.wait_for_timeout(150)
+                # 5. Works detail prev/next navigation + nested dialog top-layer toast parenting
+                page.locator("#works-grid .work-card-media").first.click()
+                page.wait_for_function("() => document.querySelector('#work-detail-dialog')?.open === true", timeout=5000)
+                first_title = page.locator("#work-detail-title").inner_text()
+                first_img_src = page.locator("#work-detail-img").get_attribute("src") or ""
+                self.assertNotEqual(first_title, "")
+                page.locator("#work-next-btn").click()
+                page.wait_for_function(
+                    """([prevTitle, prevSrc]) => {
+                      const t = document.querySelector('#work-detail-title')?.textContent || '';
+                      const s = document.querySelector('#work-detail-img')?.getAttribute('src') || '';
+                      return t !== prevTitle || s !== prevSrc;
+                    }""",
+                    arg=[first_title, first_img_src],
+                    timeout=5000,
+                )
+                next_title = page.locator("#work-detail-title").inner_text()
+                next_img_src = page.locator("#work-detail-img").get_attribute("src") or ""
+                self.assertTrue(
+                    next_title != first_title or next_img_src != first_img_src,
+                    "Expected #work-next-btn to advance to a different work item",
+                )
+                page.locator("#work-prev-btn").click()
+                page.wait_for_function(
+                    """([prevTitle, prevSrc]) => {
+                      const t = document.querySelector('#work-detail-title')?.textContent || '';
+                      const s = document.querySelector('#work-detail-img')?.getAttribute('src') || '';
+                      return t === prevTitle && s === prevSrc;
+                    }""",
+                    arg=[first_title, first_img_src],
+                    timeout=5000,
+                )
+                # Open nested Post-Caption dialog on top of Work Detail -> toast host MUST be post-caption-dialog!
+                page.locator("#work-detail-caption-btn").click()
+                page.wait_for_timeout(180)
+                toast_parent_id = page.evaluate("() => document.querySelector('#app-toast')?.parentElement?.id || ''")
+                self.assertEqual(toast_parent_id, "post-caption-dialog")
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(150)
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(150)
 
-            # 6. Custom Character 4-card single row + two-step create & delete
-            page.locator(".sidebar-nav [data-view='assets']").click()
-            page.wait_for_timeout(150)
-            page.locator("#assets-tab-seg [data-asset-tab='characters']").click()
-            page.locator("#open-custom-char-btn").click()
-            page.wait_for_timeout(180)
-            base_tops = page.evaluate("""() => [...document.querySelectorAll('#cc-base-grid .base-char-btn')]
-              .map(c => Math.round(c.getBoundingClientRect().top))""")
-            self.assertEqual(len(set(base_tops)), 1, f"Base char cards wrapped unevenly: {base_tops}")
+                # 6. Custom Character 4-card single row + two-step create & delete
+                page.locator(".sidebar-nav [data-view='assets']").click()
+                page.wait_for_timeout(150)
+                page.locator("#assets-tab-seg [data-asset-tab='characters']").click()
+                page.locator("#open-custom-char-btn").click()
+                page.wait_for_timeout(180)
+                base_tops = page.evaluate("""() => [...document.querySelectorAll('#cc-base-grid .base-char-btn')]
+                  .map(c => Math.round(c.getBoundingClientRect().top))""")
+                self.assertEqual(len(set(base_tops)), 1, f"Base char cards wrapped unevenly: {base_tops}")
 
-            page.locator("#new-char-name").fill("水豚")
-            page.locator("#new-char-trait").fill("头顶小橘子淡定眯眼")
-            # Pressing Escape must immediately reset Custom Character Creator back to Step 1
-            page.keyboard.press("Escape")
-            page.wait_for_timeout(150)
-            self.assertEqual(page.locator("#new-char-name").input_value(), "")
-            page.locator("#open-custom-char-btn").click()
-            page.wait_for_timeout(150)
-            page.locator("#new-char-name").fill("水豚")
-            page.locator("#new-char-trait").fill("头顶小橘子淡定眯眼")
-            page.locator("#custom-char-step1 button[type='submit']").click()
-            page.wait_for_function(
-                "() => !document.querySelector('#custom-char-step2').hidden && !document.querySelector('#cc-preview-sheet').hidden",
-                timeout=10000,
-            )
-            page.locator("#cc-confirm-save-btn").click()
-            page.wait_for_function(
-                "() => document.querySelectorAll('#characters-grid .char-card').length === 9",
-                timeout=10000,
-            )
-            self.assertEqual(page.locator("#characters-grid .char-card").count(), 9)
+                page.locator("#new-char-name").fill("水豚")
+                page.locator("#new-char-trait").fill("头顶小橘子淡定眯眼")
+                # Pressing Escape must immediately reset Custom Character Creator back to Step 1
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(150)
+                self.assertEqual(page.locator("#new-char-name").input_value(), "")
+                page.locator("#open-custom-char-btn").click()
+                page.wait_for_timeout(150)
+                page.locator("#new-char-name").fill("水豚")
+                page.locator("#new-char-trait").fill("头顶小橘子淡定眯眼")
+                page.locator("#custom-char-step1 button[type='submit']").click()
+                page.wait_for_function(
+                    "() => !document.querySelector('#custom-char-step2').hidden && !document.querySelector('#cc-preview-sheet').hidden",
+                    timeout=10000,
+                )
+                page.locator("#cc-confirm-save-btn").click()
+                page.wait_for_function(
+                    "() => document.querySelectorAll('#characters-grid .char-card').length === 9",
+                    timeout=10000,
+                )
+                self.assertEqual(page.locator("#characters-grid .char-card").count(), 9)
 
-            # Delete newly created custom char with confirm dialog accepted
-            page.once("dialog", lambda d: d.accept())
-            page.locator("[data-del-custom-char]").first.click()
-            page.wait_for_function(
-                "() => document.querySelectorAll('#characters-grid .char-card').length === 8",
-                timeout=10000,
-            )
-            self.assertEqual(page.locator("#characters-grid .char-card").count(), 8)
+                # Delete newly created custom char with confirm dialog accepted
+                page.once("dialog", lambda d: d.accept())
+                page.locator("[data-del-custom-char]").first.click()
+                page.wait_for_function(
+                    "() => document.querySelectorAll('#characters-grid .char-card').length === 8",
+                    timeout=10000,
+                )
+                self.assertEqual(page.locator("#characters-grid .char-card").count(), 8)
 
-            # 7. Settings dialog search, empty state, exact active tab restore, & Engine setup UI checks
-            page.locator("#open-settings-btn").click()
-            page.wait_for_timeout(180)
-            page.locator(".settings-nav [data-settings-tab='engine']").click()
-            page.wait_for_timeout(120)
-            # Test local engine mode switcher (auto / qil / sdcpp) persists cleanly without hiding #test-engine-btn
-            page.locator("#setting-local-engine-seg [data-local-engine='sdcpp']").click()
-            page.wait_for_function(
-                "() => !document.querySelector('#sdcpp-settings-group').hidden && document.querySelector('#local-qil-path-row').hidden",
-                timeout=5000,
-            )
-            self.assertFalse(page.locator("#test-engine-btn").is_hidden())
-            page.locator("#setting-local-engine-seg [data-local-engine='qil']").click()
-            page.wait_for_function(
-                "() => document.querySelector('#sdcpp-settings-group').hidden && !document.querySelector('#local-qil-path-row').hidden",
-                timeout=5000,
-            )
-            page.locator("#setting-local-engine-seg [data-local-engine='auto']").click()
-            page.wait_for_function(
-                "() => !document.querySelector('#sdcpp-settings-group').hidden && !document.querySelector('#local-qil-path-row').hidden",
-                timeout=5000,
-            )
-            # Test local engine detection button runs cleanly without errors
-            with page.expect_response("**/api/setup/test-engine", timeout=10000):
-                page.locator("#test-engine-btn").click()
-            page.wait_for_function(
-                """() => {
-                  const btn = document.querySelector('#test-engine-btn');
-                  const badge = document.querySelector('#setting-local-badge');
-                  return btn && !btn.disabled && badge && badge.textContent.trim().length > 0;
-                }""",
-                timeout=10000,
-            )
-            # Test cloud connectivity button with empty key shows clear validation result cleanly
-            page.locator("#cloud-url-input").fill("https://api.openai.com/v1")
-            page.locator("#cloud-key-input").fill("")
-            page.locator("#test-cloud-btn").click()
-            page.wait_for_function(
-                """() => {
-                  const box = document.querySelector('#cloud-test-result');
-                  return box && !box.hidden && box.classList.contains('err') && box.textContent.includes('API Key');
-                }""",
-                timeout=5000,
-            )
-            self.assertFalse(page.locator("#cloud-test-result").is_hidden())
-            self.assertIn("API Key", page.locator("#cloud-test-result").inner_text())
+                # 7. Settings dialog search, empty state, exact active tab restore, & Engine setup UI checks
+                page.locator("#open-settings-btn").click()
+                page.wait_for_timeout(180)
+                page.locator(".settings-nav [data-settings-tab='engine']").click()
+                page.wait_for_timeout(120)
+                # Test local engine mode switcher (auto / qil / sdcpp) persists cleanly without hiding #test-engine-btn
+                page.locator("#setting-local-engine-seg [data-local-engine='sdcpp']").click()
+                page.wait_for_function(
+                    "() => !document.querySelector('#sdcpp-settings-group').hidden && document.querySelector('#local-qil-path-row').hidden",
+                    timeout=5000,
+                )
+                self.assertFalse(page.locator("#test-engine-btn").is_hidden())
+                page.locator("#setting-local-engine-seg [data-local-engine='qil']").click()
+                page.wait_for_function(
+                    "() => document.querySelector('#sdcpp-settings-group').hidden && !document.querySelector('#local-qil-path-row').hidden",
+                    timeout=5000,
+                )
+                page.locator("#setting-local-engine-seg [data-local-engine='auto']").click()
+                page.wait_for_function(
+                    "() => !document.querySelector('#sdcpp-settings-group').hidden && !document.querySelector('#local-qil-path-row').hidden",
+                    timeout=5000,
+                )
+                # Test local engine detection button runs cleanly without errors
+                with page.expect_response("**/api/setup/test-engine", timeout=10000):
+                    page.locator("#test-engine-btn").click()
+                page.wait_for_function(
+                    """() => {
+                      const btn = document.querySelector('#test-engine-btn');
+                      const badge = document.querySelector('#setting-local-badge');
+                      return btn && !btn.disabled && badge && badge.textContent.trim().length > 0;
+                    }""",
+                    timeout=10000,
+                )
+                # Test cloud connectivity button with empty key shows clear validation result cleanly
+                page.locator("#cloud-url-input").fill("https://api.openai.com/v1")
+                page.locator("#cloud-key-input").fill("")
+                page.locator("#test-cloud-btn").click()
+                page.wait_for_function(
+                    """() => {
+                      const box = document.querySelector('#cloud-test-result');
+                      return box && !box.hidden && box.classList.contains('err') && box.textContent.includes('API Key');
+                    }""",
+                    timeout=5000,
+                )
+                self.assertFalse(page.locator("#cloud-test-result").is_hidden())
+                self.assertIn("API Key", page.locator("#cloud-test-result").inner_text())
 
-            page.locator("#settings-search").fill("完全不存在的设置项zzz")
-            page.wait_for_timeout(120)
-            self.assertFalse(page.locator("#settings-empty-state").is_hidden())
-            page.locator("#settings-search").fill("")
-            page.wait_for_timeout(120)
-            self.assertTrue(page.locator("#settings-empty-state").is_hidden())
-            self.assertEqual(page.locator("#settings-section-title").inner_text(), "生图引擎")
-            page.keyboard.press("Escape")
-            page.wait_for_timeout(150)
+                page.locator("#settings-search").fill("完全不存在的设置项zzz")
+                page.wait_for_timeout(120)
+                self.assertFalse(page.locator("#settings-empty-state").is_hidden())
+                page.locator("#settings-search").fill("")
+                page.wait_for_timeout(120)
+                self.assertTrue(page.locator("#settings-empty-state").is_hidden())
+                self.assertEqual(page.locator("#settings-section-title").inner_text(), "生图引擎")
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(150)
 
-            # 7b. Onboarding Wizard shows all 3 routes (local / cloud / demo) and applies Demo cleanly
-            page.locator("#open-onboarding-btn").click()
-            page.wait_for_timeout(200)
-            self.assertEqual(page.locator("[data-onboard-route]").count(), 3)
-            page.locator("[data-onboard-route='demo']").click()
-            page.locator("#start-onboard-btn").click()
-            page.wait_for_function("() => !document.querySelector('#onboarding-dialog').open", timeout=10000)
-            self.assertEqual(page.locator("#engine-label").inner_text().strip(), "演示模式")
-            self.assertFalse(page.locator("#engine-status-dot").evaluate("el => el.classList.contains('warn')"))
+                # 7b. Onboarding Wizard shows all 3 routes (local / cloud / demo) and applies Demo cleanly
+                page.locator("#open-onboarding-btn").click()
+                page.wait_for_timeout(200)
+                self.assertEqual(page.locator("[data-onboard-route]").count(), 3)
+                page.locator("[data-onboard-route='demo']").click()
+                page.locator("#start-onboard-btn").click()
+                page.wait_for_function("() => !document.querySelector('#onboarding-dialog').open", timeout=10000)
+                self.assertEqual(page.locator("#engine-label").inner_text().strip(), "演示模式")
+                self.assertFalse(page.locator("#engine-status-dot").evaluate("el => el.classList.contains('warn')"))
 
-            # 8. New creation starts genuinely EMPTY (zero pre-filled sample artwork), then conflict override works
-            page.locator(".sidebar-nav [data-view='studio']").click()
-            page.locator("#titlebar-layout-switch [data-layout='chat']").click()
-            page.locator("#new-creation-btn").click()
-            page.wait_for_timeout(200)
-            self.assertFalse(page.locator("#empty-stage-placeholder").is_hidden())
-            self.assertTrue(page.locator("#artwork-frame").is_hidden())
-            self.assertTrue(page.locator("#single-artwork-actions").is_hidden())
-            self.assertEqual(page.locator("#version-rail-count").inner_text().strip(), "版本 0")
+                # 8. New creation starts genuinely EMPTY (zero pre-filled sample artwork), then conflict override works
+                page.locator(".sidebar-nav [data-view='studio']").click()
+                page.locator("#titlebar-layout-switch [data-layout='chat']").click()
+                page.locator("#new-creation-btn").click()
+                page.wait_for_timeout(200)
+                self.assertFalse(page.locator("#empty-stage-placeholder").is_hidden())
+                self.assertTrue(page.locator("#artwork-frame").is_hidden())
+                self.assertTrue(page.locator("#single-artwork-actions").is_hidden())
+                self.assertEqual(page.locator("#version-rail-count").inner_text().strip(), "版本 0")
 
-            page.locator("#count-trigger").click()
-            page.locator("#count-list [data-gen-count='1']").click()
-            page.locator("#channel-trigger").click()
-            page.locator("#channel-list [data-channel='demo']").click()
-            page.locator("#style-picker-trigger").click()
-            page.locator("#popover-world-list [data-world-id='azure_horizon']").click()
-            page.locator("#scene-input").fill("深夜在路灯下喝热豆浆")
-            page.locator("#generate-submit-btn").click()
-            page.wait_for_function(
-                "() => !document.querySelector('#studio-conflict-banner').hidden && !document.querySelector('#artwork-frame').hidden",
-                timeout=10000,
-            )
-            page.wait_for_function(
-                "() => document.querySelector('#gen-progress-overlay').hidden && !document.querySelector('#single-artwork-actions').hidden",
-                timeout=10000,
-            )
-            self.assertTrue(page.locator("#empty-stage-placeholder").is_hidden())
-            self.assertFalse(page.locator("#studio-conflict-banner").is_hidden())
-            self.assertEqual(page.locator("#version-rail-count").inner_text().strip(), "版本 1")
+                page.locator("#count-trigger").click()
+                page.locator("#count-list [data-gen-count='1']").click()
+                page.locator("#channel-trigger").click()
+                page.locator("#channel-list [data-channel='demo']").click()
+                page.locator("#style-picker-trigger").click()
+                page.locator("#popover-world-list [data-world-id='azure_horizon']").click()
+                page.locator("#scene-input").fill("深夜在路灯下喝热豆浆")
+                page.locator("#generate-submit-btn").click()
+                page.wait_for_function(
+                    "() => !document.querySelector('#studio-conflict-banner').hidden && !document.querySelector('#artwork-frame').hidden",
+                    timeout=10000,
+                )
+                page.wait_for_function(
+                    "() => document.querySelector('#gen-progress-overlay').hidden && !document.querySelector('#single-artwork-actions').hidden",
+                    timeout=10000,
+                )
+                self.assertTrue(page.locator("#empty-stage-placeholder").is_hidden())
+                self.assertFalse(page.locator("#studio-conflict-banner").is_hidden())
+                self.assertEqual(page.locator("#version-rail-count").inner_text().strip(), "版本 1")
 
-            # 9. Post-caption burn-in and clear back to none
-            page.locator("#open-post-caption-btn").click()
-            page.wait_for_function("() => document.querySelector('#post-caption-dialog')?.open === true", timeout=5000)
-            page.locator("#post-caption-style-row [data-post-cap='redbar']").click()
-            page.locator("#post-caption-input").fill("打工人永不认输")
-            page.locator("#apply-post-caption-btn").click()
-            page.wait_for_function(
-                """() => {
-                  const dlg = document.querySelector('#post-caption-dialog');
-                  const src = document.querySelector('#stage-image')?.getAttribute('src') || '';
-                  return dlg && !dlg.open && src.includes('data/captioned/');
-                }""",
-                timeout=10000,
-            )
-            self.assertIn("data/captioned/", page.locator("#stage-image").get_attribute("src") or "")
+                # 9. Post-caption burn-in and clear back to none
+                page.locator("#open-post-caption-btn").click()
+                page.wait_for_function("() => document.querySelector('#post-caption-dialog')?.open === true", timeout=5000)
+                page.locator("#post-caption-style-row [data-post-cap='redbar']").click()
+                page.locator("#post-caption-input").fill("打工人永不认输")
+                page.locator("#apply-post-caption-btn").click()
+                page.wait_for_function(
+                    """() => {
+                      const dlg = document.querySelector('#post-caption-dialog');
+                      const src = document.querySelector('#stage-image')?.getAttribute('src') || '';
+                      return dlg && !dlg.open && src.includes('data/captioned/');
+                    }""",
+                    timeout=10000,
+                )
+                self.assertIn("data/captioned/", page.locator("#stage-image").get_attribute("src") or "")
 
-            page.locator("#open-post-caption-btn").click()
-            page.wait_for_function("() => document.querySelector('#post-caption-dialog')?.open === true", timeout=5000)
-            page.locator("#post-caption-style-row [data-post-cap='none']").click()
-            page.locator("#apply-post-caption-btn").click()
-            page.wait_for_function(
-                """() => {
-                  const dlg = document.querySelector('#post-caption-dialog');
-                  const src = document.querySelector('#stage-image')?.getAttribute('src') || '';
-                  return dlg && !dlg.open && !src.includes('data/captioned/');
-                }""",
-                timeout=10000,
-            )
-            self.assertNotIn("data/captioned/", page.locator("#stage-image").get_attribute("src") or "")
+                page.locator("#open-post-caption-btn").click()
+                page.wait_for_function("() => document.querySelector('#post-caption-dialog')?.open === true", timeout=5000)
+                page.locator("#post-caption-style-row [data-post-cap='none']").click()
+                page.locator("#apply-post-caption-btn").click()
+                page.wait_for_function(
+                    """() => {
+                      const dlg = document.querySelector('#post-caption-dialog');
+                      const src = document.querySelector('#stage-image')?.getAttribute('src') || '';
+                      return dlg && !dlg.open && !src.includes('data/captioned/');
+                    }""",
+                    timeout=10000,
+                )
+                self.assertNotIn("data/captioned/", page.locator("#stage-image").get_attribute("src") or "")
 
-            # 10. Single-image empty stage preserves full progress frame size (NEVER collapses to 2x2!)
-            empty_frame_size = page.evaluate("""() => {
-              const f = document.querySelector('#artwork-frame');
-              const img = document.querySelector('#stage-image');
-              const prevHidden = img.hidden;
-              img.hidden = true;
-              f.classList.add('is-empty-stage');
-              const r = f.getBoundingClientRect();
-              img.hidden = prevHidden;
-              f.classList.remove('is-empty-stage');
-              return { w: Math.round(r.width), h: Math.round(r.height) };
-            }""")
-            self.assertGreaterEqual(empty_frame_size["w"], 250, f"Empty stage collapsed horizontally: {empty_frame_size}")
-            self.assertGreaterEqual(empty_frame_size["h"], 260, f"Empty stage collapsed vertically: {empty_frame_size}")
+                # 10. Single-image empty stage preserves full progress frame size (NEVER collapses to 2x2!)
+                empty_frame_size = page.evaluate("""() => {
+                  const f = document.querySelector('#artwork-frame');
+                  const img = document.querySelector('#stage-image');
+                  const prevHidden = img.hidden;
+                  img.hidden = true;
+                  f.classList.add('is-empty-stage');
+                  const r = f.getBoundingClientRect();
+                  img.hidden = prevHidden;
+                  f.classList.remove('is-empty-stage');
+                  return { w: Math.round(r.width), h: Math.round(r.height) };
+                }""")
+                self.assertGreaterEqual(empty_frame_size["w"], 250, f"Empty stage collapsed horizontally: {empty_frame_size}")
+                self.assertGreaterEqual(empty_frame_size["h"], 260, f"Empty stage collapsed vertically: {empty_frame_size}")
 
-            # 11. Narrow viewport (860x720) has zero horizontal overflow & usable settings dialog + 560px single-col grid
-            page.set_viewport_size({"width": 860, "height": 720})
-            page.wait_for_timeout(200)
-            ov = page.evaluate("() => ({sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth})")
-            self.assertLessEqual(ov["sw"], ov["cw"] + 2, f"Narrow viewport overflow: {ov}")
-            page.locator("#open-settings-btn").click()
-            page.wait_for_timeout(180)
-            s_rect = page.evaluate("""() => {
-              const d = document.querySelector('#settings-dialog').getBoundingClientRect();
-              return { bottom: d.bottom, vh: window.innerHeight, w: d.width, vw: window.innerWidth };
-            }""")
-            self.assertLessEqual(s_rect["bottom"], s_rect["vh"] + 4)
-            self.assertLessEqual(s_rect["w"], s_rect["vw"] + 4)
-            page.keyboard.press("Escape")
-            page.wait_for_timeout(150)
+                # 11. Narrow viewport (860x720) has zero horizontal overflow & usable settings dialog + 560px single-col grid
+                page.set_viewport_size({"width": 860, "height": 720})
+                page.wait_for_timeout(200)
+                ov = page.evaluate("() => ({sw: document.documentElement.scrollWidth, cw: document.documentElement.clientWidth})")
+                self.assertLessEqual(ov["sw"], ov["cw"] + 2, f"Narrow viewport overflow: {ov}")
+                page.locator("#open-settings-btn").click()
+                page.wait_for_timeout(180)
+                s_rect = page.evaluate("""() => {
+                  const d = document.querySelector('#settings-dialog').getBoundingClientRect();
+                  return { bottom: d.bottom, vh: window.innerHeight, w: d.width, vw: window.innerWidth };
+                }""")
+                self.assertLessEqual(s_rect["bottom"], s_rect["vh"] + 4)
+                self.assertLessEqual(s_rect["w"], s_rect["vw"] + 4)
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(150)
 
-            # Verify @container canvas (max-width: 520px) collapses 4-card grid cleanly to 1 column
-            page.set_viewport_size({"width": 560, "height": 720})
-            page.wait_for_timeout(180)
-            narrow_cols = page.evaluate("""() => {
-              const g = document.querySelector('#batch-stage-grid');
-              const st = document.querySelector('#batch-artwork-stage');
-              const prevHidden = st.hidden;
-              st.hidden = false;
-              g.dataset.count = '4';
-              const cols = getComputedStyle(g).gridTemplateColumns.trim().split(/\\s+/).length;
-              st.hidden = prevHidden;
-              return cols;
-            }""")
-            self.assertEqual(narrow_cols, 1, f"4-card grid failed to collapse on narrow canvas: {narrow_cols} cols")
+                # Verify @container canvas (max-width: 520px) collapses 4-card grid cleanly to 1 column
+                page.set_viewport_size({"width": 560, "height": 720})
+                page.wait_for_timeout(180)
+                narrow_cols = page.evaluate("""() => {
+                  const g = document.querySelector('#batch-stage-grid');
+                  const st = document.querySelector('#batch-artwork-stage');
+                  const prevHidden = st.hidden;
+                  st.hidden = false;
+                  g.dataset.count = '4';
+                  const cols = getComputedStyle(g).gridTemplateColumns.trim().split(/\\s+/).length;
+                  st.hidden = prevHidden;
+                  return cols;
+                }""")
+                self.assertEqual(narrow_cols, 1, f"4-card grid failed to collapse on narrow canvas: {narrow_cols} cols")
+            finally:
+                if ctx is not None:
+                    ctx.close()
+                browser.close()
 
-            ctx.close()
-            browser.close()
+        self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
+        self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
+        self.assertEqual(failed_reqs, [], f"HTTP >=400 requests: {failed_reqs}")
+
+    def test_caption_studio_stage2_regressions(self) -> None:
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        failed_reqs: list[str] = []
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            ctx = None
+            try:
+                ctx = browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="dark")
+                page = ctx.new_page()
+                page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+                page.on("pageerror", lambda e: page_errors.append(str(e)))
+                page.on("response", lambda r: failed_reqs.append(f"{r.status} {r.url}") if r.status >= 400 else None)
+
+                page.goto(self.url, wait_until="networkidle")
+                page.locator("#open-post-caption-btn").click()
+                page.wait_for_function("() => document.querySelector('#post-caption-dialog')?.open === true", timeout=5000)
+
+                # FE-02 & FE-11: style switch resets bgOpacity and updates aria-pressed
+                page.locator("#post-caption-style-row [data-post-cap='redbar']").click()
+                self.assertEqual(page.locator("#post-caption-style-row [data-post-cap='redbar']").get_attribute("aria-pressed"), "true")
+                self.assertEqual(page.locator("#post-caption-opacity").input_value(), "96")
+                page.locator("#post-caption-style-row [data-post-cap='bottom_sub']").click()
+                self.assertEqual(page.locator("#post-caption-style-row [data-post-cap='redbar']").get_attribute("aria-pressed"), "false")
+                self.assertEqual(page.locator("#post-caption-style-row [data-post-cap='bottom_sub']").get_attribute("aria-pressed"), "true")
+                self.assertEqual(page.locator("#post-caption-opacity").input_value(), "0")
+                page.locator("#post-caption-style-row [data-post-cap='redbar']").click()
+                self.assertEqual(page.locator("#post-caption-opacity").input_value(), "96")
+
+                # FE-10: stroke slider supports backend 250% max
+                self.assertEqual(page.locator("#post-caption-stroke").get_attribute("max"), "250")
+                page.locator("#post-caption-stroke").fill("250")
+                page.locator("#post-caption-stroke").dispatch_event("input")
+                self.assertEqual(page.locator("#post-caption-stroke-val").inner_text().strip(), "250%")
+
+                # FE-04 & FE-11: HSV picker preserves Hue from pure white and updates aria-valuetext
+                page.locator("#text-color-picker-trigger").click()
+                page.locator("#post-caption-text-color-grid [data-cap-swatch='#FFFFFF']").click()
+                page.locator("#text-color-picker-trigger").click()
+                page.locator("#text-color-custom-toggle").click()
+                page.locator("#text-color-hue-range").fill("200")
+                page.locator("#text-color-hue-range").dispatch_event("input")
+                pad_bg = page.evaluate("() => getComputedStyle(document.querySelector('#text-color-sv-pad')).backgroundColor")
+                self.assertNotEqual(pad_bg, "rgb(255, 0, 0)", f"Hue reset to red from white: {pad_bg}")
+                self.assertIn("200°", page.locator("#text-color-sv-pad").get_attribute("aria-valuetext") or "")
+                page.locator("#text-color-picker-trigger").click()
+
+                # FE-03: deleting layer 0 preserves promoted layer's fontBold
+                page.locator("#post-caption-input").fill("第一层")
+                page.locator("#add-caption-layer-btn").click()
+                page.locator("#post-caption-style-row [data-post-cap='bubble']").click()
+                page.locator("#post-caption-input").fill("第二层加粗")
+                page.locator("#post-caption-bold-btn").click()
+                self.assertEqual(page.locator("#post-caption-bold-btn").get_attribute("aria-pressed"), "true")
+                page.locator("#post-caption-layers-bar .caption-layer-pill").first.click()
+                self.assertEqual(page.locator("#post-caption-bold-btn").get_attribute("aria-pressed"), "false")
+                page.locator("#del-caption-layer-btn").click()
+                self.assertEqual(page.locator("#post-caption-bold-btn").get_attribute("aria-pressed"), "true")
+
+                # FE-09: sticker-only work detail displays active sticker style instead of 无配字
+                page.locator("#post-caption-style-row [data-post-cap='bubble']").click()
+                page.locator("#add-caption-layer-btn").click()
+                page.locator("#post-caption-style-row [data-post-cap='burst']").click()
+                page.locator("#post-caption-input").fill("爆炸贴纸")
+                page.locator("#post-caption-layers-bar .caption-layer-pill").first.click()
+                page.locator("#post-caption-style-row [data-post-cap='none']").click()
+                page.locator("#apply-post-caption-btn").click()
+                page.wait_for_function("() => !document.querySelector('#post-caption-dialog').open", timeout=10000)
+                page.locator(".sidebar-nav [data-view='works']").click()
+                page.locator("#works-type-filter").select_option("captioned")
+                page.wait_for_function("() => document.querySelectorAll('#works-grid .work-card').length >= 1", timeout=5000)
+                page.locator("#works-grid .work-card-media").first.click()
+                page.wait_for_function("() => document.querySelector('#work-detail-dialog')?.open === true", timeout=5000)
+                detail_meta = page.locator("#work-detail-meta").inner_text()
+                self.assertIn("配字：爆炸框", detail_meta)
+                self.assertNotIn("配字：无配字", detail_meta)
+                page.keyboard.press("Escape")
+
+                # FE-11: titlebar layout switch hidden below 960px
+                page.locator(".sidebar-nav [data-view='studio']").click()
+                page.set_viewport_size({"width": 860, "height": 720})
+                page.wait_for_timeout(150)
+                self.assertTrue(page.locator("#titlebar-layout-switch").is_hidden())
+            finally:
+                if ctx is not None:
+                    ctx.close()
+                browser.close()
 
         self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
         self.assertEqual(page_errors, [], f"Page errors: {page_errors}")

@@ -1236,17 +1236,17 @@
             <span class="dialog-label">字条样式</span>
             <span class="caption-layer-tag" id="caption-editing-layer-label" hidden>文字 1</span>
           </div>
-          <div class="caption-style-row" id="post-caption-style-row">
-            <button type="button" class="mini-pill cap-style-btn active" data-post-cap="none" title="无配字" aria-label="无配字"><i class="ph ph-prohibit" aria-hidden="true"></i><span>无配字</span></button>
-            <button type="button" class="mini-pill cap-style-btn" data-post-cap="redbar" title="红底白字" aria-label="红底白字"><i class="ph ph-rectangle" aria-hidden="true"></i><span>红底白字</span></button>
-            <button type="button" class="mini-pill cap-style-btn" data-post-cap="topstroke" title="顶部描边" aria-label="顶部描边"><i class="ph ph-text-t" aria-hidden="true"></i><span>顶部描边</span></button>
-            <button type="button" class="mini-pill cap-style-btn" data-post-cap="bottom_sub" title="电影字幕" aria-label="电影字幕"><i class="ph ph-subtitles" aria-hidden="true"></i><span>电影字幕</span></button>
-            <button type="button" class="mini-pill cap-style-btn" data-post-cap="meme_duet" title="上下双梗字" aria-label="上下双梗字"><i class="ph ph-arrows-out-line-vertical" aria-hidden="true"></i><span>上下双梗</span></button>
-            <button type="button" class="mini-pill cap-style-btn" data-post-cap="bubble" title="漫画气泡" aria-label="漫画气泡"><i class="ph ph-chat-circle-text" aria-hidden="true"></i><span>漫画气泡</span></button>
-            <button type="button" class="mini-pill cap-style-btn" data-post-cap="whitebar" title="底部白条" aria-label="底部白条"><i class="ph ph-align-bottom" aria-hidden="true"></i><span>底部白条</span></button>
-            <button type="button" class="mini-pill cap-style-btn" data-post-cap="blackbar" title="电影黑边" aria-label="电影黑边"><i class="ph ph-film-strip" aria-hidden="true"></i><span>电影黑边</span></button>
-            <button type="button" class="mini-pill cap-style-btn" data-post-cap="polaroid" title="拍立得留白" aria-label="拍立得留白"><i class="ph ph-camera" aria-hidden="true"></i><span>拍立得</span></button>
-            <button type="button" class="mini-pill cap-style-btn" data-post-cap="burst" title="爆炸框" aria-label="爆炸框"><i class="ph ph-lightning" aria-hidden="true"></i><span>爆炸框</span></button>
+          <div class="caption-style-row" id="post-caption-style-row" role="group" aria-label="字条样式">
+            <button type="button" class="mini-pill cap-style-btn active" data-post-cap="none" aria-pressed="true" title="无配字" aria-label="无配字"><i class="ph ph-prohibit" aria-hidden="true"></i><span>无配字</span></button>
+            <button type="button" class="mini-pill cap-style-btn" data-post-cap="redbar" aria-pressed="false" title="红底白字" aria-label="红底白字"><i class="ph ph-rectangle" aria-hidden="true"></i><span>红底白字</span></button>
+            <button type="button" class="mini-pill cap-style-btn" data-post-cap="topstroke" aria-pressed="false" title="顶部描边" aria-label="顶部描边"><i class="ph ph-text-t" aria-hidden="true"></i><span>顶部描边</span></button>
+            <button type="button" class="mini-pill cap-style-btn" data-post-cap="bottom_sub" aria-pressed="false" title="电影字幕" aria-label="电影字幕"><i class="ph ph-subtitles" aria-hidden="true"></i><span>电影字幕</span></button>
+            <button type="button" class="mini-pill cap-style-btn" data-post-cap="meme_duet" aria-pressed="false" title="上下双梗字" aria-label="上下双梗字"><i class="ph ph-arrows-out-line-vertical" aria-hidden="true"></i><span>上下双梗</span></button>
+            <button type="button" class="mini-pill cap-style-btn" data-post-cap="bubble" aria-pressed="false" title="漫画气泡" aria-label="漫画气泡"><i class="ph ph-chat-circle-text" aria-hidden="true"></i><span>漫画气泡</span></button>
+            <button type="button" class="mini-pill cap-style-btn" data-post-cap="whitebar" aria-pressed="false" title="底部白条" aria-label="底部白条"><i class="ph ph-align-bottom" aria-hidden="true"></i><span>底部白条</span></button>
+            <button type="button" class="mini-pill cap-style-btn" data-post-cap="blackbar" aria-pressed="false" title="电影黑边" aria-label="电影黑边"><i class="ph ph-film-strip" aria-hidden="true"></i><span>电影黑边</span></button>
+            <button type="button" class="mini-pill cap-style-btn" data-post-cap="polaroid" aria-pressed="false" title="拍立得留白" aria-label="拍立得留白"><i class="ph ph-camera" aria-hidden="true"></i><span>拍立得</span></button>
+            <button type="button" class="mini-pill cap-style-btn" data-post-cap="burst" aria-pressed="false" title="爆炸框" aria-label="爆炸框"><i class="ph ph-lightning" aria-hidden="true"></i><span>爆炸框</span></button>
           </div>
         </div>
 
@@ -1353,7 +1353,7 @@
               </div>
               <div class="caption-slider-row" id="post-caption-stroke-row">
                 <label for="post-caption-stroke" class="caption-slider-label">描边</label>
-                <input type="range" id="post-caption-stroke" class="caption-range" min="0" max="200" step="5" value="100" />
+                <input type="range" id="post-caption-stroke" class="caption-range" min="0" max="250" step="5" value="100" />
                 <output id="post-caption-stroke-val" class="caption-slider-val" for="post-caption-stroke">100%</output>
               </div>
               <div class="caption-slider-row" id="post-caption-opacity-row">

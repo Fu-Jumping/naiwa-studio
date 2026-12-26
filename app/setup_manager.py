@@ -5,6 +5,7 @@ from __future__ import annotations
 import codecs
 import csv
 import ctypes
+import hashlib
 import json
 import os
 import platform
@@ -12,6 +13,7 @@ import re
 import shutil
 import string
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -46,6 +48,8 @@ SDCPP_WIN_VULKAN_ZIP_URL = (
     "master-1307-0a45f1e/sd-master-0a45f1e-bin-win-vulkan-x64.zip"
 )
 SDCPP_WIN_VULKAN_ZIP_BYTES = 32_977_078
+# Optional verified SHA-256 pins (leave empty until upstream release digests are verified & pinned by maintainer)
+SDCPP_WIN_VULKAN_ZIP_SHA256 = ""
 HF_MIRROR_BASE = "https://hf-mirror.com"
 HF_OFFICIAL_BASE = "https://huggingface.co"
 SDCPP_MODEL_REPO = "Comfy-Org/Qwen-Image-2.1"
@@ -171,6 +175,10 @@ def _describe_exe_path_error(
         p = Path(raw)
         if not p.is_absolute() or p.drive.startswith("\\\\"):
             return f"请填写完整绝对路径（例如 {example_zh}）"
+        if p.drive:
+            dtype = _win_drive_type(f"{p.drive}\\")
+            if dtype == DRIVE_REMOTE:
+                return "安全限制：不支持网络映射盘上的可执行文件，请移至本机固定硬盘"
         if _has_junction_or_unc_ancestor(p):
             return "安全限制：路径不能经过目录联接或网络共享目录"
         if not p.exists():
@@ -912,7 +920,7 @@ def _probe_comfyui(endpoint: str) -> bool:
 
 def test_cloud_connection(api_base: str, api_key: str, model: str = "gpt-image-1") -> dict[str, Any]:
     """Perform a zero-charge, SSRF-safe connectivity & auth check against an OpenAI-compatible API."""
-    from app.backends import _is_safe_public_url
+    from app.backends import _resolve_safe_public_ips, _safe_http_request
     from app.storage import _validate_cloud_base_url
 
     clean_base = _validate_cloud_base_url(api_base)
@@ -922,6 +930,8 @@ def test_cloud_connection(api_base: str, api_key: str, model: str = "gpt-image-1
         raise ValueError("请先填写云端接口地址（例如 https://api.openai.com/v1）")
     if not clean_key:
         raise ValueError("请先填写云端 API Key（或先保存过密钥后再测试）")
+    if any(ch in clean_key for ch in ("\r", "\n", "\x00")):
+        raise ValueError("云端 API Key 包含非法控制字符")
 
     parsed = urllib.parse.urlsplit(clean_base)
     allow_loopback = parsed.hostname in ("127.0.0.1", "localhost", "::1")
@@ -934,7 +944,8 @@ def test_cloud_connection(api_base: str, api_key: str, model: str = "gpt-image-1
         models_path = f"{path}/models"
     probe_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, models_path, "", ""))
 
-    if not _is_safe_public_url(probe_url, allow_loopback=allow_loopback):
+    safe_ips = _resolve_safe_public_ips(probe_url, allow_loopback=allow_loopback)
+    if not safe_ips:
         raise ValueError("云端接口地址解析到受保护的内网或非法地址，已出于安全原因拦截")
 
     def _scrub(text: str) -> str:
@@ -944,11 +955,12 @@ def test_cloud_connection(api_base: str, api_key: str, model: str = "gpt-image-1
 
     t0 = time.time()
     try:
-        resp = requests.get(
+        resp = _safe_http_request(
+            "GET",
             probe_url,
+            pinned_ip=safe_ips[0],
             headers={"Authorization": f"Bearer {clean_key}", "Accept": "application/json"},
             timeout=8,
-            allow_redirects=False,
         )
     except requests.exceptions.SSLError as exc:
         return {
@@ -1105,34 +1117,95 @@ def _measure_models_downloaded_gb(models_dir: Path) -> float:
     return round(total / (1024**3), 2)
 
 
+_MAX_SDCPP_ZIP_ENTRIES = 200
+_MAX_SDCPP_ZIP_FILE_BYTES = 256 * 1024 * 1024
+_MAX_SDCPP_ZIP_TOTAL_BYTES = 512 * 1024 * 1024
+_MAX_SDCPP_ZIP_RATIO = 100.0
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+|\*)/(\d+|\*)$", re.IGNORECASE)
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        while True:
+            chunk = fh.read(1024 * 1024)
+            if not chunk:
+                break
+            h.update(chunk)
+    return h.hexdigest().lower()
+
+
 def _extract_sdcpp_zip_safe(zip_path: Path, dst_dir: Path) -> Path:
-    """Safely extract `sd-cli.exe` archive into `dst_dir` with Zip Slip protection."""
+    """Safely extract `sd-cli.exe` archive via staging dir with Zip Slip, Zip-bomb, symlink & collision guards."""
     dst_dir.mkdir(parents=True, exist_ok=True)
     dst_resolved = dst_dir.resolve()
-    exe_found: Path | None = None
-    with zipfile.ZipFile(zip_path, "r") as zf:
-        for info in zf.infolist():
-            if info.is_dir():
-                continue
-            member_name = info.filename.replace("\\", "/")
-            if not member_name or member_name.startswith("/") or ".." in member_name.split("/"):
-                raise ValueError(f"压缩包包含不安全路径：{info.filename}")
-            # Flatten leading single folder if archive wraps files inside a subfolder
-            flat_name = Path(member_name).name
-            if not flat_name:
-                continue
-            target = (dst_resolved / flat_name).resolve()
-            if not target.is_relative_to(dst_resolved):
-                raise ValueError(f"压缩包路径越界：{info.filename}")
-            with zf.open(info, "r") as src_fh, open(target, "wb") as out_fh:
-                shutil.copyfileobj(src_fh, out_fh)
-            if flat_name.lower() in ALLOWED_SDCPP_NAMES:
-                if platform.system() != "Windows":
-                    target.chmod(target.stat().st_mode | 0o755)
-                exe_found = target
-    if exe_found is None or not exe_found.is_file():
-        raise RuntimeError("解压后的压缩包中未找到 sd-cli.exe 程序文件")
-    return exe_found
+    staging_dir = Path(tempfile.mkdtemp(prefix=".sdcpp_extract_", dir=str(dst_resolved.parent)))
+    staging_resolved = staging_dir.resolve()
+    exe_staged_name: str | None = None
+    try:
+        seen_names: set[str] = set()
+        entry_count = 0
+        total_written = 0
+        staged_files: list[Path] = []
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                # Skip POSIX symlink entries cleanly
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                    continue
+                entry_count += 1
+                if entry_count > _MAX_SDCPP_ZIP_ENTRIES:
+                    raise ValueError(f"压缩包文件数量超过安全上限（{_MAX_SDCPP_ZIP_ENTRIES}）")
+                member_name = info.filename.replace("\\", "/")
+                if not member_name or member_name.startswith("/") or ".." in member_name.split("/"):
+                    raise ValueError(f"压缩包包含不安全路径：{info.filename}")
+                if info.file_size > _MAX_SDCPP_ZIP_FILE_BYTES:
+                    raise ValueError(f"压缩包单个文件超出大小上限：{info.filename}")
+                if info.compress_size > 0 and info.file_size > 1024 * 1024:
+                    if (info.file_size / float(info.compress_size)) > _MAX_SDCPP_ZIP_RATIO:
+                        raise ValueError(f"压缩包压缩比异常（疑似炸弹文件）：{info.filename}")
+                # Flatten leading single folder if archive wraps files inside a subfolder
+                flat_name = Path(member_name).name
+                if not flat_name or "\x00" in flat_name:
+                    raise ValueError(f"压缩包包含非法文件名：{info.filename}")
+                norm_key = flat_name.lower()
+                if norm_key in seen_names:
+                    raise ValueError(f"压缩包内存在同名文件冲突：{flat_name}")
+                seen_names.add(norm_key)
+
+                target = (staging_resolved / flat_name).resolve()
+                if not target.is_relative_to(staging_resolved):
+                    raise ValueError(f"压缩包路径越界：{info.filename}")
+                file_written = 0
+                with zf.open(info, "r") as src_fh, open(target, "wb") as out_fh:
+                    while True:
+                        chunk = src_fh.read(65536)
+                        if not chunk:
+                            break
+                        file_written += len(chunk)
+                        total_written += len(chunk)
+                        if file_written > _MAX_SDCPP_ZIP_FILE_BYTES or total_written > _MAX_SDCPP_ZIP_TOTAL_BYTES:
+                            raise ValueError("压缩包解压体积超过安全上限")
+                        out_fh.write(chunk)
+                staged_files.append(target)
+                if flat_name.lower() in ALLOWED_SDCPP_NAMES:
+                    if platform.system() != "Windows":
+                        target.chmod(target.stat().st_mode | 0o755)
+                    exe_staged_name = flat_name
+
+        if exe_staged_name is None:
+            raise RuntimeError("解压后的压缩包中未找到 sd-cli.exe 程序文件")
+
+        # Move validated files into dst_dir only after the entire archive passes checks
+        for src_file in staged_files:
+            os.replace(src_file, dst_resolved / src_file.name)
+        exe_final = (dst_resolved / exe_staged_name).resolve()
+        if not exe_final.is_file():
+            raise RuntimeError("解压后的压缩包中未找到 sd-cli.exe 程序文件")
+        return exe_final
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
 
 
 def _build_sdcpp_model_url(spec: dict[str, Any], source: str) -> str:
@@ -1467,6 +1540,17 @@ class LocalSetupRunner:
                     finishedAt=time.time(),
                 )
         finally:
+            if proc is not None:
+                if proc.poll() is None:
+                    try:
+                        self._terminate_proc(proc)
+                    except OSError:
+                        pass
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
             with self._lock:
                 self._active_proc = None
 
@@ -1571,11 +1655,56 @@ class LocalSetupRunner:
         base_pct: float,
         span_pct: float,
         models_dir: Path,
+        expected_sha256: str | None = None,
     ) -> None:
+        from app.backends import _is_loopback_host, _resolve_safe_public_ips, _safe_http_stream
+
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         part_path = dest_path.with_suffix(dest_path.suffix + ".part")
         max_attempts = 6
         last_err: Exception | None = None
+        pin_sha256 = (expected_sha256 or "").strip().lower()
+        init_host = (urllib.parse.urlparse(url).hostname or "").lower()
+        allow_loopback_origin = init_host in ("127.0.0.1", "localhost", "::1")
+
+        def _parse_content_length(raw_val: str | None) -> int:
+            try:
+                return max(0, int((raw_val or "0").strip()))
+            except ValueError:
+                return 0
+
+        def _verify_sha256_or_unlink(target: Path) -> None:
+            if not pin_sha256:
+                return
+            actual_hash = _sha256_file(target)
+            if actual_hash != pin_sha256:
+                target.unlink(missing_ok=True)
+                raise RuntimeError(f"文件 SHA-256 校验失败（{dest_path.name}），已移除损坏或被篡改的文件")
+
+        def _open_checked_stream(cur_start_url: str, req_headers: dict[str, str]):
+            cur_url = cur_start_url
+            cur_allow_loopback = allow_loopback_origin
+            prev_scheme = urllib.parse.urlparse(cur_url).scheme.lower()
+            for _ in range(5):
+                if self._cancel.is_set():
+                    raise InterruptedError("已取消下载")
+                cur_scheme = urllib.parse.urlparse(cur_url).scheme.lower()
+                if prev_scheme == "https" and cur_scheme == "http":
+                    raise RuntimeError("下载地址发生 HTTPS 到 HTTP 降级重定向，已拦截")
+                cur_allow_loopback = cur_allow_loopback and _is_loopback_host(cur_url)
+                safe_ips = _resolve_safe_public_ips(cur_url, allow_loopback=cur_allow_loopback)
+                if not safe_ips:
+                    raise RuntimeError("下载地址未通过安全校验（已拦截非法或内网地址）")
+                prev_scheme = cur_scheme
+                cm = _safe_http_stream("GET", cur_url, pinned_ip=safe_ips[0], headers=req_headers, timeout=(15, 60))
+                resp = cm.__enter__()
+                if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
+                    next_url = urllib.parse.urljoin(cur_url, resp.headers["Location"])
+                    cm.__exit__(None, None, None)
+                    cur_url = next_url
+                    continue
+                return cm, resp
+            raise RuntimeError("下载地址重定向次数过多")
 
         for attempt in range(max_attempts):
             if self._cancel.is_set():
@@ -1585,59 +1714,73 @@ class LocalSetupRunner:
             if existing_size > 0:
                 headers["Range"] = f"bytes={existing_size}-"
 
+            cm = None
             try:
-                with requests.get(url, headers=headers, stream=True, timeout=(15, 60), allow_redirects=True) as resp:
-                    if resp.status_code == 416 and existing_size > 0:
-                        if expected_bytes > 0 and existing_size != expected_bytes:
-                            part_path.unlink(missing_ok=True)
-                            existing_size = 0
+                cm, resp = _open_checked_stream(url, headers)
+                if resp.status_code == 416 and existing_size > 0:
+                    if expected_bytes <= 0:
+                        part_path.unlink(missing_ok=True)
+                        raise RuntimeError("续传返回 HTTP 416 且未指定期望文件大小，已放弃写入")
+                    if existing_size != expected_bytes:
+                        part_path.unlink(missing_ok=True)
+                        continue
+                    _verify_sha256_or_unlink(part_path)
+                    os.replace(part_path, dest_path)
+                    return
+
+                if resp.status_code == 206:
+                    if existing_size <= 0:
+                        raise RuntimeError("未发送续传请求却收到 HTTP 206 响应（Content-Range 异常）")
+                    content_range = (resp.headers.get("Content-Range") or "").strip()
+                    m_cr = _CONTENT_RANGE_RE.fullmatch(content_range)
+                    if not m_cr or int(m_cr.group(1)) != existing_size:
+                        part_path.unlink(missing_ok=True)
+                        raise RuntimeError("续传响应 Content-Range 偏移不一致，已重置临时文件并重试")
+                    mode = "ab"
+                    received = existing_size
+                    content_len = _parse_content_length(resp.headers.get("Content-Length"))
+                    total_bytes = existing_size + content_len if content_len > 0 else expected_bytes
+                elif resp.status_code == 200:
+                    mode = "wb"
+                    received = 0
+                    content_len = _parse_content_length(resp.headers.get("Content-Length"))
+                    total_bytes = content_len if content_len > 0 else expected_bytes
+                else:
+                    raise RuntimeError(f"下载服务返回 HTTP {resp.status_code}")
+
+                if self._cancel.is_set():
+                    raise InterruptedError("已取消下载")
+
+                last_tick = 0.0
+                with open(part_path, mode) as fh:
+                    for chunk in resp.iter_content(chunk_size=262_144):
+                        if self._cancel.is_set():
+                            raise InterruptedError("已取消下载")
+                        if not chunk:
                             continue
-                        os.replace(part_path, dest_path)
-                        return
-
-                    if resp.status_code == 206:
-                        mode = "ab"
-                        received = existing_size
-                        content_len = int(resp.headers.get("Content-Length") or "0")
-                        total_bytes = existing_size + content_len if content_len > 0 else expected_bytes
-                    elif resp.status_code == 200:
-                        mode = "wb"
-                        received = 0
-                        content_len = int(resp.headers.get("Content-Length") or "0")
-                        total_bytes = content_len if content_len > 0 else expected_bytes
-                    else:
-                        raise RuntimeError(f"下载服务返回 HTTP {resp.status_code}")
-
-                    if self._cancel.is_set():
-                        raise InterruptedError("已取消下载")
-
-                    last_tick = 0.0
-                    with open(part_path, mode) as fh:
-                        for chunk in resp.iter_content(chunk_size=262_144):
-                            if self._cancel.is_set():
-                                raise InterruptedError("已取消下载")
-                            if not chunk:
-                                continue
-                            fh.write(chunk)
-                            received += len(chunk)
-                            now_t = time.time()
-                            if now_t - last_tick >= 0.25:
-                                last_tick = now_t
-                                frac = min(1.0, received / total_bytes) if total_bytes > 0 else 0.0
-                                pct = min(98, int(base_pct + span_pct * frac))
-                                got_mb = received / (1024 * 1024)
-                                tot_txt = f" / {total_bytes / (1024 * 1024):.0f} MB" if total_bytes > 0 else ""
-                                with self._lock:
-                                    self._state["progressPct"] = max(self._state["progressPct"], pct)
-                                    self._state["downloadedGb"] = _measure_models_downloaded_gb(models_dir)
-                                    self._state["stageText"] = f"正在下载 {label}（{got_mb:.1f} MB{tot_txt}）…"
-                                    self._state["lastLine"] = f"download {dest_path.name} {got_mb:.1f}MB"
+                        fh.write(chunk)
+                        received += len(chunk)
+                        now_t = time.time()
+                        if now_t - last_tick >= 0.25:
+                            last_tick = now_t
+                            frac = min(1.0, received / total_bytes) if total_bytes > 0 else 0.0
+                            pct = min(98, int(base_pct + span_pct * frac))
+                            got_mb = received / (1024 * 1024)
+                            tot_txt = f" / {total_bytes / (1024 * 1024):.0f} MB" if total_bytes > 0 else ""
+                            with self._lock:
+                                self._state["progressPct"] = max(self._state["progressPct"], pct)
+                                self._state["downloadedGb"] = _measure_models_downloaded_gb(models_dir)
+                                self._state["stageText"] = f"正在下载 {label}（{got_mb:.1f} MB{tot_txt}）…"
+                                self._state["lastLine"] = f"download {dest_path.name} {got_mb:.1f}MB"
+                    fh.flush()
+                    os.fsync(fh.fileno())
 
                 actual_size = part_path.stat().st_size if part_path.is_file() else 0
                 if expected_bytes > 0 and actual_size != expected_bytes:
                     raise RuntimeError(f"文件大小校验不一致（已收 {actual_size} 字节，期望 {expected_bytes} 字节）")
                 if total_bytes > 0 and actual_size < total_bytes:
                     raise RuntimeError(f"下载未完成（已收 {actual_size} 字节，期望 {total_bytes} 字节）")
+                _verify_sha256_or_unlink(part_path)
                 os.replace(part_path, dest_path)
                 return
             except InterruptedError:
@@ -1650,6 +1793,9 @@ class LocalSetupRunner:
                     self._state["stageText"] = f"网络波动，正在断点续传重试 {label}（第 {attempt + 2}/{max_attempts} 次）…"
                 if self._cancel.wait(timeout=min(4.0, 0.5 * (2**attempt))):
                     raise InterruptedError("已取消下载")
+            finally:
+                if cm is not None:
+                    cm.__exit__(None, None, None)
 
         raise RuntimeError(f"下载 {label} 失败：{last_err}")
 
@@ -1679,7 +1825,16 @@ class LocalSetupRunner:
                 span_pct = 96.0 * (max(1, expected_bytes) / total_bytes_all)
                 if kind == "zip":
                     url = zip_url_override or SDCPP_WIN_VULKAN_ZIP_URL
-                    self._download_file_resumable(url, dest_path, expected_bytes, label, base_pct, span_pct, models_path)
+                    self._download_file_resumable(
+                        url,
+                        dest_path,
+                        expected_bytes,
+                        label,
+                        base_pct,
+                        span_pct,
+                        models_path,
+                        expected_sha256=(SDCPP_WIN_VULKAN_ZIP_SHA256 if not zip_url_override else None),
+                    )
                     with self._lock:
                         self._state["stageText"] = "正在解压低显存兼容引擎 (sd-cli.exe)…"
                     try:
@@ -1689,7 +1844,16 @@ class LocalSetupRunner:
                 else:
                     spec = SDCPP_MODEL_FILES[kind]
                     url = model_url_builder(spec, source) if callable(model_url_builder) else _build_sdcpp_model_url(spec, source)
-                    self._download_file_resumable(url, dest_path, expected_bytes, label, base_pct, span_pct, models_path)
+                    self._download_file_resumable(
+                        url,
+                        dest_path,
+                        expected_bytes,
+                        label,
+                        base_pct,
+                        span_pct,
+                        models_path,
+                        expected_sha256=spec.get("sha256"),
+                    )
 
                 done_bytes_before += max(1, expected_bytes)
                 with self._lock:

@@ -4,7 +4,7 @@ Third-Party Components Used or Optionally Bundled with Naiwa Studio
 Naiwa Studio itself (source code, presets, and original style boards) is licensed
 under the GNU Affero General Public License v3.0 (GNU AGPL-3.0). See `LICENSE`.
 
-1. Phosphor Icons (vendored in `app/web/vendor/phosphor/`)
+1. Phosphor Icons (vendored in `app/web/vendor/phosphor/`, see `app/web/vendor/phosphor/LICENSE`)
    Repository: https://github.com/phosphor-icons/web
    License: MIT License
 
@@ -78,6 +78,117 @@ under the GNU Affero General Public License v3.0 (GNU AGPL-3.0). See `LICENSE`.
    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
    SOFTWARE.
 
-4. Downloaded at user-initiated setup time (NOT bundled in this repository):
+4. Python Runtime Dependencies Bundled in Windows Portable / `.exe` Builds
+   (Installed via `requirements.txt` / `requirements-desktop.txt`; versions below
+   reflect the reference build environment—full upstream license texts are
+   available in each package's `dist-info/licenses/` directory and repository.)
+
+   - Pillow 12.3.0 (https://github.com/python-pillow/Pillow)
+     License: MIT-CMU License (also includes bundled codec notices such as Brotli)
+     Copyright (c) 1997-2011 by Secret Labs AB
+     Copyright (c) 1995-2011 by Fredrik Lundh and contributors
+     Copyright (c) 2010 by Jeffrey 'Alex' Clark and contributors
+
+     Permission to use, copy, modify and distribute this software and its
+     documentation for any purpose and without fee is hereby granted,
+     provided that the above copyright notice appears in all copies, and that
+     both that copyright notice and this permission notice appear in supporting
+     documentation, and that the name of Secret Labs AB or the author not be
+     used in advertising or publicity pertaining to distribution of the software
+     without specific, written prior permission.
+
+     SECRET LABS AB AND THE AUTHOR DISCLAIMS ALL WARRANTIES WITH REGARD TO THIS
+     SOFTWARE, INCLUDING ALL IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS.
+     IN NO EVENT SHALL SECRET LABS AB OR THE AUTHOR BE LIABLE FOR ANY SPECIAL,
+     INDIRECT OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES WHATSOEVER RESULTING FROM
+     LOSS OF USE, DATA OR PROFITS, WHETHER IN AN ACTION OF CONTRACT, NEGLIGENCE
+     OR OTHER TORTIOUS ACTION, ARISING OUT OF OR IN CONNECTION WITH THE USE OR
+     PERFORMANCE OF THIS SOFTWARE.
+
+   - requests 2.34.2 (https://github.com/psf/requests)
+     License: Apache License 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+     Notice: Copyright 2019 Kenneth Reitz
+
+   - urllib3 2.8.0 (https://github.com/urllib3/urllib3)
+     License: MIT License
+     Copyright (c) 2008-2020 Andrey Petrov and contributors.
+
+   - certifi 2026.7.22 (https://github.com/certifi/python-certifi)
+     License: Mozilla Public License 2.0 (https://www.mozilla.org/MPL/2.0/)
+
+   - charset-normalizer 3.5.1 (https://github.com/jawah/charset_normalizer)
+     License: MIT License
+     Copyright (c) 2025 TAHRI Ahmed R.
+
+   - idna 3.20 (https://github.com/kjd/idna)
+     License: BSD 3-Clause License
+     Copyright (c) 2013-2026, Kim Davies and contributors.
+
+   - pywebview 6.2.1 (https://github.com/r0x0r/pywebview)
+     License: BSD 3-Clause License
+     Copyright (c) 2014-2017, Roman Sirokov
+     All rights reserved.
+
+     Redistribution and use in source and binary forms, with or without
+     modification, are permitted provided that the following conditions are met:
+
+     * Redistributions of source code must retain the above copyright notice, this
+       list of conditions and the following disclaimer.
+
+     * Redistributions in binary form must reproduce the above copyright notice,
+       this list of conditions and the following disclaimer in the documentation
+       and/or other materials provided with the distribution.
+
+     * Neither the name of the copyright holder nor the names of its
+       contributors may be used to endorse or promote products derived from
+       this software without specific prior written permission.
+
+     THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
+     AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
+     IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+     DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE
+     FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL
+     DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR
+     SERVICES; LOSS OF USE, DATA OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER
+     CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
+     OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
+     OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+   - bottle 0.13.5 (https://github.com/bottlepy/bottle)
+     License: MIT License
+     Copyright (c) 2009-2024, Marcel Hellkamp.
+
+   - proxy_tools 0.1.0 (https://github.com/jtushman/proxy_tools)
+     License: MIT License
+
+   - pythonnet 3.2.1 (https://github.com/pythonnet/pythonnet)
+     License: MIT License
+     Copyright (c) 2006-2021 the contributors of the Python.NET project
+
+   - clr-loader 0.3.1 (https://github.com/pythonnet/clr-loader)
+     License: MIT License
+     Copyright (c) 2019-2026 Benedikt Reinartz
+
+   - cffi 2.1.1 (https://cffi.readthedocs.io/)
+     License: MIT No Attribution (MIT-0)
+
+   - pycparser 3.12 (https://github.com/eliben/pycparser)
+     License: BSD 3-Clause License
+     Copyright (c) 2008-2027, Eli Bendersky
+
+   - typing_extensions 4.16.0 (https://github.com/python/typing_extensions)
+     License: Python Software Foundation License v2 (PSF-2.0)
+
+   - PyInstaller 6.22.3 (https://pyinstaller.org)
+     License: GPLv2-or-later with a special bootloader exception allowing PyInstaller
+     to build and distribute non-free or differently licensed standalone bundles.
+     Copyright (c) 2010-2023, PyInstaller Development Team
+     Copyright (c) 2005-2009, Giovanni Bajo
+     Based on previous work under copyright (c) 2002 McMillan Enterprises, Inc.
+
+   Note: Standard MIT, BSD 3-Clause, MIT-0, Apache-2.0, MPL-2.0, and PSF-2.0 terms
+   apply respectively to each component listed above.
+
+5. Downloaded at user-initiated setup time (NOT bundled in this repository):
    - Qwen-Image-2.1 model weights: Alibaba Qwen Research License (non-commercial).
    - Optional ComfyUI runtime (used only by qil.exe): GNU General Public License v3.0 (GPL-3.0).

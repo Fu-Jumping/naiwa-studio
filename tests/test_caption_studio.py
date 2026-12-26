@@ -1415,6 +1415,236 @@ class TestCaptionStudio(unittest.TestCase):
         self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
         self.assertEqual(failed_reqs, [], f"Failed HTTP requests: {failed_reqs}")
 
+    # Test 6: Stage 2 regressions (CE-01..CE-13 + blackbar/polaroid default alignment)
+    def test_06_edge_cases_and_regressions(self) -> None:
+        from PIL import ImageDraw
+
+        # CE-01: _normalize_text_spans idempotency on flattened outputs >24, still rejects >24 overlapping / >64
+        nested_13 = [{"start": i, "end": 26 - i, "scale": round(1.1 + i * 0.08, 2)} for i in range(13)]
+        norm1 = captioner.normalize_caption_config("redbar", "a" * 30, {"textSpans": nested_13})
+        self.assertEqual(len(norm1["textSpans"]), 25)
+        norm2 = captioner.normalize_caption_config("redbar", "a" * 30, {"textSpans": norm1["textSpans"]})
+        self.assertEqual(norm2["textSpans"], norm1["textSpans"])
+        with self.assertRaises(ValueError):
+            captioner.normalize_caption_config("redbar", "a" * 30, {"textSpans": [{"start": 0, "end": 1, "scale": 1.5}] * 25})
+        too_many_disjoint = [{"start": i, "end": i + 1, "scale": 1.5} for i in range(65)]
+        with self.assertRaises(ValueError):
+            captioner.normalize_caption_config("redbar", "a" * 70, {"textSpans": too_many_disjoint})
+
+        # CE-02 & CE-06: pixel guard, PA/RGB+tRNS/L+tRNS white-compositing, EXIF, malformed files
+        huge_src = self._make_base_image("huge_header.png", (10001, 10))
+        with self.assertRaises(ValueError):
+            captioner.render_caption_preview(huge_src, "redbar", "超宽")
+        with mock.patch("PIL.Image.open") as mock_open:
+            fake_im = mock.MagicMock()
+            fake_im.__enter__.return_value = fake_im
+            fake_im.size = (6000, 5000)  # 30 MP > 25 MP
+            mock_open.return_value = fake_im
+            with self.assertRaises(ValueError):
+                captioner._composite_opaque_rgba(huge_src)
+
+        bad_png = self.work_dir / "corrupt.png"
+        bad_png.write_bytes(b"not a real image")
+        with self.assertRaises(ValueError):
+            captioner.render_caption_preview(bad_png, "redbar", "损坏")
+
+        # PA TIFF, RGB+tRNS, L+tRNS composite transparent corners onto opaque white
+        rgba_src = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        ImageDraw.Draw(rgba_src).rectangle([16, 16, 48, 48], fill=(220, 40, 40, 255))
+        pa_tiff = self.work_dir / "mode_pa.tiff"
+        rgba_src.convert("PA").save(pa_tiff, "TIFF")
+        self.assertEqual(captioner._composite_opaque_rgba(pa_tiff).getpixel((0, 0)), (255, 255, 255, 255))
+
+        rgb_trns = self.work_dir / "mode_rgb_trns.png"
+        im_rt = Image.new("RGB", (64, 64), (1, 2, 3))
+        ImageDraw.Draw(im_rt).rectangle([16, 16, 48, 48], fill=(200, 100, 50))
+        im_rt.save(rgb_trns, transparency=(1, 2, 3))
+        self.assertEqual(captioner._composite_opaque_rgba(rgb_trns).getpixel((0, 0)), (255, 255, 255, 255))
+
+        l_trns = self.work_dir / "mode_l_trns.png"
+        im_lt = Image.new("L", (64, 64), 10)
+        ImageDraw.Draw(im_lt).rectangle([16, 16, 48, 48], fill=200)
+        im_lt.save(l_trns, transparency=10)
+        self.assertEqual(captioner._composite_opaque_rgba(l_trns).getpixel((0, 0)), (255, 255, 255, 255))
+
+        # CMYK, 1-bit, I;16, float F modes succeed
+        cmyk_jpg = self.work_dir / "mode_cmyk.jpg"
+        Image.new("CMYK", (80, 80), (0, 200, 200, 0)).save(cmyk_jpg)
+        b1_png = self.work_dir / "mode_1.png"
+        Image.new("1", (80, 80), 1).save(b1_png)
+        i16_png = self.work_dir / "mode_i16.png"
+        Image.new("I;16", (80, 80), 32000).save(i16_png)
+        flt_tiff = self.work_dir / "mode_f.tiff"
+        Image.new("F", (80, 80), 128.0).save(flt_tiff)
+        for mp in (cmyk_jpg, b1_png, i16_png, flt_tiff):
+            out_m = self.work_dir / f"out_{mp.stem}.png"
+            captioner.render_captioned_image(mp, out_m, "redbar", "模式兼容")
+            with Image.open(out_m) as im_m:
+                im_m.verify()
+
+        # EXIF rotation (orient=6 rotates 80x40 -> 40x80) and malformed EXIF tag fallback
+        ex_base = Image.new("RGB", (80, 40), (60, 120, 180))
+        ex = ex_base.getexif()
+        ex[274] = 6
+        ex_p = self.work_dir / "exif_6.jpg"
+        ex_base.save(ex_p, exif=ex)
+        self.assertEqual(captioner._composite_opaque_rgba(ex_p).size, (40, 80))
+
+        with mock.patch("app.captioner.ImageOps.exif_transpose", side_effect=RuntimeError("bad exif")):
+            self.assertEqual(captioner._composite_opaque_rgba(ex_p).size, (80, 40))
+
+        # CE-03: grapheme splitting keeps VS16/skin-tone/ZWJ/flags/combining/keycaps intact
+        self.assertEqual(captioner._split_graphemes("❤️你"), ["❤️", "你"])
+        self.assertEqual(captioner._split_graphemes("👍🏻你"), ["👍🏻", "你"])
+        self.assertEqual(captioner._split_graphemes("⚠️注意"), ["⚠️", "注", "意"])
+        self.assertEqual(captioner._split_graphemes("😀\ufe0f!"), ["😀\ufe0f", "!"])
+        self.assertEqual(captioner._split_graphemes("👩‍💻你"), ["👩‍💻", "你"])
+        self.assertEqual(captioner._split_graphemes("🇨🇳🇺🇸好"), ["🇨🇳", "🇺🇸", "好"])
+        self.assertEqual(captioner._split_graphemes("e\u0301a"), ["e\u0301", "a"])
+        self.assertEqual(captioner._split_graphemes("1️⃣2"), ["1️⃣", "2"])
+
+        # CE-04: Unicode line separators normalized & capped to _MAX_LINES; plain == rich line counts
+        for sep in ("\u2028", "\x0b", "\x0c", "\x85", "\u2029"):
+            cleaned = captioner._clean_text_value(sep.join(["行"] * 12), 160, max_lines=6)
+            self.assertEqual(cleaned.count("\n"), 5)
+            dr_tmp = ImageDraw.Draw(Image.new("RGBA", (300, 300)))
+            f_tmp, _, _ = captioner._load_font(20, "sans")
+            lines_plain = captioner._wrap_text(dr_tmp, cleaned, f_tmp, 260)
+            st_rich = captioner._expand_char_styles(len(cleaned), [{"start": 0, "end": 1, "bold": True}], "sans", False)
+            lines_rich = captioner._wrap_rich_lines(dr_tmp, cleaned, st_rich, 20, 260, 0.0, 0.0, "sans", {})
+            self.assertEqual(len(lines_plain), len(lines_rich))
+
+        # CE-05: tiny images (1x1..24x24) never crash on any style/dir/mode
+        for sz in ((1, 1), (3, 3), (10, 10), (16, 16), (24, 24)):
+            tiny_src = self._make_base_image(f"tiny_{sz[0]}.png", sz)
+            for st in sorted(EXPECTED_STYLES - {"none"}):
+                for mode in (("append", "overlay") if st in captioner.FRAME_CAPTION_STYLES else ("append",)):
+                    for tdir in (("horizontal", "vertical") if st in captioner.OVERLAY_CAPTION_STYLES else ("horizontal",)):
+                        out_t = self.work_dir / "tiny_out.png"
+                        captioner.render_captioned_image(tiny_src, out_t, st, "测", {"frameMode": mode, "textDir": tdir})
+                        with Image.open(out_t) as im_t:
+                            im_t.verify()
+
+        # CE-07: missing CJK fonts preserve supported symbols like "…" while replacing CJK with "?"
+        with mock.patch("pathlib.Path.is_file", return_value=False):
+            f_fb, _, cjk_fb, _ = captioner._load_font_styled(24, "sans", bold=False)
+            self.assertFalse(cjk_fb)
+            safe = captioner._safe_text_for_font("你好…abc", cjk_fb, font=f_fb)
+            self.assertEqual(safe, "??…abc")
+            fb_src = self._make_base_image("nocjk.png", (320, 320))
+            fb_out = self.work_dir / "nocjk_out.png"
+            captioner.render_captioned_image(fb_src, fb_out, "redbar", "你好…abc")
+            with Image.open(fb_out) as im_fb:
+                im_fb.verify()
+
+        # CE-08: _fit_rich_lines truncates overflow lines with "…" and caps line width
+        dr_r = ImageDraw.Draw(Image.new("RGBA", (300, 300)))
+        _, _, mw_r, _, lns_r = captioner._fit_rich_lines(
+            dr_r,
+            "一二三四五六\n七八九十\n第三行内容\n第四行内容",
+            [{"start": 0, "end": 2, "scale": 1.5}],
+            base_size=36,
+            min_size=10,
+            max_width=120,
+            max_block_height=36,
+            font_family="sans",
+        )
+        kept_text = "".join(r["text"] for ln in lns_r for _, r in ln["runs"])
+        self.assertTrue(kept_text.endswith("…"), f"Expected ellipsis on truncated rich line, got {kept_text!r}")
+        self.assertLessEqual(mw_r, 120)
+
+        # CE-09: render_caption_preview rejects NaN/Inf/str/bool max_side with ValueError
+        pv_src = self._make_base_image("pv_ms.png", (240, 240))
+        for bad_ms in (float("nan"), float("inf"), float("-inf"), "abc", True):
+            with self.assertRaises(ValueError):
+                captioner.render_caption_preview(pv_src, "redbar", "测试", max_side=bad_ms)  # type: ignore[arg-type]
+
+        # CE-10: meme_duet rich stroke_pad covers ink bbox; short overlay bars clip text inside bar bounds
+        blank_md = Image.new("RGBA", (400, 400), (0, 0, 0, 0))
+        cfg_md = captioner.normalize_caption_config(
+            "meme_duet",
+            "超大字",
+            {
+                "fontScale": 2.0,
+                "strokeScale": 2.5,
+                "subText": "下句大字",
+                "textSpans": [{"start": 0, "end": 3, "scale": 2.5}],
+                "subTextSpans": [{"start": 0, "end": 4, "scale": 2.5}],
+            },
+        )
+        out_md, box_md = captioner._draw_meme_duet(blank_md, cfg_md, {})
+        ink_md = out_md.getbbox()
+        assert ink_md is not None
+        # Also verify stroke_scale=0.0 yields 0 stroke padding on rich topstroke/meme_duet
+        cfg_md0 = captioner.normalize_caption_config(
+            "meme_duet", "字", {"strokeScale": 0.0, "textSpans": [{"start": 0, "end": 1, "scale": 1.8}]}
+        )
+        dr_md0 = ImageDraw.Draw(Image.new("RGBA", (400, 400)))
+        blk_md0 = captioner._fit_horiz_block(dr_md0, "字", cfg_md0["textSpans"], 28, 12, 360, 100, stroke_ratio=0.10, stroke_scale=0.0)
+        self.assertEqual(captioner._rich_max_stroke_pad(blk_md0, 0.0), 0)
+        # Returned box covers core text + outer stroke (shadow blur extends slightly further)
+        self.assertLessEqual(box_md[1], ink_md[1] + 8)
+        self.assertGreaterEqual(box_md[1] + box_md[3] + 8, ink_md[3])
+
+        for ov_st in ("whitebar", "blackbar", "polaroid"):
+            im_sh = Image.new("RGBA", (300, 40), (100, 100, 100, 255))
+            cfg_sh = captioner.normalize_caption_config(
+                ov_st, "第一行\n第二行\n第三行", {"frameMode": "overlay", "subText": "副标题", "bgOpacity": 0.0}
+            )
+            out_sh, box_sh = getattr(captioner, f"_draw_{ov_st}")(im_sh, cfg_sh, {})
+            diff_sh = ImageChops.difference(im_sh.convert("RGB"), out_sh.convert("RGB")).getbbox()
+            if diff_sh is not None:
+                self.assertGreaterEqual(diff_sh[1], box_sh[1], f"{ov_st} overlay painted above bar_y0={box_sh[1]}: {diff_sh}")
+
+        # CE-11: vertical punctuation map fixes wave dash and ASCII parens
+        self.assertEqual(captioner._VERTICAL_PUNCT_MAP["～"], "︴")
+        self.assertEqual(captioner._VERTICAL_PUNCT_MAP["〜"], "︴")
+        self.assertEqual(captioner._VERTICAL_PUNCT_MAP["("], "︵")
+        self.assertEqual(captioner._VERTICAL_PUNCT_MAP[")"], "︶")
+
+        # CE-12: native-scale sprite alignment pixel-exact (max_rgb_diff == 0)
+        align_src = self._make_base_image("align_src.png", (600, 800), (40, 80, 120))
+        for st in ("polaroid", "whitebar", "blackbar", "redbar", "bubble", "burst"):
+            prev = captioner.render_caption_preview(
+                align_src,
+                st,
+                "主标题测试",
+                {
+                    "frameMode": "append",
+                    "subText": "2026",
+                    "extraLayers": [
+                        {"style": "bubble", "text": "气泡一层", "posX": 0.25, "posY": 0.25, "bgOpacity": 0.75},
+                        {"style": "burst", "text": "爆炸！", "posX": 0.8, "posY": 0.15, "textDir": "vertical"},
+                    ],
+                },
+                max_side=2048,
+            )
+            main_im = Image.open(io.BytesIO(base64.b64decode(prev["dataUrl"].split(",", 1)[1]))).convert("RGB")
+            plate_im = Image.open(io.BytesIO(base64.b64decode(prev["plateDataUrl"].split(",", 1)[1]))).convert("RGBA")
+            pw, ph = plate_im.size
+            for b in prev["boxes"]:
+                if not b.get("draggable"):
+                    continue
+                sp = Image.open(io.BytesIO(base64.b64decode(b["spriteDataUrl"].split(",", 1)[1]))).convert("RGBA")
+                plate_im.alpha_composite(sp, (int(round(b["sx"] * pw)), int(round(b["sy"] * ph))))
+            diff = ImageChops.difference(main_im, plate_im.convert("RGB"))
+            self.assertEqual(max(hi for _, hi in diff.getextrema()), 0, f"Sprite mismatch on {st}")
+
+        # CE-13 + Contract #2: defaults alignment, non-string rejection, storage precedence preserved
+        self.assertEqual(captioner.normalize_caption_config("blackbar", "hi")["fontFamily"], "serif")
+        self.assertEqual(captioner.normalize_caption_config("polaroid", "hi")["fontFamily"], "kaiti")
+        self.assertEqual(
+            captioner.normalize_caption_config("redbar", "", {"style": "redbar", "text": "旧文本"})["text"],
+            "旧文本",
+        )
+        for bad_args in (
+            ("redbar", 123, None),
+            ("redbar", "ok", {"subText": ["x"]}),
+            ("none", "", {"extraLayers": [{"id": 99, "style": "bubble", "text": "ok"}]}),
+        ):
+            with self.assertRaises(ValueError):
+                captioner.normalize_caption_config(*bad_args)  # type: ignore[arg-type]
+
 
 if __name__ == "__main__":
     unittest.main()

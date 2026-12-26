@@ -25,6 +25,15 @@ env/
 build/
 dist/
 *.spec
+*.egg-info/
+studio_data/
+portable.flag
+
+# 测试覆盖率与临时文件
+# Coverage reports & temp files
+.coverage
+htmlcov/
+*.tmp
 
 # Node.js 依赖（如有前端辅助工具）
 # Node.js dependencies

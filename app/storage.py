@@ -615,6 +615,8 @@ class StudioStorage:
                 cand["cloud_api_base"] = validated_base
 
             if patch.get("clear_cloud_api_key") is True:
+                if has_fresh_key:
+                    raise ValueError("不能同时清空并设置新的云端 API Key")
                 cand["cloud_api_key"] = ""
 
             if "local_qil_path" in patch:
@@ -861,7 +863,7 @@ class StudioStorage:
         with self._lock:
             for s in self._sessions:
                 if s["id"] == session_id:
-                    return s
+                    return copy.deepcopy(s)
             return None
 
     def get_run_index(self, session_id: str | None, run_id: str | None) -> int | None:
@@ -1121,7 +1123,7 @@ class StudioStorage:
                 for run in sess["runs"]:
                     for item in run["items"]:
                         if item["id"] == work_id:
-                            return sess, run, item
+                            return copy.deepcopy(sess), copy.deepcopy(run), copy.deepcopy(item)
             return None
 
     def toggle_work_star(self, work_id: str, starred: bool | None = None) -> dict[str, Any] | None:
@@ -1218,6 +1220,37 @@ class StudioStorage:
         caption_config: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         norm = normalize_caption_config(style, text, caption_config)
+        active = is_caption_active(norm)
+        # Phase 1: snapshot metadata under lock
+        with self._lock:
+            found = self.find_work(work_id)
+            if not found:
+                return None
+            _, _, snap_item = found
+            snap_image = str(snap_item.get("image") or "")
+            src_path: Path | None = None
+            if active:
+                src_path = self.resolve_media_url(snap_image)
+                if not src_path:
+                    raise ValueError("作品原图文件不存在或已被移除，无法合成配字")
+
+        # Phase 2: render PNG outside _lock so HTTP reads & job polling never stall
+        new_cap_path: Path | None = None
+        new_cap_url = ""
+        if active:
+            assert src_path is not None
+            safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(work_id))[:32] or "work"
+            fname = f"cap_{safe_id}_{uuid.uuid4().hex[:6]}.png"
+            dst = self.captioned_dir / fname
+            try:
+                render_captioned_image(src_path, dst, norm["style"], norm["text"], config=norm)
+            except Exception:
+                dst.unlink(missing_ok=True)
+                raise
+            new_cap_path = dst
+            new_cap_url = f"data/captioned/{fname}"
+
+        # Phase 3: verify image URL unchanged and commit atomically under lock
         with self._lock:
             cand_sessions = copy.deepcopy(self._sessions)
             target_item: dict[str, Any] | None = None
@@ -1232,18 +1265,29 @@ class StudioStorage:
                 if target_item is not None:
                     break
             if target_item is None:
+                if new_cap_path is not None:
+                    new_cap_path.unlink(missing_ok=True)
                 return None
+            if str(target_item.get("image") or "") != snap_image:
+                if new_cap_path is not None:
+                    new_cap_path.unlink(missing_ok=True)
+                raise ValueError("作品原图刚刚已更新，请重新预览后再应用配字")
 
             old_cap = str(target_item.get("captionedImage") or "")
-            if not is_caption_active(norm):
+            if not active:
                 target_item["captionStyle"] = "none"
                 target_item["captionText"] = ""
                 target_item["captionConfig"] = None
+                target_item["captionedImage"] = ""
             else:
                 target_item["captionStyle"] = norm["style"]
-                target_item["captionText"] = norm["text"]
+                target_item["captionText"] = norm["text"] or (
+                    norm["subText"]
+                    if norm["style"] == "meme_duet"
+                    else (norm["extraLayers"][0]["text"] if norm["extraLayers"] else "")
+                )
                 target_item["captionConfig"] = copy.deepcopy(norm)
-            new_cap_path = self._render_caption_locked(target_item)
+                target_item["captionedImage"] = new_cap_url
             try:
                 self._atomic_write_json(self._sessions_file, cand_sessions)
             except Exception:
@@ -1263,54 +1307,128 @@ class StudioStorage:
         caption_config: dict[str, Any] | None = None,
     ) -> list[dict[str, Any]]:
         norm = normalize_caption_config(style, text, caption_config)
-        unique_ids = list(dict.fromkeys(str(w).strip() for w in work_ids if str(w).strip()))[:100]
+        unique_ids = list(dict.fromkeys(str(w).strip() for w in work_ids if str(w).strip()))
+        if len(unique_ids) > 100:
+            raise ValueError("单次批量配字最多支持 100 张作品")
         if not unique_ids:
             return []
+        active = is_caption_active(norm)
+
+        # Phase 1: snapshot valid targets under lock (skip works whose source image is missing)
+        snapshots: list[tuple[str, str, Path | None]] = []
         with self._lock:
-            cand_sessions = copy.deepcopy(self._sessions)
             target_set = set(unique_ids)
             items_by_id: dict[str, dict[str, Any]] = {}
+            for sess in self._sessions:
+                for run in sess["runs"]:
+                    for item in run["items"]:
+                        if item["id"] in target_set:
+                            items_by_id[item["id"]] = item
+            for wid in unique_ids:
+                it = items_by_id.get(wid)
+                if it is None:
+                    continue
+                img_url = str(it.get("image") or "")
+                if not active:
+                    snapshots.append((wid, img_url, None))
+                else:
+                    src = self.resolve_media_url(img_url)
+                    if src is None:
+                        continue
+                    snapshots.append((wid, img_url, src))
+
+        if not snapshots:
+            return []
+
+        # Phase 2: render outside _lock so concurrent reads/polls stay responsive
+        created_paths: list[Path] = []
+        rendered_map: dict[str, tuple[str, Path | None, str]] = {}
+        try:
+            for wid, img_url, src in snapshots:
+                if not active:
+                    rendered_map[wid] = (img_url, None, "")
+                    continue
+                assert src is not None
+                safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(wid))[:32] or "work"
+                fname = f"cap_{safe_id}_{uuid.uuid4().hex[:6]}.png"
+                dst = self.captioned_dir / fname
+                try:
+                    render_captioned_image(src, dst, norm["style"], norm["text"], config=norm)
+                except Exception:
+                    dst.unlink(missing_ok=True)
+                    raise
+                created_paths.append(dst)
+                rendered_map[wid] = (img_url, dst, f"data/captioned/{fname}")
+        except Exception:
+            for cp in created_paths:
+                try:
+                    cp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            raise
+
+        # Phase 3: commit atomically under lock for items still present & unchanged
+        unused_paths: list[Path] = []
+        committed_paths: list[Path] = []
+        old_caps: list[str] = []
+        updated_items: list[dict[str, Any]] = []
+        with self._lock:
+            cand_sessions = copy.deepcopy(self._sessions)
+            target_set = set(rendered_map.keys())
+            items_by_id = {}
             for sess in cand_sessions:
                 for run in sess["runs"]:
                     for item in run["items"]:
                         if item["id"] in target_set:
                             items_by_id[item["id"]] = item
 
-            created_paths: list[Path] = []
-            old_caps: list[str] = []
-            updated_items: list[dict[str, Any]] = []
-            try:
-                for wid in unique_ids:
-                    target_item = items_by_id.get(wid)
-                    if target_item is None:
-                        continue
-                    old_cap = str(target_item.get("captionedImage") or "")
-                    if old_cap:
-                        old_caps.append(old_cap)
-                    if not is_caption_active(norm):
-                        target_item["captionStyle"] = "none"
-                        target_item["captionText"] = ""
-                        target_item["captionConfig"] = None
-                    else:
-                        target_item["captionStyle"] = norm["style"]
-                        target_item["captionText"] = norm["text"]
-                        target_item["captionConfig"] = copy.deepcopy(norm)
-                    new_cap_path = self._render_caption_locked(target_item)
-                    if new_cap_path is not None:
-                        created_paths.append(new_cap_path)
-                    updated_items.append(copy.deepcopy(target_item))
-                if updated_items:
+            caption_display_text = norm["text"] or (
+                norm["subText"]
+                if norm["style"] == "meme_duet"
+                else (norm["extraLayers"][0]["text"] if norm["extraLayers"] else "")
+            )
+            for wid, (snap_img, dst_path, cap_url) in rendered_map.items():
+                target_item = items_by_id.get(wid)
+                if target_item is None or str(target_item.get("image") or "") != snap_img:
+                    if dst_path is not None:
+                        unused_paths.append(dst_path)
+                    continue
+                old_cap = str(target_item.get("captionedImage") or "")
+                if old_cap:
+                    old_caps.append(old_cap)
+                if not active:
+                    target_item["captionStyle"] = "none"
+                    target_item["captionText"] = ""
+                    target_item["captionConfig"] = None
+                    target_item["captionedImage"] = ""
+                else:
+                    target_item["captionStyle"] = norm["style"]
+                    target_item["captionText"] = caption_display_text
+                    target_item["captionConfig"] = copy.deepcopy(norm)
+                    target_item["captionedImage"] = cap_url
+                if dst_path is not None:
+                    committed_paths.append(dst_path)
+                updated_items.append(copy.deepcopy(target_item))
+
+            if updated_items:
+                try:
                     self._atomic_write_json(self._sessions_file, cand_sessions)
-                    self._sessions = cand_sessions
-                    self._safe_unlink_data_urls_locked(old_caps)
-            except Exception:
-                for cp in created_paths:
-                    try:
-                        cp.unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                raise
-            return updated_items
+                except Exception:
+                    for cp in created_paths:
+                        try:
+                            cp.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                    raise
+                self._sessions = cand_sessions
+                self._safe_unlink_data_urls_locked(old_caps)
+
+        for up in unused_paths:
+            try:
+                up.unlink(missing_ok=True)
+            except OSError:
+                pass
+        return updated_items
 
     def preview_work_caption(
         self,
@@ -1408,7 +1526,9 @@ class StudioStorage:
 
     def build_works_zip(self, work_ids: list[str]) -> bytes:
         safe_re = re.compile(r"[^\w\u4e00-\u9fff-]+")
-        unique_ids = list(dict.fromkeys(str(w) for w in work_ids))[:100]
+        unique_ids = list(dict.fromkeys(str(w) for w in work_ids))
+        if len(unique_ids) > 100:
+            raise ValueError("单次打包导出最多支持 100 张作品")
         entries: list[tuple[Path, str]] = []
 
         # Snapshot valid media paths under lock, then perform disk I/O & zip outside lock
@@ -1438,8 +1558,12 @@ class StudioStorage:
             raise ValueError("未找到可导出的有效作品")
 
         buf = io.BytesIO()
+        written_count = 0
         with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
             for path, arcname in entries:
                 if path.is_file():
                     zf.write(path, arcname=arcname)
+                    written_count += 1
+        if written_count == 0:
+            raise ValueError("导出过程中作品文件已被移除，未找到可导出的有效作品")
         return buf.getvalue()

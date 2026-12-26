@@ -28,8 +28,10 @@ class TestBackendAPI(unittest.TestCase):
         self.thread.start()
 
     def tearDown(self) -> None:
+        self.server.shutdown_workers(timeout=2.0)
         self.server.shutdown()
         self.server.server_close()
+        self.thread.join(timeout=2.0)
         self._tmp.cleanup()
 
     def _wait_job(self, job_id: str, timeout: float = 15.0) -> dict:
@@ -305,19 +307,20 @@ class TestBackendAPI(unittest.TestCase):
             instruction="test",
         )
         with (
-            mock.patch("app.backends._is_safe_public_url", return_value=True),
-            mock.patch("app.backends.requests.post", return_value=fake_resp) as m_post,
+            mock.patch("app.backends._resolve_safe_public_ips", return_value=["93.184.216.34"]),
+            mock.patch("app.backends._safe_http_request", return_value=fake_resp) as m_req,
         ):
             with self.assertRaises(RuntimeError):
                 cb.generate_image(dummy_task, self.data_dir / "tmp" / "out.png")
-            self.assertEqual(m_post.call_args.kwargs.get("allow_redirects"), False)
+            self.assertEqual(m_req.call_args.args[0], "POST")
+            self.assertEqual(m_req.call_args.kwargs.get("pinned_ip"), "93.184.216.34")
 
-        # H1: Private/metadata IP blocked BEFORE requests.post is ever called
+        # H1: Private/metadata IP blocked BEFORE _safe_http_request is ever called
         cb_ssrf = CloudRefBackend(
             {"cloud_api_base": "https://169.254.169.254/v1", "cloud_api_key": "sk-test-12345678", "cloud_model": "gpt-image-1"},
             tmp_dir=self.data_dir / "tmp",
         )
-        with mock.patch("app.backends.requests.post") as m_post_ssrf:
+        with mock.patch("app.backends._safe_http_request") as m_post_ssrf:
             with self.assertRaises(RuntimeError) as ctx_ssrf:
                 cb_ssrf.generate_image(dummy_task, self.data_dir / "tmp" / "out_ssrf.png")
             self.assertIn("安全校验", str(ctx_ssrf.exception))
@@ -329,8 +332,8 @@ class TestBackendAPI(unittest.TestCase):
         redir_to_loopback.status_code = 307
         redir_to_loopback.headers = {"Location": "http://127.0.0.1:8188/system_stats"}
         with (
-            mock.patch("app.backends._is_safe_public_url", side_effect=[True, False]) as m_safe,
-            mock.patch("app.backends.requests.get", return_value=redir_to_loopback),
+            mock.patch("app.backends._resolve_safe_public_ips", side_effect=[["93.184.216.34"], []]) as m_safe,
+            mock.patch("app.backends._safe_http_stream", return_value=redir_to_loopback),
         ):
             with self.assertRaises(RuntimeError) as ctx_latch:
                 cb._download_cloud_image("http://cdn.example.com/a.png", allow_loopback=False, cancel_event=None)
@@ -344,8 +347,8 @@ class TestBackendAPI(unittest.TestCase):
         redir_ext.headers = {"Location": "http://cdn.example.com/bounce"}
         with (
             mock.patch("app.backends._is_loopback_host", side_effect=[True, False, True]),
-            mock.patch("app.backends._is_safe_public_url", side_effect=[True, True, False]) as m_safe2,
-            mock.patch("app.backends.requests.get", side_effect=[redir_ext, redir_to_loopback]),
+            mock.patch("app.backends._resolve_safe_public_ips", side_effect=[["127.0.0.1"], ["93.184.216.34"], []]) as m_safe2,
+            mock.patch("app.backends._safe_http_stream", side_effect=[redir_ext, redir_to_loopback]),
         ):
             with self.assertRaises(RuntimeError):
                 cb._download_cloud_image("http://127.0.0.1:9000/start", allow_loopback=True, cancel_event=None)
@@ -357,8 +360,8 @@ class TestBackendAPI(unittest.TestCase):
         redir_downgrade.status_code = 302
         redir_downgrade.headers = {"Location": "http://cdn.example.com/plain.png"}
         with (
-            mock.patch("app.backends._is_safe_public_url", return_value=True),
-            mock.patch("app.backends.requests.get", return_value=redir_downgrade),
+            mock.patch("app.backends._resolve_safe_public_ips", return_value=["93.184.216.34"]),
+            mock.patch("app.backends._safe_http_stream", return_value=redir_downgrade),
         ):
             with self.assertRaises(RuntimeError) as ctx_dg:
                 cb._download_cloud_image("https://cdn.example.com/start.png", allow_loopback=False, cancel_event=None)
@@ -744,8 +747,8 @@ class TestBackendAPI(unittest.TestCase):
             raise requests.ConnectionError("socket closed on cancel")
 
         with (
-            mock.patch("app.backends._is_safe_public_url", return_value=True),
-            mock.patch("app.backends.requests.post", side_effect=_aborting_post),
+            mock.patch("app.backends._resolve_safe_public_ips", return_value=["93.184.216.34"]),
+            mock.patch("app.backends._safe_http_request", side_effect=_aborting_post),
         ):
             with self.assertRaises(InterruptedError):
                 cb_l17.generate_image(dummy_task_l17, self.data_dir / "tmp" / "l17.png", cancel_event=cancel_ev)
@@ -760,7 +763,7 @@ class TestBackendAPI(unittest.TestCase):
         release_post_ev = threading.Event()
         orig_requests_post = requests.post
 
-        def _blocking_cloud_post(url, *args, **kwargs):
+        def _blocking_cloud_post(method, url, *args, **kwargs):
             if str(url).startswith("https://api.example.com"):
                 in_post_ev.set()
                 release_post_ev.wait(timeout=3.0)
@@ -768,8 +771,8 @@ class TestBackendAPI(unittest.TestCase):
             return orig_requests_post(url, *args, **kwargs)
 
         with (
-            mock.patch("app.backends._is_safe_public_url", return_value=True),
-            mock.patch("app.backends.requests.post", side_effect=_blocking_cloud_post),
+            mock.patch("app.backends._resolve_safe_public_ips", return_value=["93.184.216.34"]),
+            mock.patch("app.backends._safe_http_request", side_effect=_blocking_cloud_post),
         ):
             g_cloud = orig_requests_post(
                 f"{self.base}/api/generate",
@@ -1075,6 +1078,264 @@ class TestBackendAPI(unittest.TestCase):
             )
             self.assertEqual(prev.status_code, 200)
             m_cc.assert_called_once()
+
+    def test_stage2_bc03_bc04_bc05_bc06_bc07_bc08_bc09_bc11_bc13_regressions(self) -> None:
+        import os
+        import socket
+        from unittest import mock
+        from app.backends import (
+            CloudRefBackend,
+            DemoBackend,
+            _PinnedIPAdapter,
+            _prepare_pinned_url_and_headers,
+            _release_comfyui_vram_if_running,
+        )
+        from app.server import NaiwaRequestHandler, NaiwaServer
+
+        # --- BC-09: Server queue size & HTTP/1.1 keep-alive ---
+        self.assertEqual(NaiwaServer.request_queue_size, 64)
+        self.assertEqual(NaiwaRequestHandler.protocol_version, "HTTP/1.1")
+        with requests.Session() as sess:
+            for _ in range(4):
+                r = sess.get(f"{self.base}/api/health", timeout=5)
+                self.assertEqual(r.status_code, 200)
+                self.assertTrue(r.json()["ok"])
+            r_head = sess.head(f"{self.base}/api/health", timeout=5)
+            self.assertEqual(r_head.status_code, 200)
+            self.assertEqual(r_head.content, b"")
+
+        # --- BC-03: DNS-rebinding TOCTOU resolves once and pins IP w/ preserved SNI/Host ---
+        pinned_url, orig_host, is_https, merged_hdrs = _prepare_pinned_url_and_headers(
+            "https://api.example.com:8443/v1/images/edits?foo=1",
+            "2001:db8::1",
+            {"Authorization": "Bearer x"},
+        )
+        self.assertEqual(pinned_url, "https://[2001:db8::1]:8443/v1/images/edits?foo=1")
+        self.assertEqual(orig_host, "api.example.com")
+        self.assertTrue(is_https)
+        self.assertEqual(merged_hdrs["Host"], "api.example.com:8443")
+        ad = _PinnedIPAdapter("api.example.com", is_https=True)
+        self.assertEqual(ad.poolmanager.connection_pool_kw.get("assert_hostname"), "api.example.com")
+        self.assertEqual(ad.poolmanager.connection_pool_kw.get("server_hostname"), "api.example.com")
+
+        getaddr_calls = 0
+
+        def _rebind_getaddr(host, port, type=0):
+            nonlocal getaddr_calls
+            getaddr_calls += 1
+            if getaddr_calls == 1:
+                return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", port))]
+
+        cb_pin = CloudRefBackend(
+            {"cloud_api_base": "https://rebind.example/v1", "cloud_api_key": "sk-test-12345678", "cloud_model": "gpt-image-1"},
+            tmp_dir=self.data_dir / "tmp",
+        )
+        mock_stream = mock.MagicMock()
+        mock_stream.__enter__.return_value = mock_stream
+        mock_stream.status_code = 200
+        mock_stream.headers = {}
+        mock_stream.iter_content.return_value = [b"pngbytes"]
+        with (
+            mock.patch("app.backends.socket.getaddrinfo", side_effect=_rebind_getaddr),
+            mock.patch("app.backends._safe_http_stream", return_value=mock_stream) as m_stream,
+        ):
+            data = cb_pin._download_cloud_image("https://rebind.example/out.png", allow_loopback=False, cancel_event=None)
+        self.assertEqual(data, b"pngbytes")
+        self.assertEqual(getaddr_calls, 1)
+        self.assertEqual(m_stream.call_args.kwargs["pinned_ip"], "93.184.216.34")
+
+        # --- BC-04: Reroll failure unlinks orphan out_path; post_caption failure surfaces warning ---
+        before_outputs = set(self.server.storage.outputs_dir.iterdir())
+        with mock.patch.object(self.server.storage, "replace_work_image", side_effect=OSError("disk full")):
+            r_reroll = requests.post(
+                f"{self.base}/api/generate",
+                json={"charIds": ["naiwa"], "rerollWorkId": "w_seed_101", "channel": "demo"},
+                timeout=5,
+            )
+            self.assertEqual(r_reroll.status_code, 202)
+            j_reroll = self._wait_job(r_reroll.json()["id"])
+            self.assertEqual(j_reroll["status"], "failed")
+        self.assertEqual(set(self.server.storage.outputs_dir.iterdir()), before_outputs)
+
+        with mock.patch.object(self.server.storage, "render_initial_caption_for_new_item", side_effect=RuntimeError("font crash")):
+            r_pc_fail = requests.post(
+                f"{self.base}/api/generate",
+                json={
+                    "charIds": ["naiwa"],
+                    "channel": "demo",
+                    "postCaption": {"captionStyle": "redbar", "captionText": "会失败"},
+                },
+                timeout=5,
+            )
+            self.assertEqual(r_pc_fail.status_code, 202)
+            j_pc_fail = self._wait_job(r_pc_fail.json()["id"])
+            self.assertEqual(j_pc_fail["status"], "completed")
+            self.assertTrue(j_pc_fail["warnings"])
+            self.assertIn("自动配字", j_pc_fail["stageText"])
+
+        # --- BC-05: postCaption preserves captionConfig.text == "" for meme_duet ---
+        captured_pc: list[dict] = []
+        orig_init_cap = self.server.storage.render_initial_caption_for_new_item
+
+        def _capture_pc(item, cfg):
+            captured_pc.append(dict(cfg))
+            return orig_init_cap(item, cfg)
+
+        with mock.patch.object(self.server.storage, "render_initial_caption_for_new_item", side_effect=_capture_pc):
+            r_duet = requests.post(
+                f"{self.base}/api/generate",
+                json={
+                    "charIds": ["naiwa"],
+                    "channel": "demo",
+                    "postCaption": {
+                        "captionStyle": "meme_duet",
+                        "captionText": "底部字",
+                        "captionConfig": {"style": "meme_duet", "text": "", "subText": "底部字"},
+                    },
+                },
+                timeout=5,
+            )
+            self.assertEqual(r_duet.status_code, 202)
+            j_duet = self._wait_job(r_duet.json()["id"])
+            self.assertEqual(j_duet["status"], "completed")
+        self.assertEqual(len(captured_pc), 1)
+        self.assertEqual(captured_pc[0]["text"], "")
+        self.assertEqual(captured_pc[0]["subText"], "底部字")
+
+        # --- BC-06: Missing source image preserves prior caption; >100 IDs rejected cleanly ---
+        g_ok = requests.post(f"{self.base}/api/generate", json={"charIds": ["naiwa"], "channel": "demo"}, timeout=5)
+        w_ok = self._wait_job(g_ok.json()["id"])["items"][0]
+        cap_ok = requests.post(
+            f"{self.base}/api/works/{w_ok['id']}/caption",
+            json={"captionStyle": "redbar", "captionText": "原配字"},
+            timeout=5,
+        ).json()
+        orig_img_p = self.server.storage.resolve_media_url(w_ok["image"])
+        old_cap_p = self.server.storage.resolve_media_url(cap_ok["captionedImage"])
+        assert orig_img_p is not None and old_cap_p is not None
+        orig_img_p.unlink()
+        r_miss_src = requests.post(
+            f"{self.base}/api/works/{w_ok['id']}/caption",
+            json={"captionStyle": "whitebar", "captionText": "新配字"},
+            timeout=5,
+        )
+        self.assertEqual(r_miss_src.status_code, 400)
+        self.assertTrue(old_cap_p.exists())
+        kept_item = self.server.storage.find_work(w_ok["id"])[2]
+        self.assertEqual(kept_item["captionStyle"], "redbar")
+        self.assertEqual(kept_item["captionedImage"], cap_ok["captionedImage"])
+
+        r_batch_miss = requests.post(
+            f"{self.base}/api/works/batch-caption",
+            json={"workIds": [w_ok["id"]], "captionStyle": "whitebar", "captionText": "跳过缺失"},
+            timeout=5,
+        )
+        self.assertEqual(r_batch_miss.status_code, 200)
+        self.assertEqual(r_batch_miss.json()["updated"], 0)
+        self.assertTrue(old_cap_p.exists())
+
+        too_many = [f"w_{i}" for i in range(101)]
+        self.assertEqual(
+            requests.post(f"{self.base}/api/works/batch-caption", json={"workIds": too_many, "captionStyle": "redbar", "captionText": "x"}, timeout=5).status_code,
+            400,
+        )
+        self.assertEqual(
+            requests.post(f"{self.base}/api/works/export-zip", json={"workIds": too_many}, timeout=5).status_code,
+            400,
+        )
+
+        # --- BC-07: batch_apply_work_caption renders outside _lock so /api/sessions stays responsive ---
+        entered_render = threading.Event()
+        release_render = threading.Event()
+        from app import storage as storage_mod
+
+        orig_render = storage_mod.render_captioned_image
+
+        def _paused_render(*args, **kwargs):
+            entered_render.set()
+            release_render.wait(timeout=4.0)
+            return orig_render(*args, **kwargs)
+
+        batch_err: list[Exception] = []
+
+        def _run_batch():
+            try:
+                self.server.storage.batch_apply_work_caption(["w_seed_101"], "redbar", "锁外渲染")
+            except Exception as exc:
+                batch_err.append(exc)
+
+        with mock.patch("app.storage.render_captioned_image", side_effect=_paused_render):
+            bt = threading.Thread(target=_run_batch, daemon=True)
+            bt.start()
+            self.assertTrue(entered_render.wait(timeout=3.0))
+            try:
+                r_sess = requests.get(f"{self.base}/api/sessions", timeout=2.0)
+                self.assertEqual(r_sess.status_code, 200)
+            finally:
+                release_render.set()
+                bt.join(timeout=5.0)
+        self.assertEqual(batch_err, [])
+
+        # --- BC-08: DELETE /api/custom-characters/<cid> returns 409 when wait_for_jobs_for_char returns False ---
+        prev_cc = requests.post(
+            f"{self.base}/api/custom-characters/preview",
+            json={"name": "熊", "trait": "圆耳朵", "baseCharId": "naiwa", "channel": "demo"},
+            timeout=5,
+        ).json()
+        cc_saved = requests.post(
+            f"{self.base}/api/custom-characters/save",
+            json={"name": prev_cc["name"], "trait": prev_cc["trait"], "baseCharId": prev_cc["baseCharId"], "previewUrl": prev_cc["previewUrl"]},
+            timeout=5,
+        ).json()
+        with mock.patch.object(self.server.jobs, "wait_for_jobs_for_char", return_value=False):
+            r_busy = requests.delete(f"{self.base}/api/custom-characters/{cc_saved['id']}", timeout=5)
+        self.assertEqual(r_busy.status_code, 409)
+        self.assertTrue((self.server.storage.custom_chars_dir / cc_saved["id"] / "sheet.png").is_file())
+        self.assertEqual(requests.delete(f"{self.base}/api/custom-characters/{cc_saved['id']}", timeout=5).status_code, 200)
+
+        # --- BC-11: _release_comfyui_vram_if_running anchors port match ---
+        captured_ps: list[str] = []
+
+        def _fake_subproc(cmd, **kwargs):
+            captured_ps.append(cmd[-1])
+            return mock.Mock(returncode=0)
+
+        with (
+            mock.patch("app.backends._probe_comfyui", side_effect=[True, False]),
+            mock.patch("app.backends.platform.system", return_value="Windows"),
+            mock.patch("app.backends.shutil.which", return_value="pwsh"),
+            mock.patch("app.backends.subprocess.run", side_effect=_fake_subproc),
+        ):
+            _release_comfyui_vram_if_running("http://127.0.0.1:8188")
+        self.assertTrue(captured_ps)
+        self.assertIn(r"(?:--port(?:\s+|=))8188(?:\s|$)", captured_ps[0])
+
+        # --- BC-13: Non-string captionText, /save validation, conflicting key flags, isolated get_session/find_work ---
+        self.assertEqual(
+            requests.post(f"{self.base}/api/works/w_seed_101/caption", json={"captionStyle": "redbar", "captionText": ["bad"]}, timeout=5).status_code,
+            400,
+        )
+        self.assertEqual(
+            requests.post(f"{self.base}/api/custom-characters/save", json={"name": "奶", "trait": "测试", "baseCharId": "naiwa", "previewUrl": "data/tmp/cc_prev_abc.png"}, timeout=5).status_code,
+            400,
+        )
+        self.assertEqual(
+            requests.post(f"{self.base}/api/custom-characters/save", json={"name": "奶蛙\n坏", "trait": "测试", "baseCharId": "naiwa", "previewUrl": "data/tmp/cc_prev_abc.png"}, timeout=5).status_code,
+            400,
+        )
+        self.assertEqual(
+            requests.put(f"{self.base}/api/settings", json={"clear_cloud_api_key": True, "cloud_api_key": "sk-new-key-9999"}, timeout=5).status_code,
+            400,
+        )
+        s_copy = self.server.storage.get_session("s_rainy")
+        assert s_copy is not None
+        s_copy["title"] = "MUTATED"
+        self.assertNotEqual(self.server.storage.get_session("s_rainy")["title"], "MUTATED")
+        w_copy = self.server.storage.find_work("w_seed_101")
+        assert w_copy is not None
+        w_copy[2]["label"] = "MUTATED"
+        self.assertNotEqual(self.server.storage.find_work("w_seed_101")[2]["label"], "MUTATED")
 
 
 if __name__ == "__main__":

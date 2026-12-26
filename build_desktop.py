@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -12,7 +14,14 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from app.setup_manager import find_qil_executable, find_sdcpp_executable
+from app.setup_manager import (
+    find_qil_executable,
+    find_sdcpp_executable,
+    is_safe_qil_path,
+    is_safe_sdcpp_path,
+    normalize_qil_path_input,
+    normalize_sdcpp_path_input,
+)
 from start import load_dotenv
 
 REPO_ROOT = Path(__file__).resolve().parent
@@ -21,12 +30,61 @@ ICON_OUT = REPO_ROOT / "assets" / "naiwa_studio.ico"
 MANIFEST_PATH = REPO_ROOT / "app" / "naiwa_desktop.manifest"
 DIST_APP_DIR = REPO_ROOT / "dist" / "NaiwaStudio"
 PORTABLE_ZIP = REPO_ROOT / "dist" / "NaiwaStudio-Windows-Portable.zip"
+_BUILD_ENV_KEYS = frozenset({"NAIWA_QIL_PATH", "NAIWA_SDCPP_PATH"})
+_REQUIRED_ICO_SIZES = frozenset({(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)})
+_SDCPP_DLL_PREFIXES = (
+    "sd",
+    "stable-diffusion",
+    "ggml",
+    "vulkan",
+    "cudart",
+    "cublas",
+    "curand",
+    "cusolver",
+    "cusparse",
+    "cufft",
+    "cudnn",
+    "nvrtc",
+    "hip",
+    "amdhip",
+    "rocblas",
+    "omp",
+    "libomp",
+    "vcomp",
+    "libgcc",
+    "libstdc++",
+    "libwinpthread",
+    "msvcp",
+    "vcruntime",
+    "concrt",
+    "libwebp",
+    "libsharpyuv",
+    "webm",
+)
+_RUNTIME_SHOWCASE_REF_RE = re.compile(r"assets/showcase/[A-Za-z0-9_.-]+")
+
+
+def _is_valid_existing_icon(src_png: Path, dst_ico: Path) -> bool:
+    if not dst_ico.is_file():
+        return False
+    try:
+        if dst_ico.stat().st_mtime < src_png.stat().st_mtime:
+            return False
+        with Image.open(dst_ico) as im:
+            if im.format != "ICO":
+                return False
+            sizes = set(im.info.get("sizes") or ())
+            return _REQUIRED_ICO_SIZES.issubset(sizes)
+    except OSError:
+        return False
 
 
 def ensure_app_icon(src_png: Path = ICON_SRC, dst_ico: Path = ICON_OUT) -> Path:
     """Build a crisp rounded-square multi-resolution Windows .ico from xiaonaiwa front portrait."""
     if not src_png.is_file():
         raise FileNotFoundError(f"找不到应用图标源文件：{src_png}")
+    if dst_ico.resolve() == ICON_OUT.resolve() and _is_valid_existing_icon(src_png, dst_ico):
+        return dst_ico
 
     with Image.open(src_png) as raw:
         sq = raw.convert("RGBA").resize((256, 256), Image.Resampling.LANCZOS)
@@ -51,101 +109,70 @@ def ensure_app_icon(src_png: Path = ICON_SRC, dst_ico: Path = ICON_OUT) -> Path:
 
 
 def _write_license_notices(bundled_qil: bool, bundled_sdcpp: bool) -> None:
-    """Copy repo GNU AGPL-3.0 LICENSE and write required MIT notices for bundled third-party engines."""
+    """Copy repo LICENSE and root THIRD_PARTY_LICENSES.txt as the single source of truth."""
+    DIST_APP_DIR.mkdir(parents=True, exist_ok=True)
     license_src = REPO_ROOT / "LICENSE"
     if license_src.is_file():
         shutil.copy2(license_src, DIST_APP_DIR / "LICENSE")
 
-    sections: list[str] = [
-        "Third-Party Components Bundled with Naiwa Studio Windows Portable Distribution\n"
-        "==============================================================================\n"
-    ]
-    idx = 1
-    sections.append(
-        f"\n{idx}. Phosphor Icons (vendored in app/web/vendor/phosphor/)\n"
-        "   Repository: https://github.com/phosphor-icons/web\n"
-        "   License: MIT License\n\n"
-        "   Copyright (c) 2020 Phosphor Icons\n\n"
-        "   Permission is hereby granted, free of charge, to any person obtaining a copy\n"
-        "   of this software and associated documentation files (the \"Software\"), to deal\n"
-        "   in the Software without restriction, including without limitation the rights\n"
-        "   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n"
-        "   copies of the Software, and to permit persons to whom the Software is\n"
-        "   furnished to do so, subject to the following conditions:\n\n"
-        "   The above copyright notice and this permission notice shall be included in all\n"
-        "   copies or substantial portions of the Software.\n\n"
-        "   THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n"
-        "   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n"
-        "   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\n"
-        "   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n"
-        "   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\n"
-        "   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\n"
-        "   SOFTWARE.\n"
-    )
-    idx += 1
+    root_notices = REPO_ROOT / "THIRD_PARTY_LICENSES.txt"
+    if not root_notices.is_file():
+        raise FileNotFoundError(f"找不到根目录第三方授权声明：{root_notices}")
+
+    base_text = root_notices.read_text(encoding="utf-8").rstrip()
+    bundled_items: list[str] = ["Phosphor Icons (app/web/vendor/phosphor/)"]
     if bundled_qil:
-        sections.append(
-            f"\n{idx}. qil.exe (from Mats2208/qwen-image-local)\n"
-            "   Repository: https://github.com/Mats2208/qwen-image-local\n"
-            "   License: MIT License\n\n"
-            "   Copyright (c) 2026 Mats2208\n\n"
-            "   Permission is hereby granted, free of charge, to any person obtaining a copy\n"
-            "   of this software and associated documentation files (the \"Software\"), to deal\n"
-            "   in the Software without restriction, including without limitation the rights\n"
-            "   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n"
-            "   copies of the Software, and to permit persons to whom the Software is\n"
-            "   furnished to do so, subject to the following conditions:\n\n"
-            "   The above copyright notice and this permission notice shall be included in all\n"
-            "   copies or substantial portions of the Software.\n\n"
-            "   THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n"
-            "   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n"
-            "   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\n"
-            "   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n"
-            "   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\n"
-            "   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\n"
-            "   SOFTWARE.\n"
-        )
-        idx += 1
-
+        bundled_items.append("qil.exe (qil/qil.exe, MIT — Mats2208/qwen-image-local)")
     if bundled_sdcpp:
-        sections.append(
-            f"\n{idx}. sd-cli.exe (from leejet/stable-diffusion.cpp & ggml)\n"
-            "   Repositories: https://github.com/leejet/stable-diffusion.cpp\n"
-            "                 https://github.com/ggml-org/ggml\n"
-            "   License: MIT License\n\n"
-            "   Copyright (c) 2023 leejet / ggml authors\n\n"
-            "   Permission is hereby granted, free of charge, to any person obtaining a copy\n"
-            "   of this software and associated documentation files (the \"Software\"), to deal\n"
-            "   in the Software without restriction, including without limitation the rights\n"
-            "   to use, copy, modify, merge, publish, distribute, sublicense, and/or sell\n"
-            "   copies of the Software, and to permit persons to whom the Software is\n"
-            "   furnished to do so, subject to the following conditions:\n\n"
-            "   The above copyright notice and this permission notice shall be included in all\n"
-            "   copies or substantial portions of the Software.\n\n"
-            "   THE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\n"
-            "   IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\n"
-            "   FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\n"
-            "   AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\n"
-            "   LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\n"
-            "   OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\n"
-            "   SOFTWARE.\n"
-        )
-        idx += 1
+        bundled_items.append("sd-cli.exe (sdcpp/sd-cli.exe, MIT — leejet/stable-diffusion.cpp & ggml)")
 
-    sections.append(
-        f"\n{idx}. Downloaded at user-initiated setup time (NOT bundled in this archive):\n"
-        "   - Qwen-Image-2.1 model weights: Alibaba Qwen Research License (non-commercial).\n"
-        "   - Optional ComfyUI runtime (used only by qil.exe): GNU General Public License v3.0 (GPL-3.0).\n"
+    footer_lines = [
+        "",
+        "",
+        "Optional Binaries Included in This Windows Portable Build",
+        "---------------------------------------------------------",
+        *[f"- {item}" for item in bundled_items],
+        "",
+    ]
+    if bundled_qil and "Mats2208/qwen-image-local" not in base_text:
+        footer_lines.extend(
+            [
+                "qil.exe License: MIT License (https://github.com/Mats2208/qwen-image-local)",
+                "Copyright (c) 2026 Mats2208",
+                "",
+            ]
+        )
+    if bundled_sdcpp and "leejet/stable-diffusion.cpp" not in base_text:
+        footer_lines.extend(
+            [
+                "sd-cli.exe License: MIT License (https://github.com/leejet/stable-diffusion.cpp, https://github.com/ggml-org/ggml)",
+                "Copyright (c) 2023 leejet / ggml authors",
+                "",
+            ]
+        )
+    (DIST_APP_DIR / "THIRD_PARTY_LICENSES.txt").write_text(
+        base_text + "\n".join(footer_lines),
+        encoding="utf-8",
     )
-    (DIST_APP_DIR / "THIRD_PARTY_LICENSES.txt").write_text("".join(sections), encoding="utf-8")
+
+
+def _is_allowed_sdcpp_dll(filename: str) -> bool:
+    low = filename.lower()
+    return low.endswith(".dll") and low.startswith(_SDCPP_DLL_PREFIXES)
 
 
 def _bundle_qil_if_available(explicit_qil: str | None = None, skip_bundle: bool = False) -> bool:
     """Optionally bundle MIT-licensed `qil.exe` (~5.2 MB) into `dist/NaiwaStudio/qil/qil.exe` for true 0-setup PCs."""
     if skip_bundle:
         return False
-    load_dotenv(REPO_ROOT / ".env")
-    qil_src = find_qil_executable(explicit_qil)
+    if explicit_qil is not None:
+        clean = normalize_qil_path_input(explicit_qil)
+        if not clean or not is_safe_qil_path(clean):
+            raise FileNotFoundError(f"显式指定的 qil.exe 无效或不存在：{explicit_qil}")
+        qil_src: Path | None = Path(clean).resolve()
+    else:
+        load_dotenv(REPO_ROOT / ".env", allowed_keys=_BUILD_ENV_KEYS)
+        qil_src = find_qil_executable(None)
     if not qil_src or not qil_src.is_file():
         print("Notice: No local qil.exe found to bundle; packaged EXE will rely on user-provided qil.exe or Cloud/Demo.", flush=True)
         return False
@@ -161,8 +188,14 @@ def _bundle_sdcpp_if_available(explicit_sdcpp: str | None = None, skip_bundle: b
     """Optionally bundle MIT-licensed `sd-cli.exe` (~33 MB Vulkan) into `dist/NaiwaStudio/sdcpp/`."""
     if skip_bundle:
         return False
-    load_dotenv(REPO_ROOT / ".env")
-    sdcpp_src = find_sdcpp_executable(explicit_sdcpp)
+    if explicit_sdcpp is not None:
+        clean = normalize_sdcpp_path_input(explicit_sdcpp)
+        if not clean or not is_safe_sdcpp_path(clean):
+            raise FileNotFoundError(f"显式指定的 sd-cli.exe 无效或不存在：{explicit_sdcpp}")
+        sdcpp_src: Path | None = Path(clean).resolve()
+    else:
+        load_dotenv(REPO_ROOT / ".env", allowed_keys=_BUILD_ENV_KEYS)
+        sdcpp_src = find_sdcpp_executable(None)
     if not sdcpp_src or not sdcpp_src.is_file():
         print("Notice: No local sd-cli.exe found to bundle; low-VRAM engine can be downloaded on demand inside Settings.", flush=True)
         return False
@@ -170,11 +203,59 @@ def _bundle_sdcpp_if_available(explicit_sdcpp: str | None = None, skip_bundle: b
     dst_dir = DIST_APP_DIR / "sdcpp"
     dst_dir.mkdir(parents=True, exist_ok=True)
     shutil.copy2(sdcpp_src, dst_dir / "sd-cli.exe")
-    for dll in sdcpp_src.parent.glob("*.dll"):
-        if dll.is_file():
+    skipped_dlls: list[str] = []
+    for dll in sorted(sdcpp_src.parent.glob("*.dll")):
+        if not dll.is_file():
+            continue
+        if _is_allowed_sdcpp_dll(dll.name):
             shutil.copy2(dll, dst_dir / dll.name)
+        else:
+            skipped_dlls.append(dll.name)
+    if skipped_dlls:
+        print(f"Notice: Skipped unrelated DLL(s) next to sd-cli.exe: {', '.join(skipped_dlls)}", flush=True)
     print(f"Bundled MIT sd-cli.exe ({round(sdcpp_src.stat().st_size / (1024 * 1024), 2)} MB) -> {dst_dir / 'sd-cli.exe'}", flush=True)
     return True
+
+
+def _stage_runtime_assets(repo_root: Path = REPO_ROOT, stage_dir: Path | None = None) -> Path:
+    """Stage only runtime-required assets (excluding README-only banners, badges, previews, and extra showcase PNGs)."""
+    assets_src = repo_root / "assets"
+    target = stage_dir if stage_dir is not None else (repo_root / "build" / "runtime_assets")
+    if target.exists():
+        shutil.rmtree(target)
+    target.mkdir(parents=True, exist_ok=True)
+
+    for subdir in ("characters", "styles"):
+        src_sub = assets_src / subdir
+        if src_sub.is_dir():
+            shutil.copytree(src_sub, target / subdir)
+
+    needed_showcase: set[str] = set()
+    for preset_name in ("variants.json", "styles.json"):
+        preset_path = repo_root / "presets" / preset_name
+        if not preset_path.is_file():
+            continue
+        data = json.loads(preset_path.read_text(encoding="utf-8"))
+        for key in ("variants", "styles"):
+            for item in data.get(key) or ():
+                if not isinstance(item, dict):
+                    continue
+                for field in ("sample_image", "sheet_path", "thumb_path", "board_path"):
+                    val = str(item.get(field) or "").replace("\\", "/").strip()
+                    if val.startswith("assets/showcase/"):
+                        needed_showcase.add(val)
+
+    storage_py = repo_root / "app" / "storage.py"
+    if storage_py.is_file():
+        needed_showcase.update(_RUNTIME_SHOWCASE_REF_RE.findall(storage_py.read_text(encoding="utf-8")))
+
+    showcase_dst = target / "showcase"
+    showcase_dst.mkdir(parents=True, exist_ok=True)
+    for rel in sorted(needed_showcase):
+        src_file = repo_root / rel
+        if src_file.is_file():
+            shutil.copy2(src_file, showcase_dst / src_file.name)
+    return target
 
 
 def build_exe(
@@ -184,6 +265,7 @@ def build_exe(
     no_bundle_sdcpp: bool = False,
 ) -> Path:
     ico = ensure_app_icon()
+    runtime_assets_dir = _stage_runtime_assets()
     sep = os.pathsep
 
     cmd = [
@@ -205,7 +287,7 @@ def build_exe(
         "--add-data",
         f"{REPO_ROOT / 'presets'}{sep}presets",
         "--add-data",
-        f"{REPO_ROOT / 'assets'}{sep}assets",
+        f"{runtime_assets_dir}{sep}assets",
         "--add-data",
         f"{REPO_ROOT / 'app' / 'web'}{sep}app/web",
         "--collect-all",
@@ -283,6 +365,7 @@ def build_exe(
 
 
 def create_portable_zip() -> Path:
+    PORTABLE_ZIP.parent.mkdir(parents=True, exist_ok=True)
     if PORTABLE_ZIP.exists():
         PORTABLE_ZIP.unlink()
     with zipfile.ZipFile(PORTABLE_ZIP, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:

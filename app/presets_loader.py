@@ -2,10 +2,45 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+VALID_ANATOMIES = frozenset({"biped", "quadruped", "armless"})
+
+
+def _is_pos_int(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+
+def _require_dict(val: Any, label: str) -> dict[str, Any]:
+    if not isinstance(val, dict):
+        raise ValueError(f"{label} 必须是 JSON 对象")
+    return val
+
+
+def _require_list(val: Any, label: str, allow_empty: bool = False) -> list[Any]:
+    if not isinstance(val, list):
+        raise ValueError(f"{label} 必须是数组")
+    if not allow_empty and not val:
+        raise ValueError(f"{label} 不能为空")
+    return val
+
+
+def _check_unique_ids(items: list[Any], label: str) -> set[str]:
+    seen: set[str] = set()
+    for item in items:
+        if not isinstance(item, dict):
+            raise ValueError(f"{label} 中的元素必须是对象")
+        raw_id = item.get("id")
+        if not isinstance(raw_id, str) or not raw_id.strip():
+            raise ValueError(f"{label} 存在空或非字符串 id")
+        if raw_id in seen:
+            raise ValueError(f"{label} 存在重复 id：{raw_id}")
+        seen.add(raw_id)
+    return seen
 
 
 @dataclass(frozen=True)
@@ -33,69 +68,69 @@ class PresetBundle:
     ) -> dict[str, Any]:
         for item in self.variants:
             if item["id"] == variant_id:
-                return item
+                return copy.deepcopy(item)
         if custom_chars:
             for item in custom_chars:
                 if item["id"] == variant_id:
-                    return item
+                    return copy.deepcopy(item)
         if strict:
             raise ValueError(f"未知的角色标识：{variant_id}")
         default_id = self.defaults.get("char_id")
         for item in self.variants:
             if item["id"] == default_id:
-                return item
-        return self.variants[0]
+                return copy.deepcopy(item)
+        return copy.deepcopy(self.variants[0])
 
     def get_style(self, style_id: str, strict: bool = False) -> dict[str, Any]:
         for item in self.styles:
             if item["id"] == style_id:
-                return item
+                return copy.deepcopy(item)
         if strict:
             raise ValueError(f"未知的风格标识：{style_id}")
         default_id = self.defaults.get("style_id")
         for item in self.styles:
             if item["id"] == default_id:
-                return item
-        return self.styles[0]
+                return copy.deepcopy(item)
+        return copy.deepcopy(self.styles[0])
 
     def get_ratio(self, ratio_id: str, strict: bool = False) -> dict[str, Any]:
         for item in self.aspect_ratios:
             if item["id"] == ratio_id:
-                return item
+                return copy.deepcopy(item)
         if strict:
             raise ValueError(f"不支持的构图比例：{ratio_id}")
         default_id = self.defaults.get("ratio", "3:4")
         for item in self.aspect_ratios:
             if item["id"] == default_id:
-                return item
-        return self.aspect_ratios[0]
+                return copy.deepcopy(item)
+        return copy.deepcopy(self.aspect_ratios[0])
 
     def get_quality(self, quality_id: str, strict: bool = False) -> dict[str, Any]:
         for item in self.quality_presets:
             if item["id"] == quality_id:
-                return item
+                return copy.deepcopy(item)
         if strict:
             raise ValueError(f"不支持的画质档位：{quality_id}")
         default_id = self.defaults.get("quality", "turbo")
         for item in self.quality_presets:
             if item["id"] == default_id:
-                return item
-        return self.quality_presets[0]
+                return copy.deepcopy(item)
+        return copy.deepcopy(self.quality_presets[0])
 
     def get_action(self, action_id: str, strict: bool = False) -> dict[str, Any]:
         for item in self.actions:
             if item["id"] == action_id:
-                return item
+                return copy.deepcopy(item)
         if strict:
             raise ValueError(f"未知的动作预设：{action_id}")
-        return self.actions[0]
+        return copy.deepcopy(self.actions[0])
 
     def get_scenes_for_style(self, style_id: str | None) -> list[dict[str, Any]]:
         """Return `free` plus scenes belonging exclusively to `style_id`."""
-        return [
+        return copy.deepcopy([
             sc for sc in self.scenes
             if sc.get("id") == "free" or (style_id and sc.get("style_id") == style_id)
-        ]
+        ])
 
     def resolve_path(self, rel_or_abs: str | Path) -> Path:
         p = Path(rel_or_abs)
@@ -105,7 +140,7 @@ class PresetBundle:
         return resolved
 
     def to_public_dict(self) -> dict[str, Any]:
-        return {
+        return copy.deepcopy({
             "variants": self.variants,
             "custom_template": self.custom_template,
             "style_categories": self.style_categories,
@@ -119,17 +154,17 @@ class PresetBundle:
             "caption_styles": self.caption_styles,
             "channels": self.channels,
             "defaults": self.defaults,
-        }
+        })
 
 
 def load_presets(repo_root: Path) -> PresetBundle:
     root = repo_root.resolve()
     presets_dir = root / "presets"
-    variants_raw = json.loads((presets_dir / "variants.json").read_text(encoding="utf-8"))
-    styles_raw = json.loads((presets_dir / "styles.json").read_text(encoding="utf-8"))
-    scenes_raw = json.loads((presets_dir / "scenes.json").read_text(encoding="utf-8"))
-    actions_raw = json.loads((presets_dir / "actions.json").read_text(encoding="utf-8"))
-    params_raw = json.loads((presets_dir / "params.json").read_text(encoding="utf-8"))
+    variants_raw = _require_dict(json.loads((presets_dir / "variants.json").read_text(encoding="utf-8")), "variants.json")
+    styles_raw = _require_dict(json.loads((presets_dir / "styles.json").read_text(encoding="utf-8")), "styles.json")
+    scenes_raw = _require_dict(json.loads((presets_dir / "scenes.json").read_text(encoding="utf-8")), "scenes.json")
+    actions_raw = _require_dict(json.loads((presets_dir / "actions.json").read_text(encoding="utf-8")), "actions.json")
+    params_raw = _require_dict(json.loads((presets_dir / "params.json").read_text(encoding="utf-8")), "params.json")
 
     for fname, raw in (
         ("variants.json", variants_raw),
@@ -141,35 +176,38 @@ def load_presets(repo_root: Path) -> PresetBundle:
         if raw.get("schema_version") != "2.0":
             raise ValueError(f"预设文件 {fname} 的 schema_version 必须为 2.0")
 
-    variants = list(variants_raw["variants"])
-    styles = list(styles_raw["styles"])
-    scenes = list(scenes_raw["scenes"])
-    actions = list(actions_raw["actions"])
-    ratios = list(params_raw["aspect_ratios"])
-    qualities = list(params_raw["quality_presets"])
-    defaults = dict(params_raw["defaults"])
+    variants = copy.deepcopy(_require_list(variants_raw.get("variants"), "variants.json.variants"))
+    custom_template = copy.deepcopy(_require_dict(variants_raw.get("custom_template"), "variants.json.custom_template"))
+    style_categories = copy.deepcopy(_require_list(styles_raw.get("categories"), "styles.json.categories"))
+    styles = copy.deepcopy(_require_list(styles_raw.get("styles"), "styles.json.styles"))
+    scenes = copy.deepcopy(_require_list(scenes_raw.get("scenes"), "scenes.json.scenes"))
+    action_categories = copy.deepcopy(_require_list(actions_raw.get("categories") or [], "actions.json.categories", allow_empty=True))
+    actions = copy.deepcopy(_require_list(actions_raw.get("actions"), "actions.json.actions"))
+    ratios = copy.deepcopy(_require_list(params_raw.get("aspect_ratios"), "params.json.aspect_ratios"))
+    raw_gen_counts = _require_list(params_raw.get("generation_counts"), "params.json.generation_counts")
+    for count in raw_gen_counts:
+        if not _is_pos_int(count):
+            raise ValueError(f"params.json.generation_counts 包含非法值：{count!r}")
+    gen_counts = [int(x) for x in raw_gen_counts]
+    qualities = copy.deepcopy(_require_list(params_raw.get("quality_presets"), "params.json.quality_presets"))
+    caption_styles = copy.deepcopy(_require_list(params_raw.get("caption_styles"), "params.json.caption_styles"))
+    channels = copy.deepcopy(_require_list(params_raw.get("channels"), "params.json.channels"))
+    defaults = copy.deepcopy(_require_dict(params_raw.get("defaults"), "params.json.defaults"))
 
-    if not variants or not styles or not actions or not ratios or not qualities:
-        raise ValueError("预设文件列表不能为空")
+    _check_unique_ids(variants, "variants.json.variants")
+    style_cat_ids = _check_unique_ids(style_categories, "styles.json.categories")
+    style_ids = _check_unique_ids(styles, "styles.json.styles")
+    scene_ids = _check_unique_ids(scenes, "scenes.json.scenes")
+    if action_categories:
+        _check_unique_ids(action_categories, "actions.json.categories")
+    _check_unique_ids(actions, "actions.json.actions")
+    _check_unique_ids(ratios, "params.json.aspect_ratios")
+    _check_unique_ids(qualities, "params.json.quality_presets")
+    _check_unique_ids(caption_styles, "params.json.caption_styles")
+    channel_ids = _check_unique_ids(channels, "params.json.channels")
 
-    bundle = PresetBundle(
-        repo_root=root,
-        variants=variants,
-        custom_template=dict(variants_raw["custom_template"]),
-        style_categories=list(styles_raw["categories"]),
-        styles=styles,
-        scenes=scenes,
-        action_categories=list(actions_raw.get("categories") or []),
-        actions=actions,
-        aspect_ratios=ratios,
-        generation_counts=[int(x) for x in params_raw["generation_counts"]],
-        quality_presets=qualities,
-        caption_styles=list(params_raw["caption_styles"]),
-        channels=list(params_raw["channels"]),
-        defaults=defaults,
-    )
     # Startup invariant verification (L21 cross-reference validation)
-    style_ids = {str(s["id"]) for s in styles}
+    valid_style_cats = style_cat_ids - {"all"}
     for st in styles:
         slots = st.get("slots")
         if not isinstance(slots, dict):
@@ -177,30 +215,74 @@ def load_presets(repo_root: Path) -> PresetBundle:
         for slot_key in ("lighting", "palette", "texture", "composition"):
             if not str(slots.get(slot_key) or "").strip():
                 raise ValueError(f"风格 {st.get('id')} 的 slots.{slot_key} 不能为空")
+        if valid_style_cats and st.get("category") not in valid_style_cats:
+            raise ValueError(f"风格 {st.get('id')} 的 category 无效：{st.get('category')}")
 
     if scenes[0].get("id") != "free":
         raise ValueError("scenes.json 第一项必须为 'free'")
-    scene_ids = {str(sc.get("id") or "") for sc in scenes}
     for sc in scenes[1:]:
+        if "char_id" in sc:
+            raise ValueError(f"场景 {sc.get('id')} 不得绑定 char_id")
         sc_style = sc.get("style_id")
         if not sc_style or sc_style not in style_ids:
             raise ValueError(f"场景 {sc.get('id')} 引用了无效的 style_id：{sc_style}")
+        sc_text = sc.get("text")
+        if not isinstance(sc_text, str) or not sc_text.strip():
+            raise ValueError(f"场景 {sc.get('id')} 的 text 不能为空")
 
     if actions[0].get("id") != "none":
         raise ValueError("actions.json 第一项必须为 'none'")
+    for ac in actions[1:]:
+        if "style_id" in ac:
+            raise ValueError(f"动作 {ac.get('id')} 不得绑定 style_id")
+        if "char_id" in ac:
+            raise ValueError(f"动作 {ac.get('id')} 不得绑定 char_id")
+        ac_text = ac.get("text")
+        if not isinstance(ac_text, str) or not ac_text.strip():
+            raise ValueError(f"动作 {ac.get('id')} 的 text 不能为空")
 
     for v in variants:
+        anatomy = v.get("anatomy")
+        if anatomy not in VALID_ANATOMIES:
+            raise ValueError(f"角色 {v.get('id')} 的 anatomy 无效：{anatomy}")
         def_style = v.get("default_style")
         if not def_style or def_style not in style_ids:
             raise ValueError(f"角色 {v.get('id')} 的 default_style 无效：{def_style}")
 
     for r in ratios:
-        if int(r.get("width") or 0) <= 0 or int(r.get("height") or 0) <= 0:
+        if not _is_pos_int(r.get("width")) or not _is_pos_int(r.get("height")):
             raise ValueError(f"构图比例 {r.get('id')} 的宽高必须为正整数")
+
+    bundle = PresetBundle(
+        repo_root=root,
+        variants=variants,
+        custom_template=custom_template,
+        style_categories=style_categories,
+        styles=styles,
+        scenes=scenes,
+        action_categories=action_categories,
+        actions=actions,
+        aspect_ratios=ratios,
+        generation_counts=gen_counts,
+        quality_presets=qualities,
+        caption_styles=caption_styles,
+        channels=channels,
+        defaults=defaults,
+    )
+
+    for req_key in ("char_id", "style_id", "ratio", "quality"):
+        if not isinstance(defaults.get(req_key), str) or not defaults[req_key].strip():
+            raise ValueError(f"默认配置 defaults.{req_key} 缺失或无效")
 
     def_scene = defaults.get("scene_id", "free")
     if def_scene not in scene_ids:
         raise ValueError(f"默认场景 defaults.scene_id 无效：{def_scene}")
+    if "gen_count" in defaults:
+        def_count = defaults["gen_count"]
+        if not _is_pos_int(def_count) or def_count not in gen_counts:
+            raise ValueError(f"默认张数 defaults.gen_count 无效：{def_count!r}")
+    if "channel" in defaults and defaults["channel"] not in channel_ids:
+        raise ValueError(f"默认通道 defaults.channel 无效：{defaults['channel']!r}")
 
     bundle.get_variant(defaults["char_id"], strict=True)
     bundle.get_style(defaults["style_id"], strict=True)

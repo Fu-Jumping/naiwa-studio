@@ -218,6 +218,8 @@
     pendingUploadReturnToStudio: false,
   };
 
+  const CAPTION_MAX_USER_SPANS = 24;
+  const CAPTION_MAX_PERSISTED_SPANS = 64;
   let lastMultiStageSig = "";
   let pollTimer = null;
   let pollSeq = 0;
@@ -236,6 +238,7 @@
   let postCapLoadingTimer = null;
   let postCapPreviewData = null;
   let postCapPendingDrop = false;
+  const postCapPendingDropMap = new Map();
   const customHsvState = {
     text: { h: 0, s: 0, v: 1 },
     accent: { h: 0, s: 0.83, v: 0.86 },
@@ -273,7 +276,7 @@
     return Array.from(String(str || "")).slice(startCp, endCp).join("");
   }
 
-  function normalizeClientSpans(rawSpans, textStr) {
+  function normalizeClientSpans(rawSpans, textStr, maxMerged = CAPTION_MAX_PERSISTED_SPANS) {
     const len = cpLen(textStr);
     if (!len || !Array.isArray(rawSpans) || !rawSpans.length) return [];
     const charScales = new Array(len).fill(1.0);
@@ -368,10 +371,20 @@
       if (fnt) entry.font = fnt;
       if (bld !== null) entry.bold = bld;
       merged.push(entry);
-      if (merged.length >= 24) break;
+      if (merged.length >= maxMerged) break;
       i = j;
     }
     return merged;
+  }
+
+  function applyClientSpanPatch(existingSpans, textStr, patchObj) {
+    const prevNorm = normalizeClientSpans(existingSpans, textStr, CAPTION_MAX_PERSISTED_SPANS);
+    const nextNorm = normalizeClientSpans([...prevNorm, patchObj], textStr, CAPTION_MAX_PERSISTED_SPANS);
+    if (nextNorm.length > CAPTION_MAX_USER_SPANS && nextNorm.length > prevNorm.length) {
+      showToast(`局部混排片段最多支持 ${CAPTION_MAX_USER_SPANS} 段，请先删除或合并部分片段`);
+      return { ok: false, spans: prevNorm };
+    }
+    return { ok: true, spans: nextNorm };
   }
 
   function trimSpansForPayload(rawText, rawSpans) {
@@ -822,9 +835,13 @@
       if (rawBlob.type !== "image/png") {
         const bmp = await createImageBitmap(rawBlob);
         const canvas = document.createElement("canvas");
-        canvas.width = bmp.width;
-        canvas.height = bmp.height;
-        canvas.getContext("2d").drawImage(bmp, 0, 0);
+        try {
+          canvas.width = bmp.width;
+          canvas.height = bmp.height;
+          canvas.getContext("2d").drawImage(bmp, 0, 0);
+        } finally {
+          bmp.close?.();
+        }
         pngBlob = await new Promise((resolve, reject) => {
           canvas.toBlob((b) => (b ? resolve(b) : reject(new Error("转换失败"))), "image/png");
         });
@@ -1125,9 +1142,17 @@
       return;
     }
     const cfg = item?.captionConfig && typeof item.captionConfig === "object" ? item.captionConfig : null;
-    const style = cfg?.style || item?.captionStyle || "none";
-    const text = String(cfg?.text !== undefined ? cfg.text : (item?.captionText || "")).trim();
-    const subText = String(cfg?.subText || "").trim();
+    let style = cfg?.style || item?.captionStyle || "none";
+    let text = String(cfg?.text !== undefined ? cfg.text : (item?.captionText || "")).trim();
+    let subText = String(cfg?.subText || "").trim();
+    if ((style === "none" || (!text && !(style === "meme_duet" && subText))) && Array.isArray(cfg?.extraLayers)) {
+      const firstExtra = cfg.extraLayers.find((l) => l && l.style && l.style !== "none" && String(l.text || "").trim());
+      if (firstExtra) {
+        style = firstExtra.style;
+        text = String(firstExtra.text || "").trim();
+        subText = "";
+      }
+    }
     if (style === "none" || (!text && !(style === "meme_duet" && subText))) {
       el.hidden = true;
       el.textContent = "";
@@ -2657,10 +2682,20 @@
         : w.runKind === "multi"
           ? `单次多张（共 ${w.batchCount} 张）`
           : "单图创作";
+    let capStyleLabel = "";
+    if (hasCap) {
+      const primarySt = normalizeCaptionStyleId(w.item.captionConfig?.style || w.item.captionStyle || "none");
+      if (primarySt !== "none") {
+        capStyleLabel = getCaptionStyleMeta(primarySt).label;
+      } else {
+        const firstExtra = (w.item.captionConfig?.extraLayers || []).find((l) => l && String(l.text || "").trim());
+        capStyleLabel = firstExtra ? getCaptionStyleMeta(normalizeCaptionStyleId(firstExtra.style)).label : "贴纸配字";
+      }
+    }
     const extraMeta = [
       w.item.seed ? `<span>随机种子：<strong>${escHtml(w.item.seed)}</strong></span>` : "",
       w.item.elapsedSec ? `<span>耗时：<strong>${escHtml(w.item.elapsedSec)} 秒</strong></span>` : "",
-      hasCap ? `<span>配字：<strong>${escHtml(getCaptionStyleMeta(w.item.captionStyle).label)}</strong></span>` : "",
+      hasCap ? `<span>配字：<strong>${escHtml(capStyleLabel)}</strong></span>` : "",
     ].join("");
     $("#work-detail-meta").innerHTML = `
       <span>角色：<strong>${escHtml(w.charName)}</strong></span>
@@ -2772,8 +2807,12 @@
 
       const resSess = await apiJson("/api/sessions");
       const userSwitchedAway = state.activeSessionId !== submittedSessionId;
+      const stillRunning = Boolean(
+        (state.activeJob && (state.activeJob.status === "queued" || state.activeJob.status === "running")) ||
+        pollTimer !== null
+      );
 
-      if (hasRunning && !isReplaceMode) {
+      if (stillRunning && !isReplaceMode) {
         // Real queue mode: keep tracking current active job and queue the new job ID!
         state.queuedJobIds.push(job.id);
         if (job.runId) queuedJobRunIds.set(job.id, job.runId);
@@ -2848,6 +2887,7 @@
     let needsInitialSync = Boolean(fromQueue);
 
     const poll = async () => {
+      pollTimer = null;
       if (mySeq !== pollSeq) return;
       pollAbort = new AbortController();
       try {
@@ -3225,6 +3265,7 @@
           d.text = promoted.text;
           d.subText = "";
           d.fontFamily = promoted.fontFamily;
+          d.fontBold = Boolean(promoted.fontBold);
           d.fontScale = promoted.fontScale;
           d.align = promoted.align;
           d.posX = promoted.posX;
@@ -3232,21 +3273,23 @@
           d.textColor = promoted.textColor;
           d.accentColor = promoted.accentColor;
           d.bgOpacity = promoted.bgOpacity;
-      d.strokeScale = promoted.strokeScale;
-      d.textDir = promoted.textDir;
-      d.tailDir = promoted.tailDir;
-      d.textSpans = promoted.textSpans || [];
-      d.subTextSpans = [];
-      state.postCapActiveLayerIndex = 0;
-      state.postCapSelection = null;
-      announceCaption("已删除文字 1");
-    } else {
-      const rmIdx = state.postCapActiveLayerIndex - 1;
-      d.extraLayers.splice(rmIdx, 1);
-      state.postCapActiveLayerIndex = Math.max(0, rmIdx);
-      state.postCapSelection = null;
-      announceCaption(`已删除文字 ${rmIdx + 2}`);
-    }
+          d.strokeScale = promoted.strokeScale;
+          d.textDir = promoted.textDir;
+          d.tailDir = promoted.tailDir;
+          d.textSpans = promoted.textSpans || [];
+          d.subTextSpans = [];
+          postCapPendingDropMap.clear();
+          state.postCapActiveLayerIndex = 0;
+          state.postCapSelection = null;
+          announceCaption("已删除文字 1");
+        } else {
+          const rmIdx = state.postCapActiveLayerIndex - 1;
+          d.extraLayers.splice(rmIdx, 1);
+          postCapPendingDropMap.clear();
+          state.postCapActiveLayerIndex = Math.max(0, rmIdx);
+          state.postCapSelection = null;
+          announceCaption(`已删除文字 ${rmIdx + 2}`);
+        }
         syncPostCaptionModal(true, 0);
       });
       bar.appendChild(delBtn);
@@ -3271,7 +3314,13 @@
     const hexInput = $(`#${channel}-color-hex-input`);
     const hexSwatch = $(`#${channel}-color-hex-swatch`);
     const pureHueHex = hsvToHex(hsv.h, 1, 1);
-    if (pad) pad.style.backgroundColor = pureHueHex;
+    if (pad) {
+      pad.style.backgroundColor = pureHueHex;
+      pad.setAttribute(
+        "aria-valuetext",
+        `${cleanHex}，色相 ${Math.round(hsv.h)}°，饱和度 ${Math.round(hsv.s * 100)}%，明度 ${Math.round(hsv.v * 100)}%`
+      );
+    }
     if (thumb) {
       thumb.style.left = `${(hsv.s * 100).toFixed(2)}%`;
       thumb.style.top = `${((1 - hsv.v) * 100).toFixed(2)}%`;
@@ -3364,10 +3413,10 @@
     const baseArr = selInfo.isSub ? [...(draft.subTextSpans || [])] : [...(layer.textSpans || [])];
     const cleanCol = colorHexOrEmpty ? String(colorHexOrEmpty).trim().toUpperCase() : "";
     // Omit scale/font/bold keys so existing per-char attributes are preserved independently!
-    baseArr.push({ start: selInfo.start, end: selInfo.end, color: cleanCol });
-    const norm = normalizeClientSpans(baseArr, targetText);
-    if (selInfo.isSub) draft.subTextSpans = norm;
-    else layer.textSpans = norm;
+    const patched = applyClientSpanPatch(baseArr, targetText, { start: selInfo.start, end: selInfo.end, color: cleanCol });
+    if (!patched.ok) return false;
+    if (selInfo.isSub) draft.subTextSpans = patched.spans;
+    else layer.textSpans = patched.spans;
     state.postCapShowOrig = false;
     if (refreshModal) {
       syncPostCaptionModal(true, delayMs);
@@ -3387,10 +3436,10 @@
     const baseArr = selInfo.isSub ? [...(draft.subTextSpans || [])] : [...(layer.textSpans || [])];
     const patchFont = fontId === layer.fontFamily ? "" : fontId;
     // Omit scale/color/bold keys so existing per-char attributes are preserved independently!
-    baseArr.push({ start: selInfo.start, end: selInfo.end, font: patchFont });
-    const norm = normalizeClientSpans(baseArr, targetText);
-    if (selInfo.isSub) draft.subTextSpans = norm;
-    else layer.textSpans = norm;
+    const patched = applyClientSpanPatch(baseArr, targetText, { start: selInfo.start, end: selInfo.end, font: patchFont });
+    if (!patched.ok) return false;
+    if (selInfo.isSub) draft.subTextSpans = patched.spans;
+    else layer.textSpans = patched.spans;
     state.postCapShowOrig = false;
     syncPostCaptionModal(true, 0);
     return true;
@@ -3406,10 +3455,10 @@
     const nextBold = !selInfo.allBold;
     const patchBold = nextBold === Boolean(layer.fontBold) ? null : nextBold;
     // Omit scale/color/font keys so existing per-char attributes are preserved independently!
-    baseArr.push({ start: selInfo.start, end: selInfo.end, bold: patchBold });
-    const norm = normalizeClientSpans(baseArr, targetText);
-    if (selInfo.isSub) draft.subTextSpans = norm;
-    else layer.textSpans = norm;
+    const patched = applyClientSpanPatch(baseArr, targetText, { start: selInfo.start, end: selInfo.end, bold: patchBold });
+    if (!patched.ok) return false;
+    if (selInfo.isSub) draft.subTextSpans = patched.spans;
+    else layer.textSpans = patched.spans;
     state.postCapShowOrig = false;
     syncPostCaptionModal(true, 0);
     return true;
@@ -3858,6 +3907,10 @@
       btn.style.height = `${Math.max(4, box.h * 100).toFixed(3)}%`;
       const layerLabel = `文字 ${box.layerIndex + 1}`;
       btn.setAttribute("aria-label", `${layerLabel}，方向键微调位置或拖拽移动`);
+      const pendingDrop = postCapPendingDrop ? postCapPendingDropMap.get(box.layerIndex) : null;
+      if (pendingDrop && (pendingDrop.dx !== 0 || pendingDrop.dy !== 0)) {
+        btn.style.transform = `translate3d(${pendingDrop.dx.toFixed(1)}px, ${pendingDrop.dy.toFixed(1)}px, 0)`;
+      }
 
       let dragState = null;
 
@@ -3874,17 +3927,28 @@
           layer.posY = ds.nextPosY;
           state.postCapActiveLayerIndex = box.layerIndex;
           state.postCapSelection = null;
-          // Keep sprite parked at dropped position until fresh composite dataUrl swaps in!
-          postCapPendingDrop = Boolean(ds.usingSprites);
-          if (!ds.usingSprites) {
+          // Keep both sprite and rebuilt hitbox parked at dropped position until fresh composite dataUrl swaps in!
+          if (ds.usingSprites) {
+            postCapPendingDrop = true;
+            postCapPendingDropMap.set(box.layerIndex, { dx: ds.dx, dy: ds.dy });
+          } else {
+            postCapPendingDropMap.delete(box.layerIndex);
             btn.style.transform = "";
           }
           announceCaption(`已移动${layerLabel}到横向 ${Math.round(layer.posX * 100)}%、纵向 ${Math.round(layer.posY * 100)}%`);
           syncPostCaptionModal(true, 0);
         } else {
-          btn.style.transform = "";
-          if (ds.usingSprites && !postCapPendingDrop) {
-            hideCaptionSpritesToComposite();
+          const prevTf = (ds.baseDx !== 0 || ds.baseDy !== 0)
+            ? `translate3d(${ds.baseDx.toFixed(1)}px, ${ds.baseDy.toFixed(1)}px, 0)`
+            : "";
+          btn.style.transform = prevTf;
+          if (ds.usingSprites) {
+            if (postCapPendingDrop) {
+              const sp = getSpriteEl();
+              if (sp) sp.style.transform = prevTf;
+            } else {
+              hideCaptionSpritesToComposite();
+            }
           }
           if (commit && !ds.moved && state.postCapActiveLayerIndex !== box.layerIndex) {
             state.postCapActiveLayerIndex = box.layerIndex;
@@ -3918,6 +3982,9 @@
         const maxLeft = Math.max(minLeft, (1 - mx - box.w) * imgW);
         const minTop = my * imgH;
         const maxTop = Math.max(minTop, (1 - my - box.h) * imgH);
+        const curPending = postCapPendingDrop ? postCapPendingDropMap.get(box.layerIndex) : null;
+        const baseDx = curPending ? curPending.dx : 0;
+        const baseDy = curPending ? curPending.dy : 0;
         dragState = {
           pointerId: e.pointerId,
           startX: e.clientX,
@@ -3928,13 +3995,15 @@
           nextPosY: layer.posY,
           boxLeft0: box.x * imgW,
           boxTop0: box.y * imgH,
+          baseDx,
+          baseDy,
           minLeft,
           maxLeft,
           minTop,
           maxTop,
           usingSprites,
-          dx: 0,
-          dy: 0,
+          dx: baseDx,
+          dy: baseDy,
           moved: false,
           committed: false,
         };
@@ -3946,8 +4015,10 @@
         if (!dragState || e.pointerId !== dragState.pointerId) return;
         const rawDx = e.clientX - dragState.startX;
         const rawDy = e.clientY - dragState.startY;
-        const clampedDx = Math.max(dragState.minLeft - dragState.boxLeft0, Math.min(dragState.maxLeft - dragState.boxLeft0, rawDx));
-        const clampedDy = Math.max(dragState.minTop - dragState.boxTop0, Math.min(dragState.maxTop - dragState.boxTop0, rawDy));
+        const totalDx = dragState.baseDx + rawDx;
+        const totalDy = dragState.baseDy + rawDy;
+        const clampedDx = Math.max(dragState.minLeft - dragState.boxLeft0, Math.min(dragState.maxLeft - dragState.boxLeft0, totalDx));
+        const clampedDy = Math.max(dragState.minTop - dragState.boxTop0, Math.min(dragState.maxTop - dragState.boxTop0, totalDy));
         dragState.dx = clampedDx;
         dragState.dy = clampedDy;
         if (Math.hypot(rawDx, rawDy) >= 3) dragState.moved = true;
@@ -4008,6 +4079,7 @@
     if (state.postCapShowOrig || !isCaptionDraftActive(draft)) {
       postCapPreviewData = null;
       postCapPendingDrop = false;
+      postCapPendingDropMap.clear();
       if (spriteWrap) { spriteWrap.hidden = true; spriteWrap.textContent = ""; }
       if (imgEl && imgEl.getAttribute("src") !== origUrl) imgEl.src = origUrl;
       if (ovEl) { ovEl.hidden = true; ovEl.textContent = ""; }
@@ -4057,6 +4129,7 @@
             spriteUrlsReady: allSpritesReady,
           };
           postCapPendingDrop = false;
+          postCapPendingDropMap.clear();
           imgEl.src = decodedMain;
           if (spriteWrap) {
             spriteWrap.hidden = true;
@@ -4071,6 +4144,7 @@
         if (err?.name === "AbortError" || mySeq !== postCapPreviewSeq) return;
         postCapPreviewData = null;
         postCapPendingDrop = false;
+        postCapPendingDropMap.clear();
         if (spriteWrap) { spriteWrap.hidden = true; spriteWrap.textContent = ""; }
         if (imgEl) imgEl.src = origUrl;
         state.postCapPreviewBoxes = [];
@@ -4109,6 +4183,7 @@
     state.postCapSelection = null;
     postCapPreviewData = null;
     postCapPendingDrop = false;
+    postCapPendingDropMap.clear();
     ["#text-color-custom-panel", "#accent-color-custom-panel"].forEach((s) => { const p = $(s); if (p) p.hidden = true; });
     ["#text-color-custom-toggle", "#accent-color-custom-toggle"].forEach((s) => { const b = $(s); if (b) b.setAttribute("aria-expanded", "false"); });
     const spWrap = $("#post-caption-sprites");
@@ -4159,7 +4234,9 @@
 
     $$("[data-post-cap]").forEach((b) => {
       const sid = b.dataset.postCap;
-      b.classList.toggle("active", sid === layer.style);
+      const active = sid === layer.style;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-pressed", String(active));
       b.disabled = !isPrimary && !isOverlayCaptionStyle(sid);
     });
 
@@ -4265,7 +4342,7 @@
       const strokeInput = $("#post-caption-stroke");
       const strokePct = Math.round((Number.isFinite(Number(layer.strokeScale)) ? Number(layer.strokeScale) : (meta.defaultStrokeScale ?? 0)) * 100);
       if (strokeInput) {
-        strokeInput.value = String(Math.max(0, Math.min(200, strokePct)));
+        strokeInput.value = String(Math.max(0, Math.min(250, strokePct)));
         syncRangeTrackVars(strokeInput);
       }
       const strokeVal = $("#post-caption-stroke-val");
@@ -4485,7 +4562,12 @@
       document.documentElement.classList.toggle("is-desktop-app", !!api);
       if (!api) return;
       const dirPill = $("#setting-data-dir-pill");
-      if (dirPill) dirPill.title = "点击在资源管理器中打开本地数据目录";
+      if (dirPill) {
+        dirPill.title = "点击在资源管理器中打开本地数据目录";
+        dirPill.setAttribute("role", "button");
+        dirPill.tabIndex = 0;
+        dirPill.setAttribute("aria-label", "在资源管理器中打开本地数据目录");
+      }
       const browseBtn = $("#browse-qil-btn");
       if (browseBtn) browseBtn.hidden = typeof api.pick_qil_file !== "function";
       const browseSdBtn = $("#browse-sdcpp-btn");
@@ -4579,9 +4661,17 @@
         updateMaxBtnIcon(Boolean(res?.maximized));
       } catch (_) {}
     });
-    $("#setting-data-dir-pill")?.addEventListener("click", () => {
+    const openDataDirPill = $("#setting-data-dir-pill");
+    openDataDirPill?.addEventListener("click", () => {
       const api = getDesktopApi();
       if (api) api.open_data_folder();
+    });
+    openDataDirPill?.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter" && e.key !== " ") return;
+      const api = getDesktopApi();
+      if (!api) return;
+      e.preventDefault();
+      api.open_data_folder();
     });
 
     $("#dismiss-conflict-banner-btn").addEventListener("click", () => {
@@ -4890,6 +4980,7 @@
       state.postCapSelection = null;
       postCapPreviewData = null;
       postCapPendingDrop = false;
+      postCapPendingDropMap.clear();
       const spWrap = $("#post-caption-sprites");
       if (spWrap) { spWrap.hidden = true; spWrap.textContent = ""; }
     });
@@ -4944,6 +5035,7 @@
       btn.addEventListener("click", () => {
         const layer = getActiveCaptionLayer();
         if (!layer) return;
+        const prevStyle = layer.style;
         const nextStyle = btn.dataset.postCap;
         if (state.postCapActiveLayerIndex > 0 && !isOverlayCaptionStyle(nextStyle)) return;
         layer.style = nextStyle;
@@ -4953,8 +5045,12 @@
           layer.posY = meta.defaultPos[1];
           layer.align = meta.defaultAlign;
         }
-        layer.strokeScale = meta.defaultStrokeScale ?? 0.0;
+        if (nextStyle !== prevStyle) {
+          layer.bgOpacity = meta.defaultBgOpacity ?? 0.95;
+          layer.strokeScale = meta.defaultStrokeScale ?? 0.0;
+        }
         if (!isOverlayCaptionStyle(nextStyle)) layer.textDir = "horizontal";
+        postCapPendingDropMap.clear();
         state.postCapShowOrig = false;
         syncPostCaptionModal(true, 0);
       });
@@ -5095,10 +5191,10 @@
         const relScale = Math.max(0.4, Math.min(2.5, (pct / 100) / Math.max(0.5, Number(layer.fontScale) || 1)));
         const targetText = selInfo.isSub ? draft.subText : layer.text;
         const baseArr = selInfo.isSub ? [...(draft.subTextSpans || [])] : [...(layer.textSpans || [])];
-        baseArr.push({ start: selInfo.start, end: selInfo.end, scale: relScale });
-        const norm = normalizeClientSpans(baseArr, targetText);
-        if (selInfo.isSub) draft.subTextSpans = norm;
-        else layer.textSpans = norm;
+        const patched = applyClientSpanPatch(baseArr, targetText, { start: selInfo.start, end: selInfo.end, scale: relScale });
+        if (!patched.ok) return;
+        if (selInfo.isSub) draft.subTextSpans = patched.spans;
+        else layer.textSpans = patched.spans;
         renderCaptionSpanChips();
       } else {
         layer.fontScale = Math.max(0.5, Math.min(2.0, pct / 100));
@@ -5134,7 +5230,7 @@
     $("#post-caption-stroke")?.addEventListener("input", (e) => {
       const layer = getActiveCaptionLayer();
       if (!layer) return;
-      layer.strokeScale = Math.max(0, Math.min(2.0, Number(e.target.value) / 100));
+      layer.strokeScale = Math.max(0, Math.min(2.5, Number(e.target.value) / 100));
       syncRangeTrackVars(e.target);
       const valEl = $("#post-caption-stroke-val");
       if (valEl) valEl.textContent = `${Math.round(layer.strokeScale * 100)}%`;
@@ -5171,20 +5267,23 @@
         });
       }
 
-      const applyCustomHex = (hex, delayMs = 90) => {
+      const applyCustomHex = (hex, delayMs = 90, { preserveHsv = false } = {}) => {
         const layer = getActiveCaptionLayer();
         if (!layer) return;
         const up = String(hex).toUpperCase();
         const selInfo = channel === "text" ? getActiveSelectionScaleInfo() : null;
         if (selInfo) {
-          applySpanColorToSelection(up, { refreshModal: false, delayMs });
+          const ok = applySpanColorToSelection(up, { refreshModal: false, delayMs });
+          if (!ok) return;
         } else {
           if (channel === "text") layer.textColor = up;
           else layer.accentColor = up;
           state.postCapShowOrig = false;
           scheduleCaptionPreview(delayMs);
         }
-        customHsvState[channel] = hexToHsv(up);
+        if (!preserveHsv) {
+          customHsvState[channel] = hexToHsv(up);
+        }
         const swatch = $(`#${channel}-color-custom-swatch`);
         const hexLbl = $(`#${channel}-color-custom-hex`);
         const chip = $(`#${channel}-color-preview-chip`);
@@ -5235,7 +5334,7 @@
           customHsvState[channel].s = s;
           customHsvState[channel].v = v;
           const hex = hsvToHex(customHsvState[channel].h, s, v);
-          applyCustomHex(hex, 80);
+          applyCustomHex(hex, 80, { preserveHsv: true });
         };
         pad.addEventListener("pointerdown", (e) => {
           if (e.button !== 0) return;
@@ -5257,6 +5356,7 @@
         };
         pad.addEventListener("pointerup", stopSv);
         pad.addEventListener("pointercancel", stopSv);
+        pad.addEventListener("lostpointercapture", stopSv);
         pad.addEventListener("keydown", (e) => {
           const step = e.shiftKey ? 0.01 : 0.04;
           const hsv = customHsvState[channel];
@@ -5268,7 +5368,7 @@
           if (changed) {
             e.preventDefault();
             e.stopPropagation();
-            applyCustomHex(hsvToHex(hsv.h, hsv.s, hsv.v), 80);
+            applyCustomHex(hsvToHex(hsv.h, hsv.s, hsv.v), 80, { preserveHsv: true });
           }
         });
       }
@@ -5279,7 +5379,7 @@
         const hVal = Math.max(0, Math.min(360, Number(e.target.value) || 0));
         customHsvState[channel].h = hVal;
         const hex = hsvToHex(hVal, customHsvState[channel].s, customHsvState[channel].v);
-        applyCustomHex(hex, 80);
+        applyCustomHex(hex, 80, { preserveHsv: true });
       });
 
       hexInput?.addEventListener("input", (e) => {

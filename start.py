@@ -4,52 +4,89 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 import threading
 import webbrowser
 from pathlib import Path
+from typing import AbstractSet
 
 from app.runtime_paths import get_app_dir, get_default_data_dir, get_dotenv_candidates, get_resource_root
 from app.server import create_server
+
+_EXPORT_PREFIX_RE = re.compile(r"^export[ \t]+(.+)$")
+_UNQUOTED_INLINE_COMMENT_RE = re.compile(r"[ \t]+#")
+
+
+def _parse_double_quoted_value(raw_inside: str) -> str:
+    out: list[str] = []
+    i = 0
+    n = len(raw_inside)
+    while i < n:
+        ch = raw_inside[i]
+        if ch == "\\" and i + 1 < n and raw_inside[i + 1] in ('"', "\\"):
+            out.append(raw_inside[i + 1])
+            i += 2
+            continue
+        if ch == '"':
+            break
+        out.append(ch)
+        i += 1
+    return "".join(out)
 
 
 def _strip_unquoted_comment(raw: str) -> str:
     val = raw.strip()
     if not val:
         return ""
-    if val[0] in ('"', "'"):
-        quote = val[0]
-        end = val.find(quote, 1)
+    if val[0] == '"':
+        return _parse_double_quoted_value(val[1:])
+    if val[0] == "'":
+        end = val.find("'", 1)
         if end != -1:
             return val[1:end]
         return val[1:]
-    # Strip unquoted inline comment (` # ...`)
-    idx = val.find(" #")
-    if idx != -1:
-        val = val[:idx].rstrip()
+    # Strip unquoted inline comment (` # ...` or `\t# ...`)
+    m = _UNQUOTED_INLINE_COMMENT_RE.search(val)
+    if m is not None:
+        val = val[: m.start()].rstrip()
     return val
 
 
-def load_dotenv(dotenv_path: Path) -> None:
-    """Parse `.env` cleanly (UTF-8 BOM / GB18030 safe) without overwriting `os.environ` or injecting empty values."""
-    if not dotenv_path.is_file():
-        return
-    text: str | None = None
-    for enc in ("utf-8-sig", "gb18030"):
-        try:
-            text = dotenv_path.read_text(encoding=enc)
-            break
-        except (OSError, UnicodeDecodeError):
-            continue
-    if text is None:
-        return
+def _read_dotenv_text(dotenv_path: Path) -> str | None:
+    try:
+        raw = dotenv_path.read_bytes()
+    except OSError as exc:
+        print(f"[警告] 无法读取环境变量文件 {dotenv_path.name}：{type(exc).__name__}", file=sys.stderr, flush=True)
+        return None
 
+    encodings: tuple[str, ...]
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        encodings = ("utf-16",)
+    elif raw.startswith(b"\xef\xbb\xbf"):
+        encodings = ("utf-8-sig",)
+    else:
+        encodings = ("utf-8-sig", "gb18030")
+
+    for enc in encodings:
+        try:
+            return raw.decode(enc)
+        except UnicodeDecodeError:
+            continue
+    print(f"[警告] 无法按 UTF-8 / UTF-16 / GB18030 解码环境变量文件 {dotenv_path.name}，已跳过。", file=sys.stderr, flush=True)
+    return None
+
+
+def parse_dotenv_text(text: str) -> dict[str, str]:
+    """Parse `.env` text cleanly without modifying `os.environ`."""
+    parsed: dict[str, str] = {}
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
             continue
-        if line.startswith("export "):
-            line = line[len("export "):].strip()
+        exp_match = _EXPORT_PREFIX_RE.match(line)
+        if exp_match is not None:
+            line = exp_match.group(1).strip()
         if "=" not in line:
             continue
         key, raw_value = line.split("=", 1)
@@ -60,8 +97,40 @@ def load_dotenv(dotenv_path: Path) -> None:
         if not value:
             # Skip empty template placeholders (e.g., `NAIWA_CLOUD_API_BASE=`) so defaults remain intact
             continue
+        parsed[key] = value
+    return parsed
+
+
+def load_dotenv(dotenv_path: Path, allowed_keys: AbstractSet[str] | None = None) -> None:
+    """Parse `.env` safely (UTF-8/BOM/UTF-16/GB18030) without overwriting non-empty `os.environ`."""
+    if not dotenv_path.is_file():
+        return
+    text = _read_dotenv_text(dotenv_path)
+    if text is None:
+        return
+    for key, value in parse_dotenv_text(text).items():
+        if allowed_keys is not None and key not in allowed_keys:
+            continue
         if key not in os.environ or not os.environ[key].strip():
             os.environ[key] = value
+
+
+def resolve_port(cli_port: int | None, default_port: int | None) -> int | None:
+    """Resolve listening port from explicit CLI flag, then `NAIWA_PORT`, then default."""
+    if cli_port is not None:
+        if cli_port < 0 or cli_port > 65535:
+            raise ValueError("端口号必须在 0 到 65535 之间。")
+        return cli_port
+    raw_env = os.environ.get("NAIWA_PORT", "").strip()
+    if not raw_env:
+        return default_port
+    try:
+        port = int(raw_env)
+    except ValueError as exc:
+        raise ValueError(f"环境变量 NAIWA_PORT 不是有效数字：{raw_env}") from exc
+    if port < 0 or port > 65535:
+        raise ValueError(f"环境变量 NAIWA_PORT 必须在 0 到 65535 之间：{port}")
+    return port
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -69,8 +138,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--port",
         type=int,
-        default=8765,
-        help="监听端口（默认 8765；传 0 由系统自动分配空闲端口）",
+        default=None,
+        help="监听端口（未传时读取 NAIWA_PORT，否则默认 8765；传 0 由系统自动分配空闲端口）",
     )
     parser.add_argument(
         "--no-browser",
@@ -82,7 +151,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
-    if args.port < 0 or args.port > 65535:
+    if args.port is not None and (args.port < 0 or args.port > 65535):
         print("端口号必须在 0 到 65535 之间。", file=sys.stderr, flush=True)
         return 2
 
@@ -95,10 +164,17 @@ def main(argv: list[str] | None = None) -> int:
             load_dotenv(env_path)
 
     try:
-        server = create_server(host="127.0.0.1", port=args.port, repo_root=repo_root, data_dir=data_dir)
+        requested_port = resolve_port(args.port, default_port=8765)
+    except ValueError as exc:
+        print(str(exc), file=sys.stderr, flush=True)
+        return 2
+    assert requested_port is not None
+
+    try:
+        server = create_server(host="127.0.0.1", port=requested_port, repo_root=repo_root, data_dir=data_dir)
     except OSError as exc:
         print(
-            f"无法在 127.0.0.1:{args.port} 启动服务（端口可能已被另一份 Naiwa Studio 或其他程序占用）：{exc}",
+            f"无法在 127.0.0.1:{requested_port} 启动服务（端口可能已被另一份 Naiwa Studio 或其他程序占用）：{exc}",
             file=sys.stderr,
             flush=True,
         )

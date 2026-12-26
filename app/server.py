@@ -111,6 +111,14 @@ def _parse_optional_bool(raw: Any, field_name: str, default: bool | None = None)
     return raw
 
 
+def _parse_optional_str(raw: Any, field_name: str, default: str = "") -> str:
+    if raw is None:
+        return default
+    if not isinstance(raw, str):
+        raise ValueError(f"{field_name} 必须是字符串")
+    return raw
+
+
 def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"JSON 包含非法数值常量：{token}")
 
@@ -244,9 +252,17 @@ class JobManager:
                     raise ValueError("postCaption 必须是 JSON 对象")
                 if "captionConfig" in raw_pc and raw_pc.get("captionConfig") is not None and not isinstance(raw_pc.get("captionConfig"), dict):
                     raise ValueError("captionConfig 必须是对象")
-                pc_style = str(raw_pc.get("captionStyle") or raw_pc.get("style") or "none")
-                pc_text = str(raw_pc.get("captionText") or raw_pc.get("text") or "")
                 pc_raw_cfg = raw_pc.get("captionConfig") if isinstance(raw_pc.get("captionConfig"), dict) else raw_pc
+                if "captionStyle" in raw_pc and raw_pc.get("captionStyle") is not None:
+                    pc_style = _parse_optional_str(raw_pc.get("captionStyle"), "captionStyle", "none")
+                else:
+                    pc_style = _parse_optional_str(raw_pc.get("style"), "style", "none")
+                if isinstance(raw_pc.get("captionConfig"), dict) and "text" in raw_pc["captionConfig"]:
+                    pc_text = _parse_optional_str(raw_pc["captionConfig"].get("text"), "captionConfig.text", "")
+                elif "captionText" in raw_pc:
+                    pc_text = _parse_optional_str(raw_pc.get("captionText"), "captionText", "")
+                else:
+                    pc_text = _parse_optional_str(raw_pc.get("text"), "text", "")
                 norm_post_cap = normalize_caption_config(pc_style, pc_text, pc_raw_cfg)
                 if is_caption_active(norm_post_cap):
                     post_caption_cfg = norm_post_cap
@@ -361,6 +377,7 @@ class JobManager:
                 "items": [],
                 "conflictsResolved": conflicts,
                 "referenceStrategy": tasks[0].reference_strategy if tasks else "blank_canvas_first",
+                "warnings": [],
                 "error": None,
                 "createdAt": time.time(),
                 "finishedAt": None,
@@ -651,17 +668,21 @@ class JobManager:
 
             img_url = f"data/outputs/{out_name}"
             if job["rerollWorkId"]:
-                updated = self.storage.replace_work_image(
-                    job["rerollWorkId"],
-                    img_url,
-                    extra_fields={
-                        "seed": res.seed,
-                        "elapsedSec": res.elapsed_sec,
-                        "channel": res.channel_used,
-                        "strategy": res.reference_strategy,
-                        "charIds": list(task.target_char_ids),
-                    },
-                )
+                try:
+                    updated = self.storage.replace_work_image(
+                        job["rerollWorkId"],
+                        img_url,
+                        extra_fields={
+                            "seed": res.seed,
+                            "elapsedSec": res.elapsed_sec,
+                            "channel": res.channel_used,
+                            "strategy": res.reference_strategy,
+                            "charIds": list(task.target_char_ids),
+                        },
+                    )
+                except Exception:
+                    out_path.unlink(missing_ok=True)
+                    raise
                 if updated is None:
                     out_path.unlink(missing_ok=True)
                     with self._lock:
@@ -692,7 +713,7 @@ class JobManager:
                 if post_caption:
                     try:
                         cap_path = self.storage.render_initial_caption_for_new_item(item_obj, post_caption)
-                    except Exception:
+                    except Exception as cap_exc:
                         # Preserve clean generated original image while guaranteeing zero orphan caption files
                         if cap_path is not None:
                             cap_path.unlink(missing_ok=True)
@@ -701,6 +722,9 @@ class JobManager:
                         item_obj["captionText"] = ""
                         item_obj["captionConfig"] = None
                         item_obj["captionedImage"] = ""
+                        warn_msg = f"第 {idx + 1} 张自动配字失败（已保留无字原图）：{cap_exc}"
+                        with self._lock:
+                            job.setdefault("warnings", []).append(warn_msg[:200])
                 if cancel_ev.is_set():
                     out_path.unlink(missing_ok=True)
                     if cap_path is not None:
@@ -734,7 +758,12 @@ class JobManager:
 
         with self._lock:
             job["status"] = "completed"
-            job["stageText"] = f"全部 {len(units)} 张已生成完毕"
+            has_warns = bool(job.get("warnings"))
+            job["stageText"] = (
+                f"全部 {len(units)} 张已生成完毕（部分自动配字未完成，已保留无字原图）"
+                if has_warns
+                else f"全部 {len(units)} 张已生成完毕"
+            )
             job["finishedAt"] = time.time()
             job.pop("_units", None)
 
@@ -743,6 +772,7 @@ class NaiwaServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
     daemon_threads = True
     block_on_close = False
+    request_queue_size = 64
 
     def __init__(self, server_address: tuple[str, int], repo_root: Path, data_dir: Path | None = None) -> None:
         self.repo_root = repo_root.resolve()
@@ -807,11 +837,12 @@ class NaiwaServer(ThreadingHTTPServer):
 
 class NaiwaRequestHandler(BaseHTTPRequestHandler):
     server: NaiwaServer  # type: ignore[assignment]
+    protocol_version = "HTTP/1.1"
 
     def setup(self) -> None:
         super().setup()
         try:
-            self.connection.settimeout(60)
+            self.connection.settimeout(15)
         except OSError:
             pass
 
@@ -822,11 +853,15 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
+        if self.server._shutdown_event.is_set():
+            self.send_header("Connection", "close")
+            self.close_connection = True
 
     def _safe_write(self, data: bytes) -> None:
         try:
             self.wfile.write(data)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
             return
 
     def _send_json(self, status: int, payload: Any, head_only: bool = False) -> None:
@@ -1164,10 +1199,12 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/works/batch-caption":
                 ids = _parse_str_list(body.get("workIds"), "workIds")
+                cap_style = _parse_optional_str(body.get("captionStyle"), "captionStyle", "none") or "none"
+                cap_text = _parse_optional_str(body.get("captionText"), "captionText", "")
                 items = self.server.storage.batch_apply_work_caption(
                     ids,
-                    style=str(body.get("captionStyle") or "none"),
-                    text=str(body.get("captionText") or ""),
+                    style=cap_style,
+                    text=cap_text,
                     caption_config=body.get("captionConfig"),
                 )
                 self._send_json(HTTPStatus.OK, {"updated": len(items), "items": items})
@@ -1202,10 +1239,12 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 if not work_id:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的作品编号"})
                     return
+                cap_style = _parse_optional_str(body.get("captionStyle"), "captionStyle", "none") or "none"
+                cap_text = _parse_optional_str(body.get("captionText"), "captionText", "")
                 preview = self.server.storage.preview_work_caption(
                     work_id,
-                    style=str(body.get("captionStyle") or "none"),
-                    text=str(body.get("captionText") or ""),
+                    style=cap_style,
+                    text=cap_text,
                     caption_config=body.get("captionConfig"),
                 )
                 if not preview:
@@ -1219,10 +1258,12 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 if not work_id:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的作品编号"})
                     return
+                cap_style = _parse_optional_str(body.get("captionStyle"), "captionStyle", "none") or "none"
+                cap_text = _parse_optional_str(body.get("captionText"), "captionText", "")
                 item = self.server.storage.apply_work_caption(
                     work_id,
-                    style=str(body.get("captionStyle") or "none"),
-                    text=str(body.get("captionText") or ""),
+                    style=cap_style,
+                    text=cap_text,
                     caption_config=body.get("captionConfig"),
                 )
                 if not item:
@@ -1287,7 +1328,12 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                             name=full_name, trait=trait
                         )
                         backend = CloudRefBackend(self.server.storage.get_internal_settings(), tmp_dir=self.server.storage.tmp_dir)
-                        backend.generate_custom_sheet(base_sheet, prompt, preview_path)
+                        backend.generate_custom_sheet(
+                            base_sheet,
+                            prompt,
+                            preview_path,
+                            cancel_event=self.server._shutdown_event,
+                        )
                     else:
                         is_demo_placeholder = True
                         from PIL import Image as _Img
@@ -1319,7 +1365,16 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 trait = str(body.get("trait") or "").strip()
                 base_id = str(body.get("baseCharId") or "naiwa").strip()
                 preview_url = str(body.get("previewUrl") or "").strip().lstrip("/")
-                if not name or not trait or "\x00" in name or "\x00" in trait or len(name) > 24 or len(trait) > 300:
+                clean_stem = name.removeprefix("奶").strip()
+                if (
+                    not name
+                    or not clean_stem
+                    or not trait
+                    or any(ch in name for ch in ("\x00", "\r", "\n"))
+                    or any(ch in trait for ch in ("\x00",))
+                    or len(name) > 24
+                    or len(trait) > 300
+                ):
                     raise ValueError("角色名或特征描述不合法")
                 if not preview_url.startswith("data/tmp/cc_prev_"):
                     raise ValueError("无效的角色预览地址")
@@ -1555,7 +1610,13 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的角色编号"})
                     return
                 with self.server.jobs._submit_lock:
-                    self.server.jobs.wait_for_jobs_for_char(cid, timeout=3.0)
+                    drained = self.server.jobs.wait_for_jobs_for_char(cid, timeout=3.0)
+                    if not drained:
+                        self._send_json(
+                            HTTPStatus.CONFLICT,
+                            {"error": "该角色仍有生图任务正在收尾退出，请稍后再试删除"},
+                        )
+                        return
                     ok = self.server.storage.delete_custom_character(cid)
                 if not ok:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到该自创角色"})

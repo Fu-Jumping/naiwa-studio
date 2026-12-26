@@ -7,15 +7,41 @@ import os
 import subprocess
 import sys
 import threading
+import time
 from pathlib import Path
 from typing import Any
 
 from app import win_native_frame
-from app.runtime_paths import get_app_dir, get_default_data_dir, get_dotenv_candidates, get_resource_root
+from app.runtime_paths import get_app_dir, get_default_data_dir, get_dotenv_candidates, get_resource_root, is_frozen
 from app.server import NaiwaServer, create_server
-from start import load_dotenv
+from start import load_dotenv, resolve_port
 
 PREFERRED_DESKTOP_PORT = 18765
+
+
+def _report_fatal_error(message: str, *, title: str = "Naiwa Studio 启动失败", data_dir: Path | None = None) -> None:
+    """Emit startup errors to stderr, a persistent log file, and a Win32 MessageBox in windowed builds."""
+    try:
+        if sys.stderr is not None:
+            print(message, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+    if data_dir is not None:
+        try:
+            data_dir.mkdir(parents=True, exist_ok=True)
+            log_path = data_dir / "desktop_error.log"
+            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+            with log_path.open("a", encoding="utf-8") as fh:
+                fh.write(f"[{stamp}] {title}: {message}\n")
+        except OSError:
+            pass
+    if os.name == "nt" and (is_frozen() or sys.stderr is None):
+        try:
+            import ctypes
+
+            ctypes.windll.user32.MessageBoxW(None, message, title, 0x10)
+        except Exception:
+            pass
 
 
 class DesktopWindowAPI:
@@ -181,7 +207,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.port is not None and (args.port < 0 or args.port > 65535):
-        print("端口号必须在 0 到 65535 之间。", file=sys.stderr, flush=True)
+        _report_fatal_error("端口号必须在 0 到 65535 之间。")
         return 2
 
     # Enable true Per-Monitor V2 DPI awareness BEFORE importing pywebview / WinForms / WebView2
@@ -191,10 +217,8 @@ def main(argv: list[str] | None = None) -> int:
     try:
         import webview
     except ImportError:
-        print(
-            "未安装桌面窗口组件 pywebview。请先执行 pip install -r requirements-desktop.txt，或改用 start.py 浏览器模式。",
-            file=sys.stderr,
-            flush=True,
+        _report_fatal_error(
+            "未安装桌面窗口组件 pywebview。请先执行 pip install -r requirements-desktop.txt，或改用 start.py 浏览器模式。"
         )
         return 1
 
@@ -204,17 +228,64 @@ def main(argv: list[str] | None = None) -> int:
     app_env = get_app_dir(repo_root) / ".env"
     load_dotenv(app_env)
     data_dir = get_default_data_dir(repo_root)
-    data_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        data_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        _report_fatal_error(f"无法创建或写入数据目录：{data_dir}\n原因：{exc}")
+        return 1
     for env_path in get_dotenv_candidates(repo_root, data_dir):
         if env_path != app_env:
             load_dotenv(env_path)
 
-    server = _create_desktop_server(repo_root=repo_root, data_dir=data_dir, requested_port=args.port)
+    try:
+        requested_port = resolve_port(args.port, default_port=None)
+    except ValueError as exc:
+        _report_fatal_error(str(exc), data_dir=data_dir)
+        return 2
+
+    try:
+        server = _create_desktop_server(repo_root=repo_root, data_dir=data_dir, requested_port=requested_port)
+    except OSError as exc:
+        target_port = requested_port if requested_port is not None else PREFERRED_DESKTOP_PORT
+        _report_fatal_error(
+            f"无法在 127.0.0.1:{target_port} 启动本地服务（端口可能已被占用）：{exc}",
+            data_dir=data_dir,
+        )
+        return 1
+    except Exception as exc:
+        _report_fatal_error(f"本地服务初始化失败：{exc}", data_dir=data_dir)
+        return 1
+
     actual_port = server.server_address[1]
     url = f"http://127.0.0.1:{actual_port}/"
 
-    server_thread = threading.Thread(target=server.serve_forever, name="naiwa-http-server", daemon=True)
+    server_started = threading.Event()
+    server_errors: list[BaseException] = []
+
+    def _serve() -> None:
+        server_started.set()
+        try:
+            server.serve_forever()
+        except BaseException as exc:
+            server_errors.append(exc)
+
+    server_thread = threading.Thread(target=_serve, name="naiwa-http-server", daemon=True)
     server_thread.start()
+    started = server_started.wait(timeout=2.0)
+    if started:
+        server_thread.join(timeout=0.05)
+    if not started or not server_thread.is_alive():
+        detail = f"：{server_errors[0]}" if server_errors else "（启动超时）"
+        _report_fatal_error(f"本地服务线程未能正常启动{detail}", data_dir=data_dir)
+        try:
+            server.shutdown_workers(timeout=2.0)
+        except Exception:
+            pass
+        try:
+            server.server_close()
+        except Exception:
+            pass
+        return 1
 
     # On Windows, use real Win32 WS_THICKFRAME + WM_NCCALCSIZE frameless hook so native Aero Snap
     # (drag to edge half/quarter snap, top maximize, Win+Arrow, Snap Layouts) works 100% natively!
@@ -253,6 +324,7 @@ def main(argv: list[str] | None = None) -> int:
     storage_dir = data_dir / "webview_cache"
     storage_dir.mkdir(parents=True, exist_ok=True)
 
+    exit_code = 0
     try:
         webview.start(
             debug=args.debug,
@@ -260,20 +332,30 @@ def main(argv: list[str] | None = None) -> int:
             storage_path=str(storage_dir),
             icon=icon_arg,
         )
+    except Exception as exc:
+        _report_fatal_error(f"桌面窗口运行出错：{exc}", title="Naiwa Studio 运行异常", data_dir=data_dir)
+        exit_code = 1
     finally:
         try:
             server.shutdown_workers(timeout=3.0)
         except Exception:
             pass
-        try:
-            server.shutdown()
-        except Exception:
-            pass
+        if server_started.is_set() and server_thread.is_alive():
+            def _shutdown_loop() -> None:
+                try:
+                    server.shutdown()
+                except Exception:
+                    pass
+
+            stopper = threading.Thread(target=_shutdown_loop, name="naiwa-http-shutdown", daemon=True)
+            stopper.start()
+            stopper.join(timeout=3.0)
+            server_thread.join(timeout=2.0)
         try:
             server.server_close()
         except Exception:
             pass
-    return 0
+    return exit_code
 
 
 if __name__ == "__main__":

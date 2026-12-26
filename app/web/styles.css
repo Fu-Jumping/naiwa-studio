@@ -658,12 +658,6 @@ input.toggle-switch-sm:checked::after {
 
 .mini-seg[hidden] { display: none; }
 
-.mini-seg-full {
-  inline-size: 100%;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-}
-
 .mini-seg-3 {
   inline-size: 100%;
   display: grid;
@@ -1417,10 +1411,6 @@ input.toggle-switch-sm:checked::after {
   border-color: var(--border-strong);
 }
 
-.batch-progress-overlay {
-  border-radius: 16px;
-}
-
 .caption-overlay {
   position: absolute;
   pointer-events: none;
@@ -1763,8 +1753,6 @@ input.toggle-switch-sm:checked::after {
   justify-content: space-between;
   gap: 8px;
 }
-
-.wb-head-actions { display: flex; align-items: center; gap: 5px; }
 
 .wb-title {
   font-size: 12px;
@@ -2539,7 +2527,6 @@ input.toggle-switch-sm:checked::after {
   margin-block-end: 9px;
 }
 
-.popover-head-actions { display: flex; align-items: center; gap: 5px; }
 .popover-title { font-weight: 700; font-size: 13px; }
 
 .mini-action-btn {
@@ -3433,6 +3420,7 @@ dialog.app-dialog[open] {
   .sidebar-label,
   .sidebar-history { display: none; }
   .titlebar-actions #open-onboarding-btn span { display: none; }
+  #titlebar-layout-switch { display: none; }
   .studio-pane[data-layout="workbench"] { grid-template-columns: 92px minmax(0, 1fr); }
   .studio-pane[data-layout="workbench"] .workbench-panel { display: none; }
   .studio-pane[data-layout="workbench"] .composer-dock { display: flex; }
@@ -3675,16 +3663,6 @@ dialog.app-dialog[open] {
   display: flex;
   align-items: center;
   gap: 6px;
-}
-
-.empty-stage-box {
-  min-inline-size: 280px;
-  min-block-size: 260px;
-  display: grid;
-  place-items: center;
-  color: var(--text-muted);
-  font-size: 13px;
-  padding: 24px;
 }
 
 /* ==========================================================================
@@ -4090,13 +4068,6 @@ dialog.app-dialog-caption {
 .caption-phrase-chip:hover {
   background: var(--surface-hover);
   border-color: var(--accent);
-}
-
-.caption-font-row,
-.caption-tail-row {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 6px;
 }
 
 .caption-slider-row {
@@ -4567,20 +4538,6 @@ input.caption-range::-moz-range-thumb {
     position-area: block-end span-inline-start;
     position-try-fallbacks: flip-block, flip-inline, flip-block flip-inline;
   }
-}
-
-input[type="color"]::-webkit-color-swatch-wrapper {
-  padding: 0;
-}
-
-input[type="color"]::-webkit-color-swatch {
-  border: 0;
-  border-radius: inherit;
-}
-
-input[type="color"]::-moz-color-swatch {
-  border: 0;
-  border-radius: inherit;
 }
 
 .caption-color-grid {

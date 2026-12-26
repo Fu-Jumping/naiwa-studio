@@ -377,12 +377,14 @@ class TestPromptCompiler(unittest.TestCase):
         self.assertNotIn("浅米白圆肚皮", t_mix.instruction)
         self.assertIn("绝对严禁在镜框上方额外画出一双露出的眼睛", t_mix.instruction)
 
-        # Verify all 8 character identity anchors rely on 3-view sheets rather than conflicting eye-color essays
+        # Verify all 8 character identity anchors rely on 3-view sheets rather than conflicting eye/expression essays
         for v in self.presets.variants:
             anc = v["identity_anchor"]
             self.assertNotIn("绿色圆眼", anc, f"Hardcoded eye essay in {v['id']} breaks sunglasses/closed-eye prompts")
             self.assertNotIn("浅绿圆眼", anc)
             self.assertNotIn("绿色大眼", anc)
+            self.assertNotIn("弯月眯眼", anc, f"Hardcoded expression in {v['id']} breaks sunglasses/sleeping/sad prompts")
+            self.assertNotIn("开心笑嘴", anc, f"Hardcoded smile in {v['id']} breaks sad/crying prompts")
 
         # Action preset alone on pure-white sticker mode MUST NOT trigger location yield
         t_sticker = compile_generation_tasks(
@@ -932,7 +934,7 @@ class TestPromptCompiler(unittest.TestCase):
             ),
             self.presets,
         )[0]
-        self.assertIn("大奶蛙双臂自然持物动作" if "举" in t_mixed.instruction else "，圆顶无动物耳", t_mixed.instruction)
+        self.assertIn("，圆顶无动物耳", t_mixed.instruction)
         self.assertGreaterEqual(t_mixed.instruction.count("圆顶无动物耳"), 2)
 
         # Pure earless group MUST omit the extra clause
@@ -948,6 +950,202 @@ class TestPromptCompiler(unittest.TestCase):
             self.presets,
         )[0]
         self.assertNotIn("圆顶无动物耳", t_earless.instruction)
+
+    def test_stage2_compiler_and_presets_regressions(self) -> None:
+        # CP-01: naigou sunglasses / sleep / headphones omit crescent smile and crying wording
+        for aid in ("cool_sunglasses", "doze_blanket", "wear_headphones"):
+            t = compile_generation_tasks(
+                CompileRequest(char_ids=["naigou"], action_preset_id=aid, style_id="pastel_mist"),
+                self.presets,
+            )[0]
+            self.assertNotIn("弯月眯眼", t.instruction, aid)
+            self.assertNotIn("开心笑嘴", t.instruction, aid)
+            self.assertNotIn("开心张嘴笑嘴型", t.instruction, aid)
+            self.assertNotIn("即使表达委屈、流泪等情绪", t.instruction, aid)
+            self.assertIn("无黑色狗鼻子", t.instruction, aid)
+
+        # CP-02: craft material board-drop does not ban pine/mushrooms when requested by preset or free text
+        woodland_text = next(sc["text"] for sc in self.presets.scenes if sc["id"] == "clay_woodland")
+        felt_cottage_text = next(sc["text"] for sc in self.presets.scenes if sc["id"] == "felt_cottage")
+        for sid, sc_id, sc_txt, ratio in (
+            ("clay_stopmotion", "clay_woodland", woodland_text, "16:9"),
+            ("needle_felt_craft", "felt_cottage", felt_cottage_text, "3:4"),
+            ("clay_stopmotion", "free", "在松树林里采蘑菇", "3:4"),
+        ):
+            t = compile_generation_tasks(
+                CompileRequest(char_ids=["naiwa"], style_id=sid, scene_preset_id=sc_id, scene_text=sc_txt, ratio=ratio),
+                self.presets,
+            )[0]
+            self.assertNotIn("无松树蘑菇", t.instruction, f"{sid}/{sc_id}")
+            self.assertIn("不要照搬无关背景装饰物", t.instruction, f"{sid}/{sc_id}")
+
+        # CP-03: hand-verb regex edge cases
+        t_chop_passive = compile_generation_tasks(
+            CompileRequest(char_ids=["naigou"], scene_text="桌上摆着一双筷子", style_id="pastel_mist"),
+            self.presets,
+        )[0]
+        self.assertIn("桌上摆着一双筷子", t_chop_passive.instruction)
+
+        t_chop_long = compile_generation_tasks(
+            CompileRequest(char_ids=["naigou"], scene_text="用右手拿着一双长长的木质筷子", style_id="pastel_mist"),
+            self.presets,
+        )[0]
+        self.assertNotIn("拿着", t_chop_long.instruction)
+        self.assertIn("四足乖巧趴在碗边低头", t_chop_long.instruction)
+
+        for ch_id in ("naidan", "naigou"):
+            t_neg_umb = compile_generation_tasks(
+                CompileRequest(char_ids=[ch_id], scene_text="不打伞在屋檐下躲雨", style_id="pastel_mist"),
+                self.presets,
+            )[0]
+            self.assertIn("不打伞在屋檐下躲雨", t_neg_umb.instruction, ch_id)
+
+        t_abs_hold = compile_generation_tasks(
+            CompileRequest(char_ids=["naidan"], scene_text="抱着希望看向远方", style_id="pastel_mist"),
+            self.presets,
+        )[0]
+        self.assertIn("抱着希望看向远方", t_abs_hold.instruction)
+
+        t_arm_chop = compile_generation_tasks(
+            CompileRequest(char_ids=["naidan"], scene_text="举起筷子吃拉面", style_id="pastel_mist"),
+            self.presets,
+        )[0]
+        self.assertIn("身旁放着筷子并低头凑近碗边", t_arm_chop.instruction)
+
+        t_arm_pick = compile_generation_tasks(
+            CompileRequest(char_ids=["naidan"], scene_text="拿起咖啡杯", style_id="pastel_mist"),
+            self.presets,
+        )[0]
+        self.assertNotIn("拿起咖啡杯", t_arm_pick.instruction)
+        self.assertIn("身旁紧挨着稳稳放着咖啡杯", t_arm_pick.instruction)
+
+        t_mix_passive = compile_generation_tasks(
+            CompileRequest(char_ids=["naidan", "naigou"], gen_mode="group", scene_text="放着筷子在地上", style_id="pastel_mist"),
+            self.presets,
+        )[0]
+        self.assertIn("放着筷子在地上", t_mix_passive.instruction)
+
+        # CP-04: custom biped with empty anatomy_hint produces zero double punctuation
+        custom_empty = [{
+            "id": "custom_empty_hint", "name": "奶测试", "en_name": "custom_empty_hint",
+            "anatomy": "biped", "sheet_path": "assets/characters/naiwa/sheet.png",
+            "thumb_path": "assets/characters/naiwa/front.png", "sample_image": "assets/characters/naiwa/front.png",
+            "identity_anchor": "名为奶测试的自创角色", "anatomy_hint": "", "default_style": "amber_noir_film",
+            "is_custom": True,
+        }]
+        ref_board = REPO_ROOT / "assets" / "styles" / "shuimo_ink.jpg"
+        for sm in ("world", "custom", "ref"):
+            for solid in (False, True):
+                t = compile_generation_tasks(
+                    CompileRequest(
+                        char_ids=["custom_empty_hint"], style_mode=sm, style_id="amber_noir_film",
+                        style_ref_path=ref_board if sm == "ref" else None, scene_text="", solid_bg=solid,
+                    ),
+                    self.presets,
+                    custom_chars=custom_empty,
+                )[0]
+                self.assertNotIn("；；", t.instruction, f"{sm}/solid={solid}")
+                self.assertNotIn("；，", t.instruction, f"{sm}/solid={solid}")
+
+        # CP-06: strict compiler input validation & whitespace style_id normalization
+        with self.assertRaises(ValueError):
+            compile_generation_tasks(CompileRequest(char_ids=["naiwa"], style_mode="bogus"), self.presets)
+        with self.assertRaises(ValueError):
+            compile_generation_tasks(CompileRequest(char_ids=["naiwa"], gen_mode="bogus"), self.presets)
+        with self.assertRaises(ValueError):
+            compile_generation_tasks(
+                CompileRequest(char_ids=["naiwa", "xiaonaiwa", "naidan", "naishu", "naidou"], gen_mode="group"),
+                self.presets,
+            )
+        t_ws_style = compile_generation_tasks(
+            CompileRequest(char_ids=["naiwa"], style_mode="world", style_id="   "),
+            self.presets,
+        )[0]
+        self.assertEqual(t_ws_style.style_name, self.presets.get_style(self.presets.defaults["style_id"])["name"])
+
+        # CP-08: indoor craft styles avoid duplicating "室内"
+        for sid in ("needle_felt_craft", "clay_stopmotion"):
+            t_in = compile_generation_tasks(
+                CompileRequest(char_ids=["naiwa"], style_id=sid, scene_text="坐在室内书桌前发呆"),
+                self.presets,
+            )[0]
+            self.assertNotIn("室内窗边日光或室内", t_in.instruction, sid)
+        t_oil_in = compile_generation_tasks(
+            CompileRequest(char_ids=["naiwa"], style_id="impressionist_oil", scene_text="坐在室内书桌前发呆"),
+            self.presets,
+        )[0]
+        self.assertIn("室内窗边", t_oil_in.instruction)
+
+        # CP-10: bare 火锅店 avoids hand-prop guardrail; group anchors trim duplicate name & dangling suffix
+        t_shop = compile_generation_tasks(
+            CompileRequest(char_ids=["naiwa"], scene_text="在火锅店门口拍照", style_id="pastel_mist"),
+            self.presets,
+        )[0]
+        self.assertNotIn("双臂自然持物动作", t_shop.instruction)
+        t_grp = compile_generation_tasks(
+            CompileRequest(char_ids=["naiwa", "naidan", "naigou"], gen_mode="group", scene_text="坐在草地上", style_id="pastel_mist"),
+            self.presets,
+        )[0]
+        self.assertNotIn("大奶蛙（大奶蛙", t_grp.instruction)
+        self.assertNotIn("五官位置）", t_grp.instruction)
+
+        # CP-11: bare 牌匾 does not trigger explicit text intent, while 牌匾上写 does
+        t_plaque_bg = compile_generation_tasks(
+            CompileRequest(char_ids=["naiwa"], scene_text="在牌匾下站着拍照", style_id="shuimo_ink"),
+            self.presets,
+        )[0]
+        self.assertIn("绝对无任何文字、字母、印章或水印", t_plaque_bg.instruction)
+        t_plaque_txt = compile_generation_tasks(
+            CompileRequest(char_ids=["naiwa"], scene_text="牌匾上写着“茶馆”", style_id="shuimo_ink"),
+            self.presets,
+        )[0]
+        self.assertIn("清晰、笔画准确地呈现出画面中的指定文字内容", t_plaque_txt.instruction)
+
+    def test_cp05_presets_loader_mutation_safety_and_strict_validation(self) -> None:
+        fresh = load_presets(REPO_ROOT)
+        pub = fresh.to_public_dict()
+        pub["variants"][0]["name"] = "MUTATED"
+        pub["custom_template"]["base_options"].append("evil")
+        self.assertNotEqual(fresh.variants[0]["name"], "MUTATED")
+        self.assertNotIn("evil", fresh.custom_template["base_options"])
+        got = fresh.get_variant("naiwa")
+        got["name"] = "MUTATED_GET"
+        self.assertNotEqual(fresh.get_variant("naiwa")["name"], "MUTATED_GET")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            shutil.copytree(REPO_ROOT / "presets", tmp_root / "presets")
+
+            def _write_raw(fname: str, content: str, expect_exc=ValueError) -> None:
+                p = tmp_root / "presets" / fname
+                orig = p.read_text(encoding="utf-8")
+                try:
+                    p.write_text(content, encoding="utf-8")
+                    with self.assertRaises(expect_exc, msg=f"Expected {expect_exc.__name__} for {fname}"):
+                        load_presets(tmp_root)
+                finally:
+                    p.write_text(orig, encoding="utf-8")
+
+            def _mutate(fname: str, mutator) -> None:
+                p = tmp_root / "presets" / fname
+                data = json.loads(p.read_text(encoding="utf-8"))
+                mutator(data)
+                _write_raw(fname, json.dumps(data, ensure_ascii=False))
+
+            _write_raw("params.json", "[]")
+            _write_raw("scenes.json", json.dumps({"schema_version": "2.0", "scenes": []}, ensure_ascii=False))
+            _mutate("variants.json", lambda d: d["variants"][0].__setitem__("anatomy", "centaur"))
+            _mutate("variants.json", lambda d: d["variants"][1].__setitem__("id", d["variants"][0]["id"]))
+            _mutate("scenes.json", lambda d: d["scenes"][1].__setitem__("char_id", "naiwa"))
+            _mutate("scenes.json", lambda d: d["scenes"][1].__setitem__("text", "   "))
+            _mutate("actions.json", lambda d: d["actions"][1].__setitem__("style_id", "amber_noir_film"))
+            _mutate("actions.json", lambda d: d["actions"][1].__setitem__("char_id", "naiwa"))
+            _mutate("actions.json", lambda d: d["actions"][1].__setitem__("id", d["actions"][0]["id"]))
+            _mutate("params.json", lambda d: d["aspect_ratios"][0].__setitem__("width", True))
+            _mutate("params.json", lambda d: d.__setitem__("generation_counts", []))
+            _mutate("params.json", lambda d: d["defaults"].__setitem__("channel", "unknown_channel"))
+            _mutate("params.json", lambda d: d["defaults"].__setitem__("gen_count", 99))
+            _mutate("params.json", lambda d: d["defaults"].pop("char_id"))
 
 
 if __name__ == "__main__":

@@ -283,19 +283,241 @@ class TestDesktopPackaging(unittest.TestCase):
             fake_sd_exe.write_bytes(b"MZ-SD")
             if os.name != "nt":
                 fake_sd_exe.chmod(0o755)
-            (fake_sd_src_dir / "helper.dll").write_bytes(b"DLL")
+            (fake_sd_src_dir / "ggml-vulkan.dll").write_bytes(b"DLL")
+            (fake_sd_src_dir / "libwebp.dll").write_bytes(b"DLL")
+            (fake_sd_src_dir / "libsharpyuv.dll").write_bytes(b"DLL")
+            (fake_sd_src_dir / "webm.dll").write_bytes(b"DLL")
+            (fake_sd_src_dir / "unrelated_tool.dll").write_bytes(b"NO")
             with mock.patch.object(build_desktop, "DIST_APP_DIR", fake_dist):
                 bundled = build_desktop._bundle_sdcpp_if_available(explicit_sdcpp=str(fake_sd_exe))
                 self.assertTrue(bundled)
                 self.assertTrue((fake_dist / "sdcpp" / "sd-cli.exe").is_file())
-                self.assertTrue((fake_dist / "sdcpp" / "helper.dll").is_file())
+                for expected_dll in ("ggml-vulkan.dll", "libwebp.dll", "libsharpyuv.dll", "webm.dll"):
+                    self.assertTrue((fake_dist / "sdcpp" / expected_dll).is_file(), f"Missing {expected_dll}")
+                self.assertFalse((fake_dist / "sdcpp" / "unrelated_tool.dll").exists())
                 build_desktop._write_license_notices(bundled_qil=True, bundled_sdcpp=True)
                 notices = (fake_dist / "THIRD_PARTY_LICENSES.txt").read_text(encoding="utf-8")
+                root_notices = (REPO_ROOT / "THIRD_PARTY_LICENSES.txt").read_text(encoding="utf-8").rstrip()
+                self.assertTrue(notices.startswith(root_notices))
                 self.assertIn("Mats2208/qwen-image-local", notices)
                 self.assertIn("leejet/stable-diffusion.cpp", notices)
                 self.assertIn("ggml", notices)
                 self.assertTrue((fake_dist / "LICENSE").is_file())
                 self.assertIn("GNU AFFERO GENERAL PUBLIC LICENSE", (fake_dist / "LICENSE").read_text(encoding="utf-8")[:400])
+
+    def test_dotenv_edge_cases_and_port_resolution(self) -> None:
+        import io
+        import start as launcher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env_path = Path(tmp) / "edge.env"
+            env_path.write_text(
+                'ESC_KEY="say \\"hi\\"\\\\end"\n'
+                "TAB_COMMENT=abc\t# trailing comment\n"
+                "export\tEXP_TAB=ok\n"
+                "WIN_PATH=\"C:\\qwen-image-local\\qil.exe\"\n"
+                "KEEP_HASH=abc#def\n"
+                "NAIWA_SECRET_TEST=should_skip\n",
+                encoding="utf-8",
+            )
+            utf16_path = Path(tmp) / "utf16.env"
+            utf16_path.write_text("UTF16_OK=奶蛙16\n", encoding="utf-16")
+            bad_path = Path(tmp) / "bad.env"
+            bad_path.write_bytes(b"BAD=\xff\xfe\x80\x81\n")
+
+            with mock.patch.dict(os.environ, {}, clear=True):
+                launcher.load_dotenv(env_path, allowed_keys={"ESC_KEY", "TAB_COMMENT", "EXP_TAB", "WIN_PATH", "KEEP_HASH"})
+                self.assertEqual(os.environ["ESC_KEY"], 'say "hi"\\end')
+                self.assertEqual(os.environ["TAB_COMMENT"], "abc")
+                self.assertEqual(os.environ["EXP_TAB"], "ok")
+                self.assertEqual(os.environ["WIN_PATH"], r"C:\qwen-image-local\qil.exe")
+                self.assertEqual(os.environ["KEEP_HASH"], "abc#def")
+                self.assertNotIn("NAIWA_SECRET_TEST", os.environ)
+
+                launcher.load_dotenv(utf16_path)
+                self.assertEqual(os.environ["UTF16_OK"], "奶蛙16")
+
+                err_buf = io.StringIO()
+                with mock.patch.object(sys, "stderr", err_buf):
+                    launcher.load_dotenv(bad_path)
+                self.assertIn("bad.env", err_buf.getvalue())
+
+                # Port precedence: CLI > NAIWA_PORT > default
+                self.assertEqual(launcher.resolve_port(None, default_port=8765), 8765)
+                os.environ["NAIWA_PORT"] = "19123"
+                self.assertEqual(launcher.resolve_port(None, default_port=8765), 19123)
+                self.assertEqual(launcher.resolve_port(9999, default_port=8765), 9999)
+                os.environ["NAIWA_PORT"] = "not-a-port"
+                with self.assertRaises(ValueError):
+                    launcher.resolve_port(None, default_port=8765)
+                os.environ["NAIWA_PORT"] = "70000"
+                with self.assertRaises(ValueError):
+                    launcher.resolve_port(None, default_port=8765)
+
+    def test_win_native_frame_safety_helpers(self) -> None:
+        # _invoke_on_ui_thread must NEVER fall back to caller thread when Invoke raises or form is disposed
+        called: list[str] = []
+
+        class _DisposedForm:
+            IsDisposed = True
+            Disposing = False
+            InvokeRequired = True
+
+            def Invoke(self, _action):
+                raise AssertionError("Invoke should not be called on disposed form")
+
+        class _FailingInvokeForm:
+            IsDisposed = False
+            Disposing = False
+            InvokeRequired = True
+
+            def Invoke(self, _action):
+                raise RuntimeError("boom")
+
+        self.assertFalse(win_native_frame._invoke_on_ui_thread(_DisposedForm(), lambda: called.append("disposed")))
+        self.assertFalse(win_native_frame._invoke_on_ui_thread(_FailingInvokeForm(), lambda: called.append("failed")))
+        self.assertEqual(called, [])
+
+        # Strict 32-bit MAKELPARAM packing for negative multi-monitor coordinates
+        lp = win_native_frame._pack_lparam(-50, -100)
+        self.assertEqual(lp, 0xFF9CFFCE)
+
+        # Win7/8/8.1 metric fallback when GetDpiForWindow / GetSystemMetricsForDpi are absent
+        class _LegacyUser32:
+            def GetSystemMetrics(self, idx: int) -> int:
+                return {32: 4, 33: 4, 92: 4}[idx]
+
+        self.assertEqual(win_native_frame._get_resize_frame_metrics(_LegacyUser32(), 1), (8, 8))
+
+    def test_desktop_fatal_error_reporting_and_nonblocking_shutdown(self) -> None:
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp:
+            dd = Path(tmp) / "data"
+            fake_windll = mock.MagicMock()
+            with (
+                mock.patch.object(desktop, "is_frozen", return_value=True),
+                mock.patch.object(sys, "stderr", None),
+                mock.patch("ctypes.windll", fake_windll, create=True),
+            ):
+                desktop._report_fatal_error("port busy", title="Err", data_dir=dd)
+            log_text = (dd / "desktop_error.log").read_text(encoding="utf-8")
+            self.assertIn("port busy", log_text)
+            if os.name == "nt":
+                fake_windll.user32.MessageBoxW.assert_called_once()
+
+            # Explicit busy --port returns 1 instead of crashing unhandled
+            app_root = Path(tmp) / "app"
+            app_root.mkdir()
+            fake_webview = types.ModuleType("webview")
+            fake_webview.settings = {}
+            with (
+                mock.patch.dict(sys.modules, {"webview": fake_webview}),
+                mock.patch.object(desktop, "get_resource_root", return_value=app_root),
+                mock.patch.object(desktop, "get_app_dir", return_value=app_root),
+                mock.patch.object(desktop, "get_default_data_dir", return_value=dd),
+                mock.patch.object(desktop, "get_dotenv_candidates", return_value=[]),
+                mock.patch.object(desktop, "_create_desktop_server", side_effect=OSError("in use")),
+                mock.patch.object(desktop, "_report_fatal_error") as mock_rep,
+            ):
+                rc = desktop.main(["--port", "18765"])
+            self.assertEqual(rc, 1)
+            mock_rep.assert_called_once()
+
+            # Early serve_forever crash does not hang shutdown()
+            closed: list[bool] = []
+
+            class _FailingServer:
+                server_address = ("127.0.0.1", 18777)
+
+                def serve_forever(self) -> None:
+                    raise RuntimeError("serve boom")
+
+                def shutdown_workers(self, timeout: float = 3.0) -> None:
+                    return None
+
+                def shutdown(self) -> None:
+                    raise AssertionError("shutdown must not be called on dead server thread")
+
+                def server_close(self) -> None:
+                    closed.append(True)
+
+            with (
+                mock.patch.dict(sys.modules, {"webview": fake_webview}),
+                mock.patch.object(desktop, "get_resource_root", return_value=app_root),
+                mock.patch.object(desktop, "get_app_dir", return_value=app_root),
+                mock.patch.object(desktop, "get_default_data_dir", return_value=dd),
+                mock.patch.object(desktop, "get_dotenv_candidates", return_value=[]),
+                mock.patch.object(desktop, "_create_desktop_server", return_value=_FailingServer()),
+                mock.patch.object(desktop, "_report_fatal_error") as mock_rep2,
+            ):
+                rc2 = desktop.main([])
+            self.assertEqual(rc2, 1)
+            self.assertEqual(closed, [True])
+            mock_rep2.assert_called_once()
+
+    def test_build_explicit_paths_reject_invalid_and_zip_creates_parent(self) -> None:
+        import build_desktop
+
+        with tempfile.TemporaryDirectory() as tmp:
+            missing_qil = Path(tmp) / "missing" / "qil.exe"
+            missing_sd = Path(tmp) / "missing" / "sd-cli.exe"
+            with self.assertRaises(FileNotFoundError):
+                build_desktop._bundle_qil_if_available(explicit_qil=str(missing_qil))
+            with self.assertRaises(FileNotFoundError):
+                build_desktop._bundle_sdcpp_if_available(explicit_sdcpp=str(missing_sd))
+
+            fake_dist = Path(tmp) / "dist_app"
+            fake_dist.mkdir()
+            (fake_dist / "a.txt").write_text("ok", encoding="utf-8")
+            fake_zip = Path(tmp) / "nested_out" / "portable.zip"
+            with (
+                mock.patch.object(build_desktop, "DIST_APP_DIR", fake_dist),
+                mock.patch.object(build_desktop, "PORTABLE_ZIP", fake_zip),
+            ):
+                out = build_desktop.create_portable_zip()
+            self.assertEqual(out, fake_zip)
+            self.assertTrue(fake_zip.is_file())
+
+    def test_stage_runtime_assets_excludes_readme_only_media(self) -> None:
+        import json
+        import re
+        import build_desktop
+
+        with tempfile.TemporaryDirectory() as tmp:
+            staged = build_desktop._stage_runtime_assets(REPO_ROOT, Path(tmp) / "runtime_assets")
+
+            # Every preset-referenced image and runtime demo seed showcase image must be present
+            for preset_name, key, fields in (
+                ("variants.json", "variants", ("sheet_path", "thumb_path", "sample_image")),
+                ("styles.json", "styles", ("board_path", "sample_image")),
+            ):
+                data = json.loads((REPO_ROOT / "presets" / preset_name).read_text(encoding="utf-8"))
+                for item in data[key]:
+                    for field in fields:
+                        rel = str(item.get(field) or "").replace("\\", "/")
+                        self.assertTrue(rel.startswith("assets/"))
+                        self.assertTrue((staged / rel[len("assets/") :]).is_file(), f"Missing runtime asset: {rel}")
+
+            storage_refs = set(
+                re.findall(r"assets/showcase/[A-Za-z0-9_.-]+", (REPO_ROOT / "app" / "storage.py").read_text(encoding="utf-8"))
+            )
+            for rel in storage_refs:
+                self.assertTrue((staged / rel[len("assets/") :]).is_file(), f"Missing storage demo asset: {rel}")
+
+            # README-only banners, badges, UI screenshots, icon, and extra showcase PNGs must be excluded
+            for excluded in (
+                "badges",
+                "hero-banner.png",
+                "ui-preview-main.png",
+                "ui-preview-result.png",
+                "ui-preview-caption.png",
+                "naiwa_studio.ico",
+                "showcase/clay_nap_naifen.png",
+                "showcase/riso_cafe_naiwa.png",
+                "showcase/shuimo_sunglasses_xiaonaiwa.png",
+            ):
+                self.assertFalse((staged / excluded).exists(), f"Should exclude README-only asset: {excluded}")
 
 
 if __name__ == "__main__":

@@ -76,10 +76,13 @@ class TestSetupConfiguration(unittest.TestCase):
         self.cloud_thread.start()
 
     def tearDown(self) -> None:
+        self.server.shutdown_workers(timeout=2.0)
         self.server.shutdown()
         self.server.server_close()
+        self.thread.join(timeout=2.0)
         self.cloud_srv.shutdown()
         self.cloud_srv.server_close()
+        self.cloud_thread.join(timeout=2.0)
         self._tmp.cleanup()
 
     def test_qil_path_normalization_and_precise_error_messages(self) -> None:
@@ -649,6 +652,173 @@ class TestSetupConfiguration(unittest.TestCase):
         finally:
             dl_srv.shutdown()
             dl_srv.server_close()
+
+    def test_stage2_bc01_bc02_bc10_bc12_setup_security_and_cleanup(self) -> None:
+        import hashlib
+        import io
+        import subprocess
+        import time
+        import zipfile
+
+        tmp_path = Path(self._tmp.name)
+
+        # --- BC-12: _describe_exe_path_error checks DRIVE_REMOTE before Path.exists() ---
+        exists_called = False
+
+        def _fail_exists(p_self: Path) -> bool:
+            nonlocal exists_called
+            exists_called = True
+            raise AssertionError("Path.exists() called before DRIVE_REMOTE check")
+
+        with (
+            mock.patch.object(setup_manager, "_win_drive_type", return_value=setup_manager.DRIVE_REMOTE),
+            mock.patch.object(Path, "exists", _fail_exists),
+        ):
+            msg = setup_manager._describe_exe_path_error(r"Z:\qil.exe", setup_manager.ALLOWED_QIL_NAMES, "程序", r"D:\qil.exe", "qil.exe")
+        self.assertIn("网络映射盘", msg or "")
+        self.assertFalse(exists_called)
+
+        # --- BC-02: _extract_sdcpp_zip_safe blocks collisions, entry cap, skips symlinks, leaves dst clean ---
+        dst_clean = tmp_path / "dst_atomic"
+        dst_clean.mkdir()
+        dup_zip = tmp_path / "dup.zip"
+        with zipfile.ZipFile(dup_zip, "w") as zf:
+            zf.writestr("a/sd-cli.exe", b"MZ1")
+            zf.writestr("b/sd-cli.exe", b"MZ2")
+        with self.assertRaises(ValueError):
+            setup_manager._extract_sdcpp_zip_safe(dup_zip, dst_clean)
+        self.assertEqual(list(dst_clean.iterdir()), [])
+
+        sym_zip = tmp_path / "sym.zip"
+        with zipfile.ZipFile(sym_zip, "w") as zf:
+            sym_info = zipfile.ZipInfo("link_evil")
+            sym_info.external_attr = (0o120777 << 16)
+            zf.writestr(sym_info, b"/etc/passwd")
+            zf.writestr("sd-cli.exe", b"MZ-OK")
+        exe_out = setup_manager._extract_sdcpp_zip_safe(sym_zip, dst_clean)
+        self.assertTrue(exe_out.is_file())
+        self.assertFalse((dst_clean / "link_evil").exists())
+
+        # --- BC-01: Content-Range mismatch resets .part, expected_bytes==0 on 416 rejected, SHA-256 mismatch unlinks, HTTPS->HTTP blocked ---
+        runner = setup_manager.LocalSetupRunner()
+        models_dir = tmp_path / "bc01_models"
+        models_dir.mkdir()
+        dst_file = models_dir / "w.bin"
+        part_file = dst_file.with_suffix(".bin.part")
+        part_file.write_bytes(b"0123456789")
+
+        bad_cr = mock.MagicMock()
+        bad_cr.__enter__.return_value = bad_cr
+        bad_cr.status_code = 206
+        bad_cr.headers = {"Content-Range": "bytes 0-9/20", "Content-Length": "10"}
+        bad_cr.iter_content.return_value = [b"ABCDEFGHIJ"]
+        with (
+            mock.patch("app.backends._resolve_safe_public_ips", return_value=["93.184.216.34"]),
+            mock.patch("app.backends._safe_http_stream", return_value=bad_cr),
+            mock.patch.object(runner._cancel, "wait", return_value=False),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_cr:
+                runner._download_file_resumable("https://cdn.example.com/w.bin", dst_file, 20, "test", 0, 100, models_dir)
+        self.assertIn("Content-Range", str(ctx_cr.exception))
+        self.assertFalse(part_file.exists())
+
+        # Also verify clean recovery from mismatched 206 -> full 200 without corrupt concatenation
+        part_file.write_bytes(b"0123456789")
+        full_200 = mock.MagicMock()
+        full_200.__enter__.return_value = full_200
+        full_200.status_code = 200
+        full_200.headers = {"Content-Length": "20"}
+        full_200.iter_content.return_value = [b"0123456789ABCDEFGHIJ"]
+        with (
+            mock.patch("app.backends._resolve_safe_public_ips", return_value=["93.184.216.34"]),
+            mock.patch("app.backends._safe_http_stream", side_effect=[bad_cr, full_200]),
+            mock.patch.object(runner._cancel, "wait", return_value=False),
+        ):
+            runner._download_file_resumable("https://cdn.example.com/w.bin", dst_file, 20, "test", 0, 100, models_dir)
+        self.assertEqual(dst_file.read_bytes(), b"0123456789ABCDEFGHIJ")
+        dst_file.unlink()
+
+        # HTTP 416 with expected_bytes==0 MUST NOT blindly replace part_file
+        part_file.write_bytes(b"corrupt")
+        r416 = mock.MagicMock()
+        r416.__enter__.return_value = r416
+        r416.status_code = 416
+        r416.headers = {}
+        with (
+            mock.patch("app.backends._resolve_safe_public_ips", return_value=["93.184.216.34"]),
+            mock.patch("app.backends._safe_http_stream", return_value=r416),
+            mock.patch.object(runner._cancel, "wait", return_value=False),
+        ):
+            with self.assertRaises(RuntimeError):
+                runner._download_file_resumable("https://cdn.example.com/w.bin", dst_file, 0, "test", 0, 100, models_dir)
+        self.assertFalse(dst_file.exists())
+        self.assertFalse(part_file.exists())
+
+        # SHA-256 mismatch deletes .part and fails closed
+        ok_resp = mock.MagicMock()
+        ok_resp.__enter__.return_value = ok_resp
+        ok_resp.status_code = 200
+        ok_resp.headers = {"Content-Length": "5"}
+        ok_resp.iter_content.return_value = [b"hello"]
+        wrong_sha = "0" * 64
+        with (
+            mock.patch("app.backends._resolve_safe_public_ips", return_value=["93.184.216.34"]),
+            mock.patch("app.backends._safe_http_stream", return_value=ok_resp),
+            mock.patch.object(runner._cancel, "wait", return_value=False),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_sha:
+                runner._download_file_resumable(
+                    "https://cdn.example.com/w.bin", dst_file, 5, "test", 0, 100, models_dir, expected_sha256=wrong_sha
+                )
+        self.assertIn("SHA-256", str(ctx_sha.exception))
+        self.assertFalse(dst_file.exists())
+        self.assertFalse(part_file.exists())
+
+        # Matching SHA-256 succeeds cleanly
+        good_sha = hashlib.sha256(b"hello").hexdigest()
+        with (
+            mock.patch("app.backends._resolve_safe_public_ips", return_value=["93.184.216.34"]),
+            mock.patch("app.backends._safe_http_stream", return_value=ok_resp),
+        ):
+            runner._download_file_resumable(
+                "https://cdn.example.com/w.bin", dst_file, 5, "test", 0, 100, models_dir, expected_sha256=good_sha
+            )
+        self.assertEqual(dst_file.read_bytes(), b"hello")
+
+        # HTTPS -> HTTP redirect downgrade rejected
+        redir_dg = mock.MagicMock()
+        redir_dg.__enter__.return_value = redir_dg
+        redir_dg.status_code = 302
+        redir_dg.headers = {"Location": "http://cdn.example.com/plain.bin"}
+        with (
+            mock.patch("app.backends._resolve_safe_public_ips", return_value=["93.184.216.34"]),
+            mock.patch("app.backends._safe_http_stream", return_value=redir_dg),
+            mock.patch.object(runner._cancel, "wait", return_value=False),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_dg:
+                runner._download_file_resumable("https://cdn.example.com/start.bin", models_dir / "dg.bin", 5, "test", 0, 100, models_dir)
+        self.assertIn("HTTPS 到 HTTP 降级", str(ctx_dg.exception))
+
+        # --- BC-10: LocalSetupRunner._run terminates active proc on unexpected monitor exception ---
+        import sys
+
+        runner_exc = setup_manager.LocalSetupRunner()
+        orig_popen = subprocess.Popen
+        spawned: list[subprocess.Popen[bytes]] = []
+
+        def _sleep_popen(cmd, **kwargs):
+            p = orig_popen([sys.executable, "-c", "import time; time.sleep(10)"], **kwargs)
+            spawned.append(p)
+            return p
+
+        with (
+            mock.patch.object(setup_manager.subprocess, "Popen", side_effect=_sleep_popen),
+            mock.patch.object(setup_manager, "_measure_models_downloaded_gb", side_effect=RuntimeError("boom")),
+        ):
+            runner_exc._run(tmp_path / "qil.exe", str(tmp_path / "m_bc10"), "", "mirror", "turbo")
+        self.assertEqual(len(spawned), 1)
+        self.assertIsNotNone(spawned[0].poll())
+        self.assertEqual(runner_exc.get_status()["status"], "failed")
 
 
 if __name__ == "__main__":
