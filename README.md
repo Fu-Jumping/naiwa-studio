@@ -11,10 +11,10 @@
 一只大肚腩黄蛙带着 7 位圆润亲戚冲进你的电脑，离线免费画高清梗图——<br>
 不靠玄学写咒语 · 不锁死背景 · 无手奶蛋绝不偷长小手 · 四足奶狗绝不乱长黑鼻头！
 
-**[📦 直接下载 Windows 便携包 (v0.1.0)](https://github.com/Fu-Jumping/naiwa-studio/releases/latest)** · [✨ 实拍效果](#-界面与真机出图效果预览) · [🧩 认识 8 位奶家族](#-内置-8-位角色与-18-套原创风格) · [🚀 快速上手](#-快速开始独立桌面窗口--浏览器--打包-exe) · [English](README.en.md)
+**[📦 直接下载 Windows 便携包 (v0.1.1)](https://github.com/Fu-Jumping/naiwa-studio/releases/latest)** · [✨ 实拍效果](#-界面与真机出图效果预览) · [🧩 认识 8 位奶家族](#-内置-8-位角色与-18-套原创风格) · [🚀 快速上手](#-快速开始独立桌面窗口--浏览器--打包-exe) · [English](README.en.md)
 
 <p>
-  <a href="https://github.com/Fu-Jumping/naiwa-studio/releases/latest"><img src="assets/badges/release.svg" height="24" alt="Release v0.1.0" /></a>
+  <a href="https://github.com/Fu-Jumping/naiwa-studio/releases/latest"><img src="assets/badges/release.svg" height="24" alt="Release v0.1.1" /></a>
   <a href="https://github.com/Fu-Jumping/naiwa-studio/actions"><img src="assets/badges/ci.svg" height="24" alt="CI Win & Ubuntu" /></a>
   <a href="#-生图引擎配置界面体检--一键安装--env-均可"><img src="assets/badges/gpu-zh.svg" height="24" alt="本地显卡 4GB+ N/AMD/Intel" /></a>
   <a href="#-内置-8-位角色与-18-套原创风格"><img src="assets/badges/presets-zh.svg" height="24" alt="8 角色 18 画风 45 场景" /></a>
@@ -48,6 +48,11 @@
 | :---: | :---: |
 | ![Naiwa Studio 对话布局主界面](assets/ui-preview-main.png) | ![Naiwa Studio 工作台多图对比视图](assets/ui-preview-result.png) |
 
+<p align="center">
+  <img src="assets/ui-preview-caption.png" alt="Naiwa Studio 后期配字工作坊界面" width="100%" /><br>
+  <sub><b>后期配字工作坊 · 深色模式</b>（10 套模板 + 多图层 60fps 精灵拖拽 + 划词混排实时预览）</sub>
+</p>
+
 ### 本地 `Qwen-Image-2.1` 多参考实测样例（零锁背景 · 全画风迁移）
 
 > 以下全部样图均由本项目内置的**标准角色三视图**与**原创风格参考板**通过本地 `Qwen-Image-2.1` 实拍生成，未经过人工后期修图：
@@ -74,7 +79,7 @@
   - **角色套图**：勾选多位角色，一键按统一画风与场景批量出图。
   - **多人同框**：支持 2–4 位角色同框自然互动并防止角色间串色。
   - **自创「奶xx」两步入库**：先基于现有体态蓝本生成专属纯白三视图预览，确认满意后再保存入角色库随时调用。
-- **后期配字与生图彻底分离（配字工作坊）**：内置 **10 套梗图模板**（无配字、红底白字、顶部描边、电影字幕、上下双梗字、漫画气泡、底部白条、电影黑边、拍立得留白、爆炸框），右侧采用**一屏三段式紧凑检查器**（5×2 样式网格、双句对称输入框、单行字体/对齐/单图标竖排开关工具栏、双列独立文字色/底框色下拉与**自研圆角自定义调色器**——含二维饱和度/明度画布、胶囊色相条、HEX 输入与可选屏幕吸管，字号/描边 0%–200%/透明度滑块与九宫格并排，底部白条/电影黑边/拍立得支持「外扩拼接 / 原比例覆盖」双画幅模式，选「无配字」自动隐藏无效控件）；支持**同块划词局部多字号、单独改色与加粗/换字体混排**（四属性独立叠加、支持 `Ctrl+B` 加粗，常规/粗体字体分级加载并对宋体/楷体自适应合成加粗，横排基线对齐、竖排中轴对齐、先描边后填色不压字，带色点片段回显标签与增删自动偏移对齐）、**浮层模板中文竖排**（从上到下、从右向左 + 竖排标点自动适配）、**选中样式即显示占位文字预览**（无需先打字，直接输入即可替换），支持 **「随机一句」** 与按需弹出的**分场景灵感库浮层**；拖动时以**真实文字精灵 60fps 实时跟手**且画面**无角标与常驻框线遮挡**（仅悬停、拖动或键盘聚焦时浮现细线）；统一通过 **「添加文字」** 管理最多 **5 条**独立文字（文字 1 / 文字 2…，可任意组合对话气泡、爆炸框与字幕），内置**实时零落盘预览**、**生图前自动配字**、**同组/多选批量配字**与**一键复制成图**，全程不进入生图提示词、杜绝 AI 写字乱码，且始终完整保留无字原图。
+- **后期配字与生图彻底分离（配字工作坊）**：内置 **10 套梗图模板**（无配字、红底白字、顶部描边、电影字幕、上下双梗字、漫画气泡、底部白条、电影黑边、拍立得留白、爆炸框），右侧采用**一屏三段式紧凑检查器**（5×2 样式网格、双句对称输入框、单行字体/对齐/单图标竖排开关工具栏、双列独立文字色/底框色下拉与**自研圆角自定义调色器**——含二维饱和度/明度画布、胶囊色相条、HEX 输入与可选屏幕吸管，字号/描边 0%–250%/透明度滑块与九宫格并排，底部白条/电影黑边/拍立得支持「外扩拼接 / 原比例覆盖」双画幅模式，选「无配字」自动隐藏无效控件）；支持**同块划词局部多字号、单独改色与加粗/换字体混排**（四属性独立叠加、支持 `Ctrl+B` 加粗，常规/粗体字体分级加载并对宋体/楷体自适应合成加粗，横排基线对齐、竖排中轴对齐、先描边后填色不压字，带色点片段回显标签与增删自动偏移对齐）、**浮层模板中文竖排**（从上到下、从右向左 + 竖排标点自动适配）、**选中样式即显示占位文字预览**（无需先打字，直接输入即可替换），支持 **「随机一句」** 与按需弹出的**分场景灵感库浮层**；拖动时以**真实文字精灵 60fps 实时跟手**且画面**无角标与常驻框线遮挡**（仅悬停、拖动或键盘聚焦时浮现细线）；统一通过 **「添加文字」** 管理最多 **5 条**独立文字（文字 1 / 文字 2…，可任意组合对话气泡、爆炸框与字幕），内置**实时零落盘预览**、**生图前自动配字**、**同组/多选批量配字**与**一键复制成图**，全程不进入生图提示词、杜绝 AI 写字乱码，且始终完整保留无字原图。
 - **作品库与完整本地管理**：所有生成记录与收藏持久化保存在本机隔离目录，支持按角色/类型/关键词筛选、收藏管理、批量收藏、批量删除与一键导出 ZIP 压缩包。
 - **三通道生图引擎自由切换**：
   - **本地模型（`Qwen-Image-2.1`）**：完全离线、零额外费用，内置两种本地运行引擎（可在「设置 → 生图引擎 → 本地引擎设置」切换，默认按硬件自动推荐）：
@@ -114,7 +119,7 @@
 
 ## 🚀 快速开始（独立桌面窗口 / 浏览器 / 打包 EXE）
 
-> **只想直接开玩？** Windows 用户可直接前往 [GitHub Release `v0.1.0` 下载绿色便携压缩包](https://github.com/Fu-Jumping/naiwa-studio/releases/latest)（已内置双本地引擎，解压后双击 `NaiwaStudio.exe` 即可打开，免装 Python；若弹出未签名安全提示，点「更多信息 → 仍要运行」）。以下是从源码运行或自行打包的方式：
+> **只想直接开玩？** Windows 用户可直接前往 [GitHub Release `v0.1.1` 下载绿色便携压缩包](https://github.com/Fu-Jumping/naiwa-studio/releases/latest)（已内置双本地引擎与新版「后期配字工作坊」及全项目稳定性修复，解压后双击 `NaiwaStudio.exe` 即可打开，免装 Python；若弹出未签名安全提示，点「更多信息 → 仍要运行」）。
 
 ### 方式一：原生独立桌面窗口运行（推荐 Windows 用户）
 
@@ -124,7 +129,7 @@
 # 1. 安装桌面版依赖（含 Pillow、requests、pywebview、PyInstaller）
 pip install -r requirements-desktop.txt
 
-# 2. 启动独立桌面软件窗口（或直接双击根目录 启动NaiwaStudio.bat）
+# 2. 启动独立桌面软件窗口（或直接双击根目录 启动NaiwaStudio.bat；支持 --port 指定端口、--debug 开启调试工具）
 python desktop.py
 ```
 
@@ -151,8 +156,9 @@ pip install -r requirements.txt
 # 启动本地服务并自动打开默认浏览器（默认 8765 端口）
 python start.py
 
-# 常用参数：自定义端口 / 后台无浏览器启动 / Windows 脚本强制走浏览器模式
+# 常用参数：自定义端口（传 0 自动分配空闲端口）/ 后台无浏览器启动 / Windows 脚本强制走浏览器模式
 python start.py --port 9000
+python start.py --port 0
 python start.py --no-browser --port 8765
 启动NaiwaStudio.bat --browser
 ```
@@ -184,9 +190,13 @@ NAIWA_LOCAL_ENDPOINT=http://127.0.0.1:8188
 NAIWA_CLOUD_API_BASE=https://api.openai.com/v1
 NAIWA_CLOUD_API_KEY=你的密钥（仅保存在本机，严禁提交到仓库）
 NAIWA_CLOUD_MODEL=gpt-image-1
+
+# 可选运行参数：自定义作品数据目录 / 启动脚本默认监听端口
+NAIWA_DATA_DIR=D:\NaiwaStudio\studio_data
+NAIWA_PORT=8765
 ```
 
-两条路线的技术架构、8 GB 显存多图加速策略与空白画布前置机制详解，请参阅 [生图技术架构与多参考引擎设计](docs/architecture/image-generation-design.md)。
+两条路线的技术架构、8 GB 显存多图加速策略与空白画布前置机制详解，请参阅 [生图技术架构与多参考引擎设计](docs/architecture/image-generation-design.md)；V2 预设字段与配字接口规格请参阅 [预设数据结构与五层编译规范](docs/specs/preset-and-prompt-spec.md)。
 
 ---
 
@@ -223,8 +233,11 @@ nawa/
 ├── docs/                        # 中文架构设计、预设规范与快速上手指南
 ├── tests/                       # 自动化校验（仓规边界、编译器、后端安全、桌面打包、浏览器全流程）
 ├── .agents/skills/nawa-collab/  # 项目协作规范 Skill
+├── CHANGELOG.md
+├── CODE_OF_CONDUCT.md
 ├── CONTRIBUTING.md
 ├── COMMIT_CONVENTION.md
+├── THIRD_PARTY_LICENSES.txt
 └── LICENSE
 ```
 
@@ -245,6 +258,6 @@ python -m unittest discover -s tests -v
 ## 📄 开源协议与非商业声明
 
 - 本项目代码、原创配置与原创风格参考板以 [GNU AGPL-3.0](LICENSE) 开源。
-- 第三方内置/随包组件（`Phosphor Icons` 图标库，以及打包时可选附带的 `qil.exe` 与 `stable-diffusion.cpp` / `ggml`）均遵循 **MIT License**。
+- 第三方内置/随包组件（`Phosphor Icons` 图标库，以及打包时可选附带的 `qil.exe` 与 `stable-diffusion.cpp` / `ggml`）均遵循 **MIT License**；Windows 独立便携包内同时附带运行所需的 Python 依赖（如 `requests` Apache-2.0、`pywebview` BSD-3-Clause、`Pillow` MIT-CMU、`PyInstaller` GPLv2+ 引导程序豁免条款等），完整版本与版权声明见 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)。
 - 用户按需下载的 `Qwen-Image-2.1` 模型权重不随仓库分发，其使用遵循 **Alibaba Qwen Research License（非商业研究授权）**。
 - **非商业二次创作声明**：本项目仅用于开源技术研究与个人非商业娱乐表情包创作，请勿用于商标抢注、未经授权的商业授权或商业盈利运营。

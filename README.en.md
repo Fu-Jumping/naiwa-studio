@@ -11,10 +11,10 @@
 One chubby yellow frog plus 7 round relatives running offline on your PC for free—<br>
 No prompt witchcraft · Zero background lock-in · Armless Naidan never sprouts surprise hands · Quadruped Naigou keeps its signature no-nose grin!
 
-**[📦 Download Windows Portable (v0.1.0)](https://github.com/Fu-Jumping/naiwa-studio/releases/latest)** · [✨ Showcase](#-studio-screenshots--real-local-gpu-showcase) · [🧩 Meet the Cast](#-built-in-assets-schema_version-20) · [🚀 Quickstart](#-quickstart-desktop-window-standalone-exe-or-browser) · [简体中文](README.md)
+**[📦 Download Windows Portable (v0.1.1)](https://github.com/Fu-Jumping/naiwa-studio/releases/latest)** · [✨ Showcase](#-studio-screenshots--real-local-gpu-showcase) · [🧩 Meet the Cast](#-built-in-assets-schema_version-20) · [🚀 Quickstart](#-quickstart-desktop-window-standalone-exe-or-browser) · [简体中文](README.md)
 
 <p>
-  <a href="https://github.com/Fu-Jumping/naiwa-studio/releases/latest"><img src="assets/badges/release.svg" height="24" alt="Release v0.1.0" /></a>
+  <a href="https://github.com/Fu-Jumping/naiwa-studio/releases/latest"><img src="assets/badges/release.svg" height="24" alt="Release v0.1.1" /></a>
   <a href="https://github.com/Fu-Jumping/naiwa-studio/actions"><img src="assets/badges/ci.svg" height="24" alt="CI Win & Ubuntu" /></a>
   <a href="#-engine-configuration-guided-setup-one-click-install-or-env"><img src="assets/badges/gpu-en.svg" height="24" alt="Local GPU 4GB+ NV/AMD/Intel" /></a>
   <a href="#-built-in-assets-schema_version-20"><img src="assets/badges/presets-en.svg" height="24" alt="8 Chars 18 Styles 45 Scenes" /></a>
@@ -48,6 +48,11 @@ No prompt witchcraft · Zero background lock-in · Armless Naidan never sprouts 
 | :---: | :---: |
 | ![Naiwa Studio Dark Chat Layout](assets/ui-preview-main.png) | ![Naiwa Studio Light Workbench Multi-Image Grid](assets/ui-preview-result.png) |
 
+<p align="center">
+  <img src="assets/ui-preview-caption.png" alt="Naiwa Studio Caption Studio Modal" width="100%" /><br>
+  <sub><b>Caption Studio · Dark Mode</b> (10 Templates + Multi-Layer 60fps Sprite Drag + Inline Mixed Styling)</sub>
+</p>
+
 ### Real Local `Qwen-Image-2.1` Multi-Reference Outputs (Zero Background Lock-In)
 
 > All images below were generated locally via `Qwen-Image-2.1` directly from the repository's standardized character sheets and original style reference boards:
@@ -68,7 +73,7 @@ No prompt witchcraft · Zero background lock-in · Armless Naidan never sprouts 
 - **Blank-Canvas-First Routing (Zero Background Lock-In)**: Placing a target-ratio blank canvas at `<image1>` unlocks all **8 numeric aspect ratios** (`1:1`, `3:4`, `4:3`, `2:3`, `3:2`, `9:16`, `16:9`, `21:9`) and transfers style texture/palette from `<image3>` without locking the scene to the style board's background layout.
 - **Style-Scoped Scene Presets + Orthogonal Action & Outfit Presets**: All **18 original style boards** (6 Photography, 4 Classic Painting, 4 Printmaking, 4 Craft/Future) each ship with 2–3 exclusive environment-only scene presets (**45** exclusive scenes, plus `free` = **46** total) that switch dynamically with the active style, while a parallel **Action & Outfit Preset** library (`presets/actions.json`, **19** poses/props/wearables + `none` = **20** total) stays 100% independent of styles & scenes and automatically triggers armless/quadruped anatomy guardrails. Free-text and uploaded image styles plus two-layer conflict resolution remain fully supported.
 - **Single, Multi-Variation (1 / 2 / 4), Character Set & Group Modes**: Stream images into the stage as each finishes, compare in Grid or Focused Filmstrip view, reroll individual cards, or create custom `Nai-XX` 3-view sheets in a guided 2-step wizard.
-- **Offline Post-Captioning Studio & Persistent Works Library**: Separated strictly from image generation to prevent garbled AI text, shipping **10 crisp Pillow caption templates** (`none`, `redbar`, `topstroke`, `bottom_sub`, `meme_duet`, `bubble`, `whitebar`, `blackbar`, `polaroid`, `burst`) in a **one-screen 3-section compact inspector** (5×2 style grid, symmetric dual-line inputs, single-row font/align/vertical-toggle icon toolbar, dual independent Text/Fill-Stroke color dropdowns featuring a **rounded custom HSV color picker** with 2D SV pad, pill hue slider, HEX input & optional EyeDropper, size/stroke 0%–200%/opacity sliders paired beside a 3×3 anchor grid, **Append / Overlay** frame modes for `whitebar`/`blackbar`/`polaroid`, and auto-hidden inspector when set to `none`). Supports **inline mixed font sizes, per-phrase coloring, bold & font family (`fontBold` + `textSpans` / `subTextSpans`)**—all four attributes compose independently with a `Ctrl+B` bold shortcut, native regular/bold font loading plus size-adaptive synthetic bold for Songti/Kaiti, preset swatches or the custom HSV picker, two-pass stroke-then-fill rendering (zero kerning gap on same-scale color runs), true typographic baseline alignment (horizontal) and center-spine alignment (vertical), plus auto-tracked color-dot span chips, **true Chinese vertical text** (top-to-bottom, right-to-left with automatic vertical punctuation) on all 5 overlay styles, **instant sample-text previews on style selection** (type directly to replace), one-click **random phrase** plus an **on-demand phrase inspiration popover**, **60fps real-sprite drag-and-drop positioning** (with safe-margin clamping, arrow-key nudging, and a clean borderless preview canvas that only reveals thin neutral outlines on hover/drag/focus), a unified **"Add Text" multi-text model** supporting up to **5 independent draggable text items** (Text 1..5), **zero-disk live previews**, **pre-generation auto-captioning**, **batch captioning**, and **one-click image copy**—while always keeping clean uncaptioned originals. Filter (including captioned works), star, batch-manage, and export ZIP archives locally.
+- **Offline Post-Captioning Studio & Persistent Works Library**: Separated strictly from image generation to prevent garbled AI text, shipping **10 crisp Pillow caption templates** (`none`, `redbar`, `topstroke`, `bottom_sub`, `meme_duet`, `bubble`, `whitebar`, `blackbar`, `polaroid`, `burst`) in a **one-screen 3-section compact inspector** (5×2 style grid, symmetric dual-line inputs, single-row font/align/vertical-toggle icon toolbar, dual independent Text/Fill-Stroke color dropdowns featuring a **rounded custom HSV color picker** with 2D SV pad, pill hue slider, HEX input & optional EyeDropper, size/stroke 0%–250%/opacity sliders paired beside a 3×3 anchor grid, **Append / Overlay** frame modes for `whitebar`/`blackbar`/`polaroid`, and auto-hidden inspector when set to `none`). Supports **inline mixed font sizes, per-phrase coloring, bold & font family (`fontBold` + `textSpans` / `subTextSpans`)**—all four attributes compose independently with a `Ctrl+B` bold shortcut, native regular/bold font loading plus size-adaptive synthetic bold for Songti/Kaiti, preset swatches or the custom HSV picker, two-pass stroke-then-fill rendering (zero kerning gap on same-scale color runs), true typographic baseline alignment (horizontal) and center-spine alignment (vertical), plus auto-tracked color-dot span chips, **true Chinese vertical text** (top-to-bottom, right-to-left with automatic vertical punctuation) on all 5 overlay styles, **instant sample-text previews on style selection** (type directly to replace), one-click **random phrase** plus an **on-demand phrase inspiration popover**, **60fps real-sprite drag-and-drop positioning** (with safe-margin clamping, arrow-key nudging, and a clean borderless preview canvas that only reveals thin neutral outlines on hover/drag/focus), a unified **"Add Text" multi-text model** supporting up to **5 independent draggable text items** (Text 1..5), **zero-disk live previews**, **pre-generation auto-captioning**, **batch captioning**, and **one-click image copy**—while always keeping clean uncaptioned originals. Filter (including captioned works), star, batch-manage, and export ZIP archives locally.
 - **Three Execution Channels**:
   - **Local `Qwen-Image-2.1` (Offline & Free)** with two local runners selectable under **Settings → Generation Engine → Local Engine Settings** (defaults to `auto`):
     - **Classic Runner (`qil.exe`)**: Recommended for 8 GB+ NVIDIA GPUs (driver 580+) for the fastest local inference.
@@ -95,7 +100,7 @@ No prompt witchcraft · Zero background lock-in · Armless Naidan never sprouts 
 
 ## 🚀 Quickstart (Desktop Window, Standalone `.exe`, or Browser)
 
-> **Just want to jump in?** Windows users can grab the pre-built [v0.1.0 Portable ZIP from GitHub Releases](https://github.com/Fu-Jumping/naiwa-studio/releases/latest) (both local engines bundled—unzip and double-click `NaiwaStudio.exe`, no Python required; click **More info → Run anyway** if SmartScreen prompts for the unsigned `.exe`). Or run from source below:
+> **Just want to jump in?** Windows users can grab the pre-built [v0.1.1 Portable ZIP from GitHub Releases](https://github.com/Fu-Jumping/naiwa-studio/releases/latest) (includes both local engines, the upgraded Caption Studio, and full-stack stability fixes—unzip and double-click `NaiwaStudio.exe`, no Python required; click **More info → Run anyway** if SmartScreen prompts for the unsigned `.exe`).
 
 ### Option 1: Native Frameless Desktop Window (Recommended on Windows)
 
@@ -103,7 +108,7 @@ Uses lightweight `pywebview` (reusing the built-in Windows Edge WebView2 runtime
 
 ```bash
 pip install -r requirements-desktop.txt
-python desktop.py
+python desktop.py  # optional flags: --port <N>, --debug (opens WebView DevTools)
 ```
 
 ### Option 2: Build Turnkey Standalone Windows `.exe` & Portable ZIP (Zero-Setup PCs)
@@ -124,8 +129,9 @@ python start.py
 Or double-click `启动NaiwaStudio.bat` on Windows (auto-selects desktop window if `pywebview` is installed; pass `--browser` to force browser mode).
 
 Useful flags:
-- Custom port: `python start.py --port 9000`
+- Custom port (`0` selects a free ephemeral port): `python start.py --port 9000` / `python start.py --port 0`
 - Headless start without opening browser: `python start.py --no-browser --port 8765`
+- Desktop window flags: `python desktop.py --port 19000 --debug`
 
 ---
 
@@ -146,9 +152,40 @@ NAIWA_LOCAL_ENDPOINT=http://127.0.0.1:8188
 NAIWA_CLOUD_API_BASE=https://api.openai.com/v1
 NAIWA_CLOUD_API_KEY=your_local_api_key
 NAIWA_CLOUD_MODEL=gpt-image-1
+
+# Optional runtime overrides: persistent user data dir & launcher port
+NAIWA_DATA_DIR=D:\NaiwaStudio\studio_data
+NAIWA_PORT=8765
 ```
 
 See [docs/architecture/image-generation-design.md](docs/architecture/image-generation-design.md) and [docs/specs/preset-and-prompt-spec.md](docs/specs/preset-and-prompt-spec.md) for architecture and preset schema details.
+
+---
+
+## 📁 Directory Structure
+
+```text
+nawa/
+├── desktop.py                   # Native frameless desktop launcher (pywebview + window bridge)
+├── build_desktop.py             # Turnkey Windows .exe & portable ZIP builder
+├── start.py                     # Browser/headless launcher (zero-dependency .env loader)
+├── 启动NaiwaStudio.bat          # Windows launcher script (auto desktop window, supports --browser)
+├── requirements.txt             # Minimal core dependencies (Pillow, requests)
+├── requirements-desktop.txt     # Desktop & packaging dependencies (pywebview, PyInstaller)
+├── .env.example                 # Engine configuration template (no secrets)
+├── presets/                     # V2 presets (variants / styles / scenes / actions / params)
+├── app/                         # Backend services, compiler, engines, captioner & zero-build web UI
+├── assets/                      # Tracked character sheets, style boards, icon, showcase & screenshots
+├── docs/                        # Architecture, preset spec & quickstart docs (Chinese)
+├── tests/                       # Automated tests (hygiene, compiler, backend, caption, desktop, E2E)
+├── .agents/skills/nawa-collab/  # Repository collaboration skill
+├── CHANGELOG.md
+├── CODE_OF_CONDUCT.md
+├── CONTRIBUTING.md
+├── COMMIT_CONVENTION.md
+├── THIRD_PARTY_LICENSES.txt
+└── LICENSE
+```
 
 ---
 
@@ -165,6 +202,6 @@ python -m unittest discover -s tests -v
 ## 📄 License & Non-Commercial Notice
 
 - Code, presets, and original style boards are released under the [GNU AGPL-3.0 License](LICENSE).
-- Vendored/optionally bundled third-party components (`Phosphor Icons`, `qil.exe`, and `stable-diffusion.cpp` / `ggml`) are licensed under the **MIT License**.
+- Vendored/optionally bundled third-party components (`Phosphor Icons`, `qil.exe`, and `stable-diffusion.cpp` / `ggml`) are licensed under the **MIT License**. Windows portable builds also redistribute Python runtime dependencies (`requests` Apache-2.0, `pywebview` BSD-3-Clause, `Pillow` MIT-CMU, `PyInstaller` GPLv2-or-later w/ bootloader exception, etc.)—see [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) for full versions, notices, and license texts.
 - User-downloaded `Qwen-Image-2.1` model weights are not distributed with this repository and are governed by the **Alibaba Qwen Research License (non-commercial)**.
 - **Non-Commercial Fan Creation Notice**: Intended strictly for open-source technical learning and personal, non-commercial meme entertainment. Do not use generated assets for trademark registration or unauthorized commercial exploitation.

@@ -1,6 +1,6 @@
 # 贡献指南（Contributing Guide）
 
-欢迎参与 **Nawa（奶蛙抽象梗图生成项目）** 的共建！无论你是想补充新的“奶xx”变体预设、优化画风提示词、完善面向零基础用户的网页操作体验，还是修正文档错别字，我们都非常欢迎。
+欢迎参与 **Naiwa Studio（奶蛙抽象梗图创作工作台）** 的共建！无论你是想补充新的“奶xx”变体预设、优化画风提示词、完善面向零基础用户的网页操作体验，还是修正文档错别字，我们都非常欢迎。
 
 ---
 
@@ -21,7 +21,8 @@
 ## 二、仓库结构与可参与方向
 
 - `presets/`：V2 预设配置——8 位角色（`variants.json`）、18 套原创风格（`styles.json`）、风格专属场景（`scenes.json`）、独立动作预设（`actions.json`）与画幅/数量/通道参数（`params.json`）。适合新增角色三视图、补充原创艺术风格或趣味场景模板。
-- `app/` 与 `start.py`：本地 Web 应用服务端、后端适配器（云端 / 本地 / Demo 演示模式）与零基础友好前端页面。
+- `app/`、`start.py`、`desktop.py` 与 `build_desktop.py`：本地 Web 应用服务端、原生桌面窗口入口、Windows 独立 `.exe` 打包脚本、后端适配器（云端 / 本地 / Demo 演示模式）与零基础友好前端页面（依赖清单见 `requirements.txt` 与 `requirements-desktop.txt`）。
+- `CHANGELOG.md` 与 `THIRD_PARTY_LICENSES.txt`：版本更新日志与第三方组件授权声明。
 - `docs/`：生图方案设计、新手快速上手指南、预设与提示词规范文档。
 - `assets/`：受版本控制的项目展示图与界面预览截图。
 - `tests/`：仓库规范、后端接口与网页端到端自动化验证脚本。

@@ -13,13 +13,19 @@ description: Nawa（Naiwa Studio 奶蛙抽象梗图生成开源项目）项目�
 
 ```text
 nawa/
-├── presets/            # V2 预设配置（schema_version: 2.0；variants / styles / scenes / params）
-├── app/                # 后端服务、五层编译器、多通道引擎、后期配字、持久化与零构建前端（web/）
+├── presets/            # V2 预设配置（schema_version: 2.0；variants / styles / scenes / actions / params）
+├── app/                # 后端服务、五层编译器、多通道引擎、后期配字（captioner.py）、持久化与零构建前端（web/）
+├── desktop.py          # 原生无边框桌面窗口入口（pywebview）
+├── build_desktop.py    # Windows 独立 .exe 与绿色便携压缩包打包脚本
 ├── start.py            # 一键启动入口（含 .env 加载）
 ├── 启动NaiwaStudio.bat # Windows 双击启动脚本
+├── requirements.txt    # 核心运行依赖（Pillow, requests）
+├── requirements-desktop.txt # 桌面窗口与打包依赖（pywebview, PyInstaller）
 ├── docs/               # 中文优先的技术架构、预设规格与新手上手指南
-├── assets/             # 受 Git 跟踪的 8 角色三视图、12 原创风格板、实拍样图与界面截图
-├── tests/              # 自动化校验套件（仓规边界、编译器、后端安全、浏览器全流程）
+├── assets/             # 受 Git 跟踪的 8 角色三视图、18 原创风格板、实拍样图、徽章与界面截图
+├── tests/              # 自动化校验套件（仓规、编译器、配字工作坊、后端安全、桌面打包、浏览器全流程）
+├── CHANGELOG.md        # 版本更新日志
+├── THIRD_PARTY_LICENSES.txt # 第三方组件授权声明
 ├── .agents/skills/     # 本协作 Skill 所在位置
 └── _local/             # 【绝对隔离区】已被 .gitignore 忽略！存放本机数据、调研与临时脚本
 ```
@@ -52,7 +58,7 @@ nawa/
    - `scenes.json` 首项固定为 `id: "free"`；其余场景严格归属某个 `style_id`（跟着选定风格走，每套风格至少 2 个独有纯环境场景，不得硬绑定角色 `char_id`）；仅当与同风格参考板 3:4 构图天然契合时标记 `native_embed: true`。
    - `actions.json` 首项固定为 `id: "none"`；其余动作预设与风格/场景完全独立，只控制角色动作、穿搭或手持物品，不得包含 `style_id` 或 `char_id`。
 4. **参数预设（`presets/params.json`）**：
-   - 保留 8 档 64 对齐纯数字比例（`1:1`、`3:4`、`4:3`、`2:3`、`3:2`、`9:16`、`16:9`、`21:9`）、`generation_counts: [1, 2, 4]`、`quality_presets`、`caption_styles` 与 `channels`，确保 `defaults` 中所有 ID 真实有效。
+   - 保留 8 档 32 对齐纯数字比例（其中 `1:1`、`9:16`、`16:9`、`21:9` 为 64 对齐：`1:1`、`3:4`、`4:3`、`2:3`、`3:2`、`9:16`、`16:9`、`21:9`）、`generation_counts: [1, 2, 4]`、`quality_presets`、`caption_styles`（共 10 项：`none` + 5 种 `overlay` 浮层 + 4 种 `frame` 画幅模板）与 `channels`，确保 `defaults` 中所有 ID 真实有效。
 
 ---
 
