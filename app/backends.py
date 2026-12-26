@@ -1,13 +1,12 @@
 """Real multi-reference image generation backends for Naiwa Studio V2.
 
-Supports three production channels:
-1. `local_qwen`: Local Qwen-Image-2.1 via `qil.exe edit` with Blank-Canvas-First support,
-   non-blocking stdout reader thread, hard deadline + instant cancel, 8 GB VRAM aux-ref scaling,
-   capped monotonic progress, and 1-time transient cold-start retry.
+Supports two production channels:
+1. `local_qwen`: Local Qwen-Image-2.1 via `qil.exe edit` (8 GB+ NVIDIA) or `sd-cli.exe`
+   (4–6 GB / AMD / Intel Vulkan) with Blank-Canvas-First support, non-blocking stdout
+   reader thread, hard deadline + instant cancel, VRAM aux-ref scaling, capped monotonic
+   progress, and 1-time transient cold-start retry.
 2. `cloud_ref`: Cloud multi-image edit API (OpenAI `/images/edits` multipart upload) with
    URL normalization, SSRF/size/pixel-bomb download guards, and zero API key leakage.
-3. `demo`: Fast offline Pillow preview synthesizer using border flood-fill sprite extraction
-   (zero belly holes, zero neighbor-body cuts), clamped group layout, and dark/light backdrops.
 """
 
 from __future__ import annotations
@@ -30,13 +29,12 @@ import threading
 import time
 import urllib.parse
 import uuid
-from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
 import requests
-from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
+from PIL import Image, ImageOps
 
 from app.presets_loader import PresetBundle
 from app.prompt_compiler import CompiledTask
@@ -258,105 +256,6 @@ def _prepare_single_pose_char_ref(
     return out
 
 
-def _find_front_split_x(rgb: Image.Image) -> int:
-    """Find the vertical white valley separating view #1 from view #2 in a 3-view sheet."""
-    w, h = rgb.size
-    small_w = min(w, 344)
-    scale = small_w / max(1, w)
-    small_h = max(16, int(h * scale))
-    sm = rgb.resize((small_w, small_h), Image.Resampling.BILINEAR)
-    px = sm.load()
-    y0, y1 = int(small_h * 0.10), int(small_h * 0.74)
-    x_start, x_end = int(small_w * 0.24), int(small_w * 0.44)
-
-    # Measure max non-white darkness along each column in the upper/body band
-    col_scores: list[tuple[int, int]] = []
-    for x in range(x_start, min(small_w, x_end)):
-        non_white = 0
-        for y in range(y0, y1):
-            r, g, b = px[x, y]
-            if r < 235 or g < 235 or b < 235:
-                non_white += 1
-        col_scores.append((non_white, x))
-    if not col_scores:
-        return int(w * 0.34)
-    min_score = min(s for s, _ in col_scores)
-    # Pick midpoint of the widest clean valley near min_score
-    valleys = [x for s, x in col_scores if s <= min_score + 1]
-    best_x = valleys[len(valleys) // 2] if valleys else int(small_w * 0.34)
-    return max(1, min(w, int(best_x / scale)))
-
-
-def _extract_front_sprite(sheet_path: Path) -> Image.Image:
-    """Extract clean front character sprite using border flood-fill (ZERO belly holes, ZERO neighbor cuts)."""
-    # Prefer sibling front.png when available (already cleanly cropped 512x512 square!)
-    sibling_front = sheet_path.parent / "front.png"
-    src = sibling_front if (sheet_path.name == "sheet.png" and sibling_front.is_file()) else sheet_path
-
-    with Image.open(src) as raw:
-        rgb = _composite_white_rgb(raw)
-
-    if src == sheet_path and rgb.width > int(rgb.height * 1.25):
-        split_x = _find_front_split_x(rgb)
-        rgb = rgb.crop((0, 0, split_x, rgb.height))
-
-    # Downscale modestly before flood-fill for instant <15ms speed
-    if max(rgb.size) > 512:
-        rgb.thumbnail((512, 512), Image.Resampling.LANCZOS)
-
-    w, h = rgb.size
-    rgba = rgb.convert("RGBA")
-    px = rgba.load()
-
-    # Estimate studio background RGB from corners
-    corners = [px[0, 0][:3], px[w - 1, 0][:3], px[0, h - 1][:3], px[w - 1, h - 1][:3]]
-    bg_r = sum(c[0] for c in corners) // 4
-    bg_g = sum(c[1] for c in corners) // 4
-    bg_b = sum(c[2] for c in corners) // 4
-
-    def _is_backdrop(r: int, g: int, b: int) -> bool:
-        # Close to estimated white/off-white backdrop OR soft neutral studio floor shadow
-        if abs(r - bg_r) <= 18 and abs(g - bg_g) <= 18 and abs(b - bg_b) <= 18:
-            return True
-        sat = max(r, g, b) - min(r, g, b)
-        lum = (r + g + b) // 3
-        return sat <= 14 and lum >= 224
-
-    visited = bytearray(w * h)
-    q: deque[tuple[int, int]] = deque()
-    for x in range(w):
-        for y in (0, h - 1):
-            r, g, b, _ = px[x, y]
-            if _is_backdrop(r, g, b):
-                idx = y * w + x
-                if not visited[idx]:
-                    visited[idx] = 1
-                    q.append((x, y))
-    for y in range(h):
-        for x in (0, w - 1):
-            r, g, b, _ = px[x, y]
-            if _is_backdrop(r, g, b):
-                idx = y * w + x
-                if not visited[idx]:
-                    visited[idx] = 1
-                    q.append((x, y))
-
-    while q:
-        cx, cy = q.popleft()
-        px[cx, cy] = (0, 0, 0, 0)
-        for nx, ny in ((cx - 1, cy), (cx + 1, cy), (cx, cy - 1), (cx, cy + 1)):
-            if 0 <= nx < w and 0 <= ny < h:
-                nidx = ny * w + nx
-                if not visited[nidx]:
-                    r, g, b, _ = px[nx, ny]
-                    if _is_backdrop(r, g, b):
-                        visited[nidx] = 1
-                        q.append((nx, ny))
-
-    bbox = rgba.getbbox()
-    return rgba.crop(bbox) if bbox else rgba
-
-
 def _verify_output_png(path: Path) -> tuple[int, int] | None:
     if not path.is_file() or path.stat().st_size <= 0:
         return None
@@ -504,7 +403,7 @@ class LocalQwenBackend:
         qil = find_qil_executable(self.settings.get("local_qil_path"))
         if not qil:
             raise RuntimeError(
-                "未在本机检测到本地千问生图程序（qil.exe）。请在「设置 → 生图引擎」指定程序路径，或切换至「云端接口 / 演示模式」。"
+                "未在本机检测到本地千问生图程序（qil.exe）。请在「设置 → 生图引擎」指定程序路径，或切换至「云端接口」。"
             )
         return qil
 
@@ -1009,6 +908,7 @@ class LocalSDCppBackend:
         drain_done = threading.Event()
         seen_explicit_step = threading.Event()
         seen_sampling_step = threading.Event()
+        seen_encoding_phase = threading.Event()
         prog_lock = threading.Lock()
         max_reported_pct = [0]
         collected_logs: list[str] = []
@@ -1086,7 +986,8 @@ class LocalSDCppBackend:
                                 mapped = 18 + int(70 * (cur / tot))
                                 _emit_pct(mapped, f"低显存兼容引擎渲染中（第 {cur}/{tot} 步）…")
                         elif "qwen3vl" in low or "encoding condition" in low:
-                            _emit_pct(10, "正在理解提示词与参考图特征…")
+                            seen_encoding_phase.set()
+                            _emit_pct(14, "正在理解提示词与参考图特征…")
                         elif "decoding" in low and "latent" in low:
                             _emit_pct(90, "正在解码高清画面…")
             except OSError:
@@ -1107,7 +1008,10 @@ class LocalSDCppBackend:
                         continue
                     elapsed = max(1, int(time.time() - attempt_t0))
                     est_pct = min(84, max(3, int(84 * (1.0 - 1.0 / (1.0 + elapsed / (est_total_sec * 0.45))))))
-                    phase = "正在装载低显存模型与参考图" if elapsed < 15 else "低显存兼容引擎正在计算画面"
+                    if seen_encoding_phase.is_set():
+                        phase = "正在理解提示词与参考图特征" if elapsed < 20 else "低显存兼容引擎正在计算画面"
+                    else:
+                        phase = "正在装载低显存模型与参考图" if elapsed < 15 else "低显存兼容引擎正在计算画面"
                     _emit_pct(est_pct, f"{phase}（已耗时 {elapsed} 秒）…")
 
             hb_thread = threading.Thread(target=_heartbeat, daemon=True)
@@ -1696,159 +1600,3 @@ class CloudRefBackend:
             proc_register=proc_register,
         )
         return output_path
-
-
-class DemoBackend:
-    """Fast zero-dependency Pillow preview synthesizer for offline testing & GPU-less demos."""
-
-    def __init__(self, presets: PresetBundle) -> None:
-        self.presets = presets
-
-    def generate_image(
-        self,
-        task: CompiledTask,
-        output_path: Path,
-        quality: str = "turbo",
-        seed: int | None = None,
-        progress_cb: ProgressCallback | None = None,
-        cancel_event: threading.Event | None = None,
-        proc_register: ProcRegisterCallback | None = None,
-    ) -> GenerationResult:
-        t0 = time.time()
-        use_seed = seed if seed is not None else random.randint(100000, 999999999)
-        rng = random.Random(use_seed)
-        w, h = task.canvas_size
-
-        if progress_cb:
-            progress_cb(30, 100, "演示模式：准备目标画幅与角色参考图…")
-        time.sleep(0.12)
-        if cancel_event and cancel_event.is_set():
-            raise InterruptedError("已取消生成")
-
-        # Build background cleanly honoring solid white & dark night canvas_color
-        if task.reference_strategy == "solid_white_canvas":
-            bg = Image.new("RGB", (w, h), (255, 255, 255))
-            char_paths = task.reference_images[: len(task.target_char_ids)]
-        elif task.reference_strategy == "direct_style_embed":
-            style_path = task.reference_images[0]
-            char_paths = task.reference_images[1:]
-            bg = self._fit_bg(style_path, (w, h), rng)
-        elif task.reference_strategy == "blank_canvas_first" and len(task.reference_images) >= 2:
-            style_path = task.reference_images[-1]
-            char_paths = task.reference_images[:-1]
-            bg = self._fit_bg(style_path, (w, h), rng).filter(ImageFilter.GaussianBlur(radius=3))
-        else:
-            is_dark_canvas = sum(task.canvas_color) < 240
-            bg = self._make_gradient((w, h), rng, dark=is_dark_canvas)
-            char_paths = task.reference_images[: len(task.target_char_ids)]
-
-        if progress_cb:
-            progress_cb(70, 100, "演示模式：合成角色与风格氛围…")
-        time.sleep(0.12)
-        if cancel_event and cancel_event.is_set():
-            raise InterruptedError("已取消生成")
-
-        canvas = bg.convert("RGBA")
-        char_paths = char_paths[:4]
-        n_chars = max(1, len(char_paths))
-        target_h = int(h * (0.58 if n_chars == 1 else 0.44))
-        max_slot_w = max(32, int((w * 0.86) / n_chars))
-        total_w = 0
-        sprites: list[Image.Image] = []
-        for cp in char_paths:
-            sp = _extract_front_sprite(cp)
-            scale = target_h / max(1, sp.height)
-            new_w = max(32, int(sp.width * scale))
-            new_h = max(32, int(sp.height * scale))
-            if new_w > max_slot_w:
-                cap_scale = max_slot_w / new_w
-                new_w = max(32, int(new_w * cap_scale))
-                new_h = max(32, int(new_h * cap_scale))
-            sp_resized = sp.resize((new_w, new_h), Image.Resampling.LANCZOS)
-            if rng.random() > 0.55 and n_chars == 1:
-                sp_resized = sp_resized.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
-            sprites.append(sp_resized)
-            total_w += new_w
-
-        gap = int(w * 0.025) if n_chars > 1 else 0
-        span = total_w + gap * (len(sprites) - 1)
-        max_jitter = min(int(w * 0.04), max(0, (w - span - 24) // 2))
-        jitter = rng.randint(-max_jitter, max_jitter) if max_jitter > 0 else 0
-        start_x = (w - span) // 2 + jitter
-        cur_x = max(12, min(start_x, max(12, w - span - 12)))
-        base_y = int(h * 0.86)
-
-        draw_shadow = task.reference_strategy != "solid_white_canvas"
-        for sp in sprites:
-            px = cur_x
-            py = max(12, base_y - sp.height)
-            if draw_shadow:
-                sh_rx = int(sp.width * 0.14)
-                sh_ry = max(4, int(sp.height * 0.032))
-                blur_r = max(4, int(sp.height * 0.022))
-                shadow = Image.new("RGBA", canvas.size, (0, 0, 0, 0))
-                sdraw = ImageDraw.Draw(shadow)
-                sdraw.ellipse(
-                    [px + sh_rx, py + sp.height - sh_ry, px + sp.width - sh_rx, py + sp.height + sh_ry],
-                    fill=(15, 20, 30, 56),
-                )
-                shadow = shadow.filter(ImageFilter.GaussianBlur(radius=blur_r))
-                canvas = Image.alpha_composite(canvas, shadow)
-            canvas.alpha_composite(sp, (px, py))
-            cur_x += sp.width + gap
-
-        output_path.parent.mkdir(parents=True, exist_ok=True)
-        canvas.convert("RGB").save(output_path, "PNG")
-
-        if progress_cb:
-            progress_cb(100, 100, "演示预览完成")
-
-        return GenerationResult(
-            output_path=output_path,
-            seed=use_seed,
-            width=w,
-            height=h,
-            elapsed_sec=round(time.time() - t0, 1),
-            channel_used="demo",
-            reference_strategy=task.reference_strategy,
-        )
-
-    def _fit_bg(self, path: Path, size: tuple[int, int], rng: random.Random) -> Image.Image:
-        w, h = size
-        with Image.open(path) as raw:
-            im = _composite_white_rgb(raw)
-        src_w, src_h = im.size
-        target_ratio = w / h
-        src_ratio = src_w / src_h
-        if src_ratio > target_ratio:
-            new_w = int(src_h * target_ratio)
-            max_dx = max(0, src_w - new_w)
-            dx = rng.randint(0, max_dx) if max_dx > 0 else 0
-            im = im.crop((dx, 0, dx + new_w, src_h))
-        else:
-            new_h = int(src_w / target_ratio)
-            max_dy = max(0, src_h - new_h)
-            dy = rng.randint(0, max_dy) if max_dy > 0 else 0
-            im = im.crop((0, dy, src_w, dy + new_h))
-        im = im.resize((w, h), Image.Resampling.LANCZOS)
-        return ImageEnhance.Brightness(im).enhance(rng.uniform(0.92, 1.08))
-
-    def _make_gradient(self, size: tuple[int, int], rng: random.Random, dark: bool = False) -> Image.Image:
-        w, h = size
-        dark_palettes = [
-            ((16, 22, 36), (48, 38, 66)),
-            ((14, 24, 34), (32, 52, 74)),
-        ]
-        light_palettes = [
-            ((232, 239, 250), (249, 236, 214)),
-            ((224, 240, 232), (244, 232, 210)),
-            ((240, 228, 242), (218, 234, 248)),
-        ]
-        c1, c2 = rng.choice(dark_palettes if dark else light_palettes)
-        img = Image.new("RGB", (w, h), c1)
-        draw = ImageDraw.Draw(img)
-        for y in range(h):
-            t = y / max(1, h - 1)
-            col = tuple(int(c1[i] * (1 - t) + c2[i] * t) for i in range(3))
-            draw.line([(0, y), (w, y)], fill=col)
-        return img

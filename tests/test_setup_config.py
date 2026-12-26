@@ -144,7 +144,7 @@ class TestSetupConfiguration(unittest.TestCase):
         self.assertTrue(any("驱动" in pr for pr in p_miss["problems"]))
         self.assertTrue(any("磁盘" in pr for pr in p_miss["problems"]))
 
-    def test_fresh_gpu_pc_without_qil_never_strands_user_on_broken_local_channel(self) -> None:
+    def test_fresh_gpu_pc_without_qil_routes_cleanly_in_dual_channel_mode(self) -> None:
         fake_gpu = {"detected": True, "name": "NVIDIA GeForce RTX 4060", "vram_gb": 8.0, "free_vram_gb": 6.5}
         with (
             mock.patch.object(setup_manager, "_detect_gpu", return_value=fake_gpu),
@@ -154,10 +154,9 @@ class TestSetupConfiguration(unittest.TestCase):
             self.assertTrue(env["can_run_local"])
             self.assertFalse(env["qil_found"])
             self.assertFalse(env["local_ready"])
-            # MUST recommend immediately usable "demo", NOT broken "local_qwen"!
-            self.assertEqual(env["recommended_channel"], "demo")
+            self.assertEqual(env["recommended_channel"], "local_qwen")
 
-        # Same GPU when qil.exe exists BUT weights are missing -> qil_found=True, local_ready=False, recommended="demo"
+        # Same GPU when qil.exe exists BUT weights are missing -> qil_found=True, local_ready=False, recommended="local_qwen"
         fake_qil = Path(self._tmp.name) / "qil.exe"
         fake_qil.write_bytes(b"MZ")
         if os.name != "nt":
@@ -176,7 +175,28 @@ class TestSetupConfiguration(unittest.TestCase):
             self.assertTrue(env2["qil_found"])
             self.assertFalse(env2["models_ready"])
             self.assertFalse(env2["local_ready"])
-            self.assertEqual(env2["recommended_channel"], "demo")
+            self.assertEqual(env2["recommended_channel"], "local_qwen")
+
+        # Health endpoint exposes synced v0.1.1 version; demo channel rejected; legacy settings.json sanitized
+        health = requests.get(f"{self.base}/api/health", timeout=5).json()
+        self.assertEqual(health["version"], "0.1.1")
+        self.assertEqual(
+            requests.put(f"{self.base}/api/settings", json={"channel": "demo"}, timeout=5).status_code,
+            400,
+        )
+        self.assertEqual(
+            requests.post(f"{self.base}/api/generate", json={"charIds": ["naiwa"], "channel": "demo"}, timeout=5).status_code,
+            400,
+        )
+        from app.presets_loader import load_presets
+        from app.storage import StudioStorage
+
+        with tempfile.TemporaryDirectory() as tmp_legacy:
+            ld = Path(tmp_legacy) / "sd"
+            ld.mkdir(parents=True, exist_ok=True)
+            (ld / "settings.json").write_text(json.dumps({"channel": "demo"}), encoding="utf-8")
+            st_legacy = StudioStorage(REPO_ROOT, load_presets(REPO_ROOT), data_dir=ld)
+            self.assertEqual(st_legacy.get_internal_settings()["channel"], "local_qwen")
 
     def test_cloud_connectivity_endpoint_all_outcomes_and_security(self) -> None:
         # 1. Valid unsaved key + model found -> 200 ok=True
@@ -465,7 +485,7 @@ class TestSetupConfiguration(unittest.TestCase):
         self.assertEqual(setup_manager.resolve_effective_local_engine("sdcpp", True, True, True, True, False, False), ("sdcpp", "sdcpp"))
         self.assertEqual(setup_manager.resolve_effective_local_engine("qil", False, False, False, True, True, True), ("qil", "qil"))
 
-        # Low-VRAM NVIDIA & AMD GPUs report sdcpp_eligible=True, can_run_local=True; pure CPU reports demo
+        # Low-VRAM NVIDIA & AMD GPUs recommend local_qwen (sdcpp); pure CPU recommends cloud_ref
         no_nv = {"detected": False, "name": None, "vram_gb": 0.0, "free_vram_gb": 0.0, "driver_version": None, "vendor": None}
         amd_gpu = [{"detected": True, "vendor": "amd", "name": "AMD Radeon RX 6600", "vram_gb": 4.0, "free_vram_gb": 0.0, "driver_version": "31.0", "vram_capped_4gb": True, "vulkan_capable": True}]
         with (
@@ -480,7 +500,7 @@ class TestSetupConfiguration(unittest.TestCase):
             self.assertTrue(env_amd["sdcpp_eligible"])
             self.assertEqual(env_amd["effective_local_engine"], "sdcpp")
             self.assertEqual(env_amd["preferred_install_engine"], "sdcpp")
-            self.assertEqual(env_amd["recommended_channel"], "demo")
+            self.assertEqual(env_amd["recommended_channel"], "local_qwen")
 
         old_nv = {"detected": True, "vendor": "nvidia", "name": "NVIDIA GTX 1650", "vram_gb": 4.0, "free_vram_gb": 3.5, "driver_version": "536.23"}
         with (
@@ -505,7 +525,7 @@ class TestSetupConfiguration(unittest.TestCase):
             env_cpu = setup_manager.inspect_environment(REPO_ROOT, settings={}, data_dir=self.data_dir)
             self.assertFalse(env_cpu["can_run_local"])
             self.assertEqual(env_cpu["effective_local_engine"], "none")
-            self.assertEqual(env_cpu["recommended_channel"], "demo")
+            self.assertEqual(env_cpu["recommended_channel"], "cloud_ref")
 
         # Settings API & /api/setup/test-engine accept all 4 new keys
         put = requests.put(
@@ -662,21 +682,31 @@ class TestSetupConfiguration(unittest.TestCase):
 
         tmp_path = Path(self._tmp.name)
 
-        # --- BC-12: _describe_exe_path_error checks DRIVE_REMOTE before Path.exists() ---
+        # --- BC-12: _describe_exe_path_error blocks UNC & (on Windows) DRIVE_REMOTE before Path.exists() ---
         exists_called = False
 
         def _fail_exists(p_self: Path) -> bool:
             nonlocal exists_called
             exists_called = True
-            raise AssertionError("Path.exists() called before DRIVE_REMOTE check")
+            raise AssertionError("Path.exists() called before UNC/DRIVE_REMOTE check")
 
-        with (
-            mock.patch.object(setup_manager, "_win_drive_type", return_value=setup_manager.DRIVE_REMOTE),
-            mock.patch.object(Path, "exists", _fail_exists),
-        ):
-            msg = setup_manager._describe_exe_path_error(r"Z:\qil.exe", setup_manager.ALLOWED_QIL_NAMES, "程序", r"D:\qil.exe", "qil.exe")
-        self.assertIn("网络映射盘", msg or "")
+        with mock.patch.object(Path, "exists", _fail_exists):
+            unc_msg = setup_manager._describe_exe_path_error(
+                r"\\evil-server\share\qil.exe", setup_manager.ALLOWED_QIL_NAMES, "程序", r"D:\qil.exe", "qil.exe"
+            )
+        self.assertIn("网络共享", unc_msg or "")
         self.assertFalse(exists_called)
+
+        if os.name == "nt":
+            with (
+                mock.patch.object(setup_manager, "_win_drive_type", return_value=setup_manager.DRIVE_REMOTE),
+                mock.patch.object(Path, "exists", _fail_exists),
+            ):
+                msg = setup_manager._describe_exe_path_error(
+                    r"Z:\qil.exe", setup_manager.ALLOWED_QIL_NAMES, "程序", r"D:\qil.exe", "qil.exe"
+                )
+            self.assertIn("网络映射盘", msg or "")
+            self.assertFalse(exists_called)
 
         # --- BC-02: _extract_sdcpp_zip_safe blocks collisions, entry cap, skips symlinks, leaves dst clean ---
         dst_clean = tmp_path / "dst_atomic"

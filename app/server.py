@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from app import APP_VERSION
-from app.backends import CloudRefBackend, DemoBackend, LocalQwenBackend, LocalSDCppBackend
+from app.backends import CloudRefBackend, LocalQwenBackend, LocalSDCppBackend
 from app.captioner import is_caption_active, normalize_caption_config
 from app.presets_loader import PresetBundle, load_presets
 from app.prompt_compiler import CompileRequest, compile_generation_tasks, enhance_scene_prompt
@@ -61,7 +61,7 @@ def _create_local_backend(
         return LocalSDCppBackend(settings, tmp_dir, presets=presets, env_info=env_info)
     return LocalQwenBackend(settings, tmp_dir, presets=presets)
 
-VALID_CHANNELS = {"local_qwen", "cloud_ref", "demo"}
+VALID_CHANNELS = {"local_qwen", "cloud_ref"}
 VALID_STYLE_MODES = {"world", "custom", "ref"}
 MAX_RETAINED_TERMINAL_JOBS = 200
 EXPLICIT_MIME_MAP: dict[str, str] = {
@@ -193,7 +193,7 @@ class JobManager:
             settings = self.storage.get_internal_settings()
             custom_chars = self.storage.list_custom_characters()
 
-            channel = str(payload.get("channel") or settings.get("channel") or "demo").strip()
+            channel = str(payload.get("channel") or settings.get("channel") or "local_qwen").strip()
             if channel not in VALID_CHANNELS:
                 raise ValueError(f"不支持的生图通道：{channel}")
 
@@ -513,7 +513,7 @@ class JobManager:
             )
         if channel == "cloud_ref":
             return CloudRefBackend(settings, tmp_dir=self.storage.tmp_dir)
-        return DemoBackend(self.presets)
+        raise ValueError(f"不支持的生图通道：{channel}")
 
     def _run_loop(self) -> None:
         while True:
@@ -1277,7 +1277,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 raw_name = raw_input.removeprefix("奶").strip()
                 trait = str(body.get("trait") or "").strip()
                 base_id = str(body.get("baseCharId") or "naiwa").strip()
-                channel = str(body.get("channel") or "demo").strip()
+                channel = str(body.get("channel") or self.server.storage.get_internal_settings().get("channel") or "local_qwen").strip()
                 if channel not in VALID_CHANNELS:
                     raise ValueError(f"不支持的生图通道：{channel}")
                 if not raw_name or not trait or "\x00" in raw_name or "\x00" in trait:
@@ -1289,7 +1289,6 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 base_sheet = self.server.presets.resolve_path(base["sheet_path"])
                 preview_name = f"cc_prev_{uuid.uuid4().hex[:10]}.png"
                 preview_path = self.server.storage.tmp_dir / preview_name
-                is_demo_placeholder = False
 
                 try:
                     if self.server._shutdown_event.is_set():
@@ -1323,7 +1322,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                         finally:
                             proc_reg(None)
                             self.server.gpu_lock.release()
-                    elif channel == "cloud_ref":
+                    else:
                         prompt = self.server.presets.custom_template["sheet_prompt_pattern"].format(
                             name=full_name, trait=trait
                         )
@@ -1334,12 +1333,6 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                             preview_path,
                             cancel_event=self.server._shutdown_event,
                         )
-                    else:
-                        is_demo_placeholder = True
-                        from PIL import Image as _Img
-
-                        with _Img.open(base_sheet) as im:
-                            im.convert("RGB").save(preview_path, "PNG")
                 except InterruptedError as exc:
                     preview_path.unlink(missing_ok=True)
                     self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
@@ -1355,7 +1348,6 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                         "trait": trait,
                         "baseCharId": base_id,
                         "previewUrl": f"data/tmp/{preview_name}",
-                        "isDemoPlaceholder": is_demo_placeholder,
                     },
                 )
                 return

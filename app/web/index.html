@@ -74,7 +74,7 @@
             </button>
             <button type="button" class="pill-btn" id="open-engine-btn" title="切换或配置生图引擎">
               <span class="status-dot" id="engine-status-dot" aria-hidden="true"></span>
-              <span id="engine-label">本地模型</span>
+              <span id="engine-label">检测引擎…</span>
             </button>
           </div>
 
@@ -381,7 +381,7 @@
 
                   <button type="button" class="toolbar-btn" id="channel-trigger" popovertarget="channel-popover" title="切换生图引擎">
                     <i class="ph ph-cpu" aria-hidden="true"></i>
-                    <span id="chat-channel-label">本地模型</span>
+                    <span id="chat-channel-label">检测引擎…</span>
                   </button>
 
                   <button type="button" class="icon-btn icon-btn-bordered" id="enhance-btn" aria-label="补全光影细节" title="自动补全画面光影与镜头细节">
@@ -513,7 +513,6 @@
                 <select id="wb-channel-select" class="native-select native-select-compact">
                   <option value="local_qwen">本地模型</option>
                   <option value="cloud_ref">云端接口</option>
-                  <option value="demo">演示模式</option>
                 </select>
               </div>
 
@@ -796,7 +795,6 @@
     <div class="popover-list" id="channel-list">
       <button type="button" class="popover-option active" data-channel="local_qwen">本地模型（Qwen-Image-2.1）</button>
       <button type="button" class="popover-option" data-channel="cloud_ref">云端接口（多图参考）</button>
-      <button type="button" class="popover-option" data-channel="demo">演示模式</button>
     </div>
   </div>
 
@@ -871,7 +869,7 @@
           <img src="assets/characters/xiaonaiwa/front.png" alt="" width="28" height="28" class="rail-avatar" />
           <div class="rail-meta">
             <strong>Naiwa Studio</strong>
-            <span>v0.1.0 本地完整版</span>
+            <span>v0.1.1 本地完整版</span>
           </div>
         </div>
       </aside>
@@ -1023,13 +1021,6 @@
                     <span class="status-pill">5–15 秒</span>
                   </div>
                   <span>接入支持参考图的云端生图服务，无需独立显卡。</span>
-                </button>
-                <button type="button" class="layout-option-card" data-engine-choice="demo">
-                  <div class="route-card-head">
-                    <span class="card-title-row"><i class="ph ph-sparkle card-icon-sm" aria-hidden="true"></i><strong>演示模式</strong></span>
-                    <span class="status-pill">即时预览</span>
-                  </div>
-                  <span>无需显卡与密钥，快速体验全部创作与批处理交互。</span>
                 </button>
               </div>
             </div>
@@ -1642,7 +1633,7 @@
           <div class="scan-item"><span class="scan-k">已有模型</span><strong class="scan-v ok-text" id="onboard-scan-engine">检测中…</strong></div>
         </div>
       </div>
-      <div class="onboard-routes onboard-routes-3">
+      <div class="onboard-routes">
         <button type="button" class="layout-option-card active" data-onboard-route="local">
           <div class="route-card-head">
             <span class="card-title-row"><i class="ph ph-cpu card-icon-sm" aria-hidden="true"></i><strong>本地模型</strong></span>
@@ -1656,13 +1647,6 @@
             <span class="status-pill" id="onboard-cloud-badge">轻薄本首选</span>
           </div>
           <span>无需独立显卡，填入 API Key 并连通测试通过后即可 5–15 秒出高清图。</span>
-        </button>
-        <button type="button" class="layout-option-card" data-onboard-route="demo">
-          <div class="route-card-head">
-            <span class="card-title-row"><i class="ph ph-sparkle card-icon-sm" aria-hidden="true"></i><strong>演示模式</strong></span>
-            <span class="status-pill ok">零配置</span>
-          </div>
-          <span>无需显卡与密钥，立即体验全部构图、套图、后期配字与打包导出交互。</span>
         </button>
       </div>
       <div class="onboard-progress-box" id="onboard-progress-box" hidden>

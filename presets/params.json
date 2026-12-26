@@ -29,8 +29,7 @@
   ],
   "channels": [
     { "id": "local_qwen", "label": "本地模型（Qwen-Image-2.1）", "short": "本地模型" },
-    { "id": "cloud_ref", "label": "云端接口（多图参考）", "short": "云端接口" },
-    { "id": "demo", "label": "演示模式", "short": "演示模式" }
+    { "id": "cloud_ref", "label": "云端接口（多图参考）", "short": "云端接口" }
   ],
   "defaults": {
     "char_id": "naiwa",

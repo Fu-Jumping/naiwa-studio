@@ -13,6 +13,7 @@ import requests
 from PIL import Image
 
 from app.server import create_server
+from tests._mock_cloud import LocalMockCloudServer
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -22,6 +23,8 @@ class TestBackendAPI(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.data_dir = Path(self._tmp.name) / "studio_data"
         self.server = create_server(host="127.0.0.1", port=0, repo_root=REPO_ROOT, data_dir=self.data_dir)
+        self.mock_cloud = LocalMockCloudServer().start()
+        self.mock_cloud.configure_server(self.server)
         self.port = self.server.server_address[1]
         self.base = f"http://127.0.0.1:{self.port}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -32,6 +35,7 @@ class TestBackendAPI(unittest.TestCase):
         self.server.shutdown()
         self.server.server_close()
         self.thread.join(timeout=2.0)
+        self.mock_cloud.stop()
         self._tmp.cleanup()
 
     def _wait_job(self, job_id: str, timeout: float = 15.0) -> dict:
@@ -60,7 +64,7 @@ class TestBackendAPI(unittest.TestCase):
         self.assertEqual(ins.status_code, 200)
         self.assertIn("recommended_channel", ins.json())
 
-    def test_multi_image_demo_generation_caption_and_zip_export(self) -> None:
+    def test_multi_image_cloud_generation_caption_and_zip_export(self) -> None:
         # 1. Generate 2 variations at 1:1 ratio with solid_bg
         resp = requests.post(
             f"{self.base}/api/generate",
@@ -73,7 +77,7 @@ class TestBackendAPI(unittest.TestCase):
                 "ratio": "1:1",
                 "scene": "开心大笑表情特写",
                 "solidBg": True,
-                "channel": "demo",
+                "channel": "cloud_ref",
             },
             timeout=5,
         )
@@ -185,7 +189,7 @@ class TestBackendAPI(unittest.TestCase):
     def test_two_step_custom_character_creation(self) -> None:
         prev = requests.post(
             f"{self.base}/api/custom-characters/preview",
-            json={"name": "企鹅", "trait": "黑背小翅膀橘色扁嘴", "baseCharId": "xiaonaiwa", "channel": "demo"},
+            json={"name": "企鹅", "trait": "黑背小翅膀橘色扁嘴", "baseCharId": "xiaonaiwa", "channel": "cloud_ref"},
             timeout=5,
         )
         self.assertEqual(prev.status_code, 200)
@@ -221,7 +225,7 @@ class TestBackendAPI(unittest.TestCase):
                 "worldId": "azure_horizon",
                 "ratio": "3:4",
                 "scene": "站在南极冰川上挥手",
-                "channel": "demo",
+                "channel": "cloud_ref",
             },
             timeout=5,
         )
@@ -239,7 +243,7 @@ class TestBackendAPI(unittest.TestCase):
         # Whitespace or single "奶" name rejected
         bad_name = requests.post(
             f"{self.base}/api/custom-characters/preview",
-            json={"name": "奶", "trait": "测试特征", "baseCharId": "naiwa", "channel": "demo"},
+            json={"name": "奶", "trait": "测试特征", "baseCharId": "naiwa", "channel": "cloud_ref"},
             timeout=5,
         )
         self.assertEqual(bad_name.status_code, 400)
@@ -420,11 +424,11 @@ class TestBackendAPI(unittest.TestCase):
     def test_input_validation_non_destructive_replace_and_orphan_cleanup(self) -> None:
         # Bad types / NaN / unknown worldId / empty ZIP -> HTTP 400 (never 500!)
         for payload in (
-            {"charIds": "naiwa", "channel": "demo"},
-            {"charIds": ["naiwa"], "genCount": "2", "channel": "demo"},
-            {"charIds": ["naiwa"], "genCount": 99, "channel": "demo"},
-            {"charIds": ["naiwa"], "styleMode": "world", "worldId": "no_such_style", "channel": "demo"},
-            {"charIds": ["naiwa"], "rerollWorkId": "missing_work_id", "channel": "demo"},
+            {"charIds": "naiwa", "channel": "cloud_ref"},
+            {"charIds": ["naiwa"], "genCount": "2", "channel": "cloud_ref"},
+            {"charIds": ["naiwa"], "genCount": 99, "channel": "cloud_ref"},
+            {"charIds": ["naiwa"], "styleMode": "world", "worldId": "no_such_style", "channel": "cloud_ref"},
+            {"charIds": ["naiwa"], "rerollWorkId": "missing_work_id", "channel": "cloud_ref"},
         ):
             r = requests.post(f"{self.base}/api/generate", json=payload, timeout=5)
             self.assertEqual(r.status_code, 400, f"Expected 400 for {payload}, got {r.status_code}: {r.text}")
@@ -446,7 +450,7 @@ class TestBackendAPI(unittest.TestCase):
         sid = sess["id"]
         g1 = requests.post(
             f"{self.base}/api/generate",
-            json={"sessionId": sid, "charIds": ["naiwa"], "genCount": 1, "scene": "测试一", "channel": "demo"},
+            json={"sessionId": sid, "charIds": ["naiwa"], "genCount": 1, "scene": "测试一", "channel": "cloud_ref"},
             timeout=5,
         )
         j1 = self._wait_job(g1.json()["id"])
@@ -476,7 +480,7 @@ class TestBackendAPI(unittest.TestCase):
         old_img_file = self.server.storage.resolve_media_url(w1["image"])
         g2 = requests.post(
             f"{self.base}/api/generate",
-            json={"sessionId": sid, "charIds": ["naidan"], "genCount": 1, "scene": "测试二", "channel": "demo"},
+            json={"sessionId": sid, "charIds": ["naidan"], "genCount": 1, "scene": "测试二", "channel": "cloud_ref"},
             timeout=5,
         )
         j2 = self._wait_job(g2.json()["id"])
@@ -497,18 +501,23 @@ class TestBackendAPI(unittest.TestCase):
         del_missing = requests.delete(f"{self.base}/api/sessions/{sid}/runs/not_exist", timeout=5)
         self.assertEqual(del_missing.status_code, 404)
 
-    def test_demo_sprite_extraction_captioner_extremes_and_dotenv(self) -> None:
-        from app.backends import _extract_front_sprite
+    def test_upload_captioner_extremes_and_dotenv(self) -> None:
         from app.captioner import render_captioned_image
         import start as launcher
 
-        # 1. Demo sprite extraction keeps Naiwa's cream belly 100% opaque (ZERO flood-fill belly holes!)
-        naiwa_sprite = _extract_front_sprite(REPO_ROOT / "assets/characters/naiwa/sheet.png")
-        w, h = naiwa_sprite.size
-        center_alpha = naiwa_sprite.getpixel((w // 2, int(h * 0.62)))[3]
-        self.assertEqual(center_alpha, 255)
-        # Corner remains cleanly transparent
-        self.assertEqual(naiwa_sprite.getpixel((0, 0))[3], 0)
+        # 1. Retired demo channel rejected cleanly on both /api/generate and /api/custom-characters/preview
+        self.assertEqual(
+            requests.post(f"{self.base}/api/generate", json={"charIds": ["naiwa"], "channel": "demo"}, timeout=5).status_code,
+            400,
+        )
+        self.assertEqual(
+            requests.post(
+                f"{self.base}/api/custom-characters/preview",
+                json={"name": "企鹅", "trait": "测试", "baseCharId": "naiwa", "channel": "demo"},
+                timeout=5,
+            ).status_code,
+            400,
+        )
 
         # 2. Transparent PNG upload composites onto white cleanly (no black premultiply border)
         rgba_buf = io.BytesIO()
@@ -655,7 +664,7 @@ class TestBackendAPI(unittest.TestCase):
         from unittest import mock
         from PIL import ImageFont
         from app import captioner
-        from app.backends import CloudRefBackend, DemoBackend, LocalQwenBackend
+        from app.backends import CloudRefBackend, LocalQwenBackend
         from app.prompt_compiler import CompileRequest, compile_generation_tasks
 
         # --- M8: keep_versions=False replacing an active empty running job walks back to last non-empty run ---
@@ -663,7 +672,7 @@ class TestBackendAPI(unittest.TestCase):
         sid = sess["id"]
         g1 = requests.post(
             f"{self.base}/api/generate",
-            json={"sessionId": sid, "charIds": ["naiwa"], "genCount": 1, "scene": "版本一", "channel": "demo"},
+            json={"sessionId": sid, "charIds": ["naiwa"], "genCount": 1, "scene": "版本一", "channel": "cloud_ref"},
             timeout=5,
         )
         j1 = self._wait_job(g1.json()["id"])
@@ -690,7 +699,7 @@ class TestBackendAPI(unittest.TestCase):
         # --- M9: DELETE /api/custom-characters/<cid> cancels and waits for active jobs referencing cid ---
         prev = requests.post(
             f"{self.base}/api/custom-characters/preview",
-            json={"name": "卡皮", "trait": "头顶小橘子", "baseCharId": "naiwa", "channel": "demo"},
+            json={"name": "卡皮", "trait": "头顶小橘子", "baseCharId": "naiwa", "channel": "cloud_ref"},
             timeout=5,
         ).json()
         cc = requests.post(
@@ -706,7 +715,7 @@ class TestBackendAPI(unittest.TestCase):
         cid = cc["id"]
         started_ev = threading.Event()
 
-        def _slow_demo_gen(self_b, task, output_path, quality="turbo", seed=None, progress_cb=None, cancel_event=None, proc_register=None):
+        def _slow_cloud_gen(self_b, task, output_path, quality="turbo", seed=None, progress_cb=None, cancel_event=None, proc_register=None):
             started_ev.set()
             deadline = time.time() + 5.0
             while time.time() < deadline:
@@ -715,10 +724,10 @@ class TestBackendAPI(unittest.TestCase):
                 time.sleep(0.03)
             raise RuntimeError("did not cancel")
 
-        with mock.patch.object(DemoBackend, "generate_image", _slow_demo_gen):
+        with mock.patch.object(CloudRefBackend, "generate_image", _slow_cloud_gen):
             gen_cc = requests.post(
                 f"{self.base}/api/generate",
-                json={"charIds": [cid], "genCount": 1, "scene": "散步", "channel": "demo"},
+                json={"charIds": [cid], "genCount": 1, "scene": "散步", "channel": "cloud_ref"},
                 timeout=5,
             )
             self.assertEqual(gen_cc.status_code, 202)
@@ -786,11 +795,12 @@ class TestBackendAPI(unittest.TestCase):
             release_post_ev.set()
             j_cloud = self._wait_job(jid_cloud, timeout=5.0)
             self.assertEqual(j_cloud["status"], "cancelled")
+        self.mock_cloud.configure_server(self.server)
 
         # --- L19: Input validation alignment (charIds>8, group>4, \x00 in /save, strict optional bools) ---
         nine_chars = ["naiwa"] * 9
         self.assertEqual(
-            requests.post(f"{self.base}/api/generate", json={"charIds": nine_chars, "channel": "demo"}, timeout=5).status_code,
+            requests.post(f"{self.base}/api/generate", json={"charIds": nine_chars, "channel": "cloud_ref"}, timeout=5).status_code,
             400,
         )
         self.assertEqual(
@@ -800,7 +810,7 @@ class TestBackendAPI(unittest.TestCase):
         self.assertEqual(
             requests.post(
                 f"{self.base}/api/generate",
-                json={"charIds": ["naiwa", "xiaonaiwa", "naidan", "naishu", "naidou"], "genMode": "group", "channel": "demo"},
+                json={"charIds": ["naiwa", "xiaonaiwa", "naidan", "naishu", "naidou"], "genMode": "group", "channel": "cloud_ref"},
                 timeout=5,
             ).status_code,
             400,
@@ -817,7 +827,7 @@ class TestBackendAPI(unittest.TestCase):
             self.assertEqual(
                 requests.post(
                     f"{self.base}/api/generate",
-                    json={"charIds": ["naiwa"], "channel": "demo", bad_bool_field: "yes"},
+                    json={"charIds": ["naiwa"], "channel": "cloud_ref", bad_bool_field: "yes"},
                     timeout=5,
                 ).status_code,
                 400,
@@ -852,7 +862,7 @@ class TestBackendAPI(unittest.TestCase):
         # 2. save_custom_character cleans up cdir on error
         prev2 = requests.post(
             f"{self.base}/api/custom-characters/preview",
-            json={"name": "企鹅二", "trait": "测试清理", "baseCharId": "naiwa", "channel": "demo"},
+            json={"name": "企鹅二", "trait": "测试清理", "baseCharId": "naiwa", "channel": "cloud_ref"},
             timeout=5,
         ).json()
         prev2_path = self.server.storage.resolve_media_url(prev2["previewUrl"])
@@ -1054,6 +1064,31 @@ class TestBackendAPI(unittest.TestCase):
         self.assertTrue(step_ev and 40 <= step_ev[0] <= 70, sd_events)
         self.assertTrue(vae_ev and vae_ev[0] >= 90, sd_events)
 
+        # #5c regression: heartbeat must preserve encoding phase text instead of reverting to loading text
+        enc_sd_py = fake_dir / "fake_sd_enc.py"
+        enc_sd_py.write_text(
+            "import sys, time\n"
+            "from PIL import Image\n"
+            "print('encoding condition with qwen3vl', flush=True)\n"
+            "time.sleep(2.2)\n"
+            "Image.new('RGB', (64, 64), (10, 20, 30)).save(sys.argv[1])\n",
+            encoding="utf-8",
+        )
+        enc_events: list[tuple[int, str]] = []
+        out_enc = self.data_dir / "tmp" / "sd_enc_parse.png"
+        chosen._run_sdcpp_command(
+            Path(sys.executable),
+            [sys.executable, str(enc_sd_py), str(out_enc)],
+            out_enc,
+            est_total_sec=20.0,
+            progress_cb=lambda cur, _tot, msg: enc_events.append((cur, msg)),
+        )
+        enc_idx = next((i for i, (_, m) in enumerate(enc_events) if "理解提示词" in m), None)
+        self.assertIsNotNone(enc_idx, enc_events)
+        assert enc_idx is not None
+        for _, m in enc_events[enc_idx:]:
+            self.assertNotIn("正在装载低显存模型", m, enc_events)
+
         # Custom character preview route uses LocalSDCppBackend when local_backend_mode="sdcpp"
         requests.put(
             f"{self.base}/api/settings",
@@ -1085,7 +1120,6 @@ class TestBackendAPI(unittest.TestCase):
         from unittest import mock
         from app.backends import (
             CloudRefBackend,
-            DemoBackend,
             _PinnedIPAdapter,
             _prepare_pinned_url_and_headers,
             _release_comfyui_vram_if_running,
@@ -1150,7 +1184,7 @@ class TestBackendAPI(unittest.TestCase):
         with mock.patch.object(self.server.storage, "replace_work_image", side_effect=OSError("disk full")):
             r_reroll = requests.post(
                 f"{self.base}/api/generate",
-                json={"charIds": ["naiwa"], "rerollWorkId": "w_seed_101", "channel": "demo"},
+                json={"charIds": ["naiwa"], "rerollWorkId": "w_seed_101", "channel": "cloud_ref"},
                 timeout=5,
             )
             self.assertEqual(r_reroll.status_code, 202)
@@ -1163,7 +1197,7 @@ class TestBackendAPI(unittest.TestCase):
                 f"{self.base}/api/generate",
                 json={
                     "charIds": ["naiwa"],
-                    "channel": "demo",
+                    "channel": "cloud_ref",
                     "postCaption": {"captionStyle": "redbar", "captionText": "会失败"},
                 },
                 timeout=5,
@@ -1187,7 +1221,7 @@ class TestBackendAPI(unittest.TestCase):
                 f"{self.base}/api/generate",
                 json={
                     "charIds": ["naiwa"],
-                    "channel": "demo",
+                    "channel": "cloud_ref",
                     "postCaption": {
                         "captionStyle": "meme_duet",
                         "captionText": "底部字",
@@ -1204,7 +1238,7 @@ class TestBackendAPI(unittest.TestCase):
         self.assertEqual(captured_pc[0]["subText"], "底部字")
 
         # --- BC-06: Missing source image preserves prior caption; >100 IDs rejected cleanly ---
-        g_ok = requests.post(f"{self.base}/api/generate", json={"charIds": ["naiwa"], "channel": "demo"}, timeout=5)
+        g_ok = requests.post(f"{self.base}/api/generate", json={"charIds": ["naiwa"], "channel": "cloud_ref"}, timeout=5)
         w_ok = self._wait_job(g_ok.json()["id"])["items"][0]
         cap_ok = requests.post(
             f"{self.base}/api/works/{w_ok['id']}/caption",
@@ -1280,7 +1314,7 @@ class TestBackendAPI(unittest.TestCase):
         # --- BC-08: DELETE /api/custom-characters/<cid> returns 409 when wait_for_jobs_for_char returns False ---
         prev_cc = requests.post(
             f"{self.base}/api/custom-characters/preview",
-            json={"name": "熊", "trait": "圆耳朵", "baseCharId": "naiwa", "channel": "demo"},
+            json={"name": "熊", "trait": "圆耳朵", "baseCharId": "naiwa", "channel": "cloud_ref"},
             timeout=5,
         ).json()
         cc_saved = requests.post(

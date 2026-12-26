@@ -9,6 +9,7 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 from app.server import create_server
+from tests._mock_cloud import LocalMockCloudServer
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
@@ -22,6 +23,8 @@ class TestWebE2E(unittest.TestCase):
             repo_root=REPO_ROOT,
             data_dir=Path(self._tmp.name) / "studio_data",
         )
+        self.mock_cloud = LocalMockCloudServer().start()
+        self.mock_cloud.configure_server(self.server)
         self.port = self.server.server_address[1]
         self.url = f"http://127.0.0.1:{self.port}/"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
@@ -32,6 +35,7 @@ class TestWebE2E(unittest.TestCase):
         self.server.shutdown_workers(timeout=3.0)
         self.server.server_close()
         self.thread.join(timeout=3.0)
+        self.mock_cloud.stop()
         self._tmp.cleanup()
 
     def test_studio_assets_works_and_multi_gen_end_to_end(self) -> None:
@@ -94,7 +98,7 @@ class TestWebE2E(unittest.TestCase):
                 # Action preset stays completely independent after picking a style-scoped scene!
                 self.assertEqual(page.locator("#wb-action-label").inner_text().strip(), "戴墨镜叉腰")
 
-                page.locator("#wb-channel-select").select_option("demo")
+                page.locator("#wb-channel-select").select_option("cloud_ref")
                 page.locator("#wb-count-seg [data-gen-count='2']").click()
                 page.locator("#wb-generate-btn").click()
 
@@ -264,7 +268,9 @@ class TestWebE2E(unittest.TestCase):
                     }""",
                     timeout=10000,
                 )
-                # Test cloud connectivity button with empty key shows clear validation result cleanly
+                # Clear stored key first so client-side empty-key check fires with zero HTTP 400, then restore mock cloud config
+                page.locator("#clear-cloud-key-btn").click()
+                page.wait_for_function("() => document.querySelector('#clear-cloud-key-btn')?.hidden === true", timeout=5000)
                 page.locator("#cloud-url-input").fill("https://api.openai.com/v1")
                 page.locator("#cloud-key-input").fill("")
                 page.locator("#test-cloud-btn").click()
@@ -278,6 +284,15 @@ class TestWebE2E(unittest.TestCase):
                 self.assertFalse(page.locator("#cloud-test-result").is_hidden())
                 self.assertIn("API Key", page.locator("#cloud-test-result").inner_text())
 
+                # Reconnect mock cloud through real UI test + save
+                page.locator("#cloud-url-input").fill(self.mock_cloud.api_base)
+                page.locator("#cloud-model-input").fill("mock-image-edit")
+                page.locator("#cloud-key-input").fill(self.mock_cloud.expected_key)
+                page.locator("#test-cloud-btn").click()
+                page.wait_for_function("() => document.querySelector('#cloud-test-result')?.classList.contains('ok')", timeout=5000)
+                page.locator("#save-engine-settings-btn").click()
+                page.wait_for_function("() => document.querySelector('#clear-cloud-key-btn')?.hidden === false", timeout=5000)
+
                 page.locator("#settings-search").fill("完全不存在的设置项zzz")
                 page.wait_for_timeout(120)
                 self.assertFalse(page.locator("#settings-empty-state").is_hidden())
@@ -288,15 +303,58 @@ class TestWebE2E(unittest.TestCase):
                 page.keyboard.press("Escape")
                 page.wait_for_timeout(150)
 
-                # 7b. Onboarding Wizard shows all 3 routes (local / cloud / demo) and applies Demo cleanly
+                # 7b. Verify v0.1.1 label, 2 single-line engine cards, & 2-route Onboarding Wizard
+                page.locator("#open-settings-btn").click()
+                page.wait_for_timeout(120)
+                page.locator(".settings-nav [data-settings-tab='engine']").click()
+                page.wait_for_timeout(120)
+                self.assertIn("v0.1.1", page.locator("#settings-dialog").inner_text())
+                self.assertEqual(page.locator("[data-engine-choice]").count(), 2)
+                title_heights = page.evaluate("""() => [...document.querySelectorAll('[data-engine-choice] strong')]
+                  .map(el => Math.round(el.getBoundingClientRect().height))""")
+                self.assertTrue(all(h <= 26 for h in title_heights), f"Engine card titles wrapped: {title_heights}")
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(150)
+
                 page.locator("#open-onboarding-btn").click()
                 page.wait_for_timeout(200)
-                self.assertEqual(page.locator("[data-onboard-route]").count(), 3)
-                page.locator("[data-onboard-route='demo']").click()
+                self.assertEqual(page.locator("[data-onboard-route]").count(), 2)
+                page.locator("[data-onboard-route='cloud']").click()
                 page.locator("#start-onboard-btn").click()
                 page.wait_for_function("() => !document.querySelector('#onboarding-dialog').open", timeout=10000)
-                self.assertEqual(page.locator("#engine-label").inner_text().strip(), "演示模式")
+                self.assertEqual(page.locator("#engine-label").inner_text().strip(), "云端接口")
                 self.assertFalse(page.locator("#engine-status-dot").evaluate("el => el.classList.contains('warn')"))
+
+                # Low-VRAM onboarding regression: local route must guide sd-cli low-VRAM setup instead of qil.exe
+                from unittest import mock as _mock
+                from app import setup_manager as _sm
+
+                fake_1650 = {"detected": True, "vendor": "nvidia", "name": "NVIDIA GTX 1650", "vram_gb": 4.0, "free_vram_gb": 3.5, "driver_version": "536.23"}
+                with (
+                    _mock.patch.object(_sm, "_detect_gpu", return_value=fake_1650),
+                    _mock.patch.object(_sm, "_detect_non_nvidia_gpus", return_value=[]),
+                    _mock.patch.object(_sm, "find_qil_executable", return_value=None),
+                    _mock.patch.object(_sm, "find_sdcpp_executable", return_value=None),
+                    _mock.patch.object(_sm, "collect_sdcpp_model_search_dirs", return_value=[]),
+                ):
+                    page.locator("#open-onboarding-btn").click()
+                    page.wait_for_timeout(200)
+                    page.locator("[data-onboard-route='local']").click()
+                    page.locator("#start-onboard-btn").click()
+                    page.wait_for_function("() => document.querySelector('#settings-dialog')?.open === true", timeout=8000)
+                    toast_1650 = page.locator("#app-toast").inner_text().strip()
+                    self.assertIn("低显存", toast_1650)
+                    self.assertNotIn("qil.exe", toast_1650)
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(150)
+
+                # Switch back to configured cloud_ref for Step 8
+                self.mock_cloud.configure_server(self.server)
+                page.locator("#open-onboarding-btn").click()
+                page.wait_for_timeout(200)
+                page.locator("[data-onboard-route='cloud']").click()
+                page.locator("#start-onboard-btn").click()
+                page.wait_for_function("() => !document.querySelector('#onboarding-dialog').open", timeout=10000)
 
                 # 8. New creation starts genuinely EMPTY (zero pre-filled sample artwork), then conflict override works
                 page.locator(".sidebar-nav [data-view='studio']").click()
@@ -311,7 +369,7 @@ class TestWebE2E(unittest.TestCase):
                 page.locator("#count-trigger").click()
                 page.locator("#count-list [data-gen-count='1']").click()
                 page.locator("#channel-trigger").click()
-                page.locator("#channel-list [data-channel='demo']").click()
+                page.locator("#channel-list [data-channel='cloud_ref']").click()
                 page.locator("#style-picker-trigger").click()
                 page.locator("#popover-world-list [data-world-id='azure_horizon']").click()
                 page.locator("#scene-input").fill("深夜在路灯下喝热豆浆")

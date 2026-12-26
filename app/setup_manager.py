@@ -505,7 +505,7 @@ def inspect_sdcpp_models(search_dirs: list[Path | str]) -> dict[str, Any]:
 def _translate_doctor_problem(raw_problem: str) -> str:
     low = raw_problem.lower()
     if "no nvidia gpu" in low:
-        return "未检测到 NVIDIA 独立显卡（本机无法运行本地千问模型，建议使用云端接口或演示模式）"
+        return "未检测到 NVIDIA 独立显卡（本机无法运行本地经典引擎，建议使用低显存兼容引擎或云端接口）"
     if "driver" in low and "too old" in low:
         return f"NVIDIA 显卡驱动版本过旧（本地 CUDA 13 需要 580 及以上驱动，请先到官网更新驱动）：{raw_problem}"
     if "vram" in low and "needs 8 gb" in low:
@@ -2034,7 +2034,7 @@ def inspect_environment(
     else:
         gpu_summary = f"未检测到可用独立或集成显卡{ram_note}"
 
-    # recommended_channel MUST always be an immediately usable channel (never strand a new user!)
+    # Recommend the best route across the two real generation channels: local_qwen vs cloud_ref
     if local_ready:
         recommended_channel = "local_qwen"
         if effective_local_engine == "sdcpp":
@@ -2054,7 +2054,7 @@ def inspect_environment(
                 else f"本地千问引擎已就绪{chk_note}"
             )
     elif preferred_install_engine == "sdcpp":
-        recommended_channel = "cloud_ref" if cloud_configured else "demo"
+        recommended_channel = "cloud_ref" if cloud_configured else "local_qwen"
         missing_n = len(sdcpp_models.get("missing_items") or [])
         low_ram_tip = "（提示：本机内存低于 16 GB，出图可能偏慢）" if sdcpp_low_ram_warning else ""
         if not sdcpp_found:
@@ -2070,7 +2070,7 @@ def inspect_environment(
         else:
             local_status_text = f"低显存兼容引擎待检查：{gpu_summary}"
     elif qil_found and not qil_models_ready:
-        recommended_channel = "cloud_ref" if cloud_configured else "demo"
+        recommended_channel = "cloud_ref" if cloud_configured else "local_qwen"
         missing_n = len((qil_doctor or {}).get("missing_items") or [])
         local_status_text = (
             f"已找到 qil.exe，但尚有 {missing_n} 项运行环境或模型权重未下载，可点击下方「一键安装模型」补齐"
@@ -2078,7 +2078,7 @@ def inspect_environment(
             else "已找到 qil.exe，但体检未显示就绪，请点击「一键安装模型」或检查运行环境"
         )
     elif qil_eligible:
-        recommended_channel = "cloud_ref" if cloud_configured else "demo"
+        recommended_channel = "cloud_ref" if cloud_configured else "local_qwen"
         local_status_text = (
             f"检测到 {gpu['name']}（{gpu['vram_gb']} GB 显存），硬件满足本地运行条件；"
             "尚未定位到 qil.exe，可填写路径、浏览选择，或切换至「低显存兼容 (sd.cpp)」"
@@ -2087,8 +2087,8 @@ def inspect_environment(
         recommended_channel = "cloud_ref"
         local_status_text = "未检测到兼容本地生图显卡，推荐直接使用已配置的云端接口"
     else:
-        recommended_channel = "demo"
-        local_status_text = "未检测到兼容本地生图显卡，建议先用演示模式体验，或填写云端接口密钥"
+        recommended_channel = "cloud_ref"
+        local_status_text = "未检测到兼容本地生图显卡，建议在「设置 → 生图引擎」配置云端多图参考接口后使用"
 
     base_app_dir = (app_dir or get_app_dir()).resolve()
     qil_bundled = bool(qil_path is not None and qil_path.is_relative_to(base_app_dir))

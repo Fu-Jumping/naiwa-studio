@@ -174,7 +174,7 @@ def _bundle_qil_if_available(explicit_qil: str | None = None, skip_bundle: bool 
         load_dotenv(REPO_ROOT / ".env", allowed_keys=_BUILD_ENV_KEYS)
         qil_src = find_qil_executable(None)
     if not qil_src or not qil_src.is_file():
-        print("Notice: No local qil.exe found to bundle; packaged EXE will rely on user-provided qil.exe or Cloud/Demo.", flush=True)
+        print("Notice: No local qil.exe found to bundle; packaged EXE will rely on user-provided qil.exe or Cloud API.", flush=True)
         return False
 
     qil_dst_dir = DIST_APP_DIR / "qil"
@@ -347,7 +347,7 @@ def build_exe(
     engine_note = (
         "2. 本地离线免费生图（第三方授权见 THIRD_PARTY_LICENSES.txt，本项目主授权见 LICENSE）：\n"
         + "\n".join(engine_lines)
-        + "\n   - 无独显或轻薄本也可直接使用云端接口或演示模式。\n"
+        + "\n   - 无独显或轻薄本可直接使用云端多图参考接口。\n"
     )
     readme_txt.write_text(
         "Naiwa Studio（奶蛙创作工作台）Windows 独立桌面版\n"

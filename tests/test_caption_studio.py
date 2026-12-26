@@ -708,6 +708,10 @@ class TestCaptionStudio(unittest.TestCase):
 
         # Storage clear removes old captioned PNG file
         server, base = self._start_server()
+        from tests._mock_cloud import LocalMockCloudServer
+
+        mock_cloud = LocalMockCloudServer().start()
+        mock_cloud.configure_server(server)
         try:
             boot = requests.get(f"{base}/api/bootstrap", timeout=5).json()
             work_id = boot["sessions"][0]["runs"][0]["items"][0]["id"]
@@ -762,6 +766,10 @@ class TestCaptionStudio(unittest.TestCase):
             self.assertEqual(migrated["captionConfig"]["extraLayers"][0]["style"], "burst")
 
         server, base = self._start_server()
+        from tests._mock_cloud import LocalMockCloudServer
+
+        mock_cloud = LocalMockCloudServer().start()
+        mock_cloud.configure_server(server)
         try:
             boot = requests.get(f"{base}/api/bootstrap", timeout=5).json()
             all_ids = [
@@ -894,7 +902,7 @@ class TestCaptionStudio(unittest.TestCase):
                         "worldId": "azure_horizon",
                         "ratio": "3:4",
                         "scene": "站在海边吹风",
-                        "channel": "demo",
+                        "channel": "cloud_ref",
                         "postCaption": {
                             "style": "bubble",
                             "text": secret_caption,
@@ -934,7 +942,7 @@ class TestCaptionStudio(unittest.TestCase):
             rerolled = server.storage.replace_work_image(
                 gen_item["id"],
                 f"data/outputs/{new_base_name}",
-                extra_fields={"seed": 999, "channel": "demo", "width": 896, "height": 1184},
+                extra_fields={"seed": 999, "channel": "cloud_ref", "width": 896, "height": 1184},
             )
             self.assertIsNotNone(rerolled)
             assert rerolled is not None
@@ -945,12 +953,17 @@ class TestCaptionStudio(unittest.TestCase):
             assert rerolled_orig is not None and rerolled_cap is not None
             self.assertTrue(_images_differ(rerolled_orig, rerolled_cap))
         finally:
+            mock_cloud.stop()
             server.shutdown()
             server.server_close()
 
     # Test 5: Playwright E2E checks (symmetric inputs, frameMode, burst/vertical/stroke, mid-drag sprite, compact UI)
     def test_05_playwright_caption_studio_e2e(self) -> None:
+        from tests._mock_cloud import LocalMockCloudServer
+
         server, base = self._start_server()
+        mock_cloud = LocalMockCloudServer().start()
+        mock_cloud.configure_server(server)
         url = f"{base}/"
         console_errors: list[str] = []
         page_errors: list[str] = []
@@ -970,7 +983,7 @@ class TestCaptionStudio(unittest.TestCase):
 
                 page.locator("#titlebar-layout-switch [data-layout='workbench']").click()
                 page.wait_for_timeout(200)
-                page.locator("#wb-channel-select").select_option("demo")
+                page.locator("#wb-channel-select").select_option("cloud_ref")
                 page.locator("#wb-count-seg [data-gen-count='2']").click()
 
                 page.locator("#wb-auto-cap-style").select_option("bottom_sub")
@@ -1408,6 +1421,7 @@ class TestCaptionStudio(unittest.TestCase):
 
                 browser.close()
         finally:
+            mock_cloud.stop()
             server.shutdown()
             server.server_close()
 

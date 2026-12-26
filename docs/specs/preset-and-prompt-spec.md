@@ -66,7 +66,7 @@
   - `none`（无配字，`none`）
   - 5 种可拖拽浮层样式（`overlay`，均支持横排与竖排）：`redbar`（红底白字）、`topstroke`（顶部描边）、`bottom_sub`（电影字幕，支持副文案）、`bubble`（漫画气泡，支持 5 种尖角方向）、`burst`（爆炸框，非对称漫画冲击星爆底框，明黄黑字可调粗墨线）
   - 4 种画幅 / 双区样式（`frame`）：`meme_duet`（上下双梗字，保留原图尺寸，支持上句铺垫 + 下句反转双句）、`whitebar`（底部白条）、`blackbar`（电影黑边，支持副文案）、`polaroid`（拍立得留白，支持副文案）；其中 `whitebar`/`blackbar`/`polaroid` 支持 `frameMode` 双模式（`append` 外扩拼接 / `overlay` 原比例覆盖）
-- **`channels`**：`local_qwen`、`cloud_ref`、`demo`。
+- **`channels`**：`local_qwen`、`cloud_ref`。
 
 ---
 

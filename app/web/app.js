@@ -17,7 +17,6 @@
   const CHANNEL_LABELS = {
     local_qwen: { short: "本地模型", titlebar: "本地模型" },
     cloud_ref: { short: "云端接口", titlebar: "云端接口" },
-    demo: { short: "演示模式", titlebar: "演示模式" },
   };
 
   const SETTINGS_META = {
@@ -1431,7 +1430,7 @@
       scanEng.textContent = "已配置云端多图参考接口";
       scanEng.classList.add("ok-text");
     } else {
-      scanEng.textContent = "尚未配置本地/云端（可直接体验演示模式）";
+      scanEng.textContent = "尚未配置本地或云端引擎（请按下方路线完成配置）";
       scanEng.classList.remove("ok-text");
     }
 
@@ -1465,11 +1464,10 @@
   }
 
   function isChannelConfigured(channel) {
-    if (channel === "demo") return true;
     if (!environment) return true;
     if (channel === "local_qwen") return Boolean(environment.local_ready);
     if (channel === "cloud_ref") return Boolean(environment.cloud_configured);
-    return true;
+    return false;
   }
 
   function syncChannelUI() {
@@ -2724,15 +2722,18 @@
     if (state.isSubmitting) return false;
     const targetChannel = extraOverrides.channel || state.channel;
     if (targetChannel === "local_qwen" && environment && !environment.local_ready) {
-      showToast(
-        environment.qil_found
-          ? "已找到 qil.exe，但模型权重尚未安装完成，请先补齐后再生成"
-          : "本机尚未配置本地千问引擎（qil.exe），可先切换演示模式或配置路径",
-        "去配置",
-        () => {
-          $("#open-engine-btn")?.click();
-        }
-      );
+      const prefEngine = environment.preferred_install_engine || environment.effective_local_engine || "none";
+      let msg = "本机尚未配置本地生图引擎，请先前往设置安装或切换至云端接口";
+      if (prefEngine === "sdcpp" && environment.sdcpp_eligible) {
+        msg = environment.sdcpp_found
+          ? "已找到低显存兼容引擎（sd-cli.exe），尚缺模型权重，请先补齐后再生成"
+          : "当前显卡支持低显存兼容引擎，请先前往设置一键安装后再生成";
+      } else if (environment.qil_found) {
+        msg = "已找到 qil.exe，但运行环境或模型权重尚未安装完成，请先补齐后再生成";
+      }
+      showToast(msg, "去配置", () => {
+        $("#open-engine-btn")?.click();
+      });
       return false;
     }
     if (targetChannel === "cloud_ref" && environment && !environment.cloud_configured) {
@@ -5944,7 +5945,7 @@
         } else if (environment.qil_found) {
           showToast("已找到 qil.exe，但缺少部分运行组件或模型权重，可点击「一键安装模型」补齐");
         } else {
-          showToast("未检测到可用本地引擎，可浏览指定路径、一键安装或改用云端接口 / 演示模式");
+          showToast("未检测到可用本地引擎，可浏览指定路径、一键安装或改用云端接口");
         }
       } catch (err) {
         showToast(err.message);
@@ -6119,7 +6120,7 @@
       }
     });
 
-    // Onboarding Wizard (3 Honest Routes: Local / Cloud / Demo)
+    // Onboarding Wizard (2 Routes: Local / Cloud)
     const selectOnboardRoute = (route) => {
       $$("[data-onboard-route]").forEach((x) => x.classList.toggle("active", x.dataset.onboardRoute === route));
     };
@@ -6137,7 +6138,7 @@
             ? "cloud"
             : environment.can_run_local
               ? "local"
-              : "demo";
+              : "cloud";
         selectOnboardRoute(defaultRoute);
       } catch (err) {
         $("#onboard-scan-gpu").textContent = "检测失败";
@@ -6151,7 +6152,7 @@
       if (isOnboardingRunning) return;
       isOnboardingRunning = true;
       $("#start-onboard-btn").disabled = true;
-      const selectedRoute = document.querySelector("[data-onboard-route].active")?.dataset.onboardRoute || "demo";
+      const selectedRoute = document.querySelector("[data-onboard-route].active")?.dataset.onboardRoute || "local";
       $("#onboard-progress-box").hidden = false;
       $("#onboard-progress-text").textContent = "正在核验当前通道与硬件状态…";
       $("#onboard-progress-pct").textContent = "45%";
@@ -6160,20 +6161,6 @@
         environment = await apiJson("/api/setup/test-engine", { method: "POST", body: "{}" });
         if (!$("#onboarding-dialog").open) return;
         syncEnvironmentUI(false);
-
-        if (selectedRoute === "demo") {
-          await persistSettingPatch({ onboarding_done: true, channel: "demo" });
-          if (!$("#onboarding-dialog").open) return;
-          setChannel("demo", false);
-          $("#onboard-progress-text").textContent = "演示模式已就绪";
-          $("#onboard-progress-pct").textContent = "100%";
-          $("#onboard-progress-fill").style.inlineSize = "100%";
-          await new Promise((r) => setTimeout(r, 180));
-          if (!$("#onboarding-dialog").open) return;
-          await closeDialogSmooth($("#onboarding-dialog"));
-          showToast("已切换至【演示模式】，现在就可以直接创作体验");
-          return;
-        }
 
         if (selectedRoute === "cloud" && !environment.cloud_configured) {
           await persistSettingPatch({ onboarding_done: true, channel: "cloud_ref" });
@@ -6186,15 +6173,23 @@
         }
 
         if (selectedRoute === "local" && !environment.local_ready) {
-          await persistSettingPatch({ onboarding_done: true });
+          const prefEngine = environment.preferred_install_engine || environment.effective_local_engine || "none";
+          await persistSettingPatch({ onboarding_done: true, channel: "local_qwen" });
           if (!$("#onboarding-dialog").open) return;
+          setChannel("local_qwen", false);
           await closeDialogSmooth($("#onboarding-dialog"));
           openSettingsAt("engine");
-          showToast(
-            environment.qil_found
-              ? "已找到 qil.exe，请点击「一键安装模型」补齐运行权重"
-              : "尚未定位到 qil.exe，请浏览选择程序路径，或先切换云端接口 / 演示模式"
-          );
+          let msg = "未检测到兼容本地生图显卡，建议在设置中改选「云端接口」并填写 API Key";
+          if (prefEngine === "sdcpp" && environment.sdcpp_eligible) {
+            msg = environment.sdcpp_found
+              ? "已找到低显存兼容引擎（sd-cli.exe），请点击下方「一键安装低显存引擎与模型」补齐权重"
+              : "当前显卡支持低显存兼容引擎，请点击下方「一键安装低显存引擎与模型」自动部署";
+          } else if (environment.qil_found) {
+            msg = "已找到 qil.exe，请点击下方「一键安装运行环境与模型」补齐运行环境与权重";
+          } else if (environment.can_run_local) {
+            msg = "显卡满足本地运行条件，请浏览指定 qil.exe 路径，或切换为低显存兼容引擎一键安装";
+          }
+          showToast(msg);
           return;
         }
 
@@ -6263,6 +6258,18 @@
         $("#new-char-trait").focus();
         return;
       }
+      if (!isChannelConfigured(state.channel)) {
+        showToast(
+          state.channel === "cloud_ref"
+            ? "云端接口尚未配置完成，请先填写并保存 API Key 后再生成角色预览"
+            : "本地生图引擎尚未就绪，请先前往设置完成配置后再生成角色预览",
+          "去配置",
+          () => {
+            $("#open-engine-btn")?.click();
+          }
+        );
+        return;
+      }
 
       const mySeq = ++ccPreviewSeq;
       state.ccPendingName = `奶${raw}`;
@@ -6291,8 +6298,7 @@
         $("#cc-preview-sheet").src = safeAssetUrl(res.previewUrl);
         $("#cc-preview-sheet").hidden = false;
         $("#cc-preview-placeholder").hidden = true;
-        const demoTag = res.isDemoPlaceholder ? "（演示模式底座占位预览）" : "";
-        $("#cc-preview-summary").textContent = `名称：${res.name} · 底座：${base.name} · 特征：${trait}${demoTag}`;
+        $("#cc-preview-summary").textContent = `名称：${res.name} · 底座：${base.name} · 特征：${trait}`;
         $("#cc-confirm-save-btn").disabled = false;
       } catch (err) {
         if (mySeq !== ccPreviewSeq) return;
@@ -6368,12 +6374,17 @@
       serverSettings = boot.settings || {};
       environment = boot.environment || null;
 
-      // On fresh installs without a local engine, fall back to recommended_channel smoothly
+      // Keep active channel strictly within valid channels (local_qwen / cloud_ref)
       const configuredChan = serverSettings.channel;
-      state.channel =
-        configuredChan === "local_qwen" && environment && !environment.local_ready && !serverSettings.onboarding_done
-          ? (environment.recommended_channel || "demo")
-          : (configuredChan || environment?.recommended_channel || "demo");
+      const validChanSet = new Set(["local_qwen", "cloud_ref"]);
+      const recChan = validChanSet.has(environment?.recommended_channel) ? environment.recommended_channel : "local_qwen";
+      if (configuredChan && !validChanSet.has(configuredChan)) {
+        state.channel = recChan;
+      } else if (configuredChan === "local_qwen" && environment && !environment.local_ready && !serverSettings.onboarding_done) {
+        state.channel = recChan;
+      } else {
+        state.channel = configuredChan || recChan;
+      }
       state.speed = serverSettings.quality || "turbo";
       state.submitKey = serverSettings.submit_key || "enter";
       state.autoYieldBg = serverSettings.auto_yield_bg !== false;
