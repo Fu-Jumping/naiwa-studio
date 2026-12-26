@@ -1,15 +1,39 @@
 <div align="center">
 
-# 🐸 Naiwa Studio · Milk-Frog Abstract Meme Creation Studio
+<p>
+  <img src="assets/characters/naiwa/front.png" width="64" alt="Big Naiwa" title="Big Naiwa" />
+  <img src="assets/characters/xiaonaiwa/front.png" width="64" alt="Little Naiwa" title="Little Naiwa" />
+  <img src="assets/characters/naidan/front.png" width="64" alt="Naidan" title="Naidan" />
+  <img src="assets/characters/naishu/front.png" width="64" alt="Naishu" title="Naishu" />
+  <img src="assets/characters/naidou/front.png" width="64" alt="Naidou" title="Naidou" />
+  <img src="assets/characters/naigou/front.png" width="64" alt="Naigou" title="Naigou" />
+  <img src="assets/characters/naimao/front.png" width="64" alt="Naimao" title="Naimao" />
+  <img src="assets/characters/naifen/front.png" width="64" alt="Naifen" title="Naifen" />
+</p>
 
-[简体中文](README.md) | **English**
+# 🐸 Naiwa Studio · Milk-Frog Abstract Meme Studio
 
-An open-source, zero-build desktop-style local creation studio for the **"Naiwa (Milk Frog)"** internet meme family—bundled with **8 standardized pure-white 3-view character sheets** and **18 original, copyright-safe art style boards**.<br>
-Reference-locked character identity · Blank-Canvas-First free scene composition · Dual Chat/Workbench layouts · 1 / 2 / 4 multi-image streaming · Supports Local `Qwen-Image-2.1`, Cloud Multi-Image Edit APIs, and zero-config Demo mode.
+**"Don't ask why it's yellow—the whole Milk-Frog family just moved into your desktop."**
 
-`Python 3.12+` · `Zero Frontend Build` · `Offline Icons Bundled` · [`AGPL-3.0 License`](LICENSE)
+One chubby yellow frog plus 7 round relatives running offline on your PC for free—<br>
+No prompt witchcraft · Zero background lock-in · Armless Naidan never sprouts surprise hands · Quadruped Naigou keeps its signature no-nose grin!
+
+**[📦 Download Windows Portable (v0.1.0)](https://github.com/Fu-Jumping/naiwa-studio/releases/latest)** · [✨ Showcase](#-studio-screenshots--real-local-gpu-showcase) · [🧩 Meet the Cast](#-built-in-assets-schema_version-20) · [🚀 Quickstart](#-quickstart-desktop-window-standalone-exe-or-browser) · [简体中文](README.md)
+
+`v0.1.0 Ready` · `4 GB GPU / AMD / Intel Ready` · `8 Characters × 18 Styles × 45 Scenes × 19 Actions` · `Zero Build` · [`AGPL-3.0`](LICENSE)
 
 </div>
+
+---
+
+### 🤔 Why build a whole studio for a chubby yellow frog?
+
+| Everyday pain with generic text-to-image tools | How Naiwa Studio solves it out of the box |
+| :--- | :--- |
+| Ask for the same frog 10 times, get 10 unrelated strangers | **8 standardized pure-white 3-view sheets** lock every character on-model |
+| Tell armless **Naidan / Naidou** to "hold milk tea" and it grows sneaky arms | **Anatomy guardrails** rewrite hand verbs into grounded placements automatically |
+| Pick a style board and the entire background gets welded to the sample scenery | **Blank-Canvas-First routing** borrows brushwork only and redraws brand-new scenes across 8 ratios |
+| Ask the image model to render Chinese punchlines and get alien squiggles | **Offline Pillow post-captioning** burns crisp text separately while keeping clean originals |
 
 ---
 
@@ -69,6 +93,8 @@ Reference-locked character identity · Blank-Canvas-First free scene composition
 ---
 
 ## 🚀 Quickstart (Desktop Window, Standalone `.exe`, or Browser)
+
+> **Just want to jump in?** Windows users can grab the pre-built [v0.1.0 Portable ZIP from GitHub Releases](https://github.com/Fu-Jumping/naiwa-studio/releases/latest) (both local engines bundled—unzip and double-click `NaiwaStudio.exe`, no Python required; click **More info → Run anyway** if SmartScreen prompts for the unsigned `.exe`). Or run from source below:
 
 ### Option 1: Native Frameless Desktop Window (Recommended on Windows)
 

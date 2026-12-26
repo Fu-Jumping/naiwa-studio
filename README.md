@@ -1,15 +1,39 @@
 <div align="center">
 
+<p>
+  <img src="assets/characters/naiwa/front.png" width="64" alt="大奶蛙" title="大奶蛙" />
+  <img src="assets/characters/xiaonaiwa/front.png" width="64" alt="小奶蛙" title="小奶蛙" />
+  <img src="assets/characters/naidan/front.png" width="64" alt="奶蛋" title="奶蛋" />
+  <img src="assets/characters/naishu/front.png" width="64" alt="奶鼠" title="奶鼠" />
+  <img src="assets/characters/naidou/front.png" width="64" alt="奶豆" title="奶豆" />
+  <img src="assets/characters/naigou/front.png" width="64" alt="奶狗" title="奶狗" />
+  <img src="assets/characters/naimao/front.png" width="64" alt="奶猫" title="奶猫" />
+  <img src="assets/characters/naifen/front.png" width="64" alt="奶粉" title="奶粉" />
+</p>
+
 # 🐸 Naiwa Studio · 奶蛙抽象梗图创作工作台
 
-**简体中文** | [English](README.en.md)
+**“别问为什么是黄色的，问就是奶家族全员出动。”**
 
-面向零基础用户的「奶家族」开源桌面级本地创作软件（内置 **8 位标准纯白三视图角色** + **18 套原创无版权风险艺术风格参考板**）。<br>
-参考图强锁形象 · 空白画布前置不锁死背景 · 双布局创作台 · 一次出 1 / 2 / 4 张 · 支持本地模型、云端多图参考与零配置演示模式。
+一只大肚腩黄蛙带着 7 位圆润亲戚冲进你的电脑，离线免费画高清梗图——<br>
+不靠玄学写咒语 · 不锁死背景 · 无手奶蛋绝不偷长小手 · 四足奶狗绝不乱长黑鼻头！
 
-`Python 3.12+` · `零前端编译` · `离线图标内置` · [`AGPL-3.0 License`](LICENSE)
+**[📦 直接下载 Windows 便携包 (v0.1.0)](https://github.com/Fu-Jumping/naiwa-studio/releases/latest)** · [✨ 实拍效果](#-界面与真机出图效果预览) · [🧩 认识 8 位奶家族](#-内置-8-位角色与-18-套原创风格) · [🚀 快速上手](#-快速开始独立桌面窗口--浏览器--打包-exe) · [English](README.en.md)
+
+`v0.1.0 开箱即用` · `4 GB 旧卡 / AMD / Intel 可跑` · `8 角色 × 18 画风 × 45 场景 × 19 动作` · `零前端编译` · [`AGPL-3.0`](LICENSE)
 
 </div>
+
+---
+
+### 🤔 为什么专门给「奶家族」做一套工作台？
+
+| 用普通 AI 生图时你经常破防的瞬间 | Naiwa Studio 直接帮你摆平 |
+| :--- | :--- |
+| 画 10 次奶蛙，长出 10 只画风完全不同的陌生青蛙 | 内置 8 位**纯白标准三视图**强锁形象，次次稳出本尊 |
+| 画没手的**奶蛋 / 奶豆**，写句“拿杯奶茶”就偷长两只小爪子 | **解剖体态护栏**自动把“拿着”改写成“身前放着”，绝不多长一根手指 |
+| 换了艺术画风参考图，结果背景被焊死在原参考图的风景里 | **空白画布前置**，只借笔触与配色、完全重绘新场景，8 档比例随便切 |
+| 让 AI 直接在图里写中文梗词，糊成一团外星咒文 | **生图与后期配字分离**，本地清晰中文字体一键盖章，始终保留无字原图 |
 
 ---
 
@@ -88,6 +112,8 @@
 ---
 
 ## 🚀 快速开始（独立桌面窗口 / 浏览器 / 打包 EXE）
+
+> **只想直接开玩？** Windows 用户可直接前往 [GitHub Release `v0.1.0` 下载绿色便携压缩包](https://github.com/Fu-Jumping/naiwa-studio/releases/latest)（已内置双本地引擎，解压后双击 `NaiwaStudio.exe` 即可打开，免装 Python；若弹出未签名安全提示，点「更多信息 → 仍要运行」）。以下是从源码运行或自行打包的方式：
 
 ### 方式一：原生独立桌面窗口运行（推荐 Windows 用户）
 
