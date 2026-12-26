@@ -23,7 +23,13 @@ from typing import Any
 
 from PIL import Image, ImageChops, ImageOps
 
-from app.captioner import VALID_CAPTION_STYLES, render_captioned_image
+from app.captioner import (
+    VALID_CAPTION_STYLES,
+    is_caption_active,
+    normalize_caption_config,
+    render_caption_preview,
+    render_captioned_image,
+)
 from app.presets_loader import PresetBundle
 from app.runtime_paths import get_default_data_dir
 
@@ -43,6 +49,28 @@ VALID_COLOR_SCHEMES = {"light dark", "dark", "light"}
 VALID_SUBMIT_KEYS = {"enter", "ctrl-enter"}
 VALID_QUEUE_MODES = {"queue", "replace"}
 BOOL_SETTING_KEYS = {"keep_versions", "prevent_sleep", "auto_yield_bg", "auto_yield_light", "onboarding_done"}
+
+
+def _migrate_legacy_caption_item(item: Any) -> bool:
+    """Idempotently migrate retired `ink_stamp` style references to `burst` on stored session items."""
+    if not isinstance(item, dict):
+        return False
+    changed = False
+    if isinstance(item.get("captionStyle"), str) and item["captionStyle"].strip() == "ink_stamp":
+        item["captionStyle"] = "burst"
+        changed = True
+    cfg = item.get("captionConfig")
+    if isinstance(cfg, dict):
+        if isinstance(cfg.get("style"), str) and cfg["style"].strip() == "ink_stamp":
+            cfg["style"] = "burst"
+            changed = True
+        extras = cfg.get("extraLayers")
+        if isinstance(extras, list):
+            for layer in extras:
+                if isinstance(layer, dict) and isinstance(layer.get("style"), str) and layer["style"].strip() == "ink_stamp":
+                    layer["style"] = "burst"
+                    changed = True
+    return changed
 
 
 def _validate_cloud_base_url(raw: str) -> str:
@@ -476,6 +504,21 @@ class StudioStorage:
             try:
                 saved = json.loads(self._sessions_file.read_text(encoding="utf-8"))
                 if isinstance(saved, list) and len(saved) > 0:
+                    migrated = False
+                    for sess in saved:
+                        if not isinstance(sess, dict):
+                            continue
+                        for run in sess.get("runs") or []:
+                            if not isinstance(run, dict):
+                                continue
+                            for item in run.get("items") or []:
+                                if _migrate_legacy_caption_item(item):
+                                    migrated = True
+                    if migrated:
+                        try:
+                            self._atomic_write_json(self._sessions_file, saved)
+                        except OSError:
+                            pass
                     return saved
             except OSError:
                 # Never overwrite existing sessions.json on transient read/permission errors
@@ -1050,7 +1093,16 @@ class StudioStorage:
                                     if k in extra_fields and extra_fields[k] is not None:
                                         item[k] = extra_fields[k]
                             new_cap_path: Path | None = None
-                            if item.get("captionStyle", "none") != "none" and item.get("captionText"):
+                            _migrate_legacy_caption_item(item)
+                            raw_cfg = item.get("captionConfig")
+                            prev_style = str(item.get("captionStyle", "none"))
+                            prev_text = str(item.get("captionText", ""))
+                            if isinstance(raw_cfg, dict):
+                                eff_text = str(raw_cfg.get("text") or "") if "text" in raw_cfg else prev_text
+                                prev_norm = normalize_caption_config(prev_style, eff_text, raw_cfg)
+                            else:
+                                prev_norm = normalize_caption_config(prev_style, prev_text, None)
+                            if is_caption_active(prev_norm):
                                 new_cap_path = self._render_caption_locked(item)
                             try:
                                 self._atomic_write_json(self._sessions_file, cand_sessions)
@@ -1060,7 +1112,7 @@ class StudioStorage:
                                 raise
                             self._sessions = cand_sessions
                             self._safe_unlink_data_urls_locked(stale_urls)
-                            return dict(item)
+                            return copy.deepcopy(item)
             return None
 
     def find_work(self, work_id: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None:
@@ -1103,12 +1155,19 @@ class StudioStorage:
 
     def _render_caption_locked(self, item: dict[str, Any]) -> Path | None:
         """Render caption PNG onto disk for a candidate item copy; returns created Path (if any) without deleting old files prematurely."""
+        _migrate_legacy_caption_item(item)
+        raw_cfg = item.get("captionConfig")
         style = str(item.get("captionStyle", "none"))
-        text = str(item.get("captionText", "")).strip()
-        if style == "none" or not text:
+        text = str(item.get("captionText", ""))
+        if isinstance(raw_cfg, dict):
+            eff_text = str(raw_cfg.get("text") or "") if "text" in raw_cfg else text
+            norm = normalize_caption_config(style, eff_text, raw_cfg)
+        else:
+            norm = normalize_caption_config(style, text, None)
+        if not is_caption_active(norm):
             item["captionStyle"] = "none"
-            if style == "none":
-                item["captionText"] = ""
+            item["captionText"] = ""
+            item["captionConfig"] = None
             item["captionedImage"] = ""
             return None
         src = self.resolve_media_url(item["image"])
@@ -1118,13 +1177,47 @@ class StudioStorage:
         safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(item["id"]))[:32] or "work"
         fname = f"cap_{safe_id}_{uuid.uuid4().hex[:6]}.png"
         dst = self.captioned_dir / fname
-        render_captioned_image(src, dst, style, text)
+        try:
+            render_captioned_image(src, dst, norm["style"], norm["text"], config=norm)
+        except Exception:
+            dst.unlink(missing_ok=True)
+            raise
+        item["captionStyle"] = norm["style"]
+        item["captionText"] = norm["text"] or (
+            norm["subText"]
+            if norm["style"] == "meme_duet"
+            else (norm["extraLayers"][0]["text"] if norm["extraLayers"] else "")
+        )
+        item["captionConfig"] = copy.deepcopy(norm)
         item["captionedImage"] = f"data/captioned/{fname}"
         return dst
 
-    def apply_work_caption(self, work_id: str, style: str, text: str) -> dict[str, Any] | None:
-        if style not in VALID_CAPTION_STYLES:
-            raise ValueError(f"不支持的后期配字样式：{style}")
+    def render_initial_caption_for_new_item(self, item: dict[str, Any], norm_cfg: dict[str, Any]) -> Path | None:
+        """Render initial post-generation caption for a new item without modifying `_sessions`."""
+        norm = normalize_caption_config(
+            str(norm_cfg.get("style") or "none"),
+            str(norm_cfg.get("text") or ""),
+            norm_cfg,
+        )
+        if not is_caption_active(norm):
+            item["captionStyle"] = "none"
+            item["captionText"] = ""
+            item["captionConfig"] = None
+            item["captionedImage"] = ""
+            return None
+        item["captionStyle"] = norm["style"]
+        item["captionText"] = norm["text"]
+        item["captionConfig"] = copy.deepcopy(norm)
+        return self._render_caption_locked(item)
+
+    def apply_work_caption(
+        self,
+        work_id: str,
+        style: str,
+        text: str,
+        caption_config: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        norm = normalize_caption_config(style, text, caption_config)
         with self._lock:
             cand_sessions = copy.deepcopy(self._sessions)
             target_item: dict[str, Any] | None = None
@@ -1142,13 +1235,14 @@ class StudioStorage:
                 return None
 
             old_cap = str(target_item.get("captionedImage") or "")
-            clean_text = (text or "").strip()[:80]
-            if style == "none" or not clean_text:
+            if not is_caption_active(norm):
                 target_item["captionStyle"] = "none"
                 target_item["captionText"] = ""
+                target_item["captionConfig"] = None
             else:
-                target_item["captionStyle"] = style
-                target_item["captionText"] = clean_text
+                target_item["captionStyle"] = norm["style"]
+                target_item["captionText"] = norm["text"]
+                target_item["captionConfig"] = copy.deepcopy(norm)
             new_cap_path = self._render_caption_locked(target_item)
             try:
                 self._atomic_write_json(self._sessions_file, cand_sessions)
@@ -1159,7 +1253,82 @@ class StudioStorage:
             self._sessions = cand_sessions
             if old_cap:
                 self._safe_unlink_data_urls_locked([old_cap])
-            return dict(target_item)
+            return copy.deepcopy(target_item)
+
+    def batch_apply_work_caption(
+        self,
+        work_ids: list[str],
+        style: str,
+        text: str,
+        caption_config: dict[str, Any] | None = None,
+    ) -> list[dict[str, Any]]:
+        norm = normalize_caption_config(style, text, caption_config)
+        unique_ids = list(dict.fromkeys(str(w).strip() for w in work_ids if str(w).strip()))[:100]
+        if not unique_ids:
+            return []
+        with self._lock:
+            cand_sessions = copy.deepcopy(self._sessions)
+            target_set = set(unique_ids)
+            items_by_id: dict[str, dict[str, Any]] = {}
+            for sess in cand_sessions:
+                for run in sess["runs"]:
+                    for item in run["items"]:
+                        if item["id"] in target_set:
+                            items_by_id[item["id"]] = item
+
+            created_paths: list[Path] = []
+            old_caps: list[str] = []
+            updated_items: list[dict[str, Any]] = []
+            try:
+                for wid in unique_ids:
+                    target_item = items_by_id.get(wid)
+                    if target_item is None:
+                        continue
+                    old_cap = str(target_item.get("captionedImage") or "")
+                    if old_cap:
+                        old_caps.append(old_cap)
+                    if not is_caption_active(norm):
+                        target_item["captionStyle"] = "none"
+                        target_item["captionText"] = ""
+                        target_item["captionConfig"] = None
+                    else:
+                        target_item["captionStyle"] = norm["style"]
+                        target_item["captionText"] = norm["text"]
+                        target_item["captionConfig"] = copy.deepcopy(norm)
+                    new_cap_path = self._render_caption_locked(target_item)
+                    if new_cap_path is not None:
+                        created_paths.append(new_cap_path)
+                    updated_items.append(copy.deepcopy(target_item))
+                if updated_items:
+                    self._atomic_write_json(self._sessions_file, cand_sessions)
+                    self._sessions = cand_sessions
+                    self._safe_unlink_data_urls_locked(old_caps)
+            except Exception:
+                for cp in created_paths:
+                    try:
+                        cp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                raise
+            return updated_items
+
+    def preview_work_caption(
+        self,
+        work_id: str,
+        style: str,
+        text: str,
+        caption_config: dict[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        norm = normalize_caption_config(style, text, caption_config)
+        with self._lock:
+            found = self.find_work(work_id)
+            if not found:
+                return None
+            _, _, item = found
+            src = self.resolve_media_url(str(item.get("image") or ""))
+            if not src:
+                return None
+        return render_caption_preview(src, norm["style"], norm["text"], config=norm, max_side=960)
 
     def delete_works(self, work_ids: list[str]) -> tuple[int, list[str]]:
         """Delete works safely without disturbing active generating runs; returns `(removed_count, removed_run_ids)`."""

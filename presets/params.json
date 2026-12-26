@@ -16,10 +16,16 @@
     { "id": "base", "label": "标准精绘", "qil_preset": "standard" }
   ],
   "caption_styles": [
-    { "id": "none", "label": "无文字" },
-    { "id": "redbar", "label": "红底白字" },
-    { "id": "whitebar", "label": "底栏黑字" },
-    { "id": "topstroke", "label": "顶部描边" }
+    { "id": "none", "label": "无配字", "icon": "ph-prohibit", "mode": "none", "supports_subtext": false },
+    { "id": "redbar", "label": "红底白字", "icon": "ph-rectangle", "mode": "overlay", "supports_subtext": false },
+    { "id": "topstroke", "label": "顶部描边", "icon": "ph-text-t", "mode": "overlay", "supports_subtext": false },
+    { "id": "bottom_sub", "label": "电影字幕", "icon": "ph-subtitles", "mode": "overlay", "supports_subtext": true },
+    { "id": "meme_duet", "label": "上下双梗字", "icon": "ph-arrows-out-line-vertical", "mode": "frame", "supports_subtext": true },
+    { "id": "bubble", "label": "漫画气泡", "icon": "ph-chat-circle-text", "mode": "overlay", "supports_subtext": false },
+    { "id": "whitebar", "label": "底部白条", "icon": "ph-align-bottom", "mode": "frame", "supports_subtext": false },
+    { "id": "blackbar", "label": "电影黑边", "icon": "ph-film-strip", "mode": "frame", "supports_subtext": true },
+    { "id": "polaroid", "label": "拍立得留白", "icon": "ph-camera", "mode": "frame", "supports_subtext": true },
+    { "id": "burst", "label": "爆炸框", "icon": "ph-lightning", "mode": "overlay", "supports_subtext": false }
   ],
   "channels": [
     { "id": "local_qwen", "label": "本地模型（Qwen-Image-2.1）", "short": "本地模型" },

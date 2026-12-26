@@ -1,0 +1,1420 @@
+from __future__ import annotations
+
+import base64
+import io
+import json
+import tempfile
+import threading
+import time
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import requests
+from PIL import Image, ImageChops
+from playwright.sync_api import sync_playwright
+
+from app import captioner
+from app.presets_loader import load_presets
+from app.server import create_server
+from app.storage import StudioStorage
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+
+EXPECTED_STYLES = {
+    "none",
+    "redbar",
+    "whitebar",
+    "topstroke",
+    "bottom_sub",
+    "meme_duet",
+    "bubble",
+    "blackbar",
+    "polaroid",
+    "burst",
+}
+
+
+def _images_differ(a_path: Path, b_path: Path) -> bool:
+    with Image.open(a_path) as im_a, Image.open(b_path) as im_b:
+        rgb_a = im_a.convert("RGB")
+        rgb_b = im_b.convert("RGB")
+        if rgb_a.size != rgb_b.size:
+            return True
+        diff = ImageChops.difference(rgb_a, rgb_b)
+        return diff.getbbox() is not None
+
+
+class TestCaptionStudio(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmp = tempfile.TemporaryDirectory()
+        self.work_dir = Path(self._tmp.name)
+        self.data_dir = self.work_dir / "studio_data"
+
+    def tearDown(self) -> None:
+        self._tmp.cleanup()
+
+    def _make_base_image(self, name: str, size: tuple[int, int], color: tuple[int, int, int] = (72, 118, 168)) -> Path:
+        p = self.work_dir / name
+        Image.new("RGB", size, color).save(p, "PNG")
+        return p
+
+    def _start_server(self) -> tuple[object, str]:
+        server = create_server(host="127.0.0.1", port=0, repo_root=REPO_ROOT, data_dir=self.data_dir)
+        port = server.server_address[1]
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, f"http://127.0.0.1:{port}"
+
+    def _wait_job(self, base: str, job_id: str, timeout: float = 15.0) -> dict:
+        deadline = time.time() + timeout
+        while time.time() < deadline:
+            r = requests.get(f"{base}/api/jobs/{job_id}", timeout=5)
+            r.raise_for_status()
+            job = r.json()
+            if job["status"] in ("completed", "failed", "cancelled"):
+                return job
+            time.sleep(0.08)
+        self.fail(f"Job {job_id} did not finish within {timeout}s")
+
+    # Test 1: 10 styles (with burst), canvas sizes, append vs overlay frameMode, bubble tails, meme_duet, bottom_sub
+    def test_01_ten_styles_dimensions_and_variants(self) -> None:
+        self.assertEqual(captioner.VALID_CAPTION_STYLES, EXPECTED_STYLES)
+        self.assertEqual(captioner.VALID_FRAME_MODES, {"append", "overlay"})
+        self.assertEqual(captioner.VALID_TEXT_DIRS, {"horizontal", "vertical"})
+
+        sizes = [
+            ("1x1", (1024, 1024)),
+            ("21x9", (1536, 640)),
+            ("9x16", (768, 1344)),
+            ("small", (180, 180)),
+        ]
+        for label, sz in sizes:
+            src = self._make_base_image(f"base_{label}.png", sz)
+            none_out = self.work_dir / f"out_{label}_none.png"
+            captioner.render_captioned_image(src, none_out, "none", "不该出现")
+            with Image.open(none_out) as im_none:
+                self.assertEqual(im_none.size, sz)
+
+            for style in sorted(EXPECTED_STYLES):
+                out = self.work_dir / f"out_{label}_{style}.png"
+                cfg = {"subText": "副标题测试"} if style in ("bottom_sub", "meme_duet", "blackbar", "polaroid") else None
+                text = "蚌埠住了！" if style == "burst" else "今天也很努力"
+                captioner.render_captioned_image(src, out, style, text, config=cfg)
+                self.assertTrue(out.is_file(), f"Missing output for {style} @ {sz}")
+                with Image.open(out) as im:
+                    im.verify()
+                with Image.open(out) as im:
+                    out_w, out_h = im.size
+                if style == "whitebar":
+                    self.assertGreater(out_h, sz[1], f"whitebar append should expand height @ {sz}")
+                    self.assertEqual(out_w, sz[0])
+                elif style == "blackbar":
+                    self.assertGreater(out_h, sz[1], f"blackbar append should expand height @ {sz}")
+                    self.assertEqual(out_w, sz[0])
+                elif style == "polaroid":
+                    self.assertGreater(out_w, sz[0], f"polaroid append should expand width @ {sz}")
+                    self.assertGreater(out_h, sz[1], f"polaroid append should expand height @ {sz}")
+                elif style != "none":
+                    self.assertEqual((out_w, out_h), sz, f"overlay/meme_duet should preserve size for {style} @ {sz}")
+                    self.assertTrue(_images_differ(none_out, out), f"{style} @ {sz} did not alter image")
+
+                # frameMode="overlay" strictly preserves original (w, h)
+                if style in ("whitebar", "blackbar", "polaroid"):
+                    out_ov = self.work_dir / f"out_{label}_{style}_overlay.png"
+                    ov_cfg = {"frameMode": "overlay", "bgOpacity": 0.85}
+                    if style in ("blackbar", "polaroid"):
+                        ov_cfg["subText"] = "原比例覆盖"
+                    captioner.render_captioned_image(src, out_ov, style, "覆盖模式测试", config=ov_cfg)
+                    with Image.open(out_ov) as im_ov:
+                        self.assertEqual(im_ov.size, sz, f"{style} overlay must keep original size @ {sz}")
+                    self.assertTrue(_images_differ(none_out, out_ov), f"{style} overlay did not alter image")
+
+        # Bubble 5 tail directions
+        src_sq = self._make_base_image("bubble_base.png", (768, 768))
+        none_sq = self.work_dir / "bubble_baseline_none.png"
+        captioner.render_captioned_image(src_sq, none_sq, "none", "")
+        for tail in ("down-left", "down-right", "up-left", "up-right", "none"):
+            out_b = self.work_dir / f"bubble_tail_{tail}.png"
+            captioner.render_captioned_image(src_sq, out_b, "bubble", "真的假的？", config={"tailDir": tail})
+            with Image.open(out_b) as im:
+                im.verify()
+            self.assertTrue(_images_differ(none_sq, out_b), f"bubble tail={tail} matches none")
+
+        # Burst horizontal & vertical + strokeScale 0/1/2
+        burst_variants: list[Path] = []
+        for idx, bcfg in enumerate((
+            {"textDir": "horizontal", "strokeScale": 0.0},
+            {"textDir": "horizontal", "strokeScale": 1.0},
+            {"textDir": "horizontal", "strokeScale": 2.0},
+            {"textDir": "vertical", "strokeScale": 1.2},
+        )):
+            out_bs = self.work_dir / f"burst_{idx}.png"
+            captioner.render_captioned_image(src_sq, out_bs, "burst", "蚌埠住了！\n急了", config=bcfg)
+            with Image.open(out_bs) as im:
+                im.verify()
+            self.assertTrue(_images_differ(none_sq, out_bs))
+            burst_variants.append(out_bs)
+        self.assertTrue(_images_differ(burst_variants[0], burst_variants[1]))
+        self.assertTrue(_images_differ(burst_variants[1], burst_variants[2]))
+        self.assertTrue(_images_differ(burst_variants[1], burst_variants[3]))
+
+        # meme_duet dual-line and single-line
+        out_duet_both = self.work_dir / "duet_both.png"
+        out_duet_one = self.work_dir / "duet_one.png"
+        captioner.render_captioned_image(src_sq, out_duet_both, "meme_duet", "周一早上的我", config={"subText": "灵魂已经先睡了"})
+        captioner.render_captioned_image(src_sq, out_duet_one, "meme_duet", "只写上面这一句")
+        self.assertTrue(_images_differ(out_duet_both, out_duet_one))
+
+        # bottom_sub primary + secondary line
+        out_sub_both = self.work_dir / "sub_both.png"
+        out_sub_one = self.work_dir / "sub_one.png"
+        captioner.render_captioned_image(src_sq, out_sub_both, "bottom_sub", "晚风吹过路口", config={"subText": "Still vibing quietly"})
+        captioner.render_captioned_image(src_sq, out_sub_one, "bottom_sub", "晚风吹过路口")
+        self.assertTrue(_images_differ(out_sub_both, out_sub_one))
+
+    # Test 2: fonts, scales, strokeScale, vertical text/punctuation, custom colors, and ValueError validation
+    def test_02_fonts_scales_colors_and_validation(self) -> None:
+        src = self._make_base_image("font_base.png", (640, 640))
+        for font_family in ("sans", "serif", "kaiti", "modern"):
+            out = self.work_dir / f"font_{font_family}.png"
+            captioner.render_captioned_image(
+                src,
+                out,
+                "redbar",
+                "测试字体排版效果",
+                config={"fontFamily": font_family, "fontScale": 1.0},
+            )
+            with Image.open(out) as im:
+                im.verify()
+
+        out_small = self.work_dir / "scale_06.png"
+        out_big = self.work_dir / "scale_15.png"
+        captioner.render_captioned_image(src, out_small, "topstroke", "缩放字号", config={"fontScale": 0.6})
+        captioner.render_captioned_image(src, out_big, "topstroke", "缩放字号", config={"fontScale": 1.5})
+        self.assertTrue(_images_differ(out_small, out_big))
+
+        # strokeScale 0.0 vs 1.0 vs 2.0 on topstroke and redbar (>0 adds contrast outline!)
+        for style in ("topstroke", "redbar"):
+            s0 = self.work_dir / f"{style}_stroke_0.png"
+            s1 = self.work_dir / f"{style}_stroke_1.png"
+            s2 = self.work_dir / f"{style}_stroke_2.png"
+            captioner.render_captioned_image(src, s0, style, "描边粗细", config={"strokeScale": 0.0})
+            captioner.render_captioned_image(src, s1, style, "描边粗细", config={"strokeScale": 1.0})
+            captioner.render_captioned_image(src, s2, style, "描边粗细", config={"strokeScale": 2.0})
+            self.assertTrue(_images_differ(s0, s1), f"{style} strokeScale 0 vs 1 identical")
+            self.assertTrue(_images_differ(s1, s2), f"{style} strokeScale 1 vs 2 identical")
+
+        # Vertical Chinese text with punctuation mapping & multi-column layout
+        for style in ("redbar", "topstroke", "bottom_sub", "bubble", "burst"):
+            oh = self.work_dir / f"dir_{style}_h.png"
+            ov = self.work_dir / f"dir_{style}_v.png"
+            sample = "（第一列）……\n「第二列」～！"
+            captioner.render_captioned_image(src, oh, style, sample, config={"textDir": "horizontal", "subText": "副列"})
+            captioner.render_captioned_image(src, ov, style, sample, config={"textDir": "vertical", "subText": "副列"})
+            with Image.open(ov) as im:
+                im.verify()
+            self.assertTrue(_images_differ(oh, ov), f"{style} vertical matches horizontal")
+
+        out_color = self.work_dir / "custom_color.png"
+        out_default = self.work_dir / "default_color.png"
+        captioner.render_captioned_image(
+            src,
+            out_color,
+            "redbar",
+            "自定义配色",
+            config={"textColor": "#FFE066", "accentColor": "#1E3A8A"},
+        )
+        captioner.render_captioned_image(src, out_default, "redbar", "自定义配色")
+        self.assertTrue(_images_differ(out_color, out_default))
+
+        # Invalid style prefix compatibility (including removed legacy ink_stamp)
+        for bad_style in ("not_a_style", "ink_stamp"):
+            with self.assertRaisesRegex(ValueError, "不支持的后期配字样式："):
+                captioner.normalize_caption_config(bad_style, "abc")
+
+        invalid_configs = [
+            ("redbar", "ok", {"textColor": "red"}),
+            ("redbar", "ok", {"accentColor": "#12345"}),
+            ("redbar", "ok", {"fontFamily": "comic_invalid"}),
+            ("redbar", "ok", {"fontScale": float("nan")}),
+            ("redbar", "ok", {"fontScale": float("inf")}),
+            ("redbar", "ok", {"fontScale": True}),
+            ("redbar", "ok", {"strokeScale": float("nan")}),
+            ("redbar", "ok", {"strokeScale": float("inf")}),
+            ("redbar", "ok", {"strokeScale": True}),
+            ("redbar", "ok", {"frameMode": "stretch"}),
+            ("redbar", "ok", {"textDir": "diagonal"}),
+            ("redbar", "ok", {"posX": True}),
+            ("redbar", "ok", {"posY": float("nan")}),
+            ("redbar", "ok", {"tailDir": "sideways"}),
+            ("redbar", "bad\x00text", None),
+            ("bottom_sub", "ok", {"subText": "bad\x00sub"}),
+            ("none", "", {"extraLayers": [{"style": "bubble", "text": f"L{i}"} for i in range(5)]}),
+            ("none", "", {"extraLayers": [{"style": "whitebar", "text": "frame forbidden"}]}),
+            ("none", "", {"extraLayers": [{"style": "polaroid", "text": "frame forbidden"}]}),
+            ("none", "", {"extraLayers": [{"style": "blackbar", "text": "frame forbidden"}]}),
+            ("none", "", {"extraLayers": [{"style": "meme_duet", "text": "frame forbidden"}]}),
+            ("none", "", {"extraLayers": [{"style": "ink_stamp", "text": "legacy forbidden"}]}),
+            ("none", "", "not_a_dict"),
+        ]
+        for style, text, cfg in invalid_configs:
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {(style, text, cfg)}"):
+                captioner.normalize_caption_config(style, text, cfg)  # type: ignore[arg-type]
+
+        clamped_low = captioner.normalize_caption_config("redbar", "ok", {"fontScale": 0.1, "strokeScale": -1.0})
+        clamped_high = captioner.normalize_caption_config("redbar", "ok", {"fontScale": 5.0, "strokeScale": 9.0})
+        self.assertGreaterEqual(clamped_low["fontScale"], 0.5)
+        self.assertLessEqual(clamped_high["fontScale"], 2.0)
+        self.assertGreaterEqual(clamped_low["strokeScale"], 0.0)
+        self.assertLessEqual(clamped_high["strokeScale"], 2.5)
+
+        # Inline mixed font sizes (textSpans & subTextSpans)
+        # 1. All 9 text styles horizontal @ 1024x1024 and 180x180
+        for sz_label, sz in (("sq", (1024, 1024)), ("sm", (180, 180))):
+            sp_src = self._make_base_image(f"span_src_{sz_label}.png", sz)
+            for style in sorted(EXPECTED_STYLES - {"none"}):
+                plain_p = self.work_dir / f"span_{sz_label}_{style}_plain.png"
+                mix_p = self.work_dir / f"span_{sz_label}_{style}_mix.png"
+                base_cfg = {"subText": "副标题测试"} if style in ("bottom_sub", "meme_duet", "blackbar", "polaroid") else None
+                mix_cfg = dict(base_cfg or {})
+                mix_cfg["textSpans"] = [{"start": 1, "end": 5, "scale": 1.8}]
+                captioner.render_captioned_image(sp_src, plain_p, style, "你追不上我", config=base_cfg)
+                captioner.render_captioned_image(sp_src, mix_p, style, "你追不上我", config=mix_cfg)
+                with Image.open(mix_p) as im_m:
+                    im_m.verify()
+                self.assertTrue(_images_differ(plain_p, mix_p), f"{style} @ {sz} textSpans had no visual effect")
+
+        # 2. All 5 overlay styles vertical textSpans
+        for style in ("redbar", "topstroke", "bottom_sub", "bubble", "burst"):
+            vp = self.work_dir / f"vspan_{style}_plain.png"
+            vm = self.work_dir / f"vspan_{style}_mix.png"
+            captioner.render_captioned_image(src, vp, style, "你追不上我", config={"textDir": "vertical"})
+            captioner.render_captioned_image(
+                src,
+                vm,
+                style,
+                "你追不上我",
+                config={"textDir": "vertical", "textSpans": [{"start": 2, "end": 4, "scale": 1.8}]},
+            )
+            with Image.open(vm) as im_vm:
+                im_vm.verify()
+            self.assertTrue(_images_differ(vp, vm), f"{style} vertical textSpans had no visual effect")
+
+        # 3. Dual-line subTextSpans
+        for style in ("bottom_sub", "meme_duet", "blackbar", "polaroid"):
+            sp_p = self.work_dir / f"subspan_{style}_plain.png"
+            sp_m = self.work_dir / f"subspan_{style}_mix.png"
+            captioner.render_captioned_image(src, sp_p, style, "上句铺垫", config={"subText": "下句反转啦"})
+            captioner.render_captioned_image(
+                src,
+                sp_m,
+                style,
+                "上句铺垫",
+                config={"subText": "下句反转啦", "subTextSpans": [{"start": 2, "end": 5, "scale": 1.7}]},
+            )
+            self.assertTrue(_images_differ(sp_p, sp_m), f"{style} subTextSpans had no visual effect")
+
+        # 4. Emoji code-point alignment, overlap override, adjacent merge, default filter
+        emoji_norm = captioner.normalize_caption_config(
+            "redbar",
+            "😀追不上我",
+            {"textSpans": [{"start": 1, "end": 4, "scale": 1.8}]},
+        )
+        self.assertEqual(emoji_norm["textSpans"], [{"start": 1, "end": 4, "scale": 1.8}])
+        overlap_norm = captioner.normalize_caption_config(
+            "redbar",
+            "一二三四五",
+            {
+                "textSpans": [
+                    {"start": 0, "end": 4, "scale": 1.5},
+                    {"start": 2, "end": 5, "scale": 1.8},
+                ]
+            },
+        )
+        self.assertEqual(
+            overlap_norm["textSpans"],
+            [{"start": 0, "end": 2, "scale": 1.5}, {"start": 2, "end": 5, "scale": 1.8}],
+        )
+        merge_norm = captioner.normalize_caption_config(
+            "redbar",
+            "一二三四",
+            {
+                "textSpans": [
+                    {"start": 0, "end": 2, "scale": 1.6},
+                    {"start": 2, "end": 4, "scale": 1.6},
+                ]
+            },
+        )
+        self.assertEqual(merge_norm["textSpans"], [{"start": 0, "end": 4, "scale": 1.6}])
+        default_norm = captioner.normalize_caption_config(
+            "redbar",
+            "一二三",
+            {"textSpans": [{"start": 0, "end": 2, "scale": 1.0}]},
+        )
+        self.assertEqual(default_norm["textSpans"], [])
+
+        # 5. Invalid textSpans raise ValueError
+        bad_span_cases = [
+            "not_a_list",
+            [{"start": 0, "end": 1, "scale": 1.5}] * 25,
+            ["not_a_dict"],
+            [{"start": True, "end": 2, "scale": 1.5}],
+            [{"start": 0, "end": 2.5, "scale": 1.5}],
+            [{"start": "0", "end": 2, "scale": 1.5}],
+            [{"start": 0, "end": 2, "scale": True}],
+            [{"start": 0, "end": 2, "scale": float("nan")}],
+            [{"start": 0, "end": 2, "scale": float("inf")}],
+            [{"start": 0, "end": 2, "color": "nothex"}],
+            [{"start": 0, "end": 2, "color": "#123"}],
+            [{"start": 0, "end": 2, "color": 123}],
+            [{"start": 0, "end": 2, "color": True}],
+        ]
+        for bad_spans in bad_span_cases:
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for textSpans={bad_spans!r}"):
+                captioner.normalize_caption_config("redbar", "测试文本", {"textSpans": bad_spans})
+        # Invalid span color must still raise ValueError even on empty text
+        with self.assertRaises(ValueError):
+            captioner.normalize_caption_config("redbar", "", {"textSpans": [{"start": 0, "end": 1, "color": "nothex"}]})
+
+        # 6. Round 6 composable inline text coloring (independent of scale)
+        color_only_norm = captioner.normalize_caption_config(
+            "redbar",
+            "一二三四五",
+            {"textSpans": [{"start": 1, "end": 4, "color": "#EF4444"}]},
+        )
+        self.assertEqual(
+            color_only_norm["textSpans"],
+            [{"start": 1, "end": 4, "scale": 1.0, "color": "#EF4444"}],
+        )
+        comp_norm = captioner.normalize_caption_config(
+            "redbar",
+            "一二三四五六",
+            {
+                "textSpans": [
+                    {"start": 0, "end": 4, "scale": 1.8},
+                    {"start": 2, "end": 6, "color": "#EF4444"},
+                ]
+            },
+        )
+        self.assertEqual(
+            comp_norm["textSpans"],
+            [
+                {"start": 0, "end": 2, "scale": 1.8},
+                {"start": 2, "end": 4, "scale": 1.8, "color": "#EF4444"},
+                {"start": 4, "end": 6, "scale": 1.0, "color": "#EF4444"},
+            ],
+        )
+        clear_col_keep_sc = captioner.normalize_caption_config(
+            "redbar",
+            "一二三四五六",
+            {
+                "textSpans": [
+                    {"start": 0, "end": 4, "scale": 1.8},
+                    {"start": 2, "end": 6, "color": "#EF4444"},
+                    {"start": 2, "end": 4, "color": ""},
+                ]
+            },
+        )
+        self.assertEqual(
+            clear_col_keep_sc["textSpans"],
+            [
+                {"start": 0, "end": 4, "scale": 1.8},
+                {"start": 4, "end": 6, "scale": 1.0, "color": "#EF4444"},
+            ],
+        )
+        drop_both = captioner.normalize_caption_config(
+            "redbar",
+            "一二三四",
+            {
+                "textSpans": [
+                    {"start": 0, "end": 2, "scale": 1.6, "color": "#38BDF8"},
+                    {"start": 0, "end": 2, "scale": 1.0, "color": ""},
+                ]
+            },
+        )
+        self.assertEqual(drop_both["textSpans"], [])
+
+        # 7. Round 7 whole-layer fontBold + 4-attribute inline font & bold composition
+        # Whole-layer fontBold=False vs True across 4 font families at 640x640 and 180x180
+        for sz_label, sz in (("md", (640, 640)), ("sm", (180, 180))):
+            b_src = self._make_base_image(f"bold_src_{sz_label}.png", sz)
+            for fam in ("sans", "serif", "kaiti", "modern"):
+                reg_p = self.work_dir / f"bold_{sz_label}_{fam}_reg.png"
+                bld_p = self.work_dir / f"bold_{sz_label}_{fam}_bld.png"
+                captioner.render_captioned_image(b_src, reg_p, "redbar", "测试加粗效果", config={"fontFamily": fam, "fontBold": False})
+                captioner.render_captioned_image(b_src, bld_p, "redbar", "测试加粗效果", config={"fontFamily": fam, "fontBold": True})
+                with Image.open(bld_p) as im_b:
+                    im_b.verify()
+                self.assertTrue(_images_differ(reg_p, bld_p), f"{fam} @ {sz} fontBold False vs True identical")
+
+        # Per-span font & bold across 9 horizontal styles, 5 vertical overlays, and 4 dual-line subTextSpans
+        for style in sorted(EXPECTED_STYLES - {"none"}):
+            fp_plain = self.work_dir / f"hfb_{style}_plain.png"
+            fp_mix = self.work_dir / f"hfb_{style}_mix.png"
+            b_cfg = {"subText": "副标题测试"} if style in ("bottom_sub", "meme_duet", "blackbar", "polaroid") else None
+            m_cfg = dict(b_cfg or {})
+            m_cfg["textSpans"] = [
+                {"start": 0, "end": 2, "font": "kaiti", "bold": True},
+                {"start": 3, "end": 5, "font": "serif", "bold": False},
+            ]
+            captioner.render_captioned_image(src, fp_plain, style, "你追不上我", config=b_cfg)
+            captioner.render_captioned_image(src, fp_mix, style, "你追不上我", config=m_cfg)
+            with Image.open(fp_mix) as im_fb:
+                im_fb.verify()
+            self.assertTrue(_images_differ(fp_plain, fp_mix), f"{style} horizontal font/bold textSpans identical")
+
+            # Also verify bold=False override on fontBold=True layer
+            fb_base = self.work_dir / f"hfb_unbold_{style}_base.png"
+            fb_ovr = self.work_dir / f"hfb_unbold_{style}_ovr.png"
+            ub_cfg = dict(b_cfg or {})
+            ub_cfg["fontBold"] = True
+            uo_cfg = dict(ub_cfg)
+            uo_cfg["textSpans"] = [{"start": 1, "end": 4, "bold": False}]
+            captioner.render_captioned_image(src, fb_base, style, "你追不上我", config=ub_cfg)
+            captioner.render_captioned_image(src, fb_ovr, style, "你追不上我", config=uo_cfg)
+            self.assertTrue(_images_differ(fb_base, fb_ovr), f"{style} bold=False override on fontBold=True identical")
+
+        for style in ("redbar", "topstroke", "bottom_sub", "bubble", "burst"):
+            vfb_p = self.work_dir / f"vfb_{style}_plain.png"
+            vfb_m = self.work_dir / f"vfb_{style}_mix.png"
+            captioner.render_captioned_image(src, vfb_p, style, "你追不上我", config={"textDir": "vertical"})
+            captioner.render_captioned_image(
+                src,
+                vfb_m,
+                style,
+                "你追不上我",
+                config={
+                    "textDir": "vertical",
+                    "textSpans": [{"start": 1, "end": 4, "font": "kaiti", "bold": True}],
+                },
+            )
+            with Image.open(vfb_m) as im_vfb:
+                im_vfb.verify()
+            self.assertTrue(_images_differ(vfb_p, vfb_m), f"{style} vertical font/bold textSpans identical")
+
+        for style in ("bottom_sub", "meme_duet", "blackbar", "polaroid"):
+            sfb_p = self.work_dir / f"sfb_{style}_plain.png"
+            sfb_m = self.work_dir / f"sfb_{style}_mix.png"
+            captioner.render_captioned_image(src, sfb_p, style, "上句铺垫", config={"subText": "下句反转啦"})
+            captioner.render_captioned_image(
+                src,
+                sfb_m,
+                style,
+                "上句铺垫",
+                config={"subText": "下句反转啦", "subTextSpans": [{"start": 2, "end": 5, "font": "modern", "bold": True}]},
+            )
+            self.assertTrue(_images_differ(sfb_p, sfb_m), f"{style} subTextSpans font/bold identical")
+
+        # 4-attribute independent composition & reset semantics (including bold:"" sentinel)
+        comp4 = captioner.normalize_caption_config(
+            "redbar",
+            "一二三四五六",
+            {
+                "textSpans": [
+                    {"start": 0, "end": 4, "scale": 1.6, "color": "#EF4444"},
+                    {"start": 2, "end": 6, "font": "kaiti", "bold": True},
+                ]
+            },
+        )
+        self.assertEqual(
+            comp4["textSpans"],
+            [
+                {"start": 0, "end": 2, "scale": 1.6, "color": "#EF4444"},
+                {"start": 2, "end": 4, "scale": 1.6, "color": "#EF4444", "font": "kaiti", "bold": True},
+                {"start": 4, "end": 6, "scale": 1.0, "font": "kaiti", "bold": True},
+            ],
+        )
+        reset_fb = captioner.normalize_caption_config(
+            "redbar",
+            "一二三四",
+            {
+                "textSpans": [
+                    {"start": 0, "end": 4, "scale": 1.5, "color": "#38BDF8", "font": "serif", "bold": True},
+                    {"start": 0, "end": 2, "font": "", "bold": None},
+                    {"start": 2, "end": 4, "bold": ""},
+                ]
+            },
+        )
+        self.assertEqual(
+            reset_fb["textSpans"],
+            [
+                {"start": 0, "end": 2, "scale": 1.5, "color": "#38BDF8"},
+                {"start": 2, "end": 4, "scale": 1.5, "color": "#38BDF8", "font": "serif"},
+            ],
+        )
+        drop_all_4 = captioner.normalize_caption_config(
+            "redbar",
+            "一二三",
+            {
+                "textSpans": [
+                    {"start": 0, "end": 2, "scale": 1.4, "color": "#DC2626", "font": "kaiti", "bold": True},
+                    {"start": 0, "end": 2, "scale": 1.0, "color": "", "font": "", "bold": None},
+                ]
+            },
+        )
+        self.assertEqual(drop_all_4["textSpans"], [])
+
+        # Invalid fontBold, span font, and span bold raise ValueError (including on empty text)
+        for bad_fb in ("yes", 123):
+            with self.assertRaises(ValueError):
+                captioner.normalize_caption_config("redbar", "", {"fontBold": bad_fb})
+        for bad_sp in (
+            {"start": 0, "end": 1, "font": "comic"},
+            {"start": 0, "end": 1, "font": 123},
+            {"start": 0, "end": 1, "font": True},
+            {"start": 0, "end": 1, "bold": "yes"},
+            {"start": 0, "end": 1, "bold": 1},
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {bad_sp!r}"):
+                captioner.normalize_caption_config("redbar", "", {"textSpans": [bad_sp]})
+
+        # Horizontal multi-color across all 9 active styles
+        for style in sorted(EXPECTED_STYLES - {"none"}):
+            cp_plain = self.work_dir / f"hcol_{style}_plain.png"
+            cp_mix = self.work_dir / f"hcol_{style}_mix.png"
+            b_cfg = {"subText": "副标题测试"} if style in ("bottom_sub", "meme_duet", "blackbar", "polaroid") else None
+            m_cfg = dict(b_cfg or {})
+            m_cfg["textSpans"] = [
+                {"start": 0, "end": 2, "color": "#38BDF8"},
+                {"start": 3, "end": 5, "scale": 1.5, "color": "#EF4444"},
+            ]
+            captioner.render_captioned_image(src, cp_plain, style, "你追不上我", config=b_cfg)
+            captioner.render_captioned_image(src, cp_mix, style, "你追不上我", config=m_cfg)
+            with Image.open(cp_mix) as im_cm:
+                im_cm.verify()
+            self.assertTrue(_images_differ(cp_plain, cp_mix), f"{style} horizontal color textSpans had no visual effect")
+
+        # Vertical multi-color across all 5 overlay styles
+        for style in ("redbar", "topstroke", "bottom_sub", "bubble", "burst"):
+            vp_plain = self.work_dir / f"vcol_{style}_plain.png"
+            vp_mix = self.work_dir / f"vcol_{style}_mix.png"
+            captioner.render_captioned_image(src, vp_plain, style, "你追不上我", config={"textDir": "vertical"})
+            captioner.render_captioned_image(
+                src,
+                vp_mix,
+                style,
+                "你追不上我",
+                config={
+                    "textDir": "vertical",
+                    "textSpans": [{"start": 2, "end": 4, "scale": 1.5, "color": "#EF4444"}],
+                },
+            )
+            with Image.open(vp_mix) as im_vcm:
+                im_vcm.verify()
+            self.assertTrue(_images_differ(vp_plain, vp_mix), f"{style} vertical color textSpans had no visual effect")
+
+        # Dual-line subTextSpans coloring
+        for style in ("bottom_sub", "meme_duet", "blackbar", "polaroid"):
+            sub_plain = self.work_dir / f"subcol_{style}_plain.png"
+            sub_mix = self.work_dir / f"subcol_{style}_mix.png"
+            captioner.render_captioned_image(src, sub_plain, style, "上句铺垫", config={"subText": "下句反转啦"})
+            captioner.render_captioned_image(
+                src,
+                sub_mix,
+                style,
+                "上句铺垫",
+                config={"subText": "下句反转啦", "subTextSpans": [{"start": 2, "end": 5, "color": "#38BDF8"}]},
+            )
+            with Image.open(sub_mix) as im_sc:
+                im_sc.verify()
+            self.assertTrue(_images_differ(sub_plain, sub_mix), f"{style} subTextSpans color had no visual effect")
+
+    # Test 3: extraLayers (2-4 layers), layered sprite zero-disk preview (plateDataUrl + spriteDataUrl + sx/sy/sw/sh/mx/my)
+    def test_03_extra_layers_and_zero_disk_preview(self) -> None:
+        src = self._make_base_image("layers_base.png", (896, 1184))
+        cfg = {
+            "style": "none",
+            "text": "",
+            "extraLayers": [
+                {"id": "l1", "style": "bubble", "text": "你先说", "posX": 0.2, "posY": 0.2, "tailDir": "down-left"},
+                {"id": "l2", "style": "bubble", "text": "你先说吧", "posX": 0.8, "posY": 0.55, "tailDir": "down-right"},
+                {"id": "l3", "style": "burst", "text": "急了！", "posX": 0.88, "posY": 0.12, "textDir": "vertical"},
+                {"id": "l4", "style": "bottom_sub", "text": "两个人都不想先开口", "posX": 0.5, "posY": 0.92},
+            ],
+        }
+        before_files = set(self.work_dir.rglob("*"))
+        preview = captioner.render_caption_preview(src, "none", "", config=cfg, max_side=960)
+        after_files = set(self.work_dir.rglob("*"))
+        self.assertEqual(before_files, after_files, "render_caption_preview must not write temporary files to disk")
+
+        self.assertTrue(str(preview["dataUrl"]).startswith("data:image/png;base64,"))
+        self.assertTrue(str(preview["plateDataUrl"]).startswith("data:image/png;base64,"))
+        for key in ("dataUrl", "plateDataUrl"):
+            raw_png = base64.b64decode(preview[key].split(",", 1)[1])
+            with Image.open(io.BytesIO(raw_png)) as im:
+                self.assertEqual(im.size, (preview["width"], preview["height"]))
+        self.assertLessEqual(max(preview["width"], preview["height"]), 960)
+
+        boxes = preview["boxes"]
+        self.assertEqual(len(boxes), 4)
+        for idx, box in enumerate(boxes, start=1):
+            self.assertEqual(box["layerIndex"], idx)
+            self.assertEqual(box["kind"], "extra")
+            self.assertTrue(box["draggable"])
+            self.assertGreaterEqual(box["x"], 0.0)
+            self.assertGreaterEqual(box["y"], 0.0)
+            self.assertGreater(box["w"], 0.0)
+            self.assertGreater(box["h"], 0.0)
+            self.assertLessEqual(box["x"] + box["w"], 1.0001)
+            self.assertLessEqual(box["y"] + box["h"], 1.0001)
+            # Layered sprite fields for 60fps dragging
+            self.assertTrue(str(box["spriteDataUrl"]).startswith("data:image/png;base64,"))
+            for field in ("sx", "sy", "sw", "sh", "mx", "my"):
+                self.assertIn(field, box)
+                self.assertGreaterEqual(box[field], 0.0)
+            self.assertGreater(box["sw"], 0.0)
+            self.assertGreater(box["sh"], 0.0)
+            self.assertLessEqual(box["sx"] + box["sw"], 1.0001)
+            self.assertLessEqual(box["sy"] + box["sh"], 1.0001)
+
+        # Frame style (polaroid append) + extra layer normalized boxes check
+        prev_frame = captioner.render_caption_preview(
+            src,
+            "polaroid",
+            "夏日海风",
+            config={
+                "frameMode": "append",
+                "subText": "2026.08",
+                "extraLayers": [{"style": "burst", "text": "好热啊", "posX": 0.7, "posY": 0.2}],
+            },
+        )
+        self.assertEqual(len(prev_frame["boxes"]), 2)
+        for box in prev_frame["boxes"]:
+            self.assertGreaterEqual(box["x"], 0.0)
+            self.assertGreaterEqual(box["y"], 0.0)
+            self.assertGreater(box["w"], 0.0)
+            self.assertGreater(box["h"], 0.0)
+            self.assertLessEqual(box["x"] + box["w"], 1.0001)
+            self.assertLessEqual(box["y"] + box["h"], 1.0001)
+
+        # Preview with enlarged textSpans still wraps sprite cleanly & writes zero temp files
+        before_span_files = set(self.work_dir.rglob("*"))
+        span_prev = captioner.render_caption_preview(
+            src,
+            "bubble",
+            "表面认真开会",
+            config={"textSpans": [{"start": 4, "end": 6, "scale": 1.9}]},
+            max_side=960,
+        )
+        self.assertEqual(before_span_files, set(self.work_dir.rglob("*")))
+        self.assertEqual(len(span_prev["boxes"]), 1)
+        sb = span_prev["boxes"][0]
+        self.assertTrue(str(sb["spriteDataUrl"]).startswith("data:image/png;base64,"))
+        self.assertGreater(sb["sw"], 0.0)
+        self.assertGreater(sb["sh"], 0.0)
+        self.assertLessEqual(sb["sx"] + sb["sw"], 1.0001)
+        self.assertLessEqual(sb["sy"] + sb["sh"], 1.0001)
+
+        # Storage clear removes old captioned PNG file
+        server, base = self._start_server()
+        try:
+            boot = requests.get(f"{base}/api/bootstrap", timeout=5).json()
+            work_id = boot["sessions"][0]["runs"][0]["items"][0]["id"]
+            applied = requests.post(
+                f"{base}/api/works/{work_id}/caption",
+                json={"captionStyle": "bubble", "captionText": "临时文字", "captionConfig": cfg},
+                timeout=5,
+            )
+            self.assertEqual(applied.status_code, 200)
+            cap_url = applied.json()["captionedImage"]
+            self.assertTrue(cap_url.startswith("data/captioned/"))
+            cap_path = server.storage.resolve_media_url(cap_url)
+            self.assertIsNotNone(cap_path)
+            self.assertTrue(cap_path.is_file())
+
+            cleared = requests.post(
+                f"{base}/api/works/{work_id}/caption",
+                json={"captionStyle": "none", "captionText": ""},
+                timeout=5,
+            )
+            self.assertEqual(cleared.status_code, 200)
+            cdata = cleared.json()
+            self.assertEqual(cdata["captionStyle"], "none")
+            self.assertEqual(cdata["captionText"], "")
+            self.assertEqual(cdata["captionedImage"], "")
+            self.assertIsNone(cdata.get("captionConfig"))
+            self.assertFalse(cap_path.exists(), "Old captioned PNG should be removed after clearing caption")
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    # Test 4: Legacy migration (ink_stamp -> burst), APIs with frameMode/textDir/strokeScale, rollback, isolation, reroll
+    def test_04_backend_apis_migration_rollback_isolation_and_reroll(self) -> None:
+        # Verify StudioStorage migrates legacy ink_stamp -> burst on sessions.json load
+        with tempfile.TemporaryDirectory() as mig_tmp:
+            mig_dir = Path(mig_tmp) / "studio_data"
+            st_init = StudioStorage(REPO_ROOT, load_presets(REPO_ROOT), data_dir=mig_dir)
+            raw_sessions = json.loads(st_init._sessions_file.read_text(encoding="utf-8"))
+            target_item = raw_sessions[0]["runs"][0]["items"][0]
+            target_item["captionStyle"] = "ink_stamp"
+            target_item["captionConfig"] = {
+                "style": "ink_stamp",
+                "text": "旧版印章",
+                "extraLayers": [{"id": "old1", "style": "ink_stamp", "text": "角标"}],
+            }
+            st_init._sessions_file.write_text(json.dumps(raw_sessions, ensure_ascii=False), encoding="utf-8")
+
+            st_reloaded = StudioStorage(REPO_ROOT, load_presets(REPO_ROOT), data_dir=mig_dir)
+            migrated = st_reloaded.find_work(target_item["id"])[2]
+            self.assertEqual(migrated["captionStyle"], "burst")
+            self.assertEqual(migrated["captionConfig"]["style"], "burst")
+            self.assertEqual(migrated["captionConfig"]["extraLayers"][0]["style"], "burst")
+
+        server, base = self._start_server()
+        try:
+            boot = requests.get(f"{base}/api/bootstrap", timeout=5).json()
+            all_ids = [
+                it["id"]
+                for sess in boot["sessions"]
+                for run in sess.get("runs", [])
+                for it in run.get("items", [])
+            ]
+            self.assertGreaterEqual(len(all_ids), 2)
+            wid1, wid2 = all_ids[0], all_ids[1]
+
+            # caption-preview: 200 (with frameMode/textDir/strokeScale + sprites) / 404 / 400 (including ink_stamp)
+            prev_ok = requests.post(
+                f"{base}/api/works/{wid1}/caption-preview",
+                json={
+                    "captionStyle": "polaroid",
+                    "captionText": "覆盖预览",
+                    "captionConfig": {
+                        "frameMode": "overlay",
+                        "strokeScale": 0.8,
+                        "extraLayers": [{"style": "burst", "text": "竖排！", "textDir": "vertical", "strokeScale": 1.6}],
+                    },
+                },
+                timeout=5,
+            )
+            self.assertEqual(prev_ok.status_code, 200)
+            pj = prev_ok.json()
+            self.assertTrue(pj["dataUrl"].startswith("data:image/png;base64,"))
+            self.assertTrue(pj["plateDataUrl"].startswith("data:image/png;base64,"))
+            self.assertEqual(len(pj["boxes"]), 2)
+            self.assertTrue(pj["boxes"][1]["spriteDataUrl"].startswith("data:image/png;base64,"))
+
+            self.assertEqual(
+                requests.post(
+                    f"{base}/api/works/w_does_not_exist_999/caption-preview",
+                    json={"captionStyle": "redbar", "captionText": "不存在"},
+                    timeout=5,
+                ).status_code,
+                404,
+            )
+            for bad_payload in (
+                {"captionStyle": "redbar", "captionText": "非法", "captionConfig": {"textColor": "nothex"}},
+                {"captionStyle": "ink_stamp", "captionText": "旧样式"},
+                {"captionStyle": "polaroid", "captionText": "坏模式", "captionConfig": {"frameMode": "invalid"}},
+                {"captionStyle": "burst", "captionText": "坏方向", "captionConfig": {"textDir": "slant"}},
+                {"captionStyle": "redbar", "captionText": "坏片段色", "captionConfig": {"textSpans": [{"start": 0, "end": 1, "color": "nothex"}]}},
+                {"captionStyle": "redbar", "captionText": "坏整层粗", "captionConfig": {"fontBold": "yes"}},
+                {"captionStyle": "redbar", "captionText": "坏片段字", "captionConfig": {"textSpans": [{"start": 0, "end": 1, "font": "comic"}]}},
+                {"captionStyle": "redbar", "captionText": "坏片段粗", "captionConfig": {"textSpans": [{"start": 0, "end": 1, "bold": "yes"}]}},
+            ):
+                self.assertEqual(
+                    requests.post(f"{base}/api/works/{wid1}/caption-preview", json=bad_payload, timeout=5).status_code,
+                    400,
+                )
+
+            # batch-caption: apply -> rollback -> clear
+            batch_ok = requests.post(
+                f"{base}/api/works/batch-caption",
+                json={
+                    "workIds": [wid1, wid2],
+                    "captionStyle": "bottom_sub",
+                    "captionText": "同组批量配字",
+                    "captionConfig": {"subText": "Batch sync", "fontFamily": "sans", "strokeScale": 1.4},
+                },
+                timeout=5,
+            )
+            self.assertEqual(batch_ok.status_code, 200)
+            bj = batch_ok.json()
+            self.assertEqual(bj["updated"], 2)
+            old_paths = []
+            for item in bj["items"]:
+                self.assertEqual(item["captionStyle"], "bottom_sub")
+                self.assertTrue(item["captionedImage"].startswith("data/captioned/"))
+                self.assertEqual(item["captionConfig"]["subText"], "Batch sync")
+                self.assertAlmostEqual(item["captionConfig"]["strokeScale"], 1.4, places=2)
+                old_paths.append(server.storage.resolve_media_url(item["captionedImage"]))
+
+            cap_dir = server.storage.captioned_dir
+            before_files = set(cap_dir.glob("*.png"))
+            before_w1 = server.storage.find_work(wid1)[2].copy()
+            before_w2 = server.storage.find_work(wid2)[2].copy()
+            real_render = captioner.render_captioned_image
+            call_count = {"n": 0}
+
+            def _fail_second(*args, **kwargs):
+                call_count["n"] += 1
+                if call_count["n"] == 2:
+                    raise RuntimeError("simulated batch failure")
+                return real_render(*args, **kwargs)
+
+            with mock.patch("app.storage.render_captioned_image", side_effect=_fail_second):
+                with self.assertRaises(RuntimeError):
+                    server.storage.batch_apply_work_caption([wid1, wid2], "redbar", "不该落盘")
+
+            self.assertEqual(set(cap_dir.glob("*.png")), before_files, "Rollback left orphan PNG files")
+            self.assertEqual(server.storage.find_work(wid1)[2]["captionText"], before_w1["captionText"])
+            self.assertEqual(server.storage.find_work(wid2)[2]["captionText"], before_w2["captionText"])
+
+            batch_clear = requests.post(
+                f"{base}/api/works/batch-caption",
+                json={"workIds": [wid1, wid2], "captionStyle": "none", "captionText": ""},
+                timeout=5,
+            )
+            self.assertEqual(batch_clear.status_code, 200)
+            for p in old_paths:
+                if p is not None:
+                    self.assertFalse(p.exists())
+
+            # POST /api/generate with postCaption: MUST NOT leak into prompt_compiler instruction
+            secret_caption = "绝不能进生图词XYZ"
+            captured_instructions: list[str] = []
+            from app import server as server_mod
+
+            orig_compile = server_mod.compile_generation_tasks
+
+            def _spy_compile(*args, **kwargs):
+                tasks = orig_compile(*args, **kwargs)
+                for t in tasks:
+                    captured_instructions.append(t.instruction)
+                return tasks
+
+            with mock.patch("app.server.compile_generation_tasks", side_effect=_spy_compile):
+                gen_resp = requests.post(
+                    f"{base}/api/generate",
+                    json={
+                        "charIds": ["naiwa"],
+                        "genMode": "single",
+                        "genCount": 1,
+                        "styleMode": "world",
+                        "worldId": "azure_horizon",
+                        "ratio": "3:4",
+                        "scene": "站在海边吹风",
+                        "channel": "demo",
+                        "postCaption": {
+                            "style": "bubble",
+                            "text": secret_caption,
+                            "tailDir": "up-right",
+                            "extraLayers": [{"style": "burst", "text": "稳住", "textDir": "vertical", "strokeScale": 1.5}],
+                        },
+                    },
+                    timeout=5,
+                )
+            self.assertEqual(gen_resp.status_code, 202)
+            job = self._wait_job(base, gen_resp.json()["id"])
+            self.assertEqual(job["status"], "completed")
+            self.assertGreaterEqual(len(captured_instructions), 1)
+            for instr in captured_instructions:
+                self.assertNotIn(secret_caption, instr, "postCaption leaked into image generation instruction!")
+
+            gen_item = job["items"][0]
+            self.assertTrue(gen_item["image"].startswith("data/outputs/"))
+            self.assertTrue(gen_item["captionedImage"].startswith("data/captioned/"))
+            self.assertEqual(gen_item["captionStyle"], "bubble")
+            self.assertEqual(gen_item["captionConfig"]["tailDir"], "up-right")
+            self.assertEqual(gen_item["captionConfig"]["extraLayers"][0]["style"], "burst")
+            self.assertEqual(gen_item["captionConfig"]["extraLayers"][0]["textDir"], "vertical")
+            self.assertAlmostEqual(gen_item["captionConfig"]["extraLayers"][0]["strokeScale"], 1.5, places=2)
+
+            orig_path = server.storage.resolve_media_url(gen_item["image"])
+            cap_path = server.storage.resolve_media_url(gen_item["captionedImage"])
+            assert orig_path is not None and cap_path is not None
+            self.assertTrue(_images_differ(orig_path, cap_path), "captionedImage should differ from clean original")
+
+            # Single-item reroll (replace_work_image) keeps full captionConfig and re-renders
+            new_base_name = "reroll_new_test.png"
+            new_base = server.storage.outputs_dir / new_base_name
+            new_base.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (896, 1184), (210, 120, 60)).save(new_base, "PNG")
+            old_cap_url = gen_item["captionedImage"]
+            rerolled = server.storage.replace_work_image(
+                gen_item["id"],
+                f"data/outputs/{new_base_name}",
+                extra_fields={"seed": 999, "channel": "demo", "width": 896, "height": 1184},
+            )
+            self.assertIsNotNone(rerolled)
+            assert rerolled is not None
+            self.assertNotEqual(rerolled["captionedImage"], old_cap_url)
+            self.assertEqual(rerolled["captionConfig"]["extraLayers"][0]["style"], "burst")
+            rerolled_orig = server.storage.resolve_media_url(rerolled["image"])
+            rerolled_cap = server.storage.resolve_media_url(rerolled["captionedImage"])
+            assert rerolled_orig is not None and rerolled_cap is not None
+            self.assertTrue(_images_differ(rerolled_orig, rerolled_cap))
+        finally:
+            server.shutdown()
+            server.server_close()
+
+    # Test 5: Playwright E2E checks (symmetric inputs, frameMode, burst/vertical/stroke, mid-drag sprite, compact UI)
+    def test_05_playwright_caption_studio_e2e(self) -> None:
+        server, base = self._start_server()
+        url = f"{base}/"
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        failed_reqs: list[str] = []
+
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True)
+                ctx = browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="dark")
+                page = ctx.new_page()
+                page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+                page.on("pageerror", lambda e: page_errors.append(str(e)))
+                page.on("response", lambda r: failed_reqs.append(f"{r.status} {r.url}") if r.status >= 400 else None)
+
+                page.goto(url, wait_until="networkidle")
+                page.wait_for_timeout(300)
+
+                page.locator("#titlebar-layout-switch [data-layout='workbench']").click()
+                page.wait_for_timeout(200)
+                page.locator("#wb-channel-select").select_option("demo")
+                page.locator("#wb-count-seg [data-gen-count='2']").click()
+
+                page.locator("#wb-auto-cap-style").select_option("bottom_sub")
+                page.locator("#wb-auto-cap-text").fill("生图前自动加字")
+
+                page.locator("#wb-generate-btn").click()
+                page.wait_for_function(
+                    "() => document.querySelectorAll('#batch-stage-grid .batch-item-card:not(.pending-slot)').length === 2",
+                    timeout=15000,
+                )
+                page.wait_for_timeout(300)
+
+                page.locator("#batch-caption-all-btn").click()
+                page.wait_for_function("() => document.querySelector('#post-caption-dialog')?.open === true", timeout=5000)
+                page.wait_for_timeout(250)
+
+                # 10 styles with burst replacing ink_stamp, zero stale terms
+                self.assertEqual(page.locator("#post-caption-style-row [data-post-cap]").count(), 10)
+                self.assertEqual(page.locator("#post-caption-style-row [data-post-cap='burst']").count(), 1)
+                self.assertEqual(page.locator("#post-caption-style-row [data-post-cap='ink_stamp']").count(), 0)
+                self.assertEqual(page.locator("#post-caption-palette-row").count(), 0)
+                self.assertIn("添加文字", page.locator("#add-caption-layer-btn").inner_text())
+                dlg_text = page.locator("#post-caption-dialog").inner_text()
+                for stale_term in ("加气泡/贴纸", "主配字", "贴纸 1", "国风印章"):
+                    self.assertNotIn(stale_term, dlg_text, f"Stale UI term found in caption dialog: {stale_term}")
+
+                # Empty input still triggers live sample-text preview for burst, meme_duet, bubble
+                page.locator("#post-caption-input").fill("")
+                if page.locator("#post-caption-sub-input").is_visible():
+                    page.locator("#post-caption-sub-input").fill("")
+                for sid in ("burst", "meme_duet", "bubble"):
+                    with page.expect_response(
+                        lambda r: "/caption-preview" in r.url and r.status == 200,
+                        timeout=8000,
+                    ):
+                        page.locator(f"#post-caption-style-row [data-post-cap='{sid}']").click()
+                    page.wait_for_function(
+                        "() => (document.querySelector('#post-caption-img')?.getAttribute('src') || '').startsWith('data:image/png;base64,')",
+                        timeout=6000,
+                    )
+                    ph = page.locator("#post-caption-input").get_attribute("placeholder") or ""
+                    self.assertTrue(ph.startswith("如："), f"Expected sample placeholder for {sid}, got {ph!r}")
+
+                # Symmetric dual-line inputs check on meme_duet (height diff <= 4px)
+                page.locator("#post-caption-style-row [data-post-cap='meme_duet']").click()
+                page.wait_for_timeout(180)
+                heights = page.evaluate(
+                    """() => {
+                      const a = document.querySelector('#post-caption-input')?.getBoundingClientRect();
+                      const b = document.querySelector('#post-caption-sub-input')?.getBoundingClientRect();
+                      return { h1: a ? a.height : 0, h2: b ? b.height : 0 };
+                    }"""
+                )
+                self.assertGreater(heights["h1"], 0)
+                self.assertGreater(heights["h2"], 0)
+                self.assertLessEqual(abs(heights["h1"] - heights["h2"]), 4.0, f"Asymmetric dual inputs: {heights}")
+
+                # frameMode append vs overlay aspect ratio change for polaroid/whitebar/blackbar
+                for fid in ("whitebar", "blackbar", "polaroid"):
+                    with page.expect_response(
+                        lambda r: "/caption-preview" in r.url and r.status == 200,
+                        timeout=8000,
+                    ):
+                        page.locator(f"#post-caption-style-row [data-post-cap='{fid}']").click()
+                    page.wait_for_timeout(140)
+                    with page.expect_response(
+                        lambda r: "/caption-preview" in r.url and r.status == 200,
+                        timeout=8000,
+                    ):
+                        page.locator("#post-caption-frame-mode-row [data-cap-frame-mode='append']").click()
+                    page.wait_for_timeout(120)
+                    r_app = page.evaluate("() => { const i = document.querySelector('#post-caption-img'); return i.naturalWidth / i.naturalHeight; }")
+                    with page.expect_response(
+                        lambda r: "/caption-preview" in r.url and r.status == 200,
+                        timeout=8000,
+                    ):
+                        page.locator("#post-caption-frame-mode-row [data-cap-frame-mode='overlay']").click()
+                    page.wait_for_timeout(120)
+                    r_ov = page.evaluate("() => { const i = document.querySelector('#post-caption-img'); return i.naturalWidth / i.naturalHeight; }")
+                    self.assertNotAlmostEqual(r_app, r_ov, places=2, msg=f"{fid} append vs overlay aspect ratio unchanged")
+
+                # Switch to burst, verify single SVG vertical toggle button (no dir row / no Chinese "横/竖"), adjust stroke slider
+                self.assertEqual(page.locator("#post-caption-dir-row").count(), 0)
+                dir_btn = page.locator("#post-caption-dir-btn")
+                self.assertEqual(dir_btn.count(), 1)
+                self.assertEqual(dir_btn.locator("svg").count(), 1)
+                self.assertEqual(dir_btn.inner_text().strip(), "")
+                with page.expect_response(
+                    lambda r: "/caption-preview" in r.url and r.status == 200,
+                    timeout=8000,
+                ):
+                    page.locator("#post-caption-style-row [data-post-cap='burst']").click()
+                self.assertEqual(dir_btn.get_attribute("aria-pressed"), "false")
+                with page.expect_response(
+                    lambda r: "/caption-preview" in r.url and r.status == 200,
+                    timeout=8000,
+                ):
+                    dir_btn.click()
+                self.assertEqual(dir_btn.get_attribute("aria-pressed"), "true")
+                with page.expect_response(
+                    lambda r: "/caption-preview" in r.url and r.status == 200,
+                    timeout=8000,
+                ):
+                    dir_btn.click()
+                self.assertEqual(dir_btn.get_attribute("aria-pressed"), "false")
+                page.locator("#post-caption-stroke").fill("180")
+                page.locator("#post-caption-stroke").dispatch_event("input")
+                page.wait_for_timeout(260)
+
+                # Switch to bubble and check one-screen zero-scroll at 1440x900
+                with page.expect_response(
+                    lambda r: "/caption-preview" in r.url and r.status == 200,
+                    timeout=8000,
+                ):
+                    page.locator("#post-caption-style-row [data-post-cap='bubble']").click()
+                page.wait_for_timeout(220)
+                scroll_check = page.evaluate(
+                    """() => {
+                      const col = document.querySelector('.caption-controls-col');
+                      const body = document.querySelector('.caption-studio-body');
+                      return {
+                        colSH: col ? col.scrollHeight : 0,
+                        colCH: col ? col.clientHeight : 0,
+                        bodySH: body ? body.scrollHeight : 0,
+                        bodyCH: body ? body.clientHeight : 0,
+                      };
+                    }"""
+                )
+                self.assertLessEqual(scroll_check["colSH"], scroll_check["colCH"] + 8, f"Right inspector overflows: {scroll_check}")
+                self.assertLessEqual(scroll_check["bodySH"], scroll_check["bodyCH"] + 8, f"Studio body overflows: {scroll_check}")
+
+                # Zero native <input type="color"> & custom rounded HSV color picker (no accidental close on drag outside)
+                self.assertEqual(page.locator("#text-color-popover input[type='color'], #accent-color-popover input[type='color']").count(), 0)
+                page.locator("#text-color-picker-trigger").click()
+                page.wait_for_timeout(120)
+                self.assertEqual(page.locator("#text-color-picker-trigger").get_attribute("aria-expanded"), "true")
+                page.locator("#text-color-custom-toggle").click()
+                page.wait_for_timeout(120)
+                sv_pad = page.locator("#text-color-popover .cap-sv-pad")
+                self.assertTrue(sv_pad.is_visible())
+                sv_bb = sv_pad.bounding_box()
+                assert sv_bb is not None
+                page.mouse.move(sv_bb["x"] + sv_bb["width"] * 0.4, sv_bb["y"] + sv_bb["height"] * 0.4)
+                page.mouse.down()
+                page.mouse.move(sv_bb["x"] - 40, sv_bb["y"] + sv_bb["height"] + 40, steps=4)
+                page.mouse.up()
+                page.wait_for_timeout(120)
+                self.assertTrue(page.evaluate("() => document.querySelector('#text-color-popover')?.matches(':popover-open') === true"))
+                self.assertTrue(page.evaluate("() => document.querySelector('#post-caption-dialog')?.open === true"))
+
+                hex_input = page.locator("#text-color-popover .cap-hex-input")
+                with page.expect_response(
+                    lambda r: "/caption-preview" in r.url and r.status == 200,
+                    timeout=8000,
+                ):
+                    hex_input.fill("#22CC88")
+                    hex_input.dispatch_event("input")
+                page.wait_for_timeout(120)
+                self.assertEqual(page.locator("#text-color-value-label").inner_text().strip().upper(), "#22CC88")
+                with page.expect_response(
+                    lambda r: "/caption-preview" in r.url and r.status == 200,
+                    timeout=8000,
+                ):
+                    page.locator("#post-caption-text-color-grid [data-cap-swatch='#FACC15']").click()
+                page.wait_for_timeout(120)
+                self.assertEqual(page.locator("#text-color-value-label").inner_text().strip().upper(), "#FACC15")
+                self.assertTrue(page.evaluate("() => document.querySelector('#post-caption-dialog')?.open === true"))
+
+                page.locator("#accent-color-picker-trigger").click()
+                page.wait_for_timeout(120)
+                with page.expect_response(
+                    lambda r: "/caption-preview" in r.url and r.status == 200,
+                    timeout=8000,
+                ):
+                    page.locator("#post-caption-accent-color-grid [data-cap-swatch='#1E3A8A']").click()
+                page.wait_for_timeout(120)
+                self.assertEqual(page.locator("#accent-color-value-label").inner_text().strip().upper(), "#1E3A8A")
+                self.assertTrue(page.evaluate("() => document.querySelector('#post-caption-dialog')?.open === true"))
+
+                # Format toolbar uses aria-pressed and supports arrow-key focus navigation
+                sans_btn = page.locator("#caption-format-toolbar [data-cap-font='sans']")
+                self.assertEqual(sans_btn.get_attribute("aria-pressed"), "true")
+                sans_btn.focus()
+                page.keyboard.press("ArrowRight")
+                focused_font = page.evaluate("() => document.activeElement?.getAttribute('data-cap-font') || ''")
+                self.assertEqual(focused_font, "serif")
+
+                # No corner badge and invisible resting border/bg on drag hitbox
+                page.mouse.move(0, 0)
+                page.wait_for_timeout(120)
+                self.assertEqual(page.locator("#post-caption-hitboxes .caption-drag-tag").count(), 0)
+                resting_box = page.evaluate(
+                    """() => {
+                      const el = document.querySelector('#post-caption-hitboxes .caption-drag-box');
+                      if (!el) return null;
+                      const cs = getComputedStyle(el);
+                      return { borderTopColor: cs.borderTopColor, backgroundColor: cs.backgroundColor };
+                    }"""
+                )
+                self.assertIsNotNone(resting_box)
+                for prop, val in resting_box.items():
+                    self.assertIn(val, ("rgba(0, 0, 0, 0)", "transparent"))
+
+                # Real 60fps sprite live follow check MID-DRAG (before mouse.up!)
+                page.wait_for_timeout(200)
+                hitbox = page.locator("#post-caption-hitboxes .caption-drag-box").first
+                bb = hitbox.bounding_box()
+                self.assertIsNotNone(bb)
+                assert bb is not None
+                sx = bb["x"] + bb["width"] / 2
+                sy = bb["y"] + bb["height"] / 2
+                page.mouse.move(sx, sy)
+                page.mouse.down()
+                page.mouse.move(sx - 40, sy + 60, steps=5)
+                page.wait_for_timeout(80)
+                mid_drag = page.evaluate(
+                    """() => {
+                      const wrap = document.querySelector('#post-caption-sprites');
+                      const sp = document.querySelector('#post-caption-sprites .caption-layer-sprite');
+                      return {
+                        spritesHidden: wrap ? wrap.hidden : true,
+                        transform: sp ? getComputedStyle(sp).transform : 'none',
+                      };
+                    }"""
+                )
+                self.assertFalse(mid_drag["spritesHidden"], f"#post-caption-sprites should be visible mid-drag: {mid_drag}")
+                self.assertNotEqual(mid_drag["transform"], "none", f"Sprite transform should update mid-drag: {mid_drag}")
+                page.mouse.up()
+                page.wait_for_timeout(320)
+
+                # "随机一句" fills phrase directly without opening inspiration popover
+                page.locator("#shuffle-caption-phrases-btn").click()
+                page.wait_for_timeout(180)
+                self.assertFalse(page.evaluate("() => document.querySelector('#caption-inspire-popover')?.matches(':popover-open') === true"))
+                self.assertNotEqual(page.locator("#post-caption-input").input_value().strip(), "")
+
+                # Inspiration popover opens on demand, closes after picking phrase, keeps parent dialog open
+                page.locator("#open-caption-inspire-btn").click()
+                page.wait_for_timeout(150)
+                self.assertEqual(page.locator("#open-caption-inspire-btn").get_attribute("aria-expanded"), "true")
+                capsules = page.locator("#caption-phrase-list .caption-phrase-chip")
+                self.assertGreaterEqual(capsules.count(), 1)
+                capsules.first.click()
+                page.wait_for_timeout(180)
+                self.assertEqual(page.locator("#open-caption-inspire-btn").get_attribute("aria-expanded"), "false")
+                self.assertTrue(page.evaluate("() => document.querySelector('#post-caption-dialog')?.open === true"))
+
+                # Switching back to "none" hides #post-caption-inspector automatically
+                page.locator("#post-caption-style-row [data-post-cap='none']").click()
+                page.wait_for_timeout(150)
+                self.assertTrue(page.locator("#post-caption-inspector").is_hidden())
+                page.locator("#post-caption-style-row [data-post-cap='bubble']").click()
+                page.wait_for_timeout(180)
+                self.assertFalse(page.locator("#post-caption-inspector").is_hidden())
+
+                # Unified "添加文字" multi-text model: delete Text 1 -> Text 2 promotes cleanly
+                page.locator("#add-caption-layer-btn").click()
+                page.wait_for_timeout(200)
+                self.assertEqual(page.locator("#post-caption-layers-bar [role='tab']").count(), 2)
+                page.locator("#post-caption-input").fill("第二条独立文字")
+                page.wait_for_timeout(240)
+                page.locator("#post-caption-layers-bar [role='tab']").first.click()
+                page.wait_for_timeout(120)
+                page.locator("#del-caption-layer-btn").click()
+                page.wait_for_timeout(240)
+                self.assertEqual(page.locator("#post-caption-layers-bar [role='tab']").count(), 1)
+                self.assertEqual(page.locator("#post-caption-input").input_value(), "第二条独立文字")
+
+                # Re-add 2nd text item & test 3x3 grid anchor + 3-viewport zero horizontal overflow
+                page.locator("#add-caption-layer-btn").click()
+                page.wait_for_timeout(200)
+                page.locator("#post-caption-input").fill("再加一句吐槽")
+                page.wait_for_timeout(240)
+                grid_btns = page.locator("#post-caption-pos-grid button")
+                self.assertEqual(grid_btns.count(), 9)
+                grid_btns.nth(8).click()
+                page.wait_for_timeout(220)
+
+                for vw, vh in ((1440, 900), (860, 720), (560, 720)):
+                    page.set_viewport_size({"width": vw, "height": vh})
+                    page.wait_for_timeout(180)
+                    overflow = page.evaluate(
+                        "() => document.documentElement.scrollWidth - document.documentElement.clientWidth"
+                    )
+                    self.assertLessEqual(overflow, 2, f"Page horizontal overflow {overflow}px at {vw}x{vh}")
+                    dlg_overflow = page.evaluate(
+                        """() => {
+                          const d = document.querySelector('#post-caption-dialog');
+                          return d ? (d.scrollWidth - d.clientWidth) : 0;
+                        }"""
+                    )
+                    self.assertLessEqual(dlg_overflow, 2, f"Dialog horizontal overflow {dlg_overflow}px at {vw}x{vh}")
+
+                page.set_viewport_size({"width": 1440, "height": 900})
+                page.wait_for_timeout(150)
+
+                # Inline mixed font sizes + color + font + bold (Round 7 4-attribute textSpans):
+                # 1) Select "开会" [4,6) -> 180% -> #DC2626 -> kaiti -> bold
+                page.locator("#post-caption-layers-bar [role='tab']").first.click()
+                page.wait_for_timeout(120)
+                page.locator("#post-caption-input").fill("表面认真开会")
+                page.wait_for_timeout(120)
+                page.evaluate(
+                    """() => {
+                      const ta = document.querySelector('#post-caption-input');
+                      ta.focus();
+                      ta.setSelectionRange(4, 6);
+                      ta.dispatchEvent(new Event('select', { bubbles: true }));
+                    }"""
+                )
+                page.wait_for_timeout(120)
+                self.assertFalse(page.locator("#post-caption-scale-scope").is_hidden())
+                with page.expect_response(
+                    lambda r: "/caption-preview" in r.url and r.status == 200,
+                    timeout=8000,
+                ):
+                    page.locator("#post-caption-scale").fill("180")
+                    page.locator("#post-caption-scale").dispatch_event("input")
+                page.wait_for_timeout(140)
+                page.locator("#text-color-picker-trigger").click()
+                page.wait_for_timeout(120)
+                self.assertFalse(page.locator("#text-color-scope-pill").is_hidden())
+                self.assertEqual(page.locator("#post-caption-text-color-label").inner_text().strip(), "局部色")
+                with page.expect_response(
+                    lambda r: "/caption-preview" in r.url and r.status == 200,
+                    timeout=8000,
+                ):
+                    page.locator("#post-caption-text-color-grid [data-cap-swatch='#DC2626']").click()
+                page.wait_for_timeout(140)
+                with page.expect_response(
+                    lambda r: "/caption-preview" in r.url and r.status == 200,
+                    timeout=8000,
+                ):
+                    page.locator("#caption-format-toolbar [data-cap-font='kaiti']").click()
+                page.wait_for_timeout(120)
+                with page.expect_response(
+                    lambda r: "/caption-preview" in r.url and r.status == 200,
+                    timeout=8000,
+                ):
+                    page.locator("#post-caption-bold-btn").click()
+                page.wait_for_timeout(140)
+                self.assertEqual(page.locator("#post-caption-bold-btn").get_attribute("aria-pressed"), "true")
+                self.assertIn("is-partial-scope", page.locator("#post-caption-font-row").get_attribute("class") or "")
+                self.assertIn("is-partial-scope", page.locator("#post-caption-bold-btn").get_attribute("class") or "")
+                self.assertTrue(page.evaluate("() => document.querySelector('#post-caption-dialog')?.open === true"))
+                self.assertFalse(page.locator("#post-caption-span-chips").is_hidden())
+                self.assertGreaterEqual(page.locator("#post-caption-span-chips .caption-span-color-dot").count(), 1)
+                chips_text_1 = page.locator("#post-caption-span-chips").inner_text()
+                for tok in ("开会", "楷体", "粗", "180%"):
+                    self.assertIn(tok, chips_text_1)
+
+                # 2) Select "表面" [0,2) -> HSV #38BDF8 -> serif (no bold, no 100%)
+                page.evaluate(
+                    """() => {
+                      const ta = document.querySelector('#post-caption-input');
+                      ta.focus();
+                      ta.setSelectionRange(0, 2);
+                      ta.dispatchEvent(new Event('select', { bubbles: true }));
+                    }"""
+                )
+                page.wait_for_timeout(120)
+                page.locator("#text-color-picker-trigger").click()
+                page.wait_for_timeout(120)
+                if not page.locator("#text-color-popover .cap-hex-input").is_visible():
+                    page.locator("#text-color-custom-toggle").click()
+                    page.wait_for_timeout(120)
+                hex_sp = page.locator("#text-color-popover .cap-hex-input")
+                with page.expect_response(
+                    lambda r: "/caption-preview" in r.url and r.status == 200,
+                    timeout=8000,
+                ):
+                    hex_sp.fill("#38BDF8")
+                    hex_sp.dispatch_event("input")
+                page.wait_for_timeout(160)
+                page.locator("#text-color-picker-trigger").click()
+                page.wait_for_timeout(100)
+                with page.expect_response(
+                    lambda r: "/caption-preview" in r.url and r.status == 200,
+                    timeout=8000,
+                ):
+                    page.locator("#caption-format-toolbar [data-cap-font='serif']").click()
+                page.wait_for_timeout(140)
+                self.assertEqual(page.locator("#post-caption-span-chips .caption-span-color-dot").count(), 2)
+                chips_text_2 = page.locator("#post-caption-span-chips").inner_text()
+                self.assertIn("表面", chips_text_2)
+                self.assertIn("宋体", chips_text_2)
+                self.assertNotIn("表面 宋体 100%", chips_text_2)
+                self.assertIn("开会", chips_text_2)
+                self.assertIn("楷体", chips_text_2)
+                self.assertIn("粗", chips_text_2)
+                self.assertIn("180%", chips_text_2)
+
+                # 3) Exit partial selection -> whole-layer toolbar still shows sans + unbold!
+                page.locator("#exit-partial-scale-btn").click()
+                page.wait_for_timeout(120)
+                self.assertEqual(page.locator("#caption-format-toolbar [data-cap-font='sans']").get_attribute("aria-pressed"), "true")
+                self.assertEqual(page.locator("#post-caption-bold-btn").get_attribute("aria-pressed"), "false")
+
+                # 4) Apply to group images, assert full 4-attribute persistence & whole-layer untouched!
+                page.locator("#apply-post-caption-btn").click()
+                page.wait_for_function("() => !document.querySelector('#post-caption-dialog')?.open", timeout=8000)
+                page.wait_for_timeout(250)
+                boot_after = requests.get(f"{base}/api/bootstrap", timeout=5).json()
+                saved_cfgs = [
+                    it.get("captionConfig")
+                    for sess in boot_after["sessions"]
+                    for run in sess.get("runs", [])
+                    for it in run.get("items", [])
+                    if it.get("captionText") == "表面认真开会" and isinstance(it.get("captionConfig"), dict)
+                ]
+                self.assertTrue(
+                    any(
+                        cfg.get("fontFamily") == "sans"
+                        and cfg.get("fontBold") is False
+                        and cfg.get("textColor") not in ("#DC2626", "#38BDF8")
+                        and isinstance(cfg.get("textSpans"), list)
+                        and len(cfg["textSpans"]) == 2
+                        and cfg["textSpans"][0] == {"start": 0, "end": 2, "scale": 1.0, "color": "#38BDF8", "font": "serif"}
+                        and "bold" not in cfg["textSpans"][0]
+                        and cfg["textSpans"][1]["start"] == 4
+                        and cfg["textSpans"][1]["end"] == 6
+                        and cfg["textSpans"][1].get("color") == "#DC2626"
+                        and cfg["textSpans"][1].get("font") == "kaiti"
+                        and cfg["textSpans"][1].get("bold") is True
+                        and abs(float(cfg.get("fontScale", 1.0)) * float(cfg["textSpans"][1]["scale"]) - 1.8) < 0.02
+                        for cfg in saved_cfgs
+                    ),
+                    f"Expected persisted 4-attr textSpans (表面 serif #38BDF8 + 开会 kaiti bold 180% #DC2626), got {saved_cfgs}",
+                )
+                page.locator(".sidebar-nav [data-view='works']").click()
+                page.wait_for_timeout(250)
+                page.locator("#works-type-filter").select_option("captioned")
+                page.wait_for_timeout(250)
+                self.assertGreaterEqual(page.locator("#works-grid .work-card").count(), 2)
+
+                browser.close()
+        finally:
+            server.shutdown()
+            server.server_close()
+
+        self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
+        self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
+        self.assertEqual(failed_reqs, [], f"Failed HTTP requests: {failed_reqs}")
+
+
+if __name__ == "__main__":
+    unittest.main()

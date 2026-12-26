@@ -62,7 +62,10 @@
 - **`aspect_ratios`**：固定提供 8 档纯数字比例，宽高均按 64 倍数对齐：`1:1` (1024×1024)、`3:4` (896×1184)、`4:3` (1184×896)、`2:3` (832×1248)、`3:2` (1248×832)、`9:16` (768×1344)、`16:9` (1344×768)、`21:9` (1536×640)。
 - **`generation_counts`**：固定为 `[1, 2, 4]`。
 - **`quality_presets`**：`turbo`（快速模式）与 `base`（标准精绘）。
-- **`caption_styles`**：`none`、`redbar`、`whitebar`、`topstroke`。
+- **`caption_styles`**：共 10 项，每项含 `id`、`label`、`icon`（均取自本地离线 Phosphor 图标库）、`mode`（`none` / `overlay` / `frame`）与 `supports_subtext`：
+  - `none`（无配字，`none`）
+  - 5 种可拖拽浮层样式（`overlay`，均支持横排与竖排）：`redbar`（红底白字）、`topstroke`（顶部描边）、`bottom_sub`（电影字幕，支持副文案）、`bubble`（漫画气泡，支持 5 种尖角方向）、`burst`（爆炸框，非对称漫画冲击星爆底框，明黄黑字可调粗墨线）
+  - 4 种画幅 / 双区样式（`frame`）：`meme_duet`（上下双梗字，保留原图尺寸，支持上句铺垫 + 下句反转双句）、`whitebar`（底部白条）、`blackbar`（电影黑边，支持副文案）、`polaroid`（拍立得留白，支持副文案）；其中 `whitebar`/`blackbar`/`polaroid` 支持 `frameMode` 双模式（`append` 外扩拼接 / `overlay` 原比例覆盖）
 - **`channels`**：`local_qwen`、`cloud_ref`、`demo`。
 
 ---
@@ -90,6 +93,13 @@
 - **角色套图（`batch`）**：为每位选中角色各编译 1 条独立任务（最多 8 位角色），共享同一套风格与场景描述。
 - **多人同框（`group`）**：将最多 4 位角色三视图合并进同 1 条任务，并在指令中逐一按 `<imageK>` 锚定身份与防串色约束。
 
-### 3.4 后期配字隔离
+### 3.4 后期配字隔离与配字工作坊接口
 
-`captionStyle` 与 `captionText` 不参与 `prompt_compiler.py` 的生图指令编译，仅通过 `POST /api/works/{id}/caption` 调用 `app/captioner.py` 在成品图上用本机中文字体清晰绘制，原始无字成图始终完整保留。
+生图前预设的 `postCaption` 与后期传入的 `captionStyle` / `captionText` / `captionConfig` 均**绝不传入** `CompileRequest` 或 `app/prompt_compiler.py`，确保送入生图模型的指令与原图 100% 纯净无字；后期配字仅由 `app/captioner.py` 使用本机中文字体在成品原图上清晰绘制，无字原图始终完整保留在 `item["image"]`，带字成图单独保存为 `item["captionedImage"]`。
+
+- **`captionConfig` 归一化结构**：包含 `style`、`text`（最多 6 行 / 160 字）、`subText`（最多 120 字）、`textSpans` / `subTextSpans`（可选局部四属性混排片段数组，最多 24 段，`[{ start, end, scale, color?, font?, bold? }]`，按 Unicode 码点下标对齐，`scale` 钳制 `0.4–2.5`、`color` 为可选 `#RRGGBB` 或空串重置、`font` 为可选 `sans`/`serif`/`kaiti`/`modern` 或空串重置、`bold` 为可选布尔值或 `null`/`""` 重置继承整层 `fontBold`；四数组独立叠加并合并相邻完全一致区间，省略未设可选键；横排基线对齐、竖排中轴对齐，常规/粗体字体分级加载并对宋体/楷体自适应合成加粗，采用先描边后填色两遍绘制并在底框样式下启用高对比自动描边）、`fontFamily`（`sans` / `serif` / `kaiti` / `modern`）、`fontBold`（布尔值，默认 `false`，支持 `Ctrl+B` 整层或选区局部切换）、`fontScale`（0.5–2.0）、`strokeScale`（0.0–2.5，前端滑块 0%–200% 精细调控文字或气泡/爆炸框墨线粗细）、`textDir`（`horizontal` / `vertical`，浮层支持中文从上到下、从右向左竖排及竖排标点自动映射）、`frameMode`（仅主配置，`append` 外扩拼接 / `overlay` 原比例覆盖）、`align`（`left` / `center` / `right`，竖排时对应顶/中/底对齐）、`posX` / `posY`（0.0–1.0 安全区归一化锚点）、`textColor` / `accentColor`（空串或 `#RRGGBB`，前端对应分离独立的文字颜色网格与底框/描边颜色网格，配自研圆角 HSV 自定义调色器：二维 SV 色板、胶囊色相条、HEX 输入与可选屏幕吸管）、`bgOpacity`（0.0–1.0）、`tailDir`（`down-left` / `down-right` / `up-left` / `up-right` / `none`），以及 `extraLayers`（最多 4 项附加文字层，每项同样支持 `textSpans`，与第 1 项共同在前端统一表现为「添加文字」管理的文字 1 / 文字 2…最多 5 条；附加层仅允许 `overlay` 类 5 种样式）。
+- **相关后端接口与前端交互约定**：
+  - `POST /api/works/{id}/caption`：按完整 `captionConfig` 在单张作品上合成或清空配字，原子更新并删除旧配字文件。
+  - `POST /api/works/{id}/caption-preview`：纯内存 `io.BytesIO` 快速渲染预览图（`dataUrl`）与干净底板图（`plateDataUrl`），零磁盘临时文件落盘，并返回相对最终输出画布归一化的各图层包围盒 `boxes`（可拖拽层额外附带紧致裁切的透明精灵 `spriteDataUrl`、`sx`/`sy`/`sw`/`sh` 与安全边距 `mx`/`my`，驱动前端 60fps 真实文字精灵跟手拖拽与松手无缝切换）；选中样式未手填文字时，前端自动回退该样式的占位示例文字参与预览与保存；双句样式使用对称等高输入框（上句/下句、主句/副句、主文/落款）；弹窗右侧采用一屏三段式紧凑检查器（5×2 样式网格、按需弹出的灵感库浮层、单行 `aria-pressed` 字体/对齐/单图标竖排开关工具栏、划词局部字号调节胶囊与标签回显、双列独立文字色/底框色下拉与圆角 HSV 调色浮层，均置于父 `<dialog>` 内避免误关；选 `none` 时自动隐藏外观检查器）。
+  - `POST /api/works/batch-caption`：对最多 100 张作品执行事务化批量应用或批量清空；任意一张渲染或写盘失败时清理本批次新生成的全部文件并恢复修改前状态。
+  - `POST /api/generate`（可选字段 `postCaption`）：生图完成后在原图上自动渲染初始配字成图；单张重抽（`replace_work_image`）时自动保留完整 `captionConfig` 并在新原图上重新合成。

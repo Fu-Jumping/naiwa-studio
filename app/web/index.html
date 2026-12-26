@@ -185,10 +185,17 @@
                     <i class="ph ph-text-t" aria-hidden="true"></i>
                     <span>后期配字</span>
                   </button>
+                  <button type="button" class="icon-btn icon-btn-bordered" id="copy-stage-btn" aria-label="复制图片" title="复制图片到剪贴板">
+                    <i class="ph ph-copy" aria-hidden="true"></i>
+                  </button>
                   <button type="button" class="tool-btn" id="regenerate-btn">
                     <i class="ph ph-arrows-clockwise" aria-hidden="true"></i>
                     <span>再抽</span>
                   </button>
+                  <a class="tool-btn" id="download-orig-stage-btn" href="" download="naiwa-original.png" hidden title="下载无字原图">
+                    <i class="ph ph-image" aria-hidden="true"></i>
+                    <span>原图</span>
+                  </a>
                   <a class="tool-btn tool-btn-accent" id="download-stage-btn" href="assets/showcase/rainy_store_naiwa.png" download="naiwa-creation.png">
                     <i class="ph ph-download-simple" aria-hidden="true"></i>
                     <span>保存</span>
@@ -248,6 +255,9 @@
                         <i class="ph ph-text-t" aria-hidden="true"></i>
                         <span>后期配字</span>
                       </button>
+                      <button type="button" class="icon-btn icon-btn-bordered" id="multi-focus-copy-btn" aria-label="复制当前图片" title="复制图片到剪贴板">
+                        <i class="ph ph-copy" aria-hidden="true"></i>
+                      </button>
                       <button type="button" class="tool-btn" id="multi-focus-reroll-btn">
                         <i class="ph ph-arrows-clockwise" aria-hidden="true"></i>
                         <span>单张重抽</span>
@@ -265,6 +275,10 @@
                   <button type="button" class="tool-btn" id="batch-star-all-btn">
                     <i class="ph ph-star" aria-hidden="true"></i>
                     <span>全部收藏</span>
+                  </button>
+                  <button type="button" class="tool-btn" id="batch-caption-all-btn">
+                    <i class="ph ph-text-t" aria-hidden="true"></i>
+                    <span>同组配字</span>
                   </button>
                   <button type="button" class="tool-btn" id="batch-regenerate-btn">
                     <i class="ph ph-arrows-clockwise" aria-hidden="true"></i>
@@ -324,6 +338,12 @@
                 <button type="button" class="attach-chip attach-chip-icon" id="scene-preset-trigger" popovertarget="scene-preset-popover">
                   <i class="ph ph-storefront" id="chip-scene-icon" aria-hidden="true"></i>
                   <span id="chip-scene-preset-label">场景预设</span>
+                  <i class="ph ph-caret-down chip-caret" aria-hidden="true"></i>
+                </button>
+
+                <button type="button" class="attach-chip attach-chip-icon" id="auto-caption-trigger" popovertarget="auto-caption-popover" title="生图完成后自动叠加后期配字">
+                  <i class="ph ph-text-t" aria-hidden="true"></i>
+                  <span id="auto-caption-label">自动配字</span>
                   <i class="ph ph-caret-down chip-caret" aria-hidden="true"></i>
                 </button>
 
@@ -509,6 +529,36 @@
                 <span class="wb-row-label">纯白底</span>
                 <input type="checkbox" switch role="switch" id="wb-solid-bg-switch" class="toggle-switch" />
               </label>
+
+              <div class="wb-auto-cap-block">
+                <div class="wb-field-row">
+                  <label for="wb-auto-cap-style" class="wb-row-label">自动配字</label>
+                  <select id="wb-auto-cap-style" class="native-select native-select-compact">
+                    <option value="none">不自动配字</option>
+                    <option value="redbar">红底白字</option>
+                    <option value="topstroke">顶部描边</option>
+                    <option value="bottom_sub">电影字幕</option>
+                    <option value="meme_duet">上下双梗字</option>
+                    <option value="bubble">漫画气泡</option>
+                    <option value="whitebar">底部白条</option>
+                    <option value="blackbar">电影黑边</option>
+                    <option value="polaroid">拍立得留白</option>
+                    <option value="burst">爆炸框</option>
+                  </select>
+                </div>
+                <div id="wb-auto-cap-fields" class="wb-auto-cap-fields" hidden>
+                  <label for="wb-auto-cap-text" class="visually-hidden">自动配字主文案</label>
+                  <textarea id="wb-auto-cap-text" class="wb-textarea auto-cap-textarea" rows="1" maxlength="160" placeholder="输入成图后自动叠加的文字…"></textarea>
+                  <div id="wb-auto-cap-sub-wrap" hidden>
+                    <label for="wb-auto-cap-sub" class="visually-hidden">自动配字副文案</label>
+                    <textarea id="wb-auto-cap-sub" class="wb-textarea auto-cap-textarea" rows="1" maxlength="120" placeholder="副文案 / 下半句反转"></textarea>
+                  </div>
+                  <button type="button" class="mini-action-btn wb-full-btn caption-icon-btn" id="wb-auto-cap-clear-btn">
+                    <i class="ph ph-eraser" aria-hidden="true"></i>
+                    <span>清空自动配字</span>
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -601,6 +651,7 @@
                 <option value="single">单图作品</option>
                 <option value="multi">单次多张</option>
                 <option value="batch">角色套图</option>
+                <option value="captioned">已配字作品</option>
               </select>
               <select id="works-sort-select" class="native-select works-select" aria-label="排序方式">
                 <option value="newest">最新生成</option>
@@ -617,6 +668,10 @@
               <button type="button" class="mini-action-btn" id="works-clear-sel-btn">取消全选</button>
             </div>
             <div class="works-batch-actions">
+              <button type="button" class="tool-btn" id="works-batch-caption-btn">
+                <i class="ph ph-text-t" aria-hidden="true"></i>
+                <span>批量配字</span>
+              </button>
               <button type="button" class="tool-btn" id="works-batch-star-btn">
                 <i class="ph ph-star" aria-hidden="true"></i>
                 <span>批量收藏</span>
@@ -742,6 +797,38 @@
       <button type="button" class="popover-option active" data-channel="local_qwen">本地模型（Qwen-Image-2.1）</button>
       <button type="button" class="popover-option" data-channel="cloud_ref">云端接口（多图参考）</button>
       <button type="button" class="popover-option" data-channel="demo">演示模式</button>
+    </div>
+  </div>
+
+  <div id="auto-caption-popover" popover="auto" class="anchored-popover auto-caption-popover">
+    <div class="popover-head">
+      <span class="popover-title">自动配字</span>
+      <button type="button" class="mini-action-btn caption-icon-btn" id="clear-auto-cap-btn">
+        <i class="ph ph-eraser" aria-hidden="true"></i>
+        <span>清空</span>
+      </button>
+    </div>
+    <div class="auto-cap-style-grid" id="auto-cap-style-grid">
+      <button type="button" class="mini-pill cap-style-btn active" data-auto-cap-style="none"><i class="ph ph-prohibit" aria-hidden="true"></i><span>关闭</span></button>
+      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="redbar"><i class="ph ph-rectangle" aria-hidden="true"></i><span>红底白字</span></button>
+      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="topstroke"><i class="ph ph-text-t" aria-hidden="true"></i><span>顶部描边</span></button>
+      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="bottom_sub"><i class="ph ph-subtitles" aria-hidden="true"></i><span>电影字幕</span></button>
+      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="meme_duet"><i class="ph ph-arrows-out-line-vertical" aria-hidden="true"></i><span>上下双梗字</span></button>
+      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="bubble"><i class="ph ph-chat-circle-text" aria-hidden="true"></i><span>漫画气泡</span></button>
+      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="whitebar"><i class="ph ph-align-bottom" aria-hidden="true"></i><span>底部白条</span></button>
+      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="blackbar"><i class="ph ph-film-strip" aria-hidden="true"></i><span>电影黑边</span></button>
+      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="polaroid"><i class="ph ph-camera" aria-hidden="true"></i><span>拍立得留白</span></button>
+      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="burst"><i class="ph ph-lightning" aria-hidden="true"></i><span>爆炸框</span></button>
+    </div>
+    <div class="auto-cap-inputs">
+      <div class="caption-input-field">
+        <label for="auto-cap-text-input" class="caption-input-tag">主句</label>
+        <textarea id="auto-cap-text-input" class="wb-textarea auto-cap-textarea" rows="1" maxlength="160" placeholder="输入生成后自动叠加的配字…"></textarea>
+      </div>
+      <div id="auto-cap-sub-wrap" class="caption-input-field" hidden>
+        <label for="auto-cap-sub-input" class="caption-input-tag">副句</label>
+        <textarea id="auto-cap-sub-input" class="wb-textarea auto-cap-textarea" rows="1" maxlength="120" placeholder="副文案 / 下半句反转"></textarea>
+      </div>
     </div>
   </div>
 
@@ -1111,38 +1198,289 @@
     </div>
   </dialog>
 
-  <!-- DIALOG 2: Dedicated Post-Generation Caption Editor -->
-  <dialog id="post-caption-dialog" closedby="any" aria-labelledby="post-caption-title" class="app-dialog">
+  <!-- DIALOG 2: Dedicated Post-Generation Caption Workshop -->
+  <dialog id="post-caption-dialog" closedby="any" aria-labelledby="post-caption-title" class="app-dialog app-dialog-caption">
+    <div id="caption-live-region" class="visually-hidden" aria-live="polite"></div>
     <div class="dialog-header">
       <h2 id="post-caption-title">后期配字</h2>
       <button type="button" class="icon-btn" data-close-dialog="post-caption-dialog" aria-label="关闭">
         <i class="ph ph-x" aria-hidden="true"></i>
       </button>
     </div>
-    <div class="dialog-body">
-      <div class="post-preview-stage">
-        <div class="post-preview-frame">
-          <img id="post-caption-img" src="assets/showcase/rainy_store_naiwa.png" alt="配字预览图" />
-          <div class="caption-overlay" id="post-caption-overlay" hidden></div>
+    <div class="dialog-body caption-studio-body">
+      <div class="caption-stage-col">
+        <div class="caption-layers-toolbar">
+          <div id="post-caption-layers-bar" class="caption-layers-bar" role="tablist" aria-label="配字图层"></div>
+          <button type="button" class="tool-btn caption-toolbar-btn" id="toggle-caption-orig-btn" aria-pressed="false" title="对比无字原图">
+            <i class="ph ph-eye" aria-hidden="true"></i>
+            <span>原图</span>
+          </button>
+        </div>
+        <div class="post-preview-stage caption-preview-stage">
+          <div class="post-preview-frame" id="post-caption-frame">
+            <img id="post-caption-img" src="assets/showcase/rainy_store_naiwa.png" alt="配字预览图" />
+            <div class="caption-sprites" id="post-caption-sprites" hidden></div>
+            <div class="caption-overlay" id="post-caption-overlay" hidden></div>
+            <div class="caption-hitboxes" id="post-caption-hitboxes"></div>
+            <div class="caption-preview-loading" id="post-caption-loading" hidden aria-hidden="true">
+              <span class="spinner-sm"></span>
+            </div>
+          </div>
         </div>
       </div>
-      <div class="dialog-section">
-        <div class="dialog-label">字条样式</div>
-        <div class="caption-style-row" id="post-caption-style-row">
-          <button type="button" class="mini-pill active" data-post-cap="none">无配字</button>
-          <button type="button" class="mini-pill" data-post-cap="redbar">红底白字</button>
-          <button type="button" class="mini-pill" data-post-cap="whitebar">底部白条</button>
-          <button type="button" class="mini-pill" data-post-cap="topstroke">顶部描边大字</button>
+
+      <div class="caption-controls-col">
+        <!-- Section 1: Style 5x2 Grid -->
+        <div class="caption-ctrl-group caption-sec-compact">
+          <div class="caption-ctrl-head">
+            <span class="dialog-label">字条样式</span>
+            <span class="caption-layer-tag" id="caption-editing-layer-label" hidden>文字 1</span>
+          </div>
+          <div class="caption-style-row" id="post-caption-style-row">
+            <button type="button" class="mini-pill cap-style-btn active" data-post-cap="none" title="无配字" aria-label="无配字"><i class="ph ph-prohibit" aria-hidden="true"></i><span>无配字</span></button>
+            <button type="button" class="mini-pill cap-style-btn" data-post-cap="redbar" title="红底白字" aria-label="红底白字"><i class="ph ph-rectangle" aria-hidden="true"></i><span>红底白字</span></button>
+            <button type="button" class="mini-pill cap-style-btn" data-post-cap="topstroke" title="顶部描边" aria-label="顶部描边"><i class="ph ph-text-t" aria-hidden="true"></i><span>顶部描边</span></button>
+            <button type="button" class="mini-pill cap-style-btn" data-post-cap="bottom_sub" title="电影字幕" aria-label="电影字幕"><i class="ph ph-subtitles" aria-hidden="true"></i><span>电影字幕</span></button>
+            <button type="button" class="mini-pill cap-style-btn" data-post-cap="meme_duet" title="上下双梗字" aria-label="上下双梗字"><i class="ph ph-arrows-out-line-vertical" aria-hidden="true"></i><span>上下双梗</span></button>
+            <button type="button" class="mini-pill cap-style-btn" data-post-cap="bubble" title="漫画气泡" aria-label="漫画气泡"><i class="ph ph-chat-circle-text" aria-hidden="true"></i><span>漫画气泡</span></button>
+            <button type="button" class="mini-pill cap-style-btn" data-post-cap="whitebar" title="底部白条" aria-label="底部白条"><i class="ph ph-align-bottom" aria-hidden="true"></i><span>底部白条</span></button>
+            <button type="button" class="mini-pill cap-style-btn" data-post-cap="blackbar" title="电影黑边" aria-label="电影黑边"><i class="ph ph-film-strip" aria-hidden="true"></i><span>电影黑边</span></button>
+            <button type="button" class="mini-pill cap-style-btn" data-post-cap="polaroid" title="拍立得留白" aria-label="拍立得留白"><i class="ph ph-camera" aria-hidden="true"></i><span>拍立得</span></button>
+            <button type="button" class="mini-pill cap-style-btn" data-post-cap="burst" title="爆炸框" aria-label="爆炸框"><i class="ph ph-lightning" aria-hidden="true"></i><span>爆炸框</span></button>
+          </div>
         </div>
-      </div>
-      <div class="dialog-section">
-        <label for="post-caption-input" class="dialog-label">配字内容</label>
-        <input type="text" id="post-caption-input" class="popover-input" placeholder="如：没空忧伤。 / 奶生如此，拿酒来" maxlength="36" />
+
+        <!-- Section 2: Caption Text + Random / Inspire Flyout -->
+        <div class="caption-ctrl-group caption-sec-compact">
+          <div class="caption-ctrl-head">
+            <label for="post-caption-input" class="dialog-label" id="post-caption-input-label">配字内容</label>
+            <div class="caption-head-btns">
+              <button type="button" class="mini-action-btn caption-icon-btn" id="shuffle-caption-phrases-btn" title="随机填入一句配字">
+                <i class="ph ph-shuffle" aria-hidden="true"></i>
+                <span>随机一句</span>
+              </button>
+              <button type="button" class="mini-action-btn caption-icon-btn" id="open-caption-inspire-btn" popovertarget="caption-inspire-popover" aria-expanded="false">
+                <i class="ph ph-sparkle" aria-hidden="true"></i>
+                <span>灵感库</span>
+                <i class="ph ph-caret-down" aria-hidden="true"></i>
+              </button>
+            </div>
+          </div>
+          <div class="caption-input-pair" id="post-caption-input-pair">
+            <div class="caption-input-field" id="post-caption-main-wrap">
+              <label for="post-caption-input" class="caption-input-tag" id="post-caption-main-tag" hidden>上句</label>
+              <textarea id="post-caption-input" class="wb-textarea caption-textarea" rows="2" maxlength="160" placeholder="输入配字内容…"></textarea>
+            </div>
+            <div class="caption-input-field" id="post-caption-sub-wrap" hidden>
+              <label for="post-caption-sub-input" class="caption-input-tag" id="post-caption-sub-label">下句</label>
+              <textarea id="post-caption-sub-input" class="wb-textarea caption-textarea" rows="1" maxlength="120" placeholder="下半句反转文案"></textarea>
+            </div>
+          </div>
+          <div class="caption-span-chips" id="post-caption-span-chips" hidden></div>
+        </div>
+
+        <!-- Section 3: Unified Appearance & Typography Inspector (hidden when style === "none") -->
+        <div class="caption-ctrl-group caption-sec-compact" id="post-caption-inspector" hidden>
+          <div class="caption-ctrl-head">
+            <span class="dialog-label">外观与排版</span>
+            <button type="button" class="mini-action-btn caption-icon-btn" id="reset-post-caption-style-btn">
+              <i class="ph ph-arrow-counter-clockwise" aria-hidden="true"></i>
+              <span>重置</span>
+            </button>
+          </div>
+
+          <!-- Row 1: Single-line Format Toolbar (Font | Bold | Align | Direction) -->
+          <div id="caption-format-toolbar" class="caption-format-toolbar" role="toolbar" focusgroup="toolbar wrap" aria-label="字体、加粗、对齐与方向" aria-controls="post-caption-img">
+            <div class="mini-seg caption-font-seg" id="post-caption-font-row" role="group" aria-label="字体">
+              <button type="button" class="mini-seg-btn" data-cap-font="sans" aria-pressed="true" title="醒目黑体" aria-label="醒目黑体">黑体</button>
+              <button type="button" class="mini-seg-btn" data-cap-font="serif" aria-pressed="false" title="文艺宋体" aria-label="文艺宋体">宋体</button>
+              <button type="button" class="mini-seg-btn" data-cap-font="kaiti" aria-pressed="false" title="手写楷体" aria-label="手写楷体">楷体</button>
+              <button type="button" class="mini-seg-btn" data-cap-font="modern" aria-pressed="false" title="清秀等线" aria-label="清秀等线">等线</button>
+            </div>
+            <button type="button" class="icon-btn icon-btn-bordered icon-btn-sm" id="post-caption-bold-btn" aria-pressed="false" aria-label="加粗" title="切换加粗（选中文字时仅加粗所选字词）">
+              <i class="ph ph-text-b" aria-hidden="true"></i>
+            </button>
+            <span class="caption-toolbar-sep" role="separator" aria-orientation="vertical"></span>
+            <div class="caption-align-row" id="post-caption-align-row" role="group" aria-label="文字对齐">
+              <button type="button" class="icon-btn icon-btn-bordered icon-btn-sm" data-cap-align="left" aria-pressed="false" aria-label="左对齐" title="左对齐">
+                <i class="ph ph-text-align-left" aria-hidden="true"></i>
+              </button>
+              <button type="button" class="icon-btn icon-btn-bordered icon-btn-sm" data-cap-align="center" aria-pressed="true" aria-label="居中对齐" title="居中对齐">
+                <i class="ph ph-text-align-center" aria-hidden="true"></i>
+              </button>
+              <button type="button" class="icon-btn icon-btn-bordered icon-btn-sm" data-cap-align="right" aria-pressed="false" aria-label="右对齐" title="右对齐">
+                <i class="ph ph-text-align-right" aria-hidden="true"></i>
+              </button>
+            </div>
+            <span class="caption-toolbar-sep" role="separator" aria-orientation="vertical"></span>
+            <button type="button" class="icon-btn icon-btn-bordered icon-btn-sm" id="post-caption-dir-btn" aria-pressed="false" aria-label="竖排文字" title="切换横排 / 竖排文字">
+              <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M3 4h6M6 4v8.5" />
+                <path d="M12.2 3.2v9.3M10.2 10.5l2 2 2-2" />
+              </svg>
+            </button>
+          </div>
+
+          <!-- Row 2: Two Independent Color Picker Trigger Buttons -->
+          <div class="caption-color-triggers">
+            <button type="button" class="caption-color-trigger" id="text-color-picker-trigger" popovertarget="text-color-popover" aria-expanded="false">
+              <span class="caption-color-preview-chip" id="text-color-preview-chip" aria-hidden="true"></span>
+              <span class="caption-color-trigger-name" id="post-caption-text-color-label">文字色</span>
+              <span class="caption-color-trigger-val" id="text-color-value-label">默认</span>
+              <i class="ph ph-caret-down chip-caret" aria-hidden="true"></i>
+            </button>
+            <button type="button" class="caption-color-trigger" id="accent-color-picker-trigger" popovertarget="accent-color-popover" aria-expanded="false">
+              <span class="caption-color-preview-chip" id="accent-color-preview-chip" aria-hidden="true"></span>
+              <span class="caption-color-trigger-name" id="post-caption-accent-label">底框色</span>
+              <span class="caption-color-trigger-val" id="accent-color-value-label">默认</span>
+              <i class="ph ph-caret-down chip-caret" aria-hidden="true"></i>
+            </button>
+          </div>
+
+          <!-- Row 3: Sliders Stack (Size / Stroke / Opacity) + 3x3 Position Grid Side-by-Side -->
+          <div class="caption-metrics-row">
+            <div class="caption-sliders-stack">
+              <div class="caption-scale-scope" id="post-caption-scale-scope" hidden>
+                <span class="caption-scale-scope-text" id="post-caption-scale-scope-text">局部字号</span>
+                <button type="button" class="caption-scope-close" id="exit-partial-scale-btn" aria-label="退出局部选词编辑" title="退出局部选词编辑">
+                  <i class="ph ph-x" aria-hidden="true"></i>
+                </button>
+              </div>
+              <div class="caption-slider-row">
+                <label for="post-caption-scale" class="caption-slider-label">字号</label>
+                <input type="range" id="post-caption-scale" class="caption-range" min="50" max="220" step="5" value="100" />
+                <output id="post-caption-scale-val" class="caption-slider-val" for="post-caption-scale">100%</output>
+              </div>
+              <div class="caption-slider-row" id="post-caption-stroke-row">
+                <label for="post-caption-stroke" class="caption-slider-label">描边</label>
+                <input type="range" id="post-caption-stroke" class="caption-range" min="0" max="200" step="5" value="100" />
+                <output id="post-caption-stroke-val" class="caption-slider-val" for="post-caption-stroke">100%</output>
+              </div>
+              <div class="caption-slider-row" id="post-caption-opacity-row">
+                <label for="post-caption-opacity" class="caption-slider-label">透明度</label>
+                <input type="range" id="post-caption-opacity" class="caption-range" min="0" max="100" step="2" value="96" />
+                <output id="post-caption-opacity-val" class="caption-slider-val" for="post-caption-opacity">96%</output>
+              </div>
+            </div>
+            <div id="post-caption-pos-wrap" class="caption-pos-wrap" hidden>
+              <div class="caption-pos-grid" id="post-caption-pos-grid" role="group" aria-label="快捷位置"></div>
+            </div>
+          </div>
+
+          <!-- Row 4: Contextual Row (Bubble Tail OR Frame Mode, mutually exclusive) -->
+          <div id="post-caption-tail-wrap" class="caption-tail-inline" hidden>
+            <span class="caption-sub-mini-label">尖角</span>
+            <div class="mini-seg caption-tail-seg" id="post-caption-tail-row" role="group" aria-label="气泡尖角方向">
+              <button type="button" class="mini-seg-btn active" data-cap-tail="down-left" title="左下尖角" aria-label="左下尖角">左下</button>
+              <button type="button" class="mini-seg-btn" data-cap-tail="down-right" title="右下尖角" aria-label="右下尖角">右下</button>
+              <button type="button" class="mini-seg-btn" data-cap-tail="up-left" title="左上尖角" aria-label="左上尖角">左上</button>
+              <button type="button" class="mini-seg-btn" data-cap-tail="up-right" title="右上尖角" aria-label="右上尖角">右上</button>
+              <button type="button" class="mini-seg-btn" data-cap-tail="none" title="无尖角" aria-label="无尖角">无</button>
+            </div>
+          </div>
+          <div id="post-caption-frame-mode-wrap" class="caption-tail-inline" hidden>
+            <span class="caption-sub-mini-label">画幅</span>
+            <div class="mini-seg caption-frame-seg" id="post-caption-frame-mode-row" role="group" aria-label="画幅拼接模式">
+              <button type="button" class="mini-seg-btn active" data-cap-frame-mode="append" aria-pressed="true" title="外扩拼接画布，保留全部原图像素">外扩拼接</button>
+              <button type="button" class="mini-seg-btn" data-cap-frame-mode="overlay" aria-pressed="false" title="在原比例画幅内直接叠加边框">原比例覆盖</button>
+            </div>
+          </div>
+        </div>
       </div>
     </div>
-    <div class="dialog-footer">
-      <button type="button" class="pill-btn" data-close-dialog="post-caption-dialog">取消</button>
-      <button type="button" class="pill-btn pill-btn-accent" id="apply-post-caption-btn">应用到图片</button>
+
+    <!-- Child Top-Layer Popovers MUST stay inside the post-caption dialog -->
+    <div id="caption-inspire-popover" popover="auto" class="anchored-popover wb-popover caption-flyout-popover">
+      <div class="popover-head">
+        <span class="popover-title">梗词灵感</span>
+        <button type="button" class="mini-action-btn caption-icon-btn" id="popover-shuffle-phrases-btn">
+          <i class="ph ph-shuffle" aria-hidden="true"></i>
+          <span>换一批</span>
+        </button>
+      </div>
+      <div class="caption-cat-row" id="caption-phrase-cats" role="tablist" aria-label="梗词分类"></div>
+      <div class="caption-phrase-list" id="caption-phrase-list"></div>
+    </div>
+
+    <div id="text-color-popover" popover="auto" class="anchored-popover wb-popover caption-flyout-popover caption-color-popover">
+      <div class="popover-head">
+        <span class="popover-title">文字颜色</span>
+        <span class="caption-scale-scope" id="text-color-scope-pill" hidden>
+          <span class="caption-scale-scope-text" id="text-color-scope-text">局部</span>
+          <button type="button" class="caption-scope-close" id="exit-partial-color-btn" aria-label="退出局部改色" title="切换回整段文字改色">
+            <i class="ph ph-x" aria-hidden="true"></i>
+          </button>
+        </span>
+      </div>
+      <div class="caption-color-grid" id="post-caption-text-color-grid" role="radiogroup" aria-label="文字颜色"></div>
+      <button type="button" class="cap-custom-toggle-btn" id="text-color-custom-toggle" aria-expanded="false" aria-controls="text-color-custom-panel">
+        <span class="cap-color-custom-swatch" id="text-color-custom-swatch" aria-hidden="true"></span>
+        <span class="cap-color-custom-label">自定义颜色</span>
+        <span class="cap-color-custom-hex" id="text-color-custom-hex">#FFFFFF</span>
+        <i class="ph ph-caret-down chip-caret" aria-hidden="true"></i>
+      </button>
+      <div class="cap-custom-panel" id="text-color-custom-panel" hidden>
+        <div class="cap-sv-pad" id="text-color-sv-pad" role="slider" tabindex="0" aria-label="文字颜色饱和度与明度" aria-valuetext="HSV" data-hsv-pad="text">
+          <div class="cap-sv-white"></div>
+          <div class="cap-sv-black"></div>
+          <span class="cap-sv-thumb" id="text-color-sv-thumb" aria-hidden="true"></span>
+        </div>
+        <input type="range" class="cap-hue-range" id="text-color-hue-range" min="0" max="360" step="1" value="0" aria-label="文字色相" />
+        <div class="cap-hex-bar">
+          <span class="cap-hex-swatch" id="text-color-hex-swatch" aria-hidden="true"></span>
+          <input type="text" class="cap-hex-input" id="text-color-hex-input" maxlength="7" value="#FFFFFF" spellcheck="false" autocomplete="off" aria-label="文字十六进制色值" />
+          <button type="button" class="icon-btn icon-btn-bordered icon-btn-sm cap-eyedropper-btn" id="text-color-eyedropper-btn" hidden title="屏幕吸管取色" aria-label="屏幕吸管取色">
+            <i class="ph ph-eyedropper" aria-hidden="true"></i>
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <div id="accent-color-popover" popover="auto" class="anchored-popover wb-popover caption-flyout-popover caption-color-popover">
+      <div class="popover-head">
+        <span class="popover-title" id="accent-color-popover-title">底框颜色</span>
+      </div>
+      <div class="caption-color-grid" id="post-caption-accent-color-grid" role="radiogroup" aria-label="底框或描边颜色"></div>
+      <button type="button" class="cap-custom-toggle-btn" id="accent-color-custom-toggle" aria-expanded="false" aria-controls="accent-color-custom-panel">
+        <span class="cap-color-custom-swatch" id="accent-color-custom-swatch" aria-hidden="true"></span>
+        <span class="cap-color-custom-label">自定义颜色</span>
+        <span class="cap-color-custom-hex" id="accent-color-custom-hex">#DC2626</span>
+        <i class="ph ph-caret-down chip-caret" aria-hidden="true"></i>
+      </button>
+      <div class="cap-custom-panel" id="accent-color-custom-panel" hidden>
+        <div class="cap-sv-pad" id="accent-color-sv-pad" role="slider" tabindex="0" aria-label="底框或描边颜色饱和度与明度" aria-valuetext="HSV" data-hsv-pad="accent">
+          <div class="cap-sv-white"></div>
+          <div class="cap-sv-black"></div>
+          <span class="cap-sv-thumb" id="accent-color-sv-thumb" aria-hidden="true"></span>
+        </div>
+        <input type="range" class="cap-hue-range" id="accent-color-hue-range" min="0" max="360" step="1" value="0" aria-label="底框或描边色相" />
+        <div class="cap-hex-bar">
+          <span class="cap-hex-swatch" id="accent-color-hex-swatch" aria-hidden="true"></span>
+          <input type="text" class="cap-hex-input" id="accent-color-hex-input" maxlength="7" value="#DC2626" spellcheck="false" autocomplete="off" aria-label="底框或描边十六进制色值" />
+          <button type="button" class="icon-btn icon-btn-bordered icon-btn-sm cap-eyedropper-btn" id="accent-color-eyedropper-btn" hidden title="屏幕吸管取色" aria-label="屏幕吸管取色">
+            <i class="ph ph-eyedropper" aria-hidden="true"></i>
+          </button>
+        </div>
+      </div>
+    </div>
+    <div class="dialog-footer caption-dialog-footer">
+      <div class="caption-footer-left">
+        <label class="inline-switch-chip" id="post-caption-batch-wrap" hidden>
+          <input type="checkbox" switch role="switch" id="post-caption-apply-all-switch" class="toggle-switch toggle-switch-sm" />
+          <span id="post-caption-apply-all-label">同步应用到本组 2 张</span>
+        </label>
+      </div>
+      <div class="caption-footer-right">
+        <button type="button" class="tool-btn" id="clear-post-caption-btn">
+          <i class="ph ph-eraser" aria-hidden="true"></i>
+          <span>恢复无字</span>
+        </button>
+        <button type="button" class="pill-btn" data-close-dialog="post-caption-dialog">取消</button>
+        <button type="button" class="pill-btn pill-btn-accent" id="apply-post-caption-btn">
+          <i class="ph ph-check" aria-hidden="true"></i>
+          <span>应用到图片</span>
+        </button>
+      </div>
     </div>
   </dialog>
 
@@ -1180,6 +1518,13 @@
           <i class="ph ph-text-t" aria-hidden="true"></i>
           <span>后期配字</span>
         </button>
+        <button type="button" class="icon-btn icon-btn-bordered" id="work-detail-copy-btn" aria-label="复制图片" title="复制图片到剪贴板">
+          <i class="ph ph-copy" aria-hidden="true"></i>
+        </button>
+        <button type="button" class="tool-btn" id="work-detail-orig-toggle-btn" aria-pressed="false" hidden title="对比无字原图">
+          <i class="ph ph-eye" aria-hidden="true"></i>
+          <span>原图</span>
+        </button>
         <button type="button" class="icon-btn icon-btn-bordered" id="work-detail-delete-btn" aria-label="删除作品" title="删除">
           <i class="ph ph-trash" aria-hidden="true"></i>
         </button>
@@ -1189,9 +1534,13 @@
           <i class="ph ph-sparkle" aria-hidden="true"></i>
           <span>同款再创作</span>
         </button>
+        <a class="tool-btn" id="work-detail-download-orig-btn" href="" download="naiwa-original.png" hidden>
+          <i class="ph ph-image" aria-hidden="true"></i>
+          <span>下载原图</span>
+        </a>
         <a class="tool-btn tool-btn-accent" id="work-detail-download-btn" href="" download="naiwa-work.png">
           <i class="ph ph-download-simple" aria-hidden="true"></i>
-          <span>下载原图</span>
+          <span id="work-detail-download-label">下载原图</span>
         </a>
       </div>
     </div>

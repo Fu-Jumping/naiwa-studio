@@ -47,9 +47,11 @@
     └── 若取消或首张即失败，自动清理空白版本槽位（discard_empty_run）
         │
         ▼
-[3] app/captioner.py & app/storage.py（独立后期配字 + 本地作品库管理）
-    ├── 后期配字独立于生图，按 redbar / whitebar / topstroke 使用本机中文字体清晰绘制，保留无字原图
-    └── 所有会话、设置与作品原子写入本机隔离数据目录，支持收藏、筛选与去重限额 ZIP 打包导出
+[3] app/captioner.py & app/storage.py（独立后期配字工作坊 + 本地作品库管理）
+    ├── 生图后自动配字：POST /api/generate 携带的 postCaption 仅挂在任务私有字段 _postCaption，绝不进入 prompt_compiler.py；成图落盘后自动把原图留给 image、带字图写入 captionedImage，单张重抽自动沿用完整 captionConfig 重绘
+    ├── 内存分层精灵预览：POST /api/works/{id}/caption-preview 经 io.BytesIO 快速编码输出合成图 dataUrl、不含浮层的底板图 plateDataUrl 以及各可拖拽浮层的透明精灵 spriteDataUrl 与归一化坐标/安全边距（sx/sy/sw/sh/mx/my），零磁盘临时文件，支撑前端一屏三段式紧凑检查器（10 套模板含爆炸框、双句对称输入、画幅外扩/覆盖双模式、单图标竖排开关、同块划词局部多字号、改色、加粗与换字体混排（双遍描边填色、常规/粗体分级加载与自适应合成加粗、基线/中轴对齐）、描边 0%–200%、按需灵感库与自研圆角 HSV 调色浮层、统一「添加文字」1..5 与 60fps 真实文字精灵跟手拖拽）
+    ├── 事务化批量配字：POST /api/works/batch-caption 一次性批量应用或清空；任一图片渲染或写盘出错时统一清理本批新建文件并完整保留原状态，零脏文件残留
+    └── 所有会话、设置与作品原子写入本机隔离数据目录，支持按已配字筛选、收藏、一键复制与去重限额 ZIP 打包导出
 ```
 
 ---

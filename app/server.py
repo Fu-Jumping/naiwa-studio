@@ -24,6 +24,7 @@ from typing import Any, Callable
 
 from app import APP_VERSION
 from app.backends import CloudRefBackend, DemoBackend, LocalQwenBackend, LocalSDCppBackend
+from app.captioner import is_caption_active, normalize_caption_config
 from app.presets_loader import PresetBundle, load_presets
 from app.prompt_compiler import CompileRequest, compile_generation_tasks, enhance_scene_prompt
 from app.setup_manager import (
@@ -236,6 +237,20 @@ class JobManager:
             replace_existing = bool(_parse_optional_bool(payload.get("replaceActive"), "replaceActive", False))
             active_run_id_hint = str(payload.get("activeRunId") or "").strip() or None
 
+            raw_pc = payload.get("postCaption")
+            post_caption_cfg: dict[str, Any] | None = None
+            if raw_pc is not None:
+                if not isinstance(raw_pc, dict):
+                    raise ValueError("postCaption 必须是 JSON 对象")
+                if "captionConfig" in raw_pc and raw_pc.get("captionConfig") is not None and not isinstance(raw_pc.get("captionConfig"), dict):
+                    raise ValueError("captionConfig 必须是对象")
+                pc_style = str(raw_pc.get("captionStyle") or raw_pc.get("style") or "none")
+                pc_text = str(raw_pc.get("captionText") or raw_pc.get("text") or "")
+                pc_raw_cfg = raw_pc.get("captionConfig") if isinstance(raw_pc.get("captionConfig"), dict) else raw_pc
+                norm_post_cap = normalize_caption_config(pc_style, pc_text, pc_raw_cfg)
+                if is_caption_active(norm_post_cap):
+                    post_caption_cfg = norm_post_cap
+
             session_id = str(payload.get("sessionId") or "").strip() or None
             reroll_run_id: str | None = None
             reroll_run_idx: int | None = None
@@ -352,6 +367,7 @@ class JobManager:
                 "_units": units,
                 "_charIds": list(char_ids),
                 "_replaceRunId": replace_run_id,
+                "_postCaption": post_caption_cfg,
             }
             with self._lock:
                 self._prune_terminal_jobs_locked()
@@ -548,6 +564,7 @@ class JobManager:
                 channel = job["channel"]
                 quality = job["quality"]
                 replace_run_id = job.get("_replaceRunId")
+                post_caption = job.get("_postCaption")
 
         if should_cancel:
             assert job is not None
@@ -664,20 +681,48 @@ class JobManager:
                     "starred": False,
                     "captionStyle": "none",
                     "captionText": "",
+                    "captionConfig": None,
                     "captionedImage": "",
                     "seed": res.seed,
                     "elapsedSec": res.elapsed_sec,
                     "channel": res.channel_used,
                     "strategy": res.reference_strategy,
                 }
-                appended = self.storage.append_item_to_run(
-                    job["sessionId"],
-                    job["runId"],
-                    item_obj,
-                    replace_run_id=replace_run_id if idx == 0 else None,
-                )
+                cap_path: Path | None = None
+                if post_caption:
+                    try:
+                        cap_path = self.storage.render_initial_caption_for_new_item(item_obj, post_caption)
+                    except Exception:
+                        # Preserve clean generated original image while guaranteeing zero orphan caption files
+                        if cap_path is not None:
+                            cap_path.unlink(missing_ok=True)
+                        cap_path = None
+                        item_obj["captionStyle"] = "none"
+                        item_obj["captionText"] = ""
+                        item_obj["captionConfig"] = None
+                        item_obj["captionedImage"] = ""
+                if cancel_ev.is_set():
+                    out_path.unlink(missing_ok=True)
+                    if cap_path is not None:
+                        cap_path.unlink(missing_ok=True)
+                    self._finalize_cancelled(job)
+                    return
+                try:
+                    appended = self.storage.append_item_to_run(
+                        job["sessionId"],
+                        job["runId"],
+                        item_obj,
+                        replace_run_id=replace_run_id if idx == 0 else None,
+                    )
+                except Exception:
+                    out_path.unlink(missing_ok=True)
+                    if cap_path is not None:
+                        cap_path.unlink(missing_ok=True)
+                    raise
                 if not appended:
                     out_path.unlink(missing_ok=True)
+                    if cap_path is not None:
+                        cap_path.unlink(missing_ok=True)
                     self._finalize_cancelled(job)
                     return
 
@@ -1117,6 +1162,17 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, {"deleted": count, "sessions": self.server.storage.list_sessions()})
                 return
 
+            if path == "/api/works/batch-caption":
+                ids = _parse_str_list(body.get("workIds"), "workIds")
+                items = self.server.storage.batch_apply_work_caption(
+                    ids,
+                    style=str(body.get("captionStyle") or "none"),
+                    text=str(body.get("captionText") or ""),
+                    caption_config=body.get("captionConfig"),
+                )
+                self._send_json(HTTPStatus.OK, {"updated": len(items), "items": items})
+                return
+
             if path == "/api/works/export-zip":
                 ids = _parse_str_list(body.get("workIds"), "workIds")
                 zip_bytes = self.server.storage.build_works_zip(ids)
@@ -1141,6 +1197,23 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, item)
                 return
 
+            if path.startswith("/api/works/") and path.endswith("/caption-preview"):
+                work_id = self._decode_segment(path[len("/api/works/") : -len("/caption-preview")])
+                if not work_id:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的作品编号"})
+                    return
+                preview = self.server.storage.preview_work_caption(
+                    work_id,
+                    style=str(body.get("captionStyle") or "none"),
+                    text=str(body.get("captionText") or ""),
+                    caption_config=body.get("captionConfig"),
+                )
+                if not preview:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到该作品"})
+                    return
+                self._send_json(HTTPStatus.OK, preview)
+                return
+
             if path.startswith("/api/works/") and path.endswith("/caption"):
                 work_id = self._decode_segment(path[len("/api/works/") : -len("/caption")])
                 if not work_id:
@@ -1150,6 +1223,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                     work_id,
                     style=str(body.get("captionStyle") or "none"),
                     text=str(body.get("captionText") or ""),
+                    caption_config=body.get("captionConfig"),
                 )
                 if not item:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到该作品"})
