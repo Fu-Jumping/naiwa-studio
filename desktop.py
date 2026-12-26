@@ -104,6 +104,17 @@ class DesktopWindowAPI:
 
     def pick_qil_file(self) -> str:
         """Open a native OS file picker so users can select qil.exe without typing Windows paths."""
+        return self._pick_single_file(
+            file_types=("本地千问程序 (*.exe)", "所有文件 (*.*)") if os.name == "nt" else ("所有文件 (*.*)",),
+        )
+
+    def pick_sdcpp_file(self) -> str:
+        """Open a native OS file picker so users can select sd-cli.exe without typing Windows paths."""
+        return self._pick_single_file(
+            file_types=("低显存生图程序 (*.exe)", "所有文件 (*.*)") if os.name == "nt" else ("所有文件 (*.*)",),
+        )
+
+    def _pick_single_file(self, file_types: tuple[str, ...]) -> str:
         if self._window is None:
             return ""
         try:
@@ -112,7 +123,6 @@ class DesktopWindowAPI:
             dialog_type = getattr(getattr(webview, "FileDialog", None), "OPEN", None)
             if dialog_type is None:
                 dialog_type = getattr(webview, "OPEN_DIALOG", 10)
-            file_types = ("本地千问程序 (*.exe)", "所有文件 (*.*)") if os.name == "nt" else ("所有文件 (*.*)",)
             selected = self._window.create_file_dialog(dialog_type, allow_multiple=False, file_types=file_types)
             if isinstance(selected, (list, tuple)) and selected:
                 return str(selected[0])
@@ -120,6 +130,25 @@ class DesktopWindowAPI:
                 return selected
         except Exception as exc:
             print(f"打开文件选择框失败：{exc}", file=sys.stderr, flush=True)
+        return ""
+
+    def pick_folder(self) -> str:
+        """Open a native OS folder picker for selecting a model weights directory."""
+        if self._window is None:
+            return ""
+        try:
+            import webview
+
+            dialog_type = getattr(getattr(webview, "FileDialog", None), "FOLDER", None)
+            if dialog_type is None:
+                dialog_type = getattr(webview, "FOLDER_DIALOG", 20)
+            selected = self._window.create_file_dialog(dialog_type, allow_multiple=False)
+            if isinstance(selected, (list, tuple)) and selected:
+                return str(selected[0])
+            if isinstance(selected, str):
+                return selected
+        except Exception as exc:
+            print(f"打开文件夹选择框失败：{exc}", file=sys.stderr, flush=True)
         return ""
 
 

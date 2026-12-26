@@ -19,8 +19,10 @@ import io
 import ipaddress
 import mimetypes
 import os
+import platform
 import random
 import re
+import shutil
 import socket
 import subprocess
 import threading
@@ -37,7 +39,14 @@ from PIL import Image, ImageDraw, ImageEnhance, ImageFilter, ImageOps
 
 from app.presets_loader import PresetBundle
 from app.prompt_compiler import CompiledTask
-from app.setup_manager import find_qil_executable
+from app.setup_manager import (
+    _probe_comfyui,
+    collect_sdcpp_model_search_dirs,
+    compute_recommended_sdcpp_vram_gb,
+    find_qil_executable,
+    find_sdcpp_executable,
+    inspect_sdcpp_models,
+)
 
 ProgressCallback = Callable[[int, int, str], None]
 ProcRegisterCallback = Callable[[subprocess.Popen[Any] | None], None]
@@ -65,7 +74,9 @@ STEP_RE = re.compile(
     r"(?:(?:step|steps|采样|进度)\s*[:：]?\s*(\d+)\s*/\s*(\d+)|(\d+)\s*/\s*(\d+)\s*\[[^\]]*(?:it/s|s/it))",
     re.IGNORECASE,
 )
+SDCPP_STEP_RE = re.compile(r"(\d+)\s*/\s*(\d+)\s*-\s*[0-9.]+\s*(?:s/it|it/s)", re.IGNORECASE)
 PCT_RE = re.compile(r"(\d{1,3})\s*%\s*\|")
+TURBO_8STEP_SIGMAS = "1.0,0.978453,0.95418,0.926626,0.89508,0.845148,0.704534,0.414568,0.0"
 
 MAX_CLOUD_IMAGE_BYTES = 30 * 1024 * 1024  # 30 MB
 MAX_CLOUD_B64_CHARS = 45 * 1024 * 1024
@@ -356,6 +367,127 @@ def _verify_output_png(path: Path) -> tuple[int, int] | None:
         return None
 
 
+def _prepare_local_reference_inputs(task: CompiledTask, tmp_dir: Path) -> tuple[list[Path], list[Path]]:
+    """Prepare scaled/cropped local reference images and return `(image_inputs, temp_files_to_cleanup)`."""
+    tmp_files: list[Path] = []
+    image_inputs: list[Path] = []
+    if task.reference_strategy == "direct_style_embed":
+        raw_inputs = list(task.reference_images)
+    else:
+        tmp_canvas = _create_blank_canvas(tmp_dir, task.canvas_size, task.canvas_color)
+        tmp_files.append(tmp_canvas)
+        raw_inputs = [tmp_canvas, *task.reference_images]
+
+    n_imgs = len(raw_inputs)
+    # Tune auxiliary reference cap tightly for 8 GB / 4 GB VRAM stability
+    aux_cap = 384 if n_imgs >= 5 else (448 if n_imgs == 4 else (512 if n_imgs == 3 else 640))
+    board_swatch_cap = 320 if n_imgs >= 5 else 384
+    is_landscape_or_group = (task.canvas_size[0] >= task.canvas_size[1]) or (len(task.target_char_ids) >= 2)
+    char_ref_count = len(task.target_char_ids)
+    char_start_idx = 1
+    style_board_idx = (
+        char_start_idx + char_ref_count
+        if (task.reference_strategy == "blank_canvas_first" and n_imgs > char_start_idx + char_ref_count)
+        else -1
+    )
+
+    for idx, img_p in enumerate(raw_inputs):
+        if idx == 0:
+            image_inputs.append(img_p)
+        elif idx == style_board_idx and task.style_ref_is_board:
+            swatch = _prepare_style_texture_swatch(tmp_dir, img_p, task.canvas_size, board_swatch_cap)
+            tmp_files.append(swatch)
+            image_inputs.append(swatch)
+        elif is_landscape_or_group and char_start_idx <= idx < char_start_idx + char_ref_count:
+            char_id = task.target_char_ids[idx - char_start_idx]
+            cropped = _prepare_single_pose_char_ref(
+                tmp_dir,
+                img_p,
+                aux_cap,
+                prefer_front=(char_id in FRONT_REF_PREFERRED_CHAR_IDS),
+            )
+            if cropped is not None:
+                tmp_files.append(cropped)
+                image_inputs.append(cropped)
+            else:
+                image_inputs.append(img_p)
+        else:
+            scaled = _prepare_scaled_ref(tmp_dir, img_p, aux_cap)
+            if scaled is not None:
+                tmp_files.append(scaled)
+                image_inputs.append(scaled)
+            else:
+                image_inputs.append(img_p)
+    return image_inputs, tmp_files
+
+
+def _release_comfyui_vram_if_running(endpoint: str) -> None:
+    """Stop a live local ComfyUI server on `endpoint` before launching `sd-cli.exe` so VRAM is free."""
+    clean_ep = (endpoint or "http://127.0.0.1:8188").strip() or "http://127.0.0.1:8188"
+    if not _probe_comfyui(clean_ep):
+        return
+    try:
+        parsed = urllib.parse.urlparse(clean_ep)
+        port = int(parsed.port or 8188)
+    except ValueError:
+        port = 8188
+    if platform.system() == "Windows":
+        pwsh = shutil.which("pwsh")
+        if pwsh:
+            ps_cmd = (
+                "Get-CimInstance Win32_Process | "
+                f"Where-Object {{ $_.ProcessId -ne $PID -and $_.Name -like 'python*' -and $_.CommandLine -match 'ComfyUI' -and $_.CommandLine -match '{port}' }} | "
+                "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
+            )
+            try:
+                subprocess.run(
+                    [pwsh, "-NoProfile", "-Command", ps_cmd],
+                    capture_output=True,
+                    timeout=5,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+    deadline = time.monotonic() + 3.0
+    while time.monotonic() < deadline:
+        if not _probe_comfyui(clean_ep):
+            return
+        time.sleep(0.25)
+
+
+def _pipe_bytes_available(fd: int) -> int | None:
+    if os.name == "nt":
+        if _PEEK_NAMED_PIPE is None:
+            return None
+        try:
+            handle = _msvcrt.get_osfhandle(fd)
+        except OSError:
+            return None
+        avail = _wintypes.DWORD(0)
+        ok = _PEEK_NAMED_PIPE(_wintypes.HANDLE(handle), None, 0, None, ctypes.byref(avail), None)
+        if not ok:
+            return None
+        return int(avail.value)
+    import select
+
+    rlist, _, _ = select.select([fd], [], [], 0.05)
+    return 4096 if rlist else 0
+
+
+def _terminate_subproc(proc: subprocess.Popen[Any]) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                pass
+
+
 class LocalQwenBackend:
     """Calls local `qil.exe edit` (Qwen-Image-2.1) with non-blocking reader, hard timeout, and cold-start retry."""
 
@@ -631,53 +763,8 @@ class LocalQwenBackend:
         tmp_files: list[Path] = []
         image_inputs: list[Path] = []
         try:
-            if task.reference_strategy == "direct_style_embed":
-                raw_inputs = list(task.reference_images)
-            else:
-                tmp_canvas = _create_blank_canvas(self.tmp_dir, task.canvas_size, task.canvas_color)
-                tmp_files.append(tmp_canvas)
-                raw_inputs = [tmp_canvas, *task.reference_images]
-
-            n_imgs = len(raw_inputs)
-            # Tune auxiliary reference cap tightly for 8 GB VRAM stability (avoid WDDM PCIe RAM swap on 3-6 refs!)
-            aux_cap = 384 if n_imgs >= 5 else (448 if n_imgs == 4 else (512 if n_imgs == 3 else 640))
-            board_swatch_cap = 320 if n_imgs >= 5 else 384
-            is_landscape_or_group = (task.canvas_size[0] >= task.canvas_size[1]) or (len(task.target_char_ids) >= 2)
-            char_ref_count = len(task.target_char_ids)
-            char_start_idx = 1  # In both direct_style_embed ([board, char]) and blank_canvas ([canvas, char..., board?]), chars start at idx 1
-            style_board_idx = (
-                char_start_idx + char_ref_count
-                if (task.reference_strategy == "blank_canvas_first" and n_imgs > char_start_idx + char_ref_count)
-                else -1
-            )
-
-            for idx, img_p in enumerate(raw_inputs):
-                if idx == 0:
-                    image_inputs.append(img_p)
-                elif idx == style_board_idx and task.style_ref_is_board:
-                    swatch = _prepare_style_texture_swatch(self.tmp_dir, img_p, task.canvas_size, board_swatch_cap)
-                    tmp_files.append(swatch)
-                    image_inputs.append(swatch)
-                elif is_landscape_or_group and char_start_idx <= idx < char_start_idx + char_ref_count:
-                    char_id = task.target_char_ids[idx - char_start_idx]
-                    cropped = _prepare_single_pose_char_ref(
-                        self.tmp_dir,
-                        img_p,
-                        aux_cap,
-                        prefer_front=(char_id in FRONT_REF_PREFERRED_CHAR_IDS),
-                    )
-                    if cropped is not None:
-                        tmp_files.append(cropped)
-                        image_inputs.append(cropped)
-                    else:
-                        image_inputs.append(img_p)
-                else:
-                    scaled = _prepare_scaled_ref(self.tmp_dir, img_p, aux_cap)
-                    if scaled is not None:
-                        tmp_files.append(scaled)
-                        image_inputs.append(scaled)
-                    else:
-                        image_inputs.append(img_p)
+            image_inputs, tmp_files = _prepare_local_reference_inputs(task, self.tmp_dir)
+            n_imgs = len(image_inputs)
 
             output_path.parent.mkdir(parents=True, exist_ok=True)
             cmd = [str(qil), "edit", task.instruction]
@@ -750,6 +837,457 @@ class LocalQwenBackend:
         except Exception:
             output_path.unlink(missing_ok=True)
             raise
+        return output_path
+
+
+class LocalSDCppBackend:
+    """Low-VRAM & cross-vendor GPU local Qwen-Image-2.1 runner using `stable-diffusion.cpp` (`sd-cli.exe`)."""
+
+    def __init__(
+        self,
+        settings: dict[str, Any],
+        tmp_dir: Path,
+        presets: PresetBundle | None = None,
+        env_info: dict[str, Any] | None = None,
+    ) -> None:
+        self.settings = settings
+        self.tmp_dir = tmp_dir
+        self.presets = presets
+        self.env_info = env_info
+
+    def _require_sdcpp_and_models(self) -> tuple[Path, dict[str, Any]]:
+        sdcpp = find_sdcpp_executable(self.settings.get("local_sdcpp_path"))
+        if not sdcpp:
+            raise RuntimeError(
+                "未在本机检测到低显存兼容引擎（sd-cli.exe）。请在「设置 → 生图引擎」一键安装或指定程序路径。"
+            )
+        qil_models_dir = ""
+        if self.env_info and isinstance(self.env_info.get("qil_doctor"), dict):
+            qil_models_dir = str(self.env_info["qil_doctor"].get("models_dir") or "").strip()
+        search_dirs = collect_sdcpp_model_search_dirs(
+            custom_models_dir=str(self.settings.get("local_sdcpp_models_dir") or "").strip() or None,
+            qil_models_dir=qil_models_dir or None,
+        )
+        models = inspect_sdcpp_models(search_dirs)
+        if not models.get("ready"):
+            missing = "、".join(models.get("missing_items") or ["模型权重"])
+            raise RuntimeError(
+                f"低显存兼容引擎缺少以下模型权重：{missing}。请在「设置 → 生图引擎」点击「一键安装」补齐。"
+            )
+        return sdcpp, models
+
+    @staticmethod
+    def _select_dit_and_schedule(models: dict[str, Any], quality: str) -> tuple[str, int, str | None]:
+        dit_turbo = str(models.get("dit_turbo_path") or "").strip()
+        dit_base = str(models.get("dit_base_path") or "").strip()
+        if quality == "turbo" and dit_turbo:
+            return dit_turbo, 8, TURBO_8STEP_SIGMAS
+        if quality == "base" and dit_base:
+            return dit_base, 20, None
+        if dit_turbo:
+            return dit_turbo, 8, TURBO_8STEP_SIGMAS
+        return dit_base, 20, None
+
+    def _resolve_vram_budget_gb(self) -> float:
+        override = str(self.settings.get("local_sdcpp_vram_gb") or "auto").strip()
+        gpu: dict[str, Any] | None = None
+        if self.env_info:
+            gpu = self.env_info.get("primary_gpu") or self.env_info.get("gpu")
+        if gpu is None and override == "auto":
+            from app.setup_manager import _detect_gpu, _detect_non_nvidia_gpus
+
+            nv = _detect_gpu()
+            if nv.get("detected"):
+                gpu = {**nv, "vendor": "nvidia"}
+            else:
+                others = _detect_non_nvidia_gpus()
+                gpu = max(others, key=lambda g: (1 if g.get("vulkan_capable") else 0, g.get("vram_gb") or 0.0)) if others else None
+        return compute_recommended_sdcpp_vram_gb(gpu, override=override)
+
+    def _build_sdcpp_cmd(
+        self,
+        sdcpp: Path,
+        dit_path: str,
+        llm_path: str,
+        vae_path: str,
+        image_inputs: list[Path],
+        prompt_file: Path,
+        output_path: Path,
+        width: int,
+        height: int,
+        steps: int,
+        sigmas: str | None,
+        seed: int,
+        vram_budget_gb: float,
+    ) -> list[str]:
+        vram_arg = f"{vram_budget_gb:g}"
+        cmd = [
+            str(sdcpp),
+            "--diffusion-model",
+            dit_path,
+            "--llm",
+            llm_path,
+            "--vae",
+            vae_path,
+            "--offload-to-cpu",
+            "--vae-tiling",
+            "--attn-type",
+            "flash,vae=off",
+            "--max-vram",
+            vram_arg,
+            "--cfg-scale",
+            "1.0",
+            "--sampling-method",
+            "euler",
+            "--steps",
+            str(steps),
+        ]
+        if sigmas:
+            cmd.extend(["--sigmas", sigmas])
+        for img_p in image_inputs:
+            cmd.extend(["-r", str(img_p)])
+        cmd.extend(
+            [
+                "-W",
+                str(width),
+                "-H",
+                str(height),
+                "-s",
+                str(seed),
+                "--prompt-file",
+                str(prompt_file),
+                "-o",
+                str(output_path),
+                "-v",
+            ]
+        )
+        return cmd
+
+    def _sanitize_error_tail(self, logs: list[str], sdcpp_path: Path, rc: int) -> str:
+        tail = " | ".join(logs[-4:]) if logs else f"exit={rc}"
+        tail = tail.replace(str(sdcpp_path), "sd-cli.exe")
+        return tail[:260]
+
+    def _run_sdcpp_command(
+        self,
+        sdcpp: Path,
+        cmd: list[str],
+        output_path: Path,
+        est_total_sec: float,
+        timeout_sec: float = 1200.0,
+        progress_cb: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+        proc_register: ProcRegisterCallback | None = None,
+    ) -> tuple[int, int]:
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("已取消当前本地生图任务")
+
+        output_path.unlink(missing_ok=True)
+        attempt_t0 = time.time()
+        popen_kwargs: dict[str, Any] = {}
+        if os.name == "nt":
+            popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        proc = subprocess.Popen(
+            cmd,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            cwd=str(sdcpp.parent),
+            **popen_kwargs,
+        )
+        if proc_register is not None:
+            try:
+                proc_register(proc)
+            except Exception:
+                pass
+
+        stop_helpers = threading.Event()
+        seen_explicit_step = threading.Event()
+        seen_sampling_step = threading.Event()
+        prog_lock = threading.Lock()
+        max_reported_pct = [0]
+        collected_logs: list[str] = []
+
+        def _emit_pct(pct: int, text: str, force: bool = False) -> None:
+            if progress_cb is None:
+                return
+            clamped = max(0, min(100, int(pct)))
+            with prog_lock:
+                if not force and stop_helpers.is_set():
+                    return
+                if not force and clamped < max_reported_pct[0]:
+                    clamped = max_reported_pct[0]
+                else:
+                    max_reported_pct[0] = clamped
+                progress_cb(clamped, 100, text)
+
+        def _reader_loop() -> None:
+            assert proc.stdout is not None
+            fd = proc.stdout.fileno()
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            buf = ""
+            try:
+                while True:
+                    avail = _pipe_bytes_available(fd)
+                    if avail is None:
+                        break
+                    if avail == 0:
+                        if stop_helpers.is_set():
+                            break
+                        stop_helpers.wait(timeout=0.05)
+                        continue
+                    chunk = os.read(fd, min(4096, avail))
+                    if not chunk:
+                        break
+                    buf += decoder.decode(chunk, final=False)
+                    if len(buf) > 16384:
+                        buf = buf[-8192:]
+                    parts = re.split(r"[\r\n]+", buf)
+                    buf = parts[-1]
+                    for raw_line in parts[:-1]:
+                        text_line = raw_line.strip()
+                        if not text_line:
+                            continue
+                        collected_logs.append(text_line[:400])
+                        if len(collected_logs) > 60:
+                            del collected_logs[:20]
+                        low = text_line.lower()
+                        m_sd = SDCPP_STEP_RE.search(text_line)
+                        m_step = STEP_RE.search(text_line)
+                        if m_sd:
+                            cur, tot = int(m_sd.group(1)), max(1, int(m_sd.group(2)))
+                            if cur <= tot and 2 <= tot <= 100:
+                                is_vae = "vae" in low or "decod" in low
+                                if tot >= 32:
+                                    if seen_sampling_step.is_set() or is_vae:
+                                        seen_explicit_step.set()
+                                        mapped = 88 + int(10 * (cur / tot))
+                                        _emit_pct(mapped, f"正在解码高清画面（{cur}/{tot}）…")
+                                    else:
+                                        mapped = 6 + int(8 * (cur / tot))
+                                        _emit_pct(mapped, f"正在装载模型权重（{cur}/{tot}）…")
+                                else:
+                                    seen_sampling_step.set()
+                                    seen_explicit_step.set()
+                                    mapped = 18 + int(70 * (cur / tot))
+                                    _emit_pct(mapped, f"低显存兼容引擎渲染中（第 {cur}/{tot} 步）…")
+                        elif m_step:
+                            g1 = m_step.group(1) or m_step.group(3)
+                            g2 = m_step.group(2) or m_step.group(4)
+                            cur, tot = int(g1), max(1, int(g2))
+                            if cur <= tot and 2 <= tot <= 100:
+                                seen_sampling_step.set()
+                                seen_explicit_step.set()
+                                mapped = 18 + int(70 * (cur / tot))
+                                _emit_pct(mapped, f"低显存兼容引擎渲染中（第 {cur}/{tot} 步）…")
+                        elif "qwen3vl" in low or "encoding condition" in low:
+                            _emit_pct(10, "正在理解提示词与参考图特征…")
+                        elif "decoding" in low and "latent" in low:
+                            _emit_pct(90, "正在解码高清画面…")
+            except OSError:
+                pass
+            finally:
+                buf += decoder.decode(b"", final=True)
+                if buf.strip():
+                    collected_logs.append(buf.strip()[:400])
+
+        reader_thread = threading.Thread(target=_reader_loop, daemon=True)
+        reader_thread.start()
+
+        hb_thread: threading.Thread | None = None
+        if progress_cb is not None:
+            def _heartbeat() -> None:
+                while not stop_helpers.wait(timeout=1.5):
+                    if proc.poll() is not None or seen_explicit_step.is_set():
+                        continue
+                    elapsed = max(1, int(time.time() - attempt_t0))
+                    est_pct = min(84, max(3, int(84 * (1.0 - 1.0 / (1.0 + elapsed / (est_total_sec * 0.45))))))
+                    phase = "正在装载低显存模型与参考图" if elapsed < 15 else "低显存兼容引擎正在计算画面"
+                    _emit_pct(est_pct, f"{phase}（已耗时 {elapsed} 秒）…")
+
+            hb_thread = threading.Thread(target=_heartbeat, daemon=True)
+            hb_thread.start()
+
+        timed_out = False
+        try:
+            deadline = attempt_t0 + timeout_sec
+            while True:
+                if cancel_event and cancel_event.is_set():
+                    _terminate_subproc(proc)
+                    break
+                if time.time() > deadline:
+                    timed_out = True
+                    _terminate_subproc(proc)
+                    break
+                try:
+                    proc.wait(timeout=0.4)
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            stop_helpers.set()
+            if hb_thread is not None:
+                hb_thread.join(timeout=1.0)
+            reader_thread.join(timeout=1.5)
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
+            if proc_register is not None:
+                try:
+                    proc_register(None)
+                except Exception:
+                    pass
+
+        if cancel_event and cancel_event.is_set():
+            output_path.unlink(missing_ok=True)
+            raise InterruptedError("已取消当前本地生图任务")
+        if timed_out:
+            output_path.unlink(missing_ok=True)
+            raise RuntimeError("低显存兼容引擎生图超时，已中止当前进程")
+
+        rc = proc.returncode if proc.returncode is not None else -1
+        verified_size = _verify_output_png(output_path) if rc == 0 else None
+        if verified_size is not None:
+            _emit_pct(100, "渲染完成", force=True)
+            return verified_size
+
+        output_path.unlink(missing_ok=True)
+        last_tail = self._sanitize_error_tail(collected_logs, sdcpp, rc)
+        raise RuntimeError(f"低显存兼容引擎出图失败：{last_tail}")
+
+    def generate_image(
+        self,
+        task: CompiledTask,
+        output_path: Path,
+        quality: str = "turbo",
+        seed: int | None = None,
+        progress_cb: ProgressCallback | None = None,
+        cancel_event: threading.Event | None = None,
+        proc_register: ProcRegisterCallback | None = None,
+    ) -> GenerationResult:
+        sdcpp, models = self._require_sdcpp_and_models()
+        dit_path, steps, sigmas = self._select_dit_and_schedule(models, quality)
+        use_seed = seed if seed is not None else random.randint(100000, 999999999)
+        t0 = time.time()
+
+        _release_comfyui_vram_if_running(str(self.settings.get("local_endpoint") or "http://127.0.0.1:8188"))
+
+        tmp_files: list[Path] = []
+        try:
+            image_inputs, tmp_files = _prepare_local_reference_inputs(task, self.tmp_dir)
+            if task.reference_strategy == "direct_style_embed" and image_inputs:
+                with Image.open(image_inputs[0]) as ref_im:
+                    rw, rh = ref_im.size
+                width = max(256, (rw // 16) * 16)
+                height = max(256, (rh // 16) * 16)
+            else:
+                width, height = int(task.canvas_size[0]), int(task.canvas_size[1])
+
+            self.tmp_dir.mkdir(parents=True, exist_ok=True)
+            prompt_file = self.tmp_dir / f"sd_prompt_{uuid.uuid4().hex[:8]}.txt"
+            prompt_file.write_text(task.instruction, encoding="utf-8")
+            tmp_files.append(prompt_file)
+
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            vram_budget = self._resolve_vram_budget_gb()
+            cmd = self._build_sdcpp_cmd(
+                sdcpp=sdcpp,
+                dit_path=dit_path,
+                llm_path=str(models["llm_path"]),
+                vae_path=str(models["vae_path"]),
+                image_inputs=image_inputs,
+                prompt_file=prompt_file,
+                output_path=output_path,
+                width=width,
+                height=height,
+                steps=steps,
+                sigmas=sigmas,
+                seed=use_seed,
+                vram_budget_gb=vram_budget,
+            )
+
+            if progress_cb:
+                progress_cb(2, 100, f"正在唤醒低显存兼容引擎（显存上限 {vram_budget:g} GB）…")
+
+            est_sec = (130.0 if steps <= 8 else 320.0) * (1.25 if len(image_inputs) >= 4 else 1.0)
+            w, h = self._run_sdcpp_command(
+                sdcpp=sdcpp,
+                cmd=cmd,
+                output_path=output_path,
+                est_total_sec=est_sec,
+                timeout_sec=1200.0,
+                progress_cb=progress_cb,
+                cancel_event=cancel_event,
+                proc_register=proc_register,
+            )
+            return GenerationResult(
+                output_path=output_path,
+                seed=use_seed,
+                width=w,
+                height=h,
+                elapsed_sec=round(time.time() - t0, 1),
+                channel_used="local_qwen",
+                reference_strategy=task.reference_strategy,
+            )
+        finally:
+            for tf in tmp_files:
+                if tf.exists():
+                    try:
+                        tf.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+
+    def generate_custom_sheet(
+        self,
+        base_sheet_path: Path,
+        prompt: str,
+        output_path: Path,
+        seed: int | None = None,
+        cancel_event: threading.Event | None = None,
+        proc_register: ProcRegisterCallback | None = None,
+    ) -> Path:
+        sdcpp, models = self._require_sdcpp_and_models()
+        dit_path, steps, sigmas = self._select_dit_and_schedule(models, "turbo")
+        use_seed = seed if seed is not None else random.randint(100000, 999999999)
+        _release_comfyui_vram_if_running(str(self.settings.get("local_endpoint") or "http://127.0.0.1:8188"))
+
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        prompt_file = self.tmp_dir / f"sd_cc_prompt_{uuid.uuid4().hex[:8]}.txt"
+        prompt_file.write_text(prompt, encoding="utf-8")
+        try:
+            output_path.parent.mkdir(parents=True, exist_ok=True)
+            vram_budget = self._resolve_vram_budget_gb()
+            cmd = self._build_sdcpp_cmd(
+                sdcpp=sdcpp,
+                dit_path=dit_path,
+                llm_path=str(models["llm_path"]),
+                vae_path=str(models["vae_path"]),
+                image_inputs=[base_sheet_path],
+                prompt_file=prompt_file,
+                output_path=output_path,
+                width=1344,
+                height=768,
+                steps=steps,
+                sigmas=sigmas,
+                seed=use_seed,
+                vram_budget_gb=vram_budget,
+            )
+            self._run_sdcpp_command(
+                sdcpp=sdcpp,
+                cmd=cmd,
+                output_path=output_path,
+                est_total_sec=150.0,
+                timeout_sec=600.0,
+                cancel_event=cancel_event,
+                proc_register=proc_register,
+            )
+        except Exception:
+            output_path.unlink(missing_ok=True)
+            raise
+        finally:
+            prompt_file.unlink(missing_ok=True)
         return output_path
 
 

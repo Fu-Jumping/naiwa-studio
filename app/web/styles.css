@@ -3283,6 +3283,24 @@ dialog.app-dialog[open] {
   word-break: break-all;
 }
 
+.settings-row-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.settings-sub-group {
+  border-block-start: 1px solid var(--border);
+}
+
+.settings-sub-group[hidden],
+.settings-row[hidden] {
+  display: none;
+}
+
 .settings-diag-note[hidden],
 .cloud-test-result[hidden],
 .local-install-box[hidden] {

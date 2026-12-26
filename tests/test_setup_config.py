@@ -404,6 +404,252 @@ class TestSetupConfiguration(unittest.TestCase):
         self.assertIn("中文权重测试", final_st["lastLine"])
         self.assertNotIn("\ufffd", final_st["lastLine"])
 
+    def test_sdcpp_paths_multi_gpu_routing_and_models_discovery(self) -> None:
+        tmp_path = Path(self._tmp.name)
+        fake_sd = tmp_path / "sd-cli.exe"
+        fake_sd.write_bytes(b"MZ")
+        if os.name != "nt":
+            fake_sd.chmod(0o755)
+        fake_other = tmp_path / "other.exe"
+        fake_other.write_bytes(b"MZ")
+
+        self.assertEqual(setup_manager.normalize_sdcpp_path_input(f' "{fake_sd}" '), str(fake_sd))
+        self.assertIsNone(setup_manager.describe_sdcpp_path_error(f'"{fake_sd}"'))
+        self.assertIn("sd-cli.exe", setup_manager.describe_sdcpp_path_error(str(fake_other)) or "")
+        self.assertIn("网络共享", setup_manager.describe_sdcpp_path_error(r"\\evil\share\sd-cli.exe") or "")
+        self.assertIsNotNone(setup_manager.describe_models_dir_error(r"\\evil\share\models"))
+        self.assertIsNone(setup_manager.describe_models_dir_error(str(tmp_path / "models")))
+
+        # Mixed directories: Turbo DiT in dir_a, VLM & VAE in dir_b (reusing qil models dir!)
+        dir_a = tmp_path / "models_a"
+        dir_b = tmp_path / "models_b"
+        (dir_a / "diffusion_models").mkdir(parents=True)
+        (dir_b / "text_encoders").mkdir(parents=True)
+        (dir_b / "vae").mkdir(parents=True)
+        (dir_a / "diffusion_models" / "qwen_image_2.1_turbo_int8_convrot.safetensors").write_bytes(b"dit")
+        (dir_b / "text_encoders" / "qwen3vl_8b_w4a8.safetensors").write_bytes(b"llm")
+        (dir_b / "vae" / "qwen_image_2.1_vae_bf16.safetensors").write_bytes(b"vae")
+        # .part file must NOT count as ready
+        (dir_a / "diffusion_models" / "qwen_image_2.1_int8_convrot.safetensors.part").write_bytes(b"partial")
+
+        found = setup_manager.inspect_sdcpp_models([dir_a, dir_b])
+        self.assertTrue(found["ready"])
+        self.assertTrue(found["has_turbo"])
+        self.assertFalse(found["has_base"])
+        self.assertEqual(found["installed_count"], 3)
+        self.assertEqual(found["missing_items"], [])
+
+        # Missing VLM + VAE reported with download estimate
+        miss = setup_manager.inspect_sdcpp_models([dir_a])
+        self.assertFalse(miss["ready"])
+        self.assertEqual(miss["installed_count"], 1)
+        self.assertEqual(len(miss["missing_items"]), 2)
+        self.assertTrue(miss["download_text"].endswith("GB"))
+
+        # Multi-GPU routing & VRAM budget table
+        self.assertEqual(setup_manager.compute_recommended_sdcpp_vram_gb({"detected": True, "vendor": "nvidia", "vram_gb": 8.0, "free_vram_gb": 4.2}, "auto"), 3.9)
+        self.assertEqual(setup_manager.compute_recommended_sdcpp_vram_gb({"detected": True, "vendor": "nvidia", "vram_gb": 6.0, "free_vram_gb": 5.5}, "auto"), 4.5)
+        self.assertEqual(setup_manager.compute_recommended_sdcpp_vram_gb({"detected": True, "vendor": "nvidia", "vram_gb": 4.0, "free_vram_gb": 3.8}, "auto"), 3.5)
+        self.assertEqual(setup_manager.compute_recommended_sdcpp_vram_gb({"detected": True, "vendor": "amd", "vram_gb": 4.0, "free_vram_gb": 0.0}, "auto"), 4.0)
+        self.assertEqual(setup_manager.compute_recommended_sdcpp_vram_gb({"detected": True, "vendor": "intel", "vram_gb": 4.0, "free_vram_gb": 0.0}, "auto"), 4.0)
+        self.assertEqual(setup_manager.compute_recommended_sdcpp_vram_gb({"detected": True, "vendor": "nvidia", "vram_gb": 4.0}, "5"), 5.0)
+
+        # Auto-engine resolution matrix
+        self.assertEqual(setup_manager.resolve_effective_local_engine("auto", True, True, True, True, True, True), ("qil", "qil"))
+        self.assertEqual(setup_manager.resolve_effective_local_engine("auto", False, False, False, True, True, True), ("sdcpp", "sdcpp"))
+        self.assertEqual(setup_manager.resolve_effective_local_engine("auto", False, False, False, True, False, False), ("sdcpp", "sdcpp"))
+        self.assertEqual(setup_manager.resolve_effective_local_engine("auto", False, False, False, False, False, False), ("none", "none"))
+        self.assertEqual(setup_manager.resolve_effective_local_engine("sdcpp", True, True, True, True, False, False), ("sdcpp", "sdcpp"))
+        self.assertEqual(setup_manager.resolve_effective_local_engine("qil", False, False, False, True, True, True), ("qil", "qil"))
+
+        # Low-VRAM NVIDIA & AMD GPUs report sdcpp_eligible=True, can_run_local=True; pure CPU reports demo
+        no_nv = {"detected": False, "name": None, "vram_gb": 0.0, "free_vram_gb": 0.0, "driver_version": None, "vendor": None}
+        amd_gpu = [{"detected": True, "vendor": "amd", "name": "AMD Radeon RX 6600", "vram_gb": 4.0, "free_vram_gb": 0.0, "driver_version": "31.0", "vram_capped_4gb": True, "vulkan_capable": True}]
+        with (
+            mock.patch.object(setup_manager, "_detect_gpu", return_value=no_nv),
+            mock.patch.object(setup_manager, "_detect_non_nvidia_gpus", return_value=amd_gpu),
+            mock.patch.object(setup_manager, "find_qil_executable", return_value=None),
+            mock.patch.object(setup_manager, "find_sdcpp_executable", return_value=None),
+            mock.patch.object(setup_manager, "collect_sdcpp_model_search_dirs", return_value=[]),
+        ):
+            env_amd = setup_manager.inspect_environment(REPO_ROOT, settings={}, data_dir=self.data_dir)
+            self.assertTrue(env_amd["can_run_local"])
+            self.assertTrue(env_amd["sdcpp_eligible"])
+            self.assertEqual(env_amd["effective_local_engine"], "sdcpp")
+            self.assertEqual(env_amd["preferred_install_engine"], "sdcpp")
+            self.assertEqual(env_amd["recommended_channel"], "demo")
+
+        old_nv = {"detected": True, "vendor": "nvidia", "name": "NVIDIA GTX 1650", "vram_gb": 4.0, "free_vram_gb": 3.5, "driver_version": "536.23"}
+        with (
+            mock.patch.object(setup_manager, "_detect_gpu", return_value=old_nv),
+            mock.patch.object(setup_manager, "find_qil_executable", return_value=None),
+            mock.patch.object(setup_manager, "find_sdcpp_executable", return_value=fake_sd),
+            mock.patch.object(setup_manager, "collect_sdcpp_model_search_dirs", return_value=[dir_a, dir_b]),
+        ):
+            env_4g = setup_manager.inspect_environment(REPO_ROOT, settings={}, data_dir=self.data_dir)
+            self.assertFalse(env_4g["qil_eligible"])
+            self.assertTrue(env_4g["sdcpp_ready"])
+            self.assertTrue(env_4g["local_ready"])
+            self.assertEqual(env_4g["effective_local_engine"], "sdcpp")
+            self.assertEqual(env_4g["recommended_channel"], "local_qwen")
+
+        with (
+            mock.patch.object(setup_manager, "_detect_gpu", return_value=no_nv),
+            mock.patch.object(setup_manager, "_detect_non_nvidia_gpus", return_value=[]),
+            mock.patch.object(setup_manager, "find_qil_executable", return_value=None),
+            mock.patch.object(setup_manager, "find_sdcpp_executable", return_value=None),
+        ):
+            env_cpu = setup_manager.inspect_environment(REPO_ROOT, settings={}, data_dir=self.data_dir)
+            self.assertFalse(env_cpu["can_run_local"])
+            self.assertEqual(env_cpu["effective_local_engine"], "none")
+            self.assertEqual(env_cpu["recommended_channel"], "demo")
+
+        # Settings API & /api/setup/test-engine accept all 4 new keys
+        put = requests.put(
+            f"{self.base}/api/settings",
+            json={
+                "local_backend_mode": "sdcpp",
+                "local_sdcpp_path": f'"{fake_sd}"',
+                "local_sdcpp_models_dir": str(dir_a),
+                "local_sdcpp_vram_gb": "4",
+            },
+            timeout=5,
+        )
+        self.assertEqual(put.status_code, 200)
+        pd = put.json()
+        self.assertEqual(pd["local_backend_mode"], "sdcpp")
+        self.assertEqual(pd["saved_local_sdcpp_path"], str(fake_sd))
+        self.assertEqual(pd["saved_local_sdcpp_models_dir"], str(dir_a))
+        self.assertEqual(pd["local_sdcpp_vram_gb"], "4")
+
+        bad_mode = requests.put(f"{self.base}/api/settings", json={"local_backend_mode": "invalid"}, timeout=5)
+        self.assertEqual(bad_mode.status_code, 400)
+        bad_vram = requests.put(f"{self.base}/api/settings", json={"local_sdcpp_vram_gb": "99"}, timeout=5)
+        self.assertEqual(bad_vram.status_code, 400)
+
+        probe = requests.post(
+            f"{self.base}/api/setup/test-engine",
+            json={
+                "local_backend_mode": "sdcpp",
+                "local_sdcpp_path": str(fake_sd),
+                "local_sdcpp_models_dir": str(dir_a),
+                "local_sdcpp_vram_gb": "5",
+            },
+            timeout=5,
+        )
+        self.assertEqual(probe.status_code, 200)
+        self.assertEqual(probe.json()["effective_local_engine"], "sdcpp")
+        self.assertEqual(probe.json()["sdcpp_recommended_vram_gb"], 5.0)
+
+    def test_sdcpp_resumable_downloader_zip_slip_and_cancel(self) -> None:
+        import io
+        import time
+        import zipfile
+
+        tmp_path = Path(self._tmp.name)
+        # Prepare a tiny valid ZIP containing sd-cli.exe inside a subfolder
+        zip_buf = io.BytesIO()
+        with zipfile.ZipFile(zip_buf, "w") as zf:
+            zf.writestr("nested/sd-cli.exe", b"MZ-FAKE-SD-CLI")
+        zip_bytes = zip_buf.getvalue()
+
+        # Prepare tiny fake weight payload for HTTP 206 resume verification
+        dit_payload = b"DIT_0123456789ABCDEF" * 16  # 320 bytes
+        llm_payload = b"LLM_XYZ" * 10
+        vae_payload = b"VAE_123" * 8
+        range_headers_seen: list[str] = []
+
+        files_map = {
+            "/sd-cli.zip": zip_bytes,
+            "/diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors": dit_payload,
+            "/text_encoders/qwen3vl_8b_w4a8.safetensors": llm_payload,
+            "/vae/qwen_image_2.1_vae_bf16.safetensors": vae_payload,
+        }
+
+        class _RangeHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                data = files_map.get(self.path)
+                if data is None:
+                    self.send_response(HTTPStatus.NOT_FOUND)
+                    self.end_headers()
+                    return
+                rng = self.headers.get("Range")
+                if rng and rng.startswith("bytes="):
+                    range_headers_seen.append(f"{self.path}:{rng}")
+                    start = int(rng.split("=", 1)[1].split("-", 1)[0])
+                    if start >= len(data):
+                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        self.end_headers()
+                        return
+                    chunk = data[start:]
+                    self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                    self.send_header("Content-Length", str(len(chunk)))
+                    self.send_header("Content-Range", f"bytes {start}-{len(data)-1}/{len(data)}")
+                    self.end_headers()
+                    self.wfile.write(chunk)
+                    return
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+        dl_srv = ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
+        dl_port = dl_srv.server_address[1]
+        dl_thread = threading.Thread(target=dl_srv.serve_forever, daemon=True)
+        dl_thread.start()
+        try:
+            install_root = tmp_path / "sdcpp_install"
+            # Seed a partial `.part` file for DiT to verify genuine HTTP 206 resume!
+            dit_part = install_root / "models" / "diffusion_models" / "qwen_image_2.1_turbo_int8_convrot.safetensors.part"
+            dit_part.parent.mkdir(parents=True, exist_ok=True)
+            dit_part.write_bytes(dit_payload[:100])
+
+            fake_specs = {
+                k: {**v, "expected_bytes": len(files_map["/" + v["rel"]])}
+                for k, v in setup_manager.SDCPP_MODEL_FILES.items()
+                if "/" + v["rel"] in files_map
+            }
+            runner = setup_manager.LocalSetupRunner()
+            with mock.patch.dict(setup_manager.SDCPP_MODEL_FILES, fake_specs):
+                runner.start_sdcpp(
+                    install_dir=str(install_root),
+                    source="mirror",
+                    speed="turbo",
+                    zip_url_override=f"http://127.0.0.1:{dl_port}/sd-cli.zip",
+                    zip_expected_bytes=len(zip_bytes),
+                    model_url_builder=lambda spec, _src: f"http://127.0.0.1:{dl_port}/{spec['rel']}",
+                )
+                deadline = time.time() + 8.0
+                while time.time() < deadline:
+                    st = runner.get_status()
+                    if st["status"] in ("completed", "failed", "cancelled"):
+                        break
+                    time.sleep(0.05)
+
+            st_final = runner.get_status()
+            self.assertEqual(st_final["status"], "completed", st_final)
+            self.assertEqual(st_final["progressPct"], 100)
+            self.assertTrue((install_root / "sdcpp" / "sd-cli.exe").is_file())
+            self.assertEqual((install_root / "sdcpp" / "sd-cli.exe").read_bytes(), b"MZ-FAKE-SD-CLI")
+            self.assertEqual(
+                (install_root / "models" / "diffusion_models" / "qwen_image_2.1_turbo_int8_convrot.safetensors").read_bytes(),
+                dit_payload,
+            )
+            self.assertTrue(any("bytes=100-" in h for h in range_headers_seen), f"Expected HTTP 206 resume, got {range_headers_seen}")
+
+            # Zip Slip archive must be rejected cleanly
+            bad_zip = tmp_path / "evil.zip"
+            with zipfile.ZipFile(bad_zip, "w") as zf:
+                zf.writestr("../escape.exe", b"BAD")
+            with self.assertRaises(ValueError):
+                setup_manager._extract_sdcpp_zip_safe(bad_zip, tmp_path / "extract_bad")
+        finally:
+            dl_srv.shutdown()
+            dl_srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

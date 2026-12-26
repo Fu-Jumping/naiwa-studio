@@ -35,6 +35,9 @@ ALLOWED_DATA_MEDIA_SUBDIRS = {"outputs", "captioned", "uploads", "custom_chars",
 ALLOWED_MEDIA_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 
 DEFAULT_CLOUD_API_BASE = "https://api.openai.com/v1"
+VALID_LOCAL_BACKEND_MODES = {"auto", "qil", "sdcpp"}
+VALID_SDCPP_VRAM_OPTIONS = {"auto", "3.5", "4", "5", "6", "8"}
+
 VALID_LAYOUTS = {"chat", "workbench"}
 VALID_COLOR_SCHEMES = {"light dark", "dark", "light"}
 VALID_SUBMIT_KEYS = {"enter", "ctrl-enter"}
@@ -244,10 +247,22 @@ class StudioStorage:
             out["channel"] = raw["channel"]
         if raw.get("quality") in valid_qualities:
             out["quality"] = raw["quality"]
+        if raw.get("local_backend_mode") in VALID_LOCAL_BACKEND_MODES:
+            out["local_backend_mode"] = raw["local_backend_mode"]
+        if str(raw.get("local_sdcpp_vram_gb") or "").strip() in VALID_SDCPP_VRAM_OPTIONS:
+            out["local_sdcpp_vram_gb"] = str(raw["local_sdcpp_vram_gb"]).strip()
         for bk in BOOL_SETTING_KEYS:
             if isinstance(raw.get(bk), bool):
                 out[bk] = raw[bk]
-        for sk in ("local_qil_path", "local_endpoint", "cloud_api_base", "cloud_model", "cloud_api_key"):
+        for sk in (
+            "local_qil_path",
+            "local_sdcpp_path",
+            "local_sdcpp_models_dir",
+            "local_endpoint",
+            "cloud_api_base",
+            "cloud_model",
+            "cloud_api_key",
+        ):
             if isinstance(raw.get(sk), str):
                 out[sk] = raw[sk].strip()
         try:
@@ -286,7 +301,11 @@ class StudioStorage:
             "auto_yield_light": True,
             "channel": self.presets.defaults.get("channel", "local_qwen"),
             "quality": self.presets.defaults.get("quality", "turbo"),
+            "local_backend_mode": "auto",
             "local_qil_path": "",
+            "local_sdcpp_path": "",
+            "local_sdcpp_models_dir": "",
+            "local_sdcpp_vram_gb": "auto",
             "local_endpoint": env_local_ep,
             "cloud_api_base": env_cloud_base,
             "cloud_model": env_cloud_model,
@@ -510,6 +529,10 @@ class StudioStorage:
                 eff["cloud_api_key"] = os.environ.get("NAIWA_CLOUD_API_KEY", "").strip()
             if not eff.get("local_qil_path"):
                 eff["local_qil_path"] = os.environ.get("NAIWA_QIL_PATH", "").strip()
+            if not eff.get("local_sdcpp_path"):
+                eff["local_sdcpp_path"] = os.environ.get("NAIWA_SDCPP_PATH", "").strip()
+            if not eff.get("local_sdcpp_models_dir"):
+                eff["local_sdcpp_models_dir"] = os.environ.get("NAIWA_SDCPP_MODELS_DIR", "").strip()
             return eff
 
     def get_public_settings(self) -> dict[str, Any]:
@@ -518,8 +541,10 @@ class StudioStorage:
             raw_key = str(pub.pop("cloud_api_key", "") or "")
             pub["cloud_api_key_masked"] = mask_secret(raw_key)
             pub["cloud_api_key_set"] = bool(raw_key.strip())
-            # Also expose raw persisted local_qil_path separately from env fallback
+            # Also expose raw persisted paths separately from env fallback
             pub["saved_local_qil_path"] = str(self._settings.get("local_qil_path") or "")
+            pub["saved_local_sdcpp_path"] = str(self._settings.get("local_sdcpp_path") or "")
+            pub["saved_local_sdcpp_models_dir"] = str(self._settings.get("local_sdcpp_models_dir") or "")
             return pub
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
@@ -528,7 +553,8 @@ class StudioStorage:
         allowed = {
             "layout", "color_scheme", "submit_key", "queue_mode", "keep_versions",
             "prevent_sleep", "auto_yield_bg", "auto_yield_light", "channel", "quality",
-            "local_qil_path", "local_endpoint", "cloud_api_base", "cloud_model",
+            "local_backend_mode", "local_qil_path", "local_sdcpp_path", "local_sdcpp_models_dir",
+            "local_sdcpp_vram_gb", "local_endpoint", "cloud_api_base", "cloud_model",
             "cloud_api_key", "clear_cloud_api_key", "onboarding_done",
         }
         with self._lock:
@@ -560,13 +586,44 @@ class StudioStorage:
                         raise ValueError(err_msg)
                 cand["local_qil_path"] = qpath
 
+            if "local_sdcpp_path" in patch:
+                if not isinstance(patch["local_sdcpp_path"], str):
+                    raise ValueError("低显存兼容引擎路径必须是字符串")
+                from app.setup_manager import describe_sdcpp_path_error, normalize_sdcpp_path_input
+
+                spath = normalize_sdcpp_path_input(patch["local_sdcpp_path"])
+                if spath:
+                    err_msg = describe_sdcpp_path_error(spath)
+                    if err_msg:
+                        raise ValueError(err_msg)
+                cand["local_sdcpp_path"] = spath
+
+            if "local_sdcpp_models_dir" in patch:
+                if not isinstance(patch["local_sdcpp_models_dir"], str):
+                    raise ValueError("低显存模型目录必须是字符串")
+                from app.setup_manager import describe_models_dir_error, normalize_qil_path_input
+
+                mdir = normalize_qil_path_input(patch["local_sdcpp_models_dir"])
+                if mdir:
+                    err_msg = describe_models_dir_error(mdir)
+                    if err_msg:
+                        raise ValueError(err_msg)
+                cand["local_sdcpp_models_dir"] = mdir
+
             if "local_endpoint" in patch:
                 if not isinstance(patch["local_endpoint"], str):
                     raise ValueError("本地服务地址必须是字符串")
                 cand["local_endpoint"] = _validate_local_endpoint(patch["local_endpoint"])
 
             for k, v in patch.items():
-                if k not in allowed or k in ("cloud_api_base", "local_qil_path", "local_endpoint", "clear_cloud_api_key"):
+                if k not in allowed or k in (
+                    "cloud_api_base",
+                    "local_qil_path",
+                    "local_sdcpp_path",
+                    "local_sdcpp_models_dir",
+                    "local_endpoint",
+                    "clear_cloud_api_key",
+                ):
                     continue
                 if k == "cloud_api_key":
                     if not isinstance(v, str):
@@ -598,6 +655,15 @@ class StudioStorage:
                     if v not in valid_qualities:
                         raise ValueError("无效的生成质量档位")
                     cand[k] = v
+                elif k == "local_backend_mode":
+                    if v not in VALID_LOCAL_BACKEND_MODES:
+                        raise ValueError("无效的本地运行引擎选项")
+                    cand[k] = v
+                elif k == "local_sdcpp_vram_gb":
+                    sval = str(v).strip()
+                    if sval not in VALID_SDCPP_VRAM_OPTIONS:
+                        raise ValueError("无效的显存上限选项")
+                    cand[k] = sval
                 elif k == "cloud_model":
                     if not isinstance(v, str) or not v.strip() or len(v.strip()) > 120:
                         raise ValueError("模型名称不能为空且不超过 120 字")

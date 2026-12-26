@@ -16,6 +16,7 @@ import threading
 import time
 import urllib.parse
 import urllib.request
+import zipfile
 from pathlib import Path
 from typing import Any
 
@@ -33,8 +34,62 @@ KNOWN_MODEL_DIRS: tuple[str, ...] = (
 )
 
 ALLOWED_QIL_NAMES = {"qil", "qil.exe"}
+ALLOWED_SDCPP_NAMES = {"sd-cli", "sd-cli.exe"}
+VALID_LOCAL_BACKEND_MODES = {"auto", "qil", "sdcpp"}
+VALID_SDCPP_VRAM_OPTIONS = {"auto", "3.5", "4", "5", "6", "8"}
 DRIVE_FIXED = 3
 DRIVE_REMOTE = 4
+
+SDCPP_RELEASE_TAG = "master-1307-0a45f1e"
+SDCPP_WIN_VULKAN_ZIP_URL = (
+    "https://github.com/leejet/stable-diffusion.cpp/releases/download/"
+    "master-1307-0a45f1e/sd-master-0a45f1e-bin-win-vulkan-x64.zip"
+)
+SDCPP_WIN_VULKAN_ZIP_BYTES = 32_977_078
+HF_MIRROR_BASE = "https://hf-mirror.com"
+HF_OFFICIAL_BASE = "https://huggingface.co"
+SDCPP_MODEL_REPO = "Comfy-Org/Qwen-Image-2.1"
+SDCPP_MODEL_FILES: dict[str, dict[str, Any]] = {
+    "dit_turbo": {
+        "rel": "diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors",
+        "filename": "qwen_image_2.1_turbo_int8_convrot.safetensors",
+        "expected_bytes": 7_256_787_829,
+        "label": "Turbo 8步主模型 (int8_convrot, 6.76 GB)",
+    },
+    "dit_base": {
+        "rel": "diffusion_models/qwen_image_2.1_int8_convrot.safetensors",
+        "filename": "qwen_image_2.1_int8_convrot.safetensors",
+        "expected_bytes": 7_256_783_064,
+        "label": "标准精绘主模型 (int8_convrot, 6.76 GB)",
+    },
+    "llm": {
+        "rel": "text_encoders/qwen3vl_8b_w4a8.safetensors",
+        "filename": "qwen3vl_8b_w4a8.safetensors",
+        "expected_bytes": 6_312_105_364,
+        "label": "视觉语言编码器 (Qwen3-VL w4a8, 5.88 GB)",
+    },
+    "vae": {
+        "rel": "vae/qwen_image_2.1_vae_bf16.safetensors",
+        "filename": "qwen_image_2.1_vae_bf16.safetensors",
+        "expected_bytes": 675_509_688,
+        "label": "图像解码器 (VAE bf16, 0.63 GB)",
+    },
+}
+
+_VIRTUAL_GPU_TOKENS: tuple[str, ...] = (
+    "microsoft basic",
+    "rdpdd",
+    "virtual",
+    "parsec",
+    "spacedesk",
+    "citrix",
+    "oray",
+    "idd",
+    "gameviewer",
+    "sunshine",
+    "vmware",
+    "hyper-v",
+)
 
 _CHECKLIST_RE = re.compile(r"^\s*\[(x| )\]\s+(.+?)\s*$", re.IGNORECASE)
 
@@ -97,7 +152,13 @@ def normalize_qil_path_input(raw_path: str | Path | None) -> str:
     return s
 
 
-def describe_qil_path_error(raw_path: str | Path | None) -> str | None:
+def _describe_exe_path_error(
+    raw_path: str | Path | None,
+    allowed_names: set[str],
+    label_zh: str,
+    example_zh: str,
+    exe_display: str,
+) -> str | None:
     """Return a clear plain-Chinese reason if `raw_path` is invalid, or None if safe & valid."""
     raw = normalize_qil_path_input(raw_path)
     if not raw:
@@ -105,11 +166,11 @@ def describe_qil_path_error(raw_path: str | Path | None) -> str | None:
     if "\x00" in raw:
         return "路径包含非法空字符"
     if raw.startswith(("\\\\", "//")):
-        return "安全限制：不允许使用网络共享路径，请选择本机硬盘上的 qil.exe"
+        return f"安全限制：不允许使用网络共享路径，请选择本机硬盘上的 {exe_display}"
     try:
         p = Path(raw)
         if not p.is_absolute() or p.drive.startswith("\\\\"):
-            return "请填写完整绝对路径（例如 D:\\qwen-image-local\\qil.exe）"
+            return f"请填写完整绝对路径（例如 {example_zh}）"
         if _has_junction_or_unc_ancestor(p):
             return "安全限制：路径不能经过目录联接或网络共享目录"
         if not p.exists():
@@ -117,22 +178,34 @@ def describe_qil_path_error(raw_path: str | Path | None) -> str | None:
         resolved = p.resolve(strict=True)
         resolved_str = str(resolved)
         if resolved_str.startswith(("\\\\", "//")) or resolved.drive.startswith("\\\\"):
-            return "安全限制：目标文件位于网络路径，请选择本机硬盘上的 qil.exe"
+            return f"安全限制：目标文件位于网络路径，请选择本机硬盘上的 {exe_display}"
         if resolved.drive:
             dtype = _win_drive_type(f"{resolved.drive}\\")
             if dtype == DRIVE_REMOTE:
                 return "安全限制：不支持网络映射盘上的可执行文件，请移至本机固定硬盘"
         if resolved.is_dir():
-            return "填写的是文件夹路径，请指定到具体的 qil.exe 文件"
+            return f"填写的是文件夹路径，请指定到具体的 {exe_display} 文件"
         if not resolved.is_file():
             return "目标不是有效文件"
-        if resolved.name.lower() not in ALLOWED_QIL_NAMES:
-            return "出于安全限制，这里只能选择名为 qil.exe（或 qil）的本地千问程序"
+        if resolved.name.lower() not in allowed_names:
+            stem = exe_display.replace(".exe", "")
+            return f"出于安全限制，这里只能选择名为 {exe_display}（或 {stem}）的{label_zh}"
         if platform.system() != "Windows" and not os.access(resolved, os.X_OK):
-            return "该 qil 文件缺少可执行权限，请先执行 chmod +x"
+            return f"该 {exe_display} 文件缺少可执行权限，请先执行 chmod +x"
         return None
     except OSError as exc:
         return f"无法访问该路径：{exc}"
+
+
+def describe_qil_path_error(raw_path: str | Path | None) -> str | None:
+    """Return a clear plain-Chinese reason if `raw_path` is invalid, or None if safe & valid."""
+    return _describe_exe_path_error(
+        raw_path,
+        ALLOWED_QIL_NAMES,
+        label_zh="本地千问程序",
+        example_zh=r"D:\qwen-image-local\qil.exe",
+        exe_display="qil.exe",
+    )
 
 
 def is_safe_qil_path(raw_path: str | Path) -> bool:
@@ -140,6 +213,36 @@ def is_safe_qil_path(raw_path: str | Path) -> bool:
     if not clean:
         return False
     return describe_qil_path_error(clean) is None
+
+
+normalize_sdcpp_path_input = normalize_qil_path_input
+
+
+def describe_sdcpp_path_error(raw_path: str | Path | None) -> str | None:
+    """Return a clear plain-Chinese reason if `raw_path` is not a safe `sd-cli` executable."""
+    return _describe_exe_path_error(
+        raw_path,
+        ALLOWED_SDCPP_NAMES,
+        label_zh="低显存兼容生图程序",
+        example_zh=r"D:\qwen-image-local\sdcpp\sd-cli.exe",
+        exe_display="sd-cli.exe",
+    )
+
+
+def is_safe_sdcpp_path(raw_path: str | Path) -> bool:
+    clean = normalize_sdcpp_path_input(raw_path)
+    if not clean:
+        return False
+    return describe_sdcpp_path_error(clean) is None
+
+
+def describe_models_dir_error(raw_dir: str | Path | None) -> str | None:
+    clean = normalize_qil_path_input(raw_dir)
+    if not clean:
+        return None
+    if not _is_safe_models_dir(clean):
+        return "模型目录必须是本机固定硬盘上的绝对路径（不支持网络共享路径或目录联接）"
+    return None
 
 
 def is_loopback_url(endpoint: str) -> bool:
@@ -209,6 +312,186 @@ def find_qil_executable(custom_path: str | None = None, app_dir: Path | None = N
         if is_safe_qil_path(raw):
             return Path(normalize_qil_path_input(raw)).resolve()
     return None
+
+
+def find_sdcpp_executable(custom_path: str | None = None, app_dir: Path | None = None) -> Path | None:
+    """Locate `sd-cli.exe` / `sd-cli` across explicit path, env, PATH, bundled app folder, and fixed drives."""
+    candidates: list[str] = []
+    norm_custom = normalize_sdcpp_path_input(custom_path)
+    if norm_custom:
+        candidates.append(norm_custom)
+    env_sd = normalize_sdcpp_path_input(os.environ.get("NAIWA_SDCPP_PATH", ""))
+    if env_sd:
+        candidates.append(env_sd)
+
+    if platform.system() == "Windows":
+        for name in ("sd-cli.exe", "sd-cli"):
+            found = shutil.which(name)
+            if found:
+                candidates.append(found)
+    else:
+        found = shutil.which("sd-cli")
+        if found:
+            candidates.append(found)
+
+    base_app_dir = (app_dir or get_app_dir()).resolve()
+    for rel in ("sdcpp/sd-cli.exe", "sd-cli.exe", "sdcpp/sd-cli", "sd-cli"):
+        candidates.append(str(base_app_dir / rel))
+
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app:
+        candidates.append(str(Path(local_app) / "NaiwaStudio" / "sdcpp" / "sd-cli.exe"))
+        candidates.append(str(Path(local_app) / "qwen-image-local" / "sdcpp" / "sd-cli.exe"))
+    user_home = os.environ.get("USERPROFILE", "").strip()
+    if user_home:
+        candidates.append(str(Path(user_home) / "qwen-image-local" / "sdcpp" / "sd-cli.exe"))
+
+    if platform.system() == "Windows":
+        for letter in string.ascii_uppercase:
+            root = f"{letter}:\\"
+            dtype = _win_drive_type(root)
+            if dtype is not None and dtype != DRIVE_FIXED:
+                continue
+            if not Path(root).exists():
+                continue
+            candidates.append(f"{root}qwen-image-local\\sdcpp\\sd-cli.exe")
+            candidates.append(f"{root}naiwa-models\\sdcpp\\sd-cli.exe")
+
+    for raw in candidates:
+        if is_safe_sdcpp_path(raw):
+            return Path(normalize_sdcpp_path_input(raw)).resolve()
+    return None
+
+
+def collect_sdcpp_model_search_dirs(
+    custom_models_dir: str | None = None,
+    qil_models_dir: str | None = None,
+) -> list[Path]:
+    """Build ordered, deduplicated list of existing local directories to search for Qwen-Image-2.1 weights."""
+    raw_dirs: list[str] = []
+    if custom_models_dir:
+        raw_dirs.append(normalize_qil_path_input(custom_models_dir))
+    env_dir = normalize_qil_path_input(os.environ.get("NAIWA_SDCPP_MODELS_DIR", ""))
+    if env_dir:
+        raw_dirs.append(env_dir)
+    if qil_models_dir:
+        raw_dirs.append(normalize_qil_path_input(qil_models_dir))
+    raw_dirs.extend(KNOWN_MODEL_DIRS)
+    local_app = os.environ.get("LOCALAPPDATA", "").strip()
+    if local_app:
+        raw_dirs.append(str(Path(local_app) / "NaiwaStudio" / "models"))
+        raw_dirs.append(str(Path(local_app) / "qwen-image-local" / "models"))
+    if platform.system() == "Windows":
+        for letter in string.ascii_uppercase:
+            root = f"{letter}:\\"
+            dtype = _win_drive_type(root)
+            if dtype is not None and dtype != DRIVE_FIXED:
+                continue
+            if not Path(root).exists():
+                continue
+            raw_dirs.append(f"{root}qwen-image-local\\models")
+            raw_dirs.append(f"{root}naiwa-models\\models")
+
+    out: list[Path] = []
+    seen: set[str] = set()
+    for rd in raw_dirs:
+        if not rd:
+            continue
+        try:
+            p = Path(rd)
+            if not p.is_dir():
+                continue
+            key = str(p.resolve()).lower()
+            if key not in seen:
+                seen.add(key)
+                out.append(p.resolve())
+        except OSError:
+            continue
+    return out
+
+
+def _find_weight_in_dirs(search_dirs: list[Path], spec: dict[str, Any]) -> Path | None:
+    rel = str(spec["rel"])
+    fname = str(spec["filename"])
+    for base in search_dirs:
+        for cand in (base / rel, base / fname):
+            try:
+                if cand.is_file() and cand.stat().st_size > 0:
+                    return cand.resolve()
+            except OSError:
+                continue
+    return None
+
+
+def inspect_sdcpp_models(search_dirs: list[Path | str]) -> dict[str, Any]:
+    """Scan local folders for shared Qwen-Image-2.1 safetensors weights usable by `sd-cli.exe`."""
+    dirs: list[Path] = []
+    for d in search_dirs:
+        if not d:
+            continue
+        try:
+            p = Path(d)
+            if p.is_dir():
+                dirs.append(p.resolve())
+        except OSError:
+            continue
+
+    found: dict[str, Path | None] = {
+        key: _find_weight_in_dirs(dirs, spec) for key, spec in SDCPP_MODEL_FILES.items()
+    }
+    has_turbo = found["dit_turbo"] is not None
+    has_base = found["dit_base"] is not None
+    has_dit = has_turbo or has_base
+    has_llm = found["llm"] is not None
+    has_vae = found["vae"] is not None
+
+    dit_item_label = (
+        SDCPP_MODEL_FILES["dit_turbo"]["label"]
+        if has_turbo or not has_base
+        else SDCPP_MODEL_FILES["dit_base"]["label"]
+    )
+    checklist = [
+        {"label": dit_item_label, "ok": has_dit},
+        {"label": SDCPP_MODEL_FILES["llm"]["label"], "ok": has_llm},
+        {"label": SDCPP_MODEL_FILES["vae"]["label"], "ok": has_vae},
+    ]
+    missing_items = [it["label"] for it in checklist if not it["ok"]]
+    missing_bytes = 0
+    if not has_dit:
+        missing_bytes += int(SDCPP_MODEL_FILES["dit_turbo"]["expected_bytes"])
+    if not has_llm:
+        missing_bytes += int(SDCPP_MODEL_FILES["llm"]["expected_bytes"])
+    if not has_vae:
+        missing_bytes += int(SDCPP_MODEL_FILES["vae"]["expected_bytes"])
+
+    primary_dir = ""
+    for k in ("dit_turbo", "dit_base", "llm", "vae"):
+        p = found[k]
+        if p is not None:
+            # Prefer parent of subfolder (e.g. models/diffusion_models/x -> models)
+            if p.parent.name in ("diffusion_models", "text_encoders", "vae"):
+                primary_dir = str(p.parent.parent)
+            else:
+                primary_dir = str(p.parent)
+            break
+
+    installed_count = sum(1 for it in checklist if it["ok"])
+    ready = has_dit and has_llm and has_vae
+    return {
+        "ready": ready,
+        "has_turbo": has_turbo,
+        "has_base": has_base,
+        "dit_turbo_path": str(found["dit_turbo"]) if found["dit_turbo"] else "",
+        "dit_base_path": str(found["dit_base"]) if found["dit_base"] else "",
+        "llm_path": str(found["llm"]) if found["llm"] else "",
+        "vae_path": str(found["vae"]) if found["vae"] else "",
+        "models_dir": primary_dir,
+        "installed_count": installed_count,
+        "total_count": 3,
+        "missing_items": missing_items,
+        "checklist": checklist,
+        "download_text": f"{missing_bytes / (1024**3):.1f} GB" if missing_bytes > 0 else "",
+    }
 
 
 def _translate_doctor_problem(raw_problem: str) -> str:
@@ -338,6 +621,169 @@ def _parse_float_safe(raw: str) -> float:
         return 0.0
 
 
+def _detect_system_ram_gb() -> float:
+    """Return total physical system RAM in GiB (0.0 if unavailable)."""
+    if platform.system() == "Windows":
+        try:
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            stat = _MEMORYSTATUSEX()
+            stat.dwLength = ctypes.sizeof(_MEMORYSTATUSEX)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(stat)):  # type: ignore[attr-defined]
+                return round(float(stat.ullTotalPhys) / (1024**3), 1)
+        except Exception:
+            return 0.0
+    try:
+        pages = os.sysconf("SC_PHYS_PAGES")
+        page_sz = os.sysconf("SC_PAGE_SIZE")
+        if pages > 0 and page_sz > 0:
+            return round((pages * page_sz) / (1024**3), 1)
+    except (OSError, ValueError, AttributeError):
+        pass
+    return 0.0
+
+
+def _parse_driver_major(driver_version: str | None) -> int | None:
+    if not driver_version:
+        return None
+    m = re.match(r"^\s*(\d+)", str(driver_version))
+    return int(m.group(1)) if m else None
+
+
+def _detect_non_nvidia_gpus() -> list[dict[str, Any]]:
+    """Detect AMD / Intel / other Vulkan-capable GPUs via Windows WMI (`Win32_VideoController`)."""
+    if platform.system() != "Windows":
+        return []
+    pwsh = shutil.which("pwsh")
+    if not pwsh:
+        return []
+    try:
+        res = subprocess.run(
+            [
+                pwsh,
+                "-NoProfile",
+                "-Command",
+                "Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM,DriverVersion | ConvertTo-Json -Compress",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=3,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return []
+        parsed = json.loads(res.stdout.strip())
+        items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+
+    out: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("Name") or "").strip()
+        if not name:
+            continue
+        low = name.lower()
+        if any(tok in low for tok in _VIRTUAL_GPU_TOKENS):
+            continue
+        if "nvidia" in low:
+            vendor = "nvidia"
+        elif "amd" in low or "radeon" in low:
+            vendor = "amd"
+        elif "intel" in low or "arc" in low or "iris" in low or "uhd" in low:
+            vendor = "intel"
+        else:
+            vendor = "other"
+        raw_ram = item.get("AdapterRAM")
+        ram_bytes = int(raw_ram) if isinstance(raw_ram, (int, float)) and raw_ram > 0 else 0
+        vram_gb = round(ram_bytes / (1024**3), 1) if ram_bytes > 0 else 0.0
+        # WMI AdapterRAM is a 32-bit unsigned int capped at ~4.0 GiB on Windows
+        vram_capped = ram_bytes >= 0xFFFF0000
+        out.append(
+            {
+                "detected": True,
+                "vendor": vendor,
+                "name": name,
+                "vram_gb": vram_gb,
+                "free_vram_gb": 0.0,
+                "driver_version": str(item.get("DriverVersion") or "").strip() or None,
+                "vram_capped_4gb": vram_capped,
+                "vulkan_capable": vendor in ("nvidia", "amd", "intel"),
+            }
+        )
+    return out
+
+
+def compute_recommended_sdcpp_vram_gb(gpu: dict[str, Any] | None, override: str = "auto") -> float:
+    """Compute a safe `--max-vram` budget in GiB for `sd-cli.exe` across NVIDIA / AMD / Intel GPUs."""
+    raw = str(override or "auto").strip()
+    if raw in VALID_SDCPP_VRAM_OPTIONS and raw != "auto":
+        return float(raw)
+    if not gpu or not gpu.get("detected"):
+        return 3.5
+    vendor = str(gpu.get("vendor") or "nvidia").lower()
+    vram = float(gpu.get("vram_gb") or 0.0)
+    free_vram = float(gpu.get("free_vram_gb") or 0.0)
+    if vendor == "nvidia":
+        if vram >= 7.5:
+            cap = 5.5
+            return max(3.5, min(cap, round(free_vram - 0.3, 1))) if free_vram > 0 else cap
+        if vram >= 5.5:
+            cap = 4.5
+            return max(3.5, min(cap, round(free_vram - 0.3, 1))) if free_vram > 0 else cap
+        if vram >= 3.5:
+            return 3.5
+        return 3.5
+    if vendor in ("amd", "intel"):
+        return 4.0
+    return 3.5
+
+
+def resolve_effective_local_engine(
+    local_backend_mode: str,
+    qil_eligible: bool,
+    qil_found: bool,
+    qil_ready: bool,
+    sdcpp_eligible: bool,
+    sdcpp_found: bool,
+    sdcpp_ready: bool,
+) -> tuple[str, str]:
+    """Return `(effective_local_engine, preferred_install_engine)` from `auto|qil|sdcpp`."""
+    mode = str(local_backend_mode or "auto").strip()
+    if mode == "qil":
+        return "qil", "qil"
+    if mode == "sdcpp":
+        return "sdcpp", "sdcpp"
+    if qil_ready:
+        return "qil", "qil"
+    if sdcpp_ready:
+        return "sdcpp", "sdcpp"
+    if qil_eligible and qil_found:
+        return "qil", "qil"
+    if sdcpp_eligible and sdcpp_found:
+        return "sdcpp", "sdcpp"
+    if qil_eligible:
+        return "qil", "qil"
+    if sdcpp_eligible:
+        return "sdcpp", "sdcpp"
+    return "none", "none"
+
+
 def _detect_gpu() -> dict[str, Any]:
     smi = shutil.which("nvidia-smi")
     if not smi and platform.system() == "Windows":
@@ -350,7 +796,7 @@ def _detect_gpu() -> dict[str, Any]:
                 smi = str(cand)
                 break
     if not smi:
-        return {"detected": False, "name": None, "vram_gb": 0.0, "free_vram_gb": 0.0}
+        return {"detected": False, "name": None, "vram_gb": 0.0, "free_vram_gb": 0.0, "driver_version": None, "vendor": None}
 
     try:
         env = dict(os.environ)
@@ -362,7 +808,7 @@ def _detect_gpu() -> dict[str, Any]:
         res = subprocess.run(
             [
                 smi,
-                "--query-gpu=name,memory.total,memory.free",
+                "--query-gpu=name,memory.total,memory.free,driver_version",
                 "--format=csv,noheader,nounits",
             ],
             capture_output=True,
@@ -375,28 +821,41 @@ def _detect_gpu() -> dict[str, Any]:
             **kwargs,
         )
         if res.returncode != 0 or not res.stdout.strip():
-            return {"detected": False, "name": None, "vram_gb": 0.0, "free_vram_gb": 0.0}
+            return {"detected": False, "name": None, "vram_gb": 0.0, "free_vram_gb": 0.0, "driver_version": None, "vendor": None}
 
         gpus: list[dict[str, Any]] = []
         for row in csv.reader(res.stdout.strip().splitlines()):
             if len(row) < 2:
                 continue
-            free_mb = _parse_float_safe(row[-1]) if len(row) >= 3 else 0.0
-            total_mb = _parse_float_safe(row[-2]) if len(row) >= 3 else _parse_float_safe(row[-1])
-            name = ",".join(row[:-2] if len(row) >= 3 else row[:-1]).strip() or "NVIDIA GPU"
+            driver_ver: str | None = None
+            if len(row) >= 4:
+                driver_ver = row[-1].strip() or None
+                free_mb = _parse_float_safe(row[-2])
+                total_mb = _parse_float_safe(row[-3])
+                name = ",".join(row[:-3]).strip() or "NVIDIA GPU"
+            elif len(row) == 3:
+                free_mb = _parse_float_safe(row[-1])
+                total_mb = _parse_float_safe(row[-2])
+                name = row[0].strip() or "NVIDIA GPU"
+            else:
+                free_mb = 0.0
+                total_mb = _parse_float_safe(row[-1])
+                name = row[0].strip() or "NVIDIA GPU"
             gpus.append(
                 {
                     "detected": True,
+                    "vendor": "nvidia",
                     "name": name,
                     "vram_gb": round(total_mb / 1024.0, 1),
                     "free_vram_gb": round(free_mb / 1024.0, 1),
+                    "driver_version": driver_ver,
                 }
             )
         if not gpus:
-            return {"detected": False, "name": None, "vram_gb": 0.0, "free_vram_gb": 0.0}
+            return {"detected": False, "name": None, "vram_gb": 0.0, "free_vram_gb": 0.0, "driver_version": None, "vendor": None}
         return max(gpus, key=lambda g: (g["vram_gb"], g["free_vram_gb"]))
     except (OSError, ValueError, subprocess.TimeoutExpired):
-        return {"detected": False, "name": None, "vram_gb": 0.0, "free_vram_gb": 0.0}
+        return {"detected": False, "name": None, "vram_gb": 0.0, "free_vram_gb": 0.0, "driver_version": None, "vendor": None}
 
 
 def _detect_disk_recommendation(repo_root: Path) -> dict[str, Any]:
@@ -646,8 +1105,43 @@ def _measure_models_downloaded_gb(models_dir: Path) -> float:
     return round(total / (1024**3), 2)
 
 
+def _extract_sdcpp_zip_safe(zip_path: Path, dst_dir: Path) -> Path:
+    """Safely extract `sd-cli.exe` archive into `dst_dir` with Zip Slip protection."""
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst_resolved = dst_dir.resolve()
+    exe_found: Path | None = None
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for info in zf.infolist():
+            if info.is_dir():
+                continue
+            member_name = info.filename.replace("\\", "/")
+            if not member_name or member_name.startswith("/") or ".." in member_name.split("/"):
+                raise ValueError(f"压缩包包含不安全路径：{info.filename}")
+            # Flatten leading single folder if archive wraps files inside a subfolder
+            flat_name = Path(member_name).name
+            if not flat_name:
+                continue
+            target = (dst_resolved / flat_name).resolve()
+            if not target.is_relative_to(dst_resolved):
+                raise ValueError(f"压缩包路径越界：{info.filename}")
+            with zf.open(info, "r") as src_fh, open(target, "wb") as out_fh:
+                shutil.copyfileobj(src_fh, out_fh)
+            if flat_name.lower() in ALLOWED_SDCPP_NAMES:
+                if platform.system() != "Windows":
+                    target.chmod(target.stat().st_mode | 0o755)
+                exe_found = target
+    if exe_found is None or not exe_found.is_file():
+        raise RuntimeError("解压后的压缩包中未找到 sd-cli.exe 程序文件")
+    return exe_found
+
+
+def _build_sdcpp_model_url(spec: dict[str, Any], source: str) -> str:
+    base = HF_MIRROR_BASE if source == "mirror" else HF_OFFICIAL_BASE
+    return f"{base.rstrip('/')}/{SDCPP_MODEL_REPO}/resolve/main/{spec['rel']}"
+
+
 class LocalSetupRunner:
-    """Background resumable `qil.exe setup` manager with live step percentage, disk tracking & cancel."""
+    """Background resumable local engine installer supporting both `qil.exe setup` and pure-Python `sd-cli` downloads."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -656,6 +1150,7 @@ class LocalSetupRunner:
         self._active_proc: subprocess.Popen[bytes] | None = None
         self._state: dict[str, Any] = {
             "running": False,
+            "engine": "qil",
             "status": "idle",  # idle | running | completed | failed | cancelled
             "stageText": "",
             "lastLine": "",
@@ -665,6 +1160,7 @@ class LocalSetupRunner:
             "downloadedGb": 0.0,
             "runtimeDir": "",
             "modelsDir": "",
+            "sdcppPath": "",
             "source": "mirror",
             "speed": "turbo",
             "error": None,
@@ -742,6 +1238,7 @@ class LocalSetupRunner:
             self._cancel.clear()
             self._state = {
                 "running": True,
+                "engine": "qil",
                 "status": "running",
                 "stageText": "正在启动一键安装（自动配置运行环境与模型权重，支持断点续传）…",
                 "lastLine": "",
@@ -751,6 +1248,7 @@ class LocalSetupRunner:
                 "downloadedGb": _measure_models_downloaded_gb(Path(clean_models)),
                 "runtimeDir": clean_runtime,
                 "modelsDir": clean_models,
+                "sdcppPath": "",
                 "source": source,
                 "speed": speed,
                 "error": None,
@@ -972,6 +1470,266 @@ class LocalSetupRunner:
             with self._lock:
                 self._active_proc = None
 
+    def start_sdcpp(
+        self,
+        install_dir: str,
+        models_dir: str | None = None,
+        sdcpp_dir: str | None = None,
+        source: str = "mirror",
+        speed: str = "turbo",
+        existing_sdcpp: Path | None = None,
+        existing_models: dict[str, Any] | None = None,
+        zip_url_override: str | None = None,
+        zip_expected_bytes: int | None = None,
+        model_url_builder: Any | None = None,
+    ) -> dict[str, Any]:
+        """Start pure-Python resumable installation of `sd-cli.exe` + shared Qwen-Image-2.1 safetensors weights."""
+        if source not in ("mirror", "official"):
+            raise ValueError("下载源仅支持 mirror（国内镜像）或 official（官方源）")
+        if speed not in ("turbo", "base"):
+            speed = "turbo"
+        clean_base = normalize_qil_path_input(install_dir)
+        if not _is_safe_models_dir(clean_base):
+            raise ValueError("安装目录必须是本机固定硬盘上的绝对路径（不支持网络共享路径）")
+        base_path = Path(clean_base)
+        clean_models = normalize_qil_path_input(models_dir) if models_dir else str(base_path / "models")
+        if not _is_safe_models_dir(clean_models):
+            raise ValueError("模型保存目录必须是本机固定硬盘上的绝对路径（不支持网络共享路径）")
+        clean_sdcpp_dir = normalize_qil_path_input(sdcpp_dir) if sdcpp_dir else str(base_path / "sdcpp")
+        if not _is_safe_models_dir(clean_sdcpp_dir):
+            raise ValueError("引擎保存目录必须是本机固定硬盘上的绝对路径（不支持网络共享路径）")
+        if existing_sdcpp is None and platform.system() != "Windows" and not zip_url_override:
+            raise ValueError("当前一键下载低显存引擎仅内置 Windows Vulkan 版本；macOS/Linux 请先手动安装 sd-cli 后指定路径")
+
+        dit_key = "dit_turbo" if speed == "turbo" else "dit_base"
+        model_keys = [dit_key, "llm", "vae"]
+        existing_map = existing_models or {}
+        tasks: list[tuple[str, str, Path, int]] = []  # (kind, label, dest_path, expected_bytes)
+        if existing_sdcpp is None:
+            tasks.append(("zip", "低显存兼容引擎 (sd-cli.exe, 33 MB)", Path(clean_sdcpp_dir) / "sd-cli-win-vulkan.zip", zip_expected_bytes if zip_expected_bytes is not None else SDCPP_WIN_VULKAN_ZIP_BYTES))
+
+        for mk in model_keys:
+            spec = SDCPP_MODEL_FILES[mk]
+            already_path = str(existing_map.get(f"{mk}_path") or "").strip()
+            dest = Path(clean_models) / str(spec["rel"])
+            if already_path and Path(already_path).is_file() and Path(already_path).stat().st_size > 0:
+                continue
+            if dest.is_file() and dest.stat().st_size > 0:
+                continue
+            tasks.append((mk, str(spec["label"]), dest, int(spec["expected_bytes"])))
+
+        total_steps = max(1, len(tasks))
+        with self._lock:
+            if self._state["running"]:
+                raise ValueError("已有本地模型安装任务正在运行，请等待完成或先取消")
+            self._cancel.clear()
+            self._state = {
+                "running": True,
+                "engine": "sdcpp",
+                "status": "running",
+                "stageText": "正在准备下载低显存兼容引擎与模型权重（支持断点续传）…",
+                "lastLine": "",
+                "progressPct": 2,
+                "stepsDone": 0,
+                "stepsTotal": total_steps,
+                "downloadedGb": _measure_models_downloaded_gb(Path(clean_models)),
+                "runtimeDir": clean_sdcpp_dir,
+                "modelsDir": clean_models,
+                "sdcppPath": str(existing_sdcpp) if existing_sdcpp else "",
+                "source": source,
+                "speed": speed,
+                "error": None,
+                "startedAt": time.time(),
+                "finishedAt": 0.0,
+            }
+
+        th = threading.Thread(
+            target=self._run_sdcpp,
+            args=(
+                tasks,
+                Path(clean_models),
+                Path(clean_sdcpp_dir),
+                source,
+                existing_sdcpp,
+                zip_url_override,
+                model_url_builder,
+            ),
+            name="naiwa-sdcpp-setup",
+            daemon=True,
+        )
+        with self._lock:
+            self._thread = th
+        th.start()
+        return self.get_status()
+
+    def _download_file_resumable(
+        self,
+        url: str,
+        dest_path: Path,
+        expected_bytes: int,
+        label: str,
+        base_pct: float,
+        span_pct: float,
+        models_dir: Path,
+    ) -> None:
+        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        part_path = dest_path.with_suffix(dest_path.suffix + ".part")
+        max_attempts = 6
+        last_err: Exception | None = None
+
+        for attempt in range(max_attempts):
+            if self._cancel.is_set():
+                raise InterruptedError("已取消下载")
+            existing_size = part_path.stat().st_size if part_path.is_file() else 0
+            headers = {"User-Agent": "NaiwaStudio/2.0"}
+            if existing_size > 0:
+                headers["Range"] = f"bytes={existing_size}-"
+
+            try:
+                with requests.get(url, headers=headers, stream=True, timeout=(15, 60), allow_redirects=True) as resp:
+                    if resp.status_code == 416 and existing_size > 0:
+                        if expected_bytes > 0 and existing_size != expected_bytes:
+                            part_path.unlink(missing_ok=True)
+                            existing_size = 0
+                            continue
+                        os.replace(part_path, dest_path)
+                        return
+
+                    if resp.status_code == 206:
+                        mode = "ab"
+                        received = existing_size
+                        content_len = int(resp.headers.get("Content-Length") or "0")
+                        total_bytes = existing_size + content_len if content_len > 0 else expected_bytes
+                    elif resp.status_code == 200:
+                        mode = "wb"
+                        received = 0
+                        content_len = int(resp.headers.get("Content-Length") or "0")
+                        total_bytes = content_len if content_len > 0 else expected_bytes
+                    else:
+                        raise RuntimeError(f"下载服务返回 HTTP {resp.status_code}")
+
+                    if self._cancel.is_set():
+                        raise InterruptedError("已取消下载")
+
+                    last_tick = 0.0
+                    with open(part_path, mode) as fh:
+                        for chunk in resp.iter_content(chunk_size=262_144):
+                            if self._cancel.is_set():
+                                raise InterruptedError("已取消下载")
+                            if not chunk:
+                                continue
+                            fh.write(chunk)
+                            received += len(chunk)
+                            now_t = time.time()
+                            if now_t - last_tick >= 0.25:
+                                last_tick = now_t
+                                frac = min(1.0, received / total_bytes) if total_bytes > 0 else 0.0
+                                pct = min(98, int(base_pct + span_pct * frac))
+                                got_mb = received / (1024 * 1024)
+                                tot_txt = f" / {total_bytes / (1024 * 1024):.0f} MB" if total_bytes > 0 else ""
+                                with self._lock:
+                                    self._state["progressPct"] = max(self._state["progressPct"], pct)
+                                    self._state["downloadedGb"] = _measure_models_downloaded_gb(models_dir)
+                                    self._state["stageText"] = f"正在下载 {label}（{got_mb:.1f} MB{tot_txt}）…"
+                                    self._state["lastLine"] = f"download {dest_path.name} {got_mb:.1f}MB"
+
+                actual_size = part_path.stat().st_size if part_path.is_file() else 0
+                if expected_bytes > 0 and actual_size != expected_bytes:
+                    raise RuntimeError(f"文件大小校验不一致（已收 {actual_size} 字节，期望 {expected_bytes} 字节）")
+                if total_bytes > 0 and actual_size < total_bytes:
+                    raise RuntimeError(f"下载未完成（已收 {actual_size} 字节，期望 {total_bytes} 字节）")
+                os.replace(part_path, dest_path)
+                return
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                last_err = exc
+                if attempt + 1 >= max_attempts:
+                    break
+                with self._lock:
+                    self._state["stageText"] = f"网络波动，正在断点续传重试 {label}（第 {attempt + 2}/{max_attempts} 次）…"
+                if self._cancel.wait(timeout=min(4.0, 0.5 * (2**attempt))):
+                    raise InterruptedError("已取消下载")
+
+        raise RuntimeError(f"下载 {label} 失败：{last_err}")
+
+    def _run_sdcpp(
+        self,
+        tasks: list[tuple[str, str, Path, int]],
+        models_path: Path,
+        sdcpp_dir: Path,
+        source: str,
+        existing_sdcpp: Path | None,
+        zip_url_override: str | None,
+        model_url_builder: Any | None,
+    ) -> None:
+        final_sdcpp_exe = existing_sdcpp
+        try:
+            models_path.mkdir(parents=True, exist_ok=True)
+            sdcpp_dir.mkdir(parents=True, exist_ok=True)
+
+            total_bytes_all = sum(max(1, exp) for _, _, _, exp in tasks) or 1
+            done_bytes_before = 0
+            total_steps = max(1, len(tasks))
+
+            for idx, (kind, label, dest_path, expected_bytes) in enumerate(tasks):
+                if self._cancel.is_set():
+                    raise InterruptedError("已取消安装")
+                base_pct = 2.0 + 96.0 * (done_bytes_before / total_bytes_all)
+                span_pct = 96.0 * (max(1, expected_bytes) / total_bytes_all)
+                if kind == "zip":
+                    url = zip_url_override or SDCPP_WIN_VULKAN_ZIP_URL
+                    self._download_file_resumable(url, dest_path, expected_bytes, label, base_pct, span_pct, models_path)
+                    with self._lock:
+                        self._state["stageText"] = "正在解压低显存兼容引擎 (sd-cli.exe)…"
+                    try:
+                        final_sdcpp_exe = _extract_sdcpp_zip_safe(dest_path, sdcpp_dir)
+                    finally:
+                        dest_path.unlink(missing_ok=True)
+                else:
+                    spec = SDCPP_MODEL_FILES[kind]
+                    url = model_url_builder(spec, source) if callable(model_url_builder) else _build_sdcpp_model_url(spec, source)
+                    self._download_file_resumable(url, dest_path, expected_bytes, label, base_pct, span_pct, models_path)
+
+                done_bytes_before += max(1, expected_bytes)
+                with self._lock:
+                    self._state["stepsDone"] = idx + 1
+                    self._state["stepsTotal"] = total_steps
+                    self._state["progressPct"] = max(self._state["progressPct"], min(99, int(2.0 + 96.0 * (done_bytes_before / total_bytes_all))))
+                    self._state["downloadedGb"] = _measure_models_downloaded_gb(models_path)
+                    if final_sdcpp_exe is not None:
+                        self._state["sdcppPath"] = str(final_sdcpp_exe)
+
+            with self._lock:
+                self._state.update(
+                    running=False,
+                    status="completed",
+                    progressPct=100,
+                    stepsDone=total_steps,
+                    stepsTotal=total_steps,
+                    downloadedGb=_measure_models_downloaded_gb(models_path),
+                    sdcppPath=str(final_sdcpp_exe) if final_sdcpp_exe else "",
+                    stageText="低显存兼容引擎与模型权重安装完成！",
+                    finishedAt=time.time(),
+                )
+        except InterruptedError:
+            with self._lock:
+                self._state.update(
+                    running=False,
+                    status="cancelled",
+                    stageText="已取消模型安装（下次点击会自动断点续传）",
+                    finishedAt=time.time(),
+                )
+        except Exception as exc:
+            with self._lock:
+                self._state.update(
+                    running=False,
+                    status="failed",
+                    stageText="低显存引擎或模型安装中断（支持断点续传，检查网络后可重试）",
+                    error=str(exc)[:260],
+                    finishedAt=time.time(),
+                )
+
 
 def inspect_environment(
     repo_root: Path,
@@ -980,13 +1738,59 @@ def inspect_environment(
     app_dir: Path | None = None,
 ) -> dict[str, Any]:
     cfg = settings or {}
+    local_backend_mode = str(cfg.get("local_backend_mode") or "auto").strip()
+    if local_backend_mode not in VALID_LOCAL_BACKEND_MODES:
+        local_backend_mode = "auto"
+    vram_override = str(cfg.get("local_sdcpp_vram_gb") or "auto").strip()
+    if vram_override not in VALID_SDCPP_VRAM_OPTIONS:
+        vram_override = "auto"
+
     gpu = _detect_gpu()
+    system_ram_gb = _detect_system_ram_gb()
+    primary_gpu: dict[str, Any]
+    if gpu.get("detected"):
+        primary_gpu = {
+            **gpu,
+            "vendor": gpu.get("vendor") or "nvidia",
+            "driver_version": gpu.get("driver_version"),
+            "vulkan_capable": True,
+        }
+    else:
+        other_gpus = _detect_non_nvidia_gpus()
+        if other_gpus:
+            preferred = max(other_gpus, key=lambda g: (1 if g.get("vulkan_capable") else 0, g.get("vram_gb") or 0.0))
+            primary_gpu = preferred
+        else:
+            primary_gpu = {
+                "detected": False,
+                "vendor": None,
+                "name": None,
+                "vram_gb": 0.0,
+                "free_vram_gb": 0.0,
+                "driver_version": None,
+                "vulkan_capable": False,
+            }
+
     disk = _detect_disk_recommendation(repo_root)
     qil_path = find_qil_executable(cfg.get("local_qil_path"), app_dir=app_dir)
     qil_found = qil_path is not None
 
     qil_doctor: dict[str, Any] | None = inspect_qil_doctor(qil_path) if qil_path is not None else None
-    models_ready = bool(qil_doctor and qil_doctor.get("ready"))
+    qil_models_ready = bool(qil_doctor and qil_doctor.get("ready"))
+    doctor_driver_ok = bool(qil_doctor.get("driver_ok", True)) if qil_doctor else True
+    nv_driver_major = _parse_driver_major(gpu.get("driver_version"))
+    nvidia_driver_ok = doctor_driver_ok and (nv_driver_major is None or nv_driver_major >= 580)
+
+    sdcpp_path = find_sdcpp_executable(cfg.get("local_sdcpp_path"), app_dir=app_dir)
+    sdcpp_found = sdcpp_path is not None
+
+    qil_models_dir = str(qil_doctor.get("models_dir") or "").strip() if qil_doctor else ""
+    sdcpp_search_dirs = collect_sdcpp_model_search_dirs(
+        custom_models_dir=str(cfg.get("local_sdcpp_models_dir") or "").strip() or None,
+        qil_models_dir=qil_models_dir or None,
+    )
+    sdcpp_models = inspect_sdcpp_models(sdcpp_search_dirs)
+    sdcpp_models_ready = bool(sdcpp_models.get("ready"))
 
     model_dirs_found: list[str] = []
     seen_dirs: set[str] = set()
@@ -1004,13 +1808,16 @@ def inspect_environment(
         except OSError:
             pass
 
-    if qil_doctor and qil_doctor.get("models_dir"):
-        _add_model_dir(str(qil_doctor["models_dir"]))
+    if qil_models_dir:
+        _add_model_dir(qil_models_dir)
+    if sdcpp_models.get("models_dir"):
+        _add_model_dir(str(sdcpp_models["models_dir"]))
     for d in KNOWN_MODEL_DIRS:
         _add_model_dir(d)
     local_app = os.environ.get("LOCALAPPDATA", "")
     if local_app:
         _add_model_dir(str(Path(local_app) / "qwen-image-local"))
+        _add_model_dir(str(Path(local_app) / "NaiwaStudio" / "models"))
 
     local_endpoint = (
         str(cfg.get("local_endpoint") or "").strip()
@@ -1019,28 +1826,86 @@ def inspect_environment(
     )
     comfy_online = _probe_comfyui(local_endpoint) if local_endpoint else False
 
-    # Genuine readiness: qil.exe MUST exist AND `qil doctor` confirms runtime + weights are installed!
-    local_ready = qil_found and models_ready
-    can_run_local = bool(gpu["detected"] and gpu["vram_gb"] >= 7.5)
+    qil_eligible = bool(gpu["detected"] and gpu["vram_gb"] >= 7.5 and nvidia_driver_ok)
+    qil_ready = bool(qil_found and qil_models_ready and nvidia_driver_ok)
+    sdcpp_eligible = bool(primary_gpu.get("vulkan_capable"))
+    sdcpp_ready = bool(sdcpp_found and sdcpp_models_ready)
+    sdcpp_low_ram_warning = bool(sdcpp_eligible and 0.0 < system_ram_gb < 14.0)
+    sdcpp_recommended_vram_gb = compute_recommended_sdcpp_vram_gb(primary_gpu, vram_override)
+
+    effective_local_engine, preferred_install_engine = resolve_effective_local_engine(
+        local_backend_mode=local_backend_mode,
+        qil_eligible=qil_eligible,
+        qil_found=qil_found,
+        qil_ready=qil_ready,
+        sdcpp_eligible=sdcpp_eligible,
+        sdcpp_found=sdcpp_found,
+        sdcpp_ready=sdcpp_ready,
+    )
+
+    if effective_local_engine == "sdcpp":
+        local_ready = sdcpp_ready
+        models_ready = sdcpp_models_ready
+    elif effective_local_engine == "qil":
+        local_ready = qil_ready
+        models_ready = qil_models_ready
+    else:
+        local_ready = False
+        models_ready = False
+
+    can_run_local = bool(qil_eligible or sdcpp_eligible)
     cloud_configured = bool(
         str(cfg.get("cloud_api_key") or "").strip()
         and str(cfg.get("cloud_api_base") or "").strip()
     )
 
+    ram_note = f" · 内存 {system_ram_gb} GB" if system_ram_gb > 0 else ""
+    if primary_gpu.get("detected"):
+        vram_part = (
+            f"{primary_gpu['vram_gb']} GB 显存"
+            if primary_gpu.get("vram_gb") and not primary_gpu.get("vram_capped_4gb")
+            else "Vulkan 兼容显卡"
+        )
+        gpu_summary = f"{primary_gpu['name']} · {vram_part}{ram_note}"
+    else:
+        gpu_summary = f"未检测到可用独立或集成显卡{ram_note}"
+
     # recommended_channel MUST always be an immediately usable channel (never strand a new user!)
     if local_ready:
         recommended_channel = "local_qwen"
-        chk_note = (
-            f"（{qil_doctor['installed_count']}/{qil_doctor['total_count']} 项组件就绪）"
-            if qil_doctor and qil_doctor.get("total_count")
-            else ""
-        )
-        local_status_text = (
-            f"本地千问引擎已就绪：{gpu['name']} · {gpu['vram_gb']} GB（可用 {gpu['free_vram_gb']} GB）{chk_note}"
-            if gpu["detected"]
-            else f"本地千问引擎已就绪{chk_note}"
-        )
-    elif qil_found and not models_ready:
+        if effective_local_engine == "sdcpp":
+            local_status_text = (
+                f"低显存兼容引擎已就绪（sd.cpp · 上限 {sdcpp_recommended_vram_gb} GB）：{gpu_summary}"
+                f"（{sdcpp_models['installed_count']}/3 项权重就绪）"
+            )
+        else:
+            chk_note = (
+                f"（{qil_doctor['installed_count']}/{qil_doctor['total_count']} 项组件就绪）"
+                if qil_doctor and qil_doctor.get("total_count")
+                else ""
+            )
+            local_status_text = (
+                f"本地千问引擎已就绪：{gpu['name']} · {gpu['vram_gb']} GB（可用 {gpu['free_vram_gb']} GB）{chk_note}"
+                if gpu["detected"]
+                else f"本地千问引擎已就绪{chk_note}"
+            )
+    elif preferred_install_engine == "sdcpp":
+        recommended_channel = "cloud_ref" if cloud_configured else "demo"
+        missing_n = len(sdcpp_models.get("missing_items") or [])
+        low_ram_tip = "（提示：本机内存低于 16 GB，出图可能偏慢）" if sdcpp_low_ram_warning else ""
+        if not sdcpp_found:
+            local_status_text = (
+                f"检测到 {gpu_summary}，可使用低显存兼容引擎（sd.cpp）本地运行；"
+                f"尚未安装引擎程序，可点击下方「一键安装」{low_ram_tip}"
+            )
+        elif not sdcpp_models_ready:
+            local_status_text = (
+                f"已找到低显存兼容引擎 (sd-cli.exe)，尚缺 {missing_n} 项模型权重，"
+                f"可点击下方「一键安装」补齐{low_ram_tip}"
+            )
+        else:
+            local_status_text = f"低显存兼容引擎待检查：{gpu_summary}"
+    elif qil_found and not qil_models_ready:
         recommended_channel = "cloud_ref" if cloud_configured else "demo"
         missing_n = len((qil_doctor or {}).get("missing_items") or [])
         local_status_text = (
@@ -1048,32 +1913,34 @@ def inspect_environment(
             if missing_n > 0
             else "已找到 qil.exe，但体检未显示就绪，请点击「一键安装模型」或检查运行环境"
         )
-    elif can_run_local:
+    elif qil_eligible:
         recommended_channel = "cloud_ref" if cloud_configured else "demo"
         local_status_text = (
             f"检测到 {gpu['name']}（{gpu['vram_gb']} GB 显存），硬件满足本地运行条件；"
-            "尚未定位到 qil.exe，可填写路径、浏览选择，或先用演示模式 / 云端接口"
+            "尚未定位到 qil.exe，可填写路径、浏览选择，或切换至「低显存兼容 (sd.cpp)」"
         )
     elif cloud_configured:
         recommended_channel = "cloud_ref"
-        local_status_text = "未检测到 8 GB 以上 NVIDIA 独立显卡，推荐直接使用已配置的云端接口"
+        local_status_text = "未检测到兼容本地生图显卡，推荐直接使用已配置的云端接口"
     else:
         recommended_channel = "demo"
-        local_status_text = "未检测到 8 GB 以上 NVIDIA 独立显卡，建议先用演示模式体验，或填写云端接口密钥"
+        local_status_text = "未检测到兼容本地生图显卡，建议先用演示模式体验，或填写云端接口密钥"
 
     base_app_dir = (app_dir or get_app_dir()).resolve()
     qil_bundled = bool(qil_path is not None and qil_path.is_relative_to(base_app_dir))
+    sdcpp_bundled = bool(sdcpp_path is not None and sdcpp_path.is_relative_to(base_app_dir))
 
     rec_base_dir = (
         f"{disk['recommended_drive']}qwen-image-local"
         if platform.system() == "Windows"
         else str(Path.home() / "qwen-image-local")
     )
-    rec_models_dir = (
-        str(qil_doctor["models_dir"])
-        if qil_doctor and qil_doctor.get("models_dir") and Path(str(qil_doctor["models_dir"])).is_dir()
-        else str(Path(rec_base_dir) / "models")
-    )
+    if effective_local_engine == "sdcpp" and sdcpp_models.get("models_dir"):
+        rec_models_dir = str(sdcpp_models["models_dir"])
+    elif qil_models_dir and Path(qil_models_dir).is_dir():
+        rec_models_dir = qil_models_dir
+    else:
+        rec_models_dir = str(Path(rec_base_dir) / "models")
     rec_runtime_dir = (
         str(qil_doctor["runtime_dir"])
         if qil_doctor and qil_doctor.get("runtime_dir") and Path(str(qil_doctor["runtime_dir"])).is_dir()
@@ -1084,10 +1951,26 @@ def inspect_environment(
     return {
         "os": f"{platform.system()} {platform.release()}",
         "gpu": gpu,
+        "primary_gpu": primary_gpu,
+        "system_ram_gb": system_ram_gb,
         "disk": disk,
         "can_run_local": can_run_local,
+        "local_backend_mode": local_backend_mode,
+        "effective_local_engine": effective_local_engine,
+        "preferred_install_engine": preferred_install_engine,
         "qil_found": qil_found,
         "qil_bundled": qil_bundled,
+        "qil_eligible": qil_eligible,
+        "qil_ready": qil_ready,
+        "sdcpp_found": sdcpp_found,
+        "sdcpp_bundled": sdcpp_bundled,
+        "sdcpp_path": str(sdcpp_path) if sdcpp_path else None,
+        "sdcpp_models": sdcpp_models,
+        "sdcpp_models_ready": sdcpp_models_ready,
+        "sdcpp_eligible": sdcpp_eligible,
+        "sdcpp_ready": sdcpp_ready,
+        "sdcpp_recommended_vram_gb": sdcpp_recommended_vram_gb,
+        "sdcpp_low_ram_warning": sdcpp_low_ram_warning,
         "models_ready": models_ready,
         "local_ready": local_ready,
         "qil_path": str(qil_path) if qil_path else None,

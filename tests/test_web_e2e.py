@@ -232,6 +232,23 @@ class TestWebE2E(unittest.TestCase):
             page.wait_for_timeout(180)
             page.locator(".settings-nav [data-settings-tab='engine']").click()
             page.wait_for_timeout(120)
+            # Test local engine mode switcher (auto / qil / sdcpp) persists cleanly without hiding #test-engine-btn
+            page.locator("#setting-local-engine-seg [data-local-engine='sdcpp']").click()
+            page.wait_for_function(
+                "() => !document.querySelector('#sdcpp-settings-group').hidden && document.querySelector('#local-qil-path-row').hidden",
+                timeout=5000,
+            )
+            self.assertFalse(page.locator("#test-engine-btn").is_hidden())
+            page.locator("#setting-local-engine-seg [data-local-engine='qil']").click()
+            page.wait_for_function(
+                "() => document.querySelector('#sdcpp-settings-group').hidden && !document.querySelector('#local-qil-path-row').hidden",
+                timeout=5000,
+            )
+            page.locator("#setting-local-engine-seg [data-local-engine='auto']").click()
+            page.wait_for_function(
+                "() => !document.querySelector('#sdcpp-settings-group').hidden && !document.querySelector('#local-qil-path-row').hidden",
+                timeout=5000,
+            )
             # Test local engine detection button runs cleanly without errors
             with page.expect_response("**/api/setup/test-engine", timeout=10000):
                 page.locator("#test-engine-btn").click()

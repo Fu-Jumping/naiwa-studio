@@ -956,7 +956,21 @@
                     <span id="setting-gpu-status-text">正在检测本机显卡与模型状态…</span>
                     <span id="setting-qil-checklist" class="settings-diag-note" hidden></span>
                   </div>
-                  <span class="status-pill ok" id="setting-local-badge">检测中</span>
+                  <div class="settings-row-actions">
+                    <span class="status-pill ok" id="setting-local-badge">检测中</span>
+                    <button type="button" class="pill-btn" id="test-engine-btn">检测本地引擎</button>
+                  </div>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-row-text">
+                    <strong>运行引擎</strong>
+                    <span>自动推荐按显卡与显存选择；低显存兼容支持 4–6 GB 旧 N 卡、AMD 与 Intel 显卡</span>
+                  </div>
+                  <div class="mini-seg" id="setting-local-engine-seg">
+                    <button type="button" class="mini-seg-btn active" data-local-engine="auto">自动推荐</button>
+                    <button type="button" class="mini-seg-btn" data-local-engine="qil">经典引擎</button>
+                    <button type="button" class="mini-seg-btn" data-local-engine="sdcpp">低显存兼容</button>
+                  </div>
                 </div>
                 <div class="settings-row">
                   <div class="settings-row-text">
@@ -968,12 +982,41 @@
                     <button type="button" class="mini-seg-btn active" data-speed="base">标准精绘</button>
                   </div>
                 </div>
-                <div class="settings-row settings-row-col">
-                  <label for="local-qil-path-input" class="wb-row-label">本地千问程序路径（支持直接粘贴带引号路径，留空自动检测）</label>
+                <div class="settings-row settings-row-col" id="local-qil-path-row">
+                  <label for="local-qil-path-input" class="wb-row-label">经典引擎程序路径（qil.exe，留空自动检测）</label>
                   <div class="input-with-action">
                     <input type="text" id="local-qil-path-input" class="popover-input" placeholder="例如：D:\qwen-image-local\qil.exe（留空自动查找）" />
                     <button type="button" class="pill-btn" id="browse-qil-btn" hidden>浏览…</button>
-                    <button type="button" class="pill-btn" id="test-engine-btn">检测本地引擎</button>
+                  </div>
+                </div>
+                <div class="settings-sub-group" id="sdcpp-settings-group" hidden>
+                  <div class="settings-row settings-row-col">
+                    <label for="local-sdcpp-path-input" class="wb-row-label">低显存兼容程序路径（sd-cli.exe，留空自动检测）</label>
+                    <div class="input-with-action">
+                      <input type="text" id="local-sdcpp-path-input" class="popover-input" placeholder="例如：D:\qwen-image-local\sdcpp\sd-cli.exe（留空自动查找）" />
+                      <button type="button" class="pill-btn" id="browse-sdcpp-btn" hidden>浏览…</button>
+                    </div>
+                  </div>
+                  <div class="settings-row settings-row-col">
+                    <label for="local-sdcpp-models-dir-input" class="wb-row-label">模型权重目录（与经典引擎共用，留空自动查找）</label>
+                    <div class="input-with-action">
+                      <input type="text" id="local-sdcpp-models-dir-input" class="popover-input" placeholder="例如：D:\qwen-image-local\models（留空自动复用）" />
+                      <button type="button" class="pill-btn" id="browse-sdcpp-models-btn" hidden>选择目录…</button>
+                    </div>
+                  </div>
+                  <div class="settings-row">
+                    <div class="settings-row-text">
+                      <strong>显存上限</strong>
+                      <span>限制显卡占用以防 4–6 GB 显存报错；其余部分自动由内存协同处理</span>
+                    </div>
+                    <select id="local-sdcpp-vram-select" class="native-select native-select-compact" aria-label="显存上限">
+                      <option value="auto">自动估算（推荐）</option>
+                      <option value="3.5">3.5 GB（4 GB 显存稳妥）</option>
+                      <option value="4">4 GB</option>
+                      <option value="5">5 GB（6 GB 显存推荐）</option>
+                      <option value="6">6 GB</option>
+                      <option value="8">8 GB</option>
+                    </select>
                   </div>
                 </div>
                 <div class="settings-row settings-row-col local-install-box" id="local-install-box" hidden>

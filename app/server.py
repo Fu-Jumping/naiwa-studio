@@ -23,18 +23,42 @@ from pathlib import Path
 from typing import Any, Callable
 
 from app import APP_VERSION
-from app.backends import CloudRefBackend, DemoBackend, LocalQwenBackend
+from app.backends import CloudRefBackend, DemoBackend, LocalQwenBackend, LocalSDCppBackend
 from app.presets_loader import PresetBundle, load_presets
 from app.prompt_compiler import CompileRequest, compile_generation_tasks, enhance_scene_prompt
 from app.setup_manager import (
+    VALID_LOCAL_BACKEND_MODES,
+    VALID_SDCPP_VRAM_OPTIONS,
     LocalSetupRunner,
+    describe_models_dir_error,
     describe_qil_path_error,
+    describe_sdcpp_path_error,
     find_qil_executable,
     inspect_environment,
     normalize_qil_path_input,
+    normalize_sdcpp_path_input,
     test_cloud_connection,
 )
 from app.storage import StudioStorage
+
+
+def _create_local_backend(
+    repo_root: Path,
+    data_dir: Path,
+    settings: dict[str, Any],
+    presets: PresetBundle,
+    tmp_dir: Path,
+) -> Any:
+    mode = str(settings.get("local_backend_mode") or "auto").strip()
+    if mode == "qil":
+        return LocalQwenBackend(settings, tmp_dir, presets=presets)
+    if mode == "sdcpp":
+        env_info = inspect_environment(repo_root, settings, data_dir=data_dir)
+        return LocalSDCppBackend(settings, tmp_dir, presets=presets, env_info=env_info)
+    env_info = inspect_environment(repo_root, settings, data_dir=data_dir)
+    if env_info.get("effective_local_engine") == "sdcpp":
+        return LocalSDCppBackend(settings, tmp_dir, presets=presets, env_info=env_info)
+    return LocalQwenBackend(settings, tmp_dir, presets=presets)
 
 VALID_CHANNELS = {"local_qwen", "cloud_ref", "demo"}
 VALID_STYLE_MODES = {"world", "custom", "ref"}
@@ -105,9 +129,16 @@ def _scrub_obj_secrets(obj: Any, secret: str) -> Any:
 class JobManager:
     """Single-worker generation queue with streaming per-image arrival, safe cancellation & pruning."""
 
-    def __init__(self, presets: PresetBundle, storage: StudioStorage, gpu_lock: threading.Lock) -> None:
+    def __init__(
+        self,
+        presets: PresetBundle,
+        storage: StudioStorage,
+        gpu_lock: threading.Lock,
+        repo_root: Path | None = None,
+    ) -> None:
         self.presets = presets
         self.storage = storage
+        self.repo_root = (repo_root or Path(__file__).resolve().parent.parent).resolve()
         self.gpu_lock = gpu_lock
         self._queue: queue.Queue[str | None] = queue.Queue()
         self._jobs: dict[str, dict[str, Any]] = {}
@@ -440,7 +471,13 @@ class JobManager:
     def _make_backend(self, channel: str) -> Any:
         settings = self.storage.get_internal_settings()
         if channel == "local_qwen":
-            return LocalQwenBackend(settings, self.storage.tmp_dir, presets=self.presets)
+            return _create_local_backend(
+                repo_root=self.repo_root,
+                data_dir=self.storage.data_dir,
+                settings=settings,
+                presets=self.presets,
+                tmp_dir=self.storage.tmp_dir,
+            )
         if channel == "cloud_ref":
             return CloudRefBackend(settings, tmp_dir=self.storage.tmp_dir)
         return DemoBackend(self.presets)
@@ -675,7 +712,7 @@ class NaiwaServer(ThreadingHTTPServer):
         self._preview_procs: set[Any] = set()
         # Bind socket BEFORE spawning background worker thread so port-in-use OSError leaves zero orphan threads
         super().__init__(server_address, NaiwaRequestHandler)
-        self.jobs = JobManager(self.presets, self.storage, gpu_lock=self.gpu_lock)
+        self.jobs = JobManager(self.presets, self.storage, gpu_lock=self.gpu_lock, repo_root=self.repo_root)
 
     def _make_preview_proc_register(self) -> Callable[[Any | None], None]:
         last: list[Any] = [None]
@@ -1154,10 +1191,12 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                             prompt = self.server.presets.custom_template["sheet_prompt_pattern"].format(
                                 name=full_name, trait=trait
                             )
-                            backend = LocalQwenBackend(
-                                self.server.storage.get_internal_settings(),
-                                self.server.storage.tmp_dir,
+                            backend = _create_local_backend(
+                                repo_root=self.server.repo_root,
+                                data_dir=self.server.storage.data_dir,
+                                settings=self.server.storage.get_internal_settings(),
                                 presets=self.server.presets,
+                                tmp_dir=self.server.storage.tmp_dir,
                             )
                             backend.generate_custom_sheet(
                                 base_sheet,
@@ -1219,7 +1258,17 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/setup/test-engine":
                 eff_settings = self.server.storage.get_internal_settings()
-                # Allow testing an unsaved local_qil_path (auto-strips Windows quotes; empty string tests auto-detect!)
+                if "local_backend_mode" in body and isinstance(body.get("local_backend_mode"), str):
+                    mode = body["local_backend_mode"].strip()
+                    if mode not in VALID_LOCAL_BACKEND_MODES:
+                        raise ValueError("无效的本地运行引擎选项")
+                    eff_settings["local_backend_mode"] = mode
+                if "local_sdcpp_vram_gb" in body and body.get("local_sdcpp_vram_gb") is not None:
+                    vram_val = str(body["local_sdcpp_vram_gb"]).strip()
+                    if vram_val not in VALID_SDCPP_VRAM_OPTIONS:
+                        raise ValueError("无效的显存上限选项")
+                    eff_settings["local_sdcpp_vram_gb"] = vram_val
+                # Allow testing unsaved local_qil_path / local_sdcpp_path / local_sdcpp_models_dir
                 if "local_qil_path" in body and isinstance(body.get("local_qil_path"), str):
                     probe_qil = normalize_qil_path_input(body["local_qil_path"])
                     if probe_qil:
@@ -1229,6 +1278,24 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                         eff_settings["local_qil_path"] = probe_qil
                     else:
                         eff_settings["local_qil_path"] = ""
+                if "local_sdcpp_path" in body and isinstance(body.get("local_sdcpp_path"), str):
+                    probe_sd = normalize_sdcpp_path_input(body["local_sdcpp_path"])
+                    if probe_sd:
+                        err_msg = describe_sdcpp_path_error(probe_sd)
+                        if err_msg:
+                            raise ValueError(err_msg)
+                        eff_settings["local_sdcpp_path"] = probe_sd
+                    else:
+                        eff_settings["local_sdcpp_path"] = ""
+                if "local_sdcpp_models_dir" in body and isinstance(body.get("local_sdcpp_models_dir"), str):
+                    probe_md = normalize_qil_path_input(body["local_sdcpp_models_dir"])
+                    if probe_md:
+                        err_msg = describe_models_dir_error(probe_md)
+                        if err_msg:
+                            raise ValueError(err_msg)
+                        eff_settings["local_sdcpp_models_dir"] = probe_md
+                    else:
+                        eff_settings["local_sdcpp_models_dir"] = ""
                 env_info = inspect_environment(
                     self.server.repo_root,
                     eff_settings,
@@ -1265,12 +1332,62 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                         if err_msg:
                             raise ValueError(err_msg)
                         eff_settings["local_qil_path"] = probe_qil
+                if "local_sdcpp_path" in body and isinstance(body.get("local_sdcpp_path"), str):
+                    probe_sd = normalize_sdcpp_path_input(body["local_sdcpp_path"])
+                    if probe_sd:
+                        err_msg = describe_sdcpp_path_error(probe_sd)
+                        if err_msg:
+                            raise ValueError(err_msg)
+                        eff_settings["local_sdcpp_path"] = probe_sd
+                if "local_sdcpp_models_dir" in body and isinstance(body.get("local_sdcpp_models_dir"), str):
+                    probe_md = normalize_qil_path_input(body["local_sdcpp_models_dir"])
+                    if probe_md:
+                        err_msg = describe_models_dir_error(probe_md)
+                        if err_msg:
+                            raise ValueError(err_msg)
+                        eff_settings["local_sdcpp_models_dir"] = probe_md
+
+                env_snap = inspect_environment(self.server.repo_root, eff_settings, data_dir=self.server.storage.data_dir)
+                req_engine = str(body.get("engine") or "auto").strip()
+                if req_engine not in VALID_LOCAL_BACKEND_MODES:
+                    raise ValueError("无效的安装引擎类型")
+                target_engine = (
+                    str(env_snap.get("preferred_install_engine") or "none")
+                    if req_engine == "auto"
+                    else req_engine
+                )
+                source = str(body.get("source") or "mirror").strip()
+                speed = str(body.get("speed") or "turbo").strip()
+                raw_install_dir = str(body.get("installDir") or "").strip()
+
+                if target_engine == "sdcpp":
+                    install_base = (
+                        normalize_qil_path_input(raw_install_dir)
+                        or str(env_snap.get("recommended_install_dir") or "").strip()
+                    )
+                    existing_sd_str = str(env_snap.get("sdcpp_path") or "").strip()
+                    existing_sd = Path(existing_sd_str) if existing_sd_str and Path(existing_sd_str).is_file() else None
+                    sd_models_snap = env_snap.get("sdcpp_models") or {}
+                    models_dir_arg = (
+                        str(body.get("modelsDir") or "").strip()
+                        or str(sd_models_snap.get("models_dir") or "").strip()
+                        or None
+                    )
+                    st = self.server.setup_runner.start_sdcpp(
+                        install_dir=install_base,
+                        models_dir=models_dir_arg,
+                        source=source,
+                        speed=speed,
+                        existing_sdcpp=existing_sd,
+                        existing_models=sd_models_snap,
+                    )
+                    self._send_json(HTTPStatus.ACCEPTED, st)
+                    return
+
                 qil = find_qil_executable(eff_settings.get("local_qil_path"))
                 if not qil:
-                    raise ValueError("尚未定位到本机 qil.exe，请先安装或指定 qil.exe 路径后再下载模型")
-                env_snap = inspect_environment(self.server.repo_root, eff_settings, data_dir=self.server.storage.data_dir)
+                    raise ValueError("尚未定位到本机 qil.exe，请先安装或指定 qil.exe 路径，或切换为低显存兼容引擎安装")
                 # Accept either unified installDir (puts BOTH runtime & models on non-C drive!) or explicit modelsDir/runtimeDir
-                raw_install_dir = str(body.get("installDir") or "").strip()
                 if raw_install_dir:
                     base_p = Path(normalize_qil_path_input(raw_install_dir))
                     models_dir = str(base_p / "models")
@@ -1284,8 +1401,6 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 else:
                     models_dir = str(body.get("modelsDir") or env_snap.get("recommended_models_dir") or "").strip()
                     runtime_dir = str(body.get("runtimeDir") or env_snap.get("recommended_runtime_dir") or "").strip()
-                source = str(body.get("source") or "mirror").strip()
-                speed = str(body.get("speed") or "turbo").strip()
                 st = self.server.setup_runner.start(
                     qil,
                     models_dir=models_dir,

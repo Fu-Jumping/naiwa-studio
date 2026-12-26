@@ -931,6 +931,148 @@ class TestBackendAPI(unittest.TestCase):
             lb.generate_image(t_world, self.data_dir / "tmp" / "m13_world.png")
             m_swatch.assert_called_once()
 
+    def test_local_sdcpp_backend_flags_progress_and_server_dispatch(self) -> None:
+        import sys
+        from unittest import mock
+        from app.backends import LocalSDCppBackend, TURBO_8STEP_SIGMAS
+        from app.prompt_compiler import CompileRequest, compile_generation_tasks
+        from app.server import _create_local_backend
+
+        # Create dummy sd-cli.exe & shared safetensors files
+        fake_dir = self.data_dir / "sdcpp_test"
+        fake_sd = fake_dir / "sd-cli.exe"
+        fake_dir.mkdir(parents=True, exist_ok=True)
+        fake_sd.write_bytes(b"MZ")
+        models_dir = fake_dir / "models"
+        (models_dir / "diffusion_models").mkdir(parents=True, exist_ok=True)
+        (models_dir / "text_encoders").mkdir(parents=True, exist_ok=True)
+        (models_dir / "vae").mkdir(parents=True, exist_ok=True)
+        (models_dir / "diffusion_models" / "qwen_image_2.1_turbo_int8_convrot.safetensors").write_bytes(b"dit")
+        (models_dir / "diffusion_models" / "qwen_image_2.1_int8_convrot.safetensors").write_bytes(b"base")
+        (models_dir / "text_encoders" / "qwen3vl_8b_w4a8.safetensors").write_bytes(b"llm")
+        (models_dir / "vae" / "qwen_image_2.1_vae_bf16.safetensors").write_bytes(b"vae")
+
+        # Verify _create_local_backend dispatches cleanly to LocalSDCppBackend when local_backend_mode="sdcpp"
+        cfg = {
+            "local_backend_mode": "sdcpp",
+            "local_sdcpp_path": str(fake_sd),
+            "local_sdcpp_models_dir": str(models_dir),
+            "local_sdcpp_vram_gb": "4",
+        }
+        chosen = _create_local_backend(REPO_ROOT, self.data_dir, cfg, self.server.presets, self.data_dir / "tmp")
+        self.assertIsInstance(chosen, LocalSDCppBackend)
+
+        # Verify exact locked CLI flags + temp prompt-file cleanup
+        captured_cmd: list[str] = []
+        captured_prompt_exists: list[bool] = []
+        progress_events: list[tuple[int, str]] = []
+
+        def _fake_sd_run(sdcpp, cmd, output_path, **kwargs):
+            captured_cmd.extend(cmd)
+            pf = Path(cmd[cmd.index("--prompt-file") + 1])
+            captured_prompt_exists.append(pf.is_file() and len(pf.read_text(encoding="utf-8")) > 0)
+            Image.new("RGB", (1344, 768), (120, 180, 90)).save(output_path, "PNG")
+            if kwargs.get("progress_cb"):
+                kwargs["progress_cb"](50, 100, "rendering")
+            return (1344, 768)
+
+        task = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa", "naidan", "naimao"],
+                gen_mode="group",
+                style_mode="world",
+                style_id="clay_stopmotion",
+                scene_text="草地野餐吃西瓜",
+                ratio="16:9",
+            ),
+            self.server.presets,
+        )[0]
+        out_png = self.data_dir / "tmp" / "sd_flag_out.png"
+        with (
+            mock.patch("app.backends._release_comfyui_vram_if_running"),
+            mock.patch.object(chosen, "_run_sdcpp_command", side_effect=_fake_sd_run),
+        ):
+            res = chosen.generate_image(
+                task,
+                out_png,
+                quality="turbo",
+                seed=42,
+                progress_cb=lambda cur, _tot, msg: progress_events.append((cur, msg)),
+            )
+
+        self.assertEqual(res.channel_used, "local_qwen")
+        self.assertEqual((res.width, res.height), (1344, 768))
+        self.assertEqual(captured_prompt_exists, [True])
+        # Prompt temp file cleaned up after run
+        pf_after = Path(captured_cmd[captured_cmd.index("--prompt-file") + 1])
+        self.assertFalse(pf_after.exists())
+        # Locked flags verified
+        self.assertIn("--offload-to-cpu", captured_cmd)
+        self.assertIn("--vae-tiling", captured_cmd)
+        self.assertEqual(captured_cmd[captured_cmd.index("--attn-type") + 1], "flash,vae=off")
+        self.assertNotIn("--diffusion-fa", captured_cmd)
+        self.assertEqual(captured_cmd[captured_cmd.index("--cfg-scale") + 1], "1.0")
+        self.assertEqual(captured_cmd[captured_cmd.index("--sampling-method") + 1], "euler")
+        self.assertEqual(captured_cmd[captured_cmd.index("--steps") + 1], "8")
+        self.assertEqual(captured_cmd[captured_cmd.index("--sigmas") + 1], TURBO_8STEP_SIGMAS)
+        self.assertEqual(captured_cmd[captured_cmd.index("--max-vram") + 1], "4")
+        r_refs = [captured_cmd[i + 1] for i, tok in enumerate(captured_cmd) if tok == "-r"]
+        self.assertEqual(len(r_refs), 4)  # blank canvas + 3 chars
+
+        # Real subprocess progress parser check (handles sd-cli "4/8 - 10.2s/it" and "48/48 - 0.1s/it")
+        fake_sd_py = fake_dir / "fake_sd.py"
+        fake_sd_py.write_text(
+            "import sys\n"
+            "from PIL import Image\n"
+            "print('  |=======| 45/45 - 0.01s/it', flush=True)\n"
+            "print('encoding condition with qwen3vl', flush=True)\n"
+            "print('  |====>  | 4/8 - 10.50s/it', flush=True)\n"
+            "print('  |=======| 48/48 - 0.12s/it', flush=True)\n"
+            "Image.new('RGB', (64, 64), (10, 20, 30)).save(sys.argv[1])\n",
+            encoding="utf-8",
+        )
+        sd_events: list[tuple[int, str]] = []
+        out_real = self.data_dir / "tmp" / "sd_real_parse.png"
+        sz = chosen._run_sdcpp_command(
+            Path(sys.executable),
+            [sys.executable, str(fake_sd_py), str(out_real)],
+            out_real,
+            est_total_sec=5.0,
+            progress_cb=lambda cur, _tot, msg: sd_events.append((cur, msg)),
+        )
+        self.assertEqual(sz, (64, 64))
+        load_ev = [p for p, m in sd_events if "45/45" in m]
+        step_ev = [p for p, m in sd_events if "4/8" in m]
+        vae_ev = [p for p, m in sd_events if "48/48" in m]
+        self.assertTrue(load_ev and max(load_ev) < 20, sd_events)
+        self.assertTrue(step_ev and 40 <= step_ev[0] <= 70, sd_events)
+        self.assertTrue(vae_ev and vae_ev[0] >= 90, sd_events)
+
+        # Custom character preview route uses LocalSDCppBackend when local_backend_mode="sdcpp"
+        requests.put(
+            f"{self.base}/api/settings",
+            json={
+                "local_backend_mode": "sdcpp",
+                "local_sdcpp_path": str(fake_sd),
+                "local_sdcpp_models_dir": str(models_dir),
+                "local_sdcpp_vram_gb": "4",
+            },
+            timeout=5,
+        )
+        with mock.patch.object(LocalSDCppBackend, "generate_custom_sheet") as m_cc:
+            def _save_fake(base_sheet_path, prompt, output_path, **kwargs):
+                Image.new("RGB", (64, 64), (200, 200, 200)).save(output_path, "PNG")
+                return output_path
+
+            m_cc.side_effect = _save_fake
+            prev = requests.post(
+                f"{self.base}/api/custom-characters/preview",
+                json={"name": "企鹅", "trait": "小翅膀", "baseCharId": "naiwa", "channel": "local_qwen"},
+                timeout=5,
+            )
+            self.assertEqual(prev.status_code, 200)
+            m_cc.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()

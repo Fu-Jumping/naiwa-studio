@@ -532,12 +532,33 @@
     }
   }
 
+  function getSelectedLocalEngineMode() {
+    return document.querySelector("#setting-local-engine-seg .mini-seg-btn.active")?.dataset.localEngine
+      || serverSettings.local_backend_mode
+      || "auto";
+  }
+
+  function syncLocalEngineModeVisibility(mode) {
+    const m = mode || getSelectedLocalEngineMode();
+    const qilRow = $("#local-qil-path-row");
+    const sdGroup = $("#sdcpp-settings-group");
+    if (qilRow) qilRow.hidden = m === "sdcpp";
+    if (sdGroup) sdGroup.hidden = m === "qil";
+  }
+
   function hydrateEngineInputsFromSettings() {
     const cloudUrl = $("#cloud-url-input");
     const cloudModel = $("#cloud-model-input");
     const cloudKey = $("#cloud-key-input");
     const qilInput = $("#local-qil-path-input");
+    const sdInput = $("#local-sdcpp-path-input");
+    const sdModelsInput = $("#local-sdcpp-models-dir-input");
+    const sdVramSel = $("#local-sdcpp-vram-select");
     const clearKeyBtn = $("#clear-cloud-key-btn");
+    const mode = serverSettings.local_backend_mode || "auto";
+    $$("#setting-local-engine-seg .mini-seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.localEngine === mode);
+    });
     if (cloudUrl) cloudUrl.value = serverSettings.cloud_api_base || "";
     if (cloudModel) cloudModel.value = serverSettings.cloud_model || "gpt-image-1";
     if (cloudKey) {
@@ -554,23 +575,48 @@
         ? `自动检测到：${environment.qil_path}（留空即自动使用）`
         : "例如：D:\\qwen-image-local\\qil.exe（留空自动查找）";
     }
+    if (sdInput) {
+      sdInput.value = serverSettings.saved_local_sdcpp_path || "";
+      sdInput.placeholder = environment?.sdcpp_path
+        ? `自动检测到：${environment.sdcpp_path}（留空即自动使用）`
+        : "例如：D:\\qwen-image-local\\sdcpp\\sd-cli.exe（留空自动查找）";
+    }
+    if (sdModelsInput) {
+      sdModelsInput.value = serverSettings.saved_local_sdcpp_models_dir || "";
+      const detectedModelsDir = environment?.sdcpp_models?.models_dir || "";
+      sdModelsInput.placeholder = detectedModelsDir
+        ? `自动复用：${detectedModelsDir}（留空即自动复用）`
+        : "例如：D:\\qwen-image-local\\models（留空自动复用）";
+    }
+    if (sdVramSel) {
+      sdVramSel.value = serverSettings.local_sdcpp_vram_gb || "auto";
+    }
+    syncLocalEngineModeVisibility(mode);
   }
 
   function syncEnvironmentUI(hydrateInputs = false) {
     if (!environment) return;
     const gpu = environment.gpu || {};
+    const primaryGpu = environment.primary_gpu || gpu;
     const disk = environment.disk || {};
     const doc = environment.qil_doctor || null;
-    const gpuText = gpu.detected
-      ? `${gpu.name} · ${gpu.vram_gb} GB 显存（可用 ${gpu.free_vram_gb ?? "--"} GB）`
-      : "未检测到独立 NVIDIA 显卡";
+    const sdModels = environment.sdcpp_models || null;
+    const effEngine = environment.effective_local_engine || "none";
+    const prefEngine = environment.preferred_install_engine || effEngine;
+    const ramNote = environment.system_ram_gb > 0 ? ` · 内存 ${environment.system_ram_gb} GB` : "";
+    const gpuText = primaryGpu.detected
+      ? `${primaryGpu.name} · ${primaryGpu.vram_gb && !primaryGpu.vram_capped_4gb ? `${primaryGpu.vram_gb} GB 显存` : "Vulkan 兼容显卡"}${ramNote}`
+      : `未检测到可用显卡${ramNote}`;
     $("#setting-gpu-status-text").textContent = environment.local_status_text || gpuText;
 
     const badge = $("#setting-local-badge");
     badge.classList.remove("ok", "warn");
     if (environment.local_ready) {
-      badge.textContent = "已就绪";
+      badge.textContent = effEngine === "sdcpp" ? "低显存已就绪" : "已就绪";
       badge.classList.add("ok");
+    } else if (prefEngine === "sdcpp" && environment.sdcpp_eligible) {
+      badge.textContent = environment.sdcpp_found ? "待补齐模型" : "可安装低显存版";
+      badge.classList.add("warn");
     } else if (environment.qil_found) {
       badge.textContent = "待补齐模型";
       badge.classList.add("warn");
@@ -580,10 +626,17 @@
 
     const chkEl = $("#setting-qil-checklist");
     if (chkEl) {
-      if (doc && doc.total_count > 0) {
+      if (effEngine === "sdcpp" && sdModels) {
+        const missing = (sdModels.missing_items || []).slice(0, 3);
+        const dirNote = sdModels.models_dir ? ` · 模型目录：${sdModels.models_dir}` : "";
+        chkEl.textContent = environment.sdcpp_models_ready
+          ? `低显存权重：${sdModels.installed_count}/${sdModels.total_count} 项就绪（显存上限 ${environment.sdcpp_recommended_vram_gb} GB）${dirNote}`
+          : `低显存权重：${sdModels.installed_count}/${sdModels.total_count}，缺少：${missing.join("、")}`;
+        chkEl.hidden = false;
+      } else if (doc && doc.total_count > 0) {
         const missing = (doc.missing_items || []).slice(0, 3);
         const dirNote = doc.models_dir ? ` · 模型目录：${doc.models_dir}` : "";
-        chkEl.textContent = environment.models_ready
+        chkEl.textContent = environment.qil_ready
           ? `体检通过：${doc.installed_count}/${doc.total_count} 项组件就绪${dirNote}`
           : `组件进度：${doc.installed_count}/${doc.total_count}，缺少：${missing.join("、")}`;
         chkEl.hidden = false;
@@ -595,22 +648,36 @@
       }
     }
 
-    // Show one-click local runtime + model install box when qil.exe is found (or bundled!) but not yet ready
+    // Show one-click local runtime + model install box when active preferred engine needs setup
     const installBox = $("#local-install-box");
     if (installBox) {
-      installBox.hidden = !(environment.qil_found && !environment.models_ready);
+      const needQilInstall = prefEngine === "qil" && environment.qil_found && !environment.qil_ready;
+      const needSdcppInstall = prefEngine === "sdcpp" && environment.sdcpp_eligible && !environment.sdcpp_ready;
+      installBox.hidden = !(needQilInstall || needSdcppInstall);
       const dirInput = $("#install-models-dir-input");
       if (dirInput && !dirInput.value.trim() && (environment.recommended_install_dir || environment.recommended_models_dir)) {
         dirInput.value = environment.recommended_install_dir || environment.recommended_models_dir;
       }
       const headEl = $("#local-install-heading");
-      if (headEl) {
-        const dlNote = doc?.download_text ? `预计还需下载约 ${doc.download_text}` : "预计需下载约 17 GB";
-        headEl.textContent = `一键安装目录（运行环境 + 权重统一存放于此，不占 C 盘；${dlNote}，支持断点续传）`;
+      const startBtn = $("#install-local-models-btn");
+      if (needSdcppInstall) {
+        if (headEl) {
+          const dlNote = sdModels?.download_text ? `预计还需下载约 ${sdModels.download_text}` : "预计需下载约 13.3 GB";
+          headEl.textContent = `低显存兼容安装目录（无需 Python/CUDA，与经典引擎共用权重；${dlNote}，支持断点续传）`;
+        }
+        if (startBtn) startBtn.textContent = "一键安装低显存引擎与模型";
+      } else {
+        if (headEl) {
+          const dlNote = doc?.download_text ? `预计还需下载约 ${doc.download_text}` : "预计需下载约 17 GB";
+          headEl.textContent = `一键安装目录（运行环境 + 权重统一存放于此，不占 C 盘；${dlNote}，支持断点续传）`;
+        }
+        if (startBtn) startBtn.textContent = "一键安装运行环境与模型";
       }
       const probBox = $("#local-doctor-problems");
       if (probBox) {
-        const probs = doc?.problems || [];
+        const probs = needSdcppInstall
+          ? (environment.sdcpp_low_ram_warning ? ["当前系统内存低于 16 GB，使用低显存兼容引擎时出图可能明显变慢"] : [])
+          : (doc?.problems || []);
         if (probs.length > 0) {
           probBox.textContent = probs.join("；");
           probBox.hidden = false;
@@ -620,7 +687,7 @@
       }
       const chkGrid = $("#local-doctor-checklist");
       if (chkGrid) {
-        const list = doc?.checklist || [];
+        const list = needSdcppInstall ? (sdModels?.checklist || []) : (doc?.checklist || []);
         chkGrid.textContent = "";
         if (list.length > 0) {
           list.forEach((it) => {
@@ -644,12 +711,17 @@
 
     $("#setting-data-dir-pill").textContent = environment.data_dir || "_local/studio_data";
 
-    $("#onboard-scan-gpu").textContent = gpu.detected ? `${gpu.name} · ${gpu.vram_gb} GB` : "无独立 NVIDIA 显卡";
+    $("#onboard-scan-gpu").textContent = primaryGpu.detected
+      ? `${primaryGpu.name} · ${primaryGpu.vram_gb && !primaryGpu.vram_capped_4gb ? `${primaryGpu.vram_gb} GB` : "Vulkan 兼容"}${ramNote}`
+      : `无可用显卡${ramNote}`;
     $("#onboard-scan-disk").textContent = `${disk.recommended_drive || "默认目录"}（剩余 ${disk.recommended_free_gb ?? "--"} GB）`;
     const scanEng = $("#onboard-scan-engine");
     if (environment.local_ready) {
-      scanEng.textContent = "本地千问与权重已就绪";
+      scanEng.textContent = effEngine === "sdcpp" ? "低显存兼容引擎与权重已就绪" : "本地千问与权重已就绪";
       scanEng.classList.add("ok-text");
+    } else if (prefEngine === "sdcpp" && environment.sdcpp_eligible) {
+      scanEng.textContent = environment.sdcpp_found ? "已找到 sd-cli.exe（待下载权重）" : "可一键安装低显存兼容版";
+      scanEng.classList.remove("ok-text");
     } else if (environment.qil_found) {
       scanEng.textContent = "已找到 qil.exe（待下载模型）";
       scanEng.classList.remove("ok-text");
@@ -665,8 +737,11 @@
     if (onboardLocalBadge) {
       onboardLocalBadge.classList.remove("ok", "warn");
       if (environment.local_ready) {
-        onboardLocalBadge.textContent = "已就绪";
+        onboardLocalBadge.textContent = effEngine === "sdcpp" ? "低显存就绪" : "已就绪";
         onboardLocalBadge.classList.add("ok");
+      } else if (prefEngine === "sdcpp" && environment.sdcpp_eligible) {
+        onboardLocalBadge.textContent = "支持低显存版";
+        onboardLocalBadge.classList.add("warn");
       } else if (environment.qil_found) {
         onboardLocalBadge.textContent = "待补模型";
         onboardLocalBadge.classList.add("warn");
@@ -2342,6 +2417,10 @@
       if (dirPill) dirPill.title = "点击在资源管理器中打开本地数据目录";
       const browseBtn = $("#browse-qil-btn");
       if (browseBtn) browseBtn.hidden = typeof api.pick_qil_file !== "function";
+      const browseSdBtn = $("#browse-sdcpp-btn");
+      if (browseSdBtn) browseSdBtn.hidden = typeof api.pick_sdcpp_file !== "function";
+      const browseSdModelsBtn = $("#browse-sdcpp-models-btn");
+      if (browseSdModelsBtn) browseSdModelsBtn.hidden = typeof api.pick_folder !== "function";
       const obBrowse = $("#onboard-browse-qil-btn");
       if (obBrowse) obBrowse.hidden = typeof api.pick_qil_file !== "function";
       try {
@@ -3077,6 +3156,90 @@
     $("#browse-qil-btn")?.addEventListener("click", () => pickLocalQilWithNativeDialog(true));
     $("#onboard-browse-qil-btn")?.addEventListener("click", () => pickLocalQilWithNativeDialog(true));
 
+    $("#browse-sdcpp-btn")?.addEventListener("click", async () => {
+      const api = getDesktopApi();
+      if (!api || typeof api.pick_sdcpp_file !== "function") return;
+      try {
+        const picked = await api.pick_sdcpp_file();
+        if (!picked) return;
+        $("#local-sdcpp-path-input").value = picked;
+        const mode = getSelectedLocalEngineMode();
+        environment = await apiJson("/api/setup/test-engine", {
+          method: "POST",
+          body: JSON.stringify({
+            local_backend_mode: mode,
+            local_sdcpp_path: picked,
+            local_sdcpp_models_dir: ($("#local-sdcpp-models-dir-input")?.value || "").trim(),
+            local_sdcpp_vram_gb: $("#local-sdcpp-vram-select")?.value || "auto",
+          }),
+        });
+        serverSettings = await apiJson("/api/settings", {
+          method: "PUT",
+          body: JSON.stringify({ local_sdcpp_path: picked }),
+        });
+        syncEnvironmentUI(true);
+        showToast(environment.sdcpp_ready ? "已定位低显存兼容引擎且权重就绪" : "已定位 sd-cli.exe，请继续补齐模型权重");
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $("#browse-sdcpp-models-btn")?.addEventListener("click", async () => {
+      const api = getDesktopApi();
+      if (!api || typeof api.pick_folder !== "function") return;
+      try {
+        const picked = await api.pick_folder();
+        if (!picked) return;
+        $("#local-sdcpp-models-dir-input").value = picked;
+        serverSettings = await apiJson("/api/settings", {
+          method: "PUT",
+          body: JSON.stringify({ local_sdcpp_models_dir: picked }),
+        });
+        environment = await apiJson("/api/setup/test-engine", {
+          method: "POST",
+          body: JSON.stringify({
+            local_backend_mode: getSelectedLocalEngineMode(),
+            local_sdcpp_path: ($("#local-sdcpp-path-input")?.value || "").trim(),
+            local_sdcpp_models_dir: picked,
+            local_sdcpp_vram_gb: $("#local-sdcpp-vram-select")?.value || "auto",
+          }),
+        });
+        syncEnvironmentUI(true);
+        showToast("已更新模型权重目录并重新检测");
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $$("#setting-local-engine-seg .mini-seg-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const nextMode = btn.dataset.localEngine || "auto";
+        const prevMode = serverSettings.local_backend_mode || "auto";
+        $$("#setting-local-engine-seg .mini-seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+        syncLocalEngineModeVisibility(nextMode);
+        const ok = await persistSettingPatch({ local_backend_mode: nextMode }, () => {
+          $$("#setting-local-engine-seg .mini-seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.localEngine === prevMode));
+          syncLocalEngineModeVisibility(prevMode);
+        });
+        if (!ok) return;
+        try {
+          environment = await apiJson("/api/setup/test-engine", {
+            method: "POST",
+            body: JSON.stringify({
+              local_backend_mode: nextMode,
+              local_qil_path: ($("#local-qil-path-input")?.value || "").trim(),
+              local_sdcpp_path: ($("#local-sdcpp-path-input")?.value || "").trim(),
+              local_sdcpp_models_dir: ($("#local-sdcpp-models-dir-input")?.value || "").trim(),
+              local_sdcpp_vram_gb: $("#local-sdcpp-vram-select")?.value || "auto",
+            }),
+          });
+          syncEnvironmentUI(false);
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    });
+
     $("#save-engine-settings-btn").addEventListener("click", async () => {
       const hadKey = Boolean(serverSettings.cloud_api_key_set);
       const prevBase = serverSettings.cloud_api_base || "";
@@ -3085,7 +3248,11 @@
       const patch = {
         cloud_api_base: nextBase,
         cloud_model: ($("#cloud-model-input").value || "").trim() || "gpt-image-1",
+        local_backend_mode: getSelectedLocalEngineMode(),
         local_qil_path: ($("#local-qil-path-input").value || "").trim(),
+        local_sdcpp_path: ($("#local-sdcpp-path-input")?.value || "").trim(),
+        local_sdcpp_models_dir: ($("#local-sdcpp-models-dir-input")?.value || "").trim(),
+        local_sdcpp_vram_gb: $("#local-sdcpp-vram-select")?.value || "auto",
       };
       if (rawKey) patch.cloud_api_key = rawKey;
       try {
@@ -3106,27 +3273,47 @@
       const btn = $("#test-engine-btn");
       btn.disabled = true;
       try {
+        const probeMode = getSelectedLocalEngineMode();
         const probePath = ($("#local-qil-path-input").value || "").trim();
+        const probeSdPath = ($("#local-sdcpp-path-input")?.value || "").trim();
+        const probeSdModels = ($("#local-sdcpp-models-dir-input")?.value || "").trim();
+        const probeVram = $("#local-sdcpp-vram-select")?.value || "auto";
         environment = await apiJson("/api/setup/test-engine", {
           method: "POST",
-          body: JSON.stringify({ local_qil_path: probePath }),
+          body: JSON.stringify({
+            local_backend_mode: probeMode,
+            local_qil_path: probePath,
+            local_sdcpp_path: probeSdPath,
+            local_sdcpp_models_dir: probeSdModels,
+            local_sdcpp_vram_gb: probeVram,
+          }),
         });
         const prevSavedPath = (serverSettings.saved_local_qil_path || "").trim();
-        if (probePath && environment.qil_found && probePath !== prevSavedPath) {
+        const prevSavedSd = (serverSettings.saved_local_sdcpp_path || "").trim();
+        const savePatch = {};
+        if (probePath && environment.qil_found && probePath !== prevSavedPath) savePatch.local_qil_path = probePath;
+        if (probeSdPath && environment.sdcpp_found && probeSdPath !== prevSavedSd) savePatch.local_sdcpp_path = probeSdPath;
+        if (Object.keys(savePatch).length > 0) {
           serverSettings = await apiJson("/api/settings", {
             method: "PUT",
-            body: JSON.stringify({ local_qil_path: probePath }),
+            body: JSON.stringify(savePatch),
           });
           syncEnvironmentUI(true);
         } else {
           syncEnvironmentUI(false);
         }
         if (environment.local_ready) {
-          showToast("本机千问引擎与模型权重检测通过，可直接出图");
+          showToast(
+            environment.effective_local_engine === "sdcpp"
+              ? "低显存兼容引擎与权重检测通过，可直接出图"
+              : "本机千问引擎与模型权重检测通过，可直接出图"
+          );
+        } else if (environment.preferred_install_engine === "sdcpp" && environment.sdcpp_eligible) {
+          showToast("当前显卡可使用低显存兼容引擎，可点击下方「一键安装」补齐程序与权重");
         } else if (environment.qil_found) {
           showToast("已找到 qil.exe，但缺少部分运行组件或模型权重，可点击「一键安装模型」补齐");
         } else {
-          showToast("未检测到本机 qil.exe，可浏览指定路径，或改用云端接口 / 演示模式");
+          showToast("未检测到可用本地引擎，可浏览指定路径、一键安装或改用云端接口 / 演示模式");
         }
       } catch (err) {
         showToast(err.message);
@@ -3213,16 +3400,31 @@
           installPollTimer = setTimeout(pollLocalInstall, 1000);
           return;
         }
-        environment = await apiJson("/api/setup/inspect");
-        if (st.status === "completed" && environment.local_ready) {
-          await persistSettingPatch({ channel: "local_qwen", onboarding_done: true });
-          setChannel("local_qwen", false);
-          syncEnvironmentUI(false);
-          showToast("本地运行环境与模型安装完成，已自动切换为【本地模型】，现在就可以直接生成啦！");
-        } else {
-          syncEnvironmentUI(false);
-          showToast(st.error || st.stageText || "安装已结束");
+        if (st.status === "completed") {
+          const patch = { channel: "local_qwen", onboarding_done: true };
+          if (st.engine === "sdcpp") {
+            if (st.sdcppPath && !serverSettings.saved_local_sdcpp_path) patch.local_sdcpp_path = st.sdcppPath;
+            if (st.modelsDir && !serverSettings.saved_local_sdcpp_models_dir) patch.local_sdcpp_models_dir = st.modelsDir;
+          }
+          environment = await apiJson("/api/setup/inspect");
+          if (environment.local_ready || (st.engine === "sdcpp" && st.sdcppPath)) {
+            await persistSettingPatch(patch);
+            environment = await apiJson("/api/setup/inspect");
+            if (environment.local_ready) {
+              setChannel("local_qwen", false);
+              syncEnvironmentUI(true);
+              showToast(
+                st.engine === "sdcpp"
+                  ? "低显存兼容引擎与权重安装完成，已自动切换为【本地模型】！"
+                  : "本地运行环境与模型安装完成，已自动切换为【本地模型】，现在就可以直接生成啦！"
+              );
+              return;
+            }
+          }
         }
+        environment = await apiJson("/api/setup/inspect");
+        syncEnvironmentUI(false);
+        showToast(st.error || st.stageText || "安装已结束");
       } catch (err) {
         installPollFailCount += 1;
         if (installPollFailCount <= 3) {
@@ -3263,13 +3465,16 @@
         await apiJson("/api/setup/install-local", {
           method: "POST",
           body: JSON.stringify({
+            engine: environment?.preferred_install_engine || "auto",
             local_qil_path: ($("#local-qil-path-input").value || "").trim(),
+            local_sdcpp_path: ($("#local-sdcpp-path-input")?.value || "").trim(),
+            local_sdcpp_models_dir: ($("#local-sdcpp-models-dir-input")?.value || "").trim(),
             installDir: ($("#install-models-dir-input").value || "").trim(),
             source: $("#install-source-select")?.value || "mirror",
             speed: $("#install-speed-select")?.value || "turbo",
           }),
         });
-        showToast("已启动本地运行环境与模型一键安装（支持断点续传）");
+        showToast("已启动本地引擎与模型一键安装（支持断点续传）");
         pollLocalInstall();
       } catch (err) {
         showToast(err.message);

@@ -91,6 +91,8 @@ NON_PHOTO_MATERIAL_STYLES = {
     "luminous_watercolor", "baroque_chiaroscuro", "cyanotype_blueprint",
     "art_nouveau_litho", "clay_stopmotion", "pixel_16bit",
 }
+EARED_CHAR_IDS: frozenset[str] = frozenset({"naimao", "naigou", "naishu"})
+EARLESS_CHAR_IDS: frozenset[str] = frozenset({"naiwa", "xiaonaiwa", "naidan", "naidou", "naifen"})
 
 PROP_HAND_KEYWORDS: tuple[str, ...] = (
     "拿着", "举着", "举起", "举杯", "捧着", "撑着", "打着", "打伞", "端着", "握着", "提着", "拎着",
@@ -396,23 +398,25 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
     has_headwear = _first_match(scene_text, HEAD_WEAR_KEYWORDS) is not None
     has_eye_occlusion = _first_match(scene_text, EYE_OCCLUSION_KEYWORDS) is not None
     has_eye_change = has_eye_occlusion or (_first_match(scene_text, EYE_EXPRESSION_KEYWORDS) is not None)
+    has_eared_in_group = len(chars) >= 2 and any(c.get("id") in EARED_CHAR_IDS for c in chars)
 
     for ch in chars:
         anatomy = ch.get("anatomy", "biped")
         name = ch["name"]
         is_custom = bool(ch.get("is_custom"))
         extra = (ch.get("anatomy_hint") or "").strip()
+        earless_lock = "，圆顶无动物耳" if (has_eared_in_group and ch.get("id") in EARLESS_CHAR_IDS) else ""
 
         if anatomy == "armless":
             wear_part = "，头饰、头盔或眼镜自然佩戴在头部" if has_headwear else ""
             if has_hand_prop:
                 hints.append(
-                    f"{name}保持无手臂光滑圆润体态，绝对严禁长出任何手臂或短爪{wear_part}；"
+                    f"{name}保持无手臂光滑圆润体态{earless_lock}，绝对严禁长出任何手臂或短爪{wear_part}；"
                     f"物品自然平放在身前地面或桌面上，不添未提及物品"
                 )
             else:
                 hints.append(
-                    f"{name}保持无手臂光滑圆润体态，绝对严禁长出任何手臂或短爪{wear_part}，不添未提及物品"
+                    f"{name}保持无手臂光滑圆润体态{earless_lock}，绝对严禁长出任何手臂或短爪{wear_part}，不添未提及物品"
                 )
         elif anatomy == "quadruped":
             if ch["id"] == "naimao":
@@ -464,17 +468,17 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
                     else "自然做出描述中的姿态表情，轮廓完整不与背景粘连"
                 )
                 if is_custom:
-                    hints.append(f"{name}{action_phrase}，严格忠实参考图中的自创外形特征")
+                    hints.append(f"{name}{action_phrase}{earless_lock}，严格忠实参考图中的自创外形特征")
                 elif ch["id"] == "xiaonaiwa":
-                    hints.append(f"{name}{action_phrase}，保持纯暖黄娇小圆胖比例且无多余尾巴")
+                    hints.append(f"{name}{action_phrase}，保持纯暖黄娇小圆胖比例且无多余尾巴{earless_lock}")
                 elif ch["id"] == "naishu":
                     hints.append(f"{name}{action_phrase}，保持大圆鼠耳、门牙笑与自然上翘的暖黄细尾巴，不要画成带长胡须的普通写实老鼠")
                 elif ch["id"] == "naifen":
-                    hints.append(f"{name}{action_phrase}，严格保持柔粉色皮肤与深灰色手脚不串色")
+                    hints.append(f"{name}{action_phrase}，严格保持柔粉色皮肤与深灰色手脚不串色{earless_lock}")
                 else:
-                    hints.append(f"{name}{action_phrase}")
+                    hints.append(f"{name}{action_phrase}{earless_lock}")
             elif extra:
-                hints.append(f"{name}{extra}")
+                hints.append(f"{name}{extra}{earless_lock}")
 
     if has_eye_occlusion:
         hints.append(

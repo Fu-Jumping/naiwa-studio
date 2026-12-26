@@ -242,6 +242,59 @@ class TestDesktopPackaging(unittest.TestCase):
             self.assertIn(mode, ("per_monitor_v2", "per_monitor"))
             self.assertEqual(win_native_frame.query_process_dpi_awareness(), mode)
 
+    def test_sdcpp_picker_and_bundle_license_notices(self) -> None:
+        import types
+        import build_desktop
+
+        class _MultiPickerWindow(_FakeWindow):
+            def __init__(self) -> None:
+                super().__init__()
+                self.last_dtype = None
+                self.last_types: tuple[str, ...] = ()
+
+            def create_file_dialog(self, dialog_type, allow_multiple: bool = False, file_types: tuple[str, ...] = ()):
+                self.last_dtype = dialog_type
+                self.last_types = tuple(file_types)
+                return ("D:\\qwen-image-local\\sdcpp\\sd-cli.exe",)
+
+        fake_webview = types.ModuleType("webview")
+        fake_webview.OPEN_DIALOG = 10
+        fake_webview.FOLDER_DIALOG = 20
+        with tempfile.TemporaryDirectory() as tmp:
+            api = desktop.DesktopWindowAPI(data_dir=Path(tmp))
+            pwin = _MultiPickerWindow()
+            api.attach(pwin)
+            try:
+                import webview as _real_webview  # noqa: F401
+                picked_sd = api.pick_sdcpp_file()
+                picked_dir = api.pick_folder()
+            except ImportError:
+                with mock.patch.dict(sys.modules, {"webview": fake_webview}):
+                    picked_sd = api.pick_sdcpp_file()
+                    picked_dir = api.pick_folder()
+            self.assertEqual(picked_sd, "D:\\qwen-image-local\\sdcpp\\sd-cli.exe")
+            self.assertEqual(picked_dir, "D:\\qwen-image-local\\sdcpp\\sd-cli.exe")
+
+            # Verify _bundle_sdcpp_if_available + _write_license_notices
+            fake_dist = Path(tmp) / "dist_app"
+            fake_sd_src_dir = Path(tmp) / "sd_src"
+            fake_sd_src_dir.mkdir(parents=True)
+            fake_sd_exe = fake_sd_src_dir / "sd-cli.exe"
+            fake_sd_exe.write_bytes(b"MZ-SD")
+            (fake_sd_src_dir / "helper.dll").write_bytes(b"DLL")
+            with mock.patch.object(build_desktop, "DIST_APP_DIR", fake_dist):
+                bundled = build_desktop._bundle_sdcpp_if_available(explicit_sdcpp=str(fake_sd_exe))
+                self.assertTrue(bundled)
+                self.assertTrue((fake_dist / "sdcpp" / "sd-cli.exe").is_file())
+                self.assertTrue((fake_dist / "sdcpp" / "helper.dll").is_file())
+                build_desktop._write_license_notices(bundled_qil=True, bundled_sdcpp=True)
+                notices = (fake_dist / "THIRD_PARTY_LICENSES.txt").read_text(encoding="utf-8")
+                self.assertIn("Mats2208/qwen-image-local", notices)
+                self.assertIn("leejet/stable-diffusion.cpp", notices)
+                self.assertIn("ggml", notices)
+                self.assertTrue((fake_dist / "LICENSE").is_file())
+                self.assertIn("GNU AFFERO GENERAL PUBLIC LICENSE", (fake_dist / "LICENSE").read_text(encoding="utf-8")[:400])
+
 
 if __name__ == "__main__":
     unittest.main()

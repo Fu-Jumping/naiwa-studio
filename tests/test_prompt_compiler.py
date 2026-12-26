@@ -916,7 +916,38 @@ class TestPromptCompiler(unittest.TestCase):
         self.assertEqual(len(t_clay.reference_images), 3)
         self.assertIn("四条短腿稳稳着地绝不抬爪抱物", t_clay.instruction)
         self.assertIn("绝不是纯色摄影棚背景墙", t_clay.instruction)
+        self.assertIn("圆顶无动物耳", t_clay.instruction)
         self.assertLess(len(t_clay.instruction), 780)
+
+    def test_earless_vs_eared_group_guardrail(self) -> None:
+        # Earless chars sharing a group frame with an eared char (naimao/naigou/naishu) get "圆顶无动物耳"
+        t_mixed = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa", "naidan", "naimao"],
+                gen_mode="group",
+                scene_text="三位好朋友一起坐在草地公园吃水果",
+                style_mode="world",
+                style_id="pastel_mist",
+                ratio="16:9",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("大奶蛙双臂自然持物动作" if "举" in t_mixed.instruction else "，圆顶无动物耳", t_mixed.instruction)
+        self.assertGreaterEqual(t_mixed.instruction.count("圆顶无动物耳"), 2)
+
+        # Pure earless group MUST omit the extra clause
+        t_earless = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa", "naidan"],
+                gen_mode="group",
+                scene_text="两位好朋友一起坐在草地公园喝水",
+                style_mode="world",
+                style_id="pastel_mist",
+                ratio="16:9",
+            ),
+            self.presets,
+        )[0]
+        self.assertNotIn("圆顶无动物耳", t_earless.instruction)
 
 
 if __name__ == "__main__":
