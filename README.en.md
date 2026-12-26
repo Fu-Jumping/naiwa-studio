@@ -44,7 +44,13 @@ Reference-locked character identity · Blank-Canvas-First free scene composition
 - **Style-Scoped Scene Presets + Orthogonal Action & Outfit Presets**: All **18 original style boards** (6 Photography, 4 Classic Painting, 4 Printmaking, 4 Craft/Future) each ship with 2–3 exclusive environment-only scene presets (**45** exclusive scenes, plus `free` = **46** total) that switch dynamically with the active style, while a parallel **Action & Outfit Preset** library (`presets/actions.json`, **19** poses/props/wearables + `none` = **20** total) stays 100% independent of styles & scenes and automatically triggers armless/quadruped anatomy guardrails. Free-text and uploaded image styles plus two-layer conflict resolution remain fully supported.
 - **Single, Multi-Variation (1 / 2 / 4), Character Set & Group Modes**: Stream images into the stage as each finishes, compare in Grid or Focused Filmstrip view, reroll individual cards, or create custom `Nai-XX` 3-view sheets in a guided 2-step wizard.
 - **Offline Post-Captioning & Persistent Works Library**: Burn crisp Chinese captions (`none` / `redbar` / `whitebar` / `topstroke`) onto finished outputs via Pillow while always keeping clean originals; filter, star, batch-manage, and export ZIP archives locally.
-- **Three Execution Channels**: Local `Qwen-Image-2.1` (`qil.exe` with 8 GB VRAM auxiliary-reference downscaling & live progress), Cloud OpenAI-compatible `/images/edits` multi-reference APIs, and zero-config offline Demo mode.
+- **Three Execution Channels**:
+  - **Local `Qwen-Image-2.1` (Offline & Free)** with two local runners selectable under **Settings → Generation Engine → Local Engine Settings** (defaults to `auto`):
+    - **Classic Runner (`qil.exe`)**: Recommended for 8 GB+ NVIDIA GPUs (driver 580+) for the fastest local inference.
+    - **Low-VRAM Compatible Runner (`sd-cli.exe`, powered by MIT-licensed `stable-diffusion.cpp`)**: Targets 4–6 GB or older-driver NVIDIA GPUs plus AMD and Intel Vulkan GPUs (≥ 16 GB system RAM recommended) with no Python, CUDA, or ComfyUI required. Shares the exact same `Qwen-Image-2.1` weights (`int8_convrot` + `w4a8` + `vae_bf16`, ~13.3 GB) with `qil.exe`.
+    - *Note*: Pure-CPU laptops should use Cloud API or Demo mode. Turnkey one-click binary downloads and packaging currently target Windows; macOS/Linux users can run browser mode with a manually built `sd-cli` or Cloud API.
+  - **Cloud API**: OpenAI-compatible `/images/edits` multi-reference APIs for thin-and-light laptops without compatible GPUs.
+  - **Demo Mode**: Zero-config offline preview with no GPU or API key required.
 
 ---
 
@@ -79,7 +85,7 @@ python desktop.py
 python build_desktop.py
 ```
 
-This embeds the Windows `PerMonitorV2` DPI manifest, optionally bundles the MIT-licensed `qil.exe` launcher (~5.24 MB, with `THIRD_PARTY_LICENSES.txt`; pass `--no-bundle-qil` to omit), and outputs `dist/NaiwaStudio/NaiwaStudio.exe` and `dist/NaiwaStudio-Windows-Portable.zip` (git-ignored). On a brand-new Windows PC with an 8 GB+ NVIDIA GPU (driver 580+), users simply unzip, launch `NaiwaStudio.exe`, and click **Settings → Generation Engine → One-Click Install** to download the isolated runtime and model weights onto a spacious non-C drive (resumable, with `hf-mirror` China mirror & Turbo 8-step options)—no manual Python, Git, CUDA, or ComfyUI installation required. In `.exe` mode, user creations and settings persist safely in `%LOCALAPPDATA%\NaiwaStudio\studio_data` across upgrades (or place an empty `portable.flag` next to `NaiwaStudio.exe` to keep `studio_data/` beside the executable).
+This embeds the Windows `PerMonitorV2` DPI manifest, automatically bundles MIT-licensed `qil.exe` (~5.2 MB) and `sd-cli.exe` (~33 MB Vulkan) into `dist/NaiwaStudio/` when found locally (with `LICENSE` and `THIRD_PARTY_LICENSES.txt` covering `qwen-image-local`, `stable-diffusion.cpp`, and `ggml`; pass `--no-bundle-qil`, `--no-bundle-sdcpp`, `--qil-path`, or `--sdcpp-path` to customize), and outputs `dist/NaiwaStudio/NaiwaStudio.exe` and `dist/NaiwaStudio-Windows-Portable.zip` (git-ignored). On a brand-new Windows PC, users simply unzip, launch `NaiwaStudio.exe`, and click **Settings → Generation Engine → One-Click Install**—8 GB+ NVIDIA GPUs (driver 580+) install the isolated `qil` runtime and weights, while 4–6 GB NVIDIA / AMD / Intel Vulkan GPUs download the shared ~13.3 GB weights directly for `sd-cli.exe` (resumable, with `hf-mirror` China mirror & Turbo 8-step options, no Python/CUDA/ComfyUI needed). In `.exe` mode, user creations and settings persist safely in `%LOCALAPPDATA%\NaiwaStudio\studio_data` across upgrades (or place an empty `portable.flag` next to `NaiwaStudio.exe` to keep `studio_data/` beside the executable).
 
 ### Option 3: Minimal Browser Mode (Cross-Platform, 2 Dependencies Only)
 
@@ -98,11 +104,14 @@ Useful flags:
 
 ## ⚙️ Engine Configuration (Guided Setup, One-Click Install, or `.env`)
 
-Configure directly in the **Setup Wizard** or **Settings → Generation Engine**—featuring live 7-item `qil doctor` diagnostics, NVIDIA GPU/driver checks, native desktop file browsing, resumable one-click non-C-drive local model installation, and a zero-charge **Test Cloud Connection** button—or copy [`.env.example`](.env.example) to `.env`:
+Configure directly in the **Setup Wizard** or **Settings → Generation Engine**—featuring a local runner selector (**Auto / Classic `qil` / Low-VRAM `sd.cpp`**), multi-vendor GPU & RAM detection, live 7-item `qil doctor` diagnostics, shared model-folder reuse, tunable `--max-vram` limits (`auto` / `3.5` / `4` / `5` / `6` / `8` GB), native desktop file/folder pickers, pure-Python resumable downloads (~13.3 GB, `hf-mirror` China mirror, non-C drive), and a zero-charge **Test Cloud Connection** button—or copy [`.env.example`](.env.example) to `.env`:
 
 ```env
-# Option 1: Local Qwen-Image-2.1 CLI (Recommended for 8 GB+ NVIDIA GPUs)
+# Option 1: Local Qwen-Image-2.1 Classic Engine (8 GB+ NVIDIA GPUs, driver 580+)
 NAIWA_QIL_PATH=C:\path\to\qil.exe
+# Optional: Low-VRAM Compatible Engine (4-6 GB NVIDIA / AMD / Intel Vulkan) & shared weights dir
+NAIWA_SDCPP_PATH=C:\path\to\sdcpp\sd-cli.exe
+NAIWA_SDCPP_MODELS_DIR=D:\qwen-image-local\models
 # Optional: used by hardware inspection to probe local ComfyUI availability
 NAIWA_LOCAL_ENDPOINT=http://127.0.0.1:8188
 
@@ -129,4 +138,6 @@ python -m unittest discover -s tests -v
 ## 📄 License & Non-Commercial Notice
 
 - Code, presets, and original style boards are released under the [GNU AGPL-3.0 License](LICENSE).
+- Vendored/optionally bundled third-party components (`Phosphor Icons`, `qil.exe`, and `stable-diffusion.cpp` / `ggml`) are licensed under the **MIT License**.
+- User-downloaded `Qwen-Image-2.1` model weights are not distributed with this repository and are governed by the **Alibaba Qwen Research License (non-commercial)**.
 - **Non-Commercial Fan Creation Notice**: Intended strictly for open-source technical learning and personal, non-commercial meme entertainment. Do not use generated assets for trademark registration or unauthorized commercial exploitation.

@@ -52,7 +52,10 @@
 - **后期配字与生图彻底分离**：支持「无配字 / 红底白字 / 底部白条 / 顶部描边大字」4 种梗图样式，由本地 Pillow 中文字体清晰渲染在成品原图上，杜绝 AI 写字乱码，且始终保留干净无字原图。
 - **作品库与完整本地管理**：所有生成记录与收藏持久化保存在本机隔离目录，支持按角色/类型/关键词筛选、收藏管理、批量收藏、批量删除与一键导出 ZIP 压缩包。
 - **三通道生图引擎自由切换**：
-  - **本地模型（`Qwen-Image-2.1`）**：对接本地 `qil.exe`（含 8 GB 显存多图参考自动缩略提速与实时进度反馈），完全离线零额外费用。
+  - **本地模型（`Qwen-Image-2.1`）**：完全离线、零额外费用，内置两种本地运行引擎（可在「设置 → 生图引擎 → 本地引擎设置」切换，默认按硬件自动推荐）：
+    - **经典引擎（`qil.exe`）**：推荐 8 GB 及以上 NVIDIA 独立显卡（驱动 580+），通过本地常驻引擎获得最快出图速度。
+    - **低显存兼容引擎（`sd-cli.exe`，基于 MIT 开源 `stable-diffusion.cpp`）**：面向 4–6 GB 显存旧 N 卡（或旧驱动 N 卡）以及 AMD / Intel Vulkan 显卡，无需安装 Python、CUDA 或 ComfyUI，自动按显存上限与系统内存协同运行（建议 ≥ 16 GB 内存），与经典引擎 100% 共用同一套 `Qwen-Image-2.1` 权重（`int8_convrot` + `w4a8` + `vae_bf16`，约 13.3 GB）。
+    - 说明：纯 CPU 或无独立/兼容显卡轻薄本仍推荐云端接口或演示模式；当前 Windows 提供完整一键下载与桌面打包体验，macOS / Linux 可使用浏览器模式并手动指定 `sd-cli` 或接入云端接口。
   - **云端接口（Cloud API）**：兼容 OpenAI `/images/edits` 多图参考接口，无独显轻薄本也能快速出图。
   - **演示模式（Demo）**：零配置、免显卡免密钥，打开即可体验全部界面与导出流程。
 
@@ -101,14 +104,15 @@ python desktop.py
 ### 方式二：打包成零门槛 Windows 独立 `.exe` 与绿色便携包（空白电脑开箱即用）
 
 ```bash
-# 一键生成图标、嵌入 PerMonitorV2 高分屏清单、内置 MIT 开源 qil.exe 并产出便携压缩包
+# 一键生成图标、嵌入 PerMonitorV2 高分屏清单、自动内置开源 qil.exe 与 sd-cli.exe 并产出便携压缩包
 python build_desktop.py
 ```
 
 构建完成后会在 `dist/` 目录生成（已被 `.gitignore` 忽略）：
 - `dist/NaiwaStudio/NaiwaStudio.exe`：直接双击打开独立软件窗口，无需安装 Python，支持双屏高清与原生贴靠。
-- `dist/NaiwaStudio/qil/qil.exe` 与 `THIRD_PARTY_LICENSES.txt`：构建时若本机检测到 `qil.exe`，会自动随便携包附带 MIT 开源本地启动器（约 5.24 MB）；新用户在空白 Windows 电脑解压后打开 **「配置向导」** 或 **「设置 → 生图引擎 → 一键安装运行环境与模型」**，即可自动下载运行环境与模型权重到指定的非 C 盘目录（支持 `hf-mirror` 国内镜像、Turbo 8 步版、实时进度与断点续传），全程无需手动装 Python、Git、CUDA 或 ComfyUI。
-- `dist/NaiwaStudio-Windows-Portable.zip`：可直接发给朋友解压即用的绿色便携包（如需不含 `qil.exe` 的精简包可加 `--no-bundle-qil`）。
+- `dist/NaiwaStudio/qil/qil.exe` 与 `dist/NaiwaStudio/sdcpp/sd-cli.exe`：构建时若本机检测到这两个程序，会自动随便携包分别附带 MIT 开源的经典启动器（约 5.2 MB）和低显存兼容引擎（约 33 MB），并同步写入 `LICENSE`（GNU AGPL-3.0）与 `THIRD_PARTY_LICENSES.txt`（含 `qwen-image-local` 及 `stable-diffusion.cpp` / `ggml` 完整 MIT 授权声明）。如需精简包或显式指定路径，可使用 `--no-bundle-qil`、`--no-bundle-sdcpp`、`--qil-path`、`--sdcpp-path`。
+- **开箱即用**：8 GB+ NVIDIA 独显（驱动 580+）可在 **「配置向导」** 或 **「设置 → 生图引擎」** 中一键安装运行环境与权重；4–6 GB 旧 N 卡或 AMD / Intel 显卡可直接走低显存兼容引擎一键下载共用权重（约 13.3 GB，支持 `hf-mirror` 国内镜像、Turbo 8 步版、实时进度与断点续传，不占 C 盘，全程无需手动装 Python、Git、CUDA 或 ComfyUI）。
+- `dist/NaiwaStudio-Windows-Portable.zip`：可直接发给朋友解压即用的绿色便携包。
 - **作品持久化说明**：独立 `.exe` 默认将作品、收藏与设置保存在 `%LOCALAPPDATA%\NaiwaStudio\studio_data`（升级替换程序不丢图）；若希望以 U 盘绿色模式保存在程序旁边，在 `NaiwaStudio.exe` 同级新建一个空文件 `portable.flag` 即可。
 
 ### 方式三：极简浏览器网页模式（跨平台 / 仅需 2 个轻量依赖）
@@ -133,13 +137,19 @@ python start.py --no-browser --port 8765
 ## ⚙️ 生图引擎配置（界面体检 / 一键安装 / `.env` 均可）
 
 你可以直接在 **「配置向导」** 或 **「设置 → 生图引擎」** 中可视化完成全部配置：
-- **本地模型**：自动运行 `qil doctor` 逐项核对 7 个运行组件与模型权重、检测 NVIDIA 显卡显存/驱动版本（需 580+）与硬盘剩余空间；桌面版支持原生 **「浏览…」** 定位 `qil.exe`，缺失模型时可点击 **「一键安装运行环境与模型」** 将运行环境与权重统一安装到非 C 盘目录（支持国内镜像、实时 7 步进度与断点续传，装完自动切换本地模型）。
+- **本地模型（经典引擎 + 低显存兼容引擎）**：
+  - 在 **「本地引擎设置 → 运行引擎」** 中可选 **「自动推荐 / 经典引擎 / 低显存兼容」**，顶层仍保持简洁的三通道入口。
+  - **经典引擎（`qil.exe`）**：自动运行 `qil doctor` 逐项核对 7 个运行组件与模型权重、检测 NVIDIA 显卡显存/驱动版本（需 580+）与硬盘剩余空间；支持一键将运行环境与权重安装到非 C 盘目录。
+  - **低显存兼容引擎（`sd-cli.exe`）**：自动识别 AMD / Intel Vulkan 显卡、4–6 GB 或旧驱动 N 卡以及系统内存容量，支持手动指定或自动复用经典引擎的模型目录、手动调节显存上限（自动估算 / 3.5 / 4 / 5 / 6 / 8 GB），并提供纯 Python 断点续传一键安装（约 13.3 GB，支持 `hf-mirror` 国内镜像，不占 C 盘，免装 Python/CUDA/ComfyUI）。
 - **云端接口**：内置 **「测试云端连通」** 按钮，零费用验证接口地址、模型可用性与 API Key 有效性。
 - **`.env` 预设**：也可将 [`.env.example`](.env.example) 复制为 `.env` 进行预设：
 
 ```env
-# 路线一：本地 Qwen-Image-2.1 命令行程序（推荐 8 GB+ NVIDIA 显卡）
+# 路线一：本地 Qwen-Image-2.1 经典引擎（推荐 8 GB+ NVIDIA 显卡，驱动 580+）
 NAIWA_QIL_PATH=C:\path\to\qil.exe
+# 可选：低显存兼容引擎 sd-cli.exe 与共用模型权重目录（4-6 GB 旧 N 卡 / AMD / Intel）
+NAIWA_SDCPP_PATH=C:\path\to\sdcpp\sd-cli.exe
+NAIWA_SDCPP_MODELS_DIR=D:\qwen-image-local\models
 # 可选：用于环境体检探测本机 ComfyUI 是否在线
 NAIWA_LOCAL_ENDPOINT=http://127.0.0.1:8188
 
@@ -176,9 +186,9 @@ nawa/
 │   ├── runtime_paths.py         # 源码 / 独立 EXE 路径与持久化数据目录分离器
 │   ├── server.py                # 本地 HTTP 服务、一键安装管理与流式多图任务队列
 │   ├── prompt_compiler.py       # 五层自由编译器、防冲突四槽让位与空白画布路由
-│   ├── backends.py              # 本地千问（含 8 GB 显存加速）/ 云端多图 / 演示引擎
+│   ├── backends.py              # 本地千问（qil.exe 经典 + sd-cli.exe 低显存兼容）/ 云端多图 / 演示引擎
 │   ├── captioner.py             # 本地 Pillow 中文字体后期配字渲染器
-│   ├── setup_manager.py         # 显卡/驱动/qil 体检、零费用云端测通与后台一键安装器
+│   ├── setup_manager.py         # 多品牌显卡与内存识别、qil/sd.cpp 体检、云端测通与断点续传安装器
 │   ├── storage.py               # 原子持久化存储、安全传图校验与 ZIP 打包
 │   ├── presets_loader.py        # 预设加载与索引器
 │   └── web/                     # 零编译原生 HTML/CSS/JS、圆角自定义控件与离线图标库
@@ -207,5 +217,7 @@ python -m unittest discover -s tests -v
 
 ## 📄 开源协议与非商业声明
 
-- 本项目代码与原创配置、原创风格参考板以 [GNU AGPL-3.0](LICENSE) 开源。
+- 本项目代码、原创配置与原创风格参考板以 [GNU AGPL-3.0](LICENSE) 开源。
+- 第三方内置/随包组件（`Phosphor Icons` 图标库，以及打包时可选附带的 `qil.exe` 与 `stable-diffusion.cpp` / `ggml`）均遵循 **MIT License**。
+- 用户按需下载的 `Qwen-Image-2.1` 模型权重不随仓库分发，其使用遵循 **Alibaba Qwen Research License（非商业研究授权）**。
 - **非商业二次创作声明**：本项目仅用于开源技术研究与个人非商业娱乐表情包创作，请勿用于商标抢注、未经授权的商业授权或商业盈利运营。
