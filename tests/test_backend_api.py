@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import tempfile
 import threading
 import time
@@ -20,6 +21,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 class TestBackendAPI(unittest.TestCase):
     def setUp(self) -> None:
+        self._prev_upd_disable = os.environ.get("NAIWA_DISABLE_UPDATE_CHECK")
+        os.environ["NAIWA_DISABLE_UPDATE_CHECK"] = "1"
         self._tmp = tempfile.TemporaryDirectory()
         self.data_dir = Path(self._tmp.name) / "studio_data"
         self.server = create_server(host="127.0.0.1", port=0, repo_root=REPO_ROOT, data_dir=self.data_dir)
@@ -37,6 +40,10 @@ class TestBackendAPI(unittest.TestCase):
         self.thread.join(timeout=2.0)
         self.mock_cloud.stop()
         self._tmp.cleanup()
+        if self._prev_upd_disable is None:
+            os.environ.pop("NAIWA_DISABLE_UPDATE_CHECK", None)
+        else:
+            os.environ["NAIWA_DISABLE_UPDATE_CHECK"] = self._prev_upd_disable
 
     def _wait_job(self, job_id: str, timeout: float = 15.0) -> dict:
         deadline = time.time() + timeout

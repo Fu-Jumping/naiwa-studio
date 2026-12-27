@@ -7,6 +7,7 @@ import csv
 import ctypes
 import hashlib
 import json
+import logging
 import os
 import platform
 import re
@@ -25,6 +26,8 @@ from typing import Any
 import requests
 
 from app.runtime_paths import get_app_dir, get_default_data_dir
+
+_log = logging.getLogger("naiwa.setup")
 
 KNOWN_QIL_CANDIDATES: tuple[str, ...] = (
     r"C:\Program Files\qwen-image-local\qil.exe",
@@ -1151,8 +1154,15 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest().lower()
 
 
-def _extract_sdcpp_zip_safe(zip_path: Path, dst_dir: Path) -> Path:
-    """Safely extract `sd-cli.exe` archive via staging dir with Zip Slip, Zip-bomb, symlink & collision guards."""
+def _extract_sdcpp_zip_safe(
+    zip_path: Path,
+    dst_dir: Path,
+    *,
+    allowed_exe_names: set[str] | None = None,
+    missing_label: str = "sd-cli.exe",
+) -> Path:
+    """Safely extract a binary archive via staging dir with Zip Slip, Zip-bomb, symlink & collision guards."""
+    target_names = allowed_exe_names if allowed_exe_names is not None else ALLOWED_SDCPP_NAMES
     dst_dir.mkdir(parents=True, exist_ok=True)
     dst_resolved = dst_dir.resolve()
     staging_dir = Path(tempfile.mkdtemp(prefix=".sdcpp_extract_", dir=str(dst_resolved.parent)))
@@ -1205,20 +1215,20 @@ def _extract_sdcpp_zip_safe(zip_path: Path, dst_dir: Path) -> Path:
                             raise ValueError("压缩包解压体积超过安全上限")
                         out_fh.write(chunk)
                 staged_files.append(target)
-                if flat_name.lower() in ALLOWED_SDCPP_NAMES:
+                if flat_name.lower() in target_names:
                     if platform.system() != "Windows":
                         target.chmod(target.stat().st_mode | 0o755)
                     exe_staged_name = flat_name
 
         if exe_staged_name is None:
-            raise RuntimeError("解压后的压缩包中未找到 sd-cli.exe 程序文件")
+            raise RuntimeError(f"解压后的压缩包中未找到 {missing_label} 程序文件")
 
         # Move validated files into dst_dir only after the entire archive passes checks
         for src_file in staged_files:
             os.replace(src_file, dst_resolved / src_file.name)
         exe_final = (dst_resolved / exe_staged_name).resolve()
         if not exe_final.is_file():
-            raise RuntimeError("解压后的压缩包中未找到 sd-cli.exe 程序文件")
+            raise RuntimeError(f"解压后的压缩包中未找到 {missing_label} 程序文件")
         return exe_final
     finally:
         shutil.rmtree(staging_dir, ignore_errors=True)
@@ -1389,6 +1399,7 @@ class LocalSetupRunner:
         last_lines: list[str] = []
         done_steps: set[str] = set()
         models_path = Path(models_dir)
+        _log.info("qil setup started source=%s speed=%s", source, speed)
         try:
             models_path.mkdir(parents=True, exist_ok=True)
             if runtime_dir:
@@ -1518,6 +1529,7 @@ class LocalSetupRunner:
                 pass
 
             if self._cancel.is_set():
+                _log.info("qil setup cancelled")
                 with self._lock:
                     self._state.update(
                         running=False,
@@ -1526,6 +1538,7 @@ class LocalSetupRunner:
                         finishedAt=time.time(),
                     )
             elif proc.returncode == 0:
+                _log.info("qil setup completed")
                 with self._lock:
                     self._state.update(
                         running=False,
@@ -1538,6 +1551,7 @@ class LocalSetupRunner:
                     )
             else:
                 tail = " | ".join(last_lines[-3:]) or f"exit={proc.returncode}"
+                _log.error("qil setup failed rc=%s tail=%s", proc.returncode, tail[:260])
                 with self._lock:
                     self._state.update(
                         running=False,
@@ -1547,6 +1561,7 @@ class LocalSetupRunner:
                         finishedAt=time.time(),
                     )
         except Exception as exc:
+            _log.exception("qil setup exception: %s", exc)
             with self._lock:
                 self._state.update(
                     running=False,
@@ -1826,6 +1841,7 @@ class LocalSetupRunner:
         model_url_builder: Any | None,
     ) -> None:
         final_sdcpp_exe = existing_sdcpp
+        _log.info("sdcpp setup started source=%s tasks=%d", source, len(tasks))
         try:
             models_path.mkdir(parents=True, exist_ok=True)
             sdcpp_dir.mkdir(parents=True, exist_ok=True)
@@ -1880,6 +1896,7 @@ class LocalSetupRunner:
                     if final_sdcpp_exe is not None:
                         self._state["sdcppPath"] = str(final_sdcpp_exe)
 
+            _log.info("sdcpp setup completed steps=%d", total_steps)
             with self._lock:
                 self._state.update(
                     running=False,
@@ -1893,6 +1910,7 @@ class LocalSetupRunner:
                     finishedAt=time.time(),
                 )
         except InterruptedError:
+            _log.info("sdcpp setup cancelled")
             with self._lock:
                 self._state.update(
                     running=False,
@@ -1901,6 +1919,7 @@ class LocalSetupRunner:
                     finishedAt=time.time(),
                 )
         except Exception as exc:
+            _log.exception("sdcpp setup failed: %s", exc)
             with self._lock:
                 self._state.update(
                     running=False,

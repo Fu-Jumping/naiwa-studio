@@ -1,0 +1,170 @@
+/* ==========================================================================
+   Phosphor Icons Base + Universal Solid-Fill on Selected / Active States!
+   ========================================================================== */
+.ph {
+  font-size: 16px;
+  line-height: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+}
+
+/* Selected/active/starred/expanded interactive buttons switch their Phosphor icon to SOLID FILL + brand accent! */
+:is(button, a, [role="tab"], [role="option"]):is(.active, [aria-pressed="true"], .starred, [aria-checked="true"], .selected, [aria-expanded="true"]) .ph {
+  font-family: "Phosphor-Fill" !important;
+  color: var(--accent);
+}
+
+/* Dark-gray segmented active pills always use exact bright brand milk-yellow (#f2cf5b) icon */
+:is(.mini-seg-btn.active, .pill-btn.active, .pop-char-btn[aria-pressed="true"], .wb-char-btn[aria-pressed="true"], .base-char-btn.active) .ph {
+  color: var(--brand-yellow);
+}
+
+/* Keep solid-yellow primary buttons & yellow selection badges using high-contrast dark ink on their icons */
+:is(.pill-btn-accent, .tool-btn-accent, .generate-btn) .ph,
+.work-card.selected .work-select-badge .ph {
+  font-family: "Phosphor-Fill" !important;
+  color: var(--accent-fg);
+}
+
+.visually-hidden {
+  position: absolute;
+  inline-size: 1px;
+  block-size: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+
+/* Soft, understated neutral focus feedback (zero loud colored focus rings!) */
+:where(button, a, input, textarea, select, [tabindex]):focus {
+  outline: none;
+}
+
+:where(button, a, input, textarea, select, [tabindex]):focus-visible {
+  outline: 1.5px solid var(--focus-ring);
+  outline-offset: 1px;
+}
+
+:where(input:not([type="checkbox"]), textarea, select):focus {
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 2px var(--focus-halo);
+}
+
+:where(button, .tool-btn) {
+  font: inherit;
+  color: inherit;
+  cursor: pointer;
+  transition: background-color 140ms ease-out, border-color 140ms ease-out, box-shadow 140ms ease-out, scale 120ms ease-out;
+}
+
+:where(button, .tool-btn):active {
+  scale: 0.97;
+}
+
+/* Sliding Toggle Switch */
+input.toggle-switch {
+  appearance: none;
+  -webkit-appearance: none;
+  position: relative;
+  inline-size: 40px;
+  block-size: 22px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-hover);
+  margin: 0;
+  cursor: pointer;
+  flex: 0 0 auto;
+  transition: background-color 160ms ease-out, border-color 160ms ease-out;
+}
+
+input.toggle-switch::after {
+  content: "";
+  position: absolute;
+  inset-block-start: 2px;
+  inset-inline-start: 2px;
+  inline-size: 16px;
+  block-size: 16px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, 0.25);
+  transition: transform 160ms ease-out;
+}
+
+input.toggle-switch:checked {
+  background: var(--switch-on);
+  border-color: transparent;
+}
+
+input.toggle-switch:checked::after {
+  transform: translateX(18px);
+  background: var(--accent-fg);
+}
+
+input.toggle-switch-sm {
+  inline-size: 32px;
+  block-size: 18px;
+}
+
+input.toggle-switch-sm::after {
+  inline-size: 12px;
+  block-size: 12px;
+}
+
+input.toggle-switch-sm:checked::after {
+  transform: translateX(14px);
+}
+
+/* Non-blocking Top-Center Toast */
+.toast-card {
+  position: fixed;
+  inset: 54px auto auto 50%;
+  translate: -50% 0;
+  margin: 0;
+  align-items: center;
+  gap: 10px;
+  max-inline-size: min(420px, calc(100dvw - 32px));
+  padding: 9px 12px 9px 14px;
+  border-radius: 13px;
+  border: 1px solid var(--border-strong);
+  background: var(--canvas-bg);
+  color: var(--text);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.3);
+  font-size: 13px;
+  opacity: 0;
+  transition-property: opacity, transform, display, overlay;
+  transition-duration: 180ms;
+  transition-timing-function: ease-out;
+  transition-behavior: allow-discrete;
+}
+
+.toast-card:is(:popover-open, .\:popover-open) {
+  display: flex;
+  opacity: 1;
+  @starting-style { opacity: 0; }
+  @media (prefers-reduced-motion: no-preference) {
+    transform: translateY(0);
+    @starting-style { transform: translateY(-6px); }
+  }
+}
+
+.toast-dot {
+  inline-size: 8px;
+  block-size: 8px;
+  border-radius: 999px;
+  background: var(--amber);
+  flex: 0 0 auto;
+}
+
+.toast-message { flex: 1 1 auto; }
+
+.toast-action-btn {
+  padding: 4px 9px;
+  border-radius: 8px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  font-size: 12px;
+  font-weight: 600;
+}
+

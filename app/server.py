@@ -5,16 +5,21 @@ from __future__ import annotations
 import base64
 import binascii
 import copy
+import io
 import json
+import logging
 import mimetypes
 import os
+import platform
 import queue
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
 import uuid
+import zipfile
 from email.parser import BytesParser
 from email.policy import default as email_default_policy
 from http import HTTPStatus
@@ -31,8 +36,10 @@ from app.backends import (
     check_sdcpp_vram_preflight,
 )
 from app.captioner import is_caption_active, normalize_caption_config
+from app.logging_setup import redact_text, register_secret, scrub_home_dir, setup_logging, shutdown_logging
 from app.presets_loader import PresetBundle, load_presets
 from app.prompt_compiler import CompileRequest, compile_generation_tasks, enhance_scene_prompt
+from app.runtime_paths import is_frozen
 from app.setup_manager import (
     VALID_LOCAL_BACKEND_MODES,
     VALID_SDCPP_VRAM_OPTIONS,
@@ -47,7 +54,10 @@ from app.setup_manager import (
     test_cloud_connection,
 )
 from app.storage import StudioStorage
+from app.update_check import check_latest_release
 
+
+_log = logging.getLogger("naiwa.server")
 
 _ENV_CACHE_TTL_SEC = 20.0
 _ENV_CACHE_LOCK = threading.Lock()
@@ -174,6 +184,96 @@ def _parse_optional_str(raw: Any, field_name: str, default: str = "") -> str:
 
 def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"JSON 包含非法数值常量：{token}")
+
+
+def _get_git_short_head(repo_root: Path) -> str | None:
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "--short", "HEAD"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        if res.returncode == 0:
+            head = res.stdout.strip()
+            return head or None
+    except Exception:
+        pass
+    return None
+
+
+def _mask_sensitive_fields(obj: Any) -> Any:
+    if isinstance(obj, list):
+        return [_mask_sensitive_fields(x) for x in obj]
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            low = str(k).lower()
+            if (
+                ("api_key" in low and not low.endswith("_set") and not low.endswith("_masked"))
+                or "secret" in low
+                or "password" in low
+                or low in ("token", "access_token", "auth_token", "authorization")
+            ):
+                out[k] = "***" if v else ""
+            else:
+                out[k] = _mask_sensitive_fields(v)
+        return out
+    return obj
+
+
+def _build_diagnostics_zip(
+    repo_root: Path,
+    storage: StudioStorage,
+) -> bytes:
+    """Assemble a redacted ZIP archive of logs, environment snapshot, settings, and system metadata."""
+    internal_settings = storage.get_internal_settings()
+    raw_secret = str(internal_settings.get("cloud_api_key") or "").strip()
+    if raw_secret:
+        register_secret(raw_secret)
+
+    def _clean_text(raw: str) -> str:
+        return scrub_home_dir(redact_text(raw))
+
+    def _clean_json(payload: Any) -> bytes:
+        text = json.dumps(_mask_sensitive_fields(payload), ensure_ascii=False, indent=2)
+        return _clean_text(text).encode("utf-8")
+
+    env_info = inspect_environment(repo_root, internal_settings, data_dir=storage.data_dir)
+    pub_settings = storage.get_public_settings()
+    frozen = is_frozen()
+    system_info = {
+        "appVersion": APP_VERSION,
+        "frozen": frozen,
+        "platform": platform.platform(),
+        "python": sys.version,
+        "gitHead": None if frozen else _get_git_short_head(repo_root),
+        "dataDir": str(storage.data_dir),
+    }
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        logs_dir = storage.data_dir / "logs"
+        if logs_dir.is_dir():
+            for log_file in sorted(logs_dir.glob("naiwa.log*")):
+                if log_file.is_file():
+                    try:
+                        content = log_file.read_text(encoding="utf-8", errors="replace")
+                        zf.writestr(f"logs/{log_file.name}", _clean_text(content).encode("utf-8"))
+                    except OSError:
+                        pass
+        desktop_log = storage.data_dir / "desktop_error.log"
+        if desktop_log.is_file():
+            try:
+                content = desktop_log.read_text(encoding="utf-8", errors="replace")
+                zf.writestr("desktop_error.log", _clean_text(content).encode("utf-8"))
+            except OSError:
+                pass
+        zf.writestr("environment.json", _clean_json(env_info))
+        zf.writestr("settings.json", _clean_json(pub_settings))
+        zf.writestr("system.json", _clean_json(system_info))
+    return buf.getvalue()
 
 
 def _scrub_obj_secrets(obj: Any, secret: str) -> Any:
@@ -492,6 +592,15 @@ class JobManager:
                 self._jobs[job_id] = job
                 self._cancels[job_id] = cancel_ev
                 snapshot = self._public_job_locked(job)
+            _log.info(
+                "job queued id=%s channel=%s quality=%s mode=%s count=%d prompt_len=%d",
+                job_id,
+                channel,
+                quality,
+                gen_mode,
+                total_count,
+                sum(len(u["task"].instruction) for u in units),
+            )
             self._queue.put(job_id)
             return snapshot
 
@@ -625,6 +734,7 @@ class JobManager:
             try:
                 self._execute_job(job_id)
             except Exception as exc:
+                _log.exception("job failed id=%s err=%s", job_id, exc)
                 discard_target = None
                 with self._lock:
                     j = self._jobs.get(job_id)
@@ -656,6 +766,7 @@ class JobManager:
                 discard_target = (job["sessionId"], job["runId"])
                 job["runId"] = None
                 job["activeRunIndex"] = None
+        _log.info("job cancelled id=%s completed=%d/%d", job.get("id"), done_n, tot_n)
         if discard_target:
             self.storage.discard_empty_run(*discard_target)
 
@@ -856,6 +967,14 @@ class JobManager:
                 job["completedCount"] = len(job["items"])
                 if idx == 0 and replace_run_id and not job["rerollWorkId"]:
                     job["replacedRunId"] = replace_run_id
+            _log.info(
+                "job item done id=%s idx=%d/%d elapsed=%.1fs seed=%s",
+                job_id,
+                idx + 1,
+                len(units),
+                float(res.elapsed_sec),
+                res.seed,
+            )
 
         with self._lock:
             job["status"] = "completed"
@@ -881,14 +1000,35 @@ class NaiwaServer(ThreadingHTTPServer):
         self.assets_root = (self.repo_root / "assets").resolve()
         self.presets = load_presets(self.repo_root)
         self.storage = StudioStorage(self.repo_root, self.presets, data_dir=data_dir)
+        setup_logging(self.storage.data_dir)
+        initial_secret = str(self.storage.get_internal_settings().get("cloud_api_key") or "").strip()
+        if initial_secret:
+            register_secret(initial_secret)
         self.gpu_lock = threading.Lock()
         self.setup_runner = LocalSetupRunner()
         self._shutdown_event = threading.Event()
         self._preview_lock = threading.Lock()
         self._preview_procs: set[Any] = set()
         # Bind socket BEFORE spawning background worker thread so port-in-use OSError leaves zero orphan threads
-        super().__init__(server_address, NaiwaRequestHandler)
+        try:
+            super().__init__(server_address, NaiwaRequestHandler)
+        except Exception:
+            shutdown_logging()
+            raise
         self.jobs = JobManager(self.presets, self.storage, gpu_lock=self.gpu_lock, repo_root=self.repo_root)
+        _log.info(
+            "server started version=%s port=%d data_dir=%s platform=%s python=%s frozen=%s",
+            APP_VERSION,
+            self.server_port,
+            self.storage.data_dir,
+            platform.platform(),
+            platform.python_version(),
+            is_frozen(),
+        )
+
+    def server_close(self) -> None:
+        super().server_close()
+        shutdown_logging()
 
     def _make_preview_proc_register(self) -> Callable[[Any | None], None]:
         last: list[Any] = [None]
@@ -1167,6 +1307,25 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, self.server.storage.get_public_settings(), head_only=head_only)
                 return
 
+            if path == "/api/update-check":
+                settings = self.server.storage.get_internal_settings()
+                if not settings.get("update_check_enabled", True):
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {
+                            "enabled": False,
+                            "current": APP_VERSION,
+                            "latest": None,
+                            "hasUpdate": False,
+                            "url": "",
+                            "name": "",
+                        },
+                        head_only=head_only,
+                    )
+                    return
+                self._send_json(HTTPStatus.OK, check_latest_release(APP_VERSION), head_only=head_only)
+                return
+
             if path == "/api/sessions":
                 self._send_json(HTTPStatus.OK, {"sessions": self.server.storage.list_sessions()}, head_only=head_only)
                 return
@@ -1196,6 +1355,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 return
             self._serve_file(self.server.web_root, path, head_only=head_only)
         except Exception as exc:
+            _log.exception("Unhandled %s error on %s", "HEAD" if head_only else "GET", self.path)
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)}, head_only=head_only)
 
     def do_GET(self) -> None:  # noqa: N802
@@ -1203,6 +1363,447 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
     def do_HEAD(self) -> None:  # noqa: N802
         self._handle_get_or_head(head_only=True)
+
+    _POST_EXACT_ROUTES: dict[str, str] = {
+        "/api/generate": "_post_generate",
+        "/api/enhance-prompt": "_post_enhance_prompt",
+        "/api/sessions": "_post_create_session",
+        "/api/works/batch-star": "_post_works_batch_star",
+        "/api/works/batch-delete": "_post_works_batch_delete",
+        "/api/works/batch-caption": "_post_works_batch_caption",
+        "/api/works/export-zip": "_post_works_export_zip",
+        "/api/diagnostics/export": "_post_diagnostics_export",
+        "/api/custom-characters/preview": "_post_custom_char_preview",
+        "/api/custom-characters/save": "_post_custom_char_save",
+        "/api/setup/test-engine": "_post_setup_test_engine",
+        "/api/setup/test-cloud": "_post_setup_test_cloud",
+        "/api/setup/install-local": "_post_setup_install_local",
+        "/api/setup/install-cancel": "_post_setup_install_cancel",
+    }
+
+    _POST_PATTERN_ROUTES: tuple[tuple[Callable[[str], bool], str], ...] = (
+        (lambda p: p.startswith("/api/jobs/") and p.endswith("/cancel"), "_post_job_cancel"),
+        (lambda p: p.startswith("/api/works/") and p.endswith("/star"), "_post_work_star"),
+        (lambda p: p.startswith("/api/works/") and p.endswith("/caption-preview"), "_post_work_caption_preview"),
+        (lambda p: p.startswith("/api/works/") and p.endswith("/caption"), "_post_work_caption"),
+    )
+
+    def _post_upload_style_ref(self, path: str) -> None:
+        ctype = (self.headers.get("Content-Type") or "").strip()
+        if "multipart/form-data" in ctype.lower():
+            raw_len = self.headers.get("Content-Length") or "0"
+            try:
+                length = int(raw_len.strip())
+            except ValueError:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的上传大小请求头"})
+                return
+            if length <= 0 or length > 20 * 1024 * 1024:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "上传文件大小超出限制"})
+                return
+            raw_body = self.rfile.read(length)
+            safe_ctype = ctype.replace("\r", "").replace("\n", "")
+            msg = BytesParser(policy=email_default_policy).parsebytes(
+                f"Content-Type: {safe_ctype}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8") + raw_body
+            )
+            file_bytes = None
+            file_name = "ref.png"
+            if msg.is_multipart():
+                for part in msg.iter_parts():
+                    if part.get_content_disposition() == "form-data" and part.get_filename():
+                        file_name = part.get_filename()
+                        file_bytes = part.get_payload(decode=True)
+                        break
+            if not file_bytes:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "缺少上传图片文件"})
+                return
+            saved = self.server.storage.save_uploaded_style_ref(file_name, file_bytes)
+            self._send_json(HTTPStatus.OK, saved)
+            return
+
+        body = self._read_json_body()
+        b64_data = str(body.get("dataUrl") or "")
+        if "," in b64_data:
+            b64_data = b64_data.split(",", 1)[1]
+        try:
+            raw_bytes = base64.b64decode(b64_data, validate=True)
+        except (ValueError, binascii.Error) as exc:
+            raise ValueError("上传图片数据格式无效") from exc
+        saved = self.server.storage.save_uploaded_style_ref(str(body.get("filename") or "ref.png"), raw_bytes)
+        self._send_json(HTTPStatus.OK, saved)
+
+    def _post_generate(self, path: str, body: dict[str, Any]) -> None:
+        job = self.server.jobs.submit_generation(body)
+        self._send_json(HTTPStatus.ACCEPTED, job)
+
+    def _post_job_cancel(self, path: str, body: dict[str, Any]) -> None:
+        job_id = self._decode_segment(path[len("/api/jobs/") : -len("/cancel")])
+        ok = self.server.jobs.cancel_job(job_id) if job_id else False
+        self._send_json(HTTPStatus.OK, {"cancelled": ok})
+
+    def _post_enhance_prompt(self, path: str, body: dict[str, Any]) -> None:
+        scene_text = str(body.get("scene") or "")[:1000]
+        style_mode = str(body.get("styleMode") or "world")
+        style_id = body.get("worldId")
+        style = self.server.presets.get_style(str(style_id), strict=True) if (style_mode == "world" and style_id) else None
+        enhanced = enhance_scene_prompt(scene_text, style=style)
+        self._send_json(HTTPStatus.OK, {"enhanced": enhanced})
+
+    def _post_create_session(self, path: str, body: dict[str, Any]) -> None:
+        sess = self.server.storage.create_session(body)
+        self._send_json(HTTPStatus.CREATED, sess)
+
+    def _post_works_batch_star(self, path: str, body: dict[str, Any]) -> None:
+        ids = _parse_str_list(body.get("workIds"), "workIds", allow_empty=True)
+        starred = bool(_parse_optional_bool(body.get("starred"), "starred", True))
+        count = self.server.storage.batch_star_works(ids, starred)
+        self._send_json(HTTPStatus.OK, {"updated": count})
+
+    def _post_works_batch_delete(self, path: str, body: dict[str, Any]) -> None:
+        ids = _parse_str_list(body.get("workIds"), "workIds", allow_empty=True)
+        self.server.jobs.cancel_jobs_for_works(ids)
+        count, removed_runs = self.server.storage.delete_works(ids)
+        for rid in removed_runs:
+            self.server.jobs.cancel_jobs_for_run(rid)
+        self._send_json(HTTPStatus.OK, {"deleted": count, "sessions": self.server.storage.list_sessions()})
+
+    def _post_works_batch_caption(self, path: str, body: dict[str, Any]) -> None:
+        ids = _parse_str_list(body.get("workIds"), "workIds")
+        cap_style = _parse_optional_str(body.get("captionStyle"), "captionStyle", "none") or "none"
+        cap_text = _parse_optional_str(body.get("captionText"), "captionText", "")
+        items = self.server.storage.batch_apply_work_caption(
+            ids,
+            style=cap_style,
+            text=cap_text,
+            caption_config=body.get("captionConfig"),
+        )
+        self._send_json(HTTPStatus.OK, {"updated": len(items), "items": items})
+
+    def _post_works_export_zip(self, path: str, body: dict[str, Any]) -> None:
+        ids = _parse_str_list(body.get("workIds"), "workIds")
+        zip_bytes = self.server.storage.build_works_zip(ids)
+        self._send_bytes(
+            HTTPStatus.OK,
+            "application/zip",
+            zip_bytes,
+            {"Content-Disposition": 'attachment; filename="naiwa-studio-pack.zip"'},
+        )
+
+    def _post_diagnostics_export(self, path: str, body: dict[str, Any]) -> None:
+        zip_bytes = _build_diagnostics_zip(self.server.repo_root, self.server.storage)
+        stamp = time.strftime("%Y%m%d-%H%M%S")
+        self._send_bytes(
+            HTTPStatus.OK,
+            "application/zip",
+            zip_bytes,
+            {"Content-Disposition": f'attachment; filename="naiwa-diagnostics-{stamp}.zip"'},
+        )
+
+    def _post_work_star(self, path: str, body: dict[str, Any]) -> None:
+        work_id = self._decode_segment(path[len("/api/works/") : -len("/star")])
+        if not work_id:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的作品编号"})
+            return
+        starred = _parse_optional_bool(body.get("starred"), "starred", None)
+        item = self.server.storage.toggle_work_star(work_id, starred=starred)
+        if not item:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到该作品"})
+            return
+        self._send_json(HTTPStatus.OK, item)
+
+    def _post_work_caption_preview(self, path: str, body: dict[str, Any]) -> None:
+        work_id = self._decode_segment(path[len("/api/works/") : -len("/caption-preview")])
+        if not work_id:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的作品编号"})
+            return
+        cap_style = _parse_optional_str(body.get("captionStyle"), "captionStyle", "none") or "none"
+        cap_text = _parse_optional_str(body.get("captionText"), "captionText", "")
+        preview = self.server.storage.preview_work_caption(
+            work_id,
+            style=cap_style,
+            text=cap_text,
+            caption_config=body.get("captionConfig"),
+        )
+        if not preview:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到该作品"})
+            return
+        self._send_json(HTTPStatus.OK, preview)
+
+    def _post_work_caption(self, path: str, body: dict[str, Any]) -> None:
+        work_id = self._decode_segment(path[len("/api/works/") : -len("/caption")])
+        if not work_id:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的作品编号"})
+            return
+        cap_style = _parse_optional_str(body.get("captionStyle"), "captionStyle", "none") or "none"
+        cap_text = _parse_optional_str(body.get("captionText"), "captionText", "")
+        item = self.server.storage.apply_work_caption(
+            work_id,
+            style=cap_style,
+            text=cap_text,
+            caption_config=body.get("captionConfig"),
+        )
+        if not item:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到该作品"})
+            return
+        self._send_json(HTTPStatus.OK, item)
+
+    def _post_custom_char_preview(self, path: str, body: dict[str, Any]) -> None:
+        raw_input = str(body.get("name") or "").strip()
+        raw_name = raw_input.removeprefix("奶").strip()
+        trait = str(body.get("trait") or "").strip()
+        base_id = str(body.get("baseCharId") or "naiwa").strip()
+        channel = str(body.get("channel") or self.server.storage.get_internal_settings().get("channel") or "local_qwen").strip()
+        if channel not in VALID_CHANNELS:
+            raise ValueError(f"不支持的生图通道：{channel}")
+        if not raw_name or not trait or "\x00" in raw_name or "\x00" in trait:
+            raise ValueError("请填写有效的角色名与外貌特征")
+        if len(raw_name) > 20 or len(trait) > 300:
+            raise ValueError("角色名不超过 20 字，特征描述不超过 300 字")
+        full_name = f"奶{raw_name}"
+        base = self.server.presets.get_variant(base_id, strict=True)
+        base_sheet = self.server.presets.resolve_path(base["sheet_path"])
+        preview_name = f"cc_prev_{uuid.uuid4().hex[:10]}.png"
+        preview_path = self.server.storage.tmp_dir / preview_name
+
+        try:
+            if self.server._shutdown_event.is_set():
+                raise InterruptedError("服务正在关闭，已取消预览生成")
+            if channel == "local_qwen":
+                if not self.server.gpu_lock.acquire(timeout=0.5):
+                    self._send_json(
+                        HTTPStatus.CONFLICT,
+                        {"error": "本地显卡正在执行生图任务，请等待当前任务完成或取消后再生成自创角色预览。"},
+                    )
+                    return
+                proc_reg = self.server._make_preview_proc_register()
+                try:
+                    prompt = self.server.presets.custom_template["sheet_prompt_pattern"].format(
+                        name=full_name, trait=trait
+                    )
+                    backend = _create_local_backend(
+                        repo_root=self.server.repo_root,
+                        data_dir=self.server.storage.data_dir,
+                        settings=self.server.storage.get_internal_settings(),
+                        presets=self.server.presets,
+                        tmp_dir=self.server.storage.tmp_dir,
+                    )
+                    backend.generate_custom_sheet(
+                        base_sheet,
+                        prompt,
+                        preview_path,
+                        cancel_event=self.server._shutdown_event,
+                        proc_register=proc_reg,
+                    )
+                finally:
+                    proc_reg(None)
+                    self.server.gpu_lock.release()
+            else:
+                prompt = self.server.presets.custom_template["sheet_prompt_pattern"].format(
+                    name=full_name, trait=trait
+                )
+                backend = CloudRefBackend(self.server.storage.get_internal_settings(), tmp_dir=self.server.storage.tmp_dir)
+                backend.generate_custom_sheet(
+                    base_sheet,
+                    prompt,
+                    preview_path,
+                    cancel_event=self.server._shutdown_event,
+                )
+        except InterruptedError as exc:
+            preview_path.unlink(missing_ok=True)
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
+            return
+        except Exception:
+            preview_path.unlink(missing_ok=True)
+            raise
+
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "name": full_name,
+                "trait": trait,
+                "baseCharId": base_id,
+                "previewUrl": f"data/tmp/{preview_name}",
+            },
+        )
+
+    def _post_custom_char_save(self, path: str, body: dict[str, Any]) -> None:
+        name = str(body.get("name") or "").strip()
+        trait = str(body.get("trait") or "").strip()
+        base_id = str(body.get("baseCharId") or "naiwa").strip()
+        preview_url = str(body.get("previewUrl") or "").strip().lstrip("/")
+        clean_stem = name.removeprefix("奶").strip()
+        if (
+            not name
+            or not clean_stem
+            or not trait
+            or any(ch in name for ch in ("\x00", "\r", "\n"))
+            or any(ch in trait for ch in ("\x00",))
+            or len(name) > 24
+            or len(trait) > 300
+        ):
+            raise ValueError("角色名或特征描述不合法")
+        if not preview_url.startswith("data/tmp/cc_prev_"):
+            raise ValueError("无效的角色预览地址")
+        preview_path = self.server.storage.resolve_media_url(preview_url)
+        if not preview_path:
+            raise ValueError("缺少有效的角色三视图预览")
+        char_rec = self.server.storage.save_custom_character(name, trait, base_id, preview_path)
+        self._send_json(HTTPStatus.CREATED, char_rec)
+
+    def _post_setup_test_engine(self, path: str, body: dict[str, Any]) -> None:
+        eff_settings = self.server.storage.get_internal_settings()
+        if "local_backend_mode" in body and isinstance(body.get("local_backend_mode"), str):
+            mode = body["local_backend_mode"].strip()
+            if mode not in VALID_LOCAL_BACKEND_MODES:
+                raise ValueError("无效的本地运行引擎选项")
+            eff_settings["local_backend_mode"] = mode
+        if "local_sdcpp_vram_gb" in body and body.get("local_sdcpp_vram_gb") is not None:
+            vram_val = str(body["local_sdcpp_vram_gb"]).strip()
+            if vram_val not in VALID_SDCPP_VRAM_OPTIONS:
+                raise ValueError("无效的显存上限选项")
+            eff_settings["local_sdcpp_vram_gb"] = vram_val
+        # Allow testing unsaved local_qil_path / local_sdcpp_path / local_sdcpp_models_dir
+        if "local_qil_path" in body and isinstance(body.get("local_qil_path"), str):
+            probe_qil = normalize_qil_path_input(body["local_qil_path"])
+            if probe_qil:
+                err_msg = describe_qil_path_error(probe_qil)
+                if err_msg:
+                    raise ValueError(err_msg)
+                eff_settings["local_qil_path"] = probe_qil
+            else:
+                eff_settings["local_qil_path"] = ""
+        if "local_sdcpp_path" in body and isinstance(body.get("local_sdcpp_path"), str):
+            probe_sd = normalize_sdcpp_path_input(body["local_sdcpp_path"])
+            if probe_sd:
+                err_msg = describe_sdcpp_path_error(probe_sd)
+                if err_msg:
+                    raise ValueError(err_msg)
+                eff_settings["local_sdcpp_path"] = probe_sd
+            else:
+                eff_settings["local_sdcpp_path"] = ""
+        if "local_sdcpp_models_dir" in body and isinstance(body.get("local_sdcpp_models_dir"), str):
+            probe_md = normalize_qil_path_input(body["local_sdcpp_models_dir"])
+            if probe_md:
+                err_msg = describe_models_dir_error(probe_md)
+                if err_msg:
+                    raise ValueError(err_msg)
+                eff_settings["local_sdcpp_models_dir"] = probe_md
+            else:
+                eff_settings["local_sdcpp_models_dir"] = ""
+        env_info = inspect_environment(
+            self.server.repo_root,
+            eff_settings,
+            data_dir=self.server.storage.data_dir,
+        )
+        self._send_json(HTTPStatus.OK, env_info)
+
+    def _post_setup_test_cloud(self, path: str, body: dict[str, Any]) -> None:
+        internal = self.server.storage.get_internal_settings()
+        saved_base = str(internal.get("cloud_api_base") or "").strip().rstrip("/")
+        raw_base = body.get("cloud_api_base")
+        req_base = (str(raw_base).strip().rstrip("/") if isinstance(raw_base, str) else saved_base)
+        raw_model = body.get("cloud_model")
+        req_model = (str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() else str(internal.get("cloud_model") or "gpt-image-1"))
+        raw_key = body.get("cloud_api_key")
+        req_key = str(raw_key).strip() if isinstance(raw_key, str) else ""
+        if not req_key or "****" in req_key:
+            # Only reuse stored API key when target Base URL matches saved Base URL (prevents key exfiltration!)
+            if req_base == saved_base:
+                req_key = str(internal.get("cloud_api_key") or "").strip()
+            else:
+                raise ValueError("接口地址已变更，请先输入新地址对应的 API Key 再测试连通")
+        res_cloud = test_cloud_connection(req_base, req_key, req_model)
+        self._send_json(HTTPStatus.OK, res_cloud)
+
+    def _post_setup_install_local(self, path: str, body: dict[str, Any]) -> None:
+        eff_settings = self.server.storage.get_internal_settings()
+        if "local_qil_path" in body and isinstance(body.get("local_qil_path"), str):
+            probe_qil = normalize_qil_path_input(body["local_qil_path"])
+            if probe_qil:
+                err_msg = describe_qil_path_error(probe_qil)
+                if err_msg:
+                    raise ValueError(err_msg)
+                eff_settings["local_qil_path"] = probe_qil
+        if "local_sdcpp_path" in body and isinstance(body.get("local_sdcpp_path"), str):
+            probe_sd = normalize_sdcpp_path_input(body["local_sdcpp_path"])
+            if probe_sd:
+                err_msg = describe_sdcpp_path_error(probe_sd)
+                if err_msg:
+                    raise ValueError(err_msg)
+                eff_settings["local_sdcpp_path"] = probe_sd
+        if "local_sdcpp_models_dir" in body and isinstance(body.get("local_sdcpp_models_dir"), str):
+            probe_md = normalize_qil_path_input(body["local_sdcpp_models_dir"])
+            if probe_md:
+                err_msg = describe_models_dir_error(probe_md)
+                if err_msg:
+                    raise ValueError(err_msg)
+                eff_settings["local_sdcpp_models_dir"] = probe_md
+
+        env_snap = inspect_environment(self.server.repo_root, eff_settings, data_dir=self.server.storage.data_dir)
+        req_engine = str(body.get("engine") or "auto").strip()
+        if req_engine not in VALID_LOCAL_BACKEND_MODES:
+            raise ValueError("无效的安装引擎类型")
+        target_engine = (
+            str(env_snap.get("preferred_install_engine") or "none")
+            if req_engine == "auto"
+            else req_engine
+        )
+        source = str(body.get("source") or "mirror").strip()
+        speed = str(body.get("speed") or "turbo").strip()
+        raw_install_dir = str(body.get("installDir") or "").strip()
+
+        if target_engine == "sdcpp":
+            install_base = (
+                normalize_qil_path_input(raw_install_dir)
+                or str(env_snap.get("recommended_install_dir") or "").strip()
+            )
+            existing_sd_str = str(env_snap.get("sdcpp_path") or "").strip()
+            existing_sd = Path(existing_sd_str) if existing_sd_str and Path(existing_sd_str).is_file() else None
+            sd_models_snap = env_snap.get("sdcpp_models") or {}
+            models_dir_arg = (
+                str(body.get("modelsDir") or "").strip()
+                or str(sd_models_snap.get("models_dir") or "").strip()
+                or None
+            )
+            st = self.server.setup_runner.start_sdcpp(
+                install_dir=install_base,
+                models_dir=models_dir_arg,
+                source=source,
+                speed=speed,
+                existing_sdcpp=existing_sd,
+                existing_models=sd_models_snap,
+            )
+            self._send_json(HTTPStatus.ACCEPTED, st)
+            return
+
+        qil = find_qil_executable(eff_settings.get("local_qil_path"))
+        if not qil:
+            raise ValueError("尚未定位到本机 qil.exe，请先安装或指定 qil.exe 路径，或切换为低显存兼容引擎安装")
+        # Accept either unified installDir (puts BOTH runtime & models on non-C drive!) or explicit modelsDir/runtimeDir
+        if raw_install_dir:
+            base_p = Path(normalize_qil_path_input(raw_install_dir))
+            models_dir = str(base_p / "models")
+            # Reuse existing runtime dir if ComfyUI/deps already exist there; otherwise keep runtime off C: drive too!
+            existing_rt = str((env_snap.get("qil_doctor") or {}).get("runtime_dir") or "").strip()
+            runtime_dir = (
+                existing_rt
+                if existing_rt and (Path(existing_rt) / "ComfyUI" / "main.py").is_file()
+                else str(base_p / "runtime")
+            )
+        else:
+            models_dir = str(body.get("modelsDir") or env_snap.get("recommended_models_dir") or "").strip()
+            runtime_dir = str(body.get("runtimeDir") or env_snap.get("recommended_runtime_dir") or "").strip()
+        st = self.server.setup_runner.start(
+            qil,
+            models_dir=models_dir,
+            runtime_dir=runtime_dir or None,
+            source=source,
+            speed=speed,
+        )
+        self._send_json(HTTPStatus.ACCEPTED, st)
+
+    def _post_setup_install_cancel(self, path: str, body: dict[str, Any]) -> None:
+        ok = self.server.setup_runner.cancel()
+        self._send_json(HTTPStatus.OK, {"cancelled": ok, "status": self.server.setup_runner.get_status()})
 
     def do_POST(self) -> None:  # noqa: N802
         if not self._verify_local_origin():
@@ -1212,436 +1813,26 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
         try:
             if path == "/api/uploads/style-ref":
-                ctype = (self.headers.get("Content-Type") or "").strip()
-                if "multipart/form-data" in ctype.lower():
-                    raw_len = self.headers.get("Content-Length") or "0"
-                    try:
-                        length = int(raw_len.strip())
-                    except ValueError:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的上传大小请求头"})
-                        return
-                    if length <= 0 or length > 20 * 1024 * 1024:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "上传文件大小超出限制"})
-                        return
-                    raw_body = self.rfile.read(length)
-                    safe_ctype = ctype.replace("\r", "").replace("\n", "")
-                    msg = BytesParser(policy=email_default_policy).parsebytes(
-                        f"Content-Type: {safe_ctype}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8") + raw_body
-                    )
-                    file_bytes = None
-                    file_name = "ref.png"
-                    if msg.is_multipart():
-                        for part in msg.iter_parts():
-                            if part.get_content_disposition() == "form-data" and part.get_filename():
-                                file_name = part.get_filename()
-                                file_bytes = part.get_payload(decode=True)
-                                break
-                    if not file_bytes:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "缺少上传图片文件"})
-                        return
-                    saved = self.server.storage.save_uploaded_style_ref(file_name, file_bytes)
-                    self._send_json(HTTPStatus.OK, saved)
-                    return
-
-                body = self._read_json_body()
-                b64_data = str(body.get("dataUrl") or "")
-                if "," in b64_data:
-                    b64_data = b64_data.split(",", 1)[1]
-                try:
-                    raw_bytes = base64.b64decode(b64_data, validate=True)
-                except (ValueError, binascii.Error) as exc:
-                    raise ValueError("上传图片数据格式无效") from exc
-                saved = self.server.storage.save_uploaded_style_ref(str(body.get("filename") or "ref.png"), raw_bytes)
-                self._send_json(HTTPStatus.OK, saved)
+                self._post_upload_style_ref(path)
                 return
 
             body = self._read_json_body()
 
-            if path == "/api/generate":
-                job = self.server.jobs.submit_generation(body)
-                self._send_json(HTTPStatus.ACCEPTED, job)
+            exact_handler = self._POST_EXACT_ROUTES.get(path)
+            if exact_handler is not None:
+                getattr(self, exact_handler)(path, body)
                 return
 
-            if path.startswith("/api/jobs/") and path.endswith("/cancel"):
-                job_id = self._decode_segment(path[len("/api/jobs/") : -len("/cancel")])
-                ok = self.server.jobs.cancel_job(job_id) if job_id else False
-                self._send_json(HTTPStatus.OK, {"cancelled": ok})
-                return
-
-            if path == "/api/enhance-prompt":
-                scene_text = str(body.get("scene") or "")[:1000]
-                style_mode = str(body.get("styleMode") or "world")
-                style_id = body.get("worldId")
-                style = self.server.presets.get_style(str(style_id), strict=True) if (style_mode == "world" and style_id) else None
-                enhanced = enhance_scene_prompt(scene_text, style=style)
-                self._send_json(HTTPStatus.OK, {"enhanced": enhanced})
-                return
-
-            if path == "/api/sessions":
-                sess = self.server.storage.create_session(body)
-                self._send_json(HTTPStatus.CREATED, sess)
-                return
-
-            if path == "/api/works/batch-star":
-                ids = _parse_str_list(body.get("workIds"), "workIds", allow_empty=True)
-                starred = bool(_parse_optional_bool(body.get("starred"), "starred", True))
-                count = self.server.storage.batch_star_works(ids, starred)
-                self._send_json(HTTPStatus.OK, {"updated": count})
-                return
-
-            if path == "/api/works/batch-delete":
-                ids = _parse_str_list(body.get("workIds"), "workIds", allow_empty=True)
-                self.server.jobs.cancel_jobs_for_works(ids)
-                count, removed_runs = self.server.storage.delete_works(ids)
-                for rid in removed_runs:
-                    self.server.jobs.cancel_jobs_for_run(rid)
-                self._send_json(HTTPStatus.OK, {"deleted": count, "sessions": self.server.storage.list_sessions()})
-                return
-
-            if path == "/api/works/batch-caption":
-                ids = _parse_str_list(body.get("workIds"), "workIds")
-                cap_style = _parse_optional_str(body.get("captionStyle"), "captionStyle", "none") or "none"
-                cap_text = _parse_optional_str(body.get("captionText"), "captionText", "")
-                items = self.server.storage.batch_apply_work_caption(
-                    ids,
-                    style=cap_style,
-                    text=cap_text,
-                    caption_config=body.get("captionConfig"),
-                )
-                self._send_json(HTTPStatus.OK, {"updated": len(items), "items": items})
-                return
-
-            if path == "/api/works/export-zip":
-                ids = _parse_str_list(body.get("workIds"), "workIds")
-                zip_bytes = self.server.storage.build_works_zip(ids)
-                self._send_bytes(
-                    HTTPStatus.OK,
-                    "application/zip",
-                    zip_bytes,
-                    {"Content-Disposition": 'attachment; filename="naiwa-studio-pack.zip"'},
-                )
-                return
-
-            if path.startswith("/api/works/") and path.endswith("/star"):
-                work_id = self._decode_segment(path[len("/api/works/") : -len("/star")])
-                if not work_id:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的作品编号"})
+            for matcher, handler_name in self._POST_PATTERN_ROUTES:
+                if matcher(path):
+                    getattr(self, handler_name)(path, body)
                     return
-                starred = _parse_optional_bool(body.get("starred"), "starred", None)
-                item = self.server.storage.toggle_work_star(work_id, starred=starred)
-                if not item:
-                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到该作品"})
-                    return
-                self._send_json(HTTPStatus.OK, item)
-                return
-
-            if path.startswith("/api/works/") and path.endswith("/caption-preview"):
-                work_id = self._decode_segment(path[len("/api/works/") : -len("/caption-preview")])
-                if not work_id:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的作品编号"})
-                    return
-                cap_style = _parse_optional_str(body.get("captionStyle"), "captionStyle", "none") or "none"
-                cap_text = _parse_optional_str(body.get("captionText"), "captionText", "")
-                preview = self.server.storage.preview_work_caption(
-                    work_id,
-                    style=cap_style,
-                    text=cap_text,
-                    caption_config=body.get("captionConfig"),
-                )
-                if not preview:
-                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到该作品"})
-                    return
-                self._send_json(HTTPStatus.OK, preview)
-                return
-
-            if path.startswith("/api/works/") and path.endswith("/caption"):
-                work_id = self._decode_segment(path[len("/api/works/") : -len("/caption")])
-                if not work_id:
-                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的作品编号"})
-                    return
-                cap_style = _parse_optional_str(body.get("captionStyle"), "captionStyle", "none") or "none"
-                cap_text = _parse_optional_str(body.get("captionText"), "captionText", "")
-                item = self.server.storage.apply_work_caption(
-                    work_id,
-                    style=cap_style,
-                    text=cap_text,
-                    caption_config=body.get("captionConfig"),
-                )
-                if not item:
-                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到该作品"})
-                    return
-                self._send_json(HTTPStatus.OK, item)
-                return
-
-            if path == "/api/custom-characters/preview":
-                raw_input = str(body.get("name") or "").strip()
-                raw_name = raw_input.removeprefix("奶").strip()
-                trait = str(body.get("trait") or "").strip()
-                base_id = str(body.get("baseCharId") or "naiwa").strip()
-                channel = str(body.get("channel") or self.server.storage.get_internal_settings().get("channel") or "local_qwen").strip()
-                if channel not in VALID_CHANNELS:
-                    raise ValueError(f"不支持的生图通道：{channel}")
-                if not raw_name or not trait or "\x00" in raw_name or "\x00" in trait:
-                    raise ValueError("请填写有效的角色名与外貌特征")
-                if len(raw_name) > 20 or len(trait) > 300:
-                    raise ValueError("角色名不超过 20 字，特征描述不超过 300 字")
-                full_name = f"奶{raw_name}"
-                base = self.server.presets.get_variant(base_id, strict=True)
-                base_sheet = self.server.presets.resolve_path(base["sheet_path"])
-                preview_name = f"cc_prev_{uuid.uuid4().hex[:10]}.png"
-                preview_path = self.server.storage.tmp_dir / preview_name
-
-                try:
-                    if self.server._shutdown_event.is_set():
-                        raise InterruptedError("服务正在关闭，已取消预览生成")
-                    if channel == "local_qwen":
-                        if not self.server.gpu_lock.acquire(timeout=0.5):
-                            self._send_json(
-                                HTTPStatus.CONFLICT,
-                                {"error": "本地显卡正在执行生图任务，请等待当前任务完成或取消后再生成自创角色预览。"},
-                            )
-                            return
-                        proc_reg = self.server._make_preview_proc_register()
-                        try:
-                            prompt = self.server.presets.custom_template["sheet_prompt_pattern"].format(
-                                name=full_name, trait=trait
-                            )
-                            backend = _create_local_backend(
-                                repo_root=self.server.repo_root,
-                                data_dir=self.server.storage.data_dir,
-                                settings=self.server.storage.get_internal_settings(),
-                                presets=self.server.presets,
-                                tmp_dir=self.server.storage.tmp_dir,
-                            )
-                            backend.generate_custom_sheet(
-                                base_sheet,
-                                prompt,
-                                preview_path,
-                                cancel_event=self.server._shutdown_event,
-                                proc_register=proc_reg,
-                            )
-                        finally:
-                            proc_reg(None)
-                            self.server.gpu_lock.release()
-                    else:
-                        prompt = self.server.presets.custom_template["sheet_prompt_pattern"].format(
-                            name=full_name, trait=trait
-                        )
-                        backend = CloudRefBackend(self.server.storage.get_internal_settings(), tmp_dir=self.server.storage.tmp_dir)
-                        backend.generate_custom_sheet(
-                            base_sheet,
-                            prompt,
-                            preview_path,
-                            cancel_event=self.server._shutdown_event,
-                        )
-                except InterruptedError as exc:
-                    preview_path.unlink(missing_ok=True)
-                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
-                    return
-                except Exception:
-                    preview_path.unlink(missing_ok=True)
-                    raise
-
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "name": full_name,
-                        "trait": trait,
-                        "baseCharId": base_id,
-                        "previewUrl": f"data/tmp/{preview_name}",
-                    },
-                )
-                return
-
-            if path == "/api/custom-characters/save":
-                name = str(body.get("name") or "").strip()
-                trait = str(body.get("trait") or "").strip()
-                base_id = str(body.get("baseCharId") or "naiwa").strip()
-                preview_url = str(body.get("previewUrl") or "").strip().lstrip("/")
-                clean_stem = name.removeprefix("奶").strip()
-                if (
-                    not name
-                    or not clean_stem
-                    or not trait
-                    or any(ch in name for ch in ("\x00", "\r", "\n"))
-                    or any(ch in trait for ch in ("\x00",))
-                    or len(name) > 24
-                    or len(trait) > 300
-                ):
-                    raise ValueError("角色名或特征描述不合法")
-                if not preview_url.startswith("data/tmp/cc_prev_"):
-                    raise ValueError("无效的角色预览地址")
-                preview_path = self.server.storage.resolve_media_url(preview_url)
-                if not preview_path:
-                    raise ValueError("缺少有效的角色三视图预览")
-                char_rec = self.server.storage.save_custom_character(name, trait, base_id, preview_path)
-                self._send_json(HTTPStatus.CREATED, char_rec)
-                return
-
-            if path == "/api/setup/test-engine":
-                eff_settings = self.server.storage.get_internal_settings()
-                if "local_backend_mode" in body and isinstance(body.get("local_backend_mode"), str):
-                    mode = body["local_backend_mode"].strip()
-                    if mode not in VALID_LOCAL_BACKEND_MODES:
-                        raise ValueError("无效的本地运行引擎选项")
-                    eff_settings["local_backend_mode"] = mode
-                if "local_sdcpp_vram_gb" in body and body.get("local_sdcpp_vram_gb") is not None:
-                    vram_val = str(body["local_sdcpp_vram_gb"]).strip()
-                    if vram_val not in VALID_SDCPP_VRAM_OPTIONS:
-                        raise ValueError("无效的显存上限选项")
-                    eff_settings["local_sdcpp_vram_gb"] = vram_val
-                # Allow testing unsaved local_qil_path / local_sdcpp_path / local_sdcpp_models_dir
-                if "local_qil_path" in body and isinstance(body.get("local_qil_path"), str):
-                    probe_qil = normalize_qil_path_input(body["local_qil_path"])
-                    if probe_qil:
-                        err_msg = describe_qil_path_error(probe_qil)
-                        if err_msg:
-                            raise ValueError(err_msg)
-                        eff_settings["local_qil_path"] = probe_qil
-                    else:
-                        eff_settings["local_qil_path"] = ""
-                if "local_sdcpp_path" in body and isinstance(body.get("local_sdcpp_path"), str):
-                    probe_sd = normalize_sdcpp_path_input(body["local_sdcpp_path"])
-                    if probe_sd:
-                        err_msg = describe_sdcpp_path_error(probe_sd)
-                        if err_msg:
-                            raise ValueError(err_msg)
-                        eff_settings["local_sdcpp_path"] = probe_sd
-                    else:
-                        eff_settings["local_sdcpp_path"] = ""
-                if "local_sdcpp_models_dir" in body and isinstance(body.get("local_sdcpp_models_dir"), str):
-                    probe_md = normalize_qil_path_input(body["local_sdcpp_models_dir"])
-                    if probe_md:
-                        err_msg = describe_models_dir_error(probe_md)
-                        if err_msg:
-                            raise ValueError(err_msg)
-                        eff_settings["local_sdcpp_models_dir"] = probe_md
-                    else:
-                        eff_settings["local_sdcpp_models_dir"] = ""
-                env_info = inspect_environment(
-                    self.server.repo_root,
-                    eff_settings,
-                    data_dir=self.server.storage.data_dir,
-                )
-                self._send_json(HTTPStatus.OK, env_info)
-                return
-
-            if path == "/api/setup/test-cloud":
-                internal = self.server.storage.get_internal_settings()
-                saved_base = str(internal.get("cloud_api_base") or "").strip().rstrip("/")
-                raw_base = body.get("cloud_api_base")
-                req_base = (str(raw_base).strip().rstrip("/") if isinstance(raw_base, str) else saved_base)
-                raw_model = body.get("cloud_model")
-                req_model = (str(raw_model).strip() if isinstance(raw_model, str) and raw_model.strip() else str(internal.get("cloud_model") or "gpt-image-1"))
-                raw_key = body.get("cloud_api_key")
-                req_key = str(raw_key).strip() if isinstance(raw_key, str) else ""
-                if not req_key or "****" in req_key:
-                    # Only reuse stored API key when target Base URL matches saved Base URL (prevents key exfiltration!)
-                    if req_base == saved_base:
-                        req_key = str(internal.get("cloud_api_key") or "").strip()
-                    else:
-                        raise ValueError("接口地址已变更，请先输入新地址对应的 API Key 再测试连通")
-                res_cloud = test_cloud_connection(req_base, req_key, req_model)
-                self._send_json(HTTPStatus.OK, res_cloud)
-                return
-
-            if path == "/api/setup/install-local":
-                eff_settings = self.server.storage.get_internal_settings()
-                if "local_qil_path" in body and isinstance(body.get("local_qil_path"), str):
-                    probe_qil = normalize_qil_path_input(body["local_qil_path"])
-                    if probe_qil:
-                        err_msg = describe_qil_path_error(probe_qil)
-                        if err_msg:
-                            raise ValueError(err_msg)
-                        eff_settings["local_qil_path"] = probe_qil
-                if "local_sdcpp_path" in body and isinstance(body.get("local_sdcpp_path"), str):
-                    probe_sd = normalize_sdcpp_path_input(body["local_sdcpp_path"])
-                    if probe_sd:
-                        err_msg = describe_sdcpp_path_error(probe_sd)
-                        if err_msg:
-                            raise ValueError(err_msg)
-                        eff_settings["local_sdcpp_path"] = probe_sd
-                if "local_sdcpp_models_dir" in body and isinstance(body.get("local_sdcpp_models_dir"), str):
-                    probe_md = normalize_qil_path_input(body["local_sdcpp_models_dir"])
-                    if probe_md:
-                        err_msg = describe_models_dir_error(probe_md)
-                        if err_msg:
-                            raise ValueError(err_msg)
-                        eff_settings["local_sdcpp_models_dir"] = probe_md
-
-                env_snap = inspect_environment(self.server.repo_root, eff_settings, data_dir=self.server.storage.data_dir)
-                req_engine = str(body.get("engine") or "auto").strip()
-                if req_engine not in VALID_LOCAL_BACKEND_MODES:
-                    raise ValueError("无效的安装引擎类型")
-                target_engine = (
-                    str(env_snap.get("preferred_install_engine") or "none")
-                    if req_engine == "auto"
-                    else req_engine
-                )
-                source = str(body.get("source") or "mirror").strip()
-                speed = str(body.get("speed") or "turbo").strip()
-                raw_install_dir = str(body.get("installDir") or "").strip()
-
-                if target_engine == "sdcpp":
-                    install_base = (
-                        normalize_qil_path_input(raw_install_dir)
-                        or str(env_snap.get("recommended_install_dir") or "").strip()
-                    )
-                    existing_sd_str = str(env_snap.get("sdcpp_path") or "").strip()
-                    existing_sd = Path(existing_sd_str) if existing_sd_str and Path(existing_sd_str).is_file() else None
-                    sd_models_snap = env_snap.get("sdcpp_models") or {}
-                    models_dir_arg = (
-                        str(body.get("modelsDir") or "").strip()
-                        or str(sd_models_snap.get("models_dir") or "").strip()
-                        or None
-                    )
-                    st = self.server.setup_runner.start_sdcpp(
-                        install_dir=install_base,
-                        models_dir=models_dir_arg,
-                        source=source,
-                        speed=speed,
-                        existing_sdcpp=existing_sd,
-                        existing_models=sd_models_snap,
-                    )
-                    self._send_json(HTTPStatus.ACCEPTED, st)
-                    return
-
-                qil = find_qil_executable(eff_settings.get("local_qil_path"))
-                if not qil:
-                    raise ValueError("尚未定位到本机 qil.exe，请先安装或指定 qil.exe 路径，或切换为低显存兼容引擎安装")
-                # Accept either unified installDir (puts BOTH runtime & models on non-C drive!) or explicit modelsDir/runtimeDir
-                if raw_install_dir:
-                    base_p = Path(normalize_qil_path_input(raw_install_dir))
-                    models_dir = str(base_p / "models")
-                    # Reuse existing runtime dir if ComfyUI/deps already exist there; otherwise keep runtime off C: drive too!
-                    existing_rt = str((env_snap.get("qil_doctor") or {}).get("runtime_dir") or "").strip()
-                    runtime_dir = (
-                        existing_rt
-                        if existing_rt and (Path(existing_rt) / "ComfyUI" / "main.py").is_file()
-                        else str(base_p / "runtime")
-                    )
-                else:
-                    models_dir = str(body.get("modelsDir") or env_snap.get("recommended_models_dir") or "").strip()
-                    runtime_dir = str(body.get("runtimeDir") or env_snap.get("recommended_runtime_dir") or "").strip()
-                st = self.server.setup_runner.start(
-                    qil,
-                    models_dir=models_dir,
-                    runtime_dir=runtime_dir or None,
-                    source=source,
-                    speed=speed,
-                )
-                self._send_json(HTTPStatus.ACCEPTED, st)
-                return
-
-            if path == "/api/setup/install-cancel":
-                ok = self.server.setup_runner.cancel()
-                self._send_json(HTTPStatus.OK, {"cancelled": ok, "status": self.server.setup_runner.get_status()})
-                return
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"未知接口：{path}"})
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except Exception as exc:
+            _log.exception("Unhandled POST error on %s", path)
             self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
 
     def do_PUT(self) -> None:  # noqa: N802

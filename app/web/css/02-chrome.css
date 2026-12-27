@@ -1,0 +1,362 @@
+/* ==========================================================================
+   Unified Desktop Chrome (Titlebar + Pixel-Locked Sidebar) + Main Canvas
+   ========================================================================== */
+.app-shell {
+  display: grid;
+  grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+  grid-template-rows: var(--titlebar-h) minmax(0, 1fr);
+  grid-template-areas:
+    "titlebar titlebar"
+    "sidebar  canvas";
+  inline-size: 100%;
+  block-size: 100dvh;
+  background: var(--shell-bg);
+  transition: grid-template-columns 180ms ease-out;
+}
+
+.app-shell.sidebar-collapsed {
+  --sidebar-w: 60px;
+}
+
+.app-titlebar {
+  grid-area: titlebar;
+  display: grid;
+  grid-template-columns: var(--sidebar-w) minmax(0, 1fr);
+  align-items: center;
+  background: var(--shell-bg);
+  padding-inline: 0;
+  user-select: none;
+  transition: grid-template-columns 180ms ease-out;
+}
+
+.is-desktop-app .app-shell {
+  box-shadow: inset 0 0 0 1px var(--border);
+}
+
+.is-desktop-app.is-window-maximized .app-shell {
+  box-shadow: none;
+}
+
+.win-resize-edge {
+  display: none;
+  position: fixed;
+  inset-block-start: 0;
+  block-size: 5px;
+  z-index: 9999;
+}
+
+.is-desktop-app:not(.is-window-maximized) .win-resize-edge {
+  display: block;
+}
+
+.win-resize-top-left {
+  inset-inline-start: 0;
+  inline-size: 12px;
+  cursor: nw-resize;
+}
+
+.win-resize-top {
+  inset-inline-start: 12px;
+  inset-inline-end: 12px;
+  cursor: n-resize;
+}
+
+.win-resize-top-right {
+  inset-inline-end: 0;
+  inline-size: 12px;
+  cursor: ne-resize;
+}
+
+.is-desktop-app .pywebview-drag-region {
+  cursor: default;
+}
+
+.is-desktop-app #setting-data-dir-pill {
+  cursor: pointer;
+}
+
+.is-desktop-app #setting-data-dir-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+}
+
+.titlebar-brand {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding-inline: 10px;
+  overflow: hidden;
+  min-inline-size: 0;
+}
+
+/* Toggle icon center X = 10 + 20 = 30px (identical to every sidebar icon!) */
+.sidebar-toggle-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 40px;
+  inline-size: 40px;
+  block-size: 32px;
+  padding: 0;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.sidebar-toggle-btn .ph {
+  font-size: 18px;
+  inline-size: 18px;
+  block-size: 18px;
+}
+
+.sidebar-toggle-btn[aria-expanded="true"] {
+  color: var(--accent);
+}
+
+.sidebar-toggle-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.brand-lockup {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  font-size: 14.5px;
+  white-space: nowrap;
+  transition: opacity 140ms ease-out;
+}
+
+.app-shell.sidebar-collapsed .brand-lockup {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.brand-avatar {
+  display: block;
+  border-radius: 6px;
+  object-fit: cover;
+  background: var(--surface);
+  flex: 0 0 auto;
+}
+
+.titlebar-workspace {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding-inline: 4px 10px;
+  block-size: 100%;
+  min-inline-size: 0;
+}
+
+.titlebar-left-group,
+.titlebar-right-group,
+.titlebar-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.titlebar-right-group { gap: 10px; }
+
+.view-title {
+  font-weight: 600;
+  font-size: 14px;
+}
+
+/* Compact Rounded-Rect Desktop Window Controls */
+.window-controls {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding-inline-start: 4px;
+}
+
+.win-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 30px;
+  block-size: 28px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.win-btn .ph { font-size: 13px; }
+
+.win-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.win-btn-close:hover {
+  background: rgba(225, 29, 47, 0.88);
+  color: #ffffff;
+}
+
+/* Common Controls */
+.icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 32px;
+  block-size: 32px;
+  border-radius: 9px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+}
+
+.icon-btn:hover {
+  background: var(--surface-hover);
+  color: var(--text);
+}
+
+.icon-btn-bordered {
+  border-color: var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.icon-btn-bordered:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-focus);
+}
+
+.icon-btn-bordered.starred,
+.icon-btn.starred {
+  color: var(--accent);
+}
+
+.icon-btn-sm {
+  inline-size: 26px;
+  block-size: 26px;
+  border-radius: 7px;
+}
+
+.icon-btn-sm .ph { font-size: 14px; }
+
+.pill-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.pill-btn .ph { font-size: 15px; }
+
+.pill-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-focus);
+}
+
+.pill-btn.active {
+  background: var(--seg-sub-bg);
+  color: var(--seg-sub-fg);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.pill-btn-accent {
+  background: var(--accent-bg);
+  color: var(--accent-fg);
+  border-color: transparent;
+  font-weight: 600;
+}
+
+.pill-btn-accent:hover {
+  background: var(--accent-bg-hover);
+  border-color: transparent;
+}
+
+/* Mutually Exclusive Segmented Switch — DISTINCT GRAYSCALE BODY FILL + YELLOW SOLID ICON & TEXT! */
+.mini-seg {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 3px;
+  border-radius: 999px;
+  background: var(--seg-track-bg);
+  border: 1px solid var(--border);
+}
+
+.mini-seg[hidden] { display: none; }
+
+.mini-seg-3 {
+  inline-size: 100%;
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.composer-mode-seg {
+  padding: 2px;
+}
+
+.composer-mode-seg .mini-seg-btn {
+  padding: 3px 9px;
+  font-size: 12px;
+}
+
+.mini-seg-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 0;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 12.5px;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.mini-seg-btn .ph { font-size: 15px; }
+
+.mini-seg-btn:hover:not(.active):not(:disabled) {
+  color: var(--text);
+  background: var(--surface-hover);
+}
+
+.mini-seg-btn:disabled {
+  opacity: 0.42;
+  cursor: not-allowed;
+}
+
+/* ALL mutually exclusive segmented toggles use contrasting grayscale body fill + neutral text + solid yellow icon */
+.mini-seg-btn.active {
+  background: var(--seg-active-bg);
+  color: var(--seg-active-fg);
+  box-shadow: var(--seg-active-shadow);
+  font-weight: 700;
+}
+
+.pill-btn.active {
+  background: var(--seg-active-bg);
+  color: var(--seg-active-fg);
+  border-color: var(--border-strong);
+  box-shadow: var(--seg-active-shadow);
+  font-weight: 700;
+}
+
+.status-dot {
+  inline-size: 7px;
+  block-size: 7px;
+  border-radius: 999px;
+  background: var(--ok);
+}
+

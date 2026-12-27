@@ -30,6 +30,7 @@ from app.captioner import (
     render_caption_preview,
     render_captioned_image,
 )
+from app.logging_setup import register_secret
 from app.presets_loader import PresetBundle
 from app.runtime_paths import get_default_data_dir
 
@@ -48,7 +49,14 @@ VALID_LAYOUTS = {"chat", "workbench"}
 VALID_COLOR_SCHEMES = {"light dark", "dark", "light"}
 VALID_SUBMIT_KEYS = {"enter", "ctrl-enter"}
 VALID_QUEUE_MODES = {"queue", "replace"}
-BOOL_SETTING_KEYS = {"keep_versions", "prevent_sleep", "auto_yield_bg", "auto_yield_light", "onboarding_done"}
+BOOL_SETTING_KEYS = {
+    "keep_versions",
+    "prevent_sleep",
+    "auto_yield_bg",
+    "auto_yield_light",
+    "onboarding_done",
+    "update_check_enabled",
+}
 
 
 def _migrate_legacy_caption_item(item: Any) -> bool:
@@ -327,6 +335,7 @@ class StudioStorage:
             "prevent_sleep": True,
             "auto_yield_bg": True,
             "auto_yield_light": True,
+            "update_check_enabled": True,
             "channel": self.presets.defaults.get("channel", "local_qwen"),
             "quality": self.presets.defaults.get("quality", "turbo"),
             "local_backend_mode": "auto",
@@ -598,7 +607,7 @@ class StudioStorage:
             "prevent_sleep", "auto_yield_bg", "auto_yield_light", "channel", "quality",
             "local_backend_mode", "local_qil_path", "local_sdcpp_path", "local_sdcpp_models_dir",
             "local_sdcpp_vram_gb", "local_endpoint", "cloud_api_base", "cloud_model",
-            "cloud_api_key", "clear_cloud_api_key", "onboarding_done",
+            "cloud_api_key", "clear_cloud_api_key", "onboarding_done", "update_check_enabled",
         }
         with self._lock:
             # Validate EVERYTHING on an isolated copy before committing to memory or disk
@@ -720,6 +729,8 @@ class StudioStorage:
 
             self._atomic_write_json(self._settings_file, cand)
             self._settings = cand
+            if cand.get("cloud_api_key"):
+                register_secret(str(cand["cloud_api_key"]))
             return self.get_public_settings()
 
     # ---- Custom Characters ----

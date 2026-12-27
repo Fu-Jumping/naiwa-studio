@@ -520,6 +520,18 @@ class TestRepoHygiene(unittest.TestCase):
         self.assertIn("18 原创风格板", skill_text)
         self.assertNotIn("12 原创风格板", skill_text)
 
+    def test_frontend_split_assets_exist_and_monoliths_removed(self) -> None:
+        web_dir = REPO_ROOT / "app" / "web"
+        index_html = (web_dir / "index.html").read_text(encoding="utf-8")
+        js_refs = re.findall(r'<script\s+[^>]*src="(js/[^"]+)"', index_html)
+        css_refs = re.findall(r'<link\s+[^>]*href="(css/[^"]+)"', index_html)
+        self.assertEqual(len(js_refs), 11, f"Expected 11 split JS files in index.html, got {js_refs}")
+        self.assertEqual(len(css_refs), 9, f"Expected 9 split CSS files in index.html, got {css_refs}")
+        for rel in js_refs + css_refs:
+            self.assertTrue((web_dir / rel).is_file(), f"Missing split frontend asset: {rel}")
+        self.assertFalse((web_dir / "app.js").exists(), "Legacy monolithic app/web/app.js should be removed")
+        self.assertFalse((web_dir / "styles.css").exists(), "Legacy monolithic app/web/styles.css should be removed")
+
 
 if __name__ == "__main__":
     unittest.main()

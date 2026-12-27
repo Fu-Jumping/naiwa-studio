@@ -1,0 +1,65 @@
+"use strict";
+
+  // =========================================================================
+  // Bootstrap from Real Backend
+  // =========================================================================
+  async function init() {
+    setupDialogsAndPopovers();
+    bindEvents();
+    try {
+      const boot = await apiJson("/api/bootstrap");
+      const presets = boot.presets;
+      characters = [...presets.variants, ...(boot.customCharacters || [])];
+      styleWorlds = presets.styles;
+      scenePresets = presets.scenes;
+      actionPresets = presets.actions || [];
+      aspectRatios = presets.aspect_ratios.map((r) => r.id);
+      sessions = boot.sessions || [];
+      serverSettings = boot.settings || {};
+      environment = boot.environment || null;
+
+      // Keep active channel strictly within valid channels (local_qwen / cloud_ref)
+      const configuredChan = serverSettings.channel;
+      const validChanSet = new Set(["local_qwen", "cloud_ref"]);
+      const recChan = validChanSet.has(environment?.recommended_channel) ? environment.recommended_channel : "local_qwen";
+      if (configuredChan && !validChanSet.has(configuredChan)) {
+        state.channel = recChan;
+      } else if (configuredChan === "local_qwen" && environment && !environment.local_ready && !serverSettings.onboarding_done) {
+        state.channel = recChan;
+      } else {
+        state.channel = configuredChan || recChan;
+      }
+      state.speed = serverSettings.quality || "turbo";
+      state.submitKey = serverSettings.submit_key || "enter";
+      state.autoYieldBg = serverSettings.auto_yield_bg !== false;
+      state.autoYieldLight = serverSettings.auto_yield_light !== false;
+
+      $("#setting-keep-versions").checked = serverSettings.keep_versions !== false;
+      if ($("#setting-prevent-sleep")) $("#setting-prevent-sleep").checked = serverSettings.prevent_sleep !== false;
+      if ($("#setting-update-check")) $("#setting-update-check").checked = serverSettings.update_check_enabled !== false;
+      $("#setting-auto-yield-bg").checked = state.autoYieldBg;
+      $("#setting-auto-yield-light").checked = state.autoYieldLight;
+      $$("#setting-submit-key-seg .mini-seg-btn").forEach((x) => x.classList.toggle("active", x.dataset.submitKey === state.submitKey));
+      $$("#setting-queue-seg .mini-seg-btn").forEach((x) => x.classList.toggle("active", x.dataset.queueMode === (serverSettings.queue_mode || "queue")));
+
+      renderScenePresetsAndRatios();
+      applyScheme(getCurrentScheme(), false);
+      setStudioLayout(serverSettings.layout || "chat", false);
+      syncEnvironmentUI(true);
+      renderAssetsView();
+
+      if (sessions.length > 0) {
+        state.activeSessionId = sessions[0].id;
+        loadSessionIntoState(sessions[0]);
+      } else {
+        renderCharacterSelectors();
+        renderWorldSelectors();
+        syncStudioUI();
+      }
+      setTimeout(checkForUpdates, 3000);
+    } catch (err) {
+      showToast(`初始化失败：${err.message}`);
+    }
+  }
+
+  init();

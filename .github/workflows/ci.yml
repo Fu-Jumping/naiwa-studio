@@ -10,6 +10,9 @@ on:
 permissions:
   contents: read
 
+env:
+  NAIWA_DISABLE_UPDATE_CHECK: "1"
+
 concurrency:
   group: ci-${{ github.ref }}
   cancel-in-progress: true
@@ -64,8 +67,8 @@ jobs:
 
       - name: Static syntax checks
         run: |
-          python -m compileall -q app tests start.py desktop.py build_desktop.py
-          node --check app/web/app.js
+          python -m compileall -q app tests tools start.py desktop.py build_desktop.py
+          python -c "import glob,subprocess,sys; files=sorted(glob.glob('app/web/js/*.js')); sys.exit(max([subprocess.call(['node','--check',f]) for f in files] or [1]))"
 
       - name: Run full test suite
         run: python -m unittest discover -s tests -v

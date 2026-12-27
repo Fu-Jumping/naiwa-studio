@@ -1,0 +1,1383 @@
+"use strict";
+
+  // =========================================================================
+  // Post-Caption Workshop (True Pillow Preview, Multi-Layer Drag & Batch)
+  // =========================================================================
+  function syncAutoCaptionUI() {
+    const apc = state.autoPostCaption;
+    const meta = getCaptionStyleMeta(apc.style);
+    const active = isAutoPostCaptionActive();
+    setComposerSlotState("composer-slot-caption", active, active ? `配字：${meta.label}` : "自动配字", "clear-auto-cap-slot-btn");
+    syncComposerDeckState();
+
+    $$("[data-auto-cap-style]").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.autoCapStyle === apc.style);
+    });
+    const popTxt = $("#auto-cap-text-input");
+    if (popTxt) {
+      if (popTxt.value !== apc.text) popTxt.value = apc.text;
+      popTxt.placeholder = meta.sampleText ? `如：${meta.sampleText}` : "输入生成后自动叠加的配字…";
+    }
+    const popSub = $("#auto-cap-sub-input");
+    if (popSub && popSub.value !== apc.subText) popSub.value = apc.subText;
+    const popSubWrap = $("#auto-cap-sub-wrap");
+    if (popSubWrap) {
+      popSubWrap.hidden = !meta.supportsSubText;
+      if (popSub) {
+        popSub.placeholder = meta.sampleSubText ? `如：${meta.sampleSubText}` : (meta.subPlaceholder || "副文案 / 下半句反转");
+      }
+    }
+
+    const wbSel = $("#wb-auto-cap-style");
+    if (wbSel && wbSel.value !== apc.style) wbSel.value = apc.style;
+    const wbFields = $("#wb-auto-cap-fields");
+    if (wbFields) wbFields.hidden = apc.style === "none";
+    const wbTxt = $("#wb-auto-cap-text");
+    if (wbTxt) {
+      if (wbTxt.value !== apc.text) wbTxt.value = apc.text;
+      wbTxt.placeholder = meta.sampleText ? `如：${meta.sampleText}` : "输入成图后自动叠加的文字…";
+    }
+    const wbSubWrap = $("#wb-auto-cap-sub-wrap");
+    const wbSub = $("#wb-auto-cap-sub");
+    if (wbSubWrap) wbSubWrap.hidden = !meta.supportsSubText;
+    if (wbSub) {
+      if (wbSub.value !== apc.subText) wbSub.value = apc.subText;
+      wbSub.placeholder = meta.sampleSubText ? `如：${meta.sampleSubText}` : (meta.subPlaceholder || "副文案 / 下半句反转");
+    }
+  }
+
+  function getActiveCaptionLayer() {
+    const draft = state.postCapDraft;
+    if (!draft) return null;
+    if (state.postCapActiveLayerIndex === 0) return draft;
+    return draft.extraLayers[state.postCapActiveLayerIndex - 1] || draft;
+  }
+
+  function cancelCaptionPreview() {
+    clearTimeout(postCapPreviewTimer);
+    postCapPreviewTimer = null;
+    clearTimeout(postCapLoadingTimer);
+    postCapLoadingTimer = null;
+    if (postCapPreviewAbort) {
+      try { postCapPreviewAbort.abort(); } catch (_) {}
+      postCapPreviewAbort = null;
+    }
+    postCapPreviewSeq += 1;
+    const loader = $("#post-caption-loading");
+    if (loader) loader.hidden = true;
+  }
+
+  function buildSmartCaptionPhrases(work) {
+    const pool = [];
+    const worldId = String(work?.sess?.worldId || "");
+    const actionId = String(work?.sess?.actionPresetId || "");
+    const sceneTxt = String(work?.sess?.scene || "");
+    const isMultiChar = Array.isArray(work?.item?.charIds) && work.item.charIds.length >= 2;
+    const draft = state.postCapDraft;
+    if (draft?.style === "burst") pool.push(...CAPTION_PHRASES.burst);
+    if (/shuimo|ink|dunhuang|ukiyo|gothic/.test(worldId)) pool.push(...CAPTION_PHRASES.cinema);
+    if (/雨|夜|灯|街|光|窗|雾|夕/.test(sceneTxt)) pool.push(...CAPTION_PHRASES.cinema);
+    if (/喝|吃|茶|咖啡|饮|饭|面|甜|饼/.test(sceneTxt)) pool.push(...CAPTION_PHRASES.food);
+    if (/墨镜|cool|叉腰/.test(actionId)) pool.push("稳住，其实我也慌", "没空忧伤。", "话放这儿了", "表面风平浪静｜其实很得意");
+    if (isMultiChar || draft?.style === "bubble" || draft?.style === "burst") pool.push(...CAPTION_PHRASES.social);
+    pool.push(...CAPTION_PHRASES.mood, ...CAPTION_PHRASES.work, ...CAPTION_PHRASES.cinema, ...CAPTION_PHRASES.food, ...CAPTION_PHRASES.burst);
+    return [...new Set(pool)];
+  }
+
+  function renderCaptionLayerBar() {
+    const bar = $("#post-caption-layers-bar");
+    const draft = state.postCapDraft;
+    if (!bar || !draft) return;
+    bar.textContent = "";
+
+    const primaryMeta = draft.style === "none" ? { icon: "ph-text-t" } : getCaptionStyleMeta(draft.style);
+    const primaryLabel = draft.text.trim().slice(0, 6) || "文字 1";
+    const primaryBtn = document.createElement("button");
+    primaryBtn.type = "button";
+    primaryBtn.className = `caption-layer-pill${state.postCapActiveLayerIndex === 0 ? " active" : ""}`;
+    primaryBtn.setAttribute("role", "tab");
+    primaryBtn.setAttribute("aria-selected", String(state.postCapActiveLayerIndex === 0));
+    primaryBtn.innerHTML = `<i class="ph ${escHtml(primaryMeta.icon)}" aria-hidden="true"></i><span>${escHtml(primaryLabel)}</span>`;
+    primaryBtn.addEventListener("click", () => {
+      state.postCapActiveLayerIndex = 0;
+      state.postCapSelection = null;
+      syncPostCaptionModal(false);
+    });
+    bar.appendChild(primaryBtn);
+
+    draft.extraLayers.forEach((layer, idx) => {
+      const layerIdx = idx + 1;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `caption-layer-pill${state.postCapActiveLayerIndex === layerIdx ? " active" : ""}`;
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-selected", String(state.postCapActiveLayerIndex === layerIdx));
+      const meta = getCaptionStyleMeta(layer.style);
+      const shortTxt = layer.text.trim().slice(0, 6) || `文字 ${layerIdx + 1}`;
+      btn.innerHTML = `<i class="ph ${escHtml(meta.icon)}" aria-hidden="true"></i><span>${escHtml(shortTxt)}</span>`;
+      btn.addEventListener("click", () => {
+        state.postCapActiveLayerIndex = layerIdx;
+        state.postCapSelection = null;
+        syncPostCaptionModal(false);
+      });
+      bar.appendChild(btn);
+    });
+
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.id = "add-caption-layer-btn";
+    addBtn.className = "caption-layer-pill add-layer-btn";
+    addBtn.disabled = draft.extraLayers.length >= 4;
+    addBtn.innerHTML = `<i class="ph ph-plus" aria-hidden="true"></i><span>添加文字</span>`;
+    addBtn.addEventListener("click", () => {
+      const d = state.postCapDraft;
+      if (!d) return;
+      if (d.style === "none" && d.extraLayers.length === 0) {
+        d.style = "topstroke";
+        d.posX = 0.5;
+        d.posY = 0.04;
+        d.align = "center";
+        d.text = "";
+        state.postCapActiveLayerIndex = 0;
+        state.postCapShowOrig = false;
+        syncPostCaptionModal(true, 0);
+        announceCaption("已添加文字 1");
+        return;
+      }
+      if (d.extraLayers.length >= 4) return;
+      const occupied = [];
+      if (d.style !== "none") occupied.push([d.posX, d.posY]);
+      d.extraLayers.forEach((l) => occupied.push([l.posX, l.posY]));
+      let spot = EXTRA_LAYER_SPOTS[d.extraLayers.length % EXTRA_LAYER_SPOTS.length];
+      if (occupied.length > 0) {
+        let bestScore = -1;
+        EXTRA_LAYER_SPOTS.forEach((cand) => {
+          const minDist = Math.min(
+            ...occupied.map(([ox, oy]) => Math.hypot((cand.posX - ox) * 0.85, (cand.posY - oy) * 1.25))
+          );
+          if (minDist > bestScore + 0.001) {
+            bestScore = minDist;
+            spot = cand;
+          }
+        });
+      }
+      const nextStyle = d.style === "bubble" ? "bubble" : (d.style === "burst" ? "burst" : "topstroke");
+      const defaults = createDefaultLayerProps(nextStyle);
+      const newLayer = {
+        id: `layer-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+        style: nextStyle,
+        text: "",
+        fontFamily: defaults.fontFamily,
+        fontBold: false,
+        fontScale: 0.95,
+        align: "center",
+        posX: spot.posX,
+        posY: spot.posY,
+        textColor: "",
+        accentColor: "",
+        bgOpacity: defaults.bgOpacity,
+        strokeScale: defaults.strokeScale,
+        textDir: "horizontal",
+        tailDir: spot.tailDir,
+        textSpans: [],
+      };
+      d.extraLayers.push(newLayer);
+      state.postCapActiveLayerIndex = d.extraLayers.length;
+      state.postCapSelection = null;
+      state.postCapShowOrig = false;
+      syncPostCaptionModal(true, 0);
+      announceCaption(`已添加文字 ${state.postCapActiveLayerIndex + 1}`);
+    });
+    bar.appendChild(addBtn);
+
+    if (draft.extraLayers.length >= 1) {
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.id = "del-caption-layer-btn";
+      delBtn.className = "caption-layer-pill del-layer-btn";
+      const delNum = state.postCapActiveLayerIndex + 1;
+      delBtn.setAttribute("aria-label", `删除文字 ${delNum}`);
+      delBtn.title = `删除文字 ${delNum}`;
+      delBtn.innerHTML = `<i class="ph ph-trash" aria-hidden="true"></i><span>删除</span>`;
+      delBtn.addEventListener("click", () => {
+        const d = state.postCapDraft;
+        if (!d || d.extraLayers.length < 1) return;
+        if (state.postCapActiveLayerIndex === 0) {
+          const promoted = d.extraLayers.shift();
+          d.style = promoted.style;
+          d.text = promoted.text;
+          d.subText = "";
+          d.fontFamily = promoted.fontFamily;
+          d.fontBold = Boolean(promoted.fontBold);
+          d.fontScale = promoted.fontScale;
+          d.align = promoted.align;
+          d.posX = promoted.posX;
+          d.posY = promoted.posY;
+          d.textColor = promoted.textColor;
+          d.accentColor = promoted.accentColor;
+          d.bgOpacity = promoted.bgOpacity;
+          d.strokeScale = promoted.strokeScale;
+          d.textDir = promoted.textDir;
+          d.tailDir = promoted.tailDir;
+          d.textSpans = promoted.textSpans || [];
+          d.subTextSpans = [];
+          postCapPendingDropMap.clear();
+          state.postCapActiveLayerIndex = 0;
+          state.postCapSelection = null;
+          announceCaption("已删除文字 1");
+        } else {
+          const rmIdx = state.postCapActiveLayerIndex - 1;
+          d.extraLayers.splice(rmIdx, 1);
+          postCapPendingDropMap.clear();
+          state.postCapActiveLayerIndex = Math.max(0, rmIdx);
+          state.postCapSelection = null;
+          announceCaption(`已删除文字 ${rmIdx + 2}`);
+        }
+        syncPostCaptionModal(true, 0);
+      });
+      bar.appendChild(delBtn);
+    }
+  }
+
+  function closeCaptionFlyouts() {
+    ["#caption-inspire-popover", "#text-color-popover", "#accent-color-popover"].forEach((sel) => {
+      const pop = $(sel);
+      if (pop && pop.matches(":popover-open")) {
+        try { pop.hidePopover?.(); } catch (_) {}
+      }
+    });
+  }
+
+  function syncCustomColorPanelUI(channel, hexColor) {
+    const cleanHex = String(hexColor || "#FFFFFF").toUpperCase();
+    const hsv = customHsvState[channel] || hexToHsv(cleanHex);
+    const pad = $(`#${channel}-color-sv-pad`);
+    const thumb = $(`#${channel}-color-sv-thumb`);
+    const hue = $(`#${channel}-color-hue-range`);
+    const hexInput = $(`#${channel}-color-hex-input`);
+    const hexSwatch = $(`#${channel}-color-hex-swatch`);
+    const pureHueHex = hsvToHex(hsv.h, 1, 1);
+    if (pad) {
+      pad.style.backgroundColor = pureHueHex;
+      pad.setAttribute(
+        "aria-valuetext",
+        `${cleanHex}，色相 ${Math.round(hsv.h)}°，饱和度 ${Math.round(hsv.s * 100)}%，明度 ${Math.round(hsv.v * 100)}%`
+      );
+    }
+    if (thumb) {
+      thumb.style.left = `${(hsv.s * 100).toFixed(2)}%`;
+      thumb.style.top = `${((1 - hsv.v) * 100).toFixed(2)}%`;
+      thumb.style.backgroundColor = cleanHex;
+    }
+    if (hue && document.activeElement !== hue) hue.value = String(Math.round(hsv.h));
+    if (hexSwatch) hexSwatch.style.background = cleanHex;
+    if (hexInput && document.activeElement !== hexInput) hexInput.value = cleanHex;
+  }
+
+  function renderCaptionColorGrid({
+    channel,
+    popoverId,
+    gridId,
+    customToggleId,
+    customSwatchId,
+    customHexId,
+    previewChipId,
+    valueLabelId,
+    displayValueText,
+    previewChipHex,
+    presets,
+    selectedHex,
+    defaultHex,
+    defaultLabelText,
+    onPick,
+  }) {
+    const grid = $(gridId);
+    const customToggle = $(customToggleId);
+    const customSwatch = $(customSwatchId);
+    const customHex = $(customHexId);
+    const previewChip = $(previewChipId);
+    const valueLabel = $(valueLabelId);
+    if (!grid) return;
+
+    grid.textContent = "";
+
+    const normSel = selectedHex === "__MIXED__" ? "__MIXED__" : String(selectedHex || "").toUpperCase();
+    const isPreset = normSel === "" || presets.includes(normSel);
+    const activeDisplayHex = (normSel && normSel !== "__MIXED__") ? normSel : defaultHex;
+    const isCustomActive = normSel !== "__MIXED__" && !isPreset && /^#[0-9A-F]{6}$/.test(normSel);
+
+    const makeSwatch = (colorVal, bgHex, label) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const isSelected = normSel === colorVal;
+      btn.className = `cap-color-cell${isSelected ? " active" : ""}`;
+      btn.dataset.capSwatch = colorVal;
+      btn.setAttribute("role", "radio");
+      btn.setAttribute("aria-checked", String(isSelected));
+      btn.setAttribute("aria-label", label);
+      btn.title = label;
+      btn.style.background = bgHex;
+      btn.style.color = isLightHexColor(bgHex) ? "#18181B" : "#FFFFFF";
+      if (isSelected) {
+        btn.innerHTML = `<i class="ph ph-check" aria-hidden="true"></i>`;
+      }
+      btn.addEventListener("click", () => {
+        onPick(colorVal);
+        const pop = $(popoverId);
+        if (pop && pop.matches(":popover-open")) {
+          try { pop.hidePopover?.(); } catch (_) {}
+        }
+      });
+      return btn;
+    };
+
+    grid.appendChild(makeSwatch("", defaultHex, defaultLabelText || `默认（${defaultHex}）`));
+    presets.forEach((hex) => grid.appendChild(makeSwatch(hex, hex, hex)));
+
+    if (previewChip) previewChip.style.background = previewChipHex || activeDisplayHex;
+    if (valueLabel) valueLabel.textContent = displayValueText !== undefined ? displayValueText : (normSel || "默认");
+    if (customToggle) customToggle.classList.toggle("active", isCustomActive);
+    if (customSwatch) customSwatch.style.background = activeDisplayHex;
+    if (customHex) customHex.textContent = activeDisplayHex;
+
+    // Keep HSV memory synchronized when switching preset/layer unless user is actively dragging
+    if (channel && activeDisplayHex !== hsvToHex(customHsvState[channel].h, customHsvState[channel].s, customHsvState[channel].v)) {
+      customHsvState[channel] = hexToHsv(activeDisplayHex);
+    }
+    if (channel) syncCustomColorPanelUI(channel, activeDisplayHex);
+  }
+
+  function applySpanColorToSelection(colorHexOrEmpty, { refreshModal = true, delayMs = 0 } = {}) {
+    const selInfo = getActiveSelectionScaleInfo();
+    const layer = getActiveCaptionLayer();
+    const draft = state.postCapDraft;
+    if (!selInfo || !layer || !draft) return false;
+    const targetText = selInfo.isSub ? draft.subText : layer.text;
+    const baseArr = selInfo.isSub ? [...(draft.subTextSpans || [])] : [...(layer.textSpans || [])];
+    const cleanCol = colorHexOrEmpty ? String(colorHexOrEmpty).trim().toUpperCase() : "";
+    // Omit scale/font/bold keys so existing per-char attributes are preserved independently!
+    const patched = applyClientSpanPatch(baseArr, targetText, { start: selInfo.start, end: selInfo.end, color: cleanCol });
+    if (!patched.ok) return false;
+    if (selInfo.isSub) draft.subTextSpans = patched.spans;
+    else layer.textSpans = patched.spans;
+    state.postCapShowOrig = false;
+    if (refreshModal) {
+      syncPostCaptionModal(true, delayMs);
+    } else {
+      renderCaptionSpanChips();
+      scheduleCaptionPreview(delayMs);
+    }
+    return true;
+  }
+
+  function applySpanFontToSelection(fontId) {
+    const selInfo = getActiveSelectionScaleInfo();
+    const layer = getActiveCaptionLayer();
+    const draft = state.postCapDraft;
+    if (!selInfo || !layer || !draft || !VALID_FONT_IDS.has(fontId)) return false;
+    const targetText = selInfo.isSub ? draft.subText : layer.text;
+    const baseArr = selInfo.isSub ? [...(draft.subTextSpans || [])] : [...(layer.textSpans || [])];
+    const patchFont = fontId === layer.fontFamily ? "" : fontId;
+    // Omit scale/color/bold keys so existing per-char attributes are preserved independently!
+    const patched = applyClientSpanPatch(baseArr, targetText, { start: selInfo.start, end: selInfo.end, font: patchFont });
+    if (!patched.ok) return false;
+    if (selInfo.isSub) draft.subTextSpans = patched.spans;
+    else layer.textSpans = patched.spans;
+    state.postCapShowOrig = false;
+    syncPostCaptionModal(true, 0);
+    return true;
+  }
+
+  function toggleSpanBoldOnSelection() {
+    const selInfo = getActiveSelectionScaleInfo();
+    const layer = getActiveCaptionLayer();
+    const draft = state.postCapDraft;
+    if (!selInfo || !layer || !draft) return false;
+    const targetText = selInfo.isSub ? draft.subText : layer.text;
+    const baseArr = selInfo.isSub ? [...(draft.subTextSpans || [])] : [...(layer.textSpans || [])];
+    const nextBold = !selInfo.allBold;
+    const patchBold = nextBold === Boolean(layer.fontBold) ? null : nextBold;
+    // Omit scale/color/font keys so existing per-char attributes are preserved independently!
+    const patched = applyClientSpanPatch(baseArr, targetText, { start: selInfo.start, end: selInfo.end, bold: patchBold });
+    if (!patched.ok) return false;
+    if (selInfo.isSub) draft.subTextSpans = patched.spans;
+    else layer.textSpans = patched.spans;
+    state.postCapShowOrig = false;
+    syncPostCaptionModal(true, 0);
+    return true;
+  }
+
+  function renderCaptionColorGrids() {
+    const layer = getActiveCaptionLayer();
+    if (!layer) return;
+    const meta = getCaptionStyleMeta(layer.style);
+    const selInfo = getActiveSelectionScaleInfo();
+
+    const textTrig = $("#text-color-picker-trigger");
+    const textTrigLabel = $("#post-caption-text-color-label");
+    const textScopePill = $("#text-color-scope-pill");
+    const textScopeText = $("#text-color-scope-text");
+    if (selInfo) {
+      const shortSnip = Array.from(selInfo.snippet).slice(0, 6).join("") + (cpLen(selInfo.snippet) > 6 ? "…" : "");
+      if (textTrig) textTrig.classList.add("is-partial-scope");
+      if (textTrigLabel) textTrigLabel.textContent = "局部色";
+      if (textScopePill) textScopePill.hidden = false;
+      if (textScopeText) textScopeText.textContent = `局部「${shortSnip}」`;
+      renderCaptionColorGrid({
+        channel: "text",
+        popoverId: "#text-color-popover",
+        gridId: "#post-caption-text-color-grid",
+        customToggleId: "#text-color-custom-toggle",
+        customSwatchId: "#text-color-custom-swatch",
+        customHexId: "#text-color-custom-hex",
+        previewChipId: "#text-color-preview-chip",
+        valueLabelId: "#text-color-value-label",
+        displayValueText: selInfo.mixedColor ? "混色" : (selInfo.spanColor || "跟随整段"),
+        previewChipHex: selInfo.spanColor || selInfo.baseTextHex,
+        presets: TEXT_COLOR_PRESETS,
+        selectedHex: selInfo.mixedColor ? "__MIXED__" : selInfo.spanColor,
+        defaultHex: selInfo.baseTextHex,
+        defaultLabelText: `跟随整段（${selInfo.baseTextHex}）`,
+        onPick: (val) => applySpanColorToSelection(val, { refreshModal: true, delayMs: 0 }),
+      });
+    } else {
+      if (textTrig) textTrig.classList.remove("is-partial-scope");
+      if (textTrigLabel) textTrigLabel.textContent = "文字色";
+      if (textScopePill) textScopePill.hidden = true;
+      renderCaptionColorGrid({
+        channel: "text",
+        popoverId: "#text-color-popover",
+        gridId: "#post-caption-text-color-grid",
+        customToggleId: "#text-color-custom-toggle",
+        customSwatchId: "#text-color-custom-swatch",
+        customHexId: "#text-color-custom-hex",
+        previewChipId: "#text-color-preview-chip",
+        valueLabelId: "#text-color-value-label",
+        presets: TEXT_COLOR_PRESETS,
+        selectedHex: layer.textColor,
+        defaultHex: meta.defaultTextColor,
+        onPick: (val) => {
+          const cur = getActiveCaptionLayer();
+          if (!cur) return;
+          cur.textColor = val;
+          state.postCapShowOrig = false;
+          syncPostCaptionModal(true, 0);
+        },
+      });
+    }
+
+    const accentShort =
+      layer.style === "topstroke" || layer.style === "meme_duet"
+        ? "描边色"
+        : layer.style === "bottom_sub"
+          ? "底条色"
+          : "底框色";
+    const accentFull =
+      layer.style === "topstroke" || layer.style === "meme_duet"
+        ? "描边颜色"
+        : layer.style === "bottom_sub"
+          ? "描边与底条颜色"
+          : "底框颜色";
+    const accentLabel = $("#post-caption-accent-label");
+    if (accentLabel) accentLabel.textContent = accentShort;
+    const accentTitle = $("#accent-color-popover-title");
+    if (accentTitle) accentTitle.textContent = accentFull;
+
+    renderCaptionColorGrid({
+      channel: "accent",
+      popoverId: "#accent-color-popover",
+      gridId: "#post-caption-accent-color-grid",
+      customToggleId: "#accent-color-custom-toggle",
+      customSwatchId: "#accent-color-custom-swatch",
+      customHexId: "#accent-color-custom-hex",
+      previewChipId: "#accent-color-preview-chip",
+      valueLabelId: "#accent-color-value-label",
+      presets: ACCENT_COLOR_PRESETS,
+      selectedHex: layer.accentColor,
+      defaultHex: meta.defaultAccentColor,
+      onPick: (val) => {
+        const cur = getActiveCaptionLayer();
+        if (!cur) return;
+        cur.accentColor = val;
+        state.postCapShowOrig = false;
+        syncPostCaptionModal(true, 0);
+      },
+    });
+  }
+
+  function getActiveSelectionScaleInfo() {
+    const sel = state.postCapSelection;
+    const draft = state.postCapDraft;
+    if (!sel || !draft || sel.layerIndex !== state.postCapActiveLayerIndex) return null;
+    const isPrimary = sel.layerIndex === 0;
+    const layer = getActiveCaptionLayer();
+    if (!layer || layer.style === "none") return null;
+    const meta = getCaptionStyleMeta(layer.style);
+    const isSub = isPrimary && sel.field === "sub";
+    const textVal = isSub ? draft.subText : layer.text;
+    const len = cpLen(textVal);
+    if (!len || sel.start >= sel.end || sel.start >= len) return null;
+    const clampedEnd = Math.min(len, sel.end);
+    const spans = isSub ? (draft.subTextSpans || []) : (layer.textSpans || []);
+
+    const charScales = new Array(len).fill(1.0);
+    const charColors = new Array(len).fill("");
+    const charFonts = new Array(len).fill("");
+    const charBolds = new Array(len).fill(null);
+    for (const sp of spans) {
+      const s = Math.max(0, Math.min(len, sp.start));
+      const e = Math.max(0, Math.min(len, sp.end));
+      for (let i = s; i < e; i++) {
+        if (Number.isFinite(Number(sp.scale))) charScales[i] = Number(sp.scale);
+        if (sp.color) charColors[i] = sp.color;
+        if (sp.font) charFonts[i] = sp.font;
+        if (typeof sp.bold === "boolean") charBolds[i] = sp.bold;
+      }
+    }
+    const spanScale = charScales[sel.start] ?? 1.0;
+    const firstCol = charColors[sel.start] || "";
+    let firstNonEmpty = firstCol;
+    let mixedColor = false;
+    const baseLayerFont = layer.fontFamily || "sans";
+    const baseLayerBold = Boolean(layer.fontBold);
+    const firstEffFont = charFonts[sel.start] || baseLayerFont;
+    let firstRawFont = charFonts[sel.start] || "";
+    let mixedFont = false;
+    let mixedRawFont = false;
+    let allBold = true;
+    let anyBold = false;
+    for (let i = sel.start; i < clampedEnd; i++) {
+      if (i > sel.start) {
+        const ci = charColors[i] || "";
+        if (!firstNonEmpty && ci) firstNonEmpty = ci;
+        if (ci !== firstCol) mixedColor = true;
+        const ef = charFonts[i] || baseLayerFont;
+        if (ef !== firstEffFont) mixedFont = true;
+        const rf = charFonts[i] || "";
+        if (rf !== firstRawFont) mixedRawFont = true;
+      }
+      const eb = charBolds[i] !== null ? charBolds[i] : baseLayerBold;
+      if (eb) anyBold = true;
+      else allBold = false;
+    }
+    const spanColor = mixedColor ? firstNonEmpty : firstCol;
+    const effectiveFont = mixedFont ? "" : firstEffFont;
+    const spanFont = mixedRawFont ? "" : firstRawFont;
+    const mixedBold = anyBold && !allBold;
+
+    let baseTextHex = layer.textColor || meta.defaultTextColor;
+    if (isSub && layer.style !== "meme_duet") {
+      if (layer.style === "bottom_sub") baseTextHex = "#F8FAFC";
+      else if (layer.style === "blackbar") baseTextHex = "#D4B46A";
+      else if (layer.style === "polaroid") baseTextHex = "#71717A";
+    }
+
+    return {
+      field: sel.field,
+      isSub,
+      start: sel.start,
+      end: clampedEnd,
+      snippet: cpSlice(textVal, sel.start, clampedEnd).replace(/\n/g, " "),
+      spanScale,
+      baseTextHex,
+      spanColor,
+      mixedColor,
+      effectiveFont,
+      mixedFont,
+      spanFont,
+      allBold,
+      anyBold,
+      mixedBold,
+      visualPct: Math.max(50, Math.min(220, Math.round((Number(layer.fontScale) || 1) * spanScale * 100))),
+    };
+  }
+
+  function renderCaptionSpanChips() {
+    const wrap = $("#post-caption-span-chips");
+    const draft = state.postCapDraft;
+    const layer = getActiveCaptionLayer();
+    if (!wrap || !draft || !layer || layer.style === "none") {
+      if (wrap) { wrap.hidden = true; wrap.textContent = ""; }
+      return;
+    }
+    const isPrimary = state.postCapActiveLayerIndex === 0;
+    const entries = [];
+    (layer.textSpans || []).forEach((sp) => entries.push({ field: "main", text: layer.text, sp }));
+    if (isPrimary) {
+      (draft.subTextSpans || []).forEach((sp) => entries.push({ field: "sub", text: draft.subText, sp }));
+    }
+    wrap.textContent = "";
+    if (!entries.length) {
+      wrap.hidden = true;
+      return;
+    }
+    wrap.hidden = false;
+    entries.forEach(({ field, text, sp }) => {
+      const chip = document.createElement("span");
+      chip.className = "caption-span-chip";
+      const snippetRaw = cpSlice(text, sp.start, sp.end).replace(/\n/g, " ");
+      const snippetShort = Array.from(snippetRaw).slice(0, 6).join("") + (cpLen(snippetRaw) > 6 ? "…" : "");
+      const hasScale = Math.abs(sp.scale - 1.0) >= 0.01;
+      const visualPct = Math.round((Number(layer.fontScale) || 1) * sp.scale * 100);
+
+      const mainBtn = document.createElement("button");
+      mainBtn.type = "button";
+      mainBtn.className = "caption-span-chip-main";
+      if (sp.color) {
+        const dot = document.createElement("span");
+        dot.className = "caption-span-color-dot";
+        dot.style.background = sp.color;
+        dot.setAttribute("aria-hidden", "true");
+        mainBtn.appendChild(dot);
+      }
+      const lblSpan = document.createElement("span");
+      const tokens = [snippetShort];
+      if (sp.font && FONT_SHORT_LABELS[sp.font]) tokens.push(FONT_SHORT_LABELS[sp.font]);
+      if (sp.bold === true) tokens.push("粗");
+      else if (sp.bold === false) tokens.push("细");
+      if (hasScale) tokens.push(`${visualPct}%`);
+      lblSpan.textContent = tokens.join(" ");
+      mainBtn.appendChild(lblSpan);
+      mainBtn.addEventListener("click", () => {
+        const inputEl = field === "sub" ? $("#post-caption-sub-input") : $("#post-caption-input");
+        if (!inputEl) return;
+        state.postCapSelection = {
+          field,
+          layerIndex: state.postCapActiveLayerIndex,
+          start: sp.start,
+          end: sp.end,
+          previewText: snippetRaw,
+        };
+        inputEl.focus();
+        inputEl.setSelectionRange(cpToUtf16Offset(text, sp.start), cpToUtf16Offset(text, sp.end));
+        syncPostCaptionModal(false);
+      });
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "caption-span-chip-del";
+      delBtn.setAttribute("aria-label", `移除「${snippetRaw}」局部样式`);
+      delBtn.title = "恢复默认样式";
+      delBtn.innerHTML = `<i class="ph ph-x" aria-hidden="true"></i>`;
+      delBtn.addEventListener("click", () => {
+        const targetArr = field === "sub" ? [...(draft.subTextSpans || [])] : [...(layer.textSpans || [])];
+        targetArr.push({ start: sp.start, end: sp.end, scale: 1.0, color: "", font: "", bold: null });
+        const resetNorm = normalizeClientSpans(targetArr, text);
+        if (field === "sub") draft.subTextSpans = resetNorm;
+        else layer.textSpans = resetNorm;
+        if (
+          state.postCapSelection &&
+          state.postCapSelection.field === field &&
+          state.postCapSelection.start === sp.start &&
+          state.postCapSelection.end === sp.end
+        ) {
+          state.postCapSelection = null;
+        }
+        syncPostCaptionModal(true, 0);
+      });
+
+      chip.append(mainBtn, delBtn);
+      wrap.appendChild(chip);
+    });
+  }
+
+  function renderCaptionPosGrid() {
+    const grid = $("#post-caption-pos-grid");
+    if (!grid) return;
+    grid.textContent = "";
+    const layer = getActiveCaptionLayer();
+    CAPTION_POS_PRESETS.forEach((pos) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      const isAct = layer && Math.abs(layer.posX - pos.x) <= 0.16 && Math.abs(layer.posY - pos.y) <= 0.16;
+      btn.className = `caption-pos-dot${isAct ? " active" : ""}`;
+      btn.title = pos.label;
+      btn.setAttribute("aria-label", `移到${pos.label}`);
+      btn.addEventListener("click", () => {
+        const cur = getActiveCaptionLayer();
+        if (!cur) return;
+        cur.posX = pos.x;
+        cur.posY = pos.y;
+        syncPostCaptionModal(true, 0);
+        announceCaption(`已将图层移到${pos.label}`);
+      });
+      grid.appendChild(btn);
+    });
+  }
+
+  function renderCaptionPhraseCats() {
+    const wrap = $("#caption-phrase-cats");
+    if (!wrap) return;
+    wrap.textContent = "";
+    CAPTION_PHRASE_CATS.forEach((cat) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `caption-cat-pill${state.postCapPhraseCat === cat.id ? " active" : ""}`;
+      btn.setAttribute("role", "tab");
+      btn.setAttribute("aria-selected", String(state.postCapPhraseCat === cat.id));
+      btn.textContent = cat.label;
+      btn.addEventListener("click", () => {
+        state.postCapPhraseCat = cat.id;
+        state.postCapPhraseSeed = 0;
+        renderCaptionPhraseCats();
+        renderCaptionPhrases();
+      });
+      wrap.appendChild(btn);
+    });
+  }
+
+  function applyCaptionPhrase(phrase) {
+    const cur = getActiveCaptionLayer();
+    if (!cur || !phrase) return;
+    const isPrimary = state.postCapActiveLayerIndex === 0;
+    if (isPrimary && cur.style === "none") {
+      cur.style = "redbar";
+    }
+    if (isPrimary && cur.style === "meme_duet" && phrase.includes("｜")) {
+      const [top, bot] = phrase.split("｜");
+      cur.text = (top || "").trim();
+      cur.subText = (bot || "").trim();
+      cur.subTextSpans = [];
+    } else {
+      cur.text = phrase.replace(/｜/g, "\n");
+    }
+    cur.textSpans = [];
+    state.postCapSelection = null;
+    state.postCapShowOrig = false;
+    syncPostCaptionModal(true, 0);
+  }
+
+  function renderCaptionPhrases() {
+    const list = $("#caption-phrase-list");
+    if (!list) return;
+    list.textContent = "";
+    const work = findWorkById(state.postCapTargetId);
+    const all = state.postCapPhraseCat === "smart"
+      ? buildSmartCaptionPhrases(work)
+      : (CAPTION_PHRASES[state.postCapPhraseCat] || CAPTION_PHRASES.mood);
+    const pageSize = 5;
+    const offset = all.length > pageSize ? (state.postCapPhraseSeed * pageSize) % all.length : 0;
+    const chosen = [];
+    for (let i = 0; i < Math.min(pageSize, all.length); i++) {
+      chosen.push(all[(offset + i) % all.length]);
+    }
+    chosen.forEach((phrase) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "caption-phrase-chip";
+      btn.textContent = phrase;
+      btn.addEventListener("click", () => {
+        applyCaptionPhrase(phrase);
+        const pop = $("#caption-inspire-popover");
+        if (pop && pop.matches(":popover-open")) {
+          try { pop.hidePopover?.(); } catch (_) {}
+        }
+      });
+      list.appendChild(btn);
+    });
+  }
+
+  function preloadPreviewImage(src) {
+    if (!src) return Promise.resolve(null);
+    return new Promise((resolve) => {
+      const img = new Image();
+      img.onload = () => {
+        if (typeof img.decode === "function") {
+          img.decode().catch(() => {}).finally(() => resolve(src));
+        } else {
+          resolve(src);
+        }
+      };
+      img.onerror = () => resolve(null);
+      img.src = src;
+    });
+  }
+
+  function renderCaptionSprites(boxes) {
+    const wrap = $("#post-caption-sprites");
+    if (!wrap) return;
+    wrap.textContent = "";
+    if (!Array.isArray(boxes)) return;
+    boxes.forEach((box) => {
+      if (!box.draggable || !box.spriteDataUrl) return;
+      const img = document.createElement("img");
+      img.className = "caption-layer-sprite";
+      img.dataset.layerIndex = String(box.layerIndex);
+      img.alt = "";
+      img.draggable = false;
+      img.src = box.spriteDataUrl;
+      const sx = Number.isFinite(Number(box.sx)) ? Number(box.sx) : box.x;
+      const sy = Number.isFinite(Number(box.sy)) ? Number(box.sy) : box.y;
+      const sw = Number.isFinite(Number(box.sw)) ? Number(box.sw) : box.w;
+      const sh = Number.isFinite(Number(box.sh)) ? Number(box.sh) : box.h;
+      img.style.left = `${(sx * 100).toFixed(4)}%`;
+      img.style.top = `${(sy * 100).toFixed(4)}%`;
+      img.style.width = `${(sw * 100).toFixed(4)}%`;
+      img.style.height = `${(sh * 100).toFixed(4)}%`;
+      wrap.appendChild(img);
+    });
+  }
+
+  function hideCaptionSpritesToComposite() {
+    const wrap = $("#post-caption-sprites");
+    const imgEl = $("#post-caption-img");
+    if (wrap) {
+      wrap.querySelectorAll(".caption-layer-sprite").forEach((el) => { el.style.transform = ""; });
+      wrap.hidden = true;
+    }
+    if (imgEl && postCapPreviewData?.dataUrl) {
+      imgEl.src = postCapPreviewData.dataUrl;
+    }
+  }
+
+  function renderCaptionHitboxes(boxes) {
+    const container = $("#post-caption-hitboxes");
+    if (!container) return;
+    container.textContent = "";
+    if (state.postCapShowOrig || !Array.isArray(boxes) || !boxes.length) return;
+
+    boxes.forEach((box) => {
+      if (!box.draggable) return;
+      const layer = box.layerIndex === 0 ? state.postCapDraft : state.postCapDraft?.extraLayers?.[box.layerIndex - 1];
+      if (!layer) return;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `caption-drag-box${box.layerIndex === state.postCapActiveLayerIndex ? " active" : ""}`;
+      btn.dataset.layerIndex = String(box.layerIndex);
+      btn.style.left = `${(box.x * 100).toFixed(3)}%`;
+      btn.style.top = `${(box.y * 100).toFixed(3)}%`;
+      btn.style.width = `${Math.max(4, box.w * 100).toFixed(3)}%`;
+      btn.style.height = `${Math.max(4, box.h * 100).toFixed(3)}%`;
+      const layerLabel = `文字 ${box.layerIndex + 1}`;
+      btn.setAttribute("aria-label", `${layerLabel}，方向键微调位置或拖拽移动`);
+      const pendingDrop = postCapPendingDrop ? postCapPendingDropMap.get(box.layerIndex) : null;
+      if (pendingDrop && (pendingDrop.dx !== 0 || pendingDrop.dy !== 0)) {
+        btn.style.transform = `translate3d(${pendingDrop.dx.toFixed(1)}px, ${pendingDrop.dy.toFixed(1)}px, 0)`;
+      }
+
+      let dragState = null;
+
+      const getSpriteEl = () => $(`#post-caption-sprites .caption-layer-sprite[data-layer-index="${box.layerIndex}"]`);
+
+      const finishDrag = (e, commit) => {
+        if (!dragState || dragState.committed) return;
+        dragState.committed = true;
+        btn.classList.remove("dragging");
+        const ds = dragState;
+        dragState = null;
+        if (commit && ds.moved) {
+          layer.posX = ds.nextPosX;
+          layer.posY = ds.nextPosY;
+          state.postCapActiveLayerIndex = box.layerIndex;
+          state.postCapSelection = null;
+          // Keep both sprite and rebuilt hitbox parked at dropped position until fresh composite dataUrl swaps in!
+          if (ds.usingSprites) {
+            postCapPendingDrop = true;
+            postCapPendingDropMap.set(box.layerIndex, { dx: ds.dx, dy: ds.dy });
+          } else {
+            postCapPendingDropMap.delete(box.layerIndex);
+            btn.style.transform = "";
+          }
+          announceCaption(`已移动${layerLabel}到横向 ${Math.round(layer.posX * 100)}%、纵向 ${Math.round(layer.posY * 100)}%`);
+          syncPostCaptionModal(true, 0);
+        } else {
+          const prevTf = (ds.baseDx !== 0 || ds.baseDy !== 0)
+            ? `translate3d(${ds.baseDx.toFixed(1)}px, ${ds.baseDy.toFixed(1)}px, 0)`
+            : "";
+          btn.style.transform = prevTf;
+          if (ds.usingSprites) {
+            if (postCapPendingDrop) {
+              const sp = getSpriteEl();
+              if (sp) sp.style.transform = prevTf;
+            } else {
+              hideCaptionSpritesToComposite();
+            }
+          }
+          if (commit && !ds.moved && state.postCapActiveLayerIndex !== box.layerIndex) {
+            state.postCapActiveLayerIndex = box.layerIndex;
+            state.postCapSelection = null;
+            syncPostCaptionModal(false);
+          }
+        }
+      };
+
+      btn.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        const imgEl = $("#post-caption-img");
+        const imgRect = imgEl?.getBoundingClientRect();
+        const spriteWrap = $("#post-caption-sprites");
+        const usingSprites = Boolean(
+          postCapPreviewData?.spriteUrlsReady &&
+          postCapPreviewData.plateDataUrl &&
+          spriteWrap &&
+          getSpriteEl()
+        );
+        if (usingSprites && imgEl && spriteWrap) {
+          imgEl.src = postCapPreviewData.plateDataUrl;
+          spriteWrap.hidden = false;
+        }
+        const imgW = imgRect?.width || 1;
+        const imgH = imgRect?.height || 1;
+        const mx = Number.isFinite(Number(box.mx)) ? Number(box.mx) : 0.02;
+        const my = Number.isFinite(Number(box.my)) ? Number(box.my) : 0.02;
+        const minLeft = mx * imgW;
+        const maxLeft = Math.max(minLeft, (1 - mx - box.w) * imgW);
+        const minTop = my * imgH;
+        const maxTop = Math.max(minTop, (1 - my - box.h) * imgH);
+        const curPending = postCapPendingDrop ? postCapPendingDropMap.get(box.layerIndex) : null;
+        const baseDx = curPending ? curPending.dx : 0;
+        const baseDy = curPending ? curPending.dy : 0;
+        dragState = {
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          startPosX: layer.posX,
+          startPosY: layer.posY,
+          nextPosX: layer.posX,
+          nextPosY: layer.posY,
+          boxLeft0: box.x * imgW,
+          boxTop0: box.y * imgH,
+          baseDx,
+          baseDy,
+          minLeft,
+          maxLeft,
+          minTop,
+          maxTop,
+          usingSprites,
+          dx: baseDx,
+          dy: baseDy,
+          moved: false,
+          committed: false,
+        };
+        btn.classList.add("dragging");
+        try { btn.setPointerCapture(e.pointerId); } catch (_) {}
+      });
+
+      btn.addEventListener("pointermove", (e) => {
+        if (!dragState || e.pointerId !== dragState.pointerId) return;
+        const rawDx = e.clientX - dragState.startX;
+        const rawDy = e.clientY - dragState.startY;
+        const totalDx = dragState.baseDx + rawDx;
+        const totalDy = dragState.baseDy + rawDy;
+        const clampedDx = Math.max(dragState.minLeft - dragState.boxLeft0, Math.min(dragState.maxLeft - dragState.boxLeft0, totalDx));
+        const clampedDy = Math.max(dragState.minTop - dragState.boxTop0, Math.min(dragState.maxTop - dragState.boxTop0, totalDy));
+        dragState.dx = clampedDx;
+        dragState.dy = clampedDy;
+        if (Math.hypot(rawDx, rawDy) >= 3) dragState.moved = true;
+        const availW = dragState.maxLeft - dragState.minLeft;
+        const availH = dragState.maxTop - dragState.minTop;
+        dragState.nextPosX = availW > 0.5
+          ? Math.max(0, Math.min(1, Math.round(((dragState.boxLeft0 + clampedDx - dragState.minLeft) / availW) * 1000) / 1000))
+          : dragState.startPosX;
+        dragState.nextPosY = availH > 0.5
+          ? Math.max(0, Math.min(1, Math.round(((dragState.boxTop0 + clampedDy - dragState.minTop) / availH) * 1000) / 1000))
+          : dragState.startPosY;
+        const tf = `translate3d(${clampedDx.toFixed(1)}px, ${clampedDy.toFixed(1)}px, 0)`;
+        btn.style.transform = tf;
+        if (dragState.usingSprites) {
+          const sp = getSpriteEl();
+          if (sp) sp.style.transform = tf;
+        }
+      });
+
+      btn.addEventListener("pointerup", (e) => {
+        if (!dragState || e.pointerId !== dragState.pointerId) return;
+        finishDrag(e, true);
+      });
+      btn.addEventListener("pointercancel", (e) => finishDrag(e, false));
+      btn.addEventListener("lostpointercapture", (e) => finishDrag(e, true));
+
+      btn.addEventListener("keydown", (e) => {
+        const step = e.shiftKey ? 0.01 : 0.04;
+        let changed = false;
+        if (e.key === "ArrowLeft") { layer.posX = Math.max(0, Math.round((layer.posX - step) * 1000) / 1000); changed = true; }
+        else if (e.key === "ArrowRight") { layer.posX = Math.min(1, Math.round((layer.posX + step) * 1000) / 1000); changed = true; }
+        else if (e.key === "ArrowUp") { layer.posY = Math.max(0, Math.round((layer.posY - step) * 1000) / 1000); changed = true; }
+        else if (e.key === "ArrowDown") { layer.posY = Math.min(1, Math.round((layer.posY + step) * 1000) / 1000); changed = true; }
+        if (changed) {
+          e.preventDefault();
+          e.stopPropagation();
+          state.postCapActiveLayerIndex = box.layerIndex;
+          announceCaption(`已微调${layerLabel}到横向 ${Math.round(layer.posX * 100)}%、纵向 ${Math.round(layer.posY * 100)}%`);
+          syncPostCaptionModal(true, 100);
+        }
+      });
+
+      container.appendChild(btn);
+    });
+  }
+
+  function scheduleCaptionPreview(delayMs = 140) {
+    cancelCaptionPreview();
+    const w = findWorkById(state.postCapTargetId);
+    const draft = state.postCapDraft;
+    if (!w || !draft) return;
+
+    const imgEl = $("#post-caption-img");
+    const ovEl = $("#post-caption-overlay");
+    const spriteWrap = $("#post-caption-sprites");
+    const origUrl = safeAssetUrl(w.item.image);
+
+    if (state.postCapShowOrig || !isCaptionDraftActive(draft)) {
+      postCapPreviewData = null;
+      postCapPendingDrop = false;
+      postCapPendingDropMap.clear();
+      if (spriteWrap) { spriteWrap.hidden = true; spriteWrap.textContent = ""; }
+      if (imgEl && imgEl.getAttribute("src") !== origUrl) imgEl.src = origUrl;
+      if (ovEl) { ovEl.hidden = true; ovEl.textContent = ""; }
+      state.postCapPreviewBoxes = [];
+      renderCaptionHitboxes([]);
+      return;
+    }
+
+    const reqPayload = buildPayloadFromDraft(draft);
+    const mySeq = postCapPreviewSeq;
+
+    const runFetch = async () => {
+      postCapPreviewAbort = new AbortController();
+      postCapLoadingTimer = setTimeout(() => {
+        if (mySeq === postCapPreviewSeq && !postCapPendingDrop && $("#post-caption-loading")) {
+          $("#post-caption-loading").hidden = false;
+        }
+      }, 180);
+      try {
+        const res = await apiJson(`/api/works/${encodeURIComponent(state.postCapTargetId)}/caption-preview`, {
+          method: "POST",
+          signal: postCapPreviewAbort.signal,
+          body: JSON.stringify(reqPayload),
+        });
+        if (mySeq !== postCapPreviewSeq || !$("#post-caption-dialog").open || state.postCapShowOrig) return;
+
+        const nextSrc = res.dataUrl || origUrl;
+        const boxes = Array.isArray(res.boxes) ? res.boxes : [];
+        const plateUrl = res.plateDataUrl || "";
+        const spritePromises = boxes
+          .filter((b) => b.draggable && b.spriteDataUrl)
+          .map((b) => preloadPreviewImage(b.spriteDataUrl));
+
+        const [decodedMain, decodedPlate, ...decodedSprites] = await Promise.all([
+          preloadPreviewImage(nextSrc),
+          plateUrl ? preloadPreviewImage(plateUrl) : Promise.resolve(null),
+          ...spritePromises,
+        ]);
+        if (mySeq !== postCapPreviewSeq || !$("#post-caption-dialog").open || state.postCapShowOrig) return;
+
+        if (decodedMain && imgEl) {
+          const allSpritesReady = Boolean(decodedPlate) && decodedSprites.every(Boolean) && spritePromises.length > 0;
+          postCapPreviewData = {
+            dataUrl: decodedMain,
+            plateDataUrl: decodedPlate || "",
+            boxes,
+            spriteUrlsReady: allSpritesReady,
+          };
+          postCapPendingDrop = false;
+          postCapPendingDropMap.clear();
+          imgEl.src = decodedMain;
+          if (spriteWrap) {
+            spriteWrap.hidden = true;
+            if (allSpritesReady) renderCaptionSprites(boxes);
+            else spriteWrap.textContent = "";
+          }
+          if (ovEl) { ovEl.hidden = true; ovEl.textContent = ""; }
+          state.postCapPreviewBoxes = boxes;
+          renderCaptionHitboxes(boxes);
+        }
+      } catch (err) {
+        if (err?.name === "AbortError" || mySeq !== postCapPreviewSeq) return;
+        postCapPreviewData = null;
+        postCapPendingDrop = false;
+        postCapPendingDropMap.clear();
+        if (spriteWrap) { spriteWrap.hidden = true; spriteWrap.textContent = ""; }
+        if (imgEl) imgEl.src = origUrl;
+        state.postCapPreviewBoxes = [];
+        renderCaptionHitboxes([]);
+        if (ovEl) {
+          ovEl.dataset.skipIfRendered = "false";
+          applyCaptionOverlay(ovEl, { captionStyle: draft.style, captionText: draft.text, captionConfig: draft });
+        }
+      } finally {
+        if (mySeq === postCapPreviewSeq) {
+          clearTimeout(postCapLoadingTimer);
+          postCapLoadingTimer = null;
+          if ($("#post-caption-loading")) $("#post-caption-loading").hidden = true;
+        }
+      }
+    };
+
+    if (delayMs <= 0) runFetch();
+    else postCapPreviewTimer = setTimeout(runFetch, delayMs);
+  }
+
+  function openPostCaptionFor(workId, { batchIds = null, batchContext = "" } = {}) {
+    const w = findWorkById(workId);
+    if (!w) return;
+    cancelCaptionPreview();
+    state.postCapTargetId = workId;
+    state.postCapBatchIds = Array.isArray(batchIds) ? [...new Set(batchIds.filter((id) => Boolean(findWorkById(id))))] : [];
+    state.postCapBatchContext = batchContext || (state.postCapBatchIds.length >= 2 ? "selected" : "");
+    state.postCapApplyAll = state.postCapBatchIds.length >= 2;
+    state.postCapShowOrig = false;
+    state.postCapActiveLayerIndex = 0;
+    state.postCapDraft = cloneCaptionConfig(w.item.captionConfig, w.item.captionStyle || "none", w.item.captionText || "");
+    state.postCapStyle = state.postCapDraft.style;
+    state.postCapText = state.postCapDraft.text;
+    state.postCapPreviewBoxes = [];
+    state.postCapSelection = null;
+    postCapPreviewData = null;
+    postCapPendingDrop = false;
+    postCapPendingDropMap.clear();
+    ["#text-color-custom-panel", "#accent-color-custom-panel"].forEach((s) => { const p = $(s); if (p) p.hidden = true; });
+    ["#text-color-custom-toggle", "#accent-color-custom-toggle"].forEach((s) => { const b = $(s); if (b) b.setAttribute("aria-expanded", "false"); });
+    const spWrap = $("#post-caption-sprites");
+    if (spWrap) { spWrap.hidden = true; spWrap.textContent = ""; }
+
+    $("#post-caption-img").src = safeAssetUrl(w.item.image);
+    const batchWrap = $("#post-caption-batch-wrap");
+    const batchSwitch = $("#post-caption-apply-all-switch");
+    const batchLabel = $("#post-caption-apply-all-label");
+    if (batchWrap && batchSwitch && batchLabel) {
+      const showBatch = state.postCapBatchIds.length >= 2;
+      batchWrap.hidden = !showBatch;
+      batchSwitch.checked = state.postCapApplyAll;
+      batchLabel.textContent = state.postCapBatchContext === "group"
+        ? `同步应用到本组 ${state.postCapBatchIds.length} 张`
+        : `同步应用到已选 ${state.postCapBatchIds.length} 张`;
+    }
+
+    renderCaptionPhraseCats();
+    renderCaptionPhrases();
+    openDialogModal($("#post-caption-dialog"));
+    syncPostCaptionModal(true, 0);
+  }
+
+  function syncPostCaptionModal(refreshPreview = false, debounceMs = 140) {
+    const draft = state.postCapDraft;
+    if (!draft) return;
+    const isPrimary = state.postCapActiveLayerIndex === 0;
+    const layer = getActiveCaptionLayer();
+    const meta = getCaptionStyleMeta(layer.style);
+
+    state.postCapStyle = draft.style;
+    state.postCapText = draft.text;
+
+    renderCaptionLayerBar();
+    const layerTag = $("#caption-editing-layer-label");
+    if (layerTag) {
+      const hasMultiple = draft.extraLayers.length >= 1;
+      layerTag.hidden = !hasMultiple;
+      layerTag.textContent = `文字 ${state.postCapActiveLayerIndex + 1}`;
+    }
+
+    const origBtn = $("#toggle-caption-orig-btn");
+    if (origBtn) {
+      origBtn.setAttribute("aria-pressed", String(state.postCapShowOrig));
+      origBtn.classList.toggle("active", state.postCapShowOrig);
+    }
+
+    $$("[data-post-cap]").forEach((b) => {
+      const sid = b.dataset.postCap;
+      const active = sid === layer.style;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-pressed", String(active));
+      b.disabled = !isPrimary && !isOverlayCaptionStyle(sid);
+    });
+
+    const inputPair = $("#post-caption-input-pair");
+    const mainTag = $("#post-caption-main-tag");
+    const subWrap = $("#post-caption-sub-wrap");
+    const subInput = $("#post-caption-sub-input");
+    const showSub = isPrimary && meta.supportsSubText;
+    if (inputPair) inputPair.classList.toggle("is-dual", showSub);
+    if (mainTag) {
+      mainTag.hidden = !showSub;
+      if (showSub) {
+        mainTag.textContent = layer.style === "meme_duet" ? "上句" : layer.style === "polaroid" ? "主文" : "主句";
+      }
+    }
+    const inputEl = $("#post-caption-input");
+    if (inputEl) {
+      inputEl.maxLength = isPrimary ? 160 : 120;
+      inputEl.rows = showSub ? 1 : 2;
+      if (inputEl.value !== layer.text) inputEl.value = layer.text;
+      if (layer.style === "none") {
+        inputEl.placeholder = "输入配字内容…";
+      } else {
+        inputEl.placeholder = meta.sampleText ? `如：${meta.sampleText}` : "输入配字内容…";
+      }
+    }
+    const inputLabel = $("#post-caption-input-label");
+    if (inputLabel) inputLabel.textContent = "配字内容";
+    if (subWrap) subWrap.hidden = !showSub;
+    if (showSub && subInput) {
+      if (subInput.value !== draft.subText) subInput.value = draft.subText;
+      subInput.placeholder = meta.sampleSubText ? `如：${meta.sampleSubText}` : (meta.subPlaceholder || "副文案");
+      const subLabel = $("#post-caption-sub-label");
+      if (subLabel) {
+        subLabel.textContent = layer.style === "meme_duet" ? "下句" : layer.style === "polaroid" ? "落款" : "副句";
+      }
+    }
+
+    const selInfo = layer.style === "none" ? null : getActiveSelectionScaleInfo();
+    const fontRow = $("#post-caption-font-row");
+    if (fontRow) fontRow.classList.toggle("is-partial-scope", Boolean(selInfo));
+    $$("[data-cap-font]").forEach((b) => {
+      const active = selInfo
+        ? (!selInfo.mixedFont && b.dataset.capFont === selInfo.effectiveFont)
+        : (b.dataset.capFont === layer.fontFamily);
+      b.setAttribute("aria-pressed", String(active));
+      b.classList.toggle("active", active);
+    });
+
+    const boldBtn = $("#post-caption-bold-btn");
+    if (boldBtn) {
+      const isBoldActive = selInfo ? selInfo.allBold : Boolean(layer.fontBold);
+      boldBtn.classList.toggle("is-partial-scope", Boolean(selInfo));
+      boldBtn.setAttribute("aria-pressed", String(isBoldActive));
+      boldBtn.classList.toggle("active", isBoldActive);
+    }
+
+    $$("[data-cap-align]").forEach((b) => {
+      const active = b.dataset.capAlign === layer.align;
+      b.setAttribute("aria-pressed", String(active));
+      b.classList.toggle("active", active);
+    });
+
+    const isOverlayLayer = isOverlayCaptionStyle(layer.style);
+    const dirBtn = $("#post-caption-dir-btn");
+    if (dirBtn) {
+      const isVert = layer.textDir === "vertical" && isOverlayLayer;
+      dirBtn.disabled = !isOverlayLayer;
+      dirBtn.setAttribute("aria-pressed", String(isVert));
+      dirBtn.classList.toggle("active", isVert);
+    }
+
+    renderCaptionSpanChips();
+
+    const inspector = $("#post-caption-inspector");
+    const hideInspector = layer.style === "none";
+    if (inspector) inspector.hidden = hideInspector;
+    if (hideInspector) {
+      state.postCapSelection = null;
+      closeCaptionFlyouts();
+    } else {
+      const scopeEl = $("#post-caption-scale-scope");
+      const scopeTxt = $("#post-caption-scale-scope-text");
+      if (scopeEl && scopeTxt) {
+        if (selInfo) {
+          const shortSnip = Array.from(selInfo.snippet).slice(0, 6).join("") + (cpLen(selInfo.snippet) > 6 ? "…" : "");
+          scopeTxt.textContent = `局部「${shortSnip}」`;
+          scopeEl.hidden = false;
+        } else {
+          scopeEl.hidden = true;
+        }
+      }
+
+      const scaleInput = $("#post-caption-scale");
+      const scalePct = selInfo ? selInfo.visualPct : Math.round((Number(layer.fontScale) || 1) * 100);
+      if (scaleInput) {
+        scaleInput.value = String(Math.max(50, Math.min(220, scalePct)));
+        syncRangeTrackVars(scaleInput);
+      }
+      const scaleVal = $("#post-caption-scale-val");
+      if (scaleVal) scaleVal.textContent = `${scalePct}%`;
+
+      const strokeInput = $("#post-caption-stroke");
+      const strokePct = Math.round((Number.isFinite(Number(layer.strokeScale)) ? Number(layer.strokeScale) : (meta.defaultStrokeScale ?? 0)) * 100);
+      if (strokeInput) {
+        strokeInput.value = String(Math.max(0, Math.min(250, strokePct)));
+        syncRangeTrackVars(strokeInput);
+      }
+      const strokeVal = $("#post-caption-stroke-val");
+      if (strokeVal) strokeVal.textContent = `${strokePct}%`;
+
+      const posWrap = $("#post-caption-pos-wrap");
+      if (posWrap) posWrap.hidden = !isOverlayLayer;
+      renderCaptionPosGrid();
+
+      const tailWrap = $("#post-caption-tail-wrap");
+      if (tailWrap) tailWrap.hidden = layer.style !== "bubble";
+      $$("[data-cap-tail]").forEach((b) => b.classList.toggle("active", b.dataset.capTail === (layer.tailDir || "down-left")));
+
+      const frameWrap = $("#post-caption-frame-mode-wrap");
+      const showFrameMode = isPrimary && FRAME_MODE_STYLE_IDS.has(layer.style);
+      if (frameWrap) frameWrap.hidden = !showFrameMode;
+      $$("[data-cap-frame-mode]").forEach((b) => {
+        const active = b.dataset.capFrameMode === (draft.frameMode === "overlay" ? "overlay" : "append");
+        b.setAttribute("aria-pressed", String(active));
+        b.classList.toggle("active", active);
+      });
+
+      renderCaptionColorGrids();
+
+      const opRow = $("#post-caption-opacity-row");
+      const hideOpacity = layer.style === "topstroke" || layer.style === "meme_duet";
+      if (opRow) opRow.hidden = hideOpacity;
+      const opInput = $("#post-caption-opacity");
+      const opPct = Math.round((Number(layer.bgOpacity ?? meta.defaultBgOpacity)) * 100);
+      if (opInput) {
+        opInput.value = String(Math.max(0, Math.min(100, opPct)));
+        syncRangeTrackVars(opInput);
+      }
+      const opVal = $("#post-caption-opacity-val");
+      if (opVal) opVal.textContent = `${opPct}%`;
+    }
+
+    if (refreshPreview) scheduleCaptionPreview(debounceMs);
+    else renderCaptionHitboxes(state.postCapPreviewBoxes);
+  }
+
+  async function applyCaptionFromDialog(forceClear = false) {
+    if (!state.postCapTargetId || isApplyingCaption || !state.postCapDraft) return;
+    isApplyingCaption = true;
+    const applyBtn = $("#apply-post-caption-btn");
+    const clearBtn = $("#clear-post-caption-btn");
+    if (applyBtn) applyBtn.disabled = true;
+    if (clearBtn) clearBtn.disabled = true;
+
+    const payload = forceClear
+      ? { captionStyle: "none", captionText: "", captionConfig: null }
+      : buildPayloadFromDraft(state.postCapDraft);
+    const useBatch = state.postCapApplyAll && state.postCapBatchIds.length >= 2;
+
+    try {
+      if (useBatch) {
+        const res = await apiJson("/api/works/batch-caption", {
+          method: "POST",
+          body: JSON.stringify({ workIds: state.postCapBatchIds, ...payload }),
+        });
+        (res.items || []).forEach((updatedItem) => {
+          const w = findWorkById(updatedItem.id);
+          if (w) Object.assign(w.item, updatedItem);
+        });
+        cancelCaptionPreview();
+        lastMultiStageSig = "";
+        renderHistory();
+        syncStudioUI();
+        if ($("#work-detail-dialog").open) syncWorkDetailDialog();
+        await closeDialogSmooth($("#post-caption-dialog"));
+        showToast(payload.captionConfig ? `已批量为 ${res.updated} 张作品合成配字` : `已批量清除 ${res.updated} 张作品的配字`);
+      } else {
+        const updated = await apiJson(`/api/works/${encodeURIComponent(state.postCapTargetId)}/caption`, {
+          method: "POST",
+          body: JSON.stringify(payload),
+        });
+        const w = findWorkById(state.postCapTargetId);
+        if (w) Object.assign(w.item, updated);
+        cancelCaptionPreview();
+        lastMultiStageSig = "";
+        renderHistory();
+        syncStudioUI();
+        if ($("#work-detail-dialog").open) syncWorkDetailDialog();
+        await closeDialogSmooth($("#post-caption-dialog"));
+        showToast(updated.captionedImage ? "已合成后期配字（下载即为带字成图）" : "已清除后期配字");
+      }
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      isApplyingCaption = false;
+      if (applyBtn) applyBtn.disabled = false;
+      if (clearBtn) clearBtn.disabled = false;
+    }
+  }
+

@@ -1,0 +1,401 @@
+"use strict";
+
+  // =========================================================================
+  // Core UI Synchronization (Single + Streaming Multi-Image Stage!)
+  // =========================================================================
+  function updateLiveProgressOnly(job) {
+    const run = getActiveRun();
+    if (!job || job.status === "completed" || job.status === "failed" || job.status === "cancelled") return;
+    const isRunningThisRun = !job.rerollWorkId && job.runId === run.id;
+    const isRerollingInRun = !!job.rerollWorkId && (run.items || []).some((it) => it.id === job.rerollWorkId);
+    if (!isRunningThisRun && !isRerollingInRun) return;
+
+    const plannedTotal = isRunningThisRun ? job.totalCount : run.items.length;
+    const isMultiStage = plannedTotal > 1 || run.items.length > 1;
+    if (isMultiStage) {
+      const banner = $("#multi-streaming-banner");
+      banner.hidden = false;
+      $("#multi-streaming-text").textContent = `${job.stageText || "正在生成…"}${formatElapsed(state.jobStartedAt)}`;
+      const overallPct = Math.min(
+        98,
+        Math.round(
+          ((job.completedCount + job.stepCurrent / Math.max(1, job.stepTotal)) / Math.max(1, job.totalCount)) * 100
+        )
+      );
+      $("#multi-streaming-fill").style.inlineSize = `${Math.max(5, overallPct)}%`;
+    } else {
+      const singleOverlay = $("#gen-progress-overlay");
+      singleOverlay.hidden = false;
+      const pct = job.stepTotal > 0 ? Math.max(8, Math.round((job.stepCurrent / job.stepTotal) * 100)) : 12;
+      $("#progress-step").textContent = `${job.stageText || "正在生成…"}${formatElapsed(state.jobStartedAt)}`;
+      $("#progress-bar-fill").style.inlineSize = `${pct}%`;
+    }
+  }
+
+  function syncStudioUI() {
+    if (!characters.length || !styleWorlds.length) return;
+    const chars = getSelectedChars();
+    const run = getActiveRun();
+    const activeJob = state.activeJob;
+    const isJobActive = !!(
+      activeJob &&
+      activeJob.status !== "completed" &&
+      activeJob.status !== "failed" &&
+      activeJob.status !== "cancelled"
+    );
+    const isRunningThisRun = isJobActive && !activeJob.rerollWorkId && activeJob.runId === run.id;
+    const isRerollingInRun = isJobActive && !!activeJob.rerollWorkId && (run.items || []).some((it) => it.id === activeJob.rerollWorkId);
+
+    renderConflictBanner();
+
+    const plannedTotal = isRunningThisRun ? activeJob.totalCount : run.items.length;
+    const isMultiStage = plannedTotal > 1 || run.items.length > 1;
+
+    $("#single-artwork-card").hidden = isMultiStage;
+    $("#batch-artwork-stage").hidden = !isMultiStage;
+
+    if (isMultiStage) {
+      renderMultiStage(run, isRunningThisRun || isRerollingInRun ? activeJob : null);
+    } else {
+      lastMultiStageSig = "";
+      const item = run.items[0];
+      const isGeneratingSingle = isRunningThisRun || isRerollingInRun;
+      const isIdleEmpty = !item && !isGeneratingSingle;
+      const emptyPlaceholder = $("#empty-stage-placeholder");
+      const artworkFrame = $("#artwork-frame");
+      const actionBar = $("#single-artwork-actions");
+      const stageImg = $("#stage-image");
+      const starBtn = $("#star-run-btn");
+      const capBtn = $("#open-post-caption-btn");
+      const copyBtn = $("#copy-stage-btn");
+      const dlOrigBtn = $("#download-orig-stage-btn");
+      const dlBtn = $("#download-stage-btn");
+
+      if (emptyPlaceholder) emptyPlaceholder.hidden = !isIdleEmpty;
+      artworkFrame.hidden = isIdleEmpty;
+      if (actionBar) actionBar.hidden = !item;
+
+      if (item) {
+        const displayUrl = getWorkDisplayUrl(item);
+        const hasCap = getWorkCaptionActive(item);
+        artworkFrame.classList.remove("is-empty-stage");
+        stageImg.src = displayUrl;
+        stageImg.hidden = false;
+        dlBtn.href = displayUrl;
+        dlBtn.classList.remove("disabled");
+        dlBtn.removeAttribute("aria-disabled");
+        starBtn.disabled = false;
+        capBtn.disabled = false;
+        capBtn.classList.toggle("has-caption", hasCap);
+        if (copyBtn) copyBtn.disabled = false;
+        if (dlOrigBtn) {
+          dlOrigBtn.hidden = !item.captionedImage;
+          if (item.captionedImage) dlOrigBtn.href = safeAssetUrl(item.image);
+          else dlOrigBtn.removeAttribute("href");
+        }
+        starBtn.classList.toggle("starred", !!item.starred);
+        applyCaptionOverlay($("#caption-overlay"), item);
+      } else {
+        artworkFrame.classList.add("is-empty-stage");
+        stageImg.removeAttribute("src");
+        stageImg.hidden = true;
+        $("#caption-overlay").hidden = true;
+        starBtn.disabled = true;
+        starBtn.classList.remove("starred");
+        capBtn.disabled = true;
+        capBtn.classList.remove("has-caption");
+        if (copyBtn) copyBtn.disabled = true;
+        if (dlOrigBtn) {
+          dlOrigBtn.hidden = true;
+          dlOrigBtn.removeAttribute("href");
+        }
+        dlBtn.removeAttribute("href");
+        dlBtn.classList.add("disabled");
+        dlBtn.setAttribute("aria-disabled", "true");
+      }
+
+      const singleOverlay = $("#gen-progress-overlay");
+      if (isGeneratingSingle) {
+        singleOverlay.hidden = false;
+        const pct = activeJob.stepTotal > 0 ? Math.max(8, Math.round((activeJob.stepCurrent / activeJob.stepTotal) * 100)) : 12;
+        $("#progress-step").textContent = `${activeJob.stageText || "正在生成…"}${formatElapsed(state.jobStartedAt)}`;
+        $("#progress-bar-fill").style.inlineSize = `${pct}%`;
+      } else {
+        singleOverlay.hidden = true;
+      }
+    }
+
+    // Composer character reference square card strip
+    renderComposerCharStrip(chars);
+
+    const isBatchTarget = isBatchOutputActive();
+    const isGroupTarget = isGroupOutputActive();
+
+    const totalOut = isBatchTarget ? chars.length * state.genCount : state.genCount;
+    let genText = "生成";
+    if (isBatchTarget) genText = `生成套图 · ${totalOut} 张`;
+    else if (isGroupTarget) genText = totalOut > 1 ? `生成 · ${chars.length} 人同框 × ${totalOut}` : `生成 · ${chars.length} 人同框`;
+    else if (totalOut > 1) genText = `生成 · ${totalOut} 张`;
+    $("#chat-gen-label").textContent = genText;
+    $("#wb-gen-label").textContent = genText;
+
+    const countLabel = isBatchTarget ? `每人 ${state.genCount} 张` : `${state.genCount} 张`;
+    const speedLabel = state.speed === "turbo" ? "快速模式" : "标准精绘";
+    if ($("#chat-spec-bundle-label")) {
+      $("#chat-spec-bundle-label").textContent = `${state.ratio} · ${speedLabel} · ${countLabel}`;
+    }
+    $("#wb-count-title").textContent = isBatchTarget ? "每角色张数" : "生成张数";
+    $("#count-popover-title").textContent = isBatchTarget ? "每个角色生成张数" : "单次生成张数";
+    $$("[data-gen-count]").forEach((b) => b.classList.toggle("active", Number(b.dataset.genCount) === state.genCount));
+
+    const modeMetaMap = {
+      single: { label: "单图", icon: "ph-image" },
+      batch: { label: "套图", icon: "ph-stack" },
+      group: { label: "同框", icon: "ph-users-three" },
+    };
+    const modeInfo = modeMetaMap[state.genMode] || modeMetaMap.single;
+    if ($("#chat-mode-label")) $("#chat-mode-label").textContent = modeInfo.label;
+    if ($("#chat-mode-icon")) $("#chat-mode-icon").className = `ph ${modeInfo.icon}`;
+    $$("[data-gen-mode]").forEach((b) => b.classList.toggle("active", b.dataset.genMode === state.genMode));
+    $("#wb-char-title").textContent = state.genMode === "single" ? "参考角色" : `参考角色（已选 ${chars.length} 位）`;
+    $("#char-popover-title").textContent = state.genMode === "single" ? "选择角色" : `选择角色（已选 ${chars.length} 位）`;
+
+    syncStyleModeControls();
+
+    const styleScopedScenes = getStyleScopedScenes();
+    const preset = styleScopedScenes.find((p) => p.id === state.scenePresetId) || styleScopedScenes[0];
+    if (preset) {
+      if (state.scenePresetId !== preset.id) state.scenePresetId = preset.id;
+      const isCustomScene = preset.id === "free";
+      setComposerSlotState("composer-slot-scene", !isCustomScene, isCustomScene ? "场景" : preset.label, "clear-scene-preset-btn");
+      $("#wb-scene-preset-label").textContent = preset.label;
+      const iconCls = `ph ${preset.icon || "ph-pencil-simple"}`;
+      $("#chip-scene-icon").className = iconCls;
+      $("#wb-preset-icon").className = iconCls;
+      $("#wb-scene-preset-trigger").classList.toggle("has-active", !isCustomScene);
+      $$("[data-preset-id]").forEach((o) => o.classList.toggle("active", o.dataset.presetId === preset.id));
+    }
+
+    const action = actionPresets.find((a) => a.id === state.actionPresetId) || actionPresets[0];
+    if (action) {
+      const hasAction = action.id !== "none";
+      setComposerSlotState("composer-slot-action", hasAction, hasAction ? action.label : "动作", "clear-action-preset-btn");
+      $("#wb-action-label").textContent = action.label;
+      const actCls = `ph ${action.icon || "ph-user"}`;
+      $("#chip-action-icon").className = actCls;
+      $("#wb-action-icon").className = actCls;
+      $("#wb-action-preset-trigger").classList.toggle("has-active", hasAction);
+      $$("[data-action-id]").forEach((o) => o.classList.toggle("active", o.dataset.actionId === action.id));
+    }
+
+    $("#solid-bg-switch").checked = state.solidBgRequested;
+    $("#wb-solid-bg-switch").checked = state.solidBgRequested;
+    $("#wb-ratio-select").value = state.ratio;
+    $$("#ratio-list .popover-option").forEach((o) => o.classList.toggle("active", o.dataset.ratio === state.ratio));
+
+    if ($("#wb-scene-input").value !== $("#scene-input").value) {
+      $("#wb-scene-input").value = $("#scene-input").value;
+    }
+    $$("[data-speed]").forEach((b) => b.classList.toggle("active", b.dataset.speed === state.speed));
+
+    syncChannelUI();
+    syncAutoCaptionUI();
+    syncComposerDeckState();
+    renderVersionRail();
+    if (state.view === "works") renderWorksView();
+  }
+
+  function renderMultiStage(run, runningJob) {
+    const items = run.items || [];
+    const isRerollJob = Boolean(runningJob?.rerollWorkId);
+    const totalSlots = runningJob && !isRerollJob ? Math.max(runningJob.totalCount, items.length) : items.length;
+    const isBatchSet = run.kind === "batch";
+
+    if (isRerollJob) {
+      const rIdx = items.findIndex((it) => it.id === runningJob.rerollWorkId);
+      $("#multi-stage-meta").textContent = `正在单张重抽 #${rIdx >= 0 ? rIdx + 1 : 1}…`;
+    } else if (runningJob) {
+      $("#multi-stage-meta").textContent = `正在逐张生成（已完成 ${items.length} / ${totalSlots} 张）`;
+    } else {
+      $("#multi-stage-meta").textContent = isBatchSet
+        ? `套图 · 共 ${items.length} 张`
+        : `本次生成 ${items.length} 张 · 方案对比`;
+    }
+
+    $("#batch-download-label").textContent = `打包保存 · ${items.length} 张`;
+    $("#batch-download-all-btn").disabled = items.length === 0;
+    $("#batch-star-all-btn").disabled = items.length === 0;
+    if ($("#batch-caption-all-btn")) $("#batch-caption-all-btn").disabled = items.length === 0;
+    const allStarred = items.length > 0 && items.every((it) => it.starred);
+    $("#batch-star-all-btn").classList.toggle("starred", allStarred);
+
+    const banner = $("#multi-streaming-banner");
+    if (runningJob) {
+      banner.hidden = false;
+      $("#multi-streaming-text").textContent = `${runningJob.stageText || "正在生成…"}${formatElapsed(state.jobStartedAt)}`;
+      const overallPct = Math.min(
+        98,
+        Math.round(
+          ((runningJob.completedCount + runningJob.stepCurrent / Math.max(1, runningJob.stepTotal)) /
+            Math.max(1, runningJob.totalCount)) *
+            100
+        )
+      );
+      $("#multi-streaming-fill").style.inlineSize = `${Math.max(5, overallPct)}%`;
+    } else {
+      banner.hidden = true;
+    }
+
+    if (state.multiFocusIndex >= Math.max(1, items.length)) state.multiFocusIndex = 0;
+
+    // Disable Focus View button while zero items have landed yet
+    const focusBtn = $("#multi-view-seg [data-multi-view='focus']");
+    if (focusBtn) focusBtn.disabled = items.length === 0;
+
+    const isFocus = state.multiStageView === "focus" && items.length > 0;
+    $$("#multi-view-seg .mini-seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.multiView === (isFocus ? "focus" : "grid")));
+    $("#batch-stage-grid").hidden = isFocus;
+    $("#multi-focus-stage").hidden = !isFocus;
+
+    // Only rebuild grid/filmstrip DOM when structural state changes (prevents 350ms polling from swallowing clicks!)
+    const sig = JSON.stringify({
+      runId: run.id,
+      totalSlots,
+      isFocus,
+      focusIdx: state.multiFocusIndex,
+      rerollId: runningJob?.rerollWorkId || "",
+      running: Boolean(runningJob),
+      items: items.map((it) => [it.id, getWorkDisplayUrl(it), !!it.starred, it.label || "", it.captionStyle || "", it.captionText || "", getWorkCaptionActive(it)]),
+    });
+    if (sig === lastMultiStageSig) return;
+    lastMultiStageSig = sig;
+
+    const grid = $("#batch-stage-grid");
+    grid.dataset.count = totalSlots === 2 ? "2" : totalSlots === 4 ? "4" : "many";
+    grid.textContent = "";
+
+    for (let idx = 0; idx < totalSlots; idx++) {
+      const item = items[idx];
+      if (!item) {
+        const pending = document.createElement("article");
+        pending.className = "batch-item-card pending-slot";
+        const isActiveSlot = runningJob && idx === items.length;
+        pending.innerHTML = `
+          <div class="batch-item-media pending-slot-media">
+            <div class="spinner-sm" aria-hidden="true"></div>
+            <span>${isActiveSlot ? "正在绘制中…" : "排队等待…"}</span>
+            <span class="batch-index-pill">#${idx + 1}</span>
+          </div>
+          <div class="batch-item-foot">
+            <span>方案 #${idx + 1}</span>
+            <span style="font-size:11.5px;color:var(--text-muted)">${isActiveSlot ? "渲染中" : "队列中"}</span>
+          </div>
+        `;
+        grid.appendChild(pending);
+        continue;
+      }
+
+      const ch = getChar(item.charId);
+      const cardTitle = item.label || (isBatchSet ? ch.name : `方案 #${idx + 1}`);
+      const dispUrl = getWorkDisplayUrl(item);
+      const hasCap = getWorkCaptionActive(item);
+      const isRerollingThis = Boolean(runningJob?.rerollWorkId && runningJob.rerollWorkId === item.id);
+      const card = document.createElement("article");
+      card.className = `batch-item-card${idx === state.multiFocusIndex ? " focused" : ""}`;
+      card.innerHTML = `
+        <div class="batch-item-media${hasCap ? " has-caption" : ""}${isRerollingThis ? " batch-card-rerolling" : ""}" data-focus-pick="${idx}" role="button" tabindex="0" aria-label="聚焦查看 ${escHtml(cardTitle)}">
+          <img src="${escHtml(dispUrl)}" alt="${escHtml(cardTitle)}" loading="lazy" />
+          <div class="caption-overlay" data-batch-cap="${escHtml(item.id)}" data-skip-if-rendered="true" hidden></div>
+          <span class="batch-index-pill">#${idx + 1}</span>
+          <button type="button" class="corner-zoom-btn batch-card-zoom" data-open-detail="${escHtml(item.id)}" aria-label="查看大图 ${escHtml(cardTitle)}" title="查看大图">
+            <i class="ph ph-magnifying-glass-plus" aria-hidden="true"></i>
+          </button>
+        </div>
+        <div class="batch-item-foot">
+          <span title="${escHtml(cardTitle)}">${escHtml(cardTitle)}</span>
+          <div class="batch-item-actions">
+            <button type="button" class="icon-btn icon-btn-sm${item.starred ? " starred" : ""}" data-star-item="${escHtml(item.id)}" title="收藏" aria-label="收藏 ${escHtml(cardTitle)}">
+              <i class="ph ph-star" aria-hidden="true"></i>
+            </button>
+            <button type="button" class="icon-btn icon-btn-sm${getWorkCaptionActive(item) ? " has-caption" : ""}" data-caption-item="${escHtml(item.id)}" title="后期配字" aria-label="配字 ${escHtml(cardTitle)}" ${isRerollingThis ? "disabled" : ""}>
+              <i class="ph ph-text-t" aria-hidden="true"></i>
+            </button>
+            <button type="button" class="icon-btn icon-btn-sm" data-reroll-item="${escHtml(item.id)}" title="单张重抽" aria-label="重抽 ${escHtml(cardTitle)}" ${isRerollingThis ? "disabled" : ""}>
+              <i class="ph ph-arrows-clockwise" aria-hidden="true"></i>
+            </button>
+            <a class="icon-btn icon-btn-sm" href="${escHtml(dispUrl)}" download="naiwa-${escHtml(item.id)}.png" title="保存此张" aria-label="保存 ${escHtml(cardTitle)}">
+              <i class="ph ph-download-simple" aria-hidden="true"></i>
+            </a>
+          </div>
+        </div>
+      `;
+      grid.appendChild(card);
+      applyCaptionOverlay(card.querySelector(".caption-overlay"), item);
+    }
+
+    const pickFocusCard = (idx) => {
+      state.multiFocusIndex = idx;
+      state.multiStageView = "focus";
+      renderMultiStage(run, runningJob);
+    };
+    $$("#batch-stage-grid [data-focus-pick]").forEach((el) => {
+      el.addEventListener("click", (e) => {
+        if (e.target.closest("[data-open-detail]")) return;
+        pickFocusCard(Number(el.dataset.focusPick));
+      });
+      el.addEventListener("keydown", (e) => {
+        if (e.target !== el) return;
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          pickFocusCard(Number(el.dataset.focusPick));
+        }
+      });
+    });
+    $$("#batch-stage-grid [data-open-detail]").forEach((el) => {
+      el.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openWorkDetail(el.dataset.openDetail, items.map((x) => x.id));
+      });
+    });
+    $$("#batch-stage-grid [data-star-item]").forEach((btn) => btn.addEventListener("click", () => toggleWorkStar(btn.dataset.starItem)));
+    $$("#batch-stage-grid [data-caption-item]").forEach((btn) => btn.addEventListener("click", () => openPostCaptionFor(btn.dataset.captionItem)));
+    $$("#batch-stage-grid [data-reroll-item]").forEach((btn) => btn.addEventListener("click", () => rerollSingleWorkItem(btn.dataset.rerollItem)));
+
+    if (items.length > 0) {
+      const curItem = items[state.multiFocusIndex] || items[0];
+      const curTitle = curItem.label || `方案 #${state.multiFocusIndex + 1}`;
+      const curUrl = getWorkDisplayUrl(curItem);
+      const isRerollingCur = Boolean(runningJob?.rerollWorkId && runningJob.rerollWorkId === curItem.id);
+      $("#multi-focus-img").src = curUrl;
+      $(".multi-focus-frame")?.classList.toggle("batch-card-rerolling", isRerollingCur);
+      $("#multi-focus-caption").dataset.skipIfRendered = "true";
+      applyCaptionOverlay($("#multi-focus-caption"), curItem);
+      $("#multi-focus-label").textContent = isRerollingCur
+        ? `${curTitle} · 正在重抽…`
+        : `${curTitle}（${state.multiFocusIndex + 1} / ${items.length}）`;
+      $("#multi-focus-star-btn").classList.toggle("starred", !!curItem.starred);
+      $("#multi-focus-caption-btn").disabled = isRerollingCur;
+      $("#multi-focus-caption-btn").classList.toggle("has-caption", getWorkCaptionActive(curItem));
+      if ($("#multi-focus-copy-btn")) $("#multi-focus-copy-btn").disabled = isRerollingCur;
+      $("#multi-focus-reroll-btn").disabled = isRerollingCur;
+      $("#multi-focus-download-btn").href = curUrl;
+
+      const strip = $("#multi-focus-strip");
+      strip.textContent = "";
+      items.forEach((it, idx) => {
+        const sb = document.createElement("button");
+        sb.type = "button";
+        sb.className = `focus-strip-thumb${idx === state.multiFocusIndex ? " active" : ""}`;
+        sb.setAttribute("role", "option");
+        sb.setAttribute("aria-selected", String(idx === state.multiFocusIndex));
+        sb.title = it.label || `方案 #${idx + 1}`;
+        sb.innerHTML = `<img src="${escHtml(getWorkDisplayUrl(it))}" alt="" /><span class="ver-index">#${idx + 1}</span>${it.starred ? '<span class="ver-star" aria-hidden="true">★</span>' : ""}`;
+        sb.addEventListener("click", () => {
+          state.multiFocusIndex = idx;
+          renderMultiStage(run, runningJob);
+        });
+        strip.appendChild(sb);
+      });
+    }
+  }
+

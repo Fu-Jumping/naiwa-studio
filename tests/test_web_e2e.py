@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import tempfile
 import threading
 import unittest
@@ -16,6 +17,8 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 class TestWebE2E(unittest.TestCase):
     def setUp(self) -> None:
+        self._prev_upd_disable = os.environ.get("NAIWA_DISABLE_UPDATE_CHECK")
+        os.environ["NAIWA_DISABLE_UPDATE_CHECK"] = "1"
         self._tmp = tempfile.TemporaryDirectory()
         self.server = create_server(
             host="127.0.0.1",
@@ -37,6 +40,10 @@ class TestWebE2E(unittest.TestCase):
         self.thread.join(timeout=3.0)
         self.mock_cloud.stop()
         self._tmp.cleanup()
+        if self._prev_upd_disable is None:
+            os.environ.pop("NAIWA_DISABLE_UPDATE_CHECK", None)
+        else:
+            os.environ["NAIWA_DISABLE_UPDATE_CHECK"] = self._prev_upd_disable
 
     def test_studio_assets_works_and_multi_gen_end_to_end(self) -> None:
         console_errors: list[str] = []

@@ -1,0 +1,561 @@
+"use strict";
+
+  // =========================================================================
+  // Version Rail, History, Asset Library, Works Library
+  // =========================================================================
+  function renderVersionRail() {
+    const sess = getActiveSession();
+    if (!sess) return;
+    $("#version-rail-count").textContent = `版本 ${sess.runs.length}`;
+    const rail = $("#version-strip");
+    rail.textContent = "";
+
+    sess.runs.forEach((r, idx) => {
+      const items = r.items || [];
+      const cover = items[0] ? getWorkDisplayUrl(items[0]) : "assets/showcase/rainy_store_naiwa.png";
+      const hasStar = items.some((it) => it.starred);
+      const isBatch = items.length > 1;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `ver-thumb-btn${idx === sess.activeRunIndex ? " active" : ""}`;
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", String(idx === sess.activeRunIndex));
+      btn.title = r.kind === "batch" ? `套图版本 #${idx + 1}（${items.length} 张）` : isBatch ? `多张版本 #${idx + 1}（${items.length} 张）` : `版本 #${idx + 1}`;
+      btn.innerHTML = `<img src="${escHtml(cover)}" alt="版本 ${idx + 1}" />${isBatch ? `<span class="ver-badge-batch">×${items.length}</span>` : ""}<span class="ver-index">#${idx + 1}</span>${hasStar ? '<span class="ver-star" aria-hidden="true">★</span>' : ""}`;
+      btn.addEventListener("click", () => switchRunInActiveSession(idx));
+      rail.appendChild(btn);
+    });
+  }
+
+  function renderHistory() {
+    const list = $("#history-list");
+    list.textContent = "";
+    sessions.forEach((sess) => {
+      const activeRun = sess.runs[sess.activeRunIndex] || sess.runs[0] || { items: [] };
+      const fallbackChar = getChar(sess.charIds?.[0] || "naiwa");
+      const cover = activeRun.items[0] ? getWorkDisplayUrl(activeRun.items[0]) : fallbackChar.thumb_path;
+      const totalImgs = sess.runs.reduce((acc, r) => acc + (r.items?.length || 0), 0);
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `history-item${sess.id === state.activeSessionId ? " active" : ""}`;
+      btn.setAttribute("role", "listitem");
+      btn.innerHTML = `<img class="history-thumb" src="${escHtml(cover)}" alt="" /><span class="history-title">${escHtml(sess.title)}</span><span class="history-runs">×${totalImgs}</span>`;
+      btn.addEventListener("click", () => {
+        state.activeSessionId = sess.id;
+        loadSessionIntoState(sess);
+        switchView("studio");
+      });
+      list.appendChild(btn);
+    });
+  }
+
+  function loadSessionIntoState(sess) {
+    if (!sess) return;
+    const validCharIds = (sess.charIds || []).filter((id) => characters.some((c) => c.id === id));
+    state.selectedCharIds = validCharIds.length ? validCharIds : [characters[0]?.id || "naiwa"];
+    state.genMode = sess.genMode || (state.selectedCharIds.length >= 2 ? "batch" : "single");
+    state.genCount = sess.genCount || 1;
+    state.multiStageView = "grid";
+    state.multiFocusIndex = 0;
+    lastMultiStageSig = "";
+    state.styleMode = sess.styleMode || "world";
+    state.worldId = sess.worldId || "amber_noir_film";
+    state.customStyleText = sess.customStyleText || "";
+    state.styleRefUrl = sess.styleRefUrl || "";
+    state.styleRefName = sess.styleRefUrl ? (sess.styleRefUrl.includes("azure_horizon") ? "晴空微风纯氛围板" : "已上传风格参考图") : "";
+    state.ratio = sess.ratio || "3:4";
+    state.solidBgRequested = Boolean(sess.solidBg);
+    state.scenePresetId = sess.scenePresetId || "free";
+    state.actionPresetId = sess.actionPresetId || "none";
+    $("#scene-input").value = sess.scene || "";
+    $("#wb-scene-input").value = sess.scene || "";
+    $("#custom-style-input").value = state.customStyleText;
+    $("#wb-custom-style-input").value = state.customStyleText;
+    $("#popover-custom-style").value = state.customStyleText;
+    renderCharacterSelectors();
+    renderWorldSelectors();
+    renderHistory();
+    syncStudioUI();
+  }
+
+  function getStyleScopedScenes() {
+    if (!scenePresets.length) return [];
+    const freeItem = scenePresets.find((p) => p.id === "free") || scenePresets[0];
+    if (state.styleMode !== "world") return freeItem ? [freeItem] : [];
+    const matched = scenePresets.filter((p) => p.id !== "free" && p.style_id === state.worldId);
+    return freeItem ? [freeItem, ...matched] : matched;
+  }
+
+  function renderScenePresetsForCurrentStyle() {
+    const scoped = getStyleScopedScenes();
+    const isWorld = state.styleMode === "world";
+    const world = isWorld ? getWorld(state.worldId) : null;
+    const titleText = world ? `${world.name} · 专属场景` : "场景预设";
+    if ($("#scene-popover-title")) $("#scene-popover-title").textContent = titleText;
+    if ($("#wb-scene-popover-title")) $("#wb-scene-popover-title").textContent = titleText;
+    if ($("#wb-scene-section-title")) $("#wb-scene-section-title").textContent = world ? `场景预设（${world.name}）` : "场景预设";
+
+    // If previously chosen preset belonged to another style, reset active preset ID to "free" without clobbering user's text!
+    if (state.scenePresetId !== "free" && !scoped.some((p) => p.id === state.scenePresetId)) {
+      state.scenePresetId = "free";
+    }
+    const activePreset = scoped.find((p) => p.id === state.scenePresetId) || scoped[0];
+    if (activePreset) {
+      const isFree = activePreset.id === "free";
+      setComposerSlotState("composer-slot-scene", !isFree, isFree ? "场景" : activePreset.label, "clear-scene-preset-btn");
+      $("#wb-scene-preset-label").textContent = activePreset.label;
+      const iconCls = `ph ${activePreset.icon || "ph-pencil-simple"}`;
+      $("#chip-scene-icon").className = iconCls;
+      $("#wb-preset-icon").className = iconCls;
+      $("#wb-scene-preset-trigger").classList.toggle("has-active", !isFree);
+    }
+
+    const targets = [
+      { el: $("#scene-preset-list"), pop: $("#scene-preset-popover") },
+      { el: $("#wb-scene-preset-list"), pop: $("#wb-scene-preset-popover") },
+    ];
+
+    targets.forEach(({ el, pop }) => {
+      if (!el) return;
+      el.textContent = "";
+      scoped.forEach((p) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `pop-world-btn${state.scenePresetId === p.id ? " active" : ""}`;
+        btn.dataset.presetId = p.id;
+        btn.innerHTML = `<span class="pop-preset-icon-box"><i class="ph ${escHtml(p.icon || "ph-pencil-simple")}" aria-hidden="true"></i></span><span>${escHtml(p.label)}</span>`;
+        btn.addEventListener("click", () => {
+          applyScenePreset(p.id);
+          pop.hidePopover?.();
+        });
+        el.appendChild(btn);
+      });
+      if (!isWorld) {
+        const hint = document.createElement("div");
+        hint.className = "pop-preset-empty";
+        hint.textContent = "当前为自定义或参考图画风，可直接输入任意场景描述；切回风格库即可选用该风格专属场景。";
+        el.appendChild(hint);
+      }
+    });
+  }
+
+  function renderActionPresets() {
+    const targets = [
+      { el: $("#action-preset-list"), pop: $("#action-popover") },
+      { el: $("#wb-action-preset-list"), pop: $("#wb-action-preset-popover") },
+    ];
+    targets.forEach(({ el, pop }) => {
+      if (!el) return;
+      el.textContent = "";
+      actionPresets.forEach((act) => {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `pop-world-btn${state.actionPresetId === act.id ? " active" : ""}`;
+        btn.dataset.actionId = act.id;
+        btn.innerHTML = `<span class="pop-preset-icon-box"><i class="ph ${escHtml(act.icon || "ph-user")}" aria-hidden="true"></i></span><span>${escHtml(act.label)}</span>`;
+        btn.addEventListener("click", () => {
+          applyActionPreset(act.id);
+          pop.hidePopover?.();
+        });
+        el.appendChild(btn);
+      });
+    });
+  }
+
+  function renderScenePresetsAndRatios() {
+    renderScenePresetsForCurrentStyle();
+    renderActionPresets();
+
+    const ratioList = $("#ratio-list");
+    const wbRatioSel = $("#wb-ratio-select");
+    ratioList.textContent = "";
+    wbRatioSel.textContent = "";
+
+    aspectRatios.forEach((ar) => {
+      const opt = document.createElement("option");
+      opt.value = ar;
+      opt.textContent = ar;
+      wbRatioSel.appendChild(opt);
+
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "popover-option";
+      btn.dataset.ratio = ar;
+      btn.textContent = ar;
+      btn.addEventListener("click", () => {
+        state.ratio = ar;
+        syncStudioUI();
+      });
+      ratioList.appendChild(btn);
+    });
+  }
+
+  function applyScenePreset(presetId) {
+    state.scenePresetId = presetId;
+    const scoped = getStyleScopedScenes();
+    const preset = scoped.find((p) => p.id === presetId);
+    if (preset && preset.text) {
+      // Scene presets belong strictly to the selected style & NEVER overwrite chosen Character or Action!
+      $("#scene-input").value = preset.text;
+      $("#wb-scene-input").value = preset.text;
+    }
+    syncStudioUI();
+  }
+
+  function applyActionPreset(actionId) {
+    state.actionPresetId = actionId || "none";
+    syncStudioUI();
+  }
+
+  function renderCharacterSelectors() {
+    const toggleChar = (chId) => {
+      if (state.genMode === "single") {
+        state.selectedCharIds = [chId];
+      } else if (state.selectedCharIds.includes(chId)) {
+        if (state.selectedCharIds.length > 2) {
+          state.selectedCharIds = state.selectedCharIds.filter((id) => id !== chId);
+        } else {
+          showToast("套图 / 多人同框至少保留 2 位角色，单人请切回「单图」");
+        }
+      } else {
+        if (state.genMode === "group" && state.selectedCharIds.length >= 4) {
+          showToast("多人同框最多同时选择 4 位角色，以保证画面构图清晰");
+          return;
+        }
+        if (state.selectedCharIds.length >= 8) {
+          showToast("单次最多选择 8 位角色");
+          return;
+        }
+        state.selectedCharIds = [...state.selectedCharIds, chId];
+      }
+      renderCharacterSelectors();
+      syncStudioUI();
+    };
+
+    const popGrid = $("#popover-char-grid");
+    const wbGrid = $("#wb-char-grid");
+    popGrid.textContent = "";
+    wbGrid.textContent = "";
+
+    characters.forEach((ch) => {
+      const selected = state.selectedCharIds.includes(ch.id);
+
+      const pBtn = document.createElement("button");
+      pBtn.type = "button";
+      pBtn.className = "pop-char-btn";
+      pBtn.setAttribute("aria-pressed", String(selected));
+      pBtn.innerHTML = `<img class="chip-thumb" src="${escHtml(ch.thumb_path)}" alt="" /><span>${escHtml(ch.name)}</span>`;
+      pBtn.addEventListener("click", () => toggleChar(ch.id));
+      popGrid.appendChild(pBtn);
+
+      const wBtn = document.createElement("button");
+      wBtn.type = "button";
+      wBtn.className = "wb-char-btn";
+      wBtn.setAttribute("aria-pressed", String(selected));
+      wBtn.title = ch.name;
+      wBtn.innerHTML = `<img src="${escHtml(ch.thumb_path)}" alt="" /><span>${escHtml(ch.name)}</span>`;
+      wBtn.addEventListener("click", () => toggleChar(ch.id));
+      wbGrid.appendChild(wBtn);
+    });
+
+    const wf = $("#works-char-filter");
+    const curVal = wf.value || "all";
+    wf.textContent = "";
+    const optAll = document.createElement("option");
+    optAll.value = "all";
+    optAll.textContent = "全部角色";
+    wf.appendChild(optAll);
+    characters.forEach((ch) => {
+      const opt = document.createElement("option");
+      opt.value = ch.id;
+      opt.textContent = ch.name;
+      wf.appendChild(opt);
+    });
+    wf.value = characters.some((c) => c.id === curVal) ? curVal : "all";
+  }
+
+  function renderWorldSelectors() {
+    const popList = $("#popover-world-list");
+    const wbGrid = $("#wb-world-grid");
+    popList.textContent = "";
+    wbGrid.textContent = "";
+
+    styleWorlds.forEach((w) => {
+      const active = state.styleMode === "world" && state.worldId === w.id;
+      const pBtn = document.createElement("button");
+      pBtn.type = "button";
+      pBtn.className = `pop-world-btn${active ? " active" : ""}`;
+      pBtn.dataset.worldId = w.id;
+      pBtn.innerHTML = `<img class="pop-world-thumb" src="${escHtml(w.board_path)}" alt="" /><span>${escHtml(w.name)}</span>`;
+      pBtn.addEventListener("click", () => {
+        state.styleMode = "world";
+        state.worldId = w.id;
+        syncStudioUI();
+        $("#style-popover").hidePopover?.();
+      });
+      popList.appendChild(pBtn);
+
+      const wBtn = document.createElement("button");
+      wBtn.type = "button";
+      wBtn.className = `wb-world-btn${active ? " active" : ""}`;
+      wBtn.dataset.worldId = w.id;
+      wBtn.title = w.name;
+      wBtn.innerHTML = `<img src="${escHtml(w.board_path)}" alt="" /><span>${escHtml(w.name)}</span>`;
+      wBtn.addEventListener("click", () => {
+        state.styleMode = "world";
+        state.worldId = w.id;
+        syncStudioUI();
+      });
+      wbGrid.appendChild(wBtn);
+    });
+  }
+
+  function openSheetLightboxForChar(charId) {
+    const ch = getChar(charId);
+    state.inspectSheetCharId = ch.id;
+    state.inspectStyleId = null;
+    $("#sheet-dialog-title").textContent = `${ch.name} · 三视图`;
+    $("#sheet-dialog-img").src = safeAssetUrl(ch.sheet_path);
+    openDialogModal($("#sheet-dialog"));
+  }
+
+  function openStyleLightbox(styleId) {
+    const w = getWorld(styleId);
+    state.inspectSheetCharId = null;
+    state.inspectStyleId = w.id;
+    $("#sheet-dialog-title").textContent = `${w.name} · 原创风格参考板`;
+    $("#sheet-dialog-img").src = safeAssetUrl(w.board_path);
+    openDialogModal($("#sheet-dialog"));
+  }
+
+  function renderAssetsView() {
+    const charGrid = $("#characters-grid");
+    charGrid.textContent = "";
+    characters.forEach((ch) => {
+      const card = document.createElement("article");
+      card.className = "char-card";
+      const delBtnHtml = ch.is_custom
+        ? `<button type="button" class="icon-btn icon-btn-sm" data-del-custom-char="${escHtml(ch.id)}" title="删除自创角色" aria-label="删除 ${escHtml(ch.name)}"><i class="ph ph-trash" aria-hidden="true"></i></button>`
+        : "";
+      card.innerHTML = `
+        <div class="char-card-media" data-inspect-sheet="${escHtml(ch.id)}">
+          <img src="${escHtml(ch.sheet_path)}" alt="${escHtml(ch.name)}" loading="lazy" />
+          <button type="button" class="corner-zoom-btn" data-inspect-sheet="${escHtml(ch.id)}" aria-label="放大查看 ${escHtml(ch.name)} 三视图" title="放大查看三视图">
+            <i class="ph ph-magnifying-glass-plus" aria-hidden="true"></i>
+          </button>
+        </div>
+        <div class="char-card-body">
+          <span class="char-card-name">${escHtml(ch.name)}</span>
+          <div class="char-card-actions">
+            ${delBtnHtml}
+            <button type="button" class="tool-btn tool-btn-accent" data-use-char="${escHtml(ch.id)}">
+              <span>选用</span>
+              <i class="ph ph-arrow-right" aria-hidden="true"></i>
+            </button>
+          </div>
+        </div>
+      `;
+      charGrid.appendChild(card);
+    });
+
+    $$("#characters-grid [data-inspect-sheet]").forEach((el) => {
+      el.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openSheetLightboxForChar(el.dataset.inspectSheet);
+      });
+    });
+
+    $$("[data-del-custom-char]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const cid = btn.dataset.delCustomChar;
+        const ch = getChar(cid);
+        if (!window.confirm(`确定要删除自创角色“${ch.name}”吗？`)) return;
+        try {
+          await apiJson(`/api/custom-characters/${encodeURIComponent(cid)}`, { method: "DELETE" });
+          characters = characters.filter((c) => c.id !== cid);
+          state.selectedCharIds = state.selectedCharIds.filter((id) => id !== cid);
+          if (!state.selectedCharIds.length && characters.length) state.selectedCharIds = [characters[0].id];
+          if (state.selectedCharIds.length < 2 && state.genMode !== "single") state.genMode = "single";
+          if (state.worksCharFilter === cid) state.worksCharFilter = "all";
+          renderAssetsView();
+          renderCharacterSelectors();
+          syncStudioUI();
+          showToast(`已删除自创角色“${ch.name}”`);
+        } catch (err) {
+          showToast(err.message);
+        }
+      });
+    });
+
+    $$("[data-use-char]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.genMode = "single";
+        state.selectedCharIds = [btn.dataset.useChar];
+        renderCharacterSelectors();
+        syncStudioUI();
+        switchView("studio");
+      });
+    });
+
+    const worldGrid = $("#worlds-grid");
+    worldGrid.textContent = "";
+    const filteredWorlds =
+      state.styleCatFilter === "all" ? styleWorlds : styleWorlds.filter((w) => w.category === state.styleCatFilter);
+    filteredWorlds.forEach((w) => {
+      const card = document.createElement("article");
+      card.className = "world-card";
+      card.innerHTML = `
+        <div class="world-card-media" data-inspect-style="${escHtml(w.id)}">
+          <img src="${escHtml(w.board_path)}" alt="${escHtml(w.name)}" loading="lazy" />
+          <button type="button" class="corner-zoom-btn" data-inspect-style="${escHtml(w.id)}" aria-label="放大查看 ${escHtml(w.name)} 风格板" title="放大查看风格参考板">
+            <i class="ph ph-magnifying-glass-plus" aria-hidden="true"></i>
+          </button>
+        </div>
+        <div class="world-card-body">
+          <span class="char-card-name">${escHtml(w.name)}</span>
+          <button type="button" class="tool-btn tool-btn-accent" data-apply-world="${escHtml(w.id)}">
+            <span>选用</span>
+            <i class="ph ph-arrow-right" aria-hidden="true"></i>
+          </button>
+        </div>
+      `;
+      worldGrid.appendChild(card);
+    });
+
+    $$("#worlds-grid [data-inspect-style]").forEach((el) => {
+      el.addEventListener("click", (e) => {
+        e.stopPropagation();
+        openStyleLightbox(el.dataset.inspectStyle);
+      });
+    });
+
+    $$("[data-apply-world]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        state.styleMode = "world";
+        state.worldId = btn.dataset.applyWorld;
+        syncStudioUI();
+        switchView("studio");
+      });
+    });
+  }
+
+  function getFilteredWorks() {
+    let list = getAllWorks();
+    if (state.worksScope === "starred") list = list.filter((w) => w.item.starred);
+    if (state.worksCharFilter !== "all") {
+      list = list.filter((w) => {
+        const ids = Array.isArray(w.item.charIds) && w.item.charIds.length ? w.item.charIds : [w.item.charId];
+        return ids.includes(state.worksCharFilter);
+      });
+    }
+    if (state.worksTypeFilter === "single") list = list.filter((w) => w.runKind === "single");
+    else if (state.worksTypeFilter === "multi") list = list.filter((w) => w.runKind === "multi");
+    else if (state.worksTypeFilter === "batch") list = list.filter((w) => w.runKind === "batch");
+    else if (state.worksTypeFilter === "captioned") list = list.filter((w) => getWorkCaptionActive(w.item));
+
+    if (state.worksSearch.trim()) {
+      const q = state.worksSearch.trim().toLowerCase();
+      list = list.filter((w) => {
+        const extraTxt = (w.item.captionConfig?.extraLayers || []).map((l) => l.text || "").join(" ");
+        const subTxt = w.item.captionConfig?.subText || "";
+        return `${w.sess.title} ${w.sess.scene} ${w.sess.customStyleText || ""} ${w.item.captionText || ""} ${subTxt} ${extraTxt} ${w.charName} ${w.worldName}`
+          .toLowerCase()
+          .includes(q);
+      });
+    }
+    list.sort((a, b) => (state.worksSort === "newest" ? b.createdAt - a.createdAt : a.createdAt - b.createdAt));
+    return list;
+  }
+
+  function renderWorksView() {
+    const list = getFilteredWorks();
+    // Prune hidden/deleted IDs from selection so batch delete can NEVER delete invisible works!
+    const visibleIds = new Set(list.map((w) => w.id));
+    for (const wid of [...state.worksSelectedIds]) {
+      if (!visibleIds.has(wid)) state.worksSelectedIds.delete(wid);
+    }
+
+    $("#works-batch-toggle-btn").classList.toggle("active", state.worksBatchMode);
+    $("#works-batch-bar").hidden = !state.worksBatchMode;
+    $("#works-selected-count").textContent = `已选 ${state.worksSelectedIds.size} 张`;
+
+    const selectedWorks = list.filter((w) => state.worksSelectedIds.has(w.id));
+    const allSelStarred = selectedWorks.length > 0 && selectedWorks.every((w) => w.item.starred);
+    const batchStarLabel = $("#works-batch-star-btn span");
+    if (batchStarLabel) batchStarLabel.textContent = allSelStarred ? "取消收藏" : "批量收藏";
+    $("#works-batch-star-btn").classList.toggle("starred", allSelStarred);
+
+    const grid = $("#works-grid");
+    grid.textContent = "";
+
+    if (list.length === 0) {
+      grid.innerHTML = `<div class="empty-state">${state.worksScope === "starred" ? "还没有收藏的作品，点击任意作品上的星标即可加入收藏。" : "当前筛选条件下暂无作品。"}</div>`;
+      return;
+    }
+
+    list.forEach((w) => {
+      const isSel = state.worksSelectedIds.has(w.id);
+      const dispUrl = getWorkDisplayUrl(w.item);
+      const hasCap = getWorkCaptionActive(w.item);
+      const card = document.createElement("article");
+      card.className = `work-card${isSel ? " selected" : ""}`;
+      card.innerHTML = `
+        <div class="work-card-media${hasCap ? " has-caption" : ""}" data-work-click="${escHtml(w.id)}" role="button" tabindex="0" aria-label="${state.worksBatchMode ? (isSel ? "取消勾选 " : "勾选 ") : "查看详情 "}${escHtml(w.charName)}">
+          <img src="${escHtml(dispUrl)}" alt="${escHtml(w.sess.title)}" loading="lazy" />
+          <div class="caption-overlay" data-work-cap="${escHtml(w.id)}" data-skip-if-rendered="true" hidden></div>
+          ${state.worksBatchMode ? `<span class="work-select-badge" aria-hidden="true"><i class="ph ${isSel ? "ph-check" : "ph-square"}"></i></span>` : ""}
+          ${w.batchLabel ? `<span class="work-batch-pill">${escHtml(w.batchLabel)}</span>` : ""}
+          ${hasCap ? `<span class="work-caption-pill">已配字</span>` : ""}
+        </div>
+        <div class="work-card-body">
+          <div class="work-card-meta">
+            <strong>${escHtml(w.charName)} · ${escHtml(w.worldName)}</strong>
+            <span>${escHtml(w.sess.ratio)} · ${escHtml(w.sess.title)}</span>
+          </div>
+          <div class="work-card-actions">
+            <button type="button" class="icon-btn icon-btn-sm${hasCap ? " has-caption" : ""}" data-work-caption="${escHtml(w.id)}" title="后期配字" aria-label="后期配字">
+              <i class="ph ph-text-t" aria-hidden="true"></i>
+            </button>
+            <button type="button" class="icon-btn icon-btn-sm${w.item.starred ? " starred" : ""}" data-work-star="${escHtml(w.id)}" title="收藏" aria-label="收藏">
+              <i class="ph ph-star" aria-hidden="true"></i>
+            </button>
+            <button type="button" class="icon-btn icon-btn-sm" data-work-reuse="${escHtml(w.id)}" title="同款再创作" aria-label="同款再创作">
+              <i class="ph ph-sparkle" aria-hidden="true"></i>
+            </button>
+            <a class="icon-btn icon-btn-sm" href="${escHtml(dispUrl)}" download="naiwa-${escHtml(w.id)}.png" title="下载原图" aria-label="下载原图">
+              <i class="ph ph-download-simple" aria-hidden="true"></i>
+            </a>
+            <button type="button" class="icon-btn icon-btn-sm" data-work-del="${escHtml(w.id)}" title="删除" aria-label="删除">
+              <i class="ph ph-trash" aria-hidden="true"></i>
+            </button>
+          </div>
+        </div>
+      `;
+      grid.appendChild(card);
+      applyCaptionOverlay(card.querySelector(".caption-overlay"), w.item);
+    });
+
+    const handleWorkCardActivate = (wid) => {
+      if (state.worksBatchMode) {
+        if (state.worksSelectedIds.has(wid)) state.worksSelectedIds.delete(wid);
+        else state.worksSelectedIds.add(wid);
+        renderWorksView();
+      } else {
+        openWorkDetail(wid, list.map((x) => x.id));
+      }
+    };
+    $$("[data-work-click]").forEach((el) => {
+      el.addEventListener("click", () => handleWorkCardActivate(el.dataset.workClick));
+      el.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault();
+          handleWorkCardActivate(el.dataset.workClick);
+        }
+      });
+    });
+    $$("[data-work-caption]").forEach((btn) => btn.addEventListener("click", () => openPostCaptionFor(btn.dataset.workCaption)));
+    $$("[data-work-star]").forEach((btn) => btn.addEventListener("click", () => toggleWorkStar(btn.dataset.workStar)));
+    $$("[data-work-reuse]").forEach((btn) => btn.addEventListener("click", () => reuseWorkInStudio(btn.dataset.workReuse)));
+    $$("[data-work-del]").forEach((btn) => btn.addEventListener("click", () => deleteWorkItem(btn.dataset.workDel)));
+  }
+

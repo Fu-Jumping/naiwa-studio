@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import subprocess
 import sys
 import threading
 import time
+import webbrowser
 from pathlib import Path
 from typing import Any
 
@@ -35,6 +37,10 @@ def _report_fatal_error(message: str, *, title: str = "Naiwa Studio 启动失败
                 fh.write(f"[{stamp}] {title}: {message}\n")
         except OSError:
             pass
+    try:
+        logging.getLogger("naiwa.desktop").error("%s: %s", title, message)
+    except Exception:
+        pass
     if os.name == "nt" and (is_frozen() or sys.stderr is None):
         try:
             import ctypes
@@ -126,6 +132,16 @@ class DesktopWindowAPI:
                 subprocess.Popen(["xdg-open", str(target)])
             return True
         except OSError:
+            return False
+
+    def open_release_page(self, url: str) -> bool:
+        """Open an official Naiwa Studio GitHub Release page in the system browser."""
+        clean = str(url or "").strip()
+        if not clean.startswith("https://github.com/Fu-Jumping/naiwa-studio/releases"):
+            return False
+        try:
+            return bool(webbrowser.open(clean, new=2))
+        except Exception:
             return False
 
     def pick_qil_file(self) -> str:

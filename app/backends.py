@@ -17,6 +17,7 @@ import codecs
 import contextlib
 import io
 import ipaddress
+import logging
 import mimetypes
 import os
 import platform
@@ -48,6 +49,7 @@ from app.setup_manager import (
 )
 
 ProgressCallback = Callable[[int, int, str], None]
+_log = logging.getLogger("naiwa.backends")
 ProcRegisterCallback = Callable[[subprocess.Popen[Any] | None], None]
 
 if os.name == "nt":
@@ -779,6 +781,12 @@ class LocalQwenBackend:
             output_path.unlink(missing_ok=True)
             recent_blob = "\n".join(collected_logs[-20:]).lower()
             last_tail = self._sanitize_error_tail(collected_logs, qil, rc)
+            _log.error(
+                "qil command failed rc=%s attempt=%d tail:\n%s",
+                rc,
+                attempt + 1,
+                "\n".join(collected_logs[-40:]).replace(str(qil), "qil.exe"),
+            )
             is_transient_cold_start = attempt == 0 and (
                 "hostbuf_file_reader_read" in recent_blob or "starting engine" in recent_blob
             )
@@ -1287,6 +1295,11 @@ class LocalSDCppBackend:
 
         output_path.unlink(missing_ok=True)
         last_tail = self._sanitize_error_tail(collected_logs, sdcpp, rc)
+        _log.error(
+            "sd-cli command failed rc=%s tail:\n%s",
+            rc,
+            "\n".join(collected_logs[-40:]).replace(str(sdcpp), "sd-cli.exe"),
+        )
         raise RuntimeError(f"低显存兼容引擎出图失败：{last_tail}")
 
     def generate_image(

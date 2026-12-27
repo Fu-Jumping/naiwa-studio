@@ -16,7 +16,15 @@
   <!-- Local Offline Official Phosphor Icons (Regular + Fill Weights) -->
   <link rel="stylesheet" href="vendor/phosphor/regular/style.css" />
   <link rel="stylesheet" href="vendor/phosphor/fill/style.css" />
-  <link rel="stylesheet" href="styles.css" />
+  <link rel="stylesheet" href="css/00-tokens-base.css" />
+  <link rel="stylesheet" href="css/01-icons-controls.css" />
+  <link rel="stylesheet" href="css/02-chrome.css" />
+  <link rel="stylesheet" href="css/03-sidebar.css" />
+  <link rel="stylesheet" href="css/04-canvas.css" />
+  <link rel="stylesheet" href="css/05-views-library.css" />
+  <link rel="stylesheet" href="css/06-popovers-dialogs.css" />
+  <link rel="stylesheet" href="css/07-streaming.css" />
+  <link rel="stylesheet" href="css/08-caption-workshop.css" />
 </head>
 <body>
   <!-- Non-blocking Top-Center Toast -->
@@ -1006,6 +1014,13 @@
                   </div>
                   <input type="checkbox" switch role="switch" checked class="toggle-switch" id="setting-prevent-sleep" />
                 </label>
+                <label class="settings-row">
+                  <div class="settings-row-text">
+                    <strong>启动时检查新版本</strong>
+                    <span>联网查询官方发布页是否有新版本，仅在右下角轻提示</span>
+                  </div>
+                  <input type="checkbox" switch role="switch" checked class="toggle-switch" id="setting-update-check" />
+                </label>
               </div>
             </div>
           </div>
@@ -1238,6 +1253,16 @@
                     <span>重新检测本机硬件与磁盘空间，配置本地模型或云端接口</span>
                   </div>
                   <button type="button" class="pill-btn" id="reopen-onboarding-btn">打开向导</button>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-row-text">
+                    <strong>导出诊断信息</strong>
+                    <span>打包运行日志与硬件状态，密钥和个人目录会自动脱敏</span>
+                  </div>
+                  <button type="button" class="pill-btn" id="export-diagnostics-btn">
+                    <i class="ph ph-first-aid-kit" aria-hidden="true"></i>
+                    <span>导出诊断包</span>
+                  </button>
                 </div>
               </div>
             </div>
@@ -1739,6 +1764,33 @@
     </div>
   </dialog>
 
-  <script src="app.js" defer></script>
+  <aside id="update-banner" class="update-banner" hidden role="status" aria-live="polite">
+    <div class="update-banner-text">
+      <i class="ph ph-sparkle" aria-hidden="true"></i>
+      <span id="update-banner-label">发现新版本</span>
+    </div>
+    <div class="update-banner-actions">
+      <button type="button" class="pill-btn pill-btn-accent" id="update-banner-open-btn">
+        <i class="ph ph-arrow-square-out" aria-hidden="true"></i>
+        <span>查看</span>
+      </button>
+      <button type="button" class="pill-btn" id="update-banner-dismiss-btn">
+        <i class="ph ph-x" aria-hidden="true"></i>
+        <span>忽略此版本</span>
+      </button>
+    </div>
+  </aside>
+
+  <script src="js/00-core.js" defer></script>
+  <script src="js/01-dialogs.js" defer></script>
+  <script src="js/02-settings-env.js" defer></script>
+  <script src="js/03-studio-ui.js" defer></script>
+  <script src="js/04-library.js" defer></script>
+  <script src="js/05-work-ops.js" defer></script>
+  <script src="js/06-generation.js" defer></script>
+  <script src="js/07-caption-workshop.js" defer></script>
+  <script src="js/08-navigation.js" defer></script>
+  <script src="js/09-events.js" defer></script>
+  <script src="js/10-bootstrap.js" defer></script>
 </body>
 </html>
