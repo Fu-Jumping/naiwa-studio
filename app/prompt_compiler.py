@@ -140,7 +140,8 @@ _HAND_PROP_EXTRA_RE = re.compile(
 )
 HEAD_WEAR_KEYWORDS: tuple[str, ...] = ("帽", "头盔", "眼镜", "墨镜", "耳机", "皇冠", "发箍", "头巾", "围巾", "竹蜻蜓", "厨师帽")
 EYE_OCCLUSION_KEYWORDS: tuple[str, ...] = ("墨镜", "太阳镜", "护目镜", "眼罩", "蒙眼", "泳镜")
-EYE_EXPRESSION_KEYWORDS: tuple[str, ...] = ("闭眼", "微闭", "眯眼", "打瞌睡", "睡觉", "睡着", "打盹", "眨眼", "流泪", "大哭")
+EYE_EXPRESSION_KEYWORDS: tuple[str, ...] = ("闭眼", "微闭", "闭合", "闭上眼", "闭着眼", "眯眼", "打瞌睡", "睡觉", "睡着", "打盹", "眨眼", "流泪", "大哭")
+CLOSED_EYE_KEYWORDS: tuple[str, ...] = ("闭眼", "微闭", "闭上眼", "闭着眼", "闭合", "打瞌睡", "睡觉", "睡着", "打盹")
 
 EXPLICIT_TEXT_KEYWORDS: tuple[str, ...] = (
     "写着", "写有", "印着", "印有", "刻着", "挂着写有", "字样", "大字", "小字", "题字",
@@ -738,6 +739,22 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str, monochrome_
             "墨镜或眼部护具必须端正、完整地遮盖在参考图原本的双眼位置上（镜片完全遮住眼睛，顺应原本宽眼距与嘴部相对位置），"
             "绝对严禁在镜框上方额外画出一双露出的眼睛或错位五官"
         )
+    has_closed_eyes = (
+        not has_eye_occlusion
+        and _first_match(scene_text, CLOSED_EYE_KEYWORDS) is not None
+        and not any(kw in scene_text for kw in ("眨眼", "wink", "单眼"))
+    )
+    if has_closed_eyes:
+        if any(ch.get("id") != "naigou" for ch in chars) and not monochrome_mode:
+            hints.append(
+                "左右双眼必须同时完全闭合为两条对称简洁的深色下弯弧线（顺应参考图原本宽眼距位置，与面部皮肤平滑一体），"
+                "绝对严禁睁一只眼闭一只眼、半睁露黑瞳或残留绿圈眼珠与凸起绿色眼皮"
+            )
+        else:
+            hints.append(
+                "左右双眼必须同时完全闭合为两条对称简洁的深色下弯弧线（顺应参考图原本宽眼距位置，与面部平滑一体），"
+                "绝对严禁睁一只眼闭一只眼、半睁露黑瞳或残留凸起眼珠"
+            )
     return "；".join(hints)
 
 

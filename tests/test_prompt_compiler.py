@@ -1456,6 +1456,45 @@ class TestPromptCompiler(unittest.TestCase):
             self.assertIn("无手臂光滑圆润体态", t_arm.instruction, oid)
             self.assertIn("四足", t_quad.instruction, oid)
 
+        # Closed-eye guardrail: enforces symmetrical closed curved lines, omits on wink or sunglasses
+        t_sleep_sticker = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naidan"],
+                creation_type="sticker",
+                action_preset_id="sleepy_doze",
+                outfit_preset_id="headphones",
+                ratio="1:1",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("左右双眼必须同时完全闭合为两条对称简洁的深色下弯弧线", t_sleep_sticker.instruction)
+        self.assertIn("睁一只眼闭一只眼", t_sleep_sticker.instruction)
+        self.assertIn("残留绿圈眼珠", t_sleep_sticker.instruction)
+
+        t_wink = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                creation_type="sticker",
+                action_preset_id="thumbs_up_wink",
+                ratio="1:1",
+            ),
+            self.presets,
+        )[0]
+        self.assertNotIn("左右双眼必须同时完全闭合", t_wink.instruction)
+
+        t_sleep_sunglasses = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naidan"],
+                creation_type="sticker",
+                action_preset_id="sleepy_doze",
+                outfit_preset_id="cool_sunglasses",
+                ratio="1:1",
+            ),
+            self.presets,
+        )[0]
+        self.assertNotIn("左右双眼必须同时完全闭合", t_sleep_sunglasses.instruction)
+        self.assertIn("墨镜或眼部护具必须端正", t_sleep_sunglasses.instruction)
+
     def test_sys02_ref_visual_cues_and_sys03_painting_board_drop(self) -> None:
         # SYS-02 / R3 (R-C06): cyanotype_blueprint.jpg prioritizes new scene before borrowing duo-tone texture,
         # keeps style_ref_is_board=False, avoids over-banning words and avoids leaking scenery nouns
