@@ -177,9 +177,9 @@ class TestSetupConfiguration(unittest.TestCase):
             self.assertFalse(env2["local_ready"])
             self.assertEqual(env2["recommended_channel"], "local_qwen")
 
-        # Health endpoint exposes synced v0.1.1 version; demo channel rejected; legacy settings.json sanitized
+        # Health endpoint exposes synced v0.1.2 version; demo channel rejected; legacy settings.json sanitized
         health = requests.get(f"{self.base}/api/health", timeout=5).json()
-        self.assertEqual(health["version"], "0.1.1")
+        self.assertEqual(health["version"], "0.1.2")
         self.assertEqual(
             requests.put(f"{self.base}/api/settings", json={"channel": "demo"}, timeout=5).status_code,
             400,

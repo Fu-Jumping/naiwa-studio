@@ -310,12 +310,12 @@ class TestWebE2E(unittest.TestCase):
                 page.keyboard.press("Escape")
                 page.wait_for_timeout(150)
 
-                # 7b. Verify v0.1.1 label, 2 single-line engine cards, & 2-route Onboarding Wizard
+                # 7b. Verify v0.1.2 label, 2 single-line engine cards, & 2-route Onboarding Wizard
                 page.locator("#open-settings-btn").click()
                 page.wait_for_timeout(120)
                 page.locator(".settings-nav [data-settings-tab='engine']").click()
                 page.wait_for_timeout(120)
-                self.assertIn("v0.1.1", page.locator("#settings-dialog").inner_text())
+                self.assertIn("v0.1.2", page.locator("#settings-dialog").inner_text())
                 self.assertEqual(page.locator("[data-engine-choice]").count(), 2)
                 title_heights = page.evaluate("""() => [...document.querySelectorAll('[data-engine-choice] strong')]
                   .map(el => Math.round(el.getBoundingClientRect().height))""")
