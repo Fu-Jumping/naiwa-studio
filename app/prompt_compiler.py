@@ -838,13 +838,76 @@ def _resolve_action_text_for_chars(action_cfg: dict[str, Any], target_chars: lis
     return "；".join(parts)
 
 
-def _compile_single_slice(
+@dataclass
+class _SliceContext:
+    req: CompileRequest
+    target_chars: list[dict[str, Any]]
+    presets: PresetBundle
+    label: str
+    canvas_size: tuple[int, int]
+    norm_style_id: str
+    raw_scene_text: str
+    scene_text: str
+    action_text: str
+    action_label: str
+    action_clause: str
+    wants_explicit_text: bool
+    matched_loc: str | None
+    has_official_env_scene: bool
+    effective_solid_bg: bool
+    char_paths: list[Path]
+    combined_behavior: str
+    anatomy_clause: str
+    anatomy_part: str
+    is_group: bool
+    conflicts: list[dict[str, str]]
+    slots_used: dict[str, str]
+
+
+def _resolve_char_sheet_path(ch: dict[str, Any], presets: PresetBundle, media_resolver: Any | None) -> Path:
+    raw_p = str(ch["sheet_path"])
+    if media_resolver is not None:
+        resolved = media_resolver(raw_p)
+        if resolved is not None:
+            return resolved
+    p = presets.resolve_path(raw_p)
+    if not p.is_file():
+        raise ValueError(f"角色“{ch['name']}”的三视图文件缺失，请重新创建或切换角色。")
+    return p
+
+
+def _describe_char_refs(target_chars: list[dict[str, Any]], start_idx: int) -> str:
+    if len(target_chars) < 2:
+        ch = target_chars[0]
+        return (
+            f"画面中严格只出现唯一一只主角——采用 <image{start_idx}> 中的{ch['name']}（{ch['identity_anchor']}），"
+            f"自然融入场景，绝对严禁复制出多只角色或保留白底三视图"
+        )
+    slot_layouts = {
+        2: ("左侧", "右侧"),
+        3: ("左侧", "中间", "右侧"),
+        4: ("最左侧", "中左侧", "中右侧", "最右侧"),
+    }
+    positions = slot_layouts.get(len(target_chars), tuple(f"第{i + 1}位" for i in range(len(target_chars))))
+    parts: list[str] = []
+    for i, ch in enumerate(target_chars):
+        anc = _compact_group_anchor(ch)
+        desc = f"（{anc}）" if anc else ""
+        parts.append(f"{positions[i]}唯一一只 <image{start_idx + i}> 的{ch['name']}{desc}")
+    n_total = len(target_chars)
+    return (
+        f"从左到右总共恰好只有 {n_total} 只角色同框（严禁多出第 {n_total + 1} 只或重复）："
+        f"{'、'.join(parts)}；保持各自肤色特征不串色，不要白底三视图"
+    )
+
+
+def _build_slice_context(
     req: CompileRequest,
     target_chars: list[dict[str, Any]],
     presets: PresetBundle,
     label: str,
-    media_resolver: Any | None = None,
-) -> CompiledTask:
+    media_resolver: Any | None,
+) -> _SliceContext:
     if req.style_mode not in _VALID_STYLE_MODES:
         raise ValueError(f"不支持的风格模式：{req.style_mode}")
 
@@ -902,288 +965,225 @@ def _compile_single_slice(
             }
         )
 
-    def _resolve_char_sheet(ch: dict[str, Any]) -> Path:
-        raw_p = str(ch["sheet_path"])
-        if media_resolver is not None:
-            resolved = media_resolver(raw_p)
-            if resolved is not None:
-                return resolved
-        p = presets.resolve_path(raw_p)
-        if not p.is_file():
-            raise ValueError(f"角色“{ch['name']}”的三视图文件缺失，请重新创建或切换角色。")
-        return p
-
-    char_paths = [_resolve_char_sheet(ch) for ch in target_chars]
+    char_paths = [_resolve_char_sheet_path(ch, presets, media_resolver) for ch in target_chars]
     combined_behavior = f"{raw_scene_text} {action_text}".strip()
     anatomy_clause = _anatomy_guardrail(target_chars, combined_behavior)
     anatomy_part = f"{anatomy_clause}；" if anatomy_clause else ""
-    is_group = len(target_chars) >= 2
-
-    def describe_char_refs(start_idx: int) -> str:
-        if not is_group:
-            ch = target_chars[0]
-            return (
-                f"画面中严格只出现唯一一只主角——采用 <image{start_idx}> 中的{ch['name']}（{ch['identity_anchor']}），"
-                f"自然融入场景，绝对严禁复制出多只角色或保留白底三视图"
-            )
-        slot_layouts = {
-            2: ("左侧", "右侧"),
-            3: ("左侧", "中间", "右侧"),
-            4: ("最左侧", "中左侧", "中右侧", "最右侧"),
-        }
-        positions = slot_layouts.get(len(target_chars), tuple(f"第{i + 1}位" for i in range(len(target_chars))))
-        parts: list[str] = []
-        for i, ch in enumerate(target_chars):
-            anc = _compact_group_anchor(ch)
-            desc = f"（{anc}）" if anc else ""
-            parts.append(f"{positions[i]}唯一一只 <image{start_idx + i}> 的{ch['name']}{desc}")
-        n_total = len(target_chars)
-        return (
-            f"从左到右总共恰好只有 {n_total} 只角色同框（严禁多出第 {n_total + 1} 只或重复）："
-            f"{'、'.join(parts)}；保持各自肤色特征不串色，不要白底三视图"
-        )
-
-    # ---- CASE 1: Solid Pure White Sticker / Cutout Mode ----
-    if effective_solid_bg:
-        style_desc = ""
-        lighting_tail = "柔和立体影棚光影"
-        ref_imgs = list(char_paths)
-        if req.style_mode == "custom" and req.custom_style_text.strip():
-            style_desc = f"，画面质感与笔触参考：{req.custom_style_text.strip()}"
-        elif req.style_mode == "ref" and req.style_ref_path:
-            style_idx = 2 + len(char_paths)
-            ref_imgs.append(Path(req.style_ref_path))
-            style_desc = f"，主体笔触与材质风格参考 <image{style_idx}>，但完全去掉其原有背景只保留纯白底"
-        elif req.style_mode == "world":
-            st = presets.get_style(norm_style_id, strict=True)
-            if st["id"] in NON_PHOTO_MATERIAL_STYLES:
-                tex = _strip_no_text_clause(st["slots"]["texture"], wants_explicit_text)
-                style_desc = f"，主体材质与笔触呈现{st['name']}风格（{tex}）"
-                if st["id"] in FLAT_MEDIA_STYLES:
-                    lighting_tail = "干净平面插画/版画表现，边缘利落无杂乱背景阴影"
-
-        if action_text and scene_text:
-            scene_clause = f"动作、装扮与神态：{action_text}；补充细节：{scene_text}"
-        elif action_text:
-            scene_clause = f"动作、装扮与神态：{action_text}"
-        elif scene_text:
-            scene_clause = f"动作与表情：{scene_text}"
-        else:
-            scene_clause = "正面可爱生动表情全身居中特写"
-        if req.force_solid_bg and (matched_loc or has_official_env_scene):
-            scene_clause += "（忽略上述文字中的地点与环境背景，只保留角色表情、动作与随身装扮，绝不绘制门窗、店铺、街道或室内外场景）"
-        if anatomy_clause and style_desc:
-            solid_body_tail = f"{anatomy_clause}{style_desc}；"
-        elif anatomy_clause:
-            solid_body_tail = f"{anatomy_clause}；"
-        elif style_desc:
-            solid_body_tail = f"{style_desc.lstrip('，')}；"
-        else:
-            solid_body_tail = ""
-        instruction = (
-            f"在 <image1> 的纯净纯白色画布上居中绘制单幅高清表情包立绘："
-            f"{describe_char_refs(2)}；{scene_clause}；{solid_body_tail}"
-            f"背景必须保持绝对纯净无杂物的纯白色（#FFFFFF），{lighting_tail}，{_text_tail_clause(wants_explicit_text, solid_white=True)}。"
-        )
-        white_slots = {"background": "纯净纯白底 (#FFFFFF)"}
-        if action_label:
-            white_slots["action"] = action_label
-        return CompiledTask(
-            target_char_ids=[c["id"] for c in target_chars],
-            label=label,
-            reference_strategy="solid_white_canvas",
-            canvas_size=canvas_size,
-            canvas_color=(255, 255, 255),
-            reference_images=ref_imgs,
-            instruction=instruction,
-            conflicts_resolved=conflicts,
-            slots_used=white_slots,
-            style_name="纯白底",
-        )
-
-    # ---- CASE 2: User Custom Free-Text Style (No Style Board — Blank Canvas First!) ----
-    if req.style_mode == "custom":
-        custom_style = req.custom_style_text.strip() or "自然高清摄影质感，细腻真实光影"
-        scene_clause = scene_text or "在轻松治愈的日常环境里自然放松"
-        bucket, _, _ = _classify_scene_lighting(scene_text)
-        instruction = (
-            f"在 <image1> 的画布上全新创作一幅完整画面："
-            f"{describe_char_refs(2)}；"
-            f"画面环境与场景：{scene_clause}；"
-            f"场景环境与配套生活道具（紧扣上述场景主题）自然丰富完整；"
-            f"{action_clause}"
-            f"画面风格与材质完全按用户要求表现：{custom_style}；"
-            f"{anatomy_part}"
-            f"主体与场景光影真实融合，构图饱满协调，{_text_tail_clause(wants_explicit_text)}。"
-        )
-        custom_slots = {"custom_style": custom_style}
-        if action_label:
-            custom_slots["action"] = action_label
-        return CompiledTask(
-            target_char_ids=[c["id"] for c in target_chars],
-            label=label,
-            reference_strategy="custom_single_canvas",
-            canvas_size=canvas_size,
-            canvas_color=(24, 28, 36) if bucket == "night" else (226, 224, 218),
-            reference_images=char_paths,
-            instruction=instruction,
-            conflicts_resolved=conflicts,
-            slots_used=custom_slots,
-            style_name=f"自定义：{custom_style[:12]}",
-        )
-
-    # ---- CASE 3: User Uploaded Style Reference Image (Always Blank Canvas First!) ----
-    if req.style_mode == "ref":
-        assert req.style_ref_path is not None
-        style_idx = 2 + len(char_paths)
-        scene_clause = scene_text or "在符合参考图色调与氛围的环境中悠闲停留"
-        bucket, _, _ = _classify_scene_lighting(raw_scene_text)
-        visual_cues = _describe_style_ref_visual_cues(Path(req.style_ref_path))
-        is_mono_ref = _is_monochrome_style_cue(visual_cues)
-        if is_mono_ref:
-            is_cyano = ("蓝晒" in visual_cues) or ("普鲁士深蓝与象牙白" in visual_cues)
-            tone_target = "参考图的普鲁士深蓝与象牙白双色印画阶调" if is_cyano else "上述单色/双色印画阶调"
-            if not is_group:
-                ch = target_chars[0]
-                ref_char_clause = (
-                    f"画面中严格只出现唯一一只主角——仅保留 <image2> 角色（{ch['name']}）的圆润体型、轮廓比例、肚皮分区与呆萌五官结构，"
-                    f"角色全身（包括躯干、肚皮、手脚与双眼）必须与整幅背景一起彻底转为{tone_target}，不保留原图暖黄或彩色皮肤，"
-                    f"自然融入场景，绝对严禁复制出多只角色或保留白底三视图"
-                )
-            else:
-                slot_layouts = {
-                    2: ("左侧", "右侧"),
-                    3: ("左侧", "中间", "右侧"),
-                    4: ("最左侧", "中左侧", "中右侧", "最右侧"),
-                }
-                positions = slot_layouts.get(len(target_chars), tuple(f"第{i + 1}位" for i in range(len(target_chars))))
-                names_part = "、".join(f"{positions[i]}唯一一只 <image{2 + i}> 的{ch['name']}" for i, ch in enumerate(target_chars))
-                n_total = len(target_chars)
-                ref_char_clause = (
-                    f"从左到右总共恰好只有 {n_total} 只角色同框（严禁多出第 {n_total + 1} 只或重复）：{names_part}；"
-                    f"仅保留各自圆润体型、轮廓比例、肚皮分区与呆萌五官结构，"
-                    f"全部角色全身（包括躯干、肚皮、手脚与双眼）必须与整幅背景一起彻底转为{tone_target}，不保留原图暖黄或彩色皮肤，不要白底三视图"
-                )
-            ref_anatomy_clause = _anatomy_guardrail(target_chars, combined_behavior, monochrome_mode=True)
-            ref_anatomy_part = f"{ref_anatomy_clause}；" if ref_anatomy_clause else ""
-        else:
-            ref_char_clause = describe_char_refs(2)
-            ref_anatomy_part = anatomy_part
-        cues_part = f"（{visual_cues}）" if visual_cues else ""
-        instruction = (
-            f"在 <image1> 的画布上严格按以下新场景全新构图创作："
-            f"{ref_char_clause}；"
-            f"画面环境与场景：{scene_clause}；"
-            f"{action_clause}"
-            f"色调与媒介仅借用 <image{style_idx}> 的艺术配色与纸张/笔触纹理，并用该色调重新绘制上述全新场景与角色{cues_part}；"
-            f"构图与画面元素完全以用户新场景描述为准，绝对不要照搬 <image{style_idx}> 的构图或原有景物；"
-            f"{ref_anatomy_part}"
-            f"{_text_tail_clause(wants_explicit_text)}。"
-        )
-        ref_slots = {"style_ref": Path(req.style_ref_path).name}
-        if visual_cues:
-            ref_slots["style_cues"] = visual_cues
-        if action_label:
-            ref_slots["action"] = action_label
-        return CompiledTask(
-            target_char_ids=[c["id"] for c in target_chars],
-            label=label,
-            reference_strategy="blank_canvas_first",
-            canvas_size=canvas_size,
-            canvas_color=(24, 28, 36) if bucket == "night" else (226, 224, 218),
-            reference_images=[*char_paths, Path(req.style_ref_path)],
-            instruction=instruction,
-            conflicts_resolved=conflicts,
-            slots_used=ref_slots,
-            style_name="风格参考图",
-        )
-
-    # ---- CASE 4: Curated 12 Original Desensitized Style Library ----
-    style = presets.get_style(norm_style_id, strict=True)
-    board_path = presets.resolve_path(style["board_path"])
-    slots = dict(style["slots"])
-
-    # Layer 2 conflict check: lighting / time conflict yielding
-    light_conflict, light_kw, time_bucket = _detect_lighting_conflict(scene_text, style["id"])
-    yield_lighting = bool(light_conflict and req.auto_yield_light and not req.force_preset_lighting)
-    if yield_lighting:
-        conflicts.append(
-            {
-                "type": "lighting_yielded",
-                "message": f"检测到“{light_kw}”光线描述，已让位【{style['name']}】原有光照，仅保留笔触与质感",
-                "override_key": "force_preset_lighting",
-                "override_label": "恢复风格原光线",
-            }
-        )
-
-    native_scene = _is_explicit_native_preset(req, style, presets)
-    use_direct_embed = (
-        req.allow_direct_scene_embed
-        and not is_group
-        and req.ratio == "3:4"
-        and not yield_lighting
-        and native_scene
+    return _SliceContext(
+        req=req,
+        target_chars=target_chars,
+        presets=presets,
+        label=label,
+        canvas_size=canvas_size,
+        norm_style_id=norm_style_id,
+        raw_scene_text=raw_scene_text,
+        scene_text=scene_text,
+        action_text=action_text,
+        action_label=action_label,
+        action_clause=action_clause,
+        wants_explicit_text=wants_explicit_text,
+        matched_loc=matched_loc,
+        has_official_env_scene=has_official_env_scene,
+        effective_solid_bg=effective_solid_bg,
+        char_paths=char_paths,
+        combined_behavior=combined_behavior,
+        anatomy_clause=anatomy_clause,
+        anatomy_part=anatomy_part,
+        is_group=len(target_chars) >= 2,
+        conflicts=conflicts,
+        slots_used=slots_used,
     )
 
-    if use_direct_embed:
-        scene_clause = scene_text or f"在{style['name']}风格的画面环境中自然放松停留"
-        tex_clean = _strip_no_text_clause(slots["texture"], wants_explicit_text)
-        slots_used.update({
-            "lighting": slots["lighting"],
-            "palette": slots["palette"],
-            "texture": tex_clean,
-            "composition": slots["composition"],
-        })
-        instruction = (
-            f"参考 <image1> 的【{style['name']}】视觉风格、色彩体系与媒介质感（{tex_clean}；{slots['palette']}），"
-            f"{describe_char_refs(2)}；"
-            f"画面环境与场景：{scene_clause}；"
-            f"{action_clause}"
-            f"光影氛围：{slots['lighting']}；"
-            f"{anatomy_part}"
-            f"角色自然融入环境光影与笔触质感，{_text_tail_clause(wants_explicit_text, strict_seal=True)}。"
-        )
-        return CompiledTask(
-            target_char_ids=[c["id"] for c in target_chars],
-            label=label,
-            reference_strategy="direct_style_embed",
-            canvas_size=canvas_size,
-            canvas_color=(226, 224, 218),
-            reference_images=[board_path, *char_paths],
-            instruction=instruction,
-            conflicts_resolved=conflicts,
-            slots_used=slots_used,
-            style_name=style["name"],
-        )
 
-    # DEFAULT & UNIVERSAL ROUTE: Blank-Canvas-First!
-    # When a photographic/neon-lighting board clashes with requested lighting/weather,
-    # drop the clashing board completely (halves 8 GB VRAM latency & prevents sky/neon bleed!)
-    scene_clause = scene_text or f"展现{style['name']}艺术氛围的轻松治愈日常场景"
-    if style["id"] in DRAMATIC_DARK_STYLES:
-        avoid_orig_light = "不要出现违和的暗调戏剧聚光或黑底背景"
-        yield_board_desc = "暗调戏剧聚光"
-    elif style["id"] in NIGHT_STYLES:
-        avoid_orig_light = "不要出现违和的暗夜霓虹、湿漉雨夜或夜间暗光"
-        yield_board_desc = "暗夜或霓虹光照"
-    elif style["id"] in STUDIO_STYLES:
-        avoid_orig_light = "不要出现违和的纯色影棚或展厅人工顶光"
-        yield_board_desc = "纯色影棚光照"
+def _compile_solid_white_task(ctx: _SliceContext) -> CompiledTask:
+    req = ctx.req
+    style_desc = ""
+    lighting_tail = "柔和立体影棚光影"
+    ref_imgs = list(ctx.char_paths)
+    if req.style_mode == "custom" and req.custom_style_text.strip():
+        style_desc = f"，画面质感与笔触参考：{req.custom_style_text.strip()}"
+    elif req.style_mode == "ref" and req.style_ref_path:
+        style_idx = 2 + len(ctx.char_paths)
+        ref_imgs.append(Path(req.style_ref_path))
+        style_desc = f"，主体笔触与材质风格参考 <image{style_idx}>，但完全去掉其原有背景只保留纯白底"
+    elif req.style_mode == "world":
+        st = ctx.presets.get_style(ctx.norm_style_id, strict=True)
+        if st["id"] in NON_PHOTO_MATERIAL_STYLES:
+            tex = _strip_no_text_clause(st["slots"]["texture"], ctx.wants_explicit_text)
+            style_desc = f"，主体材质与笔触呈现{st['name']}风格（{tex}）"
+            if st["id"] in FLAT_MEDIA_STYLES:
+                lighting_tail = "干净平面插画/版画表现，边缘利落无杂乱背景阴影"
+
+    if ctx.action_text and ctx.scene_text:
+        scene_clause = f"动作、装扮与神态：{ctx.action_text}；补充细节：{ctx.scene_text}"
+    elif ctx.action_text:
+        scene_clause = f"动作、装扮与神态：{ctx.action_text}"
+    elif ctx.scene_text:
+        scene_clause = f"动作与表情：{ctx.scene_text}"
     else:
-        avoid_orig_light = "不要出现违和的白天晴空蓝天或强日光"
-        yield_board_desc = "白天晴空光照"
+        scene_clause = "正面可爱生动表情全身居中特写"
+    if req.force_solid_bg and (ctx.matched_loc or ctx.has_official_env_scene):
+        scene_clause += "（忽略上述文字中的地点与环境背景，只保留角色表情、动作与随身装扮，绝不绘制门窗、店铺、街道或室内外场景）"
+    if ctx.anatomy_clause and style_desc:
+        solid_body_tail = f"{ctx.anatomy_clause}{style_desc}；"
+    elif ctx.anatomy_clause:
+        solid_body_tail = f"{ctx.anatomy_clause}；"
+    elif style_desc:
+        solid_body_tail = f"{style_desc.lstrip('，')}；"
+    else:
+        solid_body_tail = ""
+    instruction = (
+        f"在 <image1> 的纯净纯白色画布上居中绘制单幅高清表情包立绘："
+        f"{_describe_char_refs(ctx.target_chars, 2)}；{scene_clause}；{solid_body_tail}"
+        f"背景必须保持绝对纯净无杂物的纯白色（#FFFFFF），{lighting_tail}，{_text_tail_clause(ctx.wants_explicit_text, solid_white=True)}。"
+    )
+    white_slots = {"background": "纯净纯白底 (#FFFFFF)"}
+    if ctx.action_label:
+        white_slots["action"] = ctx.action_label
+    return CompiledTask(
+        target_char_ids=[c["id"] for c in ctx.target_chars],
+        label=ctx.label,
+        reference_strategy="solid_white_canvas",
+        canvas_size=ctx.canvas_size,
+        canvas_color=(255, 255, 255),
+        reference_images=ref_imgs,
+        instruction=instruction,
+        conflicts_resolved=ctx.conflicts,
+        slots_used=white_slots,
+        style_name="纯白底",
+    )
 
+
+def _compile_custom_style_task(ctx: _SliceContext) -> CompiledTask:
+    custom_style = ctx.req.custom_style_text.strip() or "自然高清摄影质感，细腻真实光影"
+    scene_clause = ctx.scene_text or "在轻松治愈的日常环境里自然放松"
+    bucket, _, _ = _classify_scene_lighting(ctx.scene_text)
+    instruction = (
+        f"在 <image1> 的画布上全新创作一幅完整画面："
+        f"{_describe_char_refs(ctx.target_chars, 2)}；"
+        f"画面环境与场景：{scene_clause}；"
+        f"场景环境与配套生活道具（紧扣上述场景主题）自然丰富完整；"
+        f"{ctx.action_clause}"
+        f"画面风格与材质完全按用户要求表现：{custom_style}；"
+        f"{ctx.anatomy_part}"
+        f"主体与场景光影真实融合，构图饱满协调，{_text_tail_clause(ctx.wants_explicit_text)}。"
+    )
+    custom_slots = {"custom_style": custom_style}
+    if ctx.action_label:
+        custom_slots["action"] = ctx.action_label
+    return CompiledTask(
+        target_char_ids=[c["id"] for c in ctx.target_chars],
+        label=ctx.label,
+        reference_strategy="custom_single_canvas",
+        canvas_size=ctx.canvas_size,
+        canvas_color=(24, 28, 36) if bucket == "night" else (226, 224, 218),
+        reference_images=ctx.char_paths,
+        instruction=instruction,
+        conflicts_resolved=ctx.conflicts,
+        slots_used=custom_slots,
+        style_name=f"自定义：{custom_style[:12]}",
+    )
+
+
+def _compile_ref_style_task(ctx: _SliceContext) -> CompiledTask:
+    req = ctx.req
+    assert req.style_ref_path is not None
+    style_idx = 2 + len(ctx.char_paths)
+    scene_clause = ctx.scene_text or "在符合参考图色调与氛围的环境中悠闲停留"
+    bucket, _, _ = _classify_scene_lighting(ctx.raw_scene_text)
+    visual_cues = _describe_style_ref_visual_cues(Path(req.style_ref_path))
+    is_mono_ref = _is_monochrome_style_cue(visual_cues)
+    if is_mono_ref:
+        is_cyano = ("蓝晒" in visual_cues) or ("普鲁士深蓝与象牙白" in visual_cues)
+        tone_target = "参考图的普鲁士深蓝与象牙白双色印画阶调" if is_cyano else "上述单色/双色印画阶调"
+        if not ctx.is_group:
+            ch = ctx.target_chars[0]
+            ref_char_clause = (
+                f"画面中严格只出现唯一一只主角——仅保留 <image2> 角色（{ch['name']}）的圆润体型、轮廓比例、肚皮分区与呆萌五官结构，"
+                f"角色全身（包括躯干、肚皮、手脚与双眼）必须与整幅背景一起彻底转为{tone_target}，不保留原图暖黄或彩色皮肤，"
+                f"自然融入场景，绝对严禁复制出多只角色或保留白底三视图"
+            )
+        else:
+            slot_layouts = {
+                2: ("左侧", "右侧"),
+                3: ("左侧", "中间", "右侧"),
+                4: ("最左侧", "中左侧", "中右侧", "最右侧"),
+            }
+            positions = slot_layouts.get(len(ctx.target_chars), tuple(f"第{i + 1}位" for i in range(len(ctx.target_chars))))
+            names_part = "、".join(f"{positions[i]}唯一一只 <image{2 + i}> 的{ch['name']}" for i, ch in enumerate(ctx.target_chars))
+            n_total = len(ctx.target_chars)
+            ref_char_clause = (
+                f"从左到右总共恰好只有 {n_total} 只角色同框（严禁多出第 {n_total + 1} 只或重复）：{names_part}；"
+                f"仅保留各自圆润体型、轮廓比例、肚皮分区与呆萌五官结构，"
+                f"全部角色全身（包括躯干、肚皮、手脚与双眼）必须与整幅背景一起彻底转为{tone_target}，不保留原图暖黄或彩色皮肤，不要白底三视图"
+            )
+        ref_anatomy_clause = _anatomy_guardrail(ctx.target_chars, ctx.combined_behavior, monochrome_mode=True)
+        ref_anatomy_part = f"{ref_anatomy_clause}；" if ref_anatomy_clause else ""
+    else:
+        ref_char_clause = _describe_char_refs(ctx.target_chars, 2)
+        ref_anatomy_part = ctx.anatomy_part
+    cues_part = f"（{visual_cues}）" if visual_cues else ""
+    instruction = (
+        f"在 <image1> 的画布上严格按以下新场景全新构图创作："
+        f"{ref_char_clause}；"
+        f"画面环境与场景：{scene_clause}；"
+        f"{ctx.action_clause}"
+        f"色调与媒介仅借用 <image{style_idx}> 的艺术配色与纸张/笔触纹理，并用该色调重新绘制上述全新场景与角色{cues_part}；"
+        f"构图与画面元素完全以用户新场景描述为准，绝对不要照搬 <image{style_idx}> 的构图或原有景物；"
+        f"{ref_anatomy_part}"
+        f"{_text_tail_clause(ctx.wants_explicit_text)}。"
+    )
+    ref_slots = {"style_ref": Path(req.style_ref_path).name}
+    if visual_cues:
+        ref_slots["style_cues"] = visual_cues
+    if ctx.action_label:
+        ref_slots["action"] = ctx.action_label
+    return CompiledTask(
+        target_char_ids=[c["id"] for c in ctx.target_chars],
+        label=ctx.label,
+        reference_strategy="blank_canvas_first",
+        canvas_size=ctx.canvas_size,
+        canvas_color=(24, 28, 36) if bucket == "night" else (226, 224, 218),
+        reference_images=[*ctx.char_paths, Path(req.style_ref_path)],
+        instruction=instruction,
+        conflicts_resolved=ctx.conflicts,
+        slots_used=ref_slots,
+        style_name="风格参考图",
+    )
+
+
+def _lighting_yield_phrases(style_id: str) -> tuple[str, str]:
+    if style_id in DRAMATIC_DARK_STYLES:
+        return "不要出现违和的暗调戏剧聚光或黑底背景", "暗调戏剧聚光"
+    if style_id in NIGHT_STYLES:
+        return "不要出现违和的暗夜霓虹、湿漉雨夜或夜间暗光", "暗夜或霓虹光照"
+    if style_id in STUDIO_STYLES:
+        return "不要出现违和的纯色影棚或展厅人工顶光", "纯色影棚光照"
+    return "不要出现违和的白天晴空蓝天或强日光", "白天晴空光照"
+
+
+def _resolve_world_canvas_rgb(style_id: str, time_bucket: str | None, yield_lighting: bool) -> tuple[int, int, int]:
     if time_bucket == "night":
-        canvas_rgb = (24, 28, 36)
-    elif time_bucket == "sunset" and yield_lighting and style["id"] == "luminous_watercolor":
-        canvas_rgb = (168, 138, 128)
-    else:
-        canvas_rgb = (226, 224, 218)
+        return (24, 28, 36)
+    if time_bucket == "sunset" and yield_lighting and style_id == "luminous_watercolor":
+        return (168, 138, 128)
+    return (226, 224, 218)
 
-    oil_soften_part = OIL_FACE_SOFTENING_CLAUSE if style["id"] in OIL_FACE_SOFTENING_STYLES else ""
 
-    if yield_lighting and style["id"] in PAINTING_LIGHTING_BOARD_DROP_STYLES:
-        tex_clean = _strip_no_text_clause(slots["texture"], wants_explicit_text)
+def _compile_board_drop_lighting_task(
+    ctx: _SliceContext,
+    style: dict[str, Any],
+    slots: dict[str, Any],
+    tex_clean: str,
+    scene_clause: str,
+    avoid_orig_light: str,
+    light_kw: str | None,
+    canvas_rgb: tuple[int, int, int],
+    oil_soften_part: str,
+) -> CompiledTask:
+    slots_used = ctx.slots_used
+    char_desc = _describe_char_refs(ctx.target_chars, 2)
+    if style["id"] in PAINTING_LIGHTING_BOARD_DROP_STYLES:
         medium_anchor = PAINTING_MEDIUM_ANCHORS.get(style["id"], f"{tex_clean}，绝不退回3D写实照片")
         slots_used.update({
             "lighting": f"已让位给用户描述（{light_kw}）",
@@ -1193,117 +1193,138 @@ def _compile_single_slice(
         })
         instruction = (
             f"在 <image1> 的画布上全新构图创作一幅完整绘画场景："
-            f"{describe_char_refs(2)}；"
+            f"{char_desc}；"
             f"画面环境与场景：{scene_clause}；"
-            f"{action_clause}"
+            f"{ctx.action_clause}"
             f"画风与媒介硬约束：全体采用【{style['name']}】（{medium_anchor}）；"
             f"画面严格按用户描述的“{light_kw}”环境真实重新布光与配色，{avoid_orig_light}，绝不残留晴天湖景或无关户外背景；"
             f"{oil_soften_part}"
-            f"{anatomy_part}"
-            f"主体与场景光影自然融合，{_text_tail_clause(wants_explicit_text, strict_seal=True)}。"
+            f"{ctx.anatomy_part}"
+            f"主体与场景光影自然融合，{_text_tail_clause(ctx.wants_explicit_text, strict_seal=True)}。"
         )
         return CompiledTask(
-            target_char_ids=[c["id"] for c in target_chars],
-            label=label,
+            target_char_ids=[c["id"] for c in ctx.target_chars],
+            label=ctx.label,
             reference_strategy="custom_single_canvas",
-            canvas_size=canvas_size,
+            canvas_size=ctx.canvas_size,
             canvas_color=canvas_rgb,
-            reference_images=char_paths,
+            reference_images=ctx.char_paths,
             instruction=instruction,
-            conflicts_resolved=conflicts,
+            conflicts_resolved=ctx.conflicts,
             slots_used=slots_used,
             style_name=style["name"],
             style_ref_is_board=False,
         )
 
-    if yield_lighting and style["id"] in LIGHTING_BOARD_DROP_STYLES:
-        texture_clause = (
-            "细腻高清电影级实景摄影质感"
-            if style["id"] == "neon_rain_cyber"
-            else _strip_no_text_clause(slots["texture"], wants_explicit_text)
+    texture_clause = "细腻高清电影级实景摄影质感" if style["id"] == "neon_rain_cyber" else tex_clean
+    slots_used.update({
+        "lighting": f"已让位给用户描述（{light_kw}）",
+        "palette": f"按“{light_kw}”实景自然调色",
+        "texture": texture_clause,
+        "composition": "按新场景自由构图",
+    })
+    instruction = (
+        f"在 <image1> 的画布上全新构图创作一幅完整实景画面："
+        f"{char_desc}；"
+        f"画面环境与场景：{scene_clause}；"
+        f"{ctx.action_clause}"
+        f"画面严格按用户描述的“{light_kw}”环境真实布光与氛围调色，{avoid_orig_light}；"
+        f"镜头与画质保留【{style['name']}】质感（{texture_clause}）；"
+        f"{ctx.anatomy_part}"
+        f"主体与场景光影自然融合，{_text_tail_clause(ctx.wants_explicit_text, strict_seal=True)}。"
+    )
+    return CompiledTask(
+        target_char_ids=[c["id"] for c in ctx.target_chars],
+        label=ctx.label,
+        reference_strategy="custom_single_canvas",
+        canvas_size=ctx.canvas_size,
+        canvas_color=canvas_rgb,
+        reference_images=ctx.char_paths,
+        instruction=instruction,
+        conflicts_resolved=ctx.conflicts,
+        slots_used=slots_used,
+        style_name=style["name"],
+    )
+
+
+def _compile_world_style_task(ctx: _SliceContext) -> CompiledTask:
+    req = ctx.req
+    style = ctx.presets.get_style(ctx.norm_style_id, strict=True)
+    board_path = ctx.presets.resolve_path(style["board_path"])
+    slots = dict(style["slots"])
+    slots_used = ctx.slots_used
+
+    # Layer 2 conflict check: lighting / time conflict yielding
+    light_conflict, light_kw, time_bucket = _detect_lighting_conflict(ctx.scene_text, style["id"])
+    yield_lighting = bool(light_conflict and req.auto_yield_light and not req.force_preset_lighting)
+    if yield_lighting:
+        ctx.conflicts.append(
+            {
+                "type": "lighting_yielded",
+                "message": f"检测到“{light_kw}”光线描述，已让位【{style['name']}】原有光照，仅保留笔触与质感",
+                "override_key": "force_preset_lighting",
+                "override_label": "恢复风格原光线",
+            }
         )
+
+    native_scene = _is_explicit_native_preset(req, style, ctx.presets)
+    use_direct_embed = (
+        req.allow_direct_scene_embed
+        and not ctx.is_group
+        and req.ratio == "3:4"
+        and not yield_lighting
+        and native_scene
+    )
+    char_desc = _describe_char_refs(ctx.target_chars, 2)
+    tex_clean = _strip_no_text_clause(slots["texture"], ctx.wants_explicit_text)
+
+    if use_direct_embed:
+        scene_clause = ctx.scene_text or f"在{style['name']}风格的画面环境中自然放松停留"
         slots_used.update({
-            "lighting": f"已让位给用户描述（{light_kw}）",
-            "palette": f"按“{light_kw}”实景自然调色",
-            "texture": texture_clause,
-            "composition": "按新场景自由构图",
+            "lighting": slots["lighting"],
+            "palette": slots["palette"],
+            "texture": tex_clean,
+            "composition": slots["composition"],
         })
         instruction = (
-            f"在 <image1> 的画布上全新构图创作一幅完整实景画面："
-            f"{describe_char_refs(2)}；"
+            f"参考 <image1> 的【{style['name']}】视觉风格、色彩体系与媒介质感（{tex_clean}；{slots['palette']}），"
+            f"{char_desc}；"
             f"画面环境与场景：{scene_clause}；"
-            f"{action_clause}"
-            f"画面严格按用户描述的“{light_kw}”环境真实布光与氛围调色，{avoid_orig_light}；"
-            f"镜头与画质保留【{style['name']}】质感（{texture_clause}）；"
-            f"{anatomy_part}"
-            f"主体与场景光影自然融合，{_text_tail_clause(wants_explicit_text, strict_seal=True)}。"
+            f"{ctx.action_clause}"
+            f"光影氛围：{slots['lighting']}；"
+            f"{ctx.anatomy_part}"
+            f"角色自然融入环境光影与笔触质感，{_text_tail_clause(ctx.wants_explicit_text, strict_seal=True)}。"
         )
         return CompiledTask(
-            target_char_ids=[c["id"] for c in target_chars],
-            label=label,
-            reference_strategy="custom_single_canvas",
-            canvas_size=canvas_size,
-            canvas_color=canvas_rgb,
-            reference_images=char_paths,
+            target_char_ids=[c["id"] for c in ctx.target_chars],
+            label=ctx.label,
+            reference_strategy="direct_style_embed",
+            canvas_size=ctx.canvas_size,
+            canvas_color=(226, 224, 218),
+            reference_images=[board_path, *ctx.char_paths],
             instruction=instruction,
-            conflicts_resolved=conflicts,
+            conflicts_resolved=ctx.conflicts,
             slots_used=slots_used,
             style_name=style["name"],
         )
 
-    if style["id"] in CRAFT_MATERIAL_BOARD_DROP_STYLES and raw_scene_text:
-        tex_clean = _strip_no_text_clause(slots["texture"], wants_explicit_text)
-        if yield_lighting:
-            light_clause = (
-                f"严格按用户描述的“{light_kw}”环境真实布光与氛围调色，{avoid_orig_light}"
-            )
-            palette_clause = f"按“{light_kw}”实景自然配色"
-            slots_used.update({
-                "lighting": f"已让位给用户描述（{light_kw}）",
-                "palette": palette_clause,
-                "texture": tex_clean,
-                "composition": "按新场景自由构图",
-            })
-        else:
-            adapted_lighting = _adapt_slot_lighting(slots["lighting"], raw_scene_text)
-            light_clause = f"光影：{adapted_lighting}"
-            palette_clause = slots["palette"]
-            slots_used.update({
-                "lighting": adapted_lighting,
-                "palette": palette_clause,
-                "texture": tex_clean,
-                "composition": "按新场景自由构图",
-            })
-        if any(kw in raw_scene_text for kw in ("松树", "蘑菇", "林")):
-            craft_bg_note = "绝不是纯色摄影棚背景墙，不要照搬无关背景装饰物"
-        else:
-            craft_bg_note = "绝不是纯色摄影棚背景墙，无松树蘑菇"
-        instruction = (
-            f"在 <image1> 上全新构图创作：{describe_char_refs(2)}；"
-            f"场景：{scene_clause}（{craft_bg_note}）；"
-            f"{action_clause}"
-            f"画风材质：全体转化为【{style['name']}】（{tex_clean}；{palette_clause}）；"
-            f"{light_clause}；"
-            f"{anatomy_part}"
-            f"{_text_tail_clause(wants_explicit_text, strict_seal=True)}。"
+    scene_clause = ctx.scene_text or f"展现{style['name']}艺术氛围的轻松治愈日常场景"
+    avoid_orig_light, yield_board_desc = _lighting_yield_phrases(style["id"])
+    canvas_rgb = _resolve_world_canvas_rgb(style["id"], time_bucket, yield_lighting)
+    oil_soften_part = OIL_FACE_SOFTENING_CLAUSE if style["id"] in OIL_FACE_SOFTENING_STYLES else ""
+
+    if yield_lighting and style["id"] in (PAINTING_LIGHTING_BOARD_DROP_STYLES | LIGHTING_BOARD_DROP_STYLES):
+        return _compile_board_drop_lighting_task(
+            ctx, style, slots, tex_clean, scene_clause, avoid_orig_light, light_kw, canvas_rgb, oil_soften_part
         )
-        return CompiledTask(
-            target_char_ids=[c["id"] for c in target_chars],
-            label=label,
-            reference_strategy="custom_single_canvas",
-            canvas_size=canvas_size,
-            canvas_color=canvas_rgb,
-            reference_images=char_paths,
-            instruction=instruction,
-            conflicts_resolved=conflicts,
-            slots_used=slots_used,
-            style_name=style["name"],
-            style_ref_is_board=False,
+
+    if style["id"] in CRAFT_MATERIAL_BOARD_DROP_STYLES and ctx.raw_scene_text:
+        return _compile_craft_board_drop_task(
+            ctx, style, slots, tex_clean, scene_clause, avoid_orig_light, light_kw, yield_lighting, canvas_rgb
         )
 
     # [blank_canvas(W,H) (<image1>), char_sheet(s) (<image2..N>), style_board (<imageN+1>)]
-    style_idx = 2 + len(char_paths)
-    tex_clean = _strip_no_text_clause(slots["texture"], wants_explicit_text)
+    style_idx = 2 + len(ctx.char_paths)
     if yield_lighting:
         light_clause = (
             f"完全放弃 <image{style_idx}> 原有的{yield_board_desc}，严格按用户描述的“{light_kw}”环境重新布光与调色"
@@ -1316,7 +1337,7 @@ def _compile_single_slice(
             "composition": "按新场景自由构图",
         })
     else:
-        adapted_lighting = _adapt_slot_lighting(slots["lighting"], raw_scene_text)
+        adapted_lighting = _adapt_slot_lighting(slots["lighting"], ctx.raw_scene_text)
         light_clause = f"光影参考：{adapted_lighting}"
         palette_part = f"配色参考：{slots['palette']}"
         slots_used.update({
@@ -1328,29 +1349,105 @@ def _compile_single_slice(
 
     instruction = (
         f"在 <image1> 的画布上全新构图创作一幅完整场景："
-        f"{describe_char_refs(2)}；"
+        f"{char_desc}；"
         f"画面环境与场景：{scene_clause}；"
-        f"{action_clause}"
+        f"{ctx.action_clause}"
         f"画风与媒介严格继承 <image{style_idx}> 的【{style['name']}】质感（{tex_clean}；{palette_part}），"
         f"绝对不要沿用 <image{style_idx}> 原有的风景、建筑或空背景构图，必须 100% 按用户描述重新搭建全新场景；"
         f"{light_clause}；"
         f"{oil_soften_part}"
-        f"{anatomy_part}"
-        f"{_text_tail_clause(wants_explicit_text, strict_seal=True)}。"
+        f"{ctx.anatomy_part}"
+        f"{_text_tail_clause(ctx.wants_explicit_text, strict_seal=True)}。"
     )
     return CompiledTask(
-        target_char_ids=[c["id"] for c in target_chars],
-        label=label,
+        target_char_ids=[c["id"] for c in ctx.target_chars],
+        label=ctx.label,
         reference_strategy="blank_canvas_first",
-        canvas_size=canvas_size,
+        canvas_size=ctx.canvas_size,
         canvas_color=canvas_rgb,
-        reference_images=[*char_paths, board_path],
+        reference_images=[*ctx.char_paths, board_path],
         instruction=instruction,
-        conflicts_resolved=conflicts,
+        conflicts_resolved=ctx.conflicts,
         slots_used=slots_used,
         style_name=style["name"],
         style_ref_is_board=True,
     )
+
+
+def _compile_craft_board_drop_task(
+    ctx: _SliceContext,
+    style: dict[str, Any],
+    slots: dict[str, Any],
+    tex_clean: str,
+    scene_clause: str,
+    avoid_orig_light: str,
+    light_kw: str | None,
+    yield_lighting: bool,
+    canvas_rgb: tuple[int, int, int],
+) -> CompiledTask:
+    slots_used = ctx.slots_used
+    if yield_lighting:
+        light_clause = f"严格按用户描述的“{light_kw}”环境真实布光与氛围调色，{avoid_orig_light}"
+        palette_clause = f"按“{light_kw}”实景自然配色"
+        slots_used.update({
+            "lighting": f"已让位给用户描述（{light_kw}）",
+            "palette": palette_clause,
+            "texture": tex_clean,
+            "composition": "按新场景自由构图",
+        })
+    else:
+        adapted_lighting = _adapt_slot_lighting(slots["lighting"], ctx.raw_scene_text)
+        light_clause = f"光影：{adapted_lighting}"
+        palette_clause = slots["palette"]
+        slots_used.update({
+            "lighting": adapted_lighting,
+            "palette": palette_clause,
+            "texture": tex_clean,
+            "composition": "按新场景自由构图",
+        })
+    if any(kw in ctx.raw_scene_text for kw in ("松树", "蘑菇", "林")):
+        craft_bg_note = "绝不是纯色摄影棚背景墙，不要照搬无关背景装饰物"
+    else:
+        craft_bg_note = "绝不是纯色摄影棚背景墙，无松树蘑菇"
+    instruction = (
+        f"在 <image1> 上全新构图创作：{_describe_char_refs(ctx.target_chars, 2)}；"
+        f"场景：{scene_clause}（{craft_bg_note}）；"
+        f"{ctx.action_clause}"
+        f"画风材质：全体转化为【{style['name']}】（{tex_clean}；{palette_clause}）；"
+        f"{light_clause}；"
+        f"{ctx.anatomy_part}"
+        f"{_text_tail_clause(ctx.wants_explicit_text, strict_seal=True)}。"
+    )
+    return CompiledTask(
+        target_char_ids=[c["id"] for c in ctx.target_chars],
+        label=ctx.label,
+        reference_strategy="custom_single_canvas",
+        canvas_size=ctx.canvas_size,
+        canvas_color=canvas_rgb,
+        reference_images=ctx.char_paths,
+        instruction=instruction,
+        conflicts_resolved=ctx.conflicts,
+        slots_used=slots_used,
+        style_name=style["name"],
+        style_ref_is_board=False,
+    )
+
+
+def _compile_single_slice(
+    req: CompileRequest,
+    target_chars: list[dict[str, Any]],
+    presets: PresetBundle,
+    label: str,
+    media_resolver: Any | None = None,
+) -> CompiledTask:
+    ctx = _build_slice_context(req, target_chars, presets, label, media_resolver)
+    if ctx.effective_solid_bg:
+        return _compile_solid_white_task(ctx)
+    if req.style_mode == "custom":
+        return _compile_custom_style_task(ctx)
+    if req.style_mode == "ref":
+        return _compile_ref_style_task(ctx)
+    return _compile_world_style_task(ctx)
 
 
 def compile_generation_tasks(
