@@ -296,104 +296,139 @@
             </div>
           </div>
 
-          <!-- Conversational Floating Composer (Always-visible Single / Batch Set / Multi-Group mode!) -->
+          <!-- Conversational Floating Composer (Borderless Dual-Layer Preset Deck + Flush Input Card) -->
           <div class="composer-dock" id="chat-composer-dock">
-            <form class="composer-card" id="composer-form">
-              <div class="composer-attachments">
-                <div class="mini-seg composer-mode-seg" id="chat-gen-mode-seg" role="group" aria-label="生成模式">
-                  <button type="button" class="mini-seg-btn active" data-gen-mode="single" title="生成单张图片">
-                    <i class="ph ph-image" aria-hidden="true"></i>
-                    <span>单图</span>
-                  </button>
-                  <button type="button" class="mini-seg-btn" data-gen-mode="batch" title="选中多个角色，用同一套参数每人各出一张套图">
-                    <i class="ph ph-stack" aria-hidden="true"></i>
-                    <span>套图</span>
-                  </button>
-                  <button type="button" class="mini-seg-btn" data-gen-mode="group" title="多个角色同时出现在同一画面中合影">
-                    <i class="ph ph-users-three" aria-hidden="true"></i>
-                    <span>同框</span>
-                  </button>
-                </div>
+            <div class="composer-wrap">
+              <form class="composer-card" id="composer-form">
+                <!-- Upper Encapsulated Preset Deck -->
+                <div class="composer-preset-deck" id="composer-preset-deck">
+                  <div class="composer-deck-grid" id="composer-deck-grid">
+                    <!-- Style Slot -->
+                    <div class="preset-slot active" id="composer-slot-style">
+                      <button type="button" class="slot-main-btn" id="style-picker-trigger" popovertarget="style-popover">
+                        <img class="slot-thumb" id="chip-style-thumb" src="assets/styles/amber_noir_film.jpg" alt="" width="28" height="28" />
+                        <span class="slot-text" id="chip-style-label">琥珀夜胶片</span>
+                        <i class="ph ph-caret-down slot-caret" aria-hidden="true"></i>
+                      </button>
+                    </div>
 
-                <button type="button" class="attach-chip" id="char-picker-trigger" popovertarget="char-popover">
-                  <span class="chip-thumb-stack" id="chip-char-thumbs">
-                    <img class="chip-thumb" src="assets/characters/naiwa/front.png" alt="" width="20" height="20" />
-                  </span>
-                  <span id="chip-char-label">大奶蛙</span>
-                  <i class="ph ph-caret-down chip-caret" aria-hidden="true"></i>
-                </button>
+                    <!-- Action Preset Slot -->
+                    <div class="preset-slot" id="composer-slot-action">
+                      <button type="button" class="slot-main-btn" id="action-picker-trigger" popovertarget="action-popover">
+                        <span class="slot-icon-tile"><i class="ph ph-user" id="chip-action-icon" aria-hidden="true"></i></span>
+                        <span class="slot-text" id="chip-action-label">动作</span>
+                        <i class="ph ph-plus slot-plus" aria-hidden="true"></i>
+                      </button>
+                      <button type="button" class="slot-clear-btn" id="clear-action-preset-btn" aria-label="清除动作预设" title="清除动作预设" hidden>
+                        <i class="ph ph-x" aria-hidden="true"></i>
+                      </button>
+                    </div>
 
-                <button type="button" class="attach-chip attach-chip-icon" id="action-picker-trigger" popovertarget="action-popover">
-                  <i class="ph ph-user" id="chip-action-icon" aria-hidden="true"></i>
-                  <span id="chip-action-label">动作预设</span>
-                  <i class="ph ph-caret-down chip-caret" aria-hidden="true"></i>
-                </button>
+                    <!-- Scene Preset Slot -->
+                    <div class="preset-slot" id="composer-slot-scene">
+                      <button type="button" class="slot-main-btn" id="scene-preset-trigger" popovertarget="scene-preset-popover">
+                        <span class="slot-icon-tile"><i class="ph ph-storefront" id="chip-scene-icon" aria-hidden="true"></i></span>
+                        <span class="slot-text" id="chip-scene-preset-label">场景</span>
+                        <i class="ph ph-plus slot-plus" aria-hidden="true"></i>
+                      </button>
+                      <button type="button" class="slot-clear-btn" id="clear-scene-preset-btn" aria-label="清除场景预设" title="清除场景预设" hidden>
+                        <i class="ph ph-x" aria-hidden="true"></i>
+                      </button>
+                    </div>
 
-                <button type="button" class="attach-chip" id="style-picker-trigger" popovertarget="style-popover">
-                  <img class="chip-thumb" id="chip-style-thumb" src="assets/styles/amber_noir_film.jpg" alt="" width="20" height="20" />
-                  <span id="chip-style-label">琥珀夜胶片</span>
-                  <i class="ph ph-caret-down chip-caret" aria-hidden="true"></i>
-                </button>
+                    <!-- Auto-Caption Slot -->
+                    <div class="preset-slot" id="composer-slot-caption">
+                      <button type="button" class="slot-main-btn" id="auto-caption-trigger" popovertarget="auto-caption-popover" title="生图完成后自动叠加后期配字">
+                        <span class="slot-icon-tile"><i class="ph ph-text-t" aria-hidden="true"></i></span>
+                        <span class="slot-text" id="auto-caption-label">自动配字</span>
+                        <i class="ph ph-plus slot-plus" aria-hidden="true"></i>
+                      </button>
+                      <button type="button" class="slot-clear-btn" id="clear-auto-cap-slot-btn" aria-label="清除自动配字" title="清除自动配字" hidden>
+                        <i class="ph ph-x" aria-hidden="true"></i>
+                      </button>
+                    </div>
+                  </div>
 
-                <button type="button" class="attach-chip attach-chip-icon" id="scene-preset-trigger" popovertarget="scene-preset-popover">
-                  <i class="ph ph-storefront" id="chip-scene-icon" aria-hidden="true"></i>
-                  <span id="chip-scene-preset-label">场景预设</span>
-                  <i class="ph ph-caret-down chip-caret" aria-hidden="true"></i>
-                </button>
-
-                <button type="button" class="attach-chip attach-chip-icon" id="auto-caption-trigger" popovertarget="auto-caption-popover" title="生图完成后自动叠加后期配字">
-                  <i class="ph ph-text-t" aria-hidden="true"></i>
-                  <span id="auto-caption-label">自动配字</span>
-                  <i class="ph ph-caret-down chip-caret" aria-hidden="true"></i>
-                </button>
-
-                <label class="inline-switch-chip" title="开启后输出纯白背景">
-                  <input type="checkbox" switch role="switch" id="solid-bg-switch" class="toggle-switch toggle-switch-sm" />
-                  <span>纯白底</span>
-                </label>
-
-                <div class="custom-style-inline" id="custom-style-inline" hidden>
-                  <input type="text" id="custom-style-input" class="inline-style-input" placeholder="输入自定义风格，如：港风霓虹胶片" aria-label="自定义风格" />
-                </div>
-              </div>
-
-              <div class="composer-input-wrap">
-                <label for="scene-input" class="visually-hidden">画面描述</label>
-                <textarea
-                  id="scene-input"
-                  class="composer-textarea"
-                  rows="2"
-                  placeholder="描述你想生成的画面；选中多个角色时，将用同一套参数一次性生成整套角色图…"
-                >深夜下着小雨的便利店门口，双手捧着一杯冒热气的热饮站在屋檐下发呆，橱窗暖光倒映在湿漉漉的地面上</textarea>
-              </div>
-
-              <div class="composer-toolbar">
-                <div class="toolbar-left">
-                  <button type="button" class="toolbar-btn" id="ratio-trigger" popovertarget="ratio-popover" title="构图比例">
-                    <i class="ph ph-frame-corners" aria-hidden="true"></i>
-                    <span id="ratio-label">3:4</span>
+                  <button type="button" class="deck-summary-btn" id="composer-deck-summary" hidden>
+                    <i class="ph ph-sliders-horizontal" aria-hidden="true"></i>
+                    <span class="slot-text" id="composer-deck-summary-text">琥珀夜胶片</span>
                   </button>
 
-                  <button type="button" class="toolbar-btn" id="count-trigger" popovertarget="count-popover" title="单次生成张数">
-                    <i class="ph ph-copy" aria-hidden="true"></i>
-                    <span id="chat-count-label">1 张</span>
-                  </button>
-
-                  <button type="button" class="toolbar-btn" id="channel-trigger" popovertarget="channel-popover" title="切换生图引擎">
-                    <i class="ph ph-cpu" aria-hidden="true"></i>
-                    <span id="chat-channel-label">检测引擎…</span>
-                  </button>
-
-                  <button type="button" class="icon-btn icon-btn-bordered" id="enhance-btn" aria-label="补全光影细节" title="自动补全画面光影与镜头细节">
-                    <i class="ph ph-magic-wand" aria-hidden="true"></i>
+                  <button type="button" class="deck-collapse-btn" id="composer-deck-toggle-btn" aria-label="收起预设栏" aria-expanded="true" title="收起 / 展开预设栏">
+                    <i class="ph ph-caret-up" aria-hidden="true"></i>
                   </button>
                 </div>
 
-                <button type="submit" class="generate-btn" id="generate-submit-btn">
-                  <span id="chat-gen-label">生成</span>
-                </button>
-              </div>
-            </form>
+                <!-- Lower Flush Main Input Card -->
+                <div class="composer-main-card">
+                  <div class="composer-top-row">
+                    <div class="char-card-strip" id="composer-char-strip">
+                      <button type="button" class="char-add-btn" id="char-picker-trigger" popovertarget="char-popover" aria-label="选择参考角色" title="选择参考角色">
+                        <i class="ph ph-plus" aria-hidden="true"></i>
+                      </button>
+                    </div>
+
+                    <div class="composer-util-group">
+                      <button type="button" class="composer-util-btn" id="enhance-btn" aria-label="补全光影细节" title="自动补全画面光影与镜头细节">
+                        <i class="ph ph-magic-wand" aria-hidden="true"></i>
+                      </button>
+                      <button type="button" class="composer-util-btn" id="composer-expand-btn" aria-pressed="false" aria-label="展开输入区域" title="展开 / 恢复输入区域">
+                        <i class="ph ph-arrows-out-simple" aria-hidden="true"></i>
+                      </button>
+                    </div>
+                  </div>
+
+                  <div class="custom-style-inline" id="custom-style-inline" hidden>
+                    <i class="ph ph-palette" aria-hidden="true"></i>
+                    <input type="text" id="custom-style-input" class="inline-style-input" placeholder="输入自定义风格，如：港风霓虹胶片" aria-label="自定义风格" />
+                    <button type="button" class="slot-clear-btn" id="clear-custom-style-btn" aria-label="切回风格库" title="切回风格库">
+                      <i class="ph ph-x" aria-hidden="true"></i>
+                    </button>
+                  </div>
+
+                  <div class="composer-input-wrap">
+                    <label for="scene-input" class="visually-hidden">画面描述</label>
+                    <textarea
+                      id="scene-input"
+                      class="composer-textarea"
+                      rows="2"
+                      placeholder="描述你想生成的画面；选中多个角色时，将用同一套参数一次性生成整套角色图…"
+                    >深夜下着小雨的便利店门口，双手捧着一杯冒热气的热饮站在屋檐下发呆，橱窗暖光倒映在湿漉漉的地面上</textarea>
+                  </div>
+
+                  <div class="composer-toolbar">
+                    <div class="toolbar-left">
+                      <button type="button" class="toolbar-btn" id="channel-trigger" popovertarget="channel-popover" title="切换生图引擎">
+                        <i class="ph ph-cpu" aria-hidden="true"></i>
+                        <span class="param-text" id="chat-channel-label">检测引擎…</span>
+                        <i class="ph ph-caret-down param-caret" aria-hidden="true"></i>
+                      </button>
+
+                      <button type="button" class="toolbar-btn" id="count-trigger" popovertarget="spec-bundle-popover" title="构图比例、生成质量与张数">
+                        <i class="ph ph-frame-corners" aria-hidden="true"></i>
+                        <span class="param-text" id="chat-spec-bundle-label">3:4 · 标准精绘 · 1 张</span>
+                        <i class="ph ph-caret-down param-caret" aria-hidden="true"></i>
+                      </button>
+
+                      <button type="button" class="toolbar-btn" id="mode-trigger" popovertarget="mode-popover" title="切换生成模式">
+                        <i class="ph ph-image" id="chat-mode-icon" aria-hidden="true"></i>
+                        <span class="param-text" id="chat-mode-label">单图</span>
+                        <i class="ph ph-caret-down param-caret" aria-hidden="true"></i>
+                      </button>
+
+                      <label class="inline-switch-chip" for="solid-bg-switch" title="开启后输出纯白背景">
+                        <input type="checkbox" switch role="switch" id="solid-bg-switch" class="toggle-switch toggle-switch-sm" />
+                        <span>纯白底</span>
+                      </label>
+                    </div>
+
+                    <button type="submit" class="generate-btn" id="generate-submit-btn">
+                      <span id="chat-gen-label">生成</span>
+                    </button>
+                  </div>
+                </div>
+              </form>
+            </div>
           </div>
         </div>
 
@@ -770,21 +805,45 @@
     <div class="popover-world-list" id="wb-scene-preset-list"></div>
   </div>
 
-  <div id="ratio-popover" popover="auto" class="anchored-popover ratio-popover">
-    <div class="popover-head">
-      <span class="popover-title">构图比例</span>
+  <div id="spec-bundle-popover" popover="auto" class="anchored-popover bundle-popover">
+    <div class="bundle-section">
+      <div class="bundle-label">构图比例</div>
+      <div class="ratio-grid" id="ratio-list"></div>
     </div>
-    <div class="ratio-grid" id="ratio-list"></div>
+    <div class="bundle-section">
+      <div class="bundle-label">生成质量</div>
+      <div class="mini-seg mini-seg-2" id="chat-speed-seg" role="group" aria-label="生成质量">
+        <button type="button" class="mini-seg-btn" data-speed="turbo">快速模式</button>
+        <button type="button" class="mini-seg-btn active" data-speed="base">标准精绘</button>
+      </div>
+    </div>
+    <div class="bundle-section">
+      <div class="bundle-label" id="count-popover-title">生成张数</div>
+      <div class="count-grid" id="count-list">
+        <button type="button" class="popover-option active" data-gen-count="1">1 张</button>
+        <button type="button" class="popover-option" data-gen-count="2">2 张</button>
+        <button type="button" class="popover-option" data-gen-count="4">4 张</button>
+      </div>
+    </div>
   </div>
 
-  <div id="count-popover" popover="auto" class="anchored-popover count-popover">
+  <div id="mode-popover" popover="auto" class="anchored-popover compact-popover">
     <div class="popover-head">
-      <span class="popover-title" id="count-popover-title">生成张数</span>
+      <span class="popover-title">生成模式</span>
     </div>
-    <div class="count-grid" id="count-list">
-      <button type="button" class="popover-option active" data-gen-count="1">1 张</button>
-      <button type="button" class="popover-option" data-gen-count="2">2 张</button>
-      <button type="button" class="popover-option" data-gen-count="4">4 张</button>
+    <div class="popover-list" id="mode-list">
+      <button type="button" class="popover-option popover-option-icon active" data-gen-mode="single">
+        <i class="ph ph-image" aria-hidden="true"></i>
+        <span>单图</span>
+      </button>
+      <button type="button" class="popover-option popover-option-icon" data-gen-mode="batch">
+        <i class="ph ph-stack" aria-hidden="true"></i>
+        <span>套图</span>
+      </button>
+      <button type="button" class="popover-option popover-option-icon" data-gen-mode="group">
+        <i class="ph ph-users-three" aria-hidden="true"></i>
+        <span>同框</span>
+      </button>
     </div>
   </div>
 

@@ -367,11 +367,55 @@ class TestWebE2E(unittest.TestCase):
                 self.assertEqual(page.locator("#version-rail-count").inner_text().strip(), "版本 0")
 
                 page.locator("#count-trigger").click()
+                page.wait_for_function("() => document.querySelector('#spec-bundle-popover')?.matches(':popover-open') === true", timeout=5000)
+                page.locator("#ratio-list [data-ratio='16:9']").click()
+                page.locator("#chat-speed-seg [data-speed='turbo']").click()
+                page.locator("#count-list [data-gen-count='2']").click()
+                self.assertIn("16:9", page.locator("#chat-spec-bundle-label").inner_text())
+                self.assertIn("快速模式", page.locator("#chat-spec-bundle-label").inner_text())
+                self.assertIn("2 张", page.locator("#chat-spec-bundle-label").inner_text())
+                self.assertTrue(page.locator("#wb-speed-seg [data-speed='turbo']").evaluate("el => el.classList.contains('active')"))
+
+                # Zero nested buttons anywhere on page
+                self.assertEqual(page.evaluate("() => document.querySelectorAll('button button').length"), 0)
+
+                # Composer deck collapse & summary expand
+                page.locator("#composer-deck-toggle-btn").click()
+                self.assertTrue(page.locator("#composer-deck-grid").is_hidden())
+                self.assertFalse(page.locator("#composer-deck-summary").is_hidden())
+                page.locator("#composer-deck-summary").click()
+                self.assertFalse(page.locator("#composer-deck-grid").is_hidden())
+
+                # Action preset clear button & mode popover multi-character card strip
+                page.locator("#action-picker-trigger").click()
+                page.wait_for_function("() => document.querySelector('#action-popover')?.matches(':popover-open') === true", timeout=5000)
+                page.locator("#action-preset-list [data-action-id='hold_hot_drink']").click()
+                self.assertFalse(page.locator("#clear-action-preset-btn").is_hidden())
+                page.locator("#clear-action-preset-btn").click()
+                self.assertEqual(page.locator("#chip-action-label").inner_text().strip(), "动作")
+
+                page.locator("#mode-trigger").click()
+                page.wait_for_function("() => document.querySelector('#mode-popover')?.matches(':popover-open') === true", timeout=5000)
+                page.locator("#mode-list [data-gen-mode='group']").click()
+                self.assertGreaterEqual(page.locator("#composer-char-strip .char-ref-card").count(), 2)
+                page.locator("#composer-char-strip .char-ref-remove").first.click()
+                self.assertEqual(page.locator("#composer-char-strip .char-ref-card").count(), 1)
+                self.assertEqual(page.locator("#chat-mode-label").inner_text().strip(), "单图")
+
+                # Reset ratio/count/scene for single-image generation check
+                page.locator("#count-trigger").click()
+                page.locator("#ratio-list [data-ratio='3:4']").click()
                 page.locator("#count-list [data-gen-count='1']").click()
                 page.locator("#channel-trigger").click()
                 page.locator("#channel-list [data-channel='cloud_ref']").click()
                 page.locator("#style-picker-trigger").click()
                 page.locator("#popover-world-list [data-world-id='azure_horizon']").click()
+                page.locator("#scene-preset-trigger").click()
+                page.wait_for_function("() => document.querySelector('#scene-preset-popover')?.matches(':popover-open') === true", timeout=5000)
+                page.locator("#scene-preset-list [data-preset-id='azure_lake']").click()
+                self.assertFalse(page.locator("#clear-scene-preset-btn").is_hidden())
+                page.locator("#clear-scene-preset-btn").click()
+                self.assertEqual(page.locator("#chip-scene-preset-label").inner_text().strip(), "场景")
                 page.locator("#scene-input").fill("深夜在路灯下喝热豆浆")
                 page.locator("#generate-submit-btn").click()
                 page.wait_for_function(

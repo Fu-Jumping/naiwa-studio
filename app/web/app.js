@@ -184,6 +184,10 @@
     ratio: "3:4",
     channel: "local_qwen",
     speed: "turbo",
+    composerDeckCollapsed: (() => {
+      try { return localStorage.getItem("nawa-v2-composer-deck-collapsed") === "true"; } catch (_) { return false; }
+    })(),
+    composerInputExpanded: false,
     submitKey: "enter",
     autoYieldBg: true,
     autoYieldLight: true,
@@ -1107,28 +1111,59 @@
     });
 
     const supportsAnchor = CSS.supports("position-area", "block-start");
-    $$("[popovertarget]:not([popovertargetaction='hide'])").forEach((trigger) => {
-      const pop = document.getElementById(trigger.getAttribute("popovertarget"));
+    const activePopoverTriggers = new Map();
+    let dynAnchorUid = 1;
+
+    const positionPopoverFallback = (pop, trigger) => {
+      if (!pop || !trigger) return;
+      const r = trigger.getBoundingClientRect();
+      const pw = pop.offsetWidth || Math.min(350, window.innerWidth - 24);
+      const ph = pop.offsetHeight || 240;
+      const left = Math.max(12, Math.min(r.left, window.innerWidth - pw - 12));
+      const preferAbove = !pop.classList.contains("wb-popover");
+      let top = preferAbove ? r.top - ph - 8 : r.bottom + 8;
+      if (top < 52) top = Math.min(window.innerHeight - ph - 12, r.bottom + 8);
+      if (top + ph > window.innerHeight - 12) top = Math.max(52, r.top - ph - 8);
+      pop.style.position = "fixed";
+      pop.style.left = `${Math.round(left)}px`;
+      pop.style.top = `${Math.round(top)}px`;
+    };
+
+    document.addEventListener("click", (e) => {
+      const trigger = e.target.closest?.("[popovertarget]:not([popovertargetaction='hide'])");
+      if (!trigger) return;
+      const popId = trigger.getAttribute("popovertarget");
+      const pop = popId ? document.getElementById(popId) : null;
       if (!pop || !pop.classList.contains("anchored-popover")) return;
-      if (supportsAnchor && trigger.id) {
+      if (!trigger.id) trigger.id = `pop-dyn-trig-${dynAnchorUid++}`;
+      activePopoverTriggers.set(pop.id, trigger);
+      if (supportsAnchor) {
         const anchorName = `--anchor-${trigger.id}`;
         trigger.style.anchorName = anchorName;
         pop.style.positionAnchor = anchorName;
-      } else {
-        pop.addEventListener("toggle", (e) => {
-          if (e.newState !== "open") return;
-          const r = trigger.getBoundingClientRect();
-          const pw = pop.offsetWidth || Math.min(350, window.innerWidth - 24);
-          const ph = pop.offsetHeight || 240;
-          const left = Math.max(12, Math.min(r.left, window.innerWidth - pw - 12));
-          const preferAbove = !pop.classList.contains("wb-popover");
-          let top = preferAbove ? r.top - ph - 8 : r.bottom + 8;
-          if (top < 52) top = Math.min(window.innerHeight - ph - 12, r.bottom + 8);
-          if (top + ph > window.innerHeight - 12) top = Math.max(52, r.top - ph - 8);
-          pop.style.position = "fixed";
-          pop.style.left = `${Math.round(left)}px`;
-          pop.style.top = `${Math.round(top)}px`;
-        });
+      }
+    }, true);
+
+    $$("[popover].anchored-popover").forEach((pop) => {
+      pop.addEventListener("toggle", (e) => {
+        const isOpen = e.newState === "open";
+        $$(`[popovertarget="${pop.id}"]`).forEach((t) => t.setAttribute("aria-expanded", "false"));
+        const activeTrigger = activePopoverTriggers.get(pop.id) || $(`[popovertarget="${pop.id}"]`);
+        if (isOpen && activeTrigger) {
+          activeTrigger.setAttribute("aria-expanded", "true");
+          if (!supportsAnchor) positionPopoverFallback(pop, activeTrigger);
+        }
+      });
+    });
+
+    // Pre-assign initial anchor names for static triggers
+    $$("[popovertarget]:not([popovertargetaction='hide'])").forEach((trigger) => {
+      const pop = document.getElementById(trigger.getAttribute("popovertarget"));
+      if (!pop || !pop.classList.contains("anchored-popover")) return;
+      if (supportsAnchor && trigger.id && !pop.style.positionAnchor) {
+        const anchorName = `--anchor-${trigger.id}`;
+        trigger.style.anchorName = anchorName;
+        pop.style.positionAnchor = anchorName;
       }
     });
   }
@@ -1535,6 +1570,112 @@
     }
   }
 
+  function setComposerSlotState(slotId, active, text, clearBtnId) {
+    const slot = document.getElementById(slotId);
+    if (!slot) return;
+    slot.classList.toggle("active", Boolean(active));
+    const mainBtn = slot.querySelector(".slot-main-btn");
+    const textEl = slot.querySelector(".slot-text");
+    const plusEl = slot.querySelector(".slot-plus");
+    const clearBtn = clearBtnId ? document.getElementById(clearBtnId) : slot.querySelector(".slot-clear-btn");
+    if (textEl) textEl.textContent = text;
+    if (mainBtn && !mainBtn.dataset.keepTitle) mainBtn.title = text;
+    if (plusEl) plusEl.hidden = Boolean(active);
+    if (clearBtn) clearBtn.hidden = !active;
+  }
+
+  function syncComposerDeckState() {
+    const grid = $("#composer-deck-grid");
+    const summary = $("#composer-deck-summary");
+    const summaryText = $("#composer-deck-summary-text");
+    const toggleBtn = $("#composer-deck-toggle-btn");
+    const collapsed = Boolean(state.composerDeckCollapsed);
+    if (grid) grid.hidden = collapsed;
+    if (summary) summary.hidden = !collapsed;
+    if (toggleBtn) {
+      toggleBtn.setAttribute("aria-expanded", String(!collapsed));
+      toggleBtn.setAttribute("aria-label", collapsed ? "展开预设栏" : "收起预设栏");
+      const ic = toggleBtn.querySelector("i");
+      if (ic) ic.className = collapsed ? "ph ph-caret-down" : "ph ph-caret-up";
+    }
+    if (summaryText) {
+      const parts = [];
+      if (state.styleMode === "world") {
+        parts.push(getWorld(state.worldId)?.name || "风格库");
+      } else if (state.styleMode === "custom") {
+        parts.push(state.customStyleText ? state.customStyleText.slice(0, 10) : "自定义风格");
+      } else {
+        parts.push(state.styleRefName ? state.styleRefName.slice(0, 10) : "风格参考图");
+      }
+      const action = actionPresets.find((a) => a.id === state.actionPresetId);
+      if (action && action.id !== "none") parts.push(action.label);
+      const scoped = getStyleScopedScenes();
+      const preset = scoped.find((p) => p.id === state.scenePresetId);
+      if (preset && preset.id !== "free") parts.push(preset.label);
+      if (isAutoPostCaptionActive()) {
+        const meta = getCaptionStyleMeta(state.autoPostCaption.style);
+        parts.push(`配字:${meta.label}`);
+      }
+      summaryText.textContent = parts.join(" · ");
+    }
+  }
+
+  function renderComposerCharStrip(chars) {
+    const strip = $("#composer-char-strip");
+    if (!strip) return;
+    strip.textContent = "";
+    chars.forEach((ch) => {
+      const card = document.createElement("div");
+      card.className = "char-ref-card";
+
+      const trig = document.createElement("button");
+      trig.type = "button";
+      trig.className = "char-ref-trigger";
+      trig.setAttribute("popovertarget", "char-popover");
+      trig.setAttribute("aria-label", `切换角色：${ch.name}`);
+      trig.title = ch.name;
+      const img = document.createElement("img");
+      img.src = safeAssetUrl(ch.thumb_path);
+      img.alt = ch.name;
+      img.width = 42;
+      img.height = 42;
+      trig.appendChild(img);
+      card.appendChild(trig);
+
+      if (chars.length > 1) {
+        const rm = document.createElement("button");
+        rm.type = "button";
+        rm.className = "char-ref-remove";
+        rm.setAttribute("aria-label", `移出 ${ch.name}`);
+        rm.title = `移出 ${ch.name}`;
+        rm.innerHTML = '<i class="ph ph-x" aria-hidden="true"></i>';
+        rm.addEventListener("click", (e) => {
+          e.stopPropagation();
+          if (state.selectedCharIds.length <= 1) return;
+          state.selectedCharIds = state.selectedCharIds.filter((id) => id !== ch.id);
+          if (state.selectedCharIds.length === 1 && state.genMode !== "single") {
+            state.genMode = "single";
+            showToast("仅剩 1 位角色，已自动切回单图模式");
+          }
+          renderCharacterSelectors();
+          syncStudioUI();
+        });
+        card.appendChild(rm);
+      }
+      strip.appendChild(card);
+    });
+
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.id = "char-picker-trigger";
+    addBtn.className = "char-add-btn";
+    addBtn.setAttribute("popovertarget", "char-popover");
+    addBtn.setAttribute("aria-label", state.genMode === "single" ? "选择参考角色" : "添加参考角色");
+    addBtn.title = state.genMode === "single" ? "选择参考角色" : "添加参考角色";
+    addBtn.innerHTML = '<i class="ph ph-plus" aria-hidden="true"></i>';
+    strip.appendChild(addBtn);
+  }
+
   function syncStyleModeControls() {
     const world = getWorld(state.worldId);
     const styleThumb = $("#chip-style-thumb");
@@ -1586,6 +1727,7 @@
 
     syncStyleRefPreviews();
     renderScenePresetsForCurrentStyle();
+    syncComposerDeckState();
   }
 
   // =========================================================================
@@ -1713,27 +1855,11 @@
       }
     }
 
-    // Character attachment chip thumbnails
-    const stack = $("#chip-char-thumbs");
-    stack.textContent = "";
-    chars.slice(0, 3).forEach((ch) => {
-      const img = document.createElement("img");
-      img.className = "chip-thumb";
-      img.src = ch.thumb_path;
-      img.alt = "";
-      img.width = 20;
-      img.height = 20;
-      stack.appendChild(img);
-    });
+    // Composer character reference square card strip
+    renderComposerCharStrip(chars);
 
     const isBatchTarget = isBatchOutputActive();
     const isGroupTarget = isGroupOutputActive();
-    if (state.genMode === "single" || chars.length === 1) {
-      $("#chip-char-label").textContent = chars[0]?.name || "大奶蛙";
-    } else {
-      $("#chip-char-label").textContent =
-        chars.length === 2 ? `${chars[0].name} + ${chars[1].name}` : `${chars[0].name} 等 ${chars.length} 位`;
-    }
 
     const totalOut = isBatchTarget ? chars.length * state.genCount : state.genCount;
     let genText = "生成";
@@ -1743,11 +1869,23 @@
     $("#chat-gen-label").textContent = genText;
     $("#wb-gen-label").textContent = genText;
 
-    $("#chat-count-label").textContent = isBatchTarget ? `每人 ${state.genCount} 张` : `${state.genCount} 张`;
+    const countLabel = isBatchTarget ? `每人 ${state.genCount} 张` : `${state.genCount} 张`;
+    const speedLabel = state.speed === "turbo" ? "快速模式" : "标准精绘";
+    if ($("#chat-spec-bundle-label")) {
+      $("#chat-spec-bundle-label").textContent = `${state.ratio} · ${speedLabel} · ${countLabel}`;
+    }
     $("#wb-count-title").textContent = isBatchTarget ? "每角色张数" : "生成张数";
     $("#count-popover-title").textContent = isBatchTarget ? "每个角色生成张数" : "单次生成张数";
     $$("[data-gen-count]").forEach((b) => b.classList.toggle("active", Number(b.dataset.genCount) === state.genCount));
 
+    const modeMetaMap = {
+      single: { label: "单图", icon: "ph-image" },
+      batch: { label: "套图", icon: "ph-stack" },
+      group: { label: "同框", icon: "ph-users-three" },
+    };
+    const modeInfo = modeMetaMap[state.genMode] || modeMetaMap.single;
+    if ($("#chat-mode-label")) $("#chat-mode-label").textContent = modeInfo.label;
+    if ($("#chat-mode-icon")) $("#chat-mode-icon").className = `ph ${modeInfo.icon}`;
     $$("[data-gen-mode]").forEach((b) => b.classList.toggle("active", b.dataset.genMode === state.genMode));
     $("#wb-char-title").textContent = state.genMode === "single" ? "参考角色" : `参考角色（已选 ${chars.length} 位）`;
     $("#char-popover-title").textContent = state.genMode === "single" ? "选择角色" : `选择角色（已选 ${chars.length} 位）`;
@@ -1759,12 +1897,11 @@
     if (preset) {
       if (state.scenePresetId !== preset.id) state.scenePresetId = preset.id;
       const isCustomScene = preset.id === "free";
-      $("#chip-scene-preset-label").textContent = isCustomScene ? "场景预设" : preset.label;
+      setComposerSlotState("composer-slot-scene", !isCustomScene, isCustomScene ? "场景" : preset.label, "clear-scene-preset-btn");
       $("#wb-scene-preset-label").textContent = preset.label;
       const iconCls = `ph ${preset.icon || "ph-pencil-simple"}`;
       $("#chip-scene-icon").className = iconCls;
       $("#wb-preset-icon").className = iconCls;
-      $("#scene-preset-trigger").classList.toggle("active", !isCustomScene);
       $("#wb-scene-preset-trigger").classList.toggle("has-active", !isCustomScene);
       $$("[data-preset-id]").forEach((o) => o.classList.toggle("active", o.dataset.presetId === preset.id));
     }
@@ -1772,19 +1909,17 @@
     const action = actionPresets.find((a) => a.id === state.actionPresetId) || actionPresets[0];
     if (action) {
       const hasAction = action.id !== "none";
-      $("#chip-action-label").textContent = hasAction ? action.label : "动作预设";
+      setComposerSlotState("composer-slot-action", hasAction, hasAction ? action.label : "动作", "clear-action-preset-btn");
       $("#wb-action-label").textContent = action.label;
       const actCls = `ph ${action.icon || "ph-user"}`;
       $("#chip-action-icon").className = actCls;
       $("#wb-action-icon").className = actCls;
-      $("#action-picker-trigger").classList.toggle("active", hasAction);
       $("#wb-action-preset-trigger").classList.toggle("has-active", hasAction);
       $$("[data-action-id]").forEach((o) => o.classList.toggle("active", o.dataset.actionId === action.id));
     }
 
     $("#solid-bg-switch").checked = state.solidBgRequested;
     $("#wb-solid-bg-switch").checked = state.solidBgRequested;
-    $("#ratio-label").textContent = state.ratio;
     $("#wb-ratio-select").value = state.ratio;
     $$("#ratio-list .popover-option").forEach((o) => o.classList.toggle("active", o.dataset.ratio === state.ratio));
 
@@ -1795,6 +1930,7 @@
 
     syncChannelUI();
     syncAutoCaptionUI();
+    syncComposerDeckState();
     renderVersionRail();
     if (state.view === "works") renderWorksView();
   }
@@ -2095,12 +2231,11 @@
     const activePreset = scoped.find((p) => p.id === state.scenePresetId) || scoped[0];
     if (activePreset) {
       const isFree = activePreset.id === "free";
-      $("#chip-scene-preset-label").textContent = isFree ? "场景预设" : activePreset.label;
+      setComposerSlotState("composer-slot-scene", !isFree, isFree ? "场景" : activePreset.label, "clear-scene-preset-btn");
       $("#wb-scene-preset-label").textContent = activePreset.label;
       const iconCls = `ph ${activePreset.icon || "ph-pencil-simple"}`;
       $("#chip-scene-icon").className = iconCls;
       $("#wb-preset-icon").className = iconCls;
-      $("#scene-preset-trigger").classList.toggle("active", !isFree);
       $("#wb-scene-preset-trigger").classList.toggle("has-active", !isFree);
     }
 
@@ -2179,7 +2314,6 @@
       btn.addEventListener("click", () => {
         state.ratio = ar;
         syncStudioUI();
-        $("#ratio-popover").hidePopover?.();
       });
       ratioList.appendChild(btn);
     });
@@ -3116,10 +3250,8 @@
     const apc = state.autoPostCaption;
     const meta = getCaptionStyleMeta(apc.style);
     const active = isAutoPostCaptionActive();
-    const trigger = $("#auto-caption-trigger");
-    const label = $("#auto-caption-label");
-    if (trigger) trigger.classList.toggle("active", active);
-    if (label) label.textContent = active ? `配字：${meta.label}` : "自动配字";
+    setComposerSlotState("composer-slot-caption", active, active ? `配字：${meta.label}` : "自动配字", "clear-auto-cap-slot-btn");
+    syncComposerDeckState();
 
     $$("[data-auto-cap-style]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.autoCapStyle === apc.style);
@@ -4751,13 +4883,55 @@
       });
     });
 
-    $$("[data-gen-mode]").forEach((btn) => btn.addEventListener("click", () => setGenMode(btn.dataset.genMode)));
+    $$("[data-gen-mode]").forEach((btn) => btn.addEventListener("click", () => {
+      setGenMode(btn.dataset.genMode);
+      if (btn.closest("#mode-popover")) $("#mode-popover")?.hidePopover?.();
+    }));
     $$("[data-gen-count]").forEach((btn) => {
       btn.addEventListener("click", () => {
         state.genCount = Number(btn.dataset.genCount) || 1;
         syncStudioUI();
-        $("#count-popover").hidePopover?.();
+        $("#spec-bundle-popover")?.hidePopover?.();
       });
+    });
+
+    $("#clear-action-preset-btn")?.addEventListener("click", () => {
+      applyActionPreset("none");
+      showToast("已清除动作预设");
+    });
+    $("#clear-scene-preset-btn")?.addEventListener("click", () => {
+      state.scenePresetId = "free";
+      syncStudioUI();
+      showToast("已清除场景预设");
+    });
+    $("#clear-custom-style-btn")?.addEventListener("click", () => {
+      state.styleMode = "world";
+      syncStyleModeControls();
+      showToast("已切回风格库");
+    });
+
+    const toggleComposerDeck = () => {
+      state.composerDeckCollapsed = !state.composerDeckCollapsed;
+      try { localStorage.setItem("nawa-v2-composer-deck-collapsed", String(state.composerDeckCollapsed)); } catch (_) {}
+      syncComposerDeckState();
+    };
+    $("#composer-deck-toggle-btn")?.addEventListener("click", toggleComposerDeck);
+    $("#composer-deck-summary")?.addEventListener("click", () => {
+      state.composerDeckCollapsed = false;
+      try { localStorage.setItem("nawa-v2-composer-deck-collapsed", "false"); } catch (_) {}
+      syncComposerDeckState();
+    });
+    $("#composer-expand-btn")?.addEventListener("click", () => {
+      state.composerInputExpanded = !state.composerInputExpanded;
+      const ta = $("#scene-input");
+      const btn = $("#composer-expand-btn");
+      if (ta) ta.classList.toggle("is-expanded", state.composerInputExpanded);
+      if (btn) {
+        btn.setAttribute("aria-pressed", String(state.composerInputExpanded));
+        btn.setAttribute("aria-label", state.composerInputExpanded ? "恢复输入区域" : "展开输入区域");
+        const ic = btn.querySelector("i");
+        if (ic) ic.className = state.composerInputExpanded ? "ph ph-arrows-in-simple" : "ph ph-arrows-out-simple";
+      }
     });
 
     $$("#multi-view-seg .mini-seg-btn").forEach((btn) => {
@@ -4837,13 +5011,13 @@
       if (sourceId !== "scene-input") $("#scene-input").value = val;
       if (sourceId !== "wb-scene-input") $("#wb-scene-input").value = val;
       state.scenePresetId = "free";
-      $("#chip-scene-preset-label").textContent = "场景预设";
+      setComposerSlotState("composer-slot-scene", false, "场景", "clear-scene-preset-btn");
       $("#wb-scene-preset-label").textContent = "自由描述";
       $("#chip-scene-icon").className = "ph ph-pencil-simple";
       $("#wb-preset-icon").className = "ph ph-pencil-simple";
-      $("#scene-preset-trigger").classList.remove("active");
       $("#wb-scene-preset-trigger").classList.remove("has-active");
       $$("[data-preset-id]").forEach((o) => o.classList.toggle("active", o.dataset.presetId === "free"));
+      syncComposerDeckState();
     };
     $("#scene-input").addEventListener("input", (e) => syncSceneInput(e.target.value, "scene-input"));
     $("#wb-scene-input").addEventListener("input", (e) => syncSceneInput(e.target.value, "wb-scene-input"));
@@ -5025,6 +5199,10 @@
       syncAutoCaptionUI();
     };
     $("#clear-auto-cap-btn")?.addEventListener("click", clearAutoCap);
+    $("#clear-auto-cap-slot-btn")?.addEventListener("click", () => {
+      clearAutoCap();
+      showToast("已关闭自动配字");
+    });
     $("#wb-auto-cap-clear-btn")?.addEventListener("click", clearAutoCap);
 
     // Post-Caption Workshop Controls
