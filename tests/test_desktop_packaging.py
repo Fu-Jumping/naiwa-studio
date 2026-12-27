@@ -478,6 +478,78 @@ class TestDesktopPackaging(unittest.TestCase):
                 out = build_desktop.create_portable_zip()
             self.assertEqual(out, fake_zip)
             self.assertTrue(fake_zip.is_file())
+            sha_file = Path(f"{fake_zip}.sha256")
+            self.assertTrue(sha_file.is_file())
+            sha_text = sha_file.read_text(encoding="utf-8")
+            self.assertRegex(sha_text, r"^[0-9a-f]{64}  portable\.zip\n$")
+        from app import APP_VERSION
+
+        self.assertEqual(build_desktop.PORTABLE_ZIP.name, f"NaiwaStudio-v{APP_VERSION}-Windows-Portable.zip")
+
+    def test_fetch_thirdparty_binaries_mocked_and_open_release_page_guard(self) -> None:
+        import hashlib
+        import io
+        import zipfile
+        import build_desktop
+        import desktop
+
+        def _make_zip_bytes(arcname: str, payload: bytes = b"MZfake") -> bytes:
+            buf = io.BytesIO()
+            with zipfile.ZipFile(buf, "w") as zf:
+                zf.writestr(arcname, payload)
+            return buf.getvalue()
+
+        qil_bytes = _make_zip_bytes("qil-pkg/qil.exe", b"MZqil")
+        sd_bytes = _make_zip_bytes("sd-pkg/sd-cli.exe", b"MZsd")
+
+        class _FakeResp:
+            def __init__(self, data: bytes) -> None:
+                self._data = data
+
+            def __enter__(self) -> _FakeResp:
+                return self
+
+            def __exit__(self, *args: object) -> None:
+                return None
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def iter_content(self, chunk_size: int = 65536):
+                yield self._data
+
+        def _fake_get(url: str, stream: bool = True, timeout: int = 60) -> _FakeResp:
+            return _FakeResp(qil_bytes if "qil" in url else sd_bytes)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "tp"
+            with (
+                mock.patch.object(build_desktop, "QIL_RELEASE_ZIP_BYTES", len(qil_bytes)),
+                mock.patch.object(build_desktop, "SDCPP_WIN_VULKAN_ZIP_BYTES", len(sd_bytes)),
+                mock.patch.object(build_desktop.requests, "get", side_effect=_fake_get),
+            ):
+                qil_exe, sd_exe = build_desktop.fetch_thirdparty_binaries(root)
+            self.assertTrue(qil_exe.is_file())
+            self.assertEqual(qil_exe.name.lower(), "qil.exe")
+            self.assertTrue(sd_exe.is_file())
+            self.assertEqual(sd_exe.name.lower(), "sd-cli.exe")
+
+            # Byte mismatch must raise ValueError
+            with (
+                mock.patch.object(build_desktop, "QIL_RELEASE_ZIP_BYTES", len(qil_bytes) + 1),
+                mock.patch.object(build_desktop.requests, "get", side_effect=_fake_get),
+                self.assertRaises(ValueError),
+            ):
+                build_desktop.fetch_thirdparty_binaries(Path(tmp) / "tp_bad")
+
+            # open_release_page only allows official release URLs
+            api = desktop.DesktopWindowAPI(Path(tmp))
+            with mock.patch("desktop.webbrowser.open", return_value=True) as m_open:
+                self.assertFalse(api.open_release_page("https://evil.example/x"))
+                m_open.assert_not_called()
+                self.assertTrue(api.open_release_page("https://github.com/Fu-Jumping/naiwa-studio/releases/tag/v0.1.1"))
+                m_open.assert_called_once()
+            self.assertEqual(len(hashlib.sha256(qil_bytes).hexdigest()), 64)
 
     def test_stage_runtime_assets_excludes_readme_only_media(self) -> None:
         import json

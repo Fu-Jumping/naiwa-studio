@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -12,9 +13,16 @@ import sys
 import zipfile
 from pathlib import Path
 
+import requests
 from PIL import Image, ImageDraw
 
+from app import APP_VERSION
 from app.setup_manager import (
+    ALLOWED_QIL_NAMES,
+    ALLOWED_SDCPP_NAMES,
+    SDCPP_WIN_VULKAN_ZIP_BYTES,
+    SDCPP_WIN_VULKAN_ZIP_URL,
+    _extract_sdcpp_zip_safe,
     find_qil_executable,
     find_sdcpp_executable,
     is_safe_qil_path,
@@ -29,7 +37,10 @@ ICON_SRC = REPO_ROOT / "assets" / "characters" / "xiaonaiwa" / "front.png"
 ICON_OUT = REPO_ROOT / "assets" / "naiwa_studio.ico"
 MANIFEST_PATH = REPO_ROOT / "app" / "naiwa_desktop.manifest"
 DIST_APP_DIR = REPO_ROOT / "dist" / "NaiwaStudio"
-PORTABLE_ZIP = REPO_ROOT / "dist" / "NaiwaStudio-Windows-Portable.zip"
+PORTABLE_ZIP = REPO_ROOT / "dist" / f"NaiwaStudio-v{APP_VERSION}-Windows-Portable.zip"
+THIRDPARTY_DIR = REPO_ROOT / "build" / "thirdparty"
+QIL_RELEASE_ZIP_URL = "https://github.com/Mats2208/qwen-image-local/releases/download/v0.1.0/qil-0.1.0-windows-x64.zip"
+QIL_RELEASE_ZIP_BYTES = 2_386_198
 _BUILD_ENV_KEYS = frozenset({"NAIWA_QIL_PATH", "NAIWA_SDCPP_PATH"})
 _REQUIRED_ICO_SIZES = frozenset({(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)})
 _SDCPP_DLL_PREFIXES = (
@@ -364,6 +375,72 @@ def build_exe(
     return exe_path
 
 
+def _download_verified_zip(url: str, dest: Path, expected_bytes: int, label: str) -> str:
+    """Download a pinned HTTPS release zip, verify byte size, and return lowercase SHA-256 hex."""
+    if not url.startswith("https://"):
+        raise ValueError(f"拒绝非 HTTPS 下载地址：{url}")
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = dest.with_suffix(dest.suffix + ".part")
+    h = hashlib.sha256()
+    written = 0
+    try:
+        with requests.get(url, stream=True, timeout=60) as resp:
+            resp.raise_for_status()
+            with tmp_path.open("wb") as fh:
+                for chunk in resp.iter_content(chunk_size=65536):
+                    if not chunk:
+                        continue
+                    fh.write(chunk)
+                    h.update(chunk)
+                    written += len(chunk)
+        if written != expected_bytes:
+            raise ValueError(f"{label} 下载字节数不一致：期望 {expected_bytes}，实际 {written}")
+        os.replace(tmp_path, dest)
+        digest = h.hexdigest().lower()
+        print(f"Downloaded {label} ({written} bytes, sha256={digest})", flush=True)
+        return digest
+    finally:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+
+
+def fetch_thirdparty_binaries(base_dir: Path | None = None) -> tuple[Path, Path]:
+    """Download pinned qil.exe and sd-cli.exe releases into `build/thirdparty/` and extract safely."""
+    root = (base_dir or THIRDPARTY_DIR).resolve()
+    qil_zip = root / "qil-0.1.0-windows-x64.zip"
+    sd_zip = root / "sd-master-0a45f1e-bin-win-vulkan-x64.zip"
+    qil_dir = root / "qil"
+    sd_dir = root / "sdcpp"
+
+    _download_verified_zip(QIL_RELEASE_ZIP_URL, qil_zip, QIL_RELEASE_ZIP_BYTES, "qil.exe")
+    qil_exe = _extract_sdcpp_zip_safe(
+        qil_zip,
+        qil_dir,
+        allowed_exe_names=ALLOWED_QIL_NAMES,
+        missing_label="qil.exe",
+    )
+
+    _download_verified_zip(SDCPP_WIN_VULKAN_ZIP_URL, sd_zip, SDCPP_WIN_VULKAN_ZIP_BYTES, "sd-cli.exe")
+    sd_exe = _extract_sdcpp_zip_safe(
+        sd_zip,
+        sd_dir,
+        allowed_exe_names=ALLOWED_SDCPP_NAMES,
+        missing_label="sd-cli.exe",
+    )
+    return qil_exe, sd_exe
+
+
+def _write_sha256_sidecar(file_path: Path) -> Path:
+    h = hashlib.sha256()
+    with file_path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1024 * 1024), b""):
+            h.update(chunk)
+    digest = h.hexdigest().lower()
+    sha_path = Path(f"{file_path}.sha256")
+    sha_path.write_text(f"{digest}  {file_path.name}\n", encoding="utf-8")
+    return sha_path
+
+
 def create_portable_zip() -> Path:
     PORTABLE_ZIP.parent.mkdir(parents=True, exist_ok=True)
     if PORTABLE_ZIP.exists():
@@ -373,6 +450,8 @@ def create_portable_zip() -> Path:
             if file_path.is_file():
                 arcname = Path("NaiwaStudio") / file_path.relative_to(DIST_APP_DIR)
                 zf.write(file_path, arcname.as_posix())
+    sha_path = _write_sha256_sidecar(PORTABLE_ZIP)
+    print(f"SHA-256 sidecar ready: {sha_path}", flush=True)
     return PORTABLE_ZIP
 
 
@@ -387,12 +466,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-bundle-qil", action="store_true", help="不随便携包附带 qil.exe")
     parser.add_argument("--sdcpp-path", type=str, default=None, help="可选：显式指定要随便携包附带的 sd-cli.exe 路径")
     parser.add_argument("--no-bundle-sdcpp", action="store_true", help="不随便携包附带 sd-cli.exe")
+    parser.add_argument("--fetch-thirdparty", action="store_true", help="从固定上游 Release 下载并校验 qil.exe 与 sd-cli.exe")
     args = parser.parse_args(argv)
 
+    qil_path = args.qil_path
+    sdcpp_path = args.sdcpp_path
+    if args.fetch_thirdparty:
+        fetched_qil, fetched_sdcpp = fetch_thirdparty_binaries()
+        if qil_path is None and not args.no_bundle_qil:
+            qil_path = str(fetched_qil)
+        if sdcpp_path is None and not args.no_bundle_sdcpp:
+            sdcpp_path = str(fetched_sdcpp)
+
     exe_path = build_exe(
-        bundle_qil_path=args.qil_path,
+        bundle_qil_path=qil_path,
         no_bundle_qil=args.no_bundle_qil,
-        bundle_sdcpp_path=args.sdcpp_path,
+        bundle_sdcpp_path=sdcpp_path,
         no_bundle_sdcpp=args.no_bundle_sdcpp,
     )
     zip_path = create_portable_zip()
