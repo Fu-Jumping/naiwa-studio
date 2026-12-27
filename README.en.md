@@ -80,6 +80,7 @@ No prompt witchcraft · Zero background lock-in · Armless Naidan never sprouts 
     - **Low-VRAM Compatible Runner (`sd-cli.exe`, powered by MIT-licensed `stable-diffusion.cpp`)**: Targets 4–6 GB or older-driver NVIDIA GPUs plus AMD and Intel Vulkan GPUs (≥ 16 GB system RAM recommended) with no Python, CUDA, or ComfyUI required. Shares the exact same `Qwen-Image-2.1` weights (`int8_convrot` + `w4a8` + `vae_bf16`, ~13.3 GB) with `qil.exe`.
     - *Note*: Pure-CPU laptops should use Cloud API. Turnkey one-click binary downloads and packaging currently target Windows; macOS/Linux users can run browser mode with a manually built `sd-cli` or Cloud API.
   - **Cloud API**: OpenAI-compatible `/images/edits` multi-reference APIs for thin-and-light laptops without compatible GPUs.
+- **Rotating Logs, Diagnostics Export & Update Check**: Writes redacted rotating logs locally, exports a privacy-scrubbed diagnostics ZIP from **Settings → Storage & Wizard**, and optionally checks GitHub Releases for newer versions with a dismissible bottom-right prompt (toggleable under **Settings → General**).
 
 ---
 
@@ -116,7 +117,7 @@ python desktop.py  # optional flags: --port <N>, --debug (opens WebView DevTools
 python build_desktop.py
 ```
 
-This embeds the Windows `PerMonitorV2` DPI manifest, automatically bundles MIT-licensed `qil.exe` (~5.2 MB) and `sd-cli.exe` (~33 MB Vulkan) into `dist/NaiwaStudio/` when found locally (with `LICENSE` and `THIRD_PARTY_LICENSES.txt` covering `qwen-image-local`, `stable-diffusion.cpp`, and `ggml`; pass `--no-bundle-qil`, `--no-bundle-sdcpp`, `--qil-path`, or `--sdcpp-path` to customize), and outputs `dist/NaiwaStudio/NaiwaStudio.exe` and `dist/NaiwaStudio-Windows-Portable.zip` (git-ignored). On a brand-new Windows PC, users simply unzip, launch `NaiwaStudio.exe`, and click **Settings → Generation Engine → One-Click Install**—8 GB+ NVIDIA GPUs (driver 580+) install the isolated `qil` runtime and weights, while 4–6 GB NVIDIA / AMD / Intel Vulkan GPUs download the shared ~13.3 GB weights directly for `sd-cli.exe` (resumable, with `hf-mirror` China mirror & Turbo 8-step options, no Python/CUDA/ComfyUI needed). In `.exe` mode, user creations and settings persist safely in `%LOCALAPPDATA%\NaiwaStudio\studio_data` across upgrades (or place an empty `portable.flag` next to `NaiwaStudio.exe` to keep `studio_data/` beside the executable).
+This embeds the Windows `PerMonitorV2` DPI manifest, automatically bundles MIT-licensed `qil.exe` (~5.2 MB) and `sd-cli.exe` (~33 MB Vulkan) into `dist/NaiwaStudio/` when found locally (with `LICENSE` and `THIRD_PARTY_LICENSES.txt` covering `qwen-image-local`, `stable-diffusion.cpp`, and `ggml`; pass `--no-bundle-qil`, `--no-bundle-sdcpp`, `--qil-path`, `--sdcpp-path`, or `--fetch-thirdparty` to customize or fetch pinned upstream binaries), and outputs `dist/NaiwaStudio/NaiwaStudio.exe`, `dist/NaiwaStudio-v<version>-Windows-Portable.zip`, and its `.sha256` checksum sidecar (git-ignored). On a brand-new Windows PC, users simply unzip, launch `NaiwaStudio.exe`, and click **Settings → Generation Engine → One-Click Install**—8 GB+ NVIDIA GPUs (driver 580+) install the isolated `qil` runtime and weights, while 4–6 GB NVIDIA / AMD / Intel Vulkan GPUs download the shared ~13.3 GB weights directly for `sd-cli.exe` (resumable, with `hf-mirror` China mirror & Turbo 8-step options, no Python/CUDA/ComfyUI needed). In `.exe` mode, user creations and settings persist safely in `%LOCALAPPDATA%\NaiwaStudio\studio_data` across upgrades (or place an empty `portable.flag` next to `NaiwaStudio.exe` to keep `studio_data/` beside the executable).
 
 ### Option 3: Minimal Browser Mode (Cross-Platform, 2 Dependencies Only)
 
@@ -173,10 +174,11 @@ nawa/
 ├── requirements-desktop.txt     # Desktop & packaging dependencies (pywebview, PyInstaller)
 ├── .env.example                 # Engine configuration template (no secrets)
 ├── presets/                     # V2 presets (variants / styles / scenes / actions / params)
-├── app/                         # Backend services, compiler, engines, captioner & zero-build web UI
+├── app/                         # Backend services (incl. logging_setup.py, update_check.py), compiler, engines, captioner & modular zero-build web UI (web/js/, web/css/)
 ├── assets/                      # Tracked character sheets, style boards, icon, showcase & screenshots
 ├── docs/                        # Architecture, preset spec & quickstart docs (Chinese)
-├── tests/                       # Automated tests (hygiene, compiler, backend, caption, desktop, E2E)
+├── tools/visual_regression/     # 24 fixed-seed prompt snapshot cases & real-image comparison runner
+├── tests/                       # Automated tests (hygiene, compiler, snapshot fixtures/, logging, update check, backend, caption, desktop, E2E)
 ├── .agents/skills/nawa-collab/  # Repository collaboration skill
 ├── CHANGELOG.md
 ├── CODE_OF_CONDUCT.md
@@ -194,6 +196,13 @@ Read [CONTRIBUTING.md](CONTRIBUTING.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md
 
 ```bash
 python -m unittest discover -s tests -v
+
+# Update prompt snapshot only after intentional compiler output changes
+# PowerShell: $env:NAIWA_UPDATE_SNAPSHOT="1"; python -m unittest tests.test_prompt_snapshot; Remove-Item Env:NAIWA_UPDATE_SNAPSHOT
+
+# Visual regression comparison runner (outputs to the git-ignored local directory by default)
+python tools/visual_regression/run.py --dry-run
+python tools/visual_regression/run.py --limit 1
 ```
 
 ---

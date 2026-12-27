@@ -30,7 +30,7 @@ python build_desktop.py
 打包完成后会产出：
 - `dist/NaiwaStudio/NaiwaStudio.exe`：直接双击即可运行独立窗口，免装 Python，内置分屏高清清单。
 - `dist/NaiwaStudio/qil/qil.exe` 与 `dist/NaiwaStudio/sdcpp/sd-cli.exe`：若打包机已安装对应程序，会自动附带 MIT 开源的经典启动器（约 5.2 MB）和低显存兼容引擎（约 33 MB），并同步写入 `LICENSE`（GNU AGPL-3.0）与 `THIRD_PARTY_LICENSES.txt`（如需精简包或显式指定程序位置，可使用 `--no-bundle-qil`、`--no-bundle-sdcpp`、`--qil-path`、`--sdcpp-path`）。空白电脑解压后，在界面内点击一键安装即可自动把运行环境和模型权重装到指定的非 C 盘目录，无需手动配置 Python、Git、CUDA 或 ComfyUI。
-- `dist/NaiwaStudio-Windows-Portable.zip`：绿色压缩包，发给他人解压即可使用。
+- `dist/NaiwaStudio-v<版本>-Windows-Portable.zip`（附 `.sha256` 校验码文件）：绿色压缩包，发给他人解压即可使用。
 - **首次打开提醒**：未购买代码数字签名的 `.exe` 在他人的 Windows 电脑上首次运行时，可能触发“Windows 已保护你的电脑”蓝色提醒，点击 **「更多信息 → 仍要运行」** 即可。
 - 打包版默认把作品与设置存放在 `%LOCALAPPDATA%\NaiwaStudio\studio_data`，以后替换新版 `.exe` 不会丢失作品；如需把作品存在程序同级文件夹（U 盘便携模式），在 `NaiwaStudio.exe` 旁边新建一个名为 `portable.flag` 的空文件即可。
 

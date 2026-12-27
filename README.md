@@ -81,6 +81,7 @@
   - **自创「奶xx」两步入库**：先基于现有体态蓝本生成专属纯白三视图预览，确认满意后再保存入角色库随时调用。
 - **后期配字与生图彻底分离（配字工作坊）**：内置 **10 套梗图模板**（无配字、红底白字、顶部描边、电影字幕、上下双梗字、漫画气泡、底部白条、电影黑边、拍立得留白、爆炸框），右侧采用**一屏三段式紧凑检查器**（5×2 样式网格、双句对称输入框、单行字体/对齐/单图标竖排开关工具栏、双列独立文字色/底框色下拉与**自研圆角自定义调色器**——含二维饱和度/明度画布、胶囊色相条、HEX 输入与可选屏幕吸管，字号/描边 0%–250%/透明度滑块与九宫格并排，底部白条/电影黑边/拍立得支持「外扩拼接 / 原比例覆盖」双画幅模式，选「无配字」自动隐藏无效控件）；支持**同块划词局部多字号、单独改色与加粗/换字体混排**（四属性独立叠加、支持 `Ctrl+B` 加粗，常规/粗体字体分级加载并对宋体/楷体自适应合成加粗，横排基线对齐、竖排中轴对齐、先描边后填色不压字，带色点片段回显标签与增删自动偏移对齐）、**浮层模板中文竖排**（从上到下、从右向左 + 竖排标点自动适配）、**选中样式即显示占位文字预览**（无需先打字，直接输入即可替换），支持 **「随机一句」** 与按需弹出的**分场景灵感库浮层**；拖动时以**真实文字精灵 60fps 实时跟手**且画面**无角标与常驻框线遮挡**（仅悬停、拖动或键盘聚焦时浮现细线）；统一通过 **「添加文字」** 管理最多 **5 条**独立文字（文字 1 / 文字 2…，可任意组合对话气泡、爆炸框与字幕），内置**实时零落盘预览**、**生图前自动配字**、**同组/多选批量配字**与**一键复制成图**，全程不进入生图提示词、杜绝 AI 写字乱码，且始终完整保留无字原图。
 - **作品库与完整本地管理**：所有生成记录与收藏持久化保存在本机隔离目录，支持按角色/类型/关键词筛选、收藏管理、批量收藏、批量删除与一键导出 ZIP 压缩包。
+- **运行日志、诊断导出与版本更新提醒**：内置滚动本地运行日志（自动脱敏密钥与请求凭证），可在「设置 → 存储与向导」一键导出脱敏诊断压缩包；启动后按需在右下角轻提示 GitHub 官方新版本（可在「设置 → 通用」关闭或忽略单版本）。
 - **双通道生图引擎自由切换**：
   - **本地模型（`Qwen-Image-2.1`）**：完全离线、零额外费用，内置两种本地运行引擎（可在「设置 → 生图引擎 → 本地引擎设置」切换，默认按硬件自动推荐）：
     - **经典引擎（`qil.exe`）**：推荐 8 GB 及以上 NVIDIA 独立显卡（驱动 580+），通过本地常驻引擎获得最快出图速度。
@@ -141,9 +142,9 @@ python build_desktop.py
 
 构建完成后会在 `dist/` 目录生成（已被 `.gitignore` 忽略）：
 - `dist/NaiwaStudio/NaiwaStudio.exe`：直接双击打开独立软件窗口，无需安装 Python，支持双屏高清与原生贴靠。
-- `dist/NaiwaStudio/qil/qil.exe` 与 `dist/NaiwaStudio/sdcpp/sd-cli.exe`：构建时若本机检测到这两个程序，会自动随便携包分别附带 MIT 开源的经典启动器（约 5.2 MB）和低显存兼容引擎（约 33 MB），并同步写入 `LICENSE`（GNU AGPL-3.0）与 `THIRD_PARTY_LICENSES.txt`（含 `qwen-image-local` 及 `stable-diffusion.cpp` / `ggml` 完整 MIT 授权声明）。如需精简包或显式指定路径，可使用 `--no-bundle-qil`、`--no-bundle-sdcpp`、`--qil-path`、`--sdcpp-path`。
+- `dist/NaiwaStudio/qil/qil.exe` 与 `dist/NaiwaStudio/sdcpp/sd-cli.exe`：构建时若本机检测到这两个程序，会自动随便携包分别附带 MIT 开源的经典启动器（约 5.2 MB）和低显存兼容引擎（约 33 MB），并同步写入 `LICENSE`（GNU AGPL-3.0）与 `THIRD_PARTY_LICENSES.txt`（含 `qwen-image-local` 及 `stable-diffusion.cpp` / `ggml` 完整 MIT 授权声明）。如需精简包、显式指定路径或自动下载固定版本第三方程序，可使用 `--no-bundle-qil`、`--no-bundle-sdcpp`、`--qil-path`、`--sdcpp-path`、`--fetch-thirdparty`。
 - **开箱即用**：8 GB+ NVIDIA 独显（驱动 580+）可在 **「配置向导」** 或 **「设置 → 生图引擎」** 中一键安装运行环境与权重；4–6 GB 旧 N 卡或 AMD / Intel 显卡可直接走低显存兼容引擎一键下载共用权重（约 13.3 GB，支持 `hf-mirror` 国内镜像、Turbo 8 步版、实时进度与断点续传，不占 C 盘，全程无需手动装 Python、Git、CUDA 或 ComfyUI）。
-- `dist/NaiwaStudio-Windows-Portable.zip`：可直接发给朋友解压即用的绿色便携包。
+- `dist/NaiwaStudio-v<版本>-Windows-Portable.zip`（附同名 `.sha256` 校验码文件）：可直接发给朋友解压即用的绿色便携包，下载后可核对校验码确认文件完整。
 - **作品持久化说明**：独立 `.exe` 默认将作品、收藏与设置保存在 `%LOCALAPPDATA%\NaiwaStudio\studio_data`（升级替换程序不丢图）；若希望以 U 盘绿色模式保存在程序旁边，在 `NaiwaStudio.exe` 同级新建一个空文件 `portable.flag` 即可。
 
 ### 方式三：极简浏览器网页模式（跨平台 / 仅需 2 个轻量依赖）
@@ -224,13 +225,16 @@ nawa/
 │   ├── prompt_compiler.py       # 五层自由编译器、防冲突四槽让位与空白画布路由
 │   ├── backends.py              # 本地千问（qil.exe 经典 + sd-cli.exe 低显存兼容）/ 云端多图 / 演示引擎
 │   ├── captioner.py             # 本地 Pillow 10 套模板、多条文字层与纯内存预览后期配字引擎
+│   ├── logging_setup.py         # 滚动本地日志、密钥脱敏过滤与线程异常记录
+│   ├── update_check.py          # GitHub 新版本检查（6 小时缓存、可关闭）
 │   ├── setup_manager.py         # 多品牌显卡与内存识别、qil/sd.cpp 体检、云端测通与断点续传安装器
 │   ├── storage.py               # 原子持久化存储、安全传图校验与 ZIP 打包
 │   ├── presets_loader.py        # 预设加载与索引器
-│   └── web/                     # 零编译原生 HTML/CSS/JS、圆角自定义控件与离线图标库
+│   └── web/                     # 零编译原生前端（index.html + js/ 11 模块 + css/ 9 模块 + 离线图标库）
 ├── assets/                      # 受版本控制的 8 角色三视图、18 风格板、应用图标、实拍样图与界面截图
 ├── docs/                        # 中文架构设计、预设规范与快速上手指南
-├── tests/                       # 自动化校验（仓规边界、编译器、后端安全、桌面打包、浏览器全流程）
+├── tools/visual_regression/     # 24 例固定种子提示词快照用例与真实出图对照脚本（不随 CI 运行）
+├── tests/                       # 自动化校验（仓规边界、编译器、快照 fixtures/、日志诊断、更新检查、桌面打包、浏览器全流程）
 ├── .agents/skills/nawa-collab/  # 项目协作规范 Skill
 ├── CHANGELOG.md
 ├── CODE_OF_CONDUCT.md
@@ -250,6 +254,13 @@ nawa/
 
 ```bash
 python -m unittest discover -s tests -v
+
+# 仅在有意修改提示词编译输出后，更新提示词快照基准
+# PowerShell: $env:NAIWA_UPDATE_SNAPSHOT="1"; python -m unittest tests.test_prompt_snapshot; Remove-Item Env:NAIWA_UPDATE_SNAPSHOT
+
+# 出图对照组（默认输出到本机忽略目录，生成前后对比网页）
+python tools/visual_regression/run.py --dry-run
+python tools/visual_regression/run.py --limit 1
 ```
 
 ---

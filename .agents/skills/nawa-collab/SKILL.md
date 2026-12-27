@@ -14,16 +14,17 @@ description: Nawa（Naiwa Studio 奶蛙抽象梗图生成开源项目）项目�
 ```text
 nawa/
 ├── presets/            # V2 预设配置（schema_version: 2.0；variants / styles / scenes / actions / params）
-├── app/                # 后端服务、五层编译器、多通道引擎、后期配字（captioner.py）、持久化与零构建前端（web/）
+├── app/                # 后端服务（含滚动日志、更新检查）、五层编译器、多通道引擎、后期配字与拆分式零构建前端（web/js/, web/css/）
 ├── desktop.py          # 原生无边框桌面窗口入口（pywebview）
-├── build_desktop.py    # Windows 独立 .exe 与绿色便携压缩包打包脚本
+├── build_desktop.py    # Windows 独立 .exe 与带版本号绿色便携压缩包（附 .sha256）打包脚本
 ├── start.py            # 一键启动入口（含 .env 加载）
 ├── 启动NaiwaStudio.bat # Windows 双击启动脚本
 ├── requirements.txt    # 核心运行依赖（Pillow, requests）
 ├── requirements-desktop.txt # 桌面窗口与打包依赖（pywebview, PyInstaller）
 ├── docs/               # 中文优先的技术架构、预设规格与新手上手指南
+├── tools/              # 辅助开发工具（如出图对照组 visual_regression/）
 ├── assets/             # 受 Git 跟踪的 8 角色三视图、18 原创风格板、实拍样图、徽章与界面截图
-├── tests/              # 自动化校验套件（仓规、编译器、配字工作坊、后端安全、桌面打包、浏览器全流程）
+├── tests/              # 自动化校验套件（仓规、编译器、提示词快照 fixtures/、日志诊断、更新检查、配字工作坊、后端安全、桌面打包、浏览器全流程）
 ├── CHANGELOG.md        # 版本更新日志
 ├── THIRD_PARTY_LICENSES.txt # 第三方组件授权声明
 ├── .agents/skills/     # 本协作 Skill 所在位置
@@ -92,6 +93,19 @@ nawa/
 
 ```bash
 python -m unittest discover -s tests -v
+```
+
+修改提示词编译规则后如需有意更新快照基准，请先审阅差异再运行（PowerShell）：
+
+```powershell
+$env:NAIWA_UPDATE_SNAPSHOT="1"; python -m unittest tests.test_prompt_snapshot; Remove-Item Env:NAIWA_UPDATE_SNAPSHOT
+```
+
+需要真实出图前后对比时运行：
+
+```bash
+python tools/visual_regression/run.py --dry-run
+python tools/visual_regression/run.py --limit 1
 ```
 
 单独校验仓规边界、防泄露哈希守卫与忽略规则时可运行：

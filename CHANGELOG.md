@@ -2,6 +2,18 @@
 
 本文件记录 **Naiwa Studio（奶蛙抽象梗图创作工作台）** 的主要版本变更，供正式开源发布前审阅与用户查阅。
 
+## [Unreleased]
+
+### 新增
+- **滚动运行日志与脱敏诊断导出**：新增 `app/logging_setup.py`（自动按 1 MB × 3 滚动保存本地日志、脱敏已登记密钥/`sk-`/`Bearer` 凭证与用户主目录、记录未捕获线程异常）；在「设置 → 存储与向导」新增「导出诊断包」按钮与 `POST /api/diagnostics/export` 接口。
+- **提示词快照与真实出图对照组**：新增 24 例固定种子用例（`tools/visual_regression/cases.json`）、提示词快照校验（`tests/test_prompt_snapshot.py` + `tests/fixtures/prompt_snapshot.json`）及出图前后对照网页生成脚本（`tools/visual_regression/run.py`）。
+- **新版本轻提示**：新增 `app/update_check.py` 与 `GET /api/update-check`（6 小时内存缓存、支持 `NAIWA_DISABLE_UPDATE_CHECK=1` 禁用），在「设置 → 通用」提供开关，桌面端通过 `open_release_page` 仅允许打开官方发布页链接。
+- **自动草稿发布流程与校验码**：新增 `.github/workflows/release.yml`（打 `v*` 标签或手动触发时自动打包并创建草稿 Release）；`build_desktop.py` 支持 `--fetch-thirdparty` 拉取固定版本第三方引擎，产物统一带版本号并生成 `.sha256` 校验码文件。
+
+### 改进
+- **后端可维护性重构**：将 `NaiwaRequestHandler.do_POST` 拆分为路由表与独立处理器方法；将 `app/prompt_compiler.py` 的 `_compile_single_slice` 按职责拆分为 `_SliceContext` 与辅助函数（提示词快照零差异）。
+- **零构建前端模块化拆分**：将 `app/web/app.js` 机械拆分为 `app/web/js/00-core.js` 至 `10-bootstrap.js`（共 11 个按序加载模块），将 `app/web/styles.css` 拆分为 `app/web/css/00-tokens-base.css` 至 `08-caption-workshop.css`（共 9 个按序加载样式文件），并同步更新 CI 静态检查与仓规校验。
+
 ## [0.1.1] - 2026-12-26
 
 ### 新增
