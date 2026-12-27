@@ -256,7 +256,6 @@
         btn.addEventListener("click", async () => {
           const prevCtx = state.lastConflictContext;
           const overridePayload = { ...ctx.payload, replaceActive: true };
-          if (c.override_key === "force_solid_bg") overridePayload.forceSolidBg = true;
           if (c.override_key === "force_preset_lighting") overridePayload.forcePresetLighting = true;
           if (c.override_key === "use_base_quality") overridePayload.quality = "base";
           state.lastConflictContext = null;

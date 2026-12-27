@@ -13,7 +13,7 @@ description: Nawa（Naiwa Studio 奶蛙抽象梗图生成开源项目）项目�
 
 ```text
 nawa/
-├── presets/            # V2 预设配置（schema_version: 2.0；variants / styles / scenes / actions / params）
+├── presets/            # V2 预设配置（schema_version: 2.0；variants / styles / scenes / actions / outfits / params）
 ├── app/                # 后端服务（含滚动日志、更新检查）、五层编译器、多通道引擎、后期配字与拆分式零构建前端（web/js/, web/css/）
 ├── desktop.py          # 原生无边框桌面窗口入口（pywebview）
 ├── build_desktop.py    # Windows 独立 .exe 与带版本号绿色便携压缩包（附 .sha256）打包脚本
@@ -55,11 +55,12 @@ nawa/
 2. **风格预设（`presets/styles.json`）**：
    - 保留 18 套原创风格与 4 大分类（`photo` / `painting` / `print` / `craft`）。
    - 每套风格须包含无主体无文字的原创参考板 `board_path`（位于 `assets/styles/`）与非空四槽位 `slots`（`lighting` / `palette` / `texture` / `composition`）。
-3. **场景预设（`presets/scenes.json`）与动作预设（`presets/actions.json`）**：
+3. **场景预设（`presets/scenes.json`）、动作预设（`presets/actions.json`）与装扮/道具预设（`presets/outfits.json`）**：
    - `scenes.json` 首项固定为 `id: "free"`；其余场景严格归属某个 `style_id`（跟着选定风格走，每套风格至少 2 个独有纯环境场景，不得硬绑定角色 `char_id`）；仅当与同风格参考板 3:4 构图天然契合时标记 `native_embed: true`。
-   - `actions.json` 首项固定为 `id: "none"`；其余动作预设与风格/场景完全独立，只控制角色动作、穿搭或手持物品，不得包含 `style_id` 或 `char_id`。
+   - `actions.json` 首项固定为 `id: "none"`；其余 11 项（共 12 项）只控制纯角色动作与神态（含 `hand_use` 字段，以及需双手/单手动作的 `armless_text` / `quadruped_text` 适配文本），不得包含 `style_id` 或 `char_id`。
+   - `outfits.json` 首项固定为 `id: "none"`；其余 16 项（共 17 项，含 7 项穿戴 `wear` 与 9 项道具 `prop`）只控制角色装扮与手持道具（含 `needs_hands` 与体态适配文本），在「场景画作」与「纯白表情包」两种创作类型下均可独立叠加。
 4. **参数预设（`presets/params.json`）**：
-   - 保留 8 档 32 对齐纯数字比例（其中 `1:1`、`9:16`、`16:9`、`21:9` 为 64 对齐：`1:1`、`3:4`、`4:3`、`2:3`、`3:2`、`9:16`、`16:9`、`21:9`）、`generation_counts: [1, 2, 4]`、`quality_presets`、`caption_styles`（共 10 项：`none` + 5 种 `overlay` 浮层 + 4 种 `frame` 画幅模板）与 `channels`，确保 `defaults` 中所有 ID 真实有效。
+   - 保留 `creation_types`（`scene` 场景画作 / `sticker` 纯白表情包，严格区分纯白底表情包与完整风格场景创作）、8 档 32 对齐纯数字比例（其中 `1:1`、`9:16`、`16:9`、`21:9` 为 64 对齐：`1:1`、`3:4`、`4:3`、`2:3`、`3:2`、`9:16`、`16:9`、`21:9`）、`generation_counts: [1, 2, 4]`、`quality_presets`、`caption_styles`（共 10 项：`none` + 5 种 `overlay` 浮层 + 4 种 `frame` 画幅模板）与 `channels`，确保 `defaults` 中所有 ID 真实有效。
 
 ---
 

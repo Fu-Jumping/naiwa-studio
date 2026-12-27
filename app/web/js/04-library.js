@@ -63,10 +63,18 @@
     state.customStyleText = sess.customStyleText || "";
     state.styleRefUrl = sess.styleRefUrl || "";
     state.styleRefName = sess.styleRefUrl ? (sess.styleRefUrl.includes("azure_horizon") ? "晴空微风纯氛围板" : "已上传风格参考图") : "";
-    state.ratio = sess.ratio || "3:4";
-    state.solidBgRequested = Boolean(sess.solidBg);
-    state.scenePresetId = sess.scenePresetId || "free";
+    state.creationType = sess.creationType === "sticker" ? "sticker" : "scene";
+    state.ratio = sess.ratio || (state.creationType === "sticker" ? "1:1" : "3:4");
+    if (state.creationType === "sticker") {
+      state.stickerRatio = state.ratio;
+      state.stickerDraftText = sess.scene || "";
+    } else {
+      state.sceneRatio = state.ratio;
+      state.sceneDraftText = sess.scene || "";
+    }
+    state.scenePresetId = state.creationType === "sticker" ? "free" : (sess.scenePresetId || "free");
     state.actionPresetId = sess.actionPresetId || "none";
+    state.outfitPresetId = sess.outfitPresetId || "none";
     $("#scene-input").value = sess.scene || "";
     $("#wb-scene-input").value = sess.scene || "";
     $("#custom-style-input").value = state.customStyleText;
@@ -162,9 +170,74 @@
     });
   }
 
+  function renderOutfitPresets() {
+    const targets = [
+      { el: $("#outfit-preset-list"), pop: $("#outfit-popover") },
+      { el: $("#wb-outfit-preset-list"), pop: $("#wb-outfit-preset-popover") },
+    ];
+    const noneItem = outfitPresets.find((o) => o.id === "none");
+    const groups = (outfitCategories || []).filter((c) => c.id !== "all");
+    targets.forEach(({ el, pop }) => {
+      if (!el) return;
+      el.textContent = "";
+      if (noneItem) {
+        const noneRow = document.createElement("div");
+        noneRow.className = "outfit-none-row";
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = `pop-world-btn${state.outfitPresetId === "none" ? " active" : ""}`;
+        btn.dataset.outfitId = "none";
+        btn.innerHTML = `<span class="pop-preset-icon-box"><i class="ph ${escHtml(noneItem.icon || "ph-prohibit")}" aria-hidden="true"></i></span><span>${escHtml(noneItem.label)}</span>`;
+        btn.addEventListener("click", () => {
+          applyOutfitPreset("none");
+          pop.hidePopover?.();
+        });
+        noneRow.appendChild(btn);
+        el.appendChild(noneRow);
+      }
+
+      const renderGroup = (label, items) => {
+        if (!items.length) return;
+        const sec = document.createElement("div");
+        sec.className = "outfit-group";
+        if (label) {
+          const head = document.createElement("div");
+          head.className = "outfit-group-label";
+          head.textContent = label;
+          sec.appendChild(head);
+        }
+        const grid = document.createElement("div");
+        grid.className = "popover-action-grid";
+        items.forEach((item) => {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = `pop-world-btn${state.outfitPresetId === item.id ? " active" : ""}`;
+          btn.dataset.outfitId = item.id;
+          btn.innerHTML = `<span class="pop-preset-icon-box"><i class="ph ${escHtml(item.icon || "ph-t-shirt")}" aria-hidden="true"></i></span><span>${escHtml(item.label)}</span>`;
+          btn.addEventListener("click", () => {
+            applyOutfitPreset(item.id);
+            pop.hidePopover?.();
+          });
+          grid.appendChild(btn);
+        });
+        sec.appendChild(grid);
+        el.appendChild(sec);
+      };
+
+      if (groups.length > 0) {
+        groups.forEach((g) => {
+          renderGroup(g.label, outfitPresets.filter((o) => o.id !== "none" && o.category === g.id));
+        });
+      } else {
+        renderGroup("", outfitPresets.filter((o) => o.id !== "none"));
+      }
+    });
+  }
+
   function renderScenePresetsAndRatios() {
     renderScenePresetsForCurrentStyle();
     renderActionPresets();
+    renderOutfitPresets();
 
     const ratioList = $("#ratio-list");
     const wbRatioSel = $("#wb-ratio-select");
@@ -204,6 +277,11 @@
 
   function applyActionPreset(actionId) {
     state.actionPresetId = actionId || "none";
+    syncStudioUI();
+  }
+
+  function applyOutfitPreset(outfitId) {
+    state.outfitPresetId = outfitId || "none";
     syncStudioUI();
   }
 
@@ -431,6 +509,13 @@
 
     $$("[data-apply-world]").forEach((btn) => {
       btn.addEventListener("click", () => {
+        if (state.creationType === "sticker") {
+          state.stickerDraftText = $("#scene-input").value;
+          state.creationType = "scene";
+          state.ratio = state.sceneRatio || "3:4";
+          $("#scene-input").value = state.sceneDraftText || "";
+          $("#wb-scene-input").value = state.sceneDraftText || "";
+        }
         state.styleMode = "world";
         state.worldId = btn.dataset.applyWorld;
         syncStudioUI();
@@ -448,7 +533,9 @@
         return ids.includes(state.worksCharFilter);
       });
     }
-    if (state.worksTypeFilter === "single") list = list.filter((w) => w.runKind === "single");
+    if (state.worksTypeFilter === "scene") list = list.filter((w) => (w.sess.creationType || "scene") !== "sticker");
+    else if (state.worksTypeFilter === "sticker") list = list.filter((w) => w.sess.creationType === "sticker");
+    else if (state.worksTypeFilter === "single") list = list.filter((w) => w.runKind === "single");
     else if (state.worksTypeFilter === "multi") list = list.filter((w) => w.runKind === "multi");
     else if (state.worksTypeFilter === "batch") list = list.filter((w) => w.runKind === "batch");
     else if (state.worksTypeFilter === "captioned") list = list.filter((w) => getWorkCaptionActive(w.item));
@@ -497,10 +584,11 @@
       const isSel = state.worksSelectedIds.has(w.id);
       const dispUrl = getWorkDisplayUrl(w.item);
       const hasCap = getWorkCaptionActive(w.item);
+      const isSticker = w.sess.creationType === "sticker";
       const card = document.createElement("article");
       card.className = `work-card${isSel ? " selected" : ""}`;
       card.innerHTML = `
-        <div class="work-card-media${hasCap ? " has-caption" : ""}" data-work-click="${escHtml(w.id)}" role="button" tabindex="0" aria-label="${state.worksBatchMode ? (isSel ? "取消勾选 " : "勾选 ") : "查看详情 "}${escHtml(w.charName)}">
+        <div class="work-card-media${hasCap ? " has-caption" : ""}${isSticker ? " is-sticker" : ""}" data-work-click="${escHtml(w.id)}" role="button" tabindex="0" aria-label="${state.worksBatchMode ? (isSel ? "取消勾选 " : "勾选 ") : "查看详情 "}${escHtml(w.charName)}">
           <img src="${escHtml(dispUrl)}" alt="${escHtml(w.sess.title)}" loading="lazy" />
           <div class="caption-overlay" data-work-cap="${escHtml(w.id)}" data-skip-if-rendered="true" hidden></div>
           ${state.worksBatchMode ? `<span class="work-select-badge" aria-hidden="true"><i class="ph ${isSel ? "ph-check" : "ph-square"}"></i></span>` : ""}

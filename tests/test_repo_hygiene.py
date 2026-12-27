@@ -327,6 +327,7 @@ class TestRepoHygiene(unittest.TestCase):
         styles_data = json.loads((PRESETS_DIR / "styles.json").read_text(encoding="utf-8"))
         scenes_data = json.loads((PRESETS_DIR / "scenes.json").read_text(encoding="utf-8"))
         actions_data = json.loads((PRESETS_DIR / "actions.json").read_text(encoding="utf-8"))
+        outfits_data = json.loads((PRESETS_DIR / "outfits.json").read_text(encoding="utf-8"))
         params_data = json.loads((PRESETS_DIR / "params.json").read_text(encoding="utf-8"))
 
         for name, data in (
@@ -334,6 +335,7 @@ class TestRepoHygiene(unittest.TestCase):
             ("styles.json", styles_data),
             ("scenes.json", scenes_data),
             ("actions.json", actions_data),
+            ("outfits.json", outfits_data),
             ("params.json", params_data),
         ):
             self.assertEqual(data.get("schema_version"), "2.0", f"{name} must be schema_version 2.0")
@@ -414,22 +416,23 @@ class TestRepoHygiene(unittest.TestCase):
         for sid, cnt in scenes_per_style.items():
             self.assertGreaterEqual(cnt, 2, f"Style {sid} should provide at least 2 exclusive scenes")
 
-        # Independent orthogonal action presets: first is "none", >= 20 total, zero style/char coupling, valid icons
+        # Independent orthogonal action presets: first is "none", >= 12 total, zero style/char coupling, valid icons
         actions = actions_data["actions"]
         self.assertEqual(actions[0]["id"], "none")
-        self.assertGreaterEqual(len(actions), 20)
+        self.assertEqual(len(actions), 12)
         action_id_list = [a["id"] for a in actions]
         self.assertEqual(len(action_id_list), len(set(action_id_list)), "Duplicate action IDs")
         self.assertIn(actions[0].get("icon"), phosphor_icons, "Invalid Phosphor icon on none action")
-        hand_action_markers = ("手", "拿", "举", "捧", "握", "端", "撑", "拎", "抱", "指", "捂", "筷", "锅", "放大镜", "垂钓")
+        hand_action_markers = ("手", "拿", "举", "捧", "握", "端", "撑", "拎", "抱", "指", "捂", "叉腰")
         for act in actions[1:]:
             act_text = str(act.get("text") or "").strip()
             self.assertTrue(str(act.get("label") or "").strip())
             self.assertTrue(act_text)
             self.assertNotIn("style_id", act)
             self.assertNotIn("char_id", act)
+            self.assertIn(act.get("hand_use"), {"none", "one", "two"})
             self.assertIn(act.get("icon"), phosphor_icons, f"Invalid Phosphor icon on action {act.get('id')}: {act.get('icon')}")
-            if any(tok in act_text for tok in hand_action_markers):
+            if act.get("hand_use") != "none" or any(tok in act_text for tok in hand_action_markers):
                 self.assertTrue(
                     str(act.get("armless_text") or "").strip(),
                     f"Hand-verb action {act.get('id')} must define armless_text",
@@ -438,6 +441,27 @@ class TestRepoHygiene(unittest.TestCase):
                     str(act.get("quadruped_text") or "").strip(),
                     f"Hand-verb action {act.get('id')} must define quadruped_text",
                 )
+
+        # Independent orthogonal outfit & prop presets: first is "none", 17 total, zero style/char coupling, valid icons
+        outfits = outfits_data["outfits"]
+        self.assertEqual(outfits[0]["id"], "none")
+        self.assertEqual(len(outfits), 17)
+        outfit_id_list = [o["id"] for o in outfits]
+        self.assertEqual(len(outfit_id_list), len(set(outfit_id_list)), "Duplicate outfit IDs")
+        self.assertIn(outfits[0].get("icon"), phosphor_icons, "Invalid Phosphor icon on none outfit")
+        for of in outfits[1:]:
+            of_text = str(of.get("text") or "").strip()
+            self.assertTrue(str(of.get("label") or "").strip())
+            self.assertTrue(of_text)
+            self.assertNotIn("style_id", of)
+            self.assertNotIn("char_id", of)
+            self.assertIn(of.get("category"), {"wear", "prop"})
+            self.assertIn(of.get("needs_hands"), {"none", "one", "two"})
+            self.assertIn(of.get("icon"), phosphor_icons, f"Invalid Phosphor icon on outfit {of.get('id')}: {of.get('icon')}")
+            if of.get("needs_hands") != "none":
+                self.assertTrue(str(of.get("placed_text") or "").strip(), f"Hand prop {of.get('id')} must define placed_text")
+                self.assertTrue(str(of.get("armless_text") or "").strip(), f"Hand prop {of.get('id')} must define armless_text")
+                self.assertTrue(str(of.get("quadruped_text") or "").strip(), f"Hand prop {of.get('id')} must define quadruped_text")
 
         # 8 numeric aspect ratios (32-aligned), 1/2/4 counts, 10 caption_styles w/ valid icons & valid defaults
         ratio_list = params_data["aspect_ratios"]
@@ -463,11 +487,21 @@ class TestRepoHygiene(unittest.TestCase):
             self.assertIn(cs.get("mode"), {"none", "overlay", "frame"})
             self.assertIn(cs.get("icon"), phosphor_icons, f"Invalid Phosphor icon on caption_style {cs.get('id')}")
 
+        creation_type_list = params_data.get("creation_types") or []
+        ct_id_list = [ct["id"] for ct in creation_type_list]
+        self.assertEqual(ct_id_list, ["scene", "sticker"])
+        for ct in creation_type_list:
+            self.assertIn(ct.get("icon"), phosphor_icons, f"Invalid Phosphor icon on creation_type {ct.get('id')}")
+            self.assertIn(ct.get("default_ratio"), ratios)
+
         defaults = params_data["defaults"]
+        self.assertIn(defaults["creation_type"], set(ct_id_list))
         self.assertIn(defaults["char_id"], variant_ids)
         self.assertIn(defaults["style_id"], style_ids)
         self.assertIn(defaults["scene_id"], scene_ids)
         self.assertIn(defaults["action_id"], set(action_id_list))
+        self.assertIn(defaults["outfit_id"], set(outfit_id_list))
+        self.assertNotIn("solid_bg", defaults)
         self.assertIn(defaults["ratio"], ratios)
         self.assertIn(defaults["gen_count"], params_data["generation_counts"])
         self.assertIn(defaults["quality"], set(quality_ids))

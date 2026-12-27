@@ -46,17 +46,61 @@ VALID_LOCAL_BACKEND_MODES = {"auto", "qil", "sdcpp"}
 VALID_SDCPP_VRAM_OPTIONS = {"auto", "3.5", "4", "5", "6", "8"}
 
 VALID_LAYOUTS = {"chat", "workbench"}
+VALID_CREATION_TYPES = {"scene", "sticker"}
 VALID_COLOR_SCHEMES = {"light dark", "dark", "light"}
 VALID_SUBMIT_KEYS = {"enter", "ctrl-enter"}
 VALID_QUEUE_MODES = {"queue", "replace"}
 BOOL_SETTING_KEYS = {
     "keep_versions",
     "prevent_sleep",
-    "auto_yield_bg",
     "auto_yield_light",
     "onboarding_done",
     "update_check_enabled",
 }
+
+_LEGACY_ACTION_MIGRATION: dict[str, tuple[str, str]] = {
+    "hold_hot_drink": ("blank_stare", "hot_drink"),
+    "sip_milk_tea": ("none", "milk_tea"),
+    "eat_noodles": ("none", "ramen_bowl"),
+    "fishing_pole": ("none", "fishing_rod"),
+    "wear_headphones": ("sleepy_doze", "headphones"),
+    "overtime_laptop": ("tired_slump", "laptop_coffee"),
+    "raincoat_snack": ("blank_stare", "raincoat"),
+    "cool_sunglasses": ("hands_on_hips", "cool_sunglasses"),
+    "hold_umbrella": ("none", "umbrella"),
+    "hug_gift_box": ("none", "gift_box"),
+    "doze_blanket": ("sleepy_doze", "soft_blanket"),
+    "magnifying_clue": ("none", "magnifier"),
+    "propeller_cap_blank": ("blank_stare", "propeller_cap"),
+    "chef_hat_pan": ("none", "frying_pan"),
+}
+
+
+def _migrate_legacy_session(sess: Any) -> bool:
+    """Idempotently migrate retired `solidBg` and compound `actionPresetId` fields on stored sessions."""
+    if not isinstance(sess, dict):
+        return False
+    changed = False
+    if "solidBg" in sess:
+        legacy_solid = bool(sess.pop("solidBg", False))
+        if "creationType" not in sess:
+            sess["creationType"] = "sticker" if legacy_solid else "scene"
+        changed = True
+    if sess.get("creationType") not in VALID_CREATION_TYPES:
+        sess["creationType"] = "scene"
+        changed = True
+    cur_action = str(sess.get("actionPresetId") or "none").strip() or "none"
+    cur_outfit = str(sess.get("outfitPresetId") or "none").strip() or "none"
+    if cur_action in _LEGACY_ACTION_MIGRATION:
+        new_act, new_out = _LEGACY_ACTION_MIGRATION[cur_action]
+        sess["actionPresetId"] = new_act
+        if cur_outfit == "none":
+            sess["outfitPresetId"] = new_out
+        changed = True
+    elif "outfitPresetId" not in sess:
+        sess["outfitPresetId"] = "none"
+        changed = True
+    return changed
 
 
 def _migrate_legacy_caption_item(item: Any) -> bool:
@@ -333,7 +377,6 @@ class StudioStorage:
             "queue_mode": "queue",
             "keep_versions": True,
             "prevent_sleep": True,
-            "auto_yield_bg": True,
             "auto_yield_light": True,
             "update_check_enabled": True,
             "channel": self.presets.defaults.get("channel", "local_qwen"),
@@ -374,6 +417,7 @@ class StudioStorage:
             {
                 "id": "s_rainy",
                 "title": "雨夜便利店 · 大奶蛙",
+                "creationType": "scene",
                 "charIds": ["naiwa"],
                 "genMode": "single",
                 "genCount": 1,
@@ -382,9 +426,9 @@ class StudioStorage:
                 "customStyleText": "",
                 "styleRefUrl": "",
                 "ratio": "3:4",
-                "solidBg": False,
                 "scenePresetId": "rainy_store",
-                "actionPresetId": "hold_hot_drink",
+                "actionPresetId": "blank_stare",
+                "outfitPresetId": "hot_drink",
                 "scene": "深夜下着细雨的街角便利店屋檐下，暖琥珀色橱窗灯光倒映在湿漉漉的柏油路面上",
                 "activeRunIndex": 0,
                 "runs": [
@@ -421,6 +465,7 @@ class StudioStorage:
             {
                 "id": "s_art_set",
                 "title": "艺术流派巡礼 · 5 位角色",
+                "creationType": "scene",
                 "charIds": ["naiwa", "xiaonaiwa", "naidan", "naishu", "naimao"],
                 "genMode": "batch",
                 "genCount": 1,
@@ -429,9 +474,9 @@ class StudioStorage:
                 "customStyleText": "",
                 "styleRefUrl": "",
                 "ratio": "3:4",
-                "solidBg": False,
                 "scenePresetId": "pond_fishing",
-                "actionPresetId": "fishing_pole",
+                "actionPresetId": "none",
+                "outfitPresetId": "fishing_rod",
                 "scene": "开满粉色睡莲的宁静池塘与古朴小木桥，斑驳阳光透过垂柳洒在水面上波光粼粼",
                 "activeRunIndex": 0,
                 "runs": [
@@ -452,6 +497,7 @@ class StudioStorage:
             {
                 "id": "s_multi_4",
                 "title": "晴空与手作 · 4 张方案对比",
+                "creationType": "scene",
                 "charIds": ["xiaonaiwa"],
                 "genMode": "single",
                 "genCount": 4,
@@ -460,9 +506,9 @@ class StudioStorage:
                 "customStyleText": "",
                 "styleRefUrl": "",
                 "ratio": "3:4",
-                "solidBg": False,
                 "scenePresetId": "azure_lake",
-                "actionPresetId": "wear_headphones",
+                "actionPresetId": "sleepy_doze",
+                "outfitPresetId": "headphones",
                 "scene": "清透高调的晴空白云倒映在平静的浅水湖面上，远处微风轻拂水面泛起细碎涟漪",
                 "activeRunIndex": 0,
                 "runs": [
@@ -482,6 +528,7 @@ class StudioStorage:
             {
                 "id": "s_picnic",
                 "title": "柔雾晨光野餐 · 多人同框",
+                "creationType": "scene",
                 "charIds": ["naiwa", "naifen"],
                 "genMode": "group",
                 "genCount": 1,
@@ -490,9 +537,9 @@ class StudioStorage:
                 "customStyleText": "",
                 "styleRefUrl": "",
                 "ratio": "3:4",
-                "solidBg": False,
                 "scenePresetId": "pastel_picnic",
                 "actionPresetId": "none",
+                "outfitPresetId": "none",
                 "scene": "清晨柔和薄雾与斜射金光笼罩的开阔草地，地面铺着温柔浅色的格子野餐布，两位角色开心碰杯喝草莓牛奶",
                 "activeRunIndex": 0,
                 "runs": [
@@ -502,6 +549,34 @@ class StudioStorage:
                         "createdAt": now - 1200,
                         "items": [
                             {"id": "w_seed_401", "charId": "naiwa", "charIds": ["naiwa", "naifen"], "label": "大奶蛙 + 奶粉", "image": "assets/showcase/picnic_group.png", "starred": True, "captionStyle": "none", "captionText": "", "captionedImage": ""}
+                        ],
+                    }
+                ],
+            },
+            {
+                "id": "s_sticker_naiwa",
+                "title": "纯白表情包 · 大奶蛙",
+                "creationType": "sticker",
+                "charIds": ["naiwa"],
+                "genMode": "single",
+                "genCount": 1,
+                "styleMode": "world",
+                "worldId": "amber_noir_film",
+                "customStyleText": "",
+                "styleRefUrl": "",
+                "ratio": "1:1",
+                "scenePresetId": "free",
+                "actionPresetId": "wave_hello",
+                "outfitPresetId": "cool_sunglasses",
+                "scene": "",
+                "activeRunIndex": 0,
+                "runs": [
+                    {
+                        "id": "r_sticker_1",
+                        "kind": "single",
+                        "createdAt": now - 600,
+                        "items": [
+                            {"id": "w_seed_501", "charId": "naiwa", "label": "大奶蛙", "image": "assets/characters/naiwa/front.png", "starred": False, "captionStyle": "none", "captionText": "", "captionedImage": ""}
                         ],
                     }
                 ],
@@ -517,6 +592,8 @@ class StudioStorage:
                     for sess in saved:
                         if not isinstance(sess, dict):
                             continue
+                        if _migrate_legacy_session(sess):
+                            migrated = True
                         for run in sess.get("runs") or []:
                             if not isinstance(run, dict):
                                 continue
@@ -604,7 +681,7 @@ class StudioStorage:
         valid_qualities = {q["id"] for q in self.presets.quality_presets}
         allowed = {
             "layout", "color_scheme", "submit_key", "queue_mode", "keep_versions",
-            "prevent_sleep", "auto_yield_bg", "auto_yield_light", "channel", "quality",
+            "prevent_sleep", "auto_yield_light", "channel", "quality",
             "local_backend_mode", "local_qil_path", "local_sdcpp_path", "local_sdcpp_models_dir",
             "local_sdcpp_vram_gb", "local_endpoint", "cloud_api_base", "cloud_model",
             "cloud_api_key", "clear_cloud_api_key", "onboarding_done", "update_check_enabled",
@@ -900,9 +977,31 @@ class StudioStorage:
         else:
             raise ValueError("charIds 必须是非空字符串列表")
 
-        raw_solid_bg = payload.get("solidBg")
-        if raw_solid_bg is not None and not isinstance(raw_solid_bg, bool):
-            raise ValueError("solidBg 必须是布尔值（true/false）")
+        raw_creation_type = payload.get("creationType")
+        if raw_creation_type is None:
+            creation_type = "scene"
+        elif isinstance(raw_creation_type, str) and raw_creation_type.strip() in VALID_CREATION_TYPES:
+            creation_type = raw_creation_type.strip()
+        else:
+            raise ValueError("creationType 必须是 'scene' 或 'sticker'")
+
+        raw_outfit_id = payload.get("outfitPresetId")
+        if raw_outfit_id is None:
+            outfit_preset_id = "none"
+        elif isinstance(raw_outfit_id, str):
+            outfit_preset_id = raw_outfit_id.strip()[:40] or "none"
+            self.presets.get_outfit(outfit_preset_id, strict=True)
+        else:
+            raise ValueError("outfitPresetId 必须是字符串")
+
+        raw_action_id = payload.get("actionPresetId")
+        if raw_action_id is None:
+            action_preset_id = "none"
+        elif isinstance(raw_action_id, str):
+            action_preset_id = raw_action_id.strip()[:40] or "none"
+            self.presets.get_action(action_preset_id, strict=True)
+        else:
+            raise ValueError("actionPresetId 必须是字符串")
 
         raw_cnt = payload.get("genCount", 1)
         if raw_cnt is None:
@@ -918,7 +1017,7 @@ class StudioStorage:
         style_mode = str(payload.get("styleMode") or "world")
         if style_mode not in ("world", "custom", "ref"):
             style_mode = "world"
-        ratio = str(payload.get("ratio") or self.presets.defaults["ratio"])
+        ratio = str(payload.get("ratio") or ("1:1" if creation_type == "sticker" else self.presets.defaults["ratio"]))
         self.presets.get_ratio(ratio, strict=True)
         world_id = str(payload.get("worldId") or self.presets.defaults["style_id"])
         self.presets.get_style(world_id, strict=True)
@@ -926,13 +1025,13 @@ class StudioStorage:
         with self._lock:
             ch = self.presets.get_variant(char_ids[0], self._custom_chars, strict=False)
             sid = f"s_{uuid.uuid4().hex[:10]}"
-            now = int(time.time())
             style_ref_url = str(payload.get("styleRefUrl") or "")
             if style_ref_url and not self.resolve_media_url(style_ref_url):
                 style_ref_url = ""
             sess = {
                 "id": sid,
                 "title": str(payload.get("title") or f"新创作 · {ch['name']}")[:40],
+                "creationType": creation_type,
                 "charIds": list(char_ids),
                 "genMode": gen_mode,
                 "genCount": gen_count,
@@ -941,9 +1040,9 @@ class StudioStorage:
                 "customStyleText": str(payload.get("customStyleText") or "")[:300],
                 "styleRefUrl": style_ref_url,
                 "ratio": ratio,
-                "solidBg": bool(raw_solid_bg) if raw_solid_bg is not None else False,
-                "scenePresetId": str(payload.get("scenePresetId") or "free")[:40],
-                "actionPresetId": str(payload.get("actionPresetId") or "none")[:40],
+                "scenePresetId": "free" if creation_type == "sticker" else str(payload.get("scenePresetId") or "free")[:40],
+                "actionPresetId": action_preset_id,
+                "outfitPresetId": outfit_preset_id,
                 "scene": str(payload.get("scene") or "")[:1000],
                 "activeRunIndex": 0,
                 "runs": [],
@@ -978,16 +1077,28 @@ class StudioStorage:
                 meta["styleRefUrl"] = ""
 
             for k in (
-                "charIds", "genMode", "genCount", "styleMode", "worldId",
-                "customStyleText", "styleRefUrl", "ratio", "solidBg", "scenePresetId", "actionPresetId", "scene",
+                "creationType", "charIds", "genMode", "genCount", "styleMode", "worldId",
+                "customStyleText", "styleRefUrl", "ratio", "scenePresetId",
+                "actionPresetId", "outfitPresetId", "scene",
             ):
                 if k in meta:
                     sess[k] = meta[k]
 
-            scene_str = str(meta.get("scene") or "").strip()
-            if scene_str and str(sess.get("title") or "").startswith("新创作"):
+            if str(sess.get("title") or "").startswith("新创作"):
                 ch = self.presets.get_variant((meta.get("charIds") or ["naiwa"])[0], self._custom_chars)
-                sess["title"] = f"{scene_str[:12]} · {ch['name']}"
+                scene_str = str(meta.get("scene") or "").strip()
+                if scene_str:
+                    sess["title"] = f"{scene_str[:12]} · {ch['name']}"
+                elif meta.get("creationType") == "sticker":
+                    act_id = str(meta.get("actionPresetId") or "none")
+                    out_id = str(meta.get("outfitPresetId") or "none")
+                    parts = []
+                    if act_id != "none":
+                        parts.append(str(self.presets.get_action(act_id).get("label") or ""))
+                    if out_id != "none":
+                        parts.append(str(self.presets.get_outfit(out_id).get("label") or ""))
+                    prefix = "·".join(p for p in parts if p) or "纯白表情包"
+                    sess["title"] = f"{prefix[:14]} · {ch['name']}"
 
             replace_run_id: str | None = None
             runs = sess["runs"]

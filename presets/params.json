@@ -31,16 +31,21 @@
     { "id": "local_qwen", "label": "本地模型（Qwen-Image-2.1）", "short": "本地模型" },
     { "id": "cloud_ref", "label": "云端接口（多图参考）", "short": "云端接口" }
   ],
+  "creation_types": [
+    { "id": "scene", "label": "场景画作", "icon": "ph-image-square", "default_ratio": "3:4" },
+    { "id": "sticker", "label": "纯白表情包", "icon": "ph-smiley-sticker", "default_ratio": "1:1" }
+  ],
   "defaults": {
+    "creation_type": "scene",
     "char_id": "naiwa",
     "style_id": "amber_noir_film",
     "scene_id": "rainy_store",
     "action_id": "none",
+    "outfit_id": "none",
     "ratio": "3:4",
     "gen_mode": "single",
     "gen_count": 1,
     "quality": "turbo",
-    "channel": "local_qwen",
-    "solid_bg": false
+    "channel": "local_qwen"
   }
 }

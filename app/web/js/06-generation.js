@@ -35,11 +35,11 @@
     if (isLocalSdcpp && !extraOverrides.rerollWorkId) {
       const reqCharIds = extraOverrides.charIds || getSelectedChars().map((c) => c.id);
       const reqGenMode = extraOverrides.genMode || state.genMode;
+      const reqCreationType = extraOverrides.creationType || state.creationType || "scene";
       const reqStyleMode = extraOverrides.styleMode || state.styleMode;
       const reqStyleRef = "styleRefUrl" in extraOverrides ? extraOverrides.styleRefUrl : state.styleRefUrl;
-      const reqSolidBg = "solidBg" in extraOverrides ? Boolean(extraOverrides.solidBg) : state.solidBgRequested;
       const charCount = reqGenMode === "group" ? reqCharIds.length : 1;
-      const hasStyleBoard = !reqSolidBg && (reqStyleMode === "world" || (reqStyleMode === "ref" && Boolean(reqStyleRef)));
+      const hasStyleBoard = reqCreationType !== "sticker" && (reqStyleMode === "world" || (reqStyleMode === "ref" && Boolean(reqStyleRef)));
       const totalInputImages = 1 + charCount + (hasStyleBoard ? 1 : 0);
       const rawVramSetting = serverSettings.local_sdcpp_vram_gb || "auto";
       const vramBudget =
@@ -78,6 +78,7 @@
     const payload = {
       sessionId: sess?.id || null,
       activeRunId: curRun?.id && curRun.id !== "empty" ? curRun.id : null,
+      creationType: state.creationType || "scene",
       charIds: getSelectedChars().map((c) => c.id),
       genMode: state.genMode,
       genCount: state.genCount,
@@ -86,11 +87,10 @@
       customStyleText: state.customStyleText,
       styleRefUrl: state.styleRefUrl,
       ratio: state.ratio,
-      scenePresetId: state.scenePresetId,
+      scenePresetId: state.creationType === "sticker" ? "free" : state.scenePresetId,
       actionPresetId: state.actionPresetId,
+      outfitPresetId: state.outfitPresetId || "none",
       scene: ($("#scene-input").value || "").trim(),
-      solidBg: state.solidBgRequested,
-      forceSolidBg: false,
       forcePresetLighting: false,
       channel: state.channel,
       quality: state.speed,

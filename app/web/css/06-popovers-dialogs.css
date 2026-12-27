@@ -32,6 +32,7 @@
 [popover].ratio-popover { inline-size: 248px; }
 [popover].count-popover { inline-size: 204px; }
 [popover].bundle-popover { inline-size: min(296px, calc(100dvw - 24px)); }
+[popover].outfit-popover { inline-size: min(400px, calc(100dvw - 24px)); }
 
 .bundle-section {
   display: flex;

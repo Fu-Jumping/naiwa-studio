@@ -173,9 +173,40 @@
       });
     });
 
+    const setCreationType = (nextType) => {
+      if (nextType !== "scene" && nextType !== "sticker") return;
+      if (state.creationType === nextType) {
+        $("#creation-type-popover")?.hidePopover?.();
+        return;
+      }
+      if (state.creationType === "sticker") {
+        state.stickerRatio = state.ratio;
+        state.stickerDraftText = $("#scene-input").value;
+      } else {
+        state.sceneRatio = state.ratio;
+        state.sceneDraftText = $("#scene-input").value;
+      }
+      state.creationType = nextType;
+      const targetRatio = nextType === "sticker" ? (state.stickerRatio || "1:1") : (state.sceneRatio || "3:4");
+      const targetText = nextType === "sticker" ? (state.stickerDraftText || "") : (state.sceneDraftText || "");
+      state.ratio = targetRatio;
+      $("#scene-input").value = targetText;
+      $("#wb-scene-input").value = targetText;
+      $("#creation-type-popover")?.hidePopover?.();
+      syncStudioUI();
+      showToast(nextType === "sticker" ? `已切至纯白表情包 · 默认 ${targetRatio}` : `已切至场景画作 · 恢复 ${targetRatio}`);
+    };
+    $$("[data-creation-type]").forEach((btn) => {
+      btn.addEventListener("click", () => setCreationType(btn.dataset.creationType));
+    });
+
     $("#clear-action-preset-btn")?.addEventListener("click", () => {
       applyActionPreset("none");
-      showToast("已清除动作预设");
+      showToast("已清除动作与表情");
+    });
+    $("#clear-outfit-preset-btn")?.addEventListener("click", () => {
+      applyOutfitPreset("none");
+      showToast("已清除装扮与道具");
     });
     $("#clear-scene-preset-btn")?.addEventListener("click", () => {
       state.scenePresetId = "free";
@@ -259,15 +290,16 @@
           method: "POST",
           body: JSON.stringify({
             title: `新创作 · ${ch.name}`,
+            creationType: state.creationType,
             charIds: [ch.id],
             genMode: "single",
             genCount: state.genCount || 1,
             styleMode: "world",
             worldId: state.worldId,
             ratio: state.ratio,
-            solidBg: false,
             scenePresetId: "free",
             actionPresetId: "none",
+            outfitPresetId: "none",
             scene: "",
           }),
         });
@@ -288,6 +320,8 @@
     const syncSceneInput = (val, sourceId) => {
       if (sourceId !== "scene-input") $("#scene-input").value = val;
       if (sourceId !== "wb-scene-input") $("#wb-scene-input").value = val;
+      if (state.creationType === "sticker") state.stickerDraftText = val;
+      else state.sceneDraftText = val;
       state.scenePresetId = "free";
       setComposerSlotState("composer-slot-scene", false, "场景", "clear-scene-preset-btn");
       $("#wb-scene-preset-label").textContent = "自由描述";
@@ -299,7 +333,12 @@
     };
     $("#scene-input").addEventListener("input", (e) => syncSceneInput(e.target.value, "scene-input"));
     $("#wb-scene-input").addEventListener("input", (e) => syncSceneInput(e.target.value, "wb-scene-input"));
-    $("#wb-ratio-select").addEventListener("change", (e) => { state.ratio = e.target.value; syncStudioUI(); });
+    $("#wb-ratio-select").addEventListener("change", (e) => {
+      state.ratio = e.target.value;
+      if (state.creationType === "sticker") state.stickerRatio = state.ratio;
+      else state.sceneRatio = state.ratio;
+      syncStudioUI();
+    });
 
     const setChannel = (ch, save = true) => {
       const prev = state.channel;
@@ -1043,15 +1082,9 @@
       if (ok) closeDialogSmooth($("#work-detail-dialog"));
     });
 
-    const onSolidBgChange = (checked) => {
-      state.solidBgRequested = checked;
-      syncStudioUI();
-    };
-    $("#solid-bg-switch").addEventListener("change", (e) => onSolidBgChange(e.target.checked));
-    $("#wb-solid-bg-switch").addEventListener("change", (e) => onSolidBgChange(e.target.checked));
-
-    // Race-free Backend Prompt Enhancer (respects styleMode & solidBg!)
+    // Race-free Backend Prompt Enhancer (scene mode only)
     const doEnhance = async () => {
+      if (state.creationType === "sticker") return;
       const myToken = ++enhanceToken;
       const startSessionId = state.activeSessionId;
       const origText = $("#scene-input").value;
@@ -1061,9 +1094,10 @@
         const res = await apiJson("/api/enhance-prompt", {
           method: "POST",
           body: JSON.stringify({
+            creationType: state.creationType,
             scene: origText,
-            styleMode: state.solidBgRequested ? "custom" : state.styleMode,
-            worldId: (state.styleMode === "world" && !state.solidBgRequested) ? state.worldId : null,
+            styleMode: state.styleMode,
+            worldId: state.styleMode === "world" ? state.worldId : null,
           }),
         });
         if (myToken !== enhanceToken || state.activeSessionId !== startSessionId || $("#scene-input").value !== origText) {
@@ -1248,11 +1282,6 @@
         if (banner) banner.hidden = true;
       }
       persistSettingPatch({ update_check_enabled: checked }, () => { e.target.checked = !checked; });
-    });
-    $("#setting-auto-yield-bg").addEventListener("change", (e) => {
-      const checked = e.target.checked;
-      state.autoYieldBg = checked;
-      persistSettingPatch({ auto_yield_bg: checked }, () => { state.autoYieldBg = !checked; e.target.checked = !checked; });
     });
     $("#setting-auto-yield-light").addEventListener("change", (e) => {
       const checked = e.target.checked;
@@ -1742,6 +1771,13 @@
         syncStudioUI();
         switchView("studio");
       } else if (state.inspectStyleId) {
+        if (state.creationType === "sticker") {
+          state.stickerDraftText = $("#scene-input").value;
+          state.creationType = "scene";
+          state.ratio = state.sceneRatio || "3:4";
+          $("#scene-input").value = state.sceneDraftText || "";
+          $("#wb-scene-input").value = state.sceneDraftText || "";
+        }
         state.styleMode = "world";
         state.worldId = state.inspectStyleId;
         syncStudioUI();

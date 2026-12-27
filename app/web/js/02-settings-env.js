@@ -349,22 +349,24 @@
     }
     if (summaryText) {
       const parts = [];
-      if (state.styleMode === "world") {
-        parts.push(getWorld(state.worldId)?.name || "风格库");
-      } else if (state.styleMode === "custom") {
-        parts.push(state.customStyleText ? state.customStyleText.slice(0, 10) : "自定义风格");
+      if (state.creationType === "sticker") {
+        parts.push("纯白表情包");
       } else {
-        parts.push(state.styleRefName ? state.styleRefName.slice(0, 10) : "风格参考图");
+        if (state.styleMode === "world") {
+          parts.push(getWorld(state.worldId)?.name || "风格库");
+        } else if (state.styleMode === "custom") {
+          parts.push(state.customStyleText ? state.customStyleText.slice(0, 10) : "自定义风格");
+        } else {
+          parts.push(state.styleRefName ? state.styleRefName.slice(0, 10) : "风格参考图");
+        }
+        const scoped = getStyleScopedScenes();
+        const preset = scoped.find((p) => p.id === state.scenePresetId);
+        if (preset && preset.id !== "free") parts.push(preset.label);
       }
       const action = actionPresets.find((a) => a.id === state.actionPresetId);
       if (action && action.id !== "none") parts.push(action.label);
-      const scoped = getStyleScopedScenes();
-      const preset = scoped.find((p) => p.id === state.scenePresetId);
-      if (preset && preset.id !== "free") parts.push(preset.label);
-      if (isAutoPostCaptionActive()) {
-        const meta = getCaptionStyleMeta(state.autoPostCaption.style);
-        parts.push(`配字:${meta.label}`);
-      }
+      const outfit = outfitPresets.find((o) => o.id === state.outfitPresetId);
+      if (outfit && outfit.id !== "none") parts.push(outfit.label);
       summaryText.textContent = parts.join(" · ");
     }
   }
@@ -437,7 +439,7 @@
     } else if (state.styleMode === "custom") {
       styleThumb.hidden = true;
       styleLabel.textContent = state.customStyleText ? state.customStyleText.slice(0, 8) : "自定义风格";
-      $("#custom-style-inline").hidden = false;
+      $("#custom-style-inline").hidden = state.creationType === "sticker";
     } else {
       if (state.styleRefUrl) {
         styleThumb.src = safeAssetUrl(state.styleRefUrl);

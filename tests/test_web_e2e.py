@@ -88,11 +88,16 @@ class TestWebE2E(unittest.TestCase):
                 self.assertEqual(page.locator("#generate-submit-btn i").count(), 0)
                 self.assertEqual(page.locator("#wb-generate-btn i").count(), 0)
 
-                # Switching styles updates style-scoped scenes without touching chosen character or action preset
+                # Switching styles updates style-scoped scenes without touching chosen character, action or outfit preset
                 page.locator("#wb-action-preset-trigger").click()
                 page.wait_for_timeout(120)
-                page.locator("#wb-action-preset-list [data-action-id='cool_sunglasses']").click()
-                self.assertEqual(page.locator("#wb-action-label").inner_text().strip(), "戴墨镜叉腰")
+                page.locator("#wb-action-preset-list [data-action-id='hands_on_hips']").click()
+                self.assertEqual(page.locator("#wb-action-label").inner_text().strip(), "双手叉腰")
+
+                page.locator("#wb-outfit-preset-trigger").click()
+                page.wait_for_timeout(120)
+                page.locator("#wb-outfit-preset-list [data-outfit-id='cool_sunglasses']").click()
+                self.assertEqual(page.locator("#wb-outfit-label").inner_text().strip(), "酷黑墨镜")
 
                 page.locator("#wb-world-grid [data-world-id='shuimo_ink']").click()
                 page.wait_for_timeout(120)
@@ -102,8 +107,20 @@ class TestWebE2E(unittest.TestCase):
                 self.assertEqual(page.locator("#wb-scene-preset-list [data-preset-id='shuimo_mountain']").count(), 1)
                 self.assertEqual(page.locator("#wb-scene-preset-list [data-preset-id='rainy_store']").count(), 0)
                 page.locator("#wb-scene-preset-list [data-preset-id='shuimo_mountain']").click()
-                # Action preset stays completely independent after picking a style-scoped scene!
-                self.assertEqual(page.locator("#wb-action-label").inner_text().strip(), "戴墨镜叉腰")
+                # Action & outfit stay completely independent after picking a style-scoped scene!
+                self.assertEqual(page.locator("#wb-action-label").inner_text().strip(), "双手叉腰")
+                self.assertEqual(page.locator("#wb-outfit-label").inner_text().strip(), "酷黑墨镜")
+
+                # Switching workbench creation type to pure-white sticker hides style/scene & defaults ratio to 1:1
+                page.locator("#wb-creation-type-seg [data-creation-type='sticker']").click()
+                page.wait_for_timeout(120)
+                self.assertTrue(page.locator("#wb-style-section").is_hidden())
+                self.assertTrue(page.locator("#wb-scene-section").is_hidden())
+                self.assertEqual(page.locator("#wb-ratio-select").input_value(), "1:1")
+                page.locator("#wb-creation-type-seg [data-creation-type='scene']").click()
+                page.wait_for_timeout(120)
+                self.assertFalse(page.locator("#wb-style-section").is_hidden())
+                self.assertEqual(page.locator("#wb-ratio-select").input_value(), "3:4")
 
                 page.locator("#wb-channel-select").select_option("cloud_ref")
                 page.locator("#wb-count-seg [data-gen-count='2']").click()
@@ -393,13 +410,47 @@ class TestWebE2E(unittest.TestCase):
                 page.locator("#composer-deck-summary").click()
                 self.assertFalse(page.locator("#composer-deck-grid").is_hidden())
 
-                # Action preset clear button & mode popover multi-character card strip
+                # Action & outfit preset clear buttons, chat creation-type dropdown, and mode popover multi-character card strip
                 page.locator("#action-picker-trigger").click()
                 page.wait_for_function("() => document.querySelector('#action-popover')?.matches(':popover-open') === true", timeout=5000)
-                page.locator("#action-preset-list [data-action-id='hold_hot_drink']").click()
+                page.locator("#action-preset-list [data-action-id='wave_hello']").click()
                 self.assertFalse(page.locator("#clear-action-preset-btn").is_hidden())
                 page.locator("#clear-action-preset-btn").click()
-                self.assertEqual(page.locator("#chip-action-label").inner_text().strip(), "动作")
+                self.assertEqual(page.locator("#chip-action-label").inner_text().strip(), "动作与表情")
+
+                page.locator("#outfit-picker-trigger").click()
+                page.wait_for_function("() => document.querySelector('#outfit-popover')?.matches(':popover-open') === true", timeout=5000)
+                page.locator("#outfit-preset-list [data-outfit-id='hot_drink']").click()
+                self.assertFalse(page.locator("#clear-outfit-preset-btn").is_hidden())
+                page.locator("#clear-outfit-preset-btn").click()
+                self.assertEqual(page.locator("#chip-outfit-label").inner_text().strip(), "装扮与道具")
+
+                # Chat toolbar collapsible dropdown toggles sticker mode cleanly (2 slots, hides style/scene/enhance, 1:1)
+                page.locator("#creation-type-trigger").click()
+                page.wait_for_function("() => document.querySelector('#creation-type-popover')?.matches(':popover-open') === true", timeout=5000)
+                page.locator("#creation-type-popover [data-creation-type='sticker']").click()
+                page.wait_for_timeout(120)
+                self.assertEqual(page.locator("#chat-creation-type-label").inner_text().strip(), "纯白表情包")
+                self.assertTrue(page.locator("#composer-slot-style").is_hidden())
+                self.assertTrue(page.locator("#composer-slot-scene").is_hidden())
+                self.assertTrue(page.locator("#enhance-btn").is_hidden())
+                self.assertIn("1:1", page.locator("#chat-spec-bundle-label").inner_text())
+
+                # Auto-caption lives in bottom toolbar and stays accessible in sticker mode
+                page.locator("#auto-caption-trigger").click()
+                page.wait_for_function("() => document.querySelector('#auto-caption-popover')?.matches(':popover-open') === true", timeout=5000)
+                page.locator("#auto-caption-popover [data-auto-cap-style='redbar']").click()
+                self.assertFalse(page.locator("#clear-auto-cap-slot-btn").is_hidden())
+                page.locator("#clear-auto-cap-slot-btn").click()
+                self.assertTrue(page.locator("#clear-auto-cap-slot-btn").is_hidden())
+
+                # Switch back to scene mode via collapsible dropdown
+                page.locator("#creation-type-trigger").click()
+                page.wait_for_function("() => document.querySelector('#creation-type-popover')?.matches(':popover-open') === true", timeout=5000)
+                page.locator("#creation-type-popover [data-creation-type='scene']").click()
+                page.wait_for_timeout(120)
+                self.assertFalse(page.locator("#composer-slot-style").is_hidden())
+                self.assertFalse(page.locator("#enhance-btn").is_hidden())
 
                 page.locator("#mode-trigger").click()
                 page.wait_for_function("() => document.querySelector('#mode-popover')?.matches(':popover-open') === true", timeout=5000)

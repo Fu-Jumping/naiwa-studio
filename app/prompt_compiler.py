@@ -5,11 +5,12 @@ Key architectural principles validated by local Qwen-Image-2.1 benchmarks:
 2. Blank target-ratio canvas placed at <image1> unlocks all 8 aspect ratios AND prevents style
    reference boards from locking the background composition when the user describes a new scene.
 3. Two-layer conflict resolution:
-   - Layer 1 (Structural mutual exclusion): style mode (world/custom/ref) isolates branches;
-     solid white background is OFF by default.
+   - Layer 1 (Structural mutual exclusion): creation_type ("scene" | "sticker") completely isolates
+     pure-white meme sticker generation from style/scene presets; style mode (world/custom/ref)
+     isolates scene branches.
    - Layer 2 (Chinese intent detection + 4-slot yielding): lighting/time conflicts yield only the
      style's `lighting` slot while keeping texture/medium/palette; photographic/neon lighting
-     styles drop their clashing board cleanly; scene location conflicts yield `solid_bg` unless forced.
+     styles drop their clashing board cleanly.
 4. Anatomy-aware guardrails protect armless (奶蛋/奶豆), quadruped (奶狗/奶猫), and biped
    characters without leaking unmentioned example props or overriding user action poses.
 """
@@ -37,6 +38,7 @@ SCENE_LOCATION_KEYWORDS: tuple[str, ...] = (
     "火车", "舞台", "雪道", "滑雪场", "网吧", "游艇", "木栈道", "栈桥", "展墙", "展台", "展示台",
     "画廊", "山巅", "崖畔", "悬崖", "海浪", "礁石", "山丘", "雨巷", "灯塔", "拱门", "壁龛",
     "河湾", "村庄", "标本", "小径", "长椅", "小院", "柜台", "沙发",
+    "十字路口", "路口", "街道", "马路", "路灯", "广场", "小巷",
 )
 
 # Explicit time-of-day words outweigh ambient objects like "路灯" / "晴朗"
@@ -157,6 +159,7 @@ STYLE_NO_TEXT_RE = re.compile(
 )
 
 _ABSTRACT_HOLD_OBJECT = r"(?!希望|梦想|期待|幻想|心态|想法|侥幸|目的|态度|信心|决心|怀疑|好奇|善意|恶意)"
+_VALID_CREATION_TYPES = frozenset({"scene", "sticker"})
 _VALID_STYLE_MODES = frozenset({"world", "custom", "ref"})
 _VALID_GEN_MODES = frozenset({"single", "batch", "group"})
 
@@ -231,18 +234,17 @@ NON_BIPED_MIXED_HAND_VERB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
 class CompileRequest:
     char_ids: list[str]
     gen_mode: str = "single"  # "single" | "batch" | "group"
+    creation_type: str = "scene"  # "scene" | "sticker"
     scene_text: str = ""
     scene_preset_id: str = "free"
     action_preset_id: str = "none"
+    outfit_preset_id: str = "none"
     style_mode: str = "world"  # "world" | "custom" | "ref"
     style_id: str | None = None
     custom_style_text: str = ""
     style_ref_path: Path | None = None
     ratio: str = "3:4"
-    solid_bg: bool = False
-    force_solid_bg: bool = False
     force_preset_lighting: bool = False
-    auto_yield_bg: bool = True
     auto_yield_light: bool = True
     allow_direct_scene_embed: bool = True
     quality: str = "turbo"
@@ -838,6 +840,83 @@ def _resolve_action_text_for_chars(action_cfg: dict[str, Any], target_chars: lis
     return "；".join(parts)
 
 
+def _adapt_outfit_text_for_scene(outfit_id: str, text: str, raw_scene_text: str) -> str:
+    if outfit_id == "ramen_bowl" and "火锅" in raw_scene_text and text:
+        adapted = re.sub(r"(?:热气腾腾的|热腾腾的)?拉面", "热腾腾的火锅与面条", text)
+        return adapted.replace("一大碗热腾腾的火锅与面条", "一锅热腾腾的火锅与面条")
+    return text
+
+
+def _resolve_behavior_for_chars(
+    action_cfg: dict[str, Any],
+    outfit_cfg: dict[str, Any],
+    target_chars: list[dict[str, Any]],
+    raw_scene_text: str,
+) -> tuple[str, str, str]:
+    """Return `(action_text, outfit_text, combined_behavior_text)` resolving anatomy & hand conflicts."""
+    action_text = _resolve_action_text_for_chars(action_cfg, target_chars)
+    outfit_id = str(outfit_cfg.get("id") or "none")
+    if outfit_id == "none" or not str(outfit_cfg.get("text") or "").strip():
+        return action_text, "", action_text
+
+    hand_use = str(action_cfg.get("hand_use") or "none") if action_text else "none"
+    needs_hands = str(outfit_cfg.get("needs_hands") or "none")
+    use_placed_for_biped = (
+        hand_use == "two" and needs_hands in ("one", "two")
+    ) or (
+        hand_use == "one" and needs_hands == "two"
+    )
+    one_hand_each = hand_use == "one" and needs_hands == "one"
+
+    biped_raw = (
+        str(outfit_cfg.get("placed_text") or outfit_cfg.get("text") or "").strip()
+        if use_placed_for_biped
+        else str(outfit_cfg.get("text") or "").strip()
+    )
+    if one_hand_each and biped_raw:
+        biped_raw = f"另一只手{biped_raw.removeprefix('手里').removeprefix('手')}（严格保持只有双臂绝不长出多余手臂）"
+    biped_raw = _adapt_outfit_text_for_scene(outfit_id, biped_raw, raw_scene_text)
+
+    armless_raw = _adapt_outfit_text_for_scene(
+        outfit_id,
+        str(outfit_cfg.get("armless_text") or outfit_cfg.get("placed_text") or outfit_cfg.get("text") or "").strip(),
+        raw_scene_text,
+    )
+    quad_raw = _adapt_outfit_text_for_scene(
+        outfit_id,
+        str(outfit_cfg.get("quadruped_text") or outfit_cfg.get("placed_text") or outfit_cfg.get("text") or "").strip(),
+        raw_scene_text,
+    )
+
+    anatomies = {str(c.get("anatomy") or "biped") for c in target_chars}
+    if len(anatomies) == 1:
+        only = next(iter(anatomies))
+        if only == "armless":
+            outfit_text = armless_raw
+        elif only == "quadruped":
+            outfit_text = quad_raw
+        else:
+            outfit_text = biped_raw
+    else:
+        parts: list[str] = []
+        bipeds = [c["name"] for c in target_chars if (c.get("anatomy") or "biped") == "biped"]
+        armless = [c["name"] for c in target_chars if c.get("anatomy") == "armless"]
+        quads = [c["name"] for c in target_chars if c.get("anatomy") == "quadruped"]
+        if bipeds:
+            parts.append(f"{'、'.join(bipeds)}{biped_raw}")
+        if armless:
+            parts.append(f"{'、'.join(armless)}{armless_raw}")
+        if quads:
+            parts.append(f"{'、'.join(quads)}{quad_raw}")
+        outfit_text = "；".join(parts)
+
+    if action_text and outfit_text:
+        combined = f"{outfit_text}，同时{action_text}" if (needs_hands == "none") else f"{action_text}，{outfit_text}"
+    else:
+        combined = action_text or outfit_text
+    return action_text, outfit_text, combined
+
+
 @dataclass
 class _SliceContext:
     req: CompileRequest
@@ -845,16 +924,18 @@ class _SliceContext:
     presets: PresetBundle
     label: str
     canvas_size: tuple[int, int]
+    creation_type: str
     norm_style_id: str
     raw_scene_text: str
     scene_text: str
     action_text: str
     action_label: str
+    outfit_text: str
+    outfit_label: str
+    behavior_text: str
     action_clause: str
     wants_explicit_text: bool
     matched_loc: str | None
-    has_official_env_scene: bool
-    effective_solid_bg: bool
     char_paths: list[Path]
     combined_behavior: str
     anatomy_clause: str
@@ -908,7 +989,10 @@ def _build_slice_context(
     label: str,
     media_resolver: Any | None,
 ) -> _SliceContext:
-    if req.style_mode not in _VALID_STYLE_MODES:
+    creation_type = (req.creation_type or "scene").strip() or "scene"
+    if creation_type not in _VALID_CREATION_TYPES:
+        raise ValueError(f"不支持的创作类型：{creation_type}")
+    if creation_type == "scene" and req.style_mode not in _VALID_STYLE_MODES:
         raise ValueError(f"不支持的风格模式：{req.style_mode}")
 
     ratio_cfg = presets.get_ratio(req.ratio, strict=True)
@@ -916,23 +1000,28 @@ def _build_slice_context(
     norm_style_id = (req.style_id or "").strip() or presets.defaults["style_id"]
     raw_scene_text = (req.scene_text or "").strip()
     action_id = (req.action_preset_id or "none").strip() or "none"
+    outfit_id = (req.outfit_preset_id or "none").strip() or "none"
     action_cfg = presets.get_action(action_id, strict=(action_id != "none"))
-    action_text = _resolve_action_text_for_chars(action_cfg, target_chars)
-    if action_id == "eat_noodles" and "火锅" in raw_scene_text and action_text:
-        action_text = re.sub(r"(?:热气腾腾的|热腾腾的)?拉面", "热腾腾的火锅与面条", action_text)
-        action_text = action_text.replace("一大碗热腾腾的火锅与面条", "一锅热腾腾的火锅与面条")
+    outfit_cfg = presets.get_outfit(outfit_id, strict=(outfit_id != "none"))
+
+    action_text, outfit_text, behavior_text = _resolve_behavior_for_chars(
+        action_cfg, outfit_cfg, target_chars, raw_scene_text
+    )
     action_label = str(action_cfg.get("label") or "") if action_text else ""
-    action_clause = f"角色动作与随身装扮：{action_text}；" if action_text else ""
+    outfit_label = str(outfit_cfg.get("label") or "") if outfit_text else ""
+    action_clause = f"角色动作与随身装扮：{behavior_text}；" if behavior_text else ""
     conflicts: list[dict[str, str]] = []
     slots_used: dict[str, str] = {}
     if action_label:
         slots_used["action"] = action_label
+    if outfit_label:
+        slots_used["outfit"] = outfit_label
 
     scene_text, anatomy_notices = _adapt_scene_text_for_anatomy(raw_scene_text, target_chars)
     conflicts.extend(anatomy_notices)
     if req.quality == "turbo" and (
         action_id in STRONG_EMOTION_ACTION_IDS
-        or _first_match(f"{raw_scene_text} {action_text}", STRONG_EMOTION_KEYWORDS) is not None
+        or _first_match(f"{raw_scene_text} {behavior_text}", STRONG_EMOTION_KEYWORDS) is not None
     ):
         conflicts.append(
             {
@@ -942,31 +1031,16 @@ def _build_slice_context(
                 "override_label": "改用标准精绘",
             }
         )
-    wants_explicit_text = _has_explicit_text_request(f"{raw_scene_text} {action_text}")
+    wants_explicit_text = _has_explicit_text_request(f"{raw_scene_text} {behavior_text}")
 
-    # Unified check: style_mode == "ref" MUST have a valid uploaded reference image (even on solid white!)
-    if req.style_mode == "ref":
+    # Only scene mode checks style_mode == "ref"; sticker mode ignores all style/scene inputs completely
+    if creation_type == "scene" and req.style_mode == "ref":
         if not req.style_ref_path or not Path(req.style_ref_path).is_file():
             raise ValueError("请先上传一张风格参考图，或切换到「风格库 / 自定义画风」后再生成。")
 
-    # Layer 1 & Layer 2 conflict check: solid white background vs explicit scene description
     matched_loc = _first_match(scene_text, SCENE_LOCATION_KEYWORDS)
-    has_official_env_scene = bool(req.scene_preset_id and req.scene_preset_id != "free" and raw_scene_text)
-    effective_solid_bg = bool(req.solid_bg)
-    if effective_solid_bg and (matched_loc or has_official_env_scene) and req.auto_yield_bg and not req.force_solid_bg:
-        effective_solid_bg = False
-        yield_reason = f"场景词“{matched_loc}”" if matched_loc else "预设环境场景"
-        conflicts.append(
-            {
-                "type": "solid_bg_yielded",
-                "message": f"检测到{yield_reason}，已自动让位关闭纯白底以渲染完整环境",
-                "override_key": "force_solid_bg",
-                "override_label": "强制纯白底",
-            }
-        )
-
     char_paths = [_resolve_char_sheet_path(ch, presets, media_resolver) for ch in target_chars]
-    combined_behavior = f"{raw_scene_text} {action_text}".strip()
+    combined_behavior = f"{raw_scene_text} {action_text} {outfit_text}".strip()
     anatomy_clause = _anatomy_guardrail(target_chars, combined_behavior)
     anatomy_part = f"{anatomy_clause}；" if anatomy_clause else ""
     return _SliceContext(
@@ -975,16 +1049,18 @@ def _build_slice_context(
         presets=presets,
         label=label,
         canvas_size=canvas_size,
+        creation_type=creation_type,
         norm_style_id=norm_style_id,
         raw_scene_text=raw_scene_text,
         scene_text=scene_text,
         action_text=action_text,
         action_label=action_label,
+        outfit_text=outfit_text,
+        outfit_label=outfit_label,
+        behavior_text=behavior_text,
         action_clause=action_clause,
         wants_explicit_text=wants_explicit_text,
         matched_loc=matched_loc,
-        has_official_env_scene=has_official_env_scene,
-        effective_solid_bg=effective_solid_bg,
         char_paths=char_paths,
         combined_behavior=combined_behavior,
         anatomy_clause=anatomy_clause,
@@ -995,51 +1071,34 @@ def _build_slice_context(
     )
 
 
-def _compile_solid_white_task(ctx: _SliceContext) -> CompiledTask:
-    req = ctx.req
-    style_desc = ""
-    lighting_tail = "柔和立体影棚光影"
+def _compile_sticker_task(ctx: _SliceContext) -> CompiledTask:
     ref_imgs = list(ctx.char_paths)
-    if req.style_mode == "custom" and req.custom_style_text.strip():
-        style_desc = f"，画面质感与笔触参考：{req.custom_style_text.strip()}"
-    elif req.style_mode == "ref" and req.style_ref_path:
-        style_idx = 2 + len(ctx.char_paths)
-        ref_imgs.append(Path(req.style_ref_path))
-        style_desc = f"，主体笔触与材质风格参考 <image{style_idx}>，但完全去掉其原有背景只保留纯白底"
-    elif req.style_mode == "world":
-        st = ctx.presets.get_style(ctx.norm_style_id, strict=True)
-        if st["id"] in NON_PHOTO_MATERIAL_STYLES:
-            tex = _strip_no_text_clause(st["slots"]["texture"], ctx.wants_explicit_text)
-            style_desc = f"，主体材质与笔触呈现{st['name']}风格（{tex}）"
-            if st["id"] in FLAT_MEDIA_STYLES:
-                lighting_tail = "干净平面插画/版画表现，边缘利落无杂乱背景阴影"
-
-    if ctx.action_text and ctx.scene_text:
-        scene_clause = f"动作、装扮与神态：{ctx.action_text}；补充细节：{ctx.scene_text}"
-    elif ctx.action_text:
-        scene_clause = f"动作、装扮与神态：{ctx.action_text}"
+    if ctx.behavior_text and ctx.scene_text:
+        detail_clause = f"动作、装扮与神态：{ctx.behavior_text}；补充细节：{ctx.scene_text}"
+    elif ctx.behavior_text:
+        detail_clause = f"动作、装扮与神态：{ctx.behavior_text}"
     elif ctx.scene_text:
-        scene_clause = f"动作与表情：{ctx.scene_text}"
+        detail_clause = f"动作、装扮与表情：{ctx.scene_text}"
     else:
-        scene_clause = "正面可爱生动表情全身居中特写"
-    if req.force_solid_bg and (ctx.matched_loc or ctx.has_official_env_scene):
-        scene_clause += "（忽略上述文字中的地点与环境背景，只保留角色表情、动作与随身装扮，绝不绘制门窗、店铺、街道或室内外场景）"
-    if ctx.anatomy_clause and style_desc:
-        solid_body_tail = f"{ctx.anatomy_clause}{style_desc}；"
-    elif ctx.anatomy_clause:
-        solid_body_tail = f"{ctx.anatomy_clause}；"
-    elif style_desc:
-        solid_body_tail = f"{style_desc.lstrip('，')}；"
-    else:
-        solid_body_tail = ""
+        detail_clause = "正面可爱生动表情全身居中特写"
+    if ctx.matched_loc:
+        detail_clause += (
+            "（严格忽略上述文字中的地点、建筑或环境背景，只提取角色的表情、动作、装扮与随身道具，"
+            "绝不绘制门窗、店铺、街道、墙面或任何室内外环境背景）"
+        )
     instruction = (
         f"在 <image1> 的纯净纯白色画布上居中绘制单幅高清表情包立绘："
-        f"{_describe_char_refs(ctx.target_chars, 2)}；{scene_clause}；{solid_body_tail}"
-        f"背景必须保持绝对纯净无杂物的纯白色（#FFFFFF），{lighting_tail}，{_text_tail_clause(ctx.wants_explicit_text, solid_white=True)}。"
+        f"{_describe_char_refs(ctx.target_chars, 2)}；{detail_clause}；"
+        f"角色保持参考图原本的哑光软胶立体玩偶质感与配色（绝不套用其他画风滤镜）；"
+        f"{ctx.anatomy_part}"
+        f"背景必须保持绝对纯净无杂物的纯白色（#FFFFFF），柔和立体影棚光影，"
+        f"{_text_tail_clause(ctx.wants_explicit_text, solid_white=True)}。"
     )
     white_slots = {"background": "纯净纯白底 (#FFFFFF)"}
     if ctx.action_label:
         white_slots["action"] = ctx.action_label
+    if ctx.outfit_label:
+        white_slots["outfit"] = ctx.outfit_label
     return CompiledTask(
         target_char_ids=[c["id"] for c in ctx.target_chars],
         label=ctx.label,
@@ -1050,7 +1109,7 @@ def _compile_solid_white_task(ctx: _SliceContext) -> CompiledTask:
         instruction=instruction,
         conflicts_resolved=ctx.conflicts,
         slots_used=white_slots,
-        style_name="纯白底",
+        style_name="纯白表情包",
     )
 
 
@@ -1071,6 +1130,8 @@ def _compile_custom_style_task(ctx: _SliceContext) -> CompiledTask:
     custom_slots = {"custom_style": custom_style}
     if ctx.action_label:
         custom_slots["action"] = ctx.action_label
+    if ctx.outfit_label:
+        custom_slots["outfit"] = ctx.outfit_label
     return CompiledTask(
         target_char_ids=[c["id"] for c in ctx.target_chars],
         label=ctx.label,
@@ -1138,6 +1199,8 @@ def _compile_ref_style_task(ctx: _SliceContext) -> CompiledTask:
         ref_slots["style_cues"] = visual_cues
     if ctx.action_label:
         ref_slots["action"] = ctx.action_label
+    if ctx.outfit_label:
+        ref_slots["outfit"] = ctx.outfit_label
     return CompiledTask(
         target_char_ids=[c["id"] for c in ctx.target_chars],
         label=ctx.label,
@@ -1441,8 +1504,8 @@ def _compile_single_slice(
     media_resolver: Any | None = None,
 ) -> CompiledTask:
     ctx = _build_slice_context(req, target_chars, presets, label, media_resolver)
-    if ctx.effective_solid_bg:
-        return _compile_solid_white_task(ctx)
+    if ctx.creation_type == "sticker":
+        return _compile_sticker_task(ctx)
     if req.style_mode == "custom":
         return _compile_custom_style_task(ctx)
     if req.style_mode == "ref":
@@ -1459,7 +1522,9 @@ def compile_generation_tasks(
     """Compile a user request into one or more atomic generation tasks (single / batch / group)."""
     if req.gen_mode not in _VALID_GEN_MODES:
         raise ValueError(f"不支持的生成模式：{req.gen_mode}")
-    if req.style_mode not in _VALID_STYLE_MODES:
+    if (req.creation_type or "scene") not in _VALID_CREATION_TYPES:
+        raise ValueError(f"不支持的创作类型：{req.creation_type}")
+    if (req.creation_type or "scene") == "scene" and req.style_mode not in _VALID_STYLE_MODES:
         raise ValueError(f"不支持的风格模式：{req.style_mode}")
 
     raw_ids = req.char_ids or [presets.defaults["char_id"]]

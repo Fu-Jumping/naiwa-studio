@@ -13,6 +13,9 @@
       styleWorlds = presets.styles;
       scenePresets = presets.scenes;
       actionPresets = presets.actions || [];
+      outfitPresets = presets.outfits || [];
+      outfitCategories = presets.outfit_categories || [];
+      creationTypes = presets.creation_types || [];
       aspectRatios = presets.aspect_ratios.map((r) => r.id);
       sessions = boot.sessions || [];
       serverSettings = boot.settings || {};
@@ -31,13 +34,11 @@
       }
       state.speed = serverSettings.quality || "turbo";
       state.submitKey = serverSettings.submit_key || "enter";
-      state.autoYieldBg = serverSettings.auto_yield_bg !== false;
       state.autoYieldLight = serverSettings.auto_yield_light !== false;
 
       $("#setting-keep-versions").checked = serverSettings.keep_versions !== false;
       if ($("#setting-prevent-sleep")) $("#setting-prevent-sleep").checked = serverSettings.prevent_sleep !== false;
       if ($("#setting-update-check")) $("#setting-update-check").checked = serverSettings.update_check_enabled !== false;
-      $("#setting-auto-yield-bg").checked = state.autoYieldBg;
       $("#setting-auto-yield-light").checked = state.autoYieldLight;
       $$("#setting-submit-key-seg .mini-seg-btn").forEach((x) => x.classList.toggle("active", x.dataset.submitKey === state.submitKey));
       $$("#setting-queue-seg .mini-seg-btn").forEach((x) => x.classList.toggle("active", x.dataset.queueMode === (serverSettings.queue_mode || "queue")));

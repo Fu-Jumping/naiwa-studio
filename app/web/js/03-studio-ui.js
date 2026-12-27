@@ -162,6 +162,38 @@
 
     syncStyleModeControls();
 
+    const isSticker = state.creationType === "sticker";
+    const ctMeta = creationTypes.find((t) => t.id === state.creationType) || {
+      id: state.creationType,
+      label: isSticker ? "纯白表情包" : "场景画作",
+      icon: isSticker ? "ph-smiley-sticker" : "ph-image-square",
+    };
+    if ($("#chat-creation-type-label")) $("#chat-creation-type-label").textContent = ctMeta.label;
+    if ($("#chat-creation-type-icon")) $("#chat-creation-type-icon").className = `ph ${ctMeta.icon}`;
+    if ($("#creation-type-trigger")) $("#creation-type-trigger").classList.toggle("has-active", isSticker);
+    $$("[data-creation-type]").forEach((el) => {
+      const act = el.dataset.creationType === state.creationType;
+      el.classList.toggle("active", act);
+      el.setAttribute("aria-pressed", String(act));
+    });
+
+    if ($("#composer-slot-style")) $("#composer-slot-style").hidden = isSticker;
+    if ($("#composer-slot-scene")) $("#composer-slot-scene").hidden = isSticker;
+    if ($("#composer-deck-grid")) $("#composer-deck-grid").dataset.cols = isSticker ? "2" : "4";
+    if ($("#wb-style-section")) $("#wb-style-section").hidden = isSticker;
+    if ($("#wb-scene-section")) $("#wb-scene-section").hidden = isSticker;
+    if ($("#enhance-btn")) $("#enhance-btn").hidden = isSticker;
+    if ($("#wb-enhance-btn")) $("#wb-enhance-btn").hidden = isSticker;
+    if ($("#wb-desc-title")) $("#wb-desc-title").textContent = isSticker ? "动作与装扮补充" : "画面描述";
+    const descPlaceholder = isSticker
+      ? "描述角色的动作、表情、装扮或随身道具…"
+      : "描述你想生成的画面；选中多个角色时，将用同一套参数一次性生成整套角色图…";
+    const wbPlaceholder = isSticker
+      ? "描述角色的动作、表情、装扮或随身道具…"
+      : "描述想生成的环境、动作与氛围…";
+    if ($("#scene-input").placeholder !== descPlaceholder) $("#scene-input").placeholder = descPlaceholder;
+    if ($("#wb-scene-input").placeholder !== wbPlaceholder) $("#wb-scene-input").placeholder = wbPlaceholder;
+
     const styleScopedScenes = getStyleScopedScenes();
     const preset = styleScopedScenes.find((p) => p.id === state.scenePresetId) || styleScopedScenes[0];
     if (preset) {
@@ -179,7 +211,7 @@
     const action = actionPresets.find((a) => a.id === state.actionPresetId) || actionPresets[0];
     if (action) {
       const hasAction = action.id !== "none";
-      setComposerSlotState("composer-slot-action", hasAction, hasAction ? action.label : "动作", "clear-action-preset-btn");
+      setComposerSlotState("composer-slot-action", hasAction, hasAction ? action.label : "动作与表情", "clear-action-preset-btn");
       $("#wb-action-label").textContent = action.label;
       const actCls = `ph ${action.icon || "ph-user"}`;
       $("#chip-action-icon").className = actCls;
@@ -188,8 +220,18 @@
       $$("[data-action-id]").forEach((o) => o.classList.toggle("active", o.dataset.actionId === action.id));
     }
 
-    $("#solid-bg-switch").checked = state.solidBgRequested;
-    $("#wb-solid-bg-switch").checked = state.solidBgRequested;
+    const outfit = outfitPresets.find((o) => o.id === state.outfitPresetId) || outfitPresets[0];
+    if (outfit) {
+      const hasOutfit = outfit.id !== "none";
+      setComposerSlotState("composer-slot-outfit", hasOutfit, hasOutfit ? outfit.label : "装扮与道具", "clear-outfit-preset-btn");
+      if ($("#wb-outfit-label")) $("#wb-outfit-label").textContent = outfit.label;
+      const outCls = `ph ${outfit.icon || "ph-t-shirt"}`;
+      if ($("#chip-outfit-icon")) $("#chip-outfit-icon").className = hasOutfit ? outCls : "ph ph-t-shirt";
+      if ($("#wb-outfit-icon")) $("#wb-outfit-icon").className = hasOutfit ? outCls : "ph ph-t-shirt";
+      if ($("#wb-outfit-preset-trigger")) $("#wb-outfit-preset-trigger").classList.toggle("has-active", hasOutfit);
+      $$("[data-outfit-id]").forEach((o) => o.classList.toggle("active", o.dataset.outfitId === outfit.id));
+    }
+
     $("#wb-ratio-select").value = state.ratio;
     $$("#ratio-list .popover-option").forEach((o) => o.classList.toggle("active", o.dataset.ratio === state.ratio));
 

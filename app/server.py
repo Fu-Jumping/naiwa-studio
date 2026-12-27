@@ -126,6 +126,7 @@ def _create_local_backend(
 
 VALID_CHANNELS = {"local_qwen", "cloud_ref"}
 VALID_STYLE_MODES = {"world", "custom", "ref"}
+VALID_CREATION_TYPES = {"scene", "sticker"}
 MAX_RETAINED_TERMINAL_JOBS = 200
 EXPLICIT_MIME_MAP: dict[str, str] = {
     ".html": "text/html; charset=utf-8",
@@ -370,29 +371,35 @@ class JobManager:
             if gen_mode == "group" and len(char_ids) > 4:
                 raise ValueError("多人同框最多同时选择 4 位角色")
 
+            raw_creation_type = payload.get("creationType")
+            creation_type = "scene" if raw_creation_type is None else _parse_optional_str(raw_creation_type, "creationType", "scene").strip() or "scene"
+            if creation_type not in VALID_CREATION_TYPES:
+                raise ValueError(f"不支持的创作类型：{creation_type}")
+
             style_mode = str(payload.get("styleMode") or "world").strip()
-            if style_mode not in VALID_STYLE_MODES:
+            if creation_type == "scene" and style_mode not in VALID_STYLE_MODES:
                 raise ValueError(f"不支持的风格模式：{style_mode}")
 
             raw_world_id = payload.get("worldId")
             if raw_world_id is not None and not isinstance(raw_world_id, str):
                 raise ValueError("worldId 必须是字符串")
             style_id = (raw_world_id if isinstance(raw_world_id, str) else "").strip() or self.presets.defaults["style_id"]
-            if style_mode == "world":
+            if creation_type == "scene" and style_mode == "world":
                 self.presets.get_style(style_id, strict=True)
 
-            custom_style_text = str(payload.get("customStyleText") or "")[:300]
-            style_ref_url = str(payload.get("styleRefUrl") or "").strip()
+            custom_style_text = "" if creation_type == "sticker" else str(payload.get("customStyleText") or "")[:300]
+            style_ref_url = "" if creation_type == "sticker" else str(payload.get("styleRefUrl") or "").strip()
             style_ref_path = self.storage.resolve_media_url(style_ref_url) if style_ref_url else None
-            ratio = str(payload.get("ratio") or self.presets.defaults["ratio"]).strip()
+            default_ratio = "1:1" if creation_type == "sticker" else self.presets.defaults["ratio"]
+            ratio = str(payload.get("ratio") or default_ratio).strip()
             self.presets.get_ratio(ratio, strict=True)
 
             scene_text = str(payload.get("scene") or "")[:1000]
-            scene_preset_id = str(payload.get("scenePresetId") or "free")[:40]
-            action_preset_id = str(payload.get("actionPresetId") or "none").strip()[:40] or "none"
+            scene_preset_id = "free" if creation_type == "sticker" else str(payload.get("scenePresetId") or "free")[:40]
+            action_preset_id = _parse_optional_str(payload.get("actionPresetId"), "actionPresetId", "none").strip()[:40] or "none"
             self.presets.get_action(action_preset_id, strict=True)
-            solid_bg = bool(_parse_optional_bool(payload.get("solidBg"), "solidBg", False))
-            force_solid_bg = bool(_parse_optional_bool(payload.get("forceSolidBg"), "forceSolidBg", False))
+            outfit_preset_id = _parse_optional_str(payload.get("outfitPresetId"), "outfitPresetId", "none").strip()[:40] or "none"
+            self.presets.get_outfit(outfit_preset_id, strict=True)
             force_preset_lighting = bool(_parse_optional_bool(payload.get("forcePresetLighting"), "forcePresetLighting", False))
             reroll_work_id = str(payload.get("rerollWorkId") or "").strip() or None
             replace_existing = bool(_parse_optional_bool(payload.get("replaceActive"), "replaceActive", False))
@@ -435,18 +442,17 @@ class JobManager:
             req = CompileRequest(
                 char_ids=char_ids,
                 gen_mode=("group" if (reroll_work_id and gen_mode == "group" and len(char_ids) >= 2) else ("single" if reroll_work_id else gen_mode)),
+                creation_type=creation_type,
                 scene_text=scene_text,
                 scene_preset_id=scene_preset_id,
                 action_preset_id=action_preset_id,
-                style_mode=style_mode,
+                outfit_preset_id=outfit_preset_id,
+                style_mode=(style_mode if style_mode in VALID_STYLE_MODES else "world"),
                 style_id=style_id,
                 custom_style_text=custom_style_text,
                 style_ref_path=style_ref_path,
                 ratio=ratio,
-                solid_bg=solid_bg,
-                force_solid_bg=force_solid_bg,
                 force_preset_lighting=force_preset_lighting,
-                auto_yield_bg=bool(settings.get("auto_yield_bg", True)),
                 auto_yield_light=bool(settings.get("auto_yield_light", True)),
                 quality=quality,
             )
@@ -538,17 +544,18 @@ class JobManager:
                 session_id, run_id, active_run_idx, replace_run_id = self.storage.begin_run_in_session(
                     session_id,
                     {
+                        "creationType": creation_type,
                         "charIds": char_ids,
                         "genMode": gen_mode,
                         "genCount": gen_count,
-                        "styleMode": style_mode,
+                        "styleMode": (style_mode if style_mode in VALID_STYLE_MODES else "world"),
                         "worldId": style_id,
                         "customStyleText": custom_style_text,
                         "styleRefUrl": style_ref_url,
                         "ratio": ratio,
-                        "solidBg": solid_bg,
                         "scenePresetId": scene_preset_id,
                         "actionPresetId": action_preset_id,
+                        "outfitPresetId": outfit_preset_id,
                         "scene": scene_text,
                         "kind": kind,
                     },
@@ -1442,6 +1449,10 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
     def _post_enhance_prompt(self, path: str, body: dict[str, Any]) -> None:
         scene_text = str(body.get("scene") or "")[:1000]
+        creation_type = str(body.get("creationType") or "scene").strip()
+        if creation_type == "sticker":
+            self._send_json(HTTPStatus.OK, {"enhanced": scene_text})
+            return
         style_mode = str(body.get("styleMode") or "world")
         style_id = body.get("worldId")
         style = self.server.presets.get_style(str(style_id), strict=True) if (style_mode == "world" and style_id) else None

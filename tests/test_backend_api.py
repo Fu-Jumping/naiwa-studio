@@ -72,10 +72,11 @@ class TestBackendAPI(unittest.TestCase):
         self.assertIn("recommended_channel", ins.json())
 
     def test_multi_image_cloud_generation_caption_and_zip_export(self) -> None:
-        # 1. Generate 2 variations at 1:1 ratio with solid_bg
+        # 1. Generate 2 variations at 1:1 ratio in sticker mode (ignores world style completely)
         resp = requests.post(
             f"{self.base}/api/generate",
             json={
+                "creationType": "sticker",
                 "charIds": ["naidan"],
                 "genMode": "single",
                 "genCount": 2,
@@ -83,7 +84,8 @@ class TestBackendAPI(unittest.TestCase):
                 "worldId": "azure_horizon",
                 "ratio": "1:1",
                 "scene": "开心大笑表情特写",
-                "solidBg": True,
+                "actionPresetId": "happy_cheer",
+                "outfitPresetId": "cool_sunglasses",
                 "channel": "cloud_ref",
             },
             timeout=5,
@@ -754,7 +756,7 @@ class TestBackendAPI(unittest.TestCase):
             tmp_dir=self.data_dir / "tmp",
         )
         dummy_task_l17 = compile_generation_tasks(
-            CompileRequest(char_ids=["naiwa"], solid_bg=True),
+            CompileRequest(char_ids=["naiwa"], creation_type="sticker"),
             self.server.presets,
         )[0]
 
@@ -792,7 +794,7 @@ class TestBackendAPI(unittest.TestCase):
         ):
             g_cloud = orig_requests_post(
                 f"{self.base}/api/generate",
-                json={"charIds": ["naiwa"], "solidBg": True, "channel": "cloud_ref"},
+                json={"charIds": ["naiwa"], "creationType": "sticker", "channel": "cloud_ref"},
                 timeout=5,
             )
             self.assertEqual(g_cloud.status_code, 202)
@@ -830,7 +832,7 @@ class TestBackendAPI(unittest.TestCase):
             ).status_code,
             400,
         )
-        for bad_bool_field in ("solidBg", "forceSolidBg", "forcePresetLighting", "replaceActive"):
+        for bad_bool_field in ("forcePresetLighting", "replaceActive"):
             self.assertEqual(
                 requests.post(
                     f"{self.base}/api/generate",
@@ -840,9 +842,60 @@ class TestBackendAPI(unittest.TestCase):
                 400,
             )
         self.assertEqual(
-            requests.post(f"{self.base}/api/sessions", json={"solidBg": "false"}, timeout=5).status_code,
+            requests.post(
+                f"{self.base}/api/generate",
+                json={"charIds": ["naiwa"], "creationType": "bad_type", "channel": "cloud_ref"},
+                timeout=5,
+            ).status_code,
             400,
         )
+        self.assertEqual(
+            requests.post(
+                f"{self.base}/api/generate",
+                json={"charIds": ["naiwa"], "outfitPresetId": "bad_outfit", "channel": "cloud_ref"},
+                timeout=5,
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            requests.post(f"{self.base}/api/sessions", json={"creationType": "bad_type"}, timeout=5).status_code,
+            400,
+        )
+        self.assertEqual(
+            requests.post(f"{self.base}/api/sessions", json={"outfitPresetId": "bad_outfit"}, timeout=5).status_code,
+            400,
+        )
+        # Enhance prompt in sticker mode returns text unchanged without injecting environment words
+        enh_sticker = requests.post(
+            f"{self.base}/api/enhance-prompt",
+            json={"creationType": "sticker", "scene": "开心挥手"},
+            timeout=5,
+        )
+        self.assertEqual(enh_sticker.status_code, 200)
+        self.assertEqual(enh_sticker.json()["enhanced"], "开心挥手")
+        # Legacy session migration: solidBg -> creationType & compound actionPresetId -> split fields
+        from app.storage import StudioStorage
+        with tempfile.TemporaryDirectory() as mig_tmp:
+            mig_dir = Path(mig_tmp) / "data"
+            mig_dir.mkdir(parents=True, exist_ok=True)
+            (mig_dir / "sessions.json").write_text(
+                json.dumps([{
+                    "id": "s_old_1",
+                    "title": "旧纯白会话",
+                    "charIds": ["naiwa"],
+                    "solidBg": True,
+                    "actionPresetId": "cool_sunglasses",
+                    "runs": [],
+                }]),
+                encoding="utf-8",
+            )
+            mig_storage = StudioStorage(REPO_ROOT, self.server.presets, data_dir=mig_dir)
+            s_mig = mig_storage.get_session("s_old_1")
+            assert s_mig is not None
+            self.assertEqual(s_mig["creationType"], "sticker")
+            self.assertNotIn("solidBg", s_mig)
+            self.assertEqual(s_mig["actionPresetId"], "hands_on_hips")
+            self.assertEqual(s_mig["outfitPresetId"], "cool_sunglasses")
         self.assertEqual(
             requests.post(f"{self.base}/api/works/w_seed_101/star", json={"starred": "yes"}, timeout=5).status_code,
             400,
@@ -1803,7 +1856,8 @@ class TestBackendAPI(unittest.TestCase):
                 style_mode="world",
                 style_id="baroque_chiaroscuro",
                 scene_text="正午阳光明媚的户外海边木栈道，微风吹拂海浪闪亮",
-                action_preset_id="sip_milk_tea",
+                action_preset_id="none",
+                outfit_preset_id="milk_tea",
                 ratio="9:16",
             ),
             self.server.presets,

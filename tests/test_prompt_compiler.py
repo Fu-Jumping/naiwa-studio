@@ -149,30 +149,46 @@ class TestPromptCompiler(unittest.TestCase):
                 self.presets,
             )
 
-    def test_solid_bg_yields_to_scene_location_unless_forced(self) -> None:
-        req_yield = CompileRequest(
-            char_ids=["naidan"],
-            scene_text="在便利店门口喝热饮",
-            solid_bg=True,
-            force_solid_bg=False,
-            ratio="1:1",
-        )
-        t_yield = compile_generation_tasks(req_yield, self.presets)[0]
-        self.assertNotEqual(t_yield.reference_strategy, "solid_white_canvas")
-        self.assertTrue(any(c["type"] == "solid_bg_yielded" for c in t_yield.conflicts_resolved))
+    def test_sticker_mode_ignores_scene_locations_and_all_styles(self) -> None:
+        # Even with a concrete scene location word and an uploaded style_mode="ref" missing file,
+        # sticker mode ALWAYS locks pure white background (#FFFFFF) and uses character sheet(s) only!
+        t_loc = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naidan"],
+                creation_type="sticker",
+                scene_text="在便利店门口喝热饮",
+                style_mode="ref",
+                style_ref_path=None,
+                ratio="1:1",
+            ),
+            self.presets,
+        )[0]
+        self.assertEqual(t_loc.reference_strategy, "solid_white_canvas")
+        self.assertEqual(t_loc.canvas_color, (255, 255, 255))
+        self.assertEqual(t_loc.canvas_size, (1024, 1024))
+        self.assertEqual(len(t_loc.reference_images), 1)
+        self.assertEqual(t_loc.style_name, "纯白表情包")
+        self.assertEqual(t_loc.conflicts_resolved, [])
+        self.assertIn("严格忽略上述文字中的地点、建筑或环境背景", t_loc.instruction)
+        self.assertIn("绝不套用其他画风滤镜", t_loc.instruction)
+        self.assertIn("绝对严禁长出任何手臂", t_loc.instruction)
 
-        req_force = CompileRequest(
-            char_ids=["naidan"],
-            scene_text="在便利店门口喝热饮",
-            solid_bg=True,
-            force_solid_bg=True,
-            ratio="1:1",
-        )
-        t_force = compile_generation_tasks(req_force, self.presets)[0]
-        self.assertEqual(t_force.reference_strategy, "solid_white_canvas")
-        self.assertEqual(t_force.canvas_color, (255, 255, 255))
-        self.assertEqual(t_force.canvas_size, (1024, 1024))
-        self.assertIn("绝对严禁长出任何手臂", t_force.instruction)
+        # World styles (neon / shuimo) must NOT leak onto pure-white sticker images
+        for sid, forbidden in (("neon_rain_cyber", "霓虹"), ("shuimo_ink", "宣纸")):
+            t_st = compile_generation_tasks(
+                CompileRequest(
+                    char_ids=["naiwa"],
+                    creation_type="sticker",
+                    style_mode="world",
+                    style_id=sid,
+                    ratio="1:1",
+                ),
+                self.presets,
+            )[0]
+            self.assertEqual(t_st.reference_strategy, "solid_white_canvas")
+            self.assertEqual(len(t_st.reference_images), 1)
+            self.assertNotIn(forbidden, t_st.instruction)
+            self.assertIn("柔和立体影棚光影", t_st.instruction)
 
     def test_batch_and_group_multi_character_modes(self) -> None:
         req_batch = CompileRequest(
@@ -291,28 +307,29 @@ class TestPromptCompiler(unittest.TestCase):
         self.assertEqual(t_ccd.reference_strategy, "blank_canvas_first")
         self.assertFalse(any(c["type"] == "lighting_yielded" for c in t_ccd.conflicts_resolved))
 
-    def test_solid_bg_edge_cases_and_anatomy_guardrails(self) -> None:
-        # solid_bg + style_mode="ref" without file MUST still raise ValueError
+    def test_sticker_edge_cases_and_anatomy_guardrails(self) -> None:
+        # sticker mode + style_mode="ref" without file succeeds cleanly (ignores style_mode completely)
+        t_ref_ignored = compile_generation_tasks(
+            CompileRequest(char_ids=["naiwa"], creation_type="sticker", style_mode="ref", style_ref_path=None),
+            self.presets,
+        )[0]
+        self.assertEqual(t_ref_ignored.reference_strategy, "solid_white_canvas")
+        self.assertEqual(len(t_ref_ignored.reference_images), 1)
+
+        # sticker mode with invalid creation_type raises ValueError
         with self.assertRaises(ValueError):
             compile_generation_tasks(
-                CompileRequest(char_ids=["naiwa"], solid_bg=True, style_mode="ref", style_ref_path=None),
+                CompileRequest(char_ids=["naiwa"], creation_type="invalid_type"),
                 self.presets,
             )
 
-        # neon_rain_cyber must NOT inject neon rain texture onto pure-white sticker
-        t_white_neon = compile_generation_tasks(
-            CompileRequest(char_ids=["naiwa"], solid_bg=True, style_mode="world", style_id="neon_rain_cyber"),
-            self.presets,
-        )[0]
-        self.assertEqual(t_white_neon.reference_strategy, "solid_white_canvas")
-        self.assertNotIn("霓虹", t_white_neon.instruction)
-
-        # Flat ink style on solid_bg avoids studio-lighting contradiction
+        # sticker mode + world style ignores style board & studio/ink differences
         t_white_ink = compile_generation_tasks(
-            CompileRequest(char_ids=["naiwa"], solid_bg=True, style_mode="world", style_id="shuimo_ink"),
+            CompileRequest(char_ids=["naiwa"], creation_type="sticker", style_mode="world", style_id="shuimo_ink"),
             self.presets,
         )[0]
-        self.assertNotIn("柔和立体影棚光影", t_white_ink.instruction)
+        self.assertEqual(t_white_ink.reference_strategy, "solid_white_canvas")
+        self.assertIn("柔和立体影棚光影", t_white_ink.instruction)
 
         # Armless character with headwear + held prop keeps headwear natural and grounds held prop
         t_egg = compile_generation_tasks(
@@ -356,15 +373,16 @@ class TestPromptCompiler(unittest.TestCase):
         with self.assertRaises(ValueError):
             compile_generation_tasks(CompileRequest(char_ids=["naiwa"], ratio="99:1"), self.presets)
 
-    def test_orthogonal_action_presets_combine_with_style_scenes_and_anatomy_guardrails(self) -> None:
-        # Style-scoped scene (shuimo_ink -> shuimo_mountain) + independent Action (cool_sunglasses)
+    def test_split_action_and_outfit_presets_combine_and_prevent_hand_conflicts(self) -> None:
+        # Style-scoped scene (shuimo_ink -> shuimo_mountain) + action (hands_on_hips) + outfit (cool_sunglasses)
         shuimo_text = next(p["text"] for p in self.presets.scenes if p["id"] == "shuimo_mountain")
         t_mix = compile_generation_tasks(
             CompileRequest(
                 char_ids=["xiaonaiwa"],
                 scene_preset_id="shuimo_mountain",
                 scene_text=shuimo_text,
-                action_preset_id="cool_sunglasses",
+                action_preset_id="hands_on_hips",
+                outfit_preset_id="cool_sunglasses",
                 style_mode="world",
                 style_id="shuimo_ink",
                 ratio="3:4",
@@ -372,12 +390,54 @@ class TestPromptCompiler(unittest.TestCase):
             self.presets,
         )[0]
         self.assertIn("黑色墨镜", t_mix.instruction)
+        self.assertIn("双手叉腰", t_mix.instruction)
         self.assertIn("青松奇石", t_mix.instruction)
-        self.assertEqual(t_mix.slots_used.get("action"), "戴墨镜叉腰")
-        # Must NOT force visible green eyes or non-existent cream belly on xiaonaiwa when wearing sunglasses!
+        self.assertEqual(t_mix.slots_used.get("action"), "双手叉腰")
+        self.assertEqual(t_mix.slots_used.get("outfit"), "酷黑墨镜")
         self.assertNotIn("绿色圆眼", t_mix.instruction)
-        self.assertNotIn("浅米白圆肚皮", t_mix.instruction)
         self.assertIn("绝对严禁在镜框上方额外画出一双露出的眼睛", t_mix.instruction)
+
+        # Hand conflict coordination for biped:
+        # 1. two-hand action (hands_behind) + one-hand prop (milk_tea) -> placed_text!
+        t_two_plus_one = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                creation_type="sticker",
+                action_preset_id="hands_behind",
+                outfit_preset_id="milk_tea",
+                ratio="1:1",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("身前稳稳放着一杯插着吸管的珍珠奶茶", t_two_plus_one.instruction)
+        self.assertNotIn("手捧一杯", t_two_plus_one.instruction)
+
+        # 2. one-hand action (wave_hello) + one-hand prop (umbrella) -> single-hand coordination clause!
+        t_one_plus_one = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                creation_type="sticker",
+                action_preset_id="wave_hello",
+                outfit_preset_id="umbrella",
+                ratio="1:1",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("另一只手", t_one_plus_one.instruction)
+        self.assertIn("绝不长出多余手臂", t_one_plus_one.instruction)
+
+        # 3. one-hand action (wave_hello) + two-hand prop (ramen_bowl) -> placed_text!
+        t_one_plus_two = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                creation_type="sticker",
+                action_preset_id="wave_hello",
+                outfit_preset_id="ramen_bowl",
+                ratio="1:1",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("身前稳稳摆着一大碗热气腾腾的拉面", t_one_plus_two.instruction)
 
         # Verify all 8 character identity anchors rely on 3-view sheets rather than conflicting eye/expression essays
         for v in self.presets.variants:
@@ -388,30 +448,29 @@ class TestPromptCompiler(unittest.TestCase):
             self.assertNotIn("弯月眯眼", anc, f"Hardcoded expression in {v['id']} breaks sunglasses/sleeping/sad prompts")
             self.assertNotIn("开心笑嘴", anc, f"Hardcoded smile in {v['id']} breaks sad/crying prompts")
 
-        # Action preset alone on pure-white sticker mode MUST NOT trigger location yield
+        # Sticker mode with outfit alone triggers armless guardrail cleanly
         t_sticker = compile_generation_tasks(
             CompileRequest(
                 char_ids=["naidan"],
+                creation_type="sticker",
                 scene_text="",
-                action_preset_id="hold_hot_drink",
-                solid_bg=True,
+                outfit_preset_id="hot_drink",
                 ratio="1:1",
             ),
             self.presets,
         )[0]
         self.assertEqual(t_sticker.reference_strategy, "solid_white_canvas")
         self.assertIn("温热饮品", t_sticker.instruction)
-        # Armless guardrail triggers from action_preset_id even when scene_text is empty!
         self.assertIn("绝对严禁长出任何手臂", t_sticker.instruction)
         self.assertNotIn("双手捧着", t_sticker.instruction)
         self.assertIn("身前地面稳稳放着", t_sticker.instruction)
 
-        # Quadruped + eat_noodles action MUST use quadruped_text (zero chopsticks!)
+        # Quadruped + ramen_bowl outfit MUST use quadruped_text (zero chopsticks!)
         t_cat_noodle = compile_generation_tasks(
             CompileRequest(
                 char_ids=["naimao"],
                 scene_text="",
-                action_preset_id="eat_noodles",
+                outfit_preset_id="ramen_bowl",
                 style_mode="world",
                 style_id="ukiyoe_woodblock",
                 ratio="16:9",
@@ -419,17 +478,16 @@ class TestPromptCompiler(unittest.TestCase):
             self.presets,
         )[0]
         self.assertNotIn("举起筷子", t_cat_noodle.instruction)
-        self.assertIn("趴在碗边低头准备大口嗦面", t_cat_noodle.instruction)
         self.assertIn("面条留在碗里绝不垂挂出口腔", t_cat_noodle.instruction)
-        # Naimao non-sleeping action MUST lock its iconic wide-set open green eyes & forbid generic cat nose/whiskers!
         self.assertIn("宽眼距绿色圆眼", t_cat_noodle.instruction)
         self.assertIn("绝对不要画成闭眼普通卡通猫", t_cat_noodle.instruction)
 
-        # When naimao explicitly sleeps (doze_blanket), open-eye lock yields cleanly so sleeping works!
+        # When naimao sleeps (sleepy_doze + soft_blanket), open-eye lock yields cleanly!
         t_cat_sleep = compile_generation_tasks(
             CompileRequest(
                 char_ids=["naimao"],
-                action_preset_id="doze_blanket",
+                action_preset_id="sleepy_doze",
+                outfit_preset_id="soft_blanket",
                 style_mode="world",
                 style_id="pastel_mist",
             ),
@@ -438,12 +496,12 @@ class TestPromptCompiler(unittest.TestCase):
         self.assertNotIn("宽眼距绿色圆眼", t_cat_sleep.instruction)
         self.assertIn("无三角形猫鼻头", t_cat_sleep.instruction)
 
-        # Quadruped + hold_umbrella action preset uses quadruped adaptation (zero floating umbrella!)
+        # Quadruped + umbrella outfit uses quadruped adaptation (rain hat + leaning umbrella on ground)
         t_cat_umb = compile_generation_tasks(
             CompileRequest(
                 char_ids=["naimao"],
                 scene_text="",
-                action_preset_id="hold_umbrella",
+                outfit_preset_id="umbrella",
                 style_mode="world",
                 style_id="pastel_mist",
                 ratio="3:4",
@@ -453,12 +511,12 @@ class TestPromptCompiler(unittest.TestCase):
         self.assertIn("透明小雨帽", t_cat_umb.instruction)
         self.assertNotIn("撑着一把", t_cat_umb.instruction)
 
-        # Mixed-anatomy group (biped + armless) splits action phrasing cleanly per anatomy!
+        # Mixed-anatomy group (biped + armless) splits outfit phrasing cleanly per anatomy!
         t_mix_grp = compile_generation_tasks(
             CompileRequest(
                 char_ids=["naiwa", "naidan"],
                 gen_mode="group",
-                action_preset_id="hug_gift_box",
+                outfit_preset_id="gift_box",
                 style_mode="world",
                 style_id="pastel_mist",
                 ratio="3:2",
@@ -468,10 +526,15 @@ class TestPromptCompiler(unittest.TestCase):
         self.assertIn("大奶蛙双手开心地抱着", t_mix_grp.instruction)
         self.assertIn("奶蛋身前紧贴着稳稳放有", t_mix_grp.instruction)
 
-        # Unknown action_preset_id strictly rejected
+        # Unknown action_preset_id / outfit_preset_id strictly rejected
         with self.assertRaises(ValueError):
             compile_generation_tasks(
                 CompileRequest(char_ids=["naiwa"], action_preset_id="nonexistent_action"),
+                self.presets,
+            )
+        with self.assertRaises(ValueError):
+            compile_generation_tasks(
+                CompileRequest(char_ids=["naiwa"], outfit_preset_id="nonexistent_outfit"),
                 self.presets,
             )
 
@@ -480,8 +543,8 @@ class TestPromptCompiler(unittest.TestCase):
         t_naidan = compile_generation_tasks(
             CompileRequest(
                 char_ids=["naidan"],
+                creation_type="sticker",
                 scene_text="头戴金色迷你小皇冠，双手高高举着一座闪亮金奖杯开心欢呼庆祝",
-                solid_bg=True,
                 ratio="1:1",
             ),
             self.presets,
@@ -660,16 +723,16 @@ class TestPromptCompiler(unittest.TestCase):
             self.assertNotIn("绝对无界面血条", t_txt.instruction)
             self.assertIn("清晰、笔画准确地呈现出画面中的指定文字内容", t_txt.instruction)
 
-    def test_six_new_orthogonal_actions_across_all_anatomies(self) -> None:
-        new_actions = [
+    def test_split_actions_and_outfits_across_all_anatomies(self) -> None:
+        action_cases = [
             ("facepalm_sigh", "捂住额头", "闭眼皱眉", "垂下耳朵"),
             ("thumbs_up_wink", "竖起大拇指", "挺起光滑圆润身板", "轻扬尾巴"),
             ("point_dramatic", "单手指向前方", "微微前倾", "绝不长出多余手臂或人类手指"),
-            ("magnifying_clue", "手里拿着一把复古圆框放大镜", "身旁立架稳稳架着", "身旁地面支架稳稳立着"),
-            ("propeller_cap_blank", "竹蜻蜓", "无手臂光滑圆润体态", "四足乖巧蹲坐"),
-            ("chef_hat_pan", "熟练颠锅", "身前灶台稳稳放着", "台面稳稳放着"),
+            ("hands_on_hips", "双手叉腰", "挺直光滑圆润身板", "四足稳稳挺立"),
+            ("happy_cheer", "高高举起双手欢呼", "欢快地蹦跳", "四足轻快小跳"),
+            ("tired_slump", "双臂无力摊在身前", "安稳软塌塌靠躺着", "四足软趴趴伏在平面上"),
         ]
-        for action_id, biped_tok, armless_tok, quad_tok in new_actions:
+        for action_id, biped_tok, armless_tok, quad_tok in action_cases:
             t_bi = compile_generation_tasks(
                 CompileRequest(char_ids=["naiwa"], action_preset_id=action_id, style_id="pastel_mist"),
                 self.presets,
@@ -690,8 +753,32 @@ class TestPromptCompiler(unittest.TestCase):
             self.assertIn(quad_tok, t_quad.instruction, f"{action_id} missing quadruped text")
             self.assertIn("四足", t_quad.instruction)
 
-    def test_h2_solid_bg_yields_on_official_environment_scenes(self) -> None:
-        # Official non-"free" environment scenes auto-yield solid_bg even if keyword matching varies
+        outfit_cases = [
+            ("magnifier", "手里拿着一把复古圆框放大镜", "身旁立架稳稳架着", "身旁地面支架稳稳立着"),
+            ("propeller_cap", "竹蜻蜓", "头顶稳稳戴着", "头顶稳稳戴着"),
+            ("frying_pan", "手握一口黑色平底锅", "身前稳稳放着一口热气腾腾的黑色平底锅", "身前地面稳稳放着一口热气腾腾的黑色平底锅"),
+        ]
+        for outfit_id, biped_tok, armless_tok, quad_tok in outfit_cases:
+            t_bi = compile_generation_tasks(
+                CompileRequest(char_ids=["naiwa"], outfit_preset_id=outfit_id, style_id="pastel_mist"),
+                self.presets,
+            )[0]
+            self.assertIn(biped_tok, t_bi.instruction, f"{outfit_id} missing biped text")
+
+            t_arm = compile_generation_tasks(
+                CompileRequest(char_ids=["naidan"], outfit_preset_id=outfit_id, style_id="pastel_mist"),
+                self.presets,
+            )[0]
+            self.assertIn(armless_tok, t_arm.instruction, f"{outfit_id} missing armless text")
+            self.assertIn("绝对严禁长出任何手臂", t_arm.instruction)
+
+            t_quad = compile_generation_tasks(
+                CompileRequest(char_ids=["naigou"], outfit_preset_id=outfit_id, style_id="pastel_mist"),
+                self.presets,
+            )[0]
+            self.assertIn(quad_tok, t_quad.instruction, f"{outfit_id} missing quadruped text")
+
+    def test_sticker_never_yields_on_official_or_free_scenes(self) -> None:
         for scene_id, style_id in (
             ("oil_garden", "impressionist_oil"),
             ("ukiyoe_waves", "ukiyoe_woodblock"),
@@ -702,27 +789,26 @@ class TestPromptCompiler(unittest.TestCase):
             t = compile_generation_tasks(
                 CompileRequest(
                     char_ids=["naidan"],
+                    creation_type="sticker",
                     scene_preset_id=scene_id,
                     scene_text=sc_text,
                     style_mode="world",
                     style_id=style_id,
-                    solid_bg=True,
-                    force_solid_bg=False,
-                    ratio="3:4",
+                    ratio="1:1",
                 ),
                 self.presets,
             )[0]
-            self.assertNotEqual(t.reference_strategy, "solid_white_canvas", f"{scene_id} failed to yield solid_bg")
-            self.assertTrue(any(c["type"] == "solid_bg_yielded" for c in t.conflicts_resolved))
+            self.assertEqual(t.reference_strategy, "solid_white_canvas", f"{scene_id} should stay pure white")
+            self.assertEqual(len(t.reference_images), 1)
+            self.assertFalse(any(c["type"] == "solid_bg_yielded" for c in t.conflicts_resolved))
 
-        # Action-only on "free" scene with empty scene_text preserves solid_white_canvas
         t_keep = compile_generation_tasks(
             CompileRequest(
                 char_ids=["naidan"],
+                creation_type="sticker",
                 scene_preset_id="free",
                 scene_text="",
                 action_preset_id="thumbs_up_wink",
-                solid_bg=True,
                 ratio="1:1",
             ),
             self.presets,
@@ -827,12 +913,12 @@ class TestPromptCompiler(unittest.TestCase):
         self.assertEqual(t_user_ref.reference_strategy, "blank_canvas_first")
         self.assertFalse(t_user_ref.style_ref_is_board)
 
-        # L20: retro_ccd_flash removed from LIGHTING_BOARD_DROP_STYLES & solid_bg handles style_id=None fallback
+        # L20: retro_ccd_flash removed from LIGHTING_BOARD_DROP_STYLES & sticker handles style_id=None fallback
         self.assertNotIn("retro_ccd_flash", LIGHTING_BOARD_DROP_STYLES)
         t_solid_default = compile_generation_tasks(
             CompileRequest(
                 char_ids=["naiwa"],
-                solid_bg=True,
+                creation_type="sticker",
                 style_mode="world",
                 style_id=None,
                 ratio="1:1",
@@ -866,8 +952,12 @@ class TestPromptCompiler(unittest.TestCase):
             _mutate_json("scenes.json", lambda d: d["scenes"][0].__setitem__("id", "not_free"))
             _mutate_json("scenes.json", lambda d: d["scenes"][1].__setitem__("style_id", "unknown_style"))
             _mutate_json("actions.json", lambda d: d["actions"][0].__setitem__("id", "not_none"))
+            _mutate_json("outfits.json", lambda d: d["outfits"][0].__setitem__("id", "not_none"))
+            _mutate_json("outfits.json", lambda d: d["outfits"][1].__setitem__("style_id", "amber_noir_film"))
             _mutate_json("variants.json", lambda d: d["variants"][0].__setitem__("default_style", "unknown_style"))
             _mutate_json("params.json", lambda d: d["defaults"].__setitem__("scene_id", "unknown_scene"))
+            _mutate_json("params.json", lambda d: d["defaults"].__setitem__("outfit_id", "unknown_outfit"))
+            _mutate_json("params.json", lambda d: d["defaults"].__setitem__("creation_type", "unknown_type"))
 
     def test_naigou_face_guardrail_and_craft_material_board_drop(self) -> None:
         # Normal rainy night scene keeps naigou's no-nose + crescent eyes + visible happy mouth + anti-profile lock
@@ -875,7 +965,7 @@ class TestPromptCompiler(unittest.TestCase):
             CompileRequest(
                 char_ids=["naigou"],
                 scene_text="深夜下着小雨的便利店门口湿漉漉人行道上",
-                action_preset_id="raincoat_snack",
+                outfit_preset_id="raincoat",
                 style_mode="world",
                 style_id="azure_horizon",
                 ratio="4:3",
@@ -958,17 +1048,17 @@ class TestPromptCompiler(unittest.TestCase):
         self.assertNotIn("圆顶无动物耳", t_earless.instruction)
 
     def test_stage2_compiler_and_presets_regressions(self) -> None:
-        # CP-01: naigou sunglasses / sleep / headphones omit crescent smile and crying wording
-        for aid in ("cool_sunglasses", "doze_blanket", "wear_headphones"):
+        # CP-01: naigou sunglasses / sleep / sleep+headphones omit crescent smile and crying wording
+        for aid, oid in (("none", "cool_sunglasses"), ("sleepy_doze", "soft_blanket"), ("sleepy_doze", "headphones")):
             t = compile_generation_tasks(
-                CompileRequest(char_ids=["naigou"], action_preset_id=aid, style_id="pastel_mist"),
+                CompileRequest(char_ids=["naigou"], action_preset_id=aid, outfit_preset_id=oid, style_id="pastel_mist"),
                 self.presets,
             )[0]
-            self.assertNotIn("弯月眯眼", t.instruction, aid)
-            self.assertNotIn("开心笑嘴", t.instruction, aid)
-            self.assertNotIn("开心张嘴笑嘴型", t.instruction, aid)
-            self.assertNotIn("即使表达委屈、流泪等情绪", t.instruction, aid)
-            self.assertIn("无黑色狗鼻子", t.instruction, aid)
+            self.assertNotIn("弯月眯眼", t.instruction, f"{aid}+{oid}")
+            self.assertNotIn("开心笑嘴", t.instruction, f"{aid}+{oid}")
+            self.assertNotIn("开心张嘴笑嘴型", t.instruction, f"{aid}+{oid}")
+            self.assertNotIn("即使表达委屈、流泪等情绪", t.instruction, f"{aid}+{oid}")
+            self.assertIn("无黑色狗鼻子", t.instruction, f"{aid}+{oid}")
 
         # CP-02: craft material board-drop does not ban pine/mushrooms when requested by preset or free text
         woodland_text = next(sc["text"] for sc in self.presets.scenes if sc["id"] == "clay_woodland")
@@ -1041,17 +1131,17 @@ class TestPromptCompiler(unittest.TestCase):
         }]
         ref_board = REPO_ROOT / "assets" / "styles" / "shuimo_ink.jpg"
         for sm in ("world", "custom", "ref"):
-            for solid in (False, True):
+            for ct in ("scene", "sticker"):
                 t = compile_generation_tasks(
                     CompileRequest(
                         char_ids=["custom_empty_hint"], style_mode=sm, style_id="amber_noir_film",
-                        style_ref_path=ref_board if sm == "ref" else None, scene_text="", solid_bg=solid,
+                        style_ref_path=ref_board if sm == "ref" else None, scene_text="", creation_type=ct,
                     ),
                     self.presets,
                     custom_chars=custom_empty,
                 )[0]
-                self.assertNotIn("；；", t.instruction, f"{sm}/solid={solid}")
-                self.assertNotIn("；，", t.instruction, f"{sm}/solid={solid}")
+                self.assertNotIn("；；", t.instruction, f"{sm}/ct={ct}")
+                self.assertNotIn("；，", t.instruction, f"{sm}/ct={ct}")
 
         # CP-06: strict compiler input validation & whitespace style_id normalization
         with self.assertRaises(ValueError):
@@ -1159,7 +1249,7 @@ class TestPromptCompiler(unittest.TestCase):
             CompileRequest(
                 char_ids=["naiwa"],
                 scene_text="夜晚街角温暖的小书店橱窗前观察橱窗里的复古地球仪",
-                action_preset_id="magnifying_clue",
+                outfit_preset_id="magnifier",
                 style_mode="ref",
                 style_ref_path=REPO_ROOT / "assets" / "styles" / "cyanotype_blueprint.jpg",
                 ratio="2:3",
@@ -1176,8 +1266,7 @@ class TestPromptCompiler(unittest.TestCase):
         self.assertNotIn("写实眼皮", t_c06.instruction)
         self.assertNotIn("人类头发", t_c06.instruction)
         self.assertNotIn("圆顶无动物耳", t_c06.instruction)
-        # A-06: magnifying_clue removes child-detective human prior
-        self.assertIn("神情专注认真观察线索", t_c06.instruction)
+        self.assertIn("复古圆框放大镜", t_c06.instruction)
         self.assertNotIn("小侦探", t_c06.instruction)
 
         # Explicitly mentioning hair or clothing suppresses the matching positive clause
@@ -1198,7 +1287,8 @@ class TestPromptCompiler(unittest.TestCase):
         t_closed = compile_generation_tasks(
             CompileRequest(
                 char_ids=["naifen"],
-                action_preset_id="doze_blanket",
+                action_preset_id="sleepy_doze",
+                outfit_preset_id="soft_blanket",
                 scene_text="在沙发上打盹",
                 style_id="pastel_mist",
             ),
@@ -1277,15 +1367,15 @@ class TestPromptCompiler(unittest.TestCase):
         self.assertNotIn("双臂自然持物动作", t_behind.instruction)
 
         # A-05 + SYS-10: armless wave removes duplicate mood adverbs, omits redundant item clause,
-        # and force_solid_bg explicitly instructs ignoring location backgrounds
+        # and creation_type="sticker" explicitly instructs ignoring location backgrounds
         t_c02 = compile_generation_tasks(
             CompileRequest(
                 char_ids=["naidan"],
-                action_preset_id="cool_sunglasses",
+                creation_type="sticker",
+                action_preset_id="wave_hello",
+                outfit_preset_id="cool_sunglasses",
                 scene_text="站在便利店门口开心挥手",
                 style_id="pixel_16bit",
-                solid_bg=True,
-                force_solid_bg=True,
                 ratio="1:1",
             ),
             self.presets,
@@ -1293,15 +1383,15 @@ class TestPromptCompiler(unittest.TestCase):
         self.assertNotIn("开心欢快地", t_c02.instruction)
         self.assertIn("欢快地微微侧倾圆润身子", t_c02.instruction)
         self.assertNotIn("物品自然平放在身前地面或桌面上", t_c02.instruction)
-        self.assertIn("忽略上述文字中的地点与环境背景", t_c02.instruction)
+        self.assertIn("严格忽略上述文字中的地点、建筑或环境背景", t_c02.instruction)
         self.assertIn("绝不绘制门窗、店铺", t_c02.instruction)
 
-        # SYS-10: eat_noodles + hotpot rewrites "拉面" to "热腾腾的火锅与面条"
+        # SYS-10: ramen_bowl + hotpot rewrites "拉面" to "热腾腾的火锅与面条"
         for cid in ("naiwa", "naidan", "naimao"):
             t_hp = compile_generation_tasks(
                 CompileRequest(
                     char_ids=[cid],
-                    action_preset_id="eat_noodles",
+                    outfit_preset_id="ramen_bowl",
                     scene_text="在热气腾腾的火锅店桌前聚餐",
                     style_id="retro_ccd_flash",
                 ),
@@ -1331,46 +1421,40 @@ class TestPromptCompiler(unittest.TestCase):
         self.assertIn("哑光浅绿圆圈眼配纯黑瞳孔（无写实高光）、安静闭嘴一字微笑不露舌", t_nm_grp.instruction)
         self.assertIn("绝对不要画成闭眼普通卡通猫", t_nm_grp.instruction)
 
-        # A-08: hold_umbrella on armless/quadruped keeps only a single rain hat without leaning umbrella
+        # A-08: umbrella on armless/quadruped keeps rain hat + leaning umbrella on ground
         for cid in ("naidan", "naigou"):
             t_umb = compile_generation_tasks(
                 CompileRequest(
                     char_ids=[cid],
-                    action_preset_id="hold_umbrella",
+                    outfit_preset_id="umbrella",
                     scene_text="夜晚站在屋檐下避雨",
                     style_id="ukiyoe_woodblock",
                 ),
                 self.presets,
             )[0]
             self.assertIn("透明小雨帽", t_umb.instruction, cid)
-            self.assertNotIn("雨伞斜靠", t_umb.instruction, cid)
-            self.assertNotIn("斜靠立在身旁", t_umb.instruction, cid)
-            self.assertNotIn("斜靠在身旁", t_umb.instruction, cid)
 
-        # R3 (R-C03): sip_milk_tea keeps goofy惬意 smile without forcing closed eyes
+        # milk_tea keeps open wide-set green eyes
         t_tea = compile_generation_tasks(
-            CompileRequest(char_ids=["naifen"], action_preset_id="sip_milk_tea", style_id="pastel_mist"),
+            CompileRequest(char_ids=["naifen"], outfit_preset_id="milk_tea", style_id="pastel_mist"),
             self.presets,
         )[0]
-        self.assertIn("嘴角带着偷懒惬意的呆萌微笑", t_tea.instruction)
+        self.assertIn("珍珠奶茶", t_tea.instruction)
         self.assertNotIn("闭眼弯月眯眼", t_tea.instruction)
         self.assertIn("保持参考图标志性宽眼距浅绿圆圈眼", t_tea.instruction)
 
-        # doze_blanket & wear_headphones provide dedicated armless_text and quadruped_text
-        for aid in ("doze_blanket", "wear_headphones"):
-            act_cfg = self.presets.get_action(aid, strict=True)
-            self.assertTrue(str(act_cfg.get("armless_text") or "").strip(), aid)
-            self.assertTrue(str(act_cfg.get("quadruped_text") or "").strip(), aid)
+        # soft_blanket & headphones with sleepy_doze keep clean armless/quadruped phrasing
+        for oid in ("soft_blanket", "headphones"):
             t_arm = compile_generation_tasks(
-                CompileRequest(char_ids=["naidan"], action_preset_id=aid, style_id="pastel_mist"),
+                CompileRequest(char_ids=["naidan"], action_preset_id="sleepy_doze", outfit_preset_id=oid, style_id="pastel_mist"),
                 self.presets,
             )[0]
             t_quad = compile_generation_tasks(
-                CompileRequest(char_ids=["naigou"], action_preset_id=aid, style_id="pastel_mist"),
+                CompileRequest(char_ids=["naigou"], action_preset_id="sleepy_doze", outfit_preset_id=oid, style_id="pastel_mist"),
                 self.presets,
             )[0]
-            self.assertIn("无手臂光滑圆润体态", t_arm.instruction, aid)
-            self.assertIn("四足", t_quad.instruction, aid)
+            self.assertIn("无手臂光滑圆润体态", t_arm.instruction, oid)
+            self.assertIn("四足", t_quad.instruction, oid)
 
     def test_sys02_ref_visual_cues_and_sys03_painting_board_drop(self) -> None:
         # SYS-02 / R3 (R-C06): cyanotype_blueprint.jpg prioritizes new scene before borrowing duo-tone texture,
@@ -1544,7 +1628,7 @@ class TestPromptCompiler(unittest.TestCase):
             CompileRequest(
                 char_ids=["naifen"],
                 scene_text="正午阳光明媚的户外海边木栈道，微风吹拂海浪闪亮",
-                action_preset_id="sip_milk_tea",
+                outfit_preset_id="milk_tea",
                 style_mode="world",
                 style_id="baroque_chiaroscuro",
                 ratio="9:16",
@@ -1590,7 +1674,8 @@ class TestPromptCompiler(unittest.TestCase):
         t_naifen_sleep = compile_generation_tasks(
             CompileRequest(
                 char_ids=["naifen"],
-                action_preset_id="doze_blanket",
+                action_preset_id="sleepy_doze",
+                outfit_preset_id="soft_blanket",
                 scene_text="在沙发上打盹",
                 style_id="pastel_mist",
             ),

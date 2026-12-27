@@ -8,6 +8,9 @@
   let styleWorlds = [];
   let scenePresets = [];
   let actionPresets = [];
+  let outfitPresets = [];
+  let outfitCategories = [];
+  let creationTypes = [];
   let aspectRatios = ["1:1", "3:4", "4:3", "2:3", "3:2", "9:16", "16:9", "21:9"];
   let sessions = [];
   let environment = null;
@@ -21,7 +24,7 @@
   const SETTINGS_META = {
     general: { title: "通用", desc: "配置默认界面布局、发送快捷键与应用行为。" },
     appearance: { title: "外观", desc: "切换深色、浅色或跟随系统主题。" },
-    smart: { title: "生成协调", desc: "控制场景描述与纯白底、预设光线之间的优先级。" },
+    smart: { title: "生成协调", desc: "控制场景描述与预设光线之间的优先级。" },
     engine: { title: "生图引擎", desc: "统一管理本地模型与云端接口，生成前可随时切换。" },
     storage: { title: "存储与向导", desc: "管理模型与数据目录，或重新运行初始化配置向导。" },
   };
@@ -179,7 +182,12 @@
     styleRefName: "",
     scenePresetId: "rainy_store",
     actionPresetId: "none",
-    solidBgRequested: false,
+    outfitPresetId: "none",
+    creationType: "scene",
+    sceneRatio: "3:4",
+    stickerRatio: "1:1",
+    sceneDraftText: "",
+    stickerDraftText: "",
     ratio: "3:4",
     channel: "local_qwen",
     speed: "turbo",
@@ -188,7 +196,6 @@
     })(),
     composerInputExpanded: false,
     submitKey: "enter",
-    autoYieldBg: true,
     autoYieldLight: true,
     inspectSheetCharId: null,
     inspectStyleId: null,
@@ -948,11 +955,13 @@
           const charName = ids.map((id) => getChar(id).name).join(" + ");
           const world = getWorld(sess.worldId);
           const worldName =
-            sess.styleMode === "world"
-              ? world.name
-              : sess.styleMode === "custom"
-                ? (sess.customStyleText ? `自定义：${sess.customStyleText.slice(0, 12)}` : "自定义风格")
-                : "风格参考图";
+            sess.creationType === "sticker"
+              ? "纯白表情包"
+              : sess.styleMode === "world"
+                ? world.name
+                : sess.styleMode === "custom"
+                  ? (sess.customStyleText ? `自定义：${sess.customStyleText.slice(0, 12)}` : "自定义风格")
+                  : "风格参考图";
           list.push({
             id: item.id,
             item,

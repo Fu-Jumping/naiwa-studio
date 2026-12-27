@@ -310,25 +310,13 @@
               <form class="composer-card" id="composer-form">
                 <!-- Upper Encapsulated Preset Deck -->
                 <div class="composer-preset-deck" id="composer-preset-deck">
-                  <div class="composer-deck-grid" id="composer-deck-grid">
+                  <div class="composer-deck-grid" id="composer-deck-grid" data-cols="4">
                     <!-- Style Slot -->
                     <div class="preset-slot active" id="composer-slot-style">
                       <button type="button" class="slot-main-btn" id="style-picker-trigger" popovertarget="style-popover">
                         <img class="slot-thumb" id="chip-style-thumb" src="assets/styles/amber_noir_film.jpg" alt="" width="28" height="28" />
                         <span class="slot-text" id="chip-style-label">琥珀夜胶片</span>
                         <i class="ph ph-caret-down slot-caret" aria-hidden="true"></i>
-                      </button>
-                    </div>
-
-                    <!-- Action Preset Slot -->
-                    <div class="preset-slot" id="composer-slot-action">
-                      <button type="button" class="slot-main-btn" id="action-picker-trigger" popovertarget="action-popover">
-                        <span class="slot-icon-tile"><i class="ph ph-user" id="chip-action-icon" aria-hidden="true"></i></span>
-                        <span class="slot-text" id="chip-action-label">动作</span>
-                        <i class="ph ph-plus slot-plus" aria-hidden="true"></i>
-                      </button>
-                      <button type="button" class="slot-clear-btn" id="clear-action-preset-btn" aria-label="清除动作预设" title="清除动作预设" hidden>
-                        <i class="ph ph-x" aria-hidden="true"></i>
                       </button>
                     </div>
 
@@ -344,14 +332,26 @@
                       </button>
                     </div>
 
-                    <!-- Auto-Caption Slot -->
-                    <div class="preset-slot" id="composer-slot-caption">
-                      <button type="button" class="slot-main-btn" id="auto-caption-trigger" popovertarget="auto-caption-popover" title="生图完成后自动叠加后期配字">
-                        <span class="slot-icon-tile"><i class="ph ph-text-t" aria-hidden="true"></i></span>
-                        <span class="slot-text" id="auto-caption-label">自动配字</span>
+                    <!-- Action & Expression Preset Slot -->
+                    <div class="preset-slot" id="composer-slot-action">
+                      <button type="button" class="slot-main-btn" id="action-picker-trigger" popovertarget="action-popover">
+                        <span class="slot-icon-tile"><i class="ph ph-user" id="chip-action-icon" aria-hidden="true"></i></span>
+                        <span class="slot-text" id="chip-action-label">动作与表情</span>
                         <i class="ph ph-plus slot-plus" aria-hidden="true"></i>
                       </button>
-                      <button type="button" class="slot-clear-btn" id="clear-auto-cap-slot-btn" aria-label="清除自动配字" title="清除自动配字" hidden>
+                      <button type="button" class="slot-clear-btn" id="clear-action-preset-btn" aria-label="清除动作与表情" title="清除动作与表情" hidden>
+                        <i class="ph ph-x" aria-hidden="true"></i>
+                      </button>
+                    </div>
+
+                    <!-- Outfit & Prop Preset Slot -->
+                    <div class="preset-slot" id="composer-slot-outfit">
+                      <button type="button" class="slot-main-btn" id="outfit-picker-trigger" popovertarget="outfit-popover">
+                        <span class="slot-icon-tile"><i class="ph ph-t-shirt" id="chip-outfit-icon" aria-hidden="true"></i></span>
+                        <span class="slot-text" id="chip-outfit-label">装扮与道具</span>
+                        <i class="ph ph-plus slot-plus" aria-hidden="true"></i>
+                      </button>
+                      <button type="button" class="slot-clear-btn" id="clear-outfit-preset-btn" aria-label="清除装扮与道具" title="清除装扮与道具" hidden>
                         <i class="ph ph-x" aria-hidden="true"></i>
                       </button>
                     </div>
@@ -406,6 +406,12 @@
 
                   <div class="composer-toolbar">
                     <div class="toolbar-left">
+                      <button type="button" class="toolbar-btn" id="creation-type-trigger" popovertarget="creation-type-popover" title="切换创作类型">
+                        <i class="ph ph-image-square" id="chat-creation-type-icon" aria-hidden="true"></i>
+                        <span class="param-text" id="chat-creation-type-label">场景画作</span>
+                        <i class="ph ph-caret-down param-caret" aria-hidden="true"></i>
+                      </button>
+
                       <button type="button" class="toolbar-btn" id="channel-trigger" popovertarget="channel-popover" title="切换生图引擎">
                         <i class="ph ph-cpu" aria-hidden="true"></i>
                         <span class="param-text" id="chat-channel-label">检测引擎…</span>
@@ -424,10 +430,16 @@
                         <i class="ph ph-caret-down param-caret" aria-hidden="true"></i>
                       </button>
 
-                      <label class="inline-switch-chip" for="solid-bg-switch" title="开启后输出纯白背景">
-                        <input type="checkbox" switch role="switch" id="solid-bg-switch" class="toggle-switch toggle-switch-sm" />
-                        <span>纯白底</span>
-                      </label>
+                      <div class="toolbar-cap-group" id="toolbar-cap-group">
+                        <button type="button" class="toolbar-btn" id="auto-caption-trigger" popovertarget="auto-caption-popover" title="生图完成后自动叠加后期配字">
+                          <i class="ph ph-text-t" aria-hidden="true"></i>
+                          <span class="param-text" id="auto-caption-label">自动配字</span>
+                          <i class="ph ph-caret-down param-caret" aria-hidden="true"></i>
+                        </button>
+                        <button type="button" class="toolbar-cap-clear" id="clear-auto-cap-slot-btn" aria-label="清除自动配字" title="清除自动配字" hidden>
+                          <i class="ph ph-x" aria-hidden="true"></i>
+                        </button>
+                      </div>
                     </div>
 
                     <button type="submit" class="generate-btn" id="generate-submit-btn">
@@ -443,6 +455,22 @@
         <!-- Right Side Parameter Panel ("工作台" Mode — Always-visible Single / Batch / Multi-Group!) -->
         <aside class="workbench-panel" id="workbench-panel" aria-label="工作台参数栏">
           <div class="wb-scroll">
+            <div class="wb-section" id="wb-creation-type-section">
+              <div class="wb-section-head">
+                <span class="wb-title">创作类型</span>
+              </div>
+              <div class="mini-seg mini-seg-2" id="wb-creation-type-seg" role="group" aria-label="创作类型">
+                <button type="button" class="mini-seg-btn active" data-creation-type="scene" aria-pressed="true">
+                  <i class="ph ph-image-square" aria-hidden="true"></i>
+                  <span>场景画作</span>
+                </button>
+                <button type="button" class="mini-seg-btn" data-creation-type="sticker" aria-pressed="false">
+                  <i class="ph ph-smiley-sticker" aria-hidden="true"></i>
+                  <span>纯白表情包</span>
+                </button>
+              </div>
+            </div>
+
             <div class="wb-section">
               <div class="wb-section-head">
                 <span class="wb-title">生成模式</span>
@@ -472,7 +500,7 @@
 
             <div class="wb-section">
               <div class="wb-section-head">
-                <span class="wb-title">动作预设</span>
+                <span class="wb-title">动作与表情</span>
               </div>
               <button type="button" class="wb-select-trigger" id="wb-action-preset-trigger" popovertarget="wb-action-preset-popover">
                 <span class="wb-preset-icon-tile"><i class="ph ph-user" id="wb-action-icon" aria-hidden="true"></i></span>
@@ -482,6 +510,17 @@
             </div>
 
             <div class="wb-section">
+              <div class="wb-section-head">
+                <span class="wb-title">装扮与道具</span>
+              </div>
+              <button type="button" class="wb-select-trigger" id="wb-outfit-preset-trigger" popovertarget="wb-outfit-preset-popover">
+                <span class="wb-preset-icon-tile"><i class="ph ph-t-shirt" id="wb-outfit-icon" aria-hidden="true"></i></span>
+                <span id="wb-outfit-label">无装扮道具</span>
+                <i class="ph ph-caret-down wb-preset-caret" aria-hidden="true"></i>
+              </button>
+            </div>
+
+            <div class="wb-section" id="wb-style-section">
               <div class="wb-section-head">
                 <span class="wb-title">画面风格</span>
               </div>
@@ -512,7 +551,7 @@
               </div>
             </div>
 
-            <div class="wb-section">
+            <div class="wb-section" id="wb-scene-section">
               <div class="wb-section-head">
                 <span class="wb-title" id="wb-scene-section-title">风格场景预设</span>
               </div>
@@ -525,7 +564,7 @@
 
             <div class="wb-section">
               <div class="wb-section-head">
-                <label for="wb-scene-input" class="wb-title">画面描述</label>
+                <label for="wb-scene-input" class="wb-title" id="wb-desc-title">画面描述</label>
                 <button type="button" class="icon-btn icon-btn-sm" id="wb-enhance-btn" aria-label="补全光影细节" title="自动补全画面光影与镜头细节">
                   <i class="ph ph-magic-wand" aria-hidden="true"></i>
                 </button>
@@ -566,11 +605,6 @@
                   <button type="button" class="mini-seg-btn active" data-speed="base">标准精绘</button>
                 </div>
               </div>
-
-              <label class="wb-row-control">
-                <span class="wb-row-label">纯白底</span>
-                <input type="checkbox" switch role="switch" id="wb-solid-bg-switch" class="toggle-switch" />
-              </label>
 
               <div class="wb-auto-cap-block">
                 <div class="wb-field-row">
@@ -690,6 +724,8 @@
               <select id="works-char-filter" class="native-select works-select" aria-label="按角色筛选"></select>
               <select id="works-type-filter" class="native-select works-select" aria-label="按来源筛选">
                 <option value="all">全部类型</option>
+                <option value="scene">场景画作</option>
+                <option value="sticker">纯白表情包</option>
                 <option value="single">单图作品</option>
                 <option value="multi">单次多张</option>
                 <option value="batch">角色套图</option>
@@ -785,18 +821,48 @@
     </div>
   </div>
 
+  <div id="creation-type-popover" popover="auto" class="anchored-popover compact-popover">
+    <div class="popover-head">
+      <span class="popover-title">创作类型</span>
+    </div>
+    <div class="popover-list" id="creation-type-list">
+      <button type="button" class="popover-option popover-option-icon active" data-creation-type="scene" aria-pressed="true">
+        <i class="ph ph-image-square" aria-hidden="true"></i>
+        <span>场景画作</span>
+      </button>
+      <button type="button" class="popover-option popover-option-icon" data-creation-type="sticker" aria-pressed="false">
+        <i class="ph ph-smiley-sticker" aria-hidden="true"></i>
+        <span>纯白表情包</span>
+      </button>
+    </div>
+  </div>
+
   <div id="action-popover" popover="auto" class="anchored-popover">
     <div class="popover-head">
-      <span class="popover-title">动作与装扮预设</span>
+      <span class="popover-title">动作与表情</span>
     </div>
     <div class="popover-action-grid" id="action-preset-list"></div>
   </div>
 
   <div id="wb-action-preset-popover" popover="auto" class="anchored-popover wb-popover">
     <div class="popover-head">
-      <span class="popover-title">选择动作与装扮预设</span>
+      <span class="popover-title">选择动作与表情</span>
     </div>
     <div class="popover-action-grid" id="wb-action-preset-list"></div>
+  </div>
+
+  <div id="outfit-popover" popover="auto" class="anchored-popover outfit-popover">
+    <div class="popover-head">
+      <span class="popover-title">装扮与道具</span>
+    </div>
+    <div id="outfit-preset-list"></div>
+  </div>
+
+  <div id="wb-outfit-preset-popover" popover="auto" class="anchored-popover wb-popover outfit-popover">
+    <div class="popover-head">
+      <span class="popover-title">选择装扮与道具</span>
+    </div>
+    <div id="wb-outfit-preset-list"></div>
   </div>
 
   <div id="scene-preset-popover" popover="auto" class="anchored-popover">
@@ -1056,16 +1122,9 @@
 
           <!-- TAB: Generation Coordination -->
           <div class="settings-pane" data-settings-pane="smart" hidden>
-            <div class="settings-block" data-search-text="协调 冲突 纯白底 光线 场景">
+            <div class="settings-block" data-search-text="协调 冲突 光线 场景">
               <div class="settings-block-title">参数协调规则</div>
               <div class="settings-card-group">
-                <label class="settings-row">
-                  <div class="settings-row-text">
-                    <strong>有场景描述时自动关闭纯白底</strong>
-                    <span>输入明确环境或背景描述时，自动取消纯白背景约束</span>
-                  </div>
-                  <input type="checkbox" switch role="switch" checked class="toggle-switch" id="setting-auto-yield-bg" />
-                </label>
                 <label class="settings-row">
                   <div class="settings-row-text">
                     <strong>优先遵循场景光线</strong>

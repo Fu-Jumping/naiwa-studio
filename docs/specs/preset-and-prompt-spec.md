@@ -1,18 +1,19 @@
 # Naiwa Studio V2 预设数据结构与五层编译规范（Preset & Prompt Spec）
 
-> **适用范围**：本规范定义 `presets/` 目录下 5 个 V2 核心 JSON 文件（`schema_version: "2.0"`）的字段契约，以及 `app/prompt_compiler.py` 的五层提示词编译、两层防冲突让位与参考图路由规则。全部约束受 `tests/test_repo_hygiene.py` 与 `tests/test_prompt_compiler.py` 自动校验。
+> **适用范围**：本规范定义 `presets/` 目录下 6 个 V2 核心 JSON 文件（`schema_version: "2.0"`）的字段契约，以及 `app/prompt_compiler.py` 的五层提示词编译、创作类型隔离、防冲突让位与参考图路由规则。全部约束受 `tests/test_repo_hygiene.py` 与 `tests/test_prompt_compiler.py` 自动校验。
 
 ---
 
-## 一、V2 五大预设文件总览
+## 一、V2 六大预设文件总览
 
 | 文件路径 | 核心职责 | 界面对应模块 |
 | --- | --- | --- |
 | `presets/variants.json` | 8 位标准三视图角色、解剖类型护栏与自创「奶xx」模板 | 选角色弹窗 / 工作台角色格 / 素材库角色页 |
-| `presets/styles.json` | 18 套原创无主体艺术风格参考板与四槽位拆解 | 风格库弹窗 / 素材库风格页 |
-| `presets/scenes.json` | 跟着风格走的风格专属场景预设（18 套风格各自独有 2–3 个纯环境场景，共 45 个专属场景，另含 `free` 共 46 项） | 场景预设下拉面板（随所选风格动态切换） |
-| `presets/actions.json` | 与风格和场景完全独立的平行「动作与装扮预设」（19 项独立动作与装扮预设，另含 `none` 自由动作，共 20 项） | 动作预设下拉面板 |
-| `presets/params.json` | 8 档纯数字比例、1/2/4 数量、画质档位、后期配字样式、生图通道与默认值 | 比例选择、张数、设置弹窗与后期配字弹窗 |
+| `presets/styles.json` | 18 套原创无主体艺术风格参考板与四槽位拆解 | 风格库弹窗 / 素材库风格页（仅「场景画作」模式） |
+| `presets/scenes.json` | 跟着风格走的风格专属场景预设（18 套风格各自独有 2–3 个纯环境场景，共 45 个专属场景，另含 `free` 共 46 项） | 场景预设下拉面板（仅「场景画作」模式，随所选风格动态切换） |
+| `presets/actions.json` | 与风格和场景完全独立的纯「动作与表情」预设（11 项独立动作/神态，另含 `none` 自由动作，共 12 项） | 动作与表情下拉面板（两种创作类型通用） |
+| `presets/outfits.json` | 与风格、场景和动作完全独立的「装扮与道具」预设（7 项穿戴 `wear` + 9 项道具 `prop`，另含 `none`，共 17 项） | 装扮与道具下拉面板（两种创作类型通用） |
+| `presets/params.json` | 创作类型（`scene` / `sticker`）、8 档纯数字比例、1/2/4 数量、画质档位、后期配字样式、生图通道与默认值 | 创作类型切换、比例选择、张数、设置弹窗与后期配字弹窗 |
 
 ---
 
@@ -50,15 +51,23 @@
 - 第一项固定为 `id: "free"`（自由描述，无预设文本）。
 - 其余 45 条场景预设严格归属 `style_id`（必须存在于 `presets/styles.json`），每套风格各自提供 2–3 个（至少 2 个）该风格独有的纯环境场景，且**绝不绑定具体角色（无 `char_id`）或硬编码动作道具**；可选布尔值 `native_embed` 仅在 3:4 构图与同风格参考板天然契合时设为 `true`。
 
-### 2.4 `presets/actions.json`（平行独立的动作与装扮预设）
+### 2.4 `presets/actions.json`（纯动作与表情预设）
 
-顶层键：`schema_version` (`"2.0"`)、`categories`、`actions`（共 20 项：`none` + 19 项独立动作与装扮预设）。
-- 第一项固定为 `id: "none"`（自由动作，不强制动作或装扮）。
-- 其余 19 项动作预设只描述角色姿态、神态、手持物品或穿搭装扮（含 `id`、`label`、`category`、`icon`、`text`），与画面风格和场景预设完全独立、可任意自由组合，且自动受角色解剖护栏保护（含手部动作的预设必须提供 `armless_text` 与 `quadruped_text`，使无手角色自动将手持道具改为地面/桌面放置，四足角色防止道具悬空）。
+顶层键：`schema_version` (`"2.0"`)、`categories`、`actions`（共 12 项：`none` + 11 项纯动作与表情预设）。
+- 第一项固定为 `id: "none"`（自由动作，不强制动作或神态）。
+- 其余 11 项只描述角色姿态与神态（含 `id`、`label`、`category`、`icon`、`hand_use`、`text`），其中 `hand_use` 取值 `"none"` / `"one"` / `"two"`；与画面风格、场景及装扮道具完全独立、可任意自由组合，且自动受角色解剖护栏保护（`hand_use != "none"` 的预设必须提供 `armless_text` 与 `quadruped_text`）。
 
-### 2.5 `presets/params.json`
+### 2.5 `presets/outfits.json`（独立装扮与道具预设）
 
-顶层键：`schema_version` (`"2.0"`)、`aspect_ratios`、`generation_counts`、`quality_presets`、`caption_styles`、`channels`、`defaults`。
+顶层键：`schema_version` (`"2.0"`)、`categories`、`outfits`（共 17 项：`none` + 7 项穿戴 `wear` + 9 项道具 `prop`）。
+- 第一项固定为 `id: "none"`（无装扮/道具）。
+- 其余 16 项只描述穿戴服饰或随身道具（含 `id`、`label`、`category`、`icon`、`needs_hands`、`text`），与画面风格、场景及动作表情正交拆分、可任意自由组合。需要手部配合的道具须提供 `placed_text`、`armless_text` 与 `quadruped_text`，当双足角色同时选中占手动作与占手道具时，编译器自动协同改写（如一只手做动作、另一只手拿道具，或将道具稳放身前/身旁），严格保持双臂数量不长出多余手臂。
+
+### 2.6 `presets/params.json`
+
+顶层键：`schema_version` (`"2.0"`)、`creation_types`、`aspect_ratios`、`generation_counts`、`quality_presets`、`caption_styles`、`channels`、`defaults`。
+- **`creation_types`**：固定提供 2 种顶级创作类型——`scene`（场景画作，可使用全部风格/场景/动作/装扮能力）与 `sticker`（纯白表情包，严格锁定原版柔光哑光质感与 `#FFFFFF` 纯白底，隐藏并忽略风格/场景与提示词扩写，仅开放动作与装扮/道具控制，切换时默认比例为 `1:1` 且与 `scene` 独立记忆草稿和比例）。
+- **`defaults`**：包含 `creation_type: "scene"`、`outfit_id: "none"`、`action_id: "none"` 等有效默认项（已移除旧版 `solid_bg`）。
 - **`aspect_ratios`**：固定提供 8 档纯数字比例，宽高均按 32 倍数对齐（其中 `1:1`、`9:16`、`16:9`、`21:9` 为 64 倍数对齐）：`1:1` (1024×1024)、`3:4` (896×1184)、`4:3` (1184×896)、`2:3` (832×1248)、`3:2` (1248×832)、`9:16` (768×1344)、`16:9` (1344×768)、`21:9` (1536×640)。
 - **`generation_counts`**：固定为 `[1, 2, 4]`。
 - **`quality_presets`**：`turbo`（快速模式）与 `base`（标准精绘）。
@@ -76,16 +85,20 @@
 
 | 策略名 | 送入生图模型的参考图顺序 | 触发条件 |
 | --- | --- | --- |
-| **`solid_white_canvas`** | `[纯白画布, 角色三视图..., (可选风格参考图)]` | 用户开启“纯白底”，且未因场景地点词自动让位（或已点击“强制纯白底”）。 |
+| **`solid_white_canvas`** | `[纯白画布, 角色三视图...]` | 用户选择顶层创作类型 `sticker`（纯白表情包）。严格屏蔽任何风格板、风格参考图与场景预设，始终锁定原版哑光软胶质感与纯白 `#FFFFFF` 无影背景。 |
 | **`custom_single_canvas`** | `[空白画布, 角色三视图...]` | 用户选择「自定义画风」；或选择了**摄影类风格**且触发了昼夜/天气光线冲突让位（剥离冲突摄影底图以防串色并加速）。 |
 | **`direct_style_embed`** | `[风格参考板, 角色三视图]` | 单角色 + `3:4` 比例 + 无光线冲突 + 画面描述为空或显式选中了 `native_embed: true` 的同风格场景预设。 |
 | **`blank_canvas_first`** | `[空白画布, 角色三视图..., 风格参考板]` | **所有自由编写新场景的默认通用路线**：强锁比例、完全重写背景构图、只迁移风格板笔触质感。 |
 
-### 3.2 防冲突自动让位与体态适配机制（`conflicts_resolved`）
+### 3.2 创作类型隔离、防冲突让位与体态协同（`conflicts_resolved`）
 
-1. **`solid_bg_yielded`（纯白底 vs 实景地点词 / 官方环境场景）**：开启纯白底但用户输入了明确环境地点（如“便利店”“咖啡馆”“雪地”等）或选用了官方环境场景预设（`scene_preset_id != "free"` 且描述非空），且开启 `auto_yield_bg` 时，自动关闭纯白底以渲染完整环境，同时在结果提示条中提供一次性 **「强制纯白底」** 恢复按钮。
-2. **`lighting_yielded`（风格原光线 vs 用户明暗/天气词）**：如选中白天高调风格（或暗调古典风格）却输入“深夜”“篝火”“暴雨”（或“白天”“晴天”），系统自动让位风格的 `lighting` 槽位（若为摄影/霓虹类强实景光照风格同步剥离冲突参考板），并附带一次性 **「恢复风格原光线」** 恢复按钮。
-3. **`anatomy_action_adapted`（角色体态 vs 自由描述手部动作词）**：当无手（`armless`）或四足（`quadruped`）角色（包括纯非双足组合，以及双足与无手/四足混编同框）遇到自由描述中的手部动作动词时，编译器自动将纯非双足任务改写为贴合体态的地面/桌面摆放表达，或为混合同框中的无手/四足角色补充局部落地防长手约束，并输出 `anatomy_action_adapted` 提示告知用户。
+1. **`sticker`（纯白表情包）严格隔离**：选中 `sticker` 后，后端与编译器彻底忽略 `style_mode`、`world_id`、`custom_style`、`style_ref_path` 与 `scene_preset_id`（即使 `style_mode="ref"` 且未上传参考图也不会报错），`/api/enhance-prompt` 原样返回输入不做扩写；若用户自由描述中混入地点环境词，编译器会显式追加忽略背景指令并保持 `#FFFFFF` 纯白背景，绝不自动切换回实景模式。已移除旧版 `solid_bg_yielded`、`auto_yield_bg` 与 `force_solid_bg`。
+2. **`lighting_yielded`（风格原光线 vs 用户明暗/天气词）**：仅在 `scene`（场景画作）模式下生效。如选中白天高调风格（或暗调古典风格）却输入“深夜”“篝火”“暴雨”（或“白天”“晴天”），系统自动让位风格的 `lighting` 槽位（若为摄影/霓虹类强实景光照风格同步剥离冲突参考板），并附带一次性 **「恢复风格原光线」** 恢复按钮。
+3. **`anatomy_action_adapted`（角色体态 vs 手部动作与道具协同）**：当无手（`armless`）或四足（`quadruped`）角色（包括纯非双足组合，以及双足与无手/四足混编同框）遇到手部动作预设、需手道具或自由描述手部动词时，编译器自动选用 `armless_text` / `quadruped_text` 或 `placed_text` 贴合体态表达，防止偷长多余小手或道具悬空，并输出 `anatomy_action_adapted` 提示。对于双足角色同时选定占手动作与占手道具的情况，按单/双手占用自动协调为双臂分工或身前摆放。
+
+### 3.3 历史会话兼容迁移
+
+`app/storage.py` 在加载本地会话时自动将旧版 `solidBg` 无损映射为 `creationType`（`true` → `"sticker"`，`false` → `"scene"`），并将旧版复合 `actionPresetId` 按映射表拆分为独立的 `actionPresetId` + `outfitPresetId`。
 
 ### 3.3 多角色编译与上限
 

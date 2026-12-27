@@ -53,6 +53,9 @@ class PresetBundle:
     scenes: list[dict[str, Any]]
     action_categories: list[dict[str, Any]]
     actions: list[dict[str, Any]]
+    outfit_categories: list[dict[str, Any]]
+    outfits: list[dict[str, Any]]
+    creation_types: list[dict[str, Any]]
     aspect_ratios: list[dict[str, Any]]
     generation_counts: list[int]
     quality_presets: list[dict[str, Any]]
@@ -125,6 +128,14 @@ class PresetBundle:
             raise ValueError(f"未知的动作预设：{action_id}")
         return copy.deepcopy(self.actions[0])
 
+    def get_outfit(self, outfit_id: str, strict: bool = False) -> dict[str, Any]:
+        for item in self.outfits:
+            if item["id"] == outfit_id:
+                return copy.deepcopy(item)
+        if strict:
+            raise ValueError(f"未知的装扮与道具预设：{outfit_id}")
+        return copy.deepcopy(self.outfits[0])
+
     def get_scenes_for_style(self, style_id: str | None) -> list[dict[str, Any]]:
         """Return `free` plus scenes belonging exclusively to `style_id`."""
         return copy.deepcopy([
@@ -148,6 +159,9 @@ class PresetBundle:
             "scenes": self.scenes,
             "action_categories": self.action_categories,
             "actions": self.actions,
+            "outfit_categories": self.outfit_categories,
+            "outfits": self.outfits,
+            "creation_types": self.creation_types,
             "aspect_ratios": self.aspect_ratios,
             "generation_counts": self.generation_counts,
             "quality_presets": self.quality_presets,
@@ -164,6 +178,7 @@ def load_presets(repo_root: Path) -> PresetBundle:
     styles_raw = _require_dict(json.loads((presets_dir / "styles.json").read_text(encoding="utf-8")), "styles.json")
     scenes_raw = _require_dict(json.loads((presets_dir / "scenes.json").read_text(encoding="utf-8")), "scenes.json")
     actions_raw = _require_dict(json.loads((presets_dir / "actions.json").read_text(encoding="utf-8")), "actions.json")
+    outfits_raw = _require_dict(json.loads((presets_dir / "outfits.json").read_text(encoding="utf-8")), "outfits.json")
     params_raw = _require_dict(json.loads((presets_dir / "params.json").read_text(encoding="utf-8")), "params.json")
 
     for fname, raw in (
@@ -171,6 +186,7 @@ def load_presets(repo_root: Path) -> PresetBundle:
         ("styles.json", styles_raw),
         ("scenes.json", scenes_raw),
         ("actions.json", actions_raw),
+        ("outfits.json", outfits_raw),
         ("params.json", params_raw),
     ):
         if raw.get("schema_version") != "2.0":
@@ -183,6 +199,9 @@ def load_presets(repo_root: Path) -> PresetBundle:
     scenes = copy.deepcopy(_require_list(scenes_raw.get("scenes"), "scenes.json.scenes"))
     action_categories = copy.deepcopy(_require_list(actions_raw.get("categories") or [], "actions.json.categories", allow_empty=True))
     actions = copy.deepcopy(_require_list(actions_raw.get("actions"), "actions.json.actions"))
+    outfit_categories = copy.deepcopy(_require_list(outfits_raw.get("categories") or [], "outfits.json.categories", allow_empty=True))
+    outfits = copy.deepcopy(_require_list(outfits_raw.get("outfits"), "outfits.json.outfits"))
+    creation_types = copy.deepcopy(_require_list(params_raw.get("creation_types"), "params.json.creation_types"))
     ratios = copy.deepcopy(_require_list(params_raw.get("aspect_ratios"), "params.json.aspect_ratios"))
     raw_gen_counts = _require_list(params_raw.get("generation_counts"), "params.json.generation_counts")
     for count in raw_gen_counts:
@@ -201,6 +220,10 @@ def load_presets(repo_root: Path) -> PresetBundle:
     if action_categories:
         _check_unique_ids(action_categories, "actions.json.categories")
     _check_unique_ids(actions, "actions.json.actions")
+    if outfit_categories:
+        _check_unique_ids(outfit_categories, "outfits.json.categories")
+    _check_unique_ids(outfits, "outfits.json.outfits")
+    creation_type_ids = _check_unique_ids(creation_types, "params.json.creation_types")
     _check_unique_ids(ratios, "params.json.aspect_ratios")
     _check_unique_ids(qualities, "params.json.quality_presets")
     _check_unique_ids(caption_styles, "params.json.caption_styles")
@@ -241,6 +264,19 @@ def load_presets(repo_root: Path) -> PresetBundle:
         if not isinstance(ac_text, str) or not ac_text.strip():
             raise ValueError(f"动作 {ac.get('id')} 的 text 不能为空")
 
+    if outfits[0].get("id") != "none":
+        raise ValueError("outfits.json 第一项必须为 'none'")
+    for of in outfits[1:]:
+        if "style_id" in of:
+            raise ValueError(f"装扮与道具 {of.get('id')} 不得绑定 style_id")
+        if "char_id" in of:
+            raise ValueError(f"装扮与道具 {of.get('id')} 不得绑定 char_id")
+        of_text = of.get("text")
+        if not isinstance(of_text, str) or not of_text.strip():
+            raise ValueError(f"装扮与道具 {of.get('id')} 的 text 不能为空")
+        if of.get("needs_hands", "none") not in ("none", "one", "two"):
+            raise ValueError(f"装扮与道具 {of.get('id')} 的 needs_hands 无效")
+
     for v in variants:
         anatomy = v.get("anatomy")
         if anatomy not in VALID_ANATOMIES:
@@ -262,6 +298,9 @@ def load_presets(repo_root: Path) -> PresetBundle:
         scenes=scenes,
         action_categories=action_categories,
         actions=actions,
+        outfit_categories=outfit_categories,
+        outfits=outfits,
+        creation_types=creation_types,
         aspect_ratios=ratios,
         generation_counts=gen_counts,
         quality_presets=qualities,
@@ -281,12 +320,15 @@ def load_presets(repo_root: Path) -> PresetBundle:
         def_count = defaults["gen_count"]
         if not _is_pos_int(def_count) or def_count not in gen_counts:
             raise ValueError(f"默认张数 defaults.gen_count 无效：{def_count!r}")
+    if "creation_type" in defaults and defaults["creation_type"] not in creation_type_ids:
+        raise ValueError(f"默认创作类型 defaults.creation_type 无效：{defaults['creation_type']!r}")
     if "channel" in defaults and defaults["channel"] not in channel_ids:
         raise ValueError(f"默认通道 defaults.channel 无效：{defaults['channel']!r}")
 
     bundle.get_variant(defaults["char_id"], strict=True)
     bundle.get_style(defaults["style_id"], strict=True)
     bundle.get_action(defaults.get("action_id", "none"), strict=True)
+    bundle.get_outfit(defaults.get("outfit_id", "none"), strict=True)
     bundle.get_ratio(defaults["ratio"], strict=True)
     bundle.get_quality(defaults["quality"], strict=True)
     return bundle

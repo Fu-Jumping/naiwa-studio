@@ -7,8 +7,12 @@
     const apc = state.autoPostCaption;
     const meta = getCaptionStyleMeta(apc.style);
     const active = isAutoPostCaptionActive();
-    setComposerSlotState("composer-slot-caption", active, active ? `配字：${meta.label}` : "自动配字", "clear-auto-cap-slot-btn");
-    syncComposerDeckState();
+    const trig = $("#auto-caption-trigger");
+    const lbl = $("#auto-caption-label");
+    const clr = $("#clear-auto-cap-slot-btn");
+    if (trig) trig.classList.toggle("has-active", active);
+    if (lbl) lbl.textContent = active ? meta.label : "自动配字";
+    if (clr) clr.hidden = !active;
 
     $$("[data-auto-cap-style]").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.autoCapStyle === apc.style);
@@ -71,14 +75,15 @@
     const pool = [];
     const worldId = String(work?.sess?.worldId || "");
     const actionId = String(work?.sess?.actionPresetId || "");
+    const outfitId = String(work?.sess?.outfitPresetId || "");
     const sceneTxt = String(work?.sess?.scene || "");
     const isMultiChar = Array.isArray(work?.item?.charIds) && work.item.charIds.length >= 2;
     const draft = state.postCapDraft;
     if (draft?.style === "burst") pool.push(...CAPTION_PHRASES.burst);
     if (/shuimo|ink|dunhuang|ukiyo|gothic/.test(worldId)) pool.push(...CAPTION_PHRASES.cinema);
     if (/雨|夜|灯|街|光|窗|雾|夕/.test(sceneTxt)) pool.push(...CAPTION_PHRASES.cinema);
-    if (/喝|吃|茶|咖啡|饮|饭|面|甜|饼/.test(sceneTxt)) pool.push(...CAPTION_PHRASES.food);
-    if (/墨镜|cool|叉腰/.test(actionId)) pool.push("稳住，其实我也慌", "没空忧伤。", "话放这儿了", "表面风平浪静｜其实很得意");
+    if (/喝|吃|茶|咖啡|饮|饭|面|甜|饼/.test(sceneTxt) || /hot_drink|milk_tea|ramen_bowl/.test(outfitId)) pool.push(...CAPTION_PHRASES.food);
+    if (/墨镜|cool|叉腰|hips/.test(`${actionId} ${outfitId}`)) pool.push("稳住，其实我也慌", "没空忧伤。", "话放这儿了", "表面风平浪静｜其实很得意");
     if (isMultiChar || draft?.style === "bubble" || draft?.style === "burst") pool.push(...CAPTION_PHRASES.social);
     pool.push(...CAPTION_PHRASES.mood, ...CAPTION_PHRASES.work, ...CAPTION_PHRASES.cinema, ...CAPTION_PHRASES.food, ...CAPTION_PHRASES.burst);
     return [...new Set(pool)];

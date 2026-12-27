@@ -71,7 +71,8 @@ No prompt witchcraft · Zero background lock-in · Armless Naidan never sprouts 
 
 - **Reference-locked characters**: Each of the 8 characters ships a clean white 3-view sheet that is used as a reference on every run, plus anatomy guardrails so armless characters never sprout hands and quadrupeds never float their props.
 - **No background lock-in**: A blank target-ratio canvas goes first, so style boards only lend brushwork, palette and texture; switch freely across 8 aspect ratios (`1:1` to `21:9`).
-- **Mix styles, scenes & actions**: 18 original styles, each with 2–3 exclusive scenes (45 total), plus 19 independent action & outfit presets; free-text styles and uploaded reference images also work.
+- **Clean split between Scene Art & Pure-White Stickers**: Switch at the top level between `Scene Art` and `Pure-White Sticker` (a collapsible dropdown on the bottom toolbar in Chat mode, or a segmented toggle at the top of the Workbench inspector). Sticker mode locks the original matte look on pure white `#FFFFFF`, hides style, scene, and prompt-enhance controls, leaves only Action & Expression plus Outfit & Props, and remembers its own aspect ratio (defaults to `1:1`) and draft text separately from Scene Art.
+- **Mix styles, scenes, actions & outfits**: 18 original styles, each with 2–3 exclusive scenes (45 total), plus 11 independent action/expression presets and 16 outfit/prop presets (7 wearables + 9 props) usable across both Scene Art and Pure-White Stickers; free-text styles and uploaded reference images also work in Scene Art.
 - **Flexible generation modes**: 1 / 2 / 4 variations per run, multi-character sets, 2–4 character group shots, and a 2-step wizard for creating your own `Nai-XX` character.
 - **Captions kept separate from generation**: 10 meme templates, up to 5 draggable text layers, vertical Chinese text, inline size/color/font styling and batch captioning—rendered locally so text never turns into gibberish, with clean originals always kept.
 - **Local works library**: Works and favorites stay on your machine; filter, batch-manage and export ZIP packs.
@@ -89,7 +90,8 @@ No prompt witchcraft · Zero background lock-in · Armless Naidan never sprouts 
   - *Printmaking (`print`, 4)*: `ukiyoe_woodblock`, `risograph_zine`, `cyanotype_blueprint` (Cyanotype Blueprint / 蓝晒植物印), `art_nouveau_litho` (Art Nouveau Litho / 新艺术石版).
   - *Craft & Future (`craft`, 4)*: `needle_felt_craft`, `neon_rain_cyber`, `clay_stopmotion` (Clay Stop-Motion / 黏土定格), `pixel_16bit` (16-Bit Pixel Art / 像素复古风).
   - Each style is paired with 2–3 exclusive environment-only scenes (`45` total, plus `free`).
-- **19 Orthogonal Action & Outfit Presets (`presets/actions.json`, 20 entries including `none`)**: Independent poses, held props, and wearables—`hold_hot_drink` (捧热饮发呆), `sip_milk_tea` (喝奶茶摸鱼), `eat_noodles` (举筷大口嗦面), `fishing_pole` (戴草帽垂钓), `wear_headphones` (戴耳机听歌), `overtime_laptop` (趴桌熬夜加班), `raincoat_snack` (穿雨衣拎夜宵), `cool_sunglasses` (戴墨镜叉腰), `hold_umbrella` (撑透明雨伞), `hands_behind` (背手望远方), `wave_hello` (挥手打招呼), `hug_gift_box` (抱礼盒微笑), `doze_blanket` (裹毛毯打盹), `facepalm_sigh` (捂脸叹气), `thumbs_up_wink` (竖大拇指眨眼), `point_dramatic` (戏剧性单手指认), `magnifying_clue` (拿放大镜查案), `propeller_cap_blank` (戴竹蜻蜓帽放空), `chef_hat_pan` (戴厨师帽颠锅), plus `none` (自由动作).
+- **11 Independent Action & Expression Presets (`presets/actions.json`, 12 entries including `none`)**: Pure poses and expressions—`wave_hello`, `facepalm_sigh`, `thumbs_up_wink`, `point_dramatic`, `hands_on_hips`, `hands_behind`, `blank_stare`, `sleepy_doze`, `tired_slump`, `happy_cheer`, `teary_sad`, plus `none`.
+- **16 Independent Outfit & Prop Presets (`presets/outfits.json`, 17 entries including `none`)**: 7 wearables (`wear`) and 9 props (`prop`) compatible with both Scene Art and Pure-White Stickers, automatically coordinated with character anatomy and hand usage to avoid extra arms or floating props.
 - **8 Aspect Ratios & Multi-Count (`presets/params.json`)**: `1:1` (1024×1024), `3:4` (896×1184), `4:3` (1184×896), `2:3` (832×1248), `3:2` (1248×832), `9:16` (768×1344), `16:9` (1344×768), `21:9` (1536×640); `1 / 2 / 4` count; `turbo` / `base` quality.
 
 ---
@@ -169,7 +171,7 @@ nawa/
 ├── requirements.txt             # Minimal core dependencies (Pillow, requests)
 ├── requirements-desktop.txt     # Desktop & packaging dependencies (pywebview, PyInstaller)
 ├── .env.example                 # Engine configuration template (no secrets)
-├── presets/                     # V2 presets (variants / styles / scenes / actions / params)
+├── presets/                     # V2 presets (variants / styles / scenes / actions / outfits / params)
 ├── app/                         # Backend services (incl. logging_setup.py, update_check.py), compiler, engines, captioner & modular zero-build web UI (web/js/, web/css/)
 ├── assets/                      # Tracked character sheets, style boards, icon, showcase & screenshots
 ├── docs/                        # Architecture, preset spec & quickstart docs (Chinese)

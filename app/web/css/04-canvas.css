@@ -705,6 +705,10 @@
   gap: 6px;
 }
 
+.composer-deck-grid[data-cols="2"] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
 .preset-slot {
   display: flex;
   align-items: stretch;
@@ -800,6 +804,51 @@ button.toolbar-btn[aria-expanded="true"] > .ph:first-child {
 }
 
 button.toolbar-btn[aria-expanded="true"] > .ph:first-child {
+  color: var(--text) !important;
+}
+
+button.toolbar-btn.has-active {
+  background: color-mix(in srgb, var(--brand-yellow) 16%, var(--composer-pill-bg));
+  color: var(--text);
+  font-weight: 600;
+}
+
+button.toolbar-btn.has-active > .ph:first-child {
+  font-family: "Phosphor-Fill" !important;
+  color: var(--accent) !important;
+}
+
+.toolbar-cap-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.toolbar-cap-clear {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 24px;
+  block-size: 24px;
+  padding: 0;
+  border-radius: 999px;
+  border: 0;
+  background: var(--composer-pill-bg);
+  color: var(--text-muted);
+}
+
+.toolbar-cap-clear:hover {
+  background: var(--composer-pill-hover);
+  color: var(--text);
+}
+
+.toolbar-cap-clear .ph {
+  font-family: "Phosphor" !important;
+  font-size: 12px;
+  color: var(--text-muted) !important;
+}
+
+.toolbar-cap-clear:hover .ph {
   color: var(--text) !important;
 }
 
@@ -1438,6 +1487,33 @@ button.toolbar-btn[aria-expanded="true"] > .ph:first-child {
   overscroll-behavior: contain;
   scrollbar-width: thin;
   scrollbar-color: var(--scrollbar-thumb) transparent;
+}
+
+.outfit-group {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.outfit-group + .outfit-group {
+  margin-block-start: 10px;
+  padding-block-start: 9px;
+  border-block-start: 1px solid var(--border);
+}
+
+.outfit-group-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  color: var(--text-muted);
+  padding-inline-start: 2px;
+}
+
+.outfit-none-row {
+  margin-block-end: 8px;
+}
+
+.outfit-none-row .pop-world-btn {
+  inline-size: 100%;
 }
 
 .popover-action-grid .pop-world-btn {
