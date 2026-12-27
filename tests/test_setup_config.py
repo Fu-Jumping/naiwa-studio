@@ -850,6 +850,122 @@ class TestSetupConfiguration(unittest.TestCase):
         self.assertIsNotNone(spawned[0].poll())
         self.assertEqual(runner_exc.get_status()["status"], "failed")
 
+    def test_low_spec_hardware_boundaries_p1_p2b_p3b_p5(self) -> None:
+        tmp_path = Path(self._tmp.name)
+        fake_qil = tmp_path / "qil.exe"
+        fake_sd = tmp_path / "sd-cli.exe"
+        fake_qil.write_bytes(b"MZ")
+        fake_sd.write_bytes(b"MZ")
+        if os.name != "nt":
+            fake_qil.chmod(0o755)
+            fake_sd.chmod(0o755)
+
+        # P1: 4 GB NVIDIA with 3.4 GB free converges to 3.1 GB (while 3.8 GB free stays 3.5 GB)
+        self.assertEqual(
+            setup_manager.compute_recommended_sdcpp_vram_gb(
+                {"detected": True, "vendor": "nvidia", "vram_gb": 4.0, "free_vram_gb": 3.4},
+                "auto",
+            ),
+            3.1,
+        )
+        self.assertEqual(
+            setup_manager.compute_recommended_sdcpp_vram_gb(
+                {"detected": True, "vendor": "nvidia", "vram_gb": 4.0, "free_vram_gb": 2.1},
+                "auto",
+            ),
+            3.0,
+        )
+
+        # P2b: 6 GB NVIDIA busy
+        self.assertEqual(
+            setup_manager.compute_recommended_sdcpp_vram_gb(
+                {"detected": True, "vendor": "nvidia", "vram_gb": 6.0, "free_vram_gb": 3.9},
+                "auto",
+            ),
+            3.6,
+        )
+        self.assertEqual(
+            setup_manager.compute_recommended_sdcpp_vram_gb(
+                {"detected": True, "vendor": "nvidia", "vram_gb": 6.0, "free_vram_gb": 2.5},
+                "auto",
+            ),
+            3.5,
+        )
+
+        # AMD/Intel entry_igpu classification in _detect_non_nvidia_gpus()
+        wmi_rows = [
+            {"Name": "Intel(R) UHD Graphics 730", "AdapterRAM": 1073741824, "DriverVersion": "31.0.101.4502"},
+            {"Name": "Intel(R) Iris(R) Xe Graphics", "AdapterRAM": 2147483648, "DriverVersion": "31.0.101.4502"},
+            {"Name": "Intel(R) Arc(TM) A750 Graphics", "AdapterRAM": 4294967295, "DriverVersion": "31.0.101.4502"},
+            {"Name": "AMD Radeon RX 6600", "AdapterRAM": 4294967295, "DriverVersion": "31.0.22023.1014"},
+        ]
+        with (
+            mock.patch.object(setup_manager.platform, "system", return_value="Windows"),
+            mock.patch.object(setup_manager.shutil, "which", return_value="pwsh"),
+            mock.patch.object(
+                setup_manager.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=0, stdout=json.dumps(wmi_rows)),
+            ),
+        ):
+            detected_others = setup_manager._detect_non_nvidia_gpus()
+        by_name = {g["name"]: g for g in detected_others}
+        self.assertTrue(by_name["Intel(R) UHD Graphics 730"]["entry_igpu"])
+        self.assertTrue(by_name["Intel(R) Iris(R) Xe Graphics"]["entry_igpu"])
+        self.assertFalse(by_name["Intel(R) Arc(TM) A750 Graphics"]["entry_igpu"])
+        self.assertFalse(by_name["AMD Radeon RX 6600"]["entry_igpu"])
+        self.assertEqual(setup_manager.compute_recommended_sdcpp_vram_gb(by_name["Intel(R) UHD Graphics 730"], "auto", system_ram_gb=16.0), 3.5)
+        self.assertEqual(setup_manager.compute_recommended_sdcpp_vram_gb(by_name["AMD Radeon RX 6600"], "auto", system_ram_gb=16.0), 4.0)
+        self.assertEqual(setup_manager.compute_recommended_sdcpp_vram_gb(by_name["AMD Radeon RX 6600"], "auto", system_ram_gb=12.0), 3.5)
+
+        # P3b: 8 GB NVIDIA with old driver (< 580) + qil.exe installed falls back to sdcpp with plain reason
+        old_3060 = {
+            "detected": True, "vendor": "nvidia", "name": "NVIDIA GeForce RTX 3060",
+            "vram_gb": 8.0, "free_vram_gb": 7.0, "driver_version": "551.86",
+        }
+        doc_old = {"checked": True, "ready": False, "driver_ok": False, "profile": "compact", "models_dir": "", "runtime_dir": "", "download_text": "", "problems": [], "installed_count": 0, "total_count": 0, "missing_items": [], "checklist": []}
+        with (
+            mock.patch.object(setup_manager, "_detect_gpu", return_value=old_3060),
+            mock.patch.object(setup_manager, "find_qil_executable", return_value=fake_qil),
+            mock.patch.object(setup_manager, "inspect_qil_doctor", return_value=doc_old),
+            mock.patch.object(setup_manager, "find_sdcpp_executable", return_value=None),
+            mock.patch.object(setup_manager, "collect_sdcpp_model_search_dirs", return_value=[]),
+        ):
+            env_p3b = setup_manager.inspect_environment(REPO_ROOT, settings={}, data_dir=self.data_dir)
+        self.assertFalse(env_p3b["qil_eligible"])
+        self.assertTrue(env_p3b["nvidia_driver_too_old"])
+        self.assertTrue(env_p3b["old_nv_driver_fallback"])
+        self.assertEqual(env_p3b["effective_local_engine"], "sdcpp")
+        self.assertIn("551.86", env_p3b["local_status_text"])
+        self.assertIn("580+", env_p3b["local_status_text"])
+        self.assertIn("升级驱动", env_p3b["local_status_text"])
+
+        # P5: Intel UHD entry iGPU + 12 GB RAM recommends cloud_ref by default, with warning & 3.5 GB cap
+        no_nv = {"detected": False, "name": None, "vram_gb": 0.0, "free_vram_gb": 0.0, "driver_version": None, "vendor": None}
+        uhd_gpu = [by_name["Intel(R) UHD Graphics 730"]]
+        with (
+            mock.patch.object(setup_manager, "_detect_gpu", return_value=no_nv),
+            mock.patch.object(setup_manager, "_detect_non_nvidia_gpus", return_value=uhd_gpu),
+            mock.patch.object(setup_manager, "_detect_system_ram_gb", return_value=12.0),
+            mock.patch.object(setup_manager, "find_qil_executable", return_value=None),
+            mock.patch.object(setup_manager, "find_sdcpp_executable", return_value=fake_sd),
+            mock.patch.object(setup_manager, "collect_sdcpp_model_search_dirs", return_value=[]),
+        ):
+            env_p5 = setup_manager.inspect_environment(REPO_ROOT, settings={}, data_dir=self.data_dir)
+            self.assertTrue(env_p5["sdcpp_entry_igpu_warning"])
+            self.assertTrue(env_p5["sdcpp_low_ram_warning"])
+            self.assertEqual(env_p5["sdcpp_recommended_vram_gb"], 3.5)
+            self.assertEqual(env_p5["recommended_channel"], "cloud_ref")
+            self.assertIn("云端接口", env_p5["local_status_text"])
+
+            # Manual sdcpp override still works when user explicitly selects sdcpp
+            env_p5_manual = setup_manager.inspect_environment(
+                REPO_ROOT,
+                settings={"local_backend_mode": "sdcpp"},
+                data_dir=self.data_dir,
+            )
+            self.assertEqual(env_p5_manual["effective_local_engine"], "sdcpp")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -722,6 +722,14 @@ def _detect_non_nvidia_gpus() -> list[dict[str, Any]]:
         vram_gb = round(ram_bytes / (1024**3), 1) if ram_bytes > 0 else 0.0
         # WMI AdapterRAM is a 32-bit unsigned int capped at ~4.0 GiB on Windows
         vram_capped = ram_bytes >= 0xFFFF0000
+        intel_igpu_name = (
+            any(tok in low for tok in ("uhd", "hd graphics", "raptorlake", "alderlake", "tigerlake", "meteorlake"))
+            or ("iris" in low and "arc" not in low)
+        )
+        entry_igpu = (
+            (vendor == "intel" and intel_igpu_name)
+            or (0.0 < vram_gb <= 2.0 and not vram_capped)
+        )
         out.append(
             {
                 "detected": True,
@@ -732,12 +740,17 @@ def _detect_non_nvidia_gpus() -> list[dict[str, Any]]:
                 "driver_version": str(item.get("DriverVersion") or "").strip() or None,
                 "vram_capped_4gb": vram_capped,
                 "vulkan_capable": vendor in ("nvidia", "amd", "intel"),
+                "entry_igpu": entry_igpu,
             }
         )
     return out
 
 
-def compute_recommended_sdcpp_vram_gb(gpu: dict[str, Any] | None, override: str = "auto") -> float:
+def compute_recommended_sdcpp_vram_gb(
+    gpu: dict[str, Any] | None,
+    override: str = "auto",
+    system_ram_gb: float = 0.0,
+) -> float:
     """Compute a safe `--max-vram` budget in GiB for `sd-cli.exe` across NVIDIA / AMD / Intel GPUs."""
     raw = str(override or "auto").strip()
     if raw in VALID_SDCPP_VRAM_OPTIONS and raw != "auto":
@@ -755,7 +768,10 @@ def compute_recommended_sdcpp_vram_gb(gpu: dict[str, Any] | None, override: str 
             cap = 4.5
             return max(3.5, min(cap, round(free_vram - 0.3, 1))) if free_vram > 0 else cap
         if vram >= 3.5:
-            return 3.5
+            cap = 3.5
+            return max(3.0, min(cap, round(free_vram - 0.3, 1))) if free_vram > 0 else cap
+        return 3.5
+    if gpu.get("entry_igpu") or (vendor in ("intel", "amd") and 0.0 < float(system_ram_gb or 0.0) < 14.0):
         return 3.5
     if vendor in ("amd", "intel"):
         return 4.0
@@ -1995,7 +2011,13 @@ def inspect_environment(
     sdcpp_eligible = bool(primary_gpu.get("vulkan_capable"))
     sdcpp_ready = bool(sdcpp_found and sdcpp_models_ready)
     sdcpp_low_ram_warning = bool(sdcpp_eligible and 0.0 < system_ram_gb < 14.0)
-    sdcpp_recommended_vram_gb = compute_recommended_sdcpp_vram_gb(primary_gpu, vram_override)
+    sdcpp_entry_igpu_warning = bool(primary_gpu.get("entry_igpu"))
+    nvidia_driver_too_old = bool(gpu.get("detected") and not nvidia_driver_ok)
+    sdcpp_recommended_vram_gb = compute_recommended_sdcpp_vram_gb(
+        primary_gpu,
+        vram_override,
+        system_ram_gb=system_ram_gb,
+    )
 
     effective_local_engine, preferred_install_engine = resolve_effective_local_engine(
         local_backend_mode=local_backend_mode,
@@ -2005,6 +2027,12 @@ def inspect_environment(
         sdcpp_eligible=sdcpp_eligible,
         sdcpp_found=sdcpp_found,
         sdcpp_ready=sdcpp_ready,
+    )
+    old_nv_driver_fallback = bool(
+        gpu.get("detected")
+        and float(gpu.get("vram_gb") or 0.0) >= 7.5
+        and not nvidia_driver_ok
+        and effective_local_engine == "sdcpp"
     )
 
     if effective_local_engine == "sdcpp":
@@ -2035,7 +2063,39 @@ def inspect_environment(
         gpu_summary = f"未检测到可用独立或集成显卡{ram_note}"
 
     # Recommend the best route across the two real generation channels: local_qwen vs cloud_ref
-    if local_ready:
+    if sdcpp_entry_igpu_warning and local_backend_mode != "sdcpp":
+        recommended_channel = "cloud_ref"
+        low_ram_tip = "（且当前内存低于 16 GB，会进一步拖慢速度）" if sdcpp_low_ram_warning else ""
+        igpu_note = (
+            f"检测到入门级集成显卡（{gpu_summary}），实测纯核显本地生图极慢且容易超时{low_ram_tip}，"
+            "强烈建议使用云端接口；如需实验本地运行，也可在高级设置手动切换低显存兼容引擎。"
+        )
+        if local_ready and effective_local_engine == "sdcpp":
+            local_status_text = f"低显存兼容引擎已安装（上限 {sdcpp_recommended_vram_gb} GB），但{igpu_note}"
+        else:
+            local_status_text = igpu_note
+    elif old_nv_driver_fallback:
+        drv_txt = str(gpu.get("driver_version") or "未知")
+        fallback_reason = (
+            f"检测到 NVIDIA 显卡驱动版本过旧（{drv_txt}，经典引擎需 580+），"
+            "已自动切换低显存兼容引擎（升级驱动可启用更快引擎）"
+        )
+        if local_ready:
+            recommended_channel = "local_qwen"
+            local_status_text = (
+                f"{fallback_reason} · 当前已就绪（上限 {sdcpp_recommended_vram_gb} GB，"
+                f"{sdcpp_models['installed_count']}/3 项权重就绪）"
+            )
+        else:
+            recommended_channel = "cloud_ref" if cloud_configured else "local_qwen"
+            missing_n = len(sdcpp_models.get("missing_items") or [])
+            if not sdcpp_found:
+                local_status_text = f"{fallback_reason}；尚未安装引擎程序，可点击下方「一键安装」"
+            elif not sdcpp_models_ready:
+                local_status_text = f"{fallback_reason}；尚缺 {missing_n} 项模型权重，可点击下方「一键安装」补齐"
+            else:
+                local_status_text = fallback_reason
+    elif local_ready:
         recommended_channel = "local_qwen"
         if effective_local_engine == "sdcpp":
             local_status_text = (
@@ -2135,6 +2195,9 @@ def inspect_environment(
         "sdcpp_ready": sdcpp_ready,
         "sdcpp_recommended_vram_gb": sdcpp_recommended_vram_gb,
         "sdcpp_low_ram_warning": sdcpp_low_ram_warning,
+        "sdcpp_entry_igpu_warning": sdcpp_entry_igpu_warning,
+        "nvidia_driver_too_old": nvidia_driver_too_old,
+        "old_nv_driver_fallback": old_nv_driver_fallback,
         "models_ready": models_ready,
         "local_ready": local_ready,
         "qil_path": str(qil_path) if qil_path else None,

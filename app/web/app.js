@@ -1201,6 +1201,7 @@
           const overridePayload = { ...ctx.payload, replaceActive: true };
           if (c.override_key === "force_solid_bg") overridePayload.forceSolidBg = true;
           if (c.override_key === "force_preset_lighting") overridePayload.forcePresetLighting = true;
+          if (c.override_key === "use_base_quality") overridePayload.quality = "base";
           state.lastConflictContext = null;
           renderConflictBanner();
           const ok = await runRealGeneration(overridePayload);
@@ -1308,7 +1309,12 @@
     const gpuText = primaryGpu.detected
       ? `${primaryGpu.name} · ${primaryGpu.vram_gb && !primaryGpu.vram_capped_4gb ? `${primaryGpu.vram_gb} GB 显存` : "Vulkan 兼容显卡"}${ramNote}`
       : `未检测到可用显卡${ramNote}`;
-    $("#setting-gpu-status-text").textContent = environment.local_status_text || gpuText;
+    const statusTextBase = environment.local_status_text || gpuText;
+    const igpuInlineWarn =
+      environment.sdcpp_entry_igpu_warning && effEngine !== "qil" && !/核显|集成显卡/.test(statusTextBase)
+        ? "（入门核显本地生图极慢且易超时，建议优先使用云端接口）"
+        : "";
+    $("#setting-gpu-status-text").textContent = `${statusTextBase}${igpuInlineWarn}`;
 
     const badge = $("#setting-local-badge");
     badge.classList.remove("ok", "warn");
@@ -1376,9 +1382,20 @@
       }
       const probBox = $("#local-doctor-problems");
       if (probBox) {
-        const probs = needSdcppInstall
-          ? (environment.sdcpp_low_ram_warning ? ["当前系统内存低于 16 GB，使用低显存兼容引擎时出图可能明显变慢"] : [])
-          : (doc?.problems || []);
+        const probs = [];
+        if (needSdcppInstall) {
+          if (environment.sdcpp_entry_igpu_warning) {
+            probs.push("检测到入门级核显，本地生图极慢且易超时，强烈建议优先使用云端接口");
+          }
+          if (environment.sdcpp_low_ram_warning) {
+            probs.push("当前系统内存低于 16 GB，使用低显存兼容引擎时出图可能明显变慢");
+          }
+        } else {
+          probs.push(...(doc?.problems || []));
+          if (environment.sdcpp_entry_igpu_warning && effEngine !== "qil") {
+            probs.push("检测到入门级核显，本地生图极慢且易超时，强烈建议优先使用云端接口");
+          }
+        }
         if (probs.length > 0) {
           probBox.textContent = probs.join("；");
           probBox.hidden = false;
@@ -2743,6 +2760,39 @@
       return false;
     }
 
+    const effEngine = environment?.effective_local_engine || "";
+    const isLocalSdcpp =
+      targetChannel === "local_qwen" &&
+      (serverSettings.local_backend_mode === "sdcpp" || effEngine === "sdcpp");
+    if (isLocalSdcpp && !extraOverrides.rerollWorkId) {
+      const reqCharIds = extraOverrides.charIds || getSelectedChars().map((c) => c.id);
+      const reqGenMode = extraOverrides.genMode || state.genMode;
+      const reqStyleMode = extraOverrides.styleMode || state.styleMode;
+      const reqStyleRef = "styleRefUrl" in extraOverrides ? extraOverrides.styleRefUrl : state.styleRefUrl;
+      const reqSolidBg = "solidBg" in extraOverrides ? Boolean(extraOverrides.solidBg) : state.solidBgRequested;
+      const charCount = reqGenMode === "group" ? reqCharIds.length : 1;
+      const hasStyleBoard = !reqSolidBg && (reqStyleMode === "world" || (reqStyleMode === "ref" && Boolean(reqStyleRef)));
+      const totalInputImages = 1 + charCount + (hasStyleBoard ? 1 : 0);
+      const rawVramSetting = serverSettings.local_sdcpp_vram_gb || "auto";
+      const vramBudget =
+        rawVramSetting !== "auto" && Number.isFinite(Number(rawVramSetting))
+          ? Number(rawVramSetting)
+          : Number(environment?.sdcpp_recommended_vram_gb || 3.5);
+      if ((vramBudget <= 3.5 && totalInputImages >= 5) || (vramBudget <= 4.5 && totalInputImages >= 6)) {
+        const preflightTip =
+          vramBudget <= 3.5
+            ? `当前显存上限（${vramBudget} GB）无法承载 ${totalInputImages} 张参考图同框，请减少角色数量、改用「套图」或切换云端接口`
+            : `当前显存上限（${vramBudget} GB）下 ${totalInputImages} 张参考图同框极易失败或严重卡慢，请减少角色、改用「套图」或调高显存上限`;
+        showToast(preflightTip, "去设置", () => {
+          $("#open-engine-btn")?.click();
+        });
+        return false;
+      }
+      if (vramBudget > 4.5 && vramBudget <= 6.5 && totalInputImages >= 6) {
+        showToast("当前显存上限下 4 人同框预计耗时 10–12 分钟，建议改用套图或 2–3 人同框");
+      }
+    }
+
     const hasRunning = Boolean(
       state.activeJob && (state.activeJob.status === "queued" || state.activeJob.status === "running")
     );
@@ -2847,6 +2897,9 @@
       renderHistory();
       syncStudioUI();
       startPollingJob(job.id);
+      if (payload.quality === "turbo" && payload.actionPresetId === "facepalm_sigh") {
+        showToast("「捂脸叹气」在快速模式（8步）易五官漂移，可在提示条切标准精绘（20步）");
+      }
       return true;
     } catch (err) {
       if (pausedPrevJobId && state.activeJob?.id === pausedPrevJobId) {

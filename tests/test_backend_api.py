@@ -1371,6 +1371,453 @@ class TestBackendAPI(unittest.TestCase):
         w_copy[2]["label"] = "MUTATED"
         self.assertNotEqual(self.server.storage.find_work("w_seed_101")[2]["label"], "MUTATED")
 
+    def test_low_spec_engine_fixes_backend_preflight_progress_rgb_sheet_and_cache(self) -> None:
+        import os
+        import sys
+        from unittest import mock
+        from app import backends as backends_mod
+        from app import server as server_mod
+        from app.prompt_compiler import CompileRequest, compile_generation_tasks
+
+        # Prepare fake sd-cli.exe and models directory (both dit_turbo and dit_base)
+        fake_dir = self.data_dir / "sdcpp_fixes"
+        fake_sd = fake_dir / "sd-cli.exe"
+        fake_dir.mkdir(parents=True, exist_ok=True)
+        fake_sd.write_bytes(b"MZ")
+        if os.name != "nt":
+            fake_sd.chmod(0o755)
+        models_dir = fake_dir / "models"
+        (models_dir / "diffusion_models").mkdir(parents=True, exist_ok=True)
+        (models_dir / "text_encoders").mkdir(parents=True, exist_ok=True)
+        (models_dir / "vae").mkdir(parents=True, exist_ok=True)
+        dit_turbo_p = models_dir / "diffusion_models" / "qwen_image_2.1_turbo_int8_convrot.safetensors"
+        dit_base_p = models_dir / "diffusion_models" / "qwen_image_2.1_int8_convrot.safetensors"
+        dit_turbo_p.write_bytes(b"dit")
+        dit_base_p.write_bytes(b"base")
+        (models_dir / "text_encoders" / "qwen3vl_8b_w4a8.safetensors").write_bytes(b"llm")
+        (models_dir / "vae" / "qwen_image_2.1_vae_bf16.safetensors").write_bytes(b"vae")
+
+        # 1. Dual-GPU Vulkan backend selector prefers discrete GPU even when listed as Vulkan1
+        swapped_stderr = (
+            "ggml_vulkan: Found 2 Vulkan devices:\n"
+            "ggml_vulkan: 0 = Intel(R) RaptorLake-S Mobile Graphics Controller (Intel Corporation) | uma: 1 | rebar: 1 | fp16: 1 | bf16: 0 | matrix cores: none\n"
+            "ggml_vulkan: 1 = NVIDIA GeForce RTX 4060 Laptop GPU (NVIDIA) | uma: 0 | rebar: 1 | fp16: 1 | bf16: 1 | matrix cores: NV_coopmat2\n"
+        )
+        normal_stderr = (
+            "ggml_vulkan: Found 2 Vulkan devices:\n"
+            "ggml_vulkan: 0 = NVIDIA GeForce RTX 4060 Laptop GPU (NVIDIA) | uma: 0 | rebar: 1 | fp16: 1 | bf16: 1 | matrix cores: NV_coopmat2\n"
+            "ggml_vulkan: 1 = Intel(R) RaptorLake-S Mobile Graphics Controller (Intel Corporation) | uma: 1 | rebar: 1 | fp16: 1 | bf16: 0 | matrix cores: none\n"
+        )
+        self.assertEqual(backends_mod._parse_preferred_vulkan_backend(swapped_stderr), "Vulkan1")
+        self.assertEqual(backends_mod._parse_preferred_vulkan_backend(normal_stderr), "Vulkan0")
+        with backends_mod._SDCPP_BACKEND_CACHE_LOCK:
+            backends_mod._SDCPP_BACKEND_CACHE.clear()
+        with mock.patch("app.backends.subprocess.run", return_value=mock.Mock(stderr=swapped_stderr, stdout="")):
+            self.assertEqual(backends_mod._detect_sdcpp_preferred_vulkan_backend(fake_sd), "Vulkan1")
+        # Override via settings
+        b_override = backends_mod.LocalSDCppBackend(
+            {
+                "local_sdcpp_path": str(fake_sd),
+                "local_sdcpp_models_dir": str(models_dir),
+                "local_sdcpp_vram_gb": "4",
+                "local_sdcpp_backend": "Vulkan0",
+            },
+            self.data_dir / "tmp",
+            presets=self.server.presets,
+        )
+        self.assertEqual(b_override._resolve_sdcpp_backend(fake_sd), "Vulkan0")
+        # Broken fake exe returns None silently
+        broken_sd = fake_dir / "broken_dir" / "sd-cli.exe"
+        broken_sd.parent.mkdir(parents=True, exist_ok=True)
+        broken_sd.write_bytes(b"MZ")
+        with mock.patch("app.backends.subprocess.run", side_effect=OSError("bad exe")):
+            self.assertIsNone(backends_mod._detect_sdcpp_preferred_vulkan_backend(broken_sd))
+
+        # 2. direct_style_embed uses unified canvas size (896x1184) + prefix_cache disable flag + --backend
+        b_sd = backends_mod.LocalSDCppBackend(
+            {
+                "local_sdcpp_path": str(fake_sd),
+                "local_sdcpp_models_dir": str(models_dir),
+                "local_sdcpp_vram_gb": "4",
+            },
+            self.data_dir / "tmp",
+            presets=self.server.presets,
+        )
+        t_direct = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["xiaonaiwa"],
+                style_mode="world",
+                style_id="shuimo_ink",
+                scene_preset_id="shuimo_mountain",
+                ratio="3:4",
+                scene_text="云雾缭绕的青松奇石崖畔，远处水墨群山若隐若现，上方保留大面积诗意宣纸留白",
+            ),
+            self.server.presets,
+        )[0]
+        self.assertEqual(t_direct.reference_strategy, "direct_style_embed")
+        self.assertEqual(t_direct.canvas_size, (896, 1184))
+
+        cap_cmd: list[str] = []
+
+        def _capture_run(sdcpp, cmd, output_path, **kwargs):
+            cap_cmd[:] = list(cmd)
+            Image.new("RGB", (896, 1184), (240, 240, 240)).save(output_path, "PNG")
+            return (896, 1184)
+
+        with (
+            mock.patch("app.backends._release_comfyui_vram_if_running"),
+            mock.patch("app.backends._detect_sdcpp_preferred_vulkan_backend", return_value="Vulkan1"),
+            mock.patch.object(b_sd, "_run_sdcpp_command", side_effect=_capture_run),
+        ):
+            res_d = b_sd.generate_image(t_direct, self.data_dir / "tmp" / "direct_out.png", quality="turbo", seed=12)
+        self.assertEqual((res_d.width, res_d.height), (896, 1184))
+        self.assertEqual(cap_cmd[cap_cmd.index("-W") + 1], "896")
+        self.assertEqual(cap_cmd[cap_cmd.index("-H") + 1], "1184")
+        self.assertEqual(cap_cmd[cap_cmd.index("--backend") + 1], "Vulkan1")
+        self.assertEqual(cap_cmd[cap_cmd.index("--model-args") + 1], "qwen_image_2_1_prefix_cache=0")
+
+        # 8 GB budget does NOT disable prefix_cache
+        b_8g = backends_mod.LocalSDCppBackend(
+            {
+                "local_sdcpp_path": str(fake_sd),
+                "local_sdcpp_models_dir": str(models_dir),
+                "local_sdcpp_vram_gb": "8",
+            },
+            self.data_dir / "tmp",
+            presets=self.server.presets,
+        )
+        with (
+            mock.patch("app.backends._release_comfyui_vram_if_running"),
+            mock.patch.object(b_8g, "_run_sdcpp_command", side_effect=_capture_run),
+        ):
+            b_8g.generate_image(t_direct, self.data_dir / "tmp" / "direct_8g.png", quality="turbo", seed=12)
+        self.assertNotIn("--model-args", cap_cmd)
+
+        # 3. generate_custom_sheet composites real transparent RGBA onto white, downscales <= 1024, prefers base 20-step
+        rgba_sheet = self.data_dir / "transparent_sheet.png"
+        im_trans = Image.new("RGBA", (1696, 960), (0, 0, 0, 0))
+        for x in range(700, 990):
+            for y in range(250, 700):
+                im_trans.putpixel((x, y), (255, 190, 90, 255))
+        im_trans.save(rgba_sheet, "PNG")
+
+        cc_cmd: list[str] = []
+        cc_sheet_checks: list[tuple[str, tuple[int, int], tuple[int, int, int], Path]] = []
+
+        def _capture_cc_run(sdcpp, cmd, output_path, **kwargs):
+            cc_cmd[:] = list(cmd)
+            ref_p = Path(cmd[cmd.index("-r") + 1])
+            with Image.open(ref_p) as rim:
+                cc_sheet_checks.append((rim.mode, rim.size, rim.getpixel((0, 0)), ref_p))
+            Image.new("RGB", (1344, 768), (255, 255, 255)).save(output_path, "PNG")
+            return (1344, 768)
+
+        with (
+            mock.patch("app.backends._release_comfyui_vram_if_running"),
+            mock.patch.object(b_sd, "_run_sdcpp_command", side_effect=_capture_cc_run),
+        ):
+            b_sd.generate_custom_sheet(rgba_sheet, "三视图测试", self.data_dir / "tmp" / "cc_out.png", seed=7)
+        self.assertEqual(len(cc_sheet_checks), 1)
+        rmode, rsize, corner_px, rpath = cc_sheet_checks[0]
+        self.assertEqual(rmode, "RGB")
+        self.assertLessEqual(max(rsize), 1024)
+        self.assertEqual(corner_px, (255, 255, 255))
+        self.assertFalse(rpath.exists(), "scaled temp custom sheet must be cleaned up")
+        self.assertEqual(cc_cmd[cc_cmd.index("--steps") + 1], "20")
+        self.assertNotIn("--sigmas", cc_cmd)
+        self.assertIn("qwen_image_2.1_int8_convrot.safetensors", cc_cmd[cc_cmd.index("--diffusion-model") + 1])
+        self.assertNotIn("--model-args", cc_cmd)  # 1-image custom sheet keeps prefix_cache enabled
+
+        # Only dit_turbo installed -> falls back cleanly to 8-step turbo (isolate from host KNOWN_MODEL_DIRS!)
+        dit_base_p.unlink()
+        try:
+            with (
+                mock.patch("app.backends._release_comfyui_vram_if_running"),
+                mock.patch("app.backends.collect_sdcpp_model_search_dirs", return_value=[models_dir]),
+                mock.patch.object(b_sd, "_run_sdcpp_command", side_effect=_capture_cc_run),
+            ):
+                b_sd.generate_custom_sheet(rgba_sheet, "三视图回退", self.data_dir / "tmp" / "cc_fb.png", seed=8)
+            self.assertEqual(cc_cmd[cc_cmd.index("--steps") + 1], "8")
+            self.assertIn("--sigmas", cc_cmd)
+        finally:
+            dit_base_p.write_bytes(b"base")
+
+        # 4. Preflight hard-block + 6-image reference cap tightening + HTTP 400 without empty run slot
+        self.assertIsNotNone(backends_mod.check_sdcpp_vram_preflight(3.5, 5, 3))
+        self.assertIsNotNone(backends_mod.check_sdcpp_vram_preflight(4.0, 6, 4))
+        self.assertIsNone(backends_mod.check_sdcpp_vram_preflight(4.0, 4, 3))
+        self.assertIsNone(backends_mod.check_sdcpp_vram_preflight(5.0, 6, 4))
+
+        t_6img = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa", "naifen", "naigou", "naimao"],
+                gen_mode="group",
+                style_mode="world",
+                style_id="pastel_mist",
+                ratio="16:9",
+                scene_text="草坪合影",
+            ),
+            self.server.presets,
+        )[0]
+        self.assertEqual(len(t_6img.reference_images), 5)  # 4 chars + style board -> 6 total w/ blank canvas
+        imgs_6, tmps_6 = backends_mod._prepare_local_reference_inputs(t_6img, self.data_dir / "tmp")
+        try:
+            self.assertEqual(len(imgs_6), 6)
+            for c_img in imgs_6[1:5]:
+                with Image.open(c_img) as im_c:
+                    self.assertLessEqual(max(im_c.size), 320)
+            with Image.open(imgs_6[5]) as im_sw:
+                self.assertLessEqual(max(im_sw.size), 288)
+        finally:
+            for tf in tmps_6:
+                tf.unlink(missing_ok=True)
+
+        b_35 = backends_mod.LocalSDCppBackend(
+            {
+                "local_sdcpp_path": str(fake_sd),
+                "local_sdcpp_models_dir": str(models_dir),
+                "local_sdcpp_vram_gb": "3.5",
+            },
+            self.data_dir / "tmp",
+            presets=self.server.presets,
+        )
+        with self.assertRaises(ValueError):
+            b_35.generate_image(t_6img, self.data_dir / "tmp" / "blocked.png")
+
+        # HTTP 400 and ZERO empty run slot created
+        requests.put(
+            f"{self.base}/api/settings",
+            json={
+                "local_backend_mode": "sdcpp",
+                "local_sdcpp_path": str(fake_sd),
+                "local_sdcpp_models_dir": str(models_dir),
+                "local_sdcpp_vram_gb": "3.5",
+            },
+            timeout=5,
+        )
+        sess = requests.post(f"{self.base}/api/sessions", json={"title": "预检测试"}, timeout=5).json()
+        r_block = requests.post(
+            f"{self.base}/api/generate",
+            json={
+                "sessionId": sess["id"],
+                "charIds": ["naiwa", "naifen", "naigou", "naimao"],
+                "genMode": "group",
+                "styleMode": "world",
+                "worldId": "pastel_mist",
+                "ratio": "16:9",
+                "scene": "草坪合影",
+                "channel": "local_qwen",
+            },
+            timeout=5,
+        )
+        self.assertEqual(r_block.status_code, 400)
+        sess_after = self.server.storage.get_session(sess["id"])
+        assert sess_after is not None
+        self.assertEqual(sess_after["runs"], [])
+
+        # 5. Progress 5-stage state machine (ignores plan header, handles vae_encode & tot>100, silences heartbeat after sampling)
+        #    + RGBA output normalized cleanly to RGB PNG!
+        prog_script = fake_dir / "fake_sd_5stage.py"
+        prog_script.write_text(
+            "import sys, time\n"
+            "from PIL import Image\n"
+            "print('[V]   phase vae_decode: load_vae --- run_plan.cpp:97', flush=True)\n"
+            "print('[V] VAE encode tile size: 256x256 pixels', flush=True)\n"
+            "print('[V] num tiles : 10, 12', flush=True)\n"
+            "print('  |=====>| 60/120 - 0.50s/it', flush=True)\n"
+            "print('[I] encode_prompt completed in 2.00 s', flush=True)\n"
+            "print('[I] sampling started: method=euler, steps=8', flush=True)\n"
+            "print('  |=>    | 1/8 - 10.00s/it', flush=True)\n"
+            "time.sleep(2.0)\n"
+            "print('[V] VAE decode tile size: 256x256 pixels', flush=True)\n"
+            "print('  |======| 128/128 - 0.10s/it', flush=True)\n"
+            "im = Image.new('RGBA', (64, 64), (0, 0, 0, 0))\n"
+            "im.putpixel((10, 10), (20, 40, 60, 255))\n"
+            "im.save(sys.argv[1], 'PNG')\n",
+            encoding="utf-8",
+        )
+        events_5: list[tuple[int, str]] = []
+        out_5 = self.data_dir / "tmp" / "sd_5stage.png"
+        sz_5 = b_sd._run_sdcpp_command(
+            Path(sys.executable),
+            [sys.executable, str(prog_script), str(out_5)],
+            out_5,
+            est_total_sec=20.0,
+            progress_cb=lambda cur, _tot, msg: events_5.append((cur, msg)),
+        )
+        self.assertEqual(sz_5, (64, 64))
+        with Image.open(out_5) as im_out:
+            self.assertEqual(im_out.mode, "RGB")
+            self.assertEqual(im_out.getpixel((0, 0)), (255, 255, 255))
+            self.assertEqual(im_out.getpixel((10, 10)), (20, 40, 60))
+        pcts = [p for p, _ in events_5]
+        self.assertEqual(pcts, sorted(pcts), f"Percentages must be monotonic: {events_5}")
+        enc_tile_msgs = [m for _, m in events_5 if "60/120" in m]
+        self.assertTrue(enc_tile_msgs and "编码参考图分块" in enc_tile_msgs[0], events_5)
+        self.assertFalse(any("正在装载模型权重" in m for m in enc_tile_msgs), events_5)
+        samp_idx = next((i for i, (_, m) in enumerate(events_5) if "1/8" in m), None)
+        self.assertIsNotNone(samp_idx, events_5)
+        assert samp_idx is not None
+        for _, m in events_5[samp_idx + 1 :]:
+            self.assertNotIn("已耗时", m, events_5)
+        dec_msgs = [p for p, m in events_5 if "128/128" in m]
+        self.assertTrue(dec_msgs and dec_msgs[0] >= 90, events_5)
+
+        # 6. _create_local_backend 20s TTL cache + PUT /api/settings invalidation
+        server_mod.invalidate_environment_cache(REPO_ROOT, self.data_dir)
+        cfg_cache = {
+            "local_backend_mode": "sdcpp",
+            "local_sdcpp_path": str(fake_sd),
+            "local_sdcpp_models_dir": str(models_dir),
+            "local_sdcpp_vram_gb": "4",
+        }
+        fake_env = {"effective_local_engine": "sdcpp", "sdcpp_recommended_vram_gb": 4.0}
+        with mock.patch("app.server.inspect_environment", return_value=fake_env) as m_insp:
+            server_mod._create_local_backend(REPO_ROOT, self.data_dir, cfg_cache, self.server.presets, self.data_dir / "tmp")
+            server_mod._create_local_backend(REPO_ROOT, self.data_dir, cfg_cache, self.server.presets, self.data_dir / "tmp")
+            self.assertEqual(m_insp.call_count, 1)
+            requests.put(f"{self.base}/api/settings", json={"local_sdcpp_vram_gb": "5"}, timeout=5)
+            server_mod._create_local_backend(REPO_ROOT, self.data_dir, cfg_cache, self.server.presets, self.data_dir / "tmp")
+            self.assertEqual(m_insp.call_count, 2)
+
+        # 7. R3 (R-C06): LocalSDCppBackend crops user style_mode="ref" to mismatched swatch while LocalQwenBackend preserves full ref (M13)
+        from app.backends import LocalQwenBackend
+
+        user_ref_tall = self.data_dir / "r3_user_ref_tall.png"
+        Image.new("RGB", (720, 960), (20, 60, 120)).save(user_ref_tall, "PNG")
+        t_ref_r3 = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="夜晚街角温暖的小书店橱窗前观察复古地球仪",
+                style_mode="ref",
+                style_ref_path=user_ref_tall,
+                ratio="2:3",
+            ),
+            self.server.presets,
+        )[0]
+        self.assertFalse(t_ref_r3.style_ref_is_board)
+        self.assertIn("style_ref", t_ref_r3.slots_used)
+
+        sd_ref_cmd: list[str] = []
+
+        def _cap_sd_ref(sdcpp, cmd, output_path, **kwargs):
+            sd_ref_cmd[:] = list(cmd)
+            r_list = [Path(cmd[i + 1]) for i, tok in enumerate(cmd) if tok == "-r"]
+            self.assertEqual(len(r_list), 3)
+            with Image.open(r_list[2]) as sw_im:
+                self.assertEqual(sw_im.size[0], sw_im.size[1], f"Expected 1:1 swatch crop for 2:3 canvas, got {sw_im.size}")
+            Image.new("RGB", (832, 1248), (20, 60, 120)).save(output_path, "PNG")
+            return (832, 1248)
+
+        with (
+            mock.patch("app.backends._release_comfyui_vram_if_running"),
+            mock.patch("app.backends._prepare_style_texture_swatch", wraps=backends_mod._prepare_style_texture_swatch) as m_sw_sd,
+            mock.patch.object(b_sd, "_run_sdcpp_command", side_effect=_cap_sd_ref),
+        ):
+            b_sd.generate_image(t_ref_r3, self.data_dir / "tmp" / "r3_sd_ref.png", seed=9)
+            m_sw_sd.assert_called_once()
+
+        lb_qwen = LocalQwenBackend({}, self.data_dir / "tmp", presets=self.server.presets)
+        with (
+            mock.patch.object(lb_qwen, "_require_qil", return_value=Path(sys.executable)),
+            mock.patch("app.backends._prepare_style_texture_swatch", wraps=backends_mod._prepare_style_texture_swatch) as m_sw_qil,
+            mock.patch.object(lb_qwen, "_run_qil_command", return_value=(64, 64)),
+        ):
+            lb_qwen.generate_image(t_ref_r3, self.data_dir / "tmp" / "r3_qwen_ref.png", seed=9)
+            m_sw_qil.assert_not_called()
+
+        # 8. R4: Non-blocking 5–6 GB 4-char 6-image slow advisory returns HTTP 202 with conflictsResolved & warnings
+        self.assertIsNone(backends_mod.check_sdcpp_vram_advisory(4.5, 6, 4))
+        self.assertIsNone(backends_mod.check_sdcpp_vram_advisory(6.6, 6, 4))
+        self.assertIsNone(backends_mod.check_sdcpp_vram_advisory(5.0, 5, 3))
+        adv_5 = backends_mod.check_sdcpp_vram_advisory(5.0, 6, 4)
+        self.assertIsNotNone(adv_5)
+        assert adv_5 is not None
+        self.assertEqual(adv_5["type"], "vram_slow_advisory")
+        self.assertIn("10–12 分钟", adv_5["message"])
+
+        def _fake_group_gen(self_b, task, output_path, quality="turbo", seed=None, progress_cb=None, cancel_event=None, proc_register=None):
+            Image.new("RGB", (64, 64), (200, 220, 200)).save(output_path, "PNG")
+            return backends_mod.GenerationResult(
+                output_path=output_path,
+                seed=seed or 1,
+                width=64,
+                height=64,
+                elapsed_sec=0.1,
+                channel_used="local_qwen",
+                reference_strategy=task.reference_strategy,
+            )
+
+        for vram_opt in ("5", "6"):
+            requests.put(
+                f"{self.base}/api/settings",
+                json={
+                    "local_backend_mode": "sdcpp",
+                    "local_sdcpp_path": str(fake_sd),
+                    "local_sdcpp_models_dir": str(models_dir),
+                    "local_sdcpp_vram_gb": vram_opt,
+                },
+                timeout=5,
+            )
+            with mock.patch.object(backends_mod.LocalSDCppBackend, "generate_image", _fake_group_gen):
+                r_adv = requests.post(
+                    f"{self.base}/api/generate",
+                    json={
+                        "charIds": ["naiwa", "naifen", "naigou", "naimao"],
+                        "genMode": "group",
+                        "styleMode": "world",
+                        "worldId": "pastel_mist",
+                        "ratio": "16:9",
+                        "scene": "草坪合影",
+                        "channel": "local_qwen",
+                    },
+                    timeout=5,
+                )
+                self.assertEqual(r_adv.status_code, 202)
+                j_adv = r_adv.json()
+                self.assertTrue(
+                    any(c.get("type") == "vram_slow_advisory" for c in j_adv.get("conflictsResolved") or []),
+                    j_adv,
+                )
+                self.assertTrue(
+                    any("10–12 分钟" in w for w in j_adv.get("warnings") or []),
+                    j_adv,
+                )
+                done_adv = self._wait_job(j_adv["id"])
+                self.assertEqual(done_adv["status"], "completed")
+
+        # 9. R5 (R3-C03): Single-person portrait (9:16) naifen automatically uses square char_front_*.png
+        self.assertIn("naifen", backends_mod.FRONT_REF_PREFERRED_CHAR_IDS)
+        self.assertIn("naifen", backends_mod.PORTRAIT_FRONT_REF_CHAR_IDS)
+        t_naifen_916 = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naifen"],
+                gen_mode="single",
+                style_mode="world",
+                style_id="baroque_chiaroscuro",
+                scene_text="正午阳光明媚的户外海边木栈道，微风吹拂海浪闪亮",
+                action_preset_id="sip_milk_tea",
+                ratio="9:16",
+            ),
+            self.server.presets,
+        )[0]
+        self.assertEqual(t_naifen_916.reference_strategy, "blank_canvas_first")
+        nf_inputs, nf_tmps = backends_mod._prepare_local_reference_inputs(
+            t_naifen_916,
+            self.data_dir / "tmp",
+            crop_user_style_ref=True,
+        )
+        try:
+            self.assertGreaterEqual(len(nf_inputs), 2)
+            char_ref = nf_inputs[1]
+            self.assertTrue(char_ref.name.startswith("char_front_"), f"Expected char_front_ ref, got {char_ref.name}")
+            with Image.open(char_ref) as im_nf_ref:
+                self.assertEqual(im_nf_ref.mode, "RGB")
+                self.assertEqual(im_nf_ref.size[0], im_nf_ref.size[1])
+        finally:
+            for tf in nf_tmps:
+                tf.unlink(missing_ok=True)
+
 
 if __name__ == "__main__":
     unittest.main()

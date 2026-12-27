@@ -110,7 +110,7 @@ class TestPromptCompiler(unittest.TestCase):
         self.assertIn("四足", t.instruction)
         self.assertIn("绝对不要悬空漂浮", t.instruction)
 
-        # Painterly art style + night conflict keeps oil brushwork board while yielding daytime lighting
+        # Painterly art style + night conflict drops daylight scenery board (SYS-03) while keeping strong oil medium cues
         req_oil = CompileRequest(
             char_ids=["naigou"],
             gen_mode="single",
@@ -120,9 +120,11 @@ class TestPromptCompiler(unittest.TestCase):
             ratio="3:4",
         )
         t_oil = compile_generation_tasks(req_oil, self.presets)[0]
-        self.assertEqual(t_oil.reference_strategy, "blank_canvas_first")
-        self.assertEqual(len(t_oil.reference_images), 2)
-        self.assertIn("完全放弃 <image3> 原有的白天晴空光照", t_oil.instruction)
+        self.assertEqual(t_oil.reference_strategy, "custom_single_canvas")
+        self.assertFalse(t_oil.style_ref_is_board)
+        self.assertEqual(len(t_oil.reference_images), 1)
+        self.assertIn("亚麻画布", t_oil.instruction)
+        self.assertIn("绝不退回3D写实照片", t_oil.instruction)
 
         # Night photo style + daytime prompt yields night lighting cleanly without contradictory wording
         req_day = CompileRequest(
@@ -417,7 +419,8 @@ class TestPromptCompiler(unittest.TestCase):
             self.presets,
         )[0]
         self.assertNotIn("举起筷子", t_cat_noodle.instruction)
-        self.assertIn("趴在碗边低头大口嗦面", t_cat_noodle.instruction)
+        self.assertIn("趴在碗边低头准备大口嗦面", t_cat_noodle.instruction)
+        self.assertIn("面条留在碗里绝不垂挂出口腔", t_cat_noodle.instruction)
         # Naimao non-sleeping action MUST lock its iconic wide-set open green eyes & forbid generic cat nose/whiskers!
         self.assertIn("宽眼距绿色圆眼", t_cat_noodle.instruction)
         self.assertIn("绝对不要画成闭眼普通卡通猫", t_cat_noodle.instruction)
@@ -506,7 +509,7 @@ class TestPromptCompiler(unittest.TestCase):
         self.assertIn("室内窗边", t_naigou.instruction)
         self.assertNotIn("印象派户外斑驳阳光", t_naigou.instruction)
 
-        # 3. style_mode="ref" elevates artistic medium transformation to prevent 3D photoreal fallback
+        # 3. style_mode="ref" prioritizes the new scene before borrowing <image3> palette & texture
         ref_board = REPO_ROOT / "assets" / "styles" / "shuimo_ink.jpg"
         t_ref = compile_generation_tasks(
             CompileRequest(
@@ -518,9 +521,9 @@ class TestPromptCompiler(unittest.TestCase):
             ),
             self.presets,
         )[0]
-        self.assertIn("彻底转化并严格复刻 <image3>", t_ref.instruction)
-        self.assertIn("彻底脱离角色参考图原本的3D软胶影棚写实质感", t_ref.instruction)
-        self.assertIn("简单微笑嘴型", t_ref.instruction)
+        self.assertIn("色调与媒介仅借用 <image3> 的艺术配色与纸张/笔触纹理", t_ref.instruction)
+        self.assertLess(t_ref.instruction.index("竹林石桌旁品茶赏竹"), t_ref.instruction.index("<image3>"))
+        self.assertIn("安静闭嘴一字微笑不露舌", t_ref.instruction)
 
         # 4. Biped hand-prop scenes forbid head-to-keychain fusion artifacts
         t_subway = compile_generation_tasks(
@@ -564,8 +567,8 @@ class TestPromptCompiler(unittest.TestCase):
         self.assertIn("绝对无任何文字、字母、印章或水印", t_notext.instruction)
 
     def test_six_new_styles_lighting_flatness_and_no_text_clauses(self) -> None:
-        # 1. luminous_watercolor keeps blank_canvas_first with board; clay_stopmotion & needle_felt_craft
-        #    drop scenery boards on new scenes (custom_single_canvas) while still yielding lighting cleanly
+        # 1. luminous_watercolor, clay_stopmotion & needle_felt_craft drop daylight/scenery boards on night conflicts
+        #    (custom_single_canvas, style_ref_is_board=False) while retaining strong medium cues and yielding lighting
         t_wc_night = compile_generation_tasks(
             CompileRequest(
                 char_ids=["naiwa"],
@@ -576,8 +579,11 @@ class TestPromptCompiler(unittest.TestCase):
             ),
             self.presets,
         )[0]
-        self.assertEqual(t_wc_night.reference_strategy, "blank_canvas_first")
-        self.assertTrue(t_wc_night.style_ref_is_board)
+        self.assertEqual(t_wc_night.reference_strategy, "custom_single_canvas")
+        self.assertFalse(t_wc_night.style_ref_is_board)
+        self.assertEqual(len(t_wc_night.reference_images), 1)
+        self.assertIn("冷压全棉水彩纸", t_wc_night.instruction)
+        self.assertIn("绝不退回3D写实照片", t_wc_night.instruction)
         self.assertTrue(any(c["type"] == "lighting_yielded" for c in t_wc_night.conflicts_resolved))
         self.assertEqual(t_wc_night.canvas_color, (24, 28, 36))
 
@@ -1146,6 +1152,464 @@ class TestPromptCompiler(unittest.TestCase):
             _mutate("params.json", lambda d: d["defaults"].__setitem__("channel", "unknown_channel"))
             _mutate("params.json", lambda d: d["defaults"].__setitem__("gen_count", 99))
             _mutate("params.json", lambda d: d["defaults"].pop("char_id"))
+
+    def test_e2e_swarm_anatomy_and_quality_advisory_regressions(self) -> None:
+        # A-01 / A-02: single-char earless & biped humanization guardrails without leaking "圆顶无动物耳"
+        t_c06 = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="夜晚街角温暖的小书店橱窗前观察橱窗里的复古地球仪",
+                action_preset_id="magnifying_clue",
+                style_mode="ref",
+                style_ref_path=REPO_ROOT / "assets" / "styles" / "cyanotype_blueprint.jpg",
+                ratio="2:3",
+            ),
+            self.presets,
+        )[0]
+        # R3 (R-C03) + R4 (monochrome ref omits "浅绿" while keeping positive cartoon geometry lock)
+        self.assertIn("保持参考图标志性宽眼距圆圈眼、简洁平面一字小嘴与圆润光滑卡通面部", t_c06.instruction)
+        self.assertNotIn("浅绿圆圈眼", t_c06.instruction)
+        self.assertIn("光头圆顶无发无服饰", t_c06.instruction)
+        self.assertNotIn("鼻子", t_c06.instruction)
+        self.assertNotIn("鼻孔", t_c06.instruction)
+        self.assertNotIn("粗眉", t_c06.instruction)
+        self.assertNotIn("写实眼皮", t_c06.instruction)
+        self.assertNotIn("人类头发", t_c06.instruction)
+        self.assertNotIn("圆顶无动物耳", t_c06.instruction)
+        # A-06: magnifying_clue removes child-detective human prior
+        self.assertIn("神情专注认真观察线索", t_c06.instruction)
+        self.assertNotIn("小侦探", t_c06.instruction)
+
+        # Explicitly mentioning hair or clothing suppresses the matching positive clause
+        t_hair_cloth = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="戴着假发穿着雨衣在雨中散步",
+                style_mode="world",
+                style_id="pastel_mist",
+            ),
+            self.presets,
+        )[0]
+        self.assertNotIn("光头圆顶无发", t_hair_cloth.instruction)
+        self.assertNotIn("无服饰", t_hair_cloth.instruction)
+        self.assertIn("保持参考图标志性宽眼距浅绿圆圈眼", t_hair_cloth.instruction)
+
+        # Eye occlusion/change omits green circle eyes while keeping smooth noseless cartoon lock
+        t_closed = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naifen"],
+                action_preset_id="doze_blanket",
+                scene_text="在沙发上打盹",
+                style_id="pastel_mist",
+            ),
+            self.presets,
+        )[0]
+        self.assertNotIn("浅绿圆圈眼", t_closed.instruction)
+        self.assertIn("光滑无鼻卡通脸", t_closed.instruction)
+        self.assertIn("光头圆顶无发", t_closed.instruction)
+
+        # Eared single biped (naishu) omits bald lock while still guarding cartoon face without forcing flat mouth
+        t_naishu = compile_generation_tasks(
+            CompileRequest(char_ids=["naishu"], scene_text="在图书馆看书", style_id="pastel_mist"),
+            self.presets,
+        )[0]
+        self.assertNotIn("光头圆顶无发", t_naishu.instruction)
+        self.assertIn("圆润光滑卡通面部", t_naishu.instruction)
+        self.assertNotIn("简洁平面一字小嘴", t_naishu.instruction)
+
+        # A-02: strong emotion on turbo emits non-blocking quality_advisory; base omits it
+        t_adv_action = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                action_preset_id="facepalm_sigh",
+                scene_text="在咖啡馆坐着",
+                style_id="pastel_mist",
+                quality="turbo",
+            ),
+            self.presets,
+        )[0]
+        adv = [c for c in t_adv_action.conflicts_resolved if c["type"] == "quality_advisory"]
+        self.assertEqual(len(adv), 1)
+        self.assertEqual(adv[0]["override_key"], "use_base_quality")
+        self.assertEqual(adv[0]["override_label"], "改用标准精绘")
+
+        t_adv_kw = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="雨夜崩溃大哭",
+                style_id="pastel_mist",
+                quality="turbo",
+            ),
+            self.presets,
+        )[0]
+        self.assertTrue(any(c["type"] == "quality_advisory" for c in t_adv_kw.conflicts_resolved))
+
+        t_adv_base = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                action_preset_id="facepalm_sigh",
+                scene_text="在咖啡馆坐着",
+                style_id="pastel_mist",
+                quality="base",
+            ),
+            self.presets,
+        )[0]
+        self.assertFalse(any(c["type"] == "quality_advisory" for c in t_adv_base.conflicts_resolved))
+
+        # A-03 & R3 (R-C11): custom 3-view sheet template decouples body color & separates frontal / 45° / 90° profile
+        tpl_pat = self.presets.custom_template["sheet_prompt_pattern"]
+        self.assertIn("不要沿用 <image1> 原有体色", tpl_pat)
+        self.assertIn("全身主色与外形特征：{trait}", tpl_pat)
+        self.assertIn("45°", tpl_pat)
+        self.assertIn("严禁复制右侧图片", tpl_pat)
+        self.assertIn("90°", tpl_pat)
+
+        # A-04: hands_behind does not trigger hand-prop guardrail
+        t_behind = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["xiaonaiwa"],
+                action_preset_id="hands_behind",
+                scene_text="站在山坡上看云",
+                style_id="shuimo_ink",
+            ),
+            self.presets,
+        )[0]
+        self.assertNotIn("双臂自然持物动作", t_behind.instruction)
+
+        # A-05 + SYS-10: armless wave removes duplicate mood adverbs, omits redundant item clause,
+        # and force_solid_bg explicitly instructs ignoring location backgrounds
+        t_c02 = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naidan"],
+                action_preset_id="cool_sunglasses",
+                scene_text="站在便利店门口开心挥手",
+                style_id="pixel_16bit",
+                solid_bg=True,
+                force_solid_bg=True,
+                ratio="1:1",
+            ),
+            self.presets,
+        )[0]
+        self.assertNotIn("开心欢快地", t_c02.instruction)
+        self.assertIn("欢快地微微侧倾圆润身子", t_c02.instruction)
+        self.assertNotIn("物品自然平放在身前地面或桌面上", t_c02.instruction)
+        self.assertIn("忽略上述文字中的地点与环境背景", t_c02.instruction)
+        self.assertIn("绝不绘制门窗、店铺", t_c02.instruction)
+
+        # SYS-10: eat_noodles + hotpot rewrites "拉面" to "热腾腾的火锅与面条"
+        for cid in ("naiwa", "naidan", "naimao"):
+            t_hp = compile_generation_tasks(
+                CompileRequest(
+                    char_ids=[cid],
+                    action_preset_id="eat_noodles",
+                    scene_text="在热气腾腾的火锅店桌前聚餐",
+                    style_id="retro_ccd_flash",
+                ),
+                self.presets,
+            )[0]
+            self.assertIn("热腾腾的火锅与面条", t_hp.instruction, cid)
+            self.assertNotIn("拉面", t_hp.instruction, cid)
+
+        # A-07 / A-12: naigou normal smile locks clean white teeth bands; A-11: naimao locks matte flat eyes & closed smile
+        t_ng_smile = compile_generation_tasks(
+            CompileRequest(char_ids=["naigou"], scene_text="在草地开心散步", style_id="pastel_mist"),
+            self.presets,
+        )[0]
+        self.assertIn("上下两排简洁白牙带配小舌头，绝不画成密集网格状牙齿", t_ng_smile.instruction)
+
+        t_nm_grp = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa", "naigou", "naimao"],
+                gen_mode="group",
+                scene_text="一起在公园草地上合影",
+                style_id="pastel_mist",
+                ratio="16:9",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("宽眼距绿色圆眼", t_nm_grp.instruction)
+        self.assertIn("哑光浅绿圆圈眼配纯黑瞳孔（无写实高光）、安静闭嘴一字微笑不露舌", t_nm_grp.instruction)
+        self.assertIn("绝对不要画成闭眼普通卡通猫", t_nm_grp.instruction)
+
+        # A-08: hold_umbrella on armless/quadruped keeps only a single rain hat without leaning umbrella
+        for cid in ("naidan", "naigou"):
+            t_umb = compile_generation_tasks(
+                CompileRequest(
+                    char_ids=[cid],
+                    action_preset_id="hold_umbrella",
+                    scene_text="夜晚站在屋檐下避雨",
+                    style_id="ukiyoe_woodblock",
+                ),
+                self.presets,
+            )[0]
+            self.assertIn("透明小雨帽", t_umb.instruction, cid)
+            self.assertNotIn("雨伞斜靠", t_umb.instruction, cid)
+            self.assertNotIn("斜靠立在身旁", t_umb.instruction, cid)
+            self.assertNotIn("斜靠在身旁", t_umb.instruction, cid)
+
+        # R3 (R-C03): sip_milk_tea keeps goofy惬意 smile without forcing closed eyes
+        t_tea = compile_generation_tasks(
+            CompileRequest(char_ids=["naifen"], action_preset_id="sip_milk_tea", style_id="pastel_mist"),
+            self.presets,
+        )[0]
+        self.assertIn("嘴角带着偷懒惬意的呆萌微笑", t_tea.instruction)
+        self.assertNotIn("闭眼弯月眯眼", t_tea.instruction)
+        self.assertIn("保持参考图标志性宽眼距浅绿圆圈眼", t_tea.instruction)
+
+        # doze_blanket & wear_headphones provide dedicated armless_text and quadruped_text
+        for aid in ("doze_blanket", "wear_headphones"):
+            act_cfg = self.presets.get_action(aid, strict=True)
+            self.assertTrue(str(act_cfg.get("armless_text") or "").strip(), aid)
+            self.assertTrue(str(act_cfg.get("quadruped_text") or "").strip(), aid)
+            t_arm = compile_generation_tasks(
+                CompileRequest(char_ids=["naidan"], action_preset_id=aid, style_id="pastel_mist"),
+                self.presets,
+            )[0]
+            t_quad = compile_generation_tasks(
+                CompileRequest(char_ids=["naigou"], action_preset_id=aid, style_id="pastel_mist"),
+                self.presets,
+            )[0]
+            self.assertIn("无手臂光滑圆润体态", t_arm.instruction, aid)
+            self.assertIn("四足", t_quad.instruction, aid)
+
+    def test_sys02_ref_visual_cues_and_sys03_painting_board_drop(self) -> None:
+        # SYS-02 / R3 (R-C06): cyanotype_blueprint.jpg prioritizes new scene before borrowing duo-tone texture,
+        # keeps style_ref_is_board=False, avoids over-banning words and avoids leaking scenery nouns
+        cyano_path = REPO_ROOT / "assets" / "styles" / "cyanotype_blueprint.jpg"
+        t_cyano = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="夜晚街角温暖的小书店橱窗前观察橱窗里的复古地球仪",
+                style_mode="ref",
+                style_ref_path=cyano_path,
+                ratio="2:3",
+            ),
+            self.presets,
+        )[0]
+        self.assertEqual(t_cyano.reference_strategy, "blank_canvas_first")
+        self.assertFalse(t_cyano.style_ref_is_board)
+        self.assertIn("普鲁士深蓝与象牙白双色蓝晒套印及粗纹棉纸肌理表现", t_cyano.instruction)
+        self.assertIn("构图严格服从新场景描述", t_cyano.instruction)
+        self.assertIn("色调与媒介仅借用 <image3>", t_cyano.instruction)
+        self.assertLess(t_cyano.instruction.index("复古地球仪"), t_cyano.instruction.index("<image3>"))
+        self.assertNotIn("绝不退回全彩", t_cyano.instruction)
+        self.assertNotIn("蕨类", t_cyano.instruction)
+        self.assertTrue(t_cyano.slots_used.get("style_cues"))
+
+        # Monochrome ink ref also produces monochrome cues; nonexistent/corrupt path fails gracefully in cue extractor
+        shuimo_path = REPO_ROOT / "assets" / "styles" / "shuimo_ink.jpg"
+        t_ink = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="竹林品茶",
+                style_mode="ref",
+                style_ref_path=shuimo_path,
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("黑白水墨", t_ink.instruction)
+
+        # SYS-03: watercolor & oil drop daylight boards ONLY when lighting yields; non-conflict keeps board
+        for sid, cue in (
+            ("luminous_watercolor", "冷压全棉水彩纸"),
+            ("impressionist_oil", "亚麻画布"),
+        ):
+            t_conflict = compile_generation_tasks(
+                CompileRequest(
+                    char_ids=["naiwa"],
+                    scene_text="雨后傍晚的街角咖啡馆外木桌旁",
+                    style_mode="world",
+                    style_id=sid,
+                    ratio="3:4",
+                ),
+                self.presets,
+            )[0]
+            self.assertEqual(t_conflict.reference_strategy, "custom_single_canvas", sid)
+            self.assertFalse(t_conflict.style_ref_is_board, sid)
+            self.assertEqual(len(t_conflict.reference_images), 1, sid)
+            self.assertIn(cue, t_conflict.instruction, sid)
+            self.assertIn("绝不退回3D写实照片", t_conflict.instruction, sid)
+            self.assertTrue(any(c["type"] == "lighting_yielded" for c in t_conflict.conflicts_resolved), sid)
+
+            t_harmonious = compile_generation_tasks(
+                CompileRequest(
+                    char_ids=["naiwa"],
+                    scene_text="在阳光明媚的花园木桌旁看书",
+                    style_mode="world",
+                    style_id=sid,
+                    ratio="3:4",
+                ),
+                self.presets,
+            )[0]
+            self.assertEqual(t_harmonious.reference_strategy, "blank_canvas_first", sid)
+            self.assertTrue(t_harmonious.style_ref_is_board, sid)
+            self.assertEqual(len(t_harmonious.reference_images), 2, sid)
+
+    def test_r4_watercolor_sunset_mono_ref_character_and_custom_scene_richness(self) -> None:
+        # 1. R3-C08b: luminous_watercolor sunset conflict removes blank-paper phrase and uses muted dusk canvas
+        t_wc_sunset = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="雨后傍晚的街角咖啡馆外木桌旁，桌上放着一杯热拿铁和一块草莓蛋糕",
+                style_mode="world",
+                style_id="luminous_watercolor",
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertEqual(t_wc_sunset.reference_strategy, "custom_single_canvas")
+        self.assertEqual(t_wc_sunset.canvas_color, (168, 138, 128))
+        self.assertNotIn("纸白留白", t_wc_sunset.instruction)
+        self.assertIn("完整铺满画幅的丰富水彩环境背景与建筑街景光影层次", t_wc_sunset.instruction)
+
+        # Night conflict still keeps dark navy canvas (24, 28, 36)
+        t_wc_night = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="深夜在河边木桥上看月亮",
+                style_mode="world",
+                style_id="luminous_watercolor",
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertEqual(t_wc_night.canvas_color, (24, 28, 36))
+
+        # 2. R3-C06: monochrome cyanotype uploaded ref converts character body colors into Prussian blue & ivory
+        cyano_path = REPO_ROOT / "assets" / "styles" / "cyanotype_blueprint.jpg"
+        t_cyano = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="夜晚街角温暖的小书店橱窗前观察橱窗里的复古地球仪",
+                style_mode="ref",
+                style_ref_path=cyano_path,
+                ratio="2:3",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("角色全身（包括躯干、肚皮、手脚与双眼）必须与整幅背景一起彻底转为参考图的普鲁士深蓝与象牙白双色印画阶调", t_cyano.instruction)
+        self.assertIn("不保留原图暖黄或彩色皮肤", t_cyano.instruction)
+        self.assertIn("宽眼距圆圈眼", t_cyano.instruction)
+        self.assertNotIn("浅绿圆圈眼", t_cyano.instruction)
+
+        # Generic monochrome ref (shuimo_ink) uses generic monochrome tone wording
+        shuimo_path = REPO_ROOT / "assets" / "styles" / "shuimo_ink.jpg"
+        t_ink = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="竹林品茶",
+                style_mode="ref",
+                style_ref_path=shuimo_path,
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("彻底转为上述单色/双色印画阶调", t_ink.instruction)
+        self.assertNotIn("浅绿圆圈眼", t_ink.instruction)
+
+        # Color uploaded ref keeps normal character color anchors and "浅绿圆圈眼"
+        color_ref = REPO_ROOT / "assets" / "styles" / "risograph_zine.jpg"
+        t_color_ref = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                scene_text="在公园野餐",
+                style_mode="ref",
+                style_ref_path=color_ref,
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertNotIn("不保留原图暖黄或彩色皮肤", t_color_ref.instruction)
+        self.assertIn("浅绿圆圈眼", t_color_ref.instruction)
+
+        # 3. C05a/C05b: armless guardrail no longer suppresses scene props; custom style enriches scene props
+        t_picnic = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naidou"],
+                style_mode="custom",
+                custom_style_text="清新手绘赛璐璐动画质感",
+                scene_text="阳光明媚的草坡野餐",
+                ratio="4:3",
+            ),
+            self.presets,
+        )[0]
+        self.assertNotIn("不添未提及物品", t_picnic.instruction)
+        self.assertIn("角色身上不添多余手持或穿戴配件", t_picnic.instruction)
+        self.assertIn("场景环境与配套生活道具（紧扣上述场景主题）自然丰富完整", t_picnic.instruction)
+
+    def test_r5_naifen_doll_face_and_oil_face_softening(self) -> None:
+        # R5 (R3-C03): pure positive matte doll-face lock + background/face texture separation for oil styles
+        t_c03 = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naifen"],
+                scene_text="正午阳光明媚的户外海边木栈道，微风吹拂海浪闪亮",
+                action_preset_id="sip_milk_tea",
+                style_mode="world",
+                style_id="baroque_chiaroscuro",
+                ratio="9:16",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("严格保持柔粉色皮肤与深灰色手脚不串色", t_c03.instruction)
+        self.assertIn("面部如洁净哑光粉彩盲盒小玩偶般平滑柔和", t_c03.instruction)
+        self.assertIn("两只小巧哑光浅绿扁圆眼贴近头部两侧宽眼距平贴排列", t_c03.instruction)
+        self.assertIn("保持参考图标志性宽眼距浅绿圆圈眼、简洁平面一字小嘴与圆润光滑卡通面部", t_c03.instruction)
+        self.assertIn("背景与环境展现古典油画笔触肌理，主角身躯与面部采用柔和平滑的绘本平涂哑光粉彩质地，保持简洁软萌卡通玩偶神态", t_c03.instruction)
+        for forbidden in ("眼窝", "下巴", "肉感", "人鼻", "鼻子", "鼻孔", "粗眉", "写实眼皮"):
+            self.assertNotIn(forbidden, t_c03.instruction)
+
+        # impressionist_oil board-drop (lighting conflict) and blank_canvas_first (no conflict) both include softening clause
+        t_oil_drop = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naifen"],
+                scene_text="雨后傍晚街角咖啡馆外坐着喝茶",
+                style_mode="world",
+                style_id="impressionist_oil",
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertEqual(t_oil_drop.reference_strategy, "custom_single_canvas")
+        self.assertIn("主角身躯与面部采用柔和平滑的绘本平涂哑光粉彩质地", t_oil_drop.instruction)
+
+        t_oil_keep = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naifen"],
+                scene_text="正午花园阳光下散步",
+                style_mode="world",
+                style_id="impressionist_oil",
+                ratio="3:4",
+            ),
+            self.presets,
+        )[0]
+        self.assertEqual(t_oil_keep.reference_strategy, "blank_canvas_first")
+        self.assertIn("主角身躯与面部采用柔和平滑的绘本平涂哑光粉彩质地", t_oil_keep.instruction)
+
+        # Eye-change (sleep/sunglasses) & monochrome uploaded ref omit naifen's color doll-eye lock
+        t_naifen_sleep = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naifen"],
+                action_preset_id="doze_blanket",
+                scene_text="在沙发上打盹",
+                style_id="pastel_mist",
+            ),
+            self.presets,
+        )[0]
+        self.assertNotIn("哑光浅绿扁圆眼", t_naifen_sleep.instruction)
+        self.assertNotIn("主角身躯与面部采用柔和平滑的绘本平涂哑光粉彩质地", t_naifen_sleep.instruction)
+
+        t_naifen_mono = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naifen"],
+                scene_text="夜晚书店观察地球仪",
+                style_mode="ref",
+                style_ref_path=REPO_ROOT / "assets" / "styles" / "cyanotype_blueprint.jpg",
+                ratio="2:3",
+            ),
+            self.presets,
+        )[0]
+        self.assertNotIn("哑光浅绿扁圆眼", t_naifen_mono.instruction)
 
 
 if __name__ == "__main__":

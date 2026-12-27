@@ -82,7 +82,148 @@ MAX_CLOUD_B64_CHARS = 45 * 1024 * 1024
 MAX_CLOUD_PIXELS = 25_000_000
 MAX_CLOUD_AXIS = 10_000
 # Characters whose signature facial features sit cleanly on the front pose (center turnaround pose is near-profile)
-FRONT_REF_PREFERRED_CHAR_IDS: frozenset[str] = frozenset({"naigou"})
+FRONT_REF_PREFERRED_CHAR_IDS: frozenset[str] = frozenset({"naigou", "naifen"})
+# Characters that benefit from a cropped high-detail square front portrait even in single-person vertical frames
+PORTRAIT_FRONT_REF_CHAR_IDS: frozenset[str] = frozenset({"naifen"})
+_VULKAN_DEVICE_RE = re.compile(
+    r"ggml_vulkan:\s*(\d+)\s*=\s*([^|]+)\|([^\r\n]+)",
+    re.IGNORECASE,
+)
+_BACKEND_TOKEN_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
+_SDCPP_BACKEND_CACHE: dict[tuple[str, int], str | None] = {}
+_SDCPP_BACKEND_CACHE_LOCK = threading.Lock()
+_SDCPP_PHASE_RANK: dict[str, int] = {
+    "loading": 0,
+    "vae_encode": 1,
+    "encoding": 2,
+    "sampling": 3,
+    "vae_decode": 4,
+}
+
+
+def check_sdcpp_vram_preflight(
+    vram_budget_gb: float,
+    total_input_images: int,
+    char_count: int = 1,
+) -> str | None:
+    """Return a plain-Chinese error message when low-VRAM sd-cli input image count exceeds safe limits."""
+    budget = float(vram_budget_gb or 0.0)
+    total = int(total_input_images or 0)
+    chars = max(1, int(char_count or 1))
+    if budget <= 3.5 and total >= 5:
+        return (
+            f"当前低显存上限（{budget:g} GB）无法承载 {total} 张参考图同框（{chars} 位角色，极易超出显存预算直接失败）。"
+            "请减少角色数量、移除风格参考板，或改用「套图」模式逐张生成；也可切换云端接口。"
+        )
+    if budget <= 4.5 and total >= 6:
+        return (
+            f"当前低显存上限（{budget:g} GB）下 {total} 张参考图同框（{chars} 位角色）极易爆显存或严重卡慢。"
+            "请减少角色数量、改用「套图」模式逐张生成，或将显存上限调至 5–6 GB / 切换云端接口。"
+        )
+    return None
+
+
+def check_sdcpp_vram_advisory(
+    vram_budget_gb: float,
+    total_input_images: int,
+    char_count: int = 1,
+) -> dict[str, str] | None:
+    """Return a non-blocking slow-generation advisory for 5–6 GB VRAM with 6+ input images."""
+    budget = float(vram_budget_gb or 0.0)
+    total = int(total_input_images or 0)
+    chars = max(1, int(char_count or 1))
+    if 4.5 < budget <= 6.5 and total >= 6:
+        return {
+            "type": "vram_slow_advisory",
+            "message": (
+                f"当前低显存上限（{budget:g} GB）下 {chars} 人同框（共 {total} 张参考图）显存较吃紧，"
+                "单张预计耗时 10–12 分钟；建议改用「套图」逐张生成或减少至 2–3 人同框。"
+            ),
+        }
+    return None
+
+
+def _parse_preferred_vulkan_backend(device_output: str) -> str | None:
+    """Pick the best Vulkan device index favoring discrete GPUs with bf16 & matrix cores."""
+    candidates: list[tuple[tuple[int, int, int, int, int], str]] = []
+    for match in _VULKAN_DEVICE_RE.finditer(device_output or ""):
+        idx = int(match.group(1))
+        name_low = match.group(2).strip().lower()
+        meta = match.group(3).lower()
+        m_uma = re.search(r"\buma\s*:\s*([01])", meta)
+        m_bf16 = re.search(r"\bbf16\s*:\s*([01])", meta)
+        m_mc = re.search(r"\bmatrix\s+cores\s*:\s*([^|]+)", meta)
+        uma_val = int(m_uma.group(1)) if m_uma else 1
+        bf16_val = int(m_bf16.group(1)) if m_bf16 else 0
+        mc_val = m_mc.group(1).strip() if m_mc else "none"
+        discrete_vendor = int(
+            any(tok in name_low for tok in ("nvidia", "geforce", "rtx", "gtx", "amd", "radeon", "rx ", "arc"))
+        )
+        score = (
+            1 if uma_val == 0 else 0,
+            1 if bf16_val == 1 else 0,
+            1 if mc_val and mc_val != "none" else 0,
+            discrete_vendor,
+            -idx,
+        )
+        candidates.append((score, f"Vulkan{idx}"))
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: item[0], reverse=True)
+    return candidates[0][1]
+
+
+def _detect_sdcpp_preferred_vulkan_backend(sdcpp: Path) -> str | None:
+    """Run `sd-cli --list-devices` (cached by path + mtime_ns) and pick the best Vulkan backend."""
+    try:
+        resolved = sdcpp.resolve()
+        mtime_ns = resolved.stat().st_mtime_ns
+    except OSError:
+        return None
+    cache_key = (str(resolved), mtime_ns)
+    with _SDCPP_BACKEND_CACHE_LOCK:
+        if cache_key in _SDCPP_BACKEND_CACHE:
+            return _SDCPP_BACKEND_CACHE[cache_key]
+
+    picked: str | None = None
+    try:
+        kwargs: dict[str, Any] = {}
+        if platform.system() == "Windows":
+            kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        res = subprocess.run(
+            [str(resolved), "--list-devices"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=4,
+            check=False,
+            cwd=str(resolved.parent),
+            **kwargs,
+        )
+        picked = _parse_preferred_vulkan_backend(res.stderr or "") or _parse_preferred_vulkan_backend(res.stdout or "")
+    except (OSError, subprocess.TimeoutExpired):
+        picked = None
+
+    with _SDCPP_BACKEND_CACHE_LOCK:
+        _SDCPP_BACKEND_CACHE[cache_key] = picked
+    return picked
+
+
+def _ensure_clean_rgb_png(output_path: Path) -> tuple[int, int]:
+    """Normalize non-RGB PNG outputs (e.g. RGBA with faint alpha jitter) onto white RGB atomically."""
+    with Image.open(output_path) as raw:
+        size = raw.size
+        if raw.mode == "RGB":
+            return size
+        clean = _composite_white_rgb(raw)
+    tmp_out = output_path.with_name(f".{output_path.stem}_{uuid.uuid4().hex[:8]}.rgb.png")
+    try:
+        clean.save(tmp_out, "PNG")
+        os.replace(tmp_out, output_path)
+    finally:
+        tmp_out.unlink(missing_ok=True)
+    return clean.size
 
 
 @dataclass
@@ -267,7 +408,12 @@ def _verify_output_png(path: Path) -> tuple[int, int] | None:
         return None
 
 
-def _prepare_local_reference_inputs(task: CompiledTask, tmp_dir: Path) -> tuple[list[Path], list[Path]]:
+def _prepare_local_reference_inputs(
+    task: CompiledTask,
+    tmp_dir: Path,
+    *,
+    crop_user_style_ref: bool = False,
+) -> tuple[list[Path], list[Path]]:
     """Prepare scaled/cropped local reference images and return `(image_inputs, temp_files_to_cleanup)`."""
     tmp_files: list[Path] = []
     image_inputs: list[Path] = []
@@ -279,9 +425,9 @@ def _prepare_local_reference_inputs(task: CompiledTask, tmp_dir: Path) -> tuple[
         raw_inputs = [tmp_canvas, *task.reference_images]
 
     n_imgs = len(raw_inputs)
-    # Tune auxiliary reference cap tightly for 8 GB / 4 GB VRAM stability
-    aux_cap = 384 if n_imgs >= 5 else (448 if n_imgs == 4 else (512 if n_imgs == 3 else 640))
-    board_swatch_cap = 320 if n_imgs >= 5 else 384
+    # Tune auxiliary reference cap tightly for 8 GB / 4 GB / 6-image VRAM stability
+    aux_cap = 320 if n_imgs >= 6 else (384 if n_imgs == 5 else (448 if n_imgs == 4 else (512 if n_imgs == 3 else 640)))
+    board_swatch_cap = 288 if n_imgs >= 6 else (320 if n_imgs == 5 else 384)
     is_landscape_or_group = (task.canvas_size[0] >= task.canvas_size[1]) or (len(task.target_char_ids) >= 2)
     char_ref_count = len(task.target_char_ids)
     char_start_idx = 1
@@ -294,11 +440,15 @@ def _prepare_local_reference_inputs(task: CompiledTask, tmp_dir: Path) -> tuple[
     for idx, img_p in enumerate(raw_inputs):
         if idx == 0:
             image_inputs.append(img_p)
-        elif idx == style_board_idx and task.style_ref_is_board:
+        elif idx == style_board_idx and (
+            task.style_ref_is_board or (crop_user_style_ref and "style_ref" in task.slots_used)
+        ):
             swatch = _prepare_style_texture_swatch(tmp_dir, img_p, task.canvas_size, board_swatch_cap)
             tmp_files.append(swatch)
             image_inputs.append(swatch)
-        elif is_landscape_or_group and char_start_idx <= idx < char_start_idx + char_ref_count:
+        elif char_start_idx <= idx < char_start_idx + char_ref_count and (
+            is_landscape_or_group or task.target_char_ids[idx - char_start_idx] in PORTRAIT_FRONT_REF_CHAR_IDS
+        ):
             char_id = task.target_char_ids[idx - char_start_idx]
             cropped = _prepare_single_pose_char_ref(
                 tmp_dir,
@@ -807,6 +957,14 @@ class LocalSDCppBackend:
                 gpu = max(others, key=lambda g: (1 if g.get("vulkan_capable") else 0, g.get("vram_gb") or 0.0)) if others else None
         return compute_recommended_sdcpp_vram_gb(gpu, override=override)
 
+    def _resolve_sdcpp_backend(self, sdcpp: Path) -> str | None:
+        raw_override = str(
+            self.settings.get("local_sdcpp_backend") or os.environ.get("NAIWA_SDCPP_BACKEND") or ""
+        ).strip()
+        if raw_override and raw_override.lower() != "auto" and _BACKEND_TOKEN_RE.fullmatch(raw_override):
+            return raw_override
+        return _detect_sdcpp_preferred_vulkan_backend(sdcpp)
+
     def _build_sdcpp_cmd(
         self,
         sdcpp: Path,
@@ -822,6 +980,8 @@ class LocalSDCppBackend:
         sigmas: str | None,
         seed: int,
         vram_budget_gb: float,
+        backend: str | None = None,
+        disable_prefix_cache: bool = False,
     ) -> list[str]:
         vram_arg = f"{vram_budget_gb:g}"
         cmd = [
@@ -845,6 +1005,10 @@ class LocalSDCppBackend:
             "--steps",
             str(steps),
         ]
+        if backend:
+            cmd.extend(["--backend", backend])
+        if disable_prefix_cache:
+            cmd.extend(["--model-args", "qwen_image_2_1_prefix_cache=0"])
         if sigmas:
             cmd.extend(["--sigmas", sigmas])
         for img_p in image_inputs:
@@ -906,20 +1070,35 @@ class LocalSDCppBackend:
 
         stop_helpers = threading.Event()
         drain_done = threading.Event()
-        seen_explicit_step = threading.Event()
         seen_sampling_step = threading.Event()
-        seen_encoding_phase = threading.Event()
         prog_lock = threading.Lock()
         max_reported_pct = [0]
+        phase_state = ["loading"]
+        phase_label = ["正在装载低显存模型与参考图"]
+        last_reader_emit_t = [0.0]
         collected_logs: list[str] = []
 
-        def _emit_pct(pct: int, text: str, force: bool = False) -> None:
+        def _advance_phase(target: str, label: str) -> bool:
+            with prog_lock:
+                cur_rank = _SDCPP_PHASE_RANK.get(phase_state[0], 0)
+                tgt_rank = _SDCPP_PHASE_RANK.get(target, 0)
+                if tgt_rank < cur_rank:
+                    return False
+                phase_state[0] = target
+                phase_label[0] = label
+                return True
+
+        def _emit_pct(pct: int, text: str, force: bool = False, from_reader: bool = False) -> None:
             if progress_cb is None:
                 return
             clamped = max(0, min(100, int(pct)))
             with prog_lock:
                 if not force and drain_done.is_set():
                     return
+                if not force and not from_reader and seen_sampling_step.is_set():
+                    return
+                if from_reader:
+                    last_reader_emit_t[0] = time.monotonic()
                 if not force and clamped < max_reported_pct[0]:
                     clamped = max_reported_pct[0]
                 else:
@@ -957,39 +1136,74 @@ class LocalSDCppBackend:
                         if len(collected_logs) > 60:
                             del collected_logs[:20]
                         low = text_line.lower()
+                        is_plan_line = "phase " in low and ":" in low
                         m_sd = SDCPP_STEP_RE.search(text_line)
                         m_step = STEP_RE.search(text_line)
                         if m_sd:
                             cur, tot = int(m_sd.group(1)), max(1, int(m_sd.group(2)))
-                            if cur <= tot and 2 <= tot <= 100:
-                                is_vae = "vae" in low or "decod" in low
+                            if cur <= tot and 2 <= tot <= 512:
+                                is_vae_decode = (
+                                    ("vae" in low and "encod" not in low)
+                                    or ("decod" in low and not is_plan_line)
+                                )
                                 if tot >= 32:
-                                    if seen_sampling_step.is_set() or is_vae:
-                                        seen_explicit_step.set()
+                                    with prog_lock:
+                                        cur_phase = phase_state[0]
+                                    if seen_sampling_step.is_set() or is_vae_decode or cur_phase == "vae_decode":
+                                        _advance_phase("vae_decode", "正在解码高清画面")
                                         mapped = 88 + int(10 * (cur / tot))
-                                        _emit_pct(mapped, f"正在解码高清画面（{cur}/{tot}）…")
-                                    else:
-                                        mapped = 6 + int(8 * (cur / tot))
-                                        _emit_pct(mapped, f"正在装载模型权重（{cur}/{tot}）…")
+                                        _emit_pct(mapped, f"正在解码高清画面（{cur}/{tot}）…", from_reader=True)
+                                    elif cur_phase == "vae_encode":
+                                        mapped = 8 + int(5 * (cur / tot))
+                                        _emit_pct(mapped, f"正在编码参考图分块（{cur}/{tot}）…", from_reader=True)
+                                    elif cur_phase == "loading":
+                                        mapped = 4 + int(4 * (cur / tot))
+                                        _emit_pct(mapped, f"正在装载模型权重（{cur}/{tot}）…", from_reader=True)
                                 else:
                                     seen_sampling_step.set()
-                                    seen_explicit_step.set()
+                                    _advance_phase("sampling", "低显存兼容引擎渲染中")
                                     mapped = 18 + int(70 * (cur / tot))
-                                    _emit_pct(mapped, f"低显存兼容引擎渲染中（第 {cur}/{tot} 步）…")
+                                    _emit_pct(mapped, f"低显存兼容引擎渲染中（第 {cur}/{tot} 步）…", from_reader=True)
                         elif m_step:
                             g1 = m_step.group(1) or m_step.group(3)
                             g2 = m_step.group(2) or m_step.group(4)
                             cur, tot = int(g1), max(1, int(g2))
-                            if cur <= tot and 2 <= tot <= 100:
+                            if cur <= tot and 2 <= tot <= 512:
                                 seen_sampling_step.set()
-                                seen_explicit_step.set()
+                                _advance_phase("sampling", "低显存兼容引擎渲染中")
                                 mapped = 18 + int(70 * (cur / tot))
-                                _emit_pct(mapped, f"低显存兼容引擎渲染中（第 {cur}/{tot} 步）…")
-                        elif "qwen3vl" in low or "encoding condition" in low:
-                            seen_encoding_phase.set()
-                            _emit_pct(14, "正在理解提示词与参考图特征…")
-                        elif "decoding" in low and "latent" in low:
-                            _emit_pct(90, "正在解码高清画面…")
+                                _emit_pct(mapped, f"低显存兼容引擎渲染中（第 {cur}/{tot} 步）…", from_reader=True)
+                        elif is_plan_line:
+                            continue
+                        elif (
+                            "vae_encode" in low
+                            or "vae encode tile" in low
+                            or "encoding image" in low
+                            or ("num tiles" in low and not seen_sampling_step.is_set())
+                        ):
+                            with prog_lock:
+                                cur_phase = phase_state[0]
+                            if _SDCPP_PHASE_RANK.get(cur_phase, 0) < _SDCPP_PHASE_RANK["vae_encode"]:
+                                _advance_phase("vae_encode", "正在编码参考图分块")
+                                _emit_pct(8, "正在编码参考图分块…", from_reader=True)
+                        elif "qwen3vl" in low or "encoding condition" in low or "encode_prompt completed" in low:
+                            with prog_lock:
+                                cur_phase = phase_state[0]
+                            if _SDCPP_PHASE_RANK.get(cur_phase, 0) < _SDCPP_PHASE_RANK["encoding"]:
+                                _advance_phase("encoding", "正在理解提示词与参考图特征")
+                                _emit_pct(14, "正在理解提示词与参考图特征…", from_reader=True)
+                        elif "sampling started" in low:
+                            with prog_lock:
+                                cur_phase = phase_state[0]
+                            if _SDCPP_PHASE_RANK.get(cur_phase, 0) < _SDCPP_PHASE_RANK["sampling"]:
+                                _advance_phase("sampling", "正在准备采样生成画面")
+                                _emit_pct(16, "正在准备采样生成画面…", from_reader=True)
+                        elif ("decoding" in low and "latent" in low) or "vae decode tile" in low or "vae_decode" in low:
+                            with prog_lock:
+                                cur_phase = phase_state[0]
+                            if _SDCPP_PHASE_RANK.get(cur_phase, 0) < _SDCPP_PHASE_RANK["vae_decode"]:
+                                _advance_phase("vae_decode", "正在解码高清画面")
+                                _emit_pct(90, "正在解码高清画面…", from_reader=True)
             except OSError:
                 pass
             finally:
@@ -1004,15 +1218,22 @@ class LocalSDCppBackend:
         if progress_cb is not None:
             def _heartbeat() -> None:
                 while not stop_helpers.wait(timeout=1.5):
-                    if stop_helpers.is_set() or proc.poll() is not None or seen_explicit_step.is_set():
+                    if stop_helpers.is_set() or proc.poll() is not None or seen_sampling_step.is_set():
+                        return
+                    with prog_lock:
+                        cur_phase = phase_state[0]
+                        cur_label = phase_label[0]
+                        cur_pct = max_reported_pct[0]
+                        since_reader = time.monotonic() - last_reader_emit_t[0]
+                    if cur_phase == "vae_decode":
+                        return
+                    if cur_phase == "vae_encode" and since_reader < 3.0:
                         continue
                     elapsed = max(1, int(time.time() - attempt_t0))
-                    est_pct = min(84, max(3, int(84 * (1.0 - 1.0 / (1.0 + elapsed / (est_total_sec * 0.45))))))
-                    if seen_encoding_phase.is_set():
-                        phase = "正在理解提示词与参考图特征" if elapsed < 20 else "低显存兼容引擎正在计算画面"
-                    else:
-                        phase = "正在装载低显存模型与参考图" if elapsed < 15 else "低显存兼容引擎正在计算画面"
-                    _emit_pct(est_pct, f"{phase}（已耗时 {elapsed} 秒）…")
+                    # Pre-sampling heartbeat stays capped at <= 16% and never flips stage wording backwards
+                    raw_est = max(3, int(16 * (1.0 - 1.0 / (1.0 + elapsed / max(8.0, est_total_sec * 0.12)))))
+                    est_pct = min(16, max(cur_pct, raw_est))
+                    _emit_pct(est_pct, f"{cur_label}（已耗时 {elapsed} 秒）…")
 
             hb_thread = threading.Thread(target=_heartbeat, daemon=True)
             hb_thread.start()
@@ -1060,8 +1281,9 @@ class LocalSDCppBackend:
         rc = proc.returncode if proc.returncode is not None else -1
         verified_size = _verify_output_png(output_path) if rc == 0 else None
         if verified_size is not None:
+            clean_size = _ensure_clean_rgb_png(output_path)
             _emit_pct(100, "渲染完成", force=True)
-            return verified_size
+            return clean_size
 
         output_path.unlink(missing_ok=True)
         last_tail = self._sanitize_error_tail(collected_logs, sdcpp, rc)
@@ -1078,6 +1300,16 @@ class LocalSDCppBackend:
         proc_register: ProcRegisterCallback | None = None,
     ) -> GenerationResult:
         sdcpp, models = self._require_sdcpp_and_models()
+        vram_budget = self._resolve_vram_budget_gb()
+        est_input_images = (
+            len(task.reference_images)
+            if task.reference_strategy == "direct_style_embed"
+            else 1 + len(task.reference_images)
+        )
+        preflight_err = check_sdcpp_vram_preflight(vram_budget, est_input_images, len(task.target_char_ids))
+        if preflight_err:
+            raise ValueError(preflight_err)
+
         dit_path, steps, sigmas = self._select_dit_and_schedule(models, quality)
         use_seed = seed if seed is not None else random.randint(100000, 999999999)
         t0 = time.time()
@@ -1086,14 +1318,12 @@ class LocalSDCppBackend:
 
         tmp_files: list[Path] = []
         try:
-            image_inputs, tmp_files = _prepare_local_reference_inputs(task, self.tmp_dir)
-            if task.reference_strategy == "direct_style_embed" and image_inputs:
-                with Image.open(image_inputs[0]) as ref_im:
-                    rw, rh = ref_im.size
-                width = max(256, (rw // 16) * 16)
-                height = max(256, (rh // 16) * 16)
-            else:
-                width, height = int(task.canvas_size[0]), int(task.canvas_size[1])
+            image_inputs, tmp_files = _prepare_local_reference_inputs(
+                task,
+                self.tmp_dir,
+                crop_user_style_ref=True,
+            )
+            width, height = int(task.canvas_size[0]), int(task.canvas_size[1])
 
             self.tmp_dir.mkdir(parents=True, exist_ok=True)
             prompt_file = self.tmp_dir / f"sd_prompt_{uuid.uuid4().hex[:8]}.txt"
@@ -1101,7 +1331,7 @@ class LocalSDCppBackend:
             tmp_files.append(prompt_file)
 
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            vram_budget = self._resolve_vram_budget_gb()
+            preferred_backend = self._resolve_sdcpp_backend(sdcpp)
             cmd = self._build_sdcpp_cmd(
                 sdcpp=sdcpp,
                 dit_path=dit_path,
@@ -1116,6 +1346,8 @@ class LocalSDCppBackend:
                 sigmas=sigmas,
                 seed=use_seed,
                 vram_budget_gb=vram_budget,
+                backend=preferred_backend,
+                disable_prefix_cache=(vram_budget <= 6.0 and len(image_inputs) >= 2),
             )
 
             if progress_cb:
@@ -1159,22 +1391,32 @@ class LocalSDCppBackend:
         proc_register: ProcRegisterCallback | None = None,
     ) -> Path:
         sdcpp, models = self._require_sdcpp_and_models()
-        dit_path, steps, sigmas = self._select_dit_and_schedule(models, "turbo")
+        dit_path, steps, sigmas = self._select_dit_and_schedule(models, "base")
         use_seed = seed if seed is not None else random.randint(100000, 999999999)
         _release_comfyui_vram_if_running(str(self.settings.get("local_endpoint") or "http://127.0.0.1:8188"))
 
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        tmp_files: list[Path] = []
         prompt_file = self.tmp_dir / f"sd_cc_prompt_{uuid.uuid4().hex[:8]}.txt"
         prompt_file.write_text(prompt, encoding="utf-8")
+        tmp_files.append(prompt_file)
         try:
+            scaled_sheet = _prepare_scaled_ref(self.tmp_dir, base_sheet_path, max_long_edge=1024)
+            if scaled_sheet is not None:
+                tmp_files.append(scaled_sheet)
+                sheet_input = scaled_sheet
+            else:
+                sheet_input = base_sheet_path
+
             output_path.parent.mkdir(parents=True, exist_ok=True)
             vram_budget = self._resolve_vram_budget_gb()
+            preferred_backend = self._resolve_sdcpp_backend(sdcpp)
             cmd = self._build_sdcpp_cmd(
                 sdcpp=sdcpp,
                 dit_path=dit_path,
                 llm_path=str(models["llm_path"]),
                 vae_path=str(models["vae_path"]),
-                image_inputs=[base_sheet_path],
+                image_inputs=[sheet_input],
                 prompt_file=prompt_file,
                 output_path=output_path,
                 width=1344,
@@ -1183,13 +1425,14 @@ class LocalSDCppBackend:
                 sigmas=sigmas,
                 seed=use_seed,
                 vram_budget_gb=vram_budget,
+                backend=preferred_backend,
             )
             self._run_sdcpp_command(
                 sdcpp=sdcpp,
                 cmd=cmd,
                 output_path=output_path,
-                est_total_sec=150.0,
-                timeout_sec=600.0,
+                est_total_sec=320.0 if steps > 8 else 150.0,
+                timeout_sec=900.0 if steps > 8 else 600.0,
                 cancel_event=cancel_event,
                 proc_register=proc_register,
             )
@@ -1197,7 +1440,12 @@ class LocalSDCppBackend:
             output_path.unlink(missing_ok=True)
             raise
         finally:
-            prompt_file.unlink(missing_ok=True)
+            for tf in tmp_files:
+                if tf.exists():
+                    try:
+                        tf.unlink(missing_ok=True)
+                    except OSError:
+                        pass
         return output_path
 
 

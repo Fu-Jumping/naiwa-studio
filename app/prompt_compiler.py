@@ -16,7 +16,9 @@ Key architectural principles validated by local Qwen-Image-2.1 benchmarks:
 
 from __future__ import annotations
 
+import colorsys
 from dataclasses import dataclass, field
+import math
 from pathlib import Path
 import re
 from typing import Any
@@ -82,6 +84,24 @@ LIGHTING_BOARD_DROP_STYLES = {
 # Pure craft/material styles whose reference boards contain concrete scenery (pine trees, mushrooms, hills)
 # that bleed into unrelated user scenes or force studio backdrops; render via pure-text material cues on new scenes
 CRAFT_MATERIAL_BOARD_DROP_STYLES = {"clay_stopmotion", "needle_felt_craft"}
+# Painterly styles whose daylight scenery boards hijack night/sunset scenes even with text yielding;
+# drop the clashing board on lighting conflict and anchor medium brushwork strongly in text
+PAINTING_LIGHTING_BOARD_DROP_STYLES: frozenset[str] = frozenset({"luminous_watercolor", "impressionist_oil"})
+PAINTING_MEDIUM_ANCHORS: dict[str, str] = {
+    "luminous_watercolor": (
+        "纯手绘冷压全棉水彩纸肌理、湿画法透明颜料晕染、自然水痕扩散边缘、透明叠色层次，"
+        "完整铺满画幅的丰富水彩环境背景与建筑街景光影层次，水色晕染饱满，绝不留大面积空白纸底，"
+        "角色本体与全部背景统一重绘为平面透明水彩笔触，绝不退回3D写实照片"
+    ),
+    "impressionist_oil": (
+        "纯手绘印象派厚涂架上油画质感、清晰可见的短促油画笔触、画刀颜料堆叠与亚麻画布粗纹肌理，"
+        "角色本体与全部背景统一重绘为厚重油画笔触，绝不退回3D写实照片"
+    ),
+}
+OIL_FACE_SOFTENING_STYLES: frozenset[str] = frozenset({"baroque_chiaroscuro", "impressionist_oil"})
+OIL_FACE_SOFTENING_CLAUSE = (
+    "背景与环境展现古典油画笔触肌理，主角身躯与面部采用柔和平滑的绘本平涂哑光粉彩质地，保持简洁软萌卡通玩偶神态；"
+)
 FLAT_MEDIA_STYLES = {
     "shuimo_ink", "ukiyoe_woodblock", "risograph_zine",
     "luminous_watercolor", "cyanotype_blueprint", "art_nouveau_litho", "pixel_16bit",
@@ -94,12 +114,25 @@ NON_PHOTO_MATERIAL_STYLES = {
 EARED_CHAR_IDS: frozenset[str] = frozenset({"naimao", "naigou", "naishu"})
 EARLESS_CHAR_IDS: frozenset[str] = frozenset({"naiwa", "xiaonaiwa", "naidan", "naidou", "naifen"})
 
+HUMAN_HAIR_KEYWORDS: tuple[str, ...] = ("长发", "短发", "刘海", "辫子", "假发", "头发")
+CLOTHING_KEYWORDS: tuple[str, ...] = (
+    "雨衣", "衣服", "外套", "衬衫", "裙", "西装", "毛衣", "卫衣", "围裙", "斗篷", "披风", "汉服", "和服", "毛毯", "披裹", "礼服", "睡衣",
+)
+STRONG_EMOTION_ACTION_IDS: frozenset[str] = frozenset({"facepalm_sigh"})
+STRONG_EMOTION_KEYWORDS: tuple[str, ...] = ("捂脸", "崩溃", "大哭", "痛哭", "哭丧", "扭曲")
+
 PROP_HAND_KEYWORDS: tuple[str, ...] = (
     "拿着", "举着", "举起", "举杯", "捧着", "撑着", "打着", "打伞", "端着", "握着", "提着", "拎着",
     "托着", "双手", "单手", "手里", "挥着", "挥手", "比心", "筷子", "碰杯", "抱着", "抓着",
     "钓鱼", "写代码", "看书", "玩手机", "弹吉他", "烤",
     "捂脸", "竖起", "大拇指", "指着", "单手指向", "指向", "放大镜", "颠锅", "平底锅",
 )
+PHYSICAL_PROP_KEYWORDS: tuple[str, ...] = (
+    "拿着", "举着", "举起", "举杯", "捧着", "撑着", "打着", "打伞", "端着", "握着", "提着", "拎着",
+    "托着", "筷子", "碰杯", "抱着", "抓着", "钓鱼", "写代码", "看书", "玩手机", "弹吉他", "烤",
+    "放大镜", "颠锅", "平底锅", "杯", "碗", "奶茶", "饮料", "咖啡", "酒", "礼盒", "奖杯", "伞",
+)
+_NON_PROP_POSE_RE = re.compile(r"(?:双手|两手|单手)?(?:悠然)?背在身后|背手")
 _HAND_PROP_EXTRA_RE = re.compile(
     r"(?<![小好难爱])吃(?!惊|醋|亏|苦|力|紧)|喝(?!彩|倒彩|西北风|斥|令|止|问)|(?<!火)锅(?!店|馆|摊)"
 )
@@ -146,7 +179,7 @@ ARMLESS_HAND_VERB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
         "身旁紧挨着稳稳放着",
     ),
     (re.compile(r"(?:双手|两手)?叉腰"), "挺直光滑圆润身板"),
-    (re.compile(r"(?:高高地?)?(?:举手|挥着手|挥手|招手|比心|鼓掌|拍手)"), "欢快地微微侧倾圆润身子"),
+    (re.compile(r"(?:开心地?|欢快地?|热情地?|高兴地?)?(?:高高地?)?(?:举手|挥着手|挥手|招手|比心|鼓掌|拍手)"), "欢快地微微侧倾圆润身子"),
 )
 
 QUADRUPED_HAND_VERB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -168,7 +201,7 @@ QUADRUPED_HAND_VERB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
         "四足乖巧待在旁边，身前稳稳摆放着",
     ),
     (re.compile(r"(?:双手|两手)?叉腰"), "四足稳稳挺立"),
-    (re.compile(r"(?:高高地?)?(?:举手|挥着手|挥手|招手|比心|鼓掌|拍手)"), "四足乖巧坐好并轻抬小前爪互动"),
+    (re.compile(r"(?:开心地?|欢快地?|热情地?|高兴地?)?(?:高高地?)?(?:举手|挥着手|挥手|招手|比心|鼓掌|拍手)"), "四足乖巧坐好并轻抬小前爪互动"),
 )
 
 NON_BIPED_MIXED_HAND_VERB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
@@ -190,7 +223,7 @@ NON_BIPED_MIXED_HAND_VERB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
         "身旁紧挨着稳稳摆放着",
     ),
     (re.compile(r"(?:双手|两手)?叉腰"), "稳稳挺立"),
-    (re.compile(r"(?:高高地?)?(?:举手|挥着手|挥手|招手|比心|鼓掌|拍手)"), "欢快地凑近互动"),
+    (re.compile(r"(?:开心地?|欢快地?|热情地?|高兴地?)?(?:高高地?)?(?:举手|挥着手|挥手|招手|比心|鼓掌|拍手)"), "欢快地凑近互动"),
 )
 
 
@@ -418,7 +451,133 @@ def _adapt_scene_text_for_anatomy(
 def _has_hand_prop_cue(text: str) -> bool:
     if not text:
         return False
-    return (_first_match(text, PROP_HAND_KEYWORDS) is not None) or (_HAND_PROP_EXTRA_RE.search(text) is not None)
+    cleaned = _NON_PROP_POSE_RE.sub("", text)
+    return (_first_match(cleaned, PROP_HAND_KEYWORDS) is not None) or (_HAND_PROP_EXTRA_RE.search(cleaned) is not None)
+
+
+def _has_physical_prop_cue(text: str) -> bool:
+    if not text:
+        return False
+    cleaned = _NON_PROP_POSE_RE.sub("", text)
+    return (_first_match(cleaned, PHYSICAL_PROP_KEYWORDS) is not None) or (_HAND_PROP_EXTRA_RE.search(cleaned) is not None)
+
+
+def _describe_style_ref_visual_cues(ref_path: Path) -> str:
+    """Extract concise Chinese palette/medium anchor cues from an uploaded style reference image."""
+    try:
+        from PIL import Image
+
+        with Image.open(ref_path) as im:
+            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+                rgba = im.convert("RGBA")
+                bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                bg.alpha_composite(rgba)
+                rgb = bg.convert("RGB")
+            else:
+                rgb = im.convert("RGB")
+            small = rgb.resize((96, 96), Image.Resampling.BILINEAR)
+            pixels = list(small.get_flattened_data()) if hasattr(small, "get_flattened_data") else list(small.getdata())
+        if not pixels:
+            return ""
+        n = len(pixels)
+        r_mean = sum(p[0] for p in pixels) / n
+        b_mean = sum(p[2] for p in pixels) / n
+        lums = sorted(0.299 * r + 0.587 * g + 0.114 * b for r, g, b in pixels)
+        mean_lum = sum(lums) / n
+        lum_span = lums[int(n * 0.9)] - lums[int(n * 0.1)]
+
+        sat_sum = 0.0
+        neutral_cnt = 0
+        high_sat_cnt = 0
+        blue_cyan_cnt = 0
+        dark_cnt = 0
+        bright_cnt = 0
+        light_cool_ivory_cnt = 0
+        warm_brown_cnt = 0
+        cos_sum = 0.0
+        sin_sum = 0.0
+        hue_cnt = 0
+
+        for r, g, b in pixels:
+            h, s, _ = colorsys.rgb_to_hsv(r / 255.0, g / 255.0, b / 255.0)
+            lum = 0.299 * r + 0.587 * g + 0.114 * b
+            sat_sum += s
+            if s < 0.20:
+                neutral_cnt += 1
+            if s > 0.50:
+                high_sat_cnt += 1
+            if lum < 85:
+                dark_cnt += 1
+            if lum > 180:
+                bright_cnt += 1
+            if 0.50 <= h <= 0.72 and s >= 0.20 and b > r + 15:
+                blue_cyan_cnt += 1
+            if lum > 140 and s < 0.35 and b >= r - 5:
+                light_cool_ivory_cnt += 1
+            if 0.03 <= h <= 0.14 and 0.20 <= s <= 0.78 and 35 <= lum <= 190:
+                warm_brown_cnt += 1
+            if s >= 0.22:
+                angle = h * 2.0 * math.pi
+                cos_sum += math.cos(angle)
+                sin_sum += math.sin(angle)
+                hue_cnt += 1
+
+        mean_sat = sat_sum / n
+        neutral_ratio = neutral_cnt / n
+        high_sat_ratio = high_sat_cnt / n
+        blue_cyan_ratio = blue_cyan_cnt / n
+        dark_ratio = dark_cnt / n
+        bright_ratio = bright_cnt / n
+        light_cool_ivory_ratio = light_cool_ivory_cnt / n
+        warm_brown_ratio = warm_brown_cnt / n
+        hue_r = math.hypot(cos_sum, sin_sum) / hue_cnt if hue_cnt else 0.0
+
+        # 1. Prussian blue / cyanotype monochrome print (high-contrast blue + ivory paper)
+        if blue_cyan_ratio >= 0.65 and hue_r >= 0.85:
+            if bright_ratio >= 0.25 and mean_lum >= 145:
+                return "整幅新场景（包括建筑/环境/道具/角色）统一采用通透浅天蓝与洁白高调亮色系表现，构图严格服从新场景描述"
+            if lum_span >= 80 or (light_cool_ivory_ratio >= 0.08 and dark_ratio >= 0.30):
+                return "整幅新场景（包括建筑/环境/道具/角色）统一用普鲁士深蓝与象牙白双色蓝晒套印及粗纹棉纸肌理表现，构图严格服从新场景描述"
+            return "整幅新场景（包括建筑/环境/道具/角色）统一采用浓郁深钴蓝单色冷调体系与平面肌理表现，构图严格服从新场景描述"
+
+        # 2. Monochrome ink / charcoal / sketch
+        if neutral_ratio >= 0.72 and mean_sat < 0.20:
+            if mean_lum >= 155:
+                return (
+                    "整体严格采用低饱和黑白水墨或素描纸感单色体系（以留白浅底与浓淡灰黑层次为主），"
+                    "角色本体与全部场景背景必须彻底融入该平面墨色/线条肌理，绝不退回全彩写实照片"
+                )
+            return "整体严格采用黑白灰单色明暗体系，角色本体与全部场景背景必须彻底融入该单色影调与肌理，绝不退回全彩写实照片"
+
+        # 3. Dark warm sepia / chiaroscuro
+        if (dark_ratio >= 0.65 and mean_lum < 75 and warm_brown_ratio >= 0.15) or (mean_lum < 55 and r_mean > b_mean + 20):
+            return "整体采用深沉暗调暖棕褐复古影调与高反差明暗对比，角色本体与全部场景背景必须统一融入该暗调色系与媒介质感"
+
+        # 4. Cool blue/cyan night tone
+        if dark_ratio >= 0.55 and b_mean > r_mean + 10:
+            return "整体采用冷青蓝暗夜低亮度色调与冷暖对比光感，角色本体与全部场景背景必须彻底融入该冷调夜色体系"
+
+        # 5. Vintage warm brown / ochre / sepia
+        if warm_brown_ratio >= 0.45 and mean_sat >= 0.20:
+            return "整体采用复古暖棕褐与赭石暖调色系，角色本体与全部场景背景必须彻底融入该暖复古配色与纸面/油墨肌理"
+
+        # 6. High-saturation contrasting illustration
+        if high_sat_ratio >= 0.35 and hue_r < 0.75:
+            return (
+                "整体采用高饱和撞色平面插画配色体系与鲜明对比质感，"
+                "角色本体与全部场景背景必须彻底融入该明快撞色与媒介质感，绝不退回普通全彩写实照片"
+            )
+
+        # 7. Low-saturation pastel / soft bright palette
+        if mean_sat < 0.36 and mean_lum >= 145:
+            return "整体采用低饱和柔和粉彩与清透浅亮色调，角色本体与全部场景背景必须彻底融入该轻柔配色与手绘/胶片肌理"
+
+        # 8. Balanced tone fallback
+        temp = "偏暖" if r_mean > b_mean + 12 else ("偏冷" if b_mean > r_mean + 12 else "中性")
+        contrast = "高对比" if lum_span >= 110 else "柔和对比"
+        return f"整体保持参考图{temp}色调与{contrast}光影层次，角色本体与全部场景背景必须彻底融入该配色与媒介质感"
+    except Exception:
+        return ""
 
 
 def _adapt_slot_lighting(lighting: str, raw_scene_text: str) -> str:
@@ -440,13 +599,27 @@ def _compact_group_anchor(ch: dict[str, Any]) -> str:
     return cleaned
 
 
-def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
+def _is_monochrome_style_cue(visual_cues: str) -> bool:
+    if not visual_cues:
+        return False
+    return any(kw in visual_cues for kw in ("蓝晒", "单色", "黑白", "素描", "普鲁士深蓝与象牙白"))
+
+
+def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str, monochrome_mode: bool = False) -> str:
     hints: list[str] = []
     has_hand_prop = _has_hand_prop_cue(scene_text)
+    has_armless_prop = _has_physical_prop_cue(scene_text)
     mentions_umbrella = "伞" in scene_text
+    has_rain_hat_only = (
+        "透明小雨帽" in scene_text
+        and not any(kw in scene_text for kw in ("撑伞", "撑着", "打伞", "雨伞", "折伞", "长柄伞", "斜靠"))
+    )
     has_headwear = _first_match(scene_text, HEAD_WEAR_KEYWORDS) is not None
     has_eye_occlusion = _first_match(scene_text, EYE_OCCLUSION_KEYWORDS) is not None
     has_eye_change = has_eye_occlusion or (_first_match(scene_text, EYE_EXPRESSION_KEYWORDS) is not None)
+    has_hair = _first_match(scene_text, HUMAN_HAIR_KEYWORDS) is not None
+    has_clothing = _first_match(scene_text, CLOTHING_KEYWORDS) is not None
+    is_single = len(chars) == 1
     has_eared_in_group = len(chars) >= 2 and any(c.get("id") in EARED_CHAR_IDS for c in chars)
 
     for ch in chars:
@@ -455,25 +628,28 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
         is_custom = bool(ch.get("is_custom"))
         extra = (ch.get("anatomy_hint") or "").strip()
         earless_lock = "，圆顶无动物耳" if (has_eared_in_group and ch.get("id") in EARLESS_CHAR_IDS) else ""
+        bald_lock = "，光头圆顶无发" if (is_single and ch.get("id") in EARLESS_CHAR_IDS and not has_hair) else ""
 
         if anatomy == "armless":
             wear_part = "，头饰、头盔或眼镜自然佩戴在头部" if has_headwear else ""
-            if has_hand_prop:
+            if has_armless_prop:
                 hints.append(
-                    f"{name}保持无手臂光滑圆润体态{earless_lock}，绝对严禁长出任何手臂或短爪{wear_part}；"
-                    f"物品自然平放在身前地面或桌面上，不添未提及物品"
+                    f"{name}保持无手臂光滑圆润体态{earless_lock}{bald_lock}，绝对严禁长出任何手臂或短爪{wear_part}；"
+                    f"物品自然平放在身前地面或桌面上，角色身上不添多余手持或穿戴配件"
                 )
             else:
                 hints.append(
-                    f"{name}保持无手臂光滑圆润体态{earless_lock}，绝对严禁长出任何手臂或短爪{wear_part}，不添未提及物品"
+                    f"{name}保持无手臂光滑圆润体态{earless_lock}{bald_lock}，绝对严禁长出任何手臂或短爪{wear_part}，角色身上不添多余手持或穿戴配件"
                 )
         elif anatomy == "quadruped":
             if ch["id"] == "naimao":
-                eye_lock = (
-                    "，保留宽眼距绿色圆眼、简单微笑嘴型、无三角形猫鼻头、无猫胡须，绝对不要画成闭眼普通卡通猫"
-                    if not has_eye_change
-                    else "，保持简单微笑嘴型、无三角形猫鼻头、无猫胡须"
-                )
+                if not has_eye_change:
+                    if monochrome_mode:
+                        eye_lock = "，保留宽眼距圆眼、哑光圆圈眼配纯黑瞳孔（无写实高光）、安静闭嘴一字微笑不露舌、无三角形猫鼻头、无猫胡须，绝对不要画成闭眼普通卡通猫"
+                    else:
+                        eye_lock = "，保留宽眼距绿色圆眼、哑光浅绿圆圈眼配纯黑瞳孔（无写实高光）、安静闭嘴一字微笑不露舌、无三角形猫鼻头、无猫胡须，绝对不要画成闭眼普通卡通猫"
+                else:
+                    eye_lock = "，保持简单微笑嘴型、无三角形猫鼻头、无猫胡须"
                 base_tail = f"保持四足奶猫体态与弯翘猫尾，四条短腿绝不长人类手臂或第五肢{eye_lock}"
             elif ch["id"] == "naigou":
                 negative_emotion = any(
@@ -497,12 +673,13 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
                 else:
                     base_tail = (
                         f"{naigou_base}，"
-                        "面部保持弯月眯眼与清晰可见的开心张嘴笑嘴型，头部清晰朝前或微侧 3/4 绝不转成遮挡嘴部的纯侧面"
+                        "面部保持弯月眯眼与清晰可见的开心张嘴笑嘴型（深黑口腔内上下两排简洁白牙带配小舌头，绝不画成密集网格状牙齿），"
+                        "头部清晰朝前或微侧 3/4 绝不转成遮挡嘴部的纯侧面"
                     )
             else:
                 base_tail = "严格保持四足圆润体态与清晰自然的上翘尾巴，四肢总数严格保持四条腿、绝不长出人类手臂或手指"
             prop_rules: list[str] = []
-            if mentions_umbrella:
+            if mentions_umbrella and not has_rain_hat_only:
                 prop_rules.append("雨伞可改为自然戴在头顶的雨帽或稳稳立在身旁地面，绝对不要悬空漂浮")
             if has_hand_prop:
                 if ch["id"] == "naimao":
@@ -516,6 +693,18 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
             else:
                 hints.append(f"{name}{base_tail if ch['id'] in ('naimao', 'naigou') else (extra or base_tail)}")
         else:
+            single_face_lock = ""
+            if is_single:
+                bald_part = "光头圆顶无发" if (ch.get("id") in EARLESS_CHAR_IDS and not has_hair) else ""
+                cloth_part = "无服饰" if not has_clothing else ""
+                head_cloth_suffix = f"，{bald_part}{cloth_part}" if (bald_part or cloth_part) else ""
+                eye_phrase = "宽眼距圆圈眼" if monochrome_mode else "宽眼距浅绿圆圈眼"
+                if has_eye_change:
+                    single_face_lock = f"，光滑无鼻卡通脸{head_cloth_suffix}"
+                elif ch.get("id") == "naishu":
+                    single_face_lock = f"，保持参考图标志性{eye_phrase}与圆润光滑卡通面部{head_cloth_suffix}"
+                else:
+                    single_face_lock = f"，保持参考图标志性{eye_phrase}、简洁平面一字小嘴与圆润光滑卡通面部{head_cloth_suffix}"
             if scene_text:
                 action_phrase = (
                     "双臂自然持物动作且严格双臂无多余手掌，轮廓完整绝不把头顶变成挂环吊饰"
@@ -523,17 +712,24 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str) -> str:
                     else "自然做出描述中的姿态表情，轮廓完整不与背景粘连"
                 )
                 if is_custom:
-                    hints.append(f"{name}{action_phrase}{earless_lock}，严格忠实参考图中的自创外形特征")
+                    hints.append(f"{name}{action_phrase}{earless_lock}{single_face_lock}，严格忠实参考图中的自创外形特征")
                 elif ch["id"] == "xiaonaiwa":
-                    hints.append(f"{name}{action_phrase}，保持纯暖黄娇小圆胖比例且无多余尾巴{earless_lock}")
+                    hints.append(f"{name}{action_phrase}，保持纯暖黄娇小圆胖比例且无多余尾巴{earless_lock}{single_face_lock}")
                 elif ch["id"] == "naishu":
-                    hints.append(f"{name}{action_phrase}，保持大圆鼠耳、门牙笑与自然上翘的暖黄细尾巴，不要画成带长胡须的普通写实老鼠")
+                    hints.append(f"{name}{action_phrase}，保持大圆鼠耳、门牙笑与自然上翘的暖黄细尾巴，不要画成带长胡须的普通写实老鼠{single_face_lock}")
                 elif ch["id"] == "naifen":
-                    hints.append(f"{name}{action_phrase}，严格保持柔粉色皮肤与深灰色手脚不串色{earless_lock}")
+                    naifen_doll_face = (
+                        "，面部如洁净哑光粉彩盲盒小玩偶般平滑柔和，两只小巧哑光浅绿扁圆眼贴近头部两侧宽眼距平贴排列、极短平直细小嘴型、纯真平软萌系绘本神态"
+                        if (not has_eye_change and not monochrome_mode)
+                        else ""
+                    )
+                    hints.append(f"{name}{action_phrase}，严格保持柔粉色皮肤与深灰色手脚不串色{naifen_doll_face}{earless_lock}{single_face_lock}")
                 else:
-                    hints.append(f"{name}{action_phrase}{earless_lock}")
+                    hints.append(f"{name}{action_phrase}{earless_lock}{single_face_lock}")
             elif extra:
-                hints.append(f"{name}{extra}{earless_lock}")
+                hints.append(f"{name}{extra}{earless_lock}{single_face_lock}")
+            elif single_face_lock:
+                hints.append(f"{name}{single_face_lock.lstrip('，')}")
 
     if has_eye_occlusion:
         hints.append(
@@ -659,6 +855,9 @@ def _compile_single_slice(
     action_id = (req.action_preset_id or "none").strip() or "none"
     action_cfg = presets.get_action(action_id, strict=(action_id != "none"))
     action_text = _resolve_action_text_for_chars(action_cfg, target_chars)
+    if action_id == "eat_noodles" and "火锅" in raw_scene_text and action_text:
+        action_text = re.sub(r"(?:热气腾腾的|热腾腾的)?拉面", "热腾腾的火锅与面条", action_text)
+        action_text = action_text.replace("一大碗热腾腾的火锅与面条", "一锅热腾腾的火锅与面条")
     action_label = str(action_cfg.get("label") or "") if action_text else ""
     action_clause = f"角色动作与随身装扮：{action_text}；" if action_text else ""
     conflicts: list[dict[str, str]] = []
@@ -668,6 +867,18 @@ def _compile_single_slice(
 
     scene_text, anatomy_notices = _adapt_scene_text_for_anatomy(raw_scene_text, target_chars)
     conflicts.extend(anatomy_notices)
+    if req.quality == "turbo" and (
+        action_id in STRONG_EMOTION_ACTION_IDS
+        or _first_match(f"{raw_scene_text} {action_text}", STRONG_EMOTION_KEYWORDS) is not None
+    ):
+        conflicts.append(
+            {
+                "type": "quality_advisory",
+                "message": "检测到强情绪表情动作，低配快速模式（8步）易出现面部五官漂移，建议改用「标准精绘」",
+                "override_key": "use_base_quality",
+                "override_label": "改用标准精绘",
+            }
+        )
     wants_explicit_text = _has_explicit_text_request(f"{raw_scene_text} {action_text}")
 
     # Unified check: style_mode == "ref" MUST have a valid uploaded reference image (even on solid white!)
@@ -759,6 +970,8 @@ def _compile_single_slice(
             scene_clause = f"动作与表情：{scene_text}"
         else:
             scene_clause = "正面可爱生动表情全身居中特写"
+        if req.force_solid_bg and (matched_loc or has_official_env_scene):
+            scene_clause += "（忽略上述文字中的地点与环境背景，只保留角色表情、动作与随身装扮，绝不绘制门窗、店铺、街道或室内外场景）"
         if anatomy_clause and style_desc:
             solid_body_tail = f"{anatomy_clause}{style_desc}；"
         elif anatomy_clause:
@@ -797,6 +1010,7 @@ def _compile_single_slice(
             f"在 <image1> 的画布上全新创作一幅完整画面："
             f"{describe_char_refs(2)}；"
             f"画面环境与场景：{scene_clause}；"
+            f"场景环境与配套生活道具（紧扣上述场景主题）自然丰富完整；"
             f"{action_clause}"
             f"画面风格与材质完全按用户要求表现：{custom_style}；"
             f"{anatomy_part}"
@@ -824,16 +1038,51 @@ def _compile_single_slice(
         style_idx = 2 + len(char_paths)
         scene_clause = scene_text or "在符合参考图色调与氛围的环境中悠闲停留"
         bucket, _, _ = _classify_scene_lighting(raw_scene_text)
+        visual_cues = _describe_style_ref_visual_cues(Path(req.style_ref_path))
+        is_mono_ref = _is_monochrome_style_cue(visual_cues)
+        if is_mono_ref:
+            is_cyano = ("蓝晒" in visual_cues) or ("普鲁士深蓝与象牙白" in visual_cues)
+            tone_target = "参考图的普鲁士深蓝与象牙白双色印画阶调" if is_cyano else "上述单色/双色印画阶调"
+            if not is_group:
+                ch = target_chars[0]
+                ref_char_clause = (
+                    f"画面中严格只出现唯一一只主角——仅保留 <image2> 角色（{ch['name']}）的圆润体型、轮廓比例、肚皮分区与呆萌五官结构，"
+                    f"角色全身（包括躯干、肚皮、手脚与双眼）必须与整幅背景一起彻底转为{tone_target}，不保留原图暖黄或彩色皮肤，"
+                    f"自然融入场景，绝对严禁复制出多只角色或保留白底三视图"
+                )
+            else:
+                slot_layouts = {
+                    2: ("左侧", "右侧"),
+                    3: ("左侧", "中间", "右侧"),
+                    4: ("最左侧", "中左侧", "中右侧", "最右侧"),
+                }
+                positions = slot_layouts.get(len(target_chars), tuple(f"第{i + 1}位" for i in range(len(target_chars))))
+                names_part = "、".join(f"{positions[i]}唯一一只 <image{2 + i}> 的{ch['name']}" for i, ch in enumerate(target_chars))
+                n_total = len(target_chars)
+                ref_char_clause = (
+                    f"从左到右总共恰好只有 {n_total} 只角色同框（严禁多出第 {n_total + 1} 只或重复）：{names_part}；"
+                    f"仅保留各自圆润体型、轮廓比例、肚皮分区与呆萌五官结构，"
+                    f"全部角色全身（包括躯干、肚皮、手脚与双眼）必须与整幅背景一起彻底转为{tone_target}，不保留原图暖黄或彩色皮肤，不要白底三视图"
+                )
+            ref_anatomy_clause = _anatomy_guardrail(target_chars, combined_behavior, monochrome_mode=True)
+            ref_anatomy_part = f"{ref_anatomy_clause}；" if ref_anatomy_clause else ""
+        else:
+            ref_char_clause = describe_char_refs(2)
+            ref_anatomy_part = anatomy_part
+        cues_part = f"（{visual_cues}）" if visual_cues else ""
         instruction = (
-            f"在 <image1> 的画布上全新构图创作，整幅画面（包括主角表面材质与全部场景背景）必须彻底转化并严格复刻 <image{style_idx}> 的艺术画风、绘画/拍摄媒介、笔触肌理、纸张/颗粒质感与配色体系，"
-            f"彻底脱离角色参考图原本的3D软胶影棚写实质感；"
-            f"{describe_char_refs(2)}；"
-            f"画面环境与场景：{scene_clause}（完全按上述场景重新构图搭建，绝对不要照搬 <image{style_idx}> 原有的风景、建筑或物体结构）；"
+            f"在 <image1> 的画布上严格按以下新场景全新构图创作："
+            f"{ref_char_clause}；"
+            f"画面环境与场景：{scene_clause}；"
             f"{action_clause}"
-            f"{anatomy_part}"
+            f"色调与媒介仅借用 <image{style_idx}> 的艺术配色与纸张/笔触纹理，并用该色调重新绘制上述全新场景与角色{cues_part}；"
+            f"构图与画面元素完全以用户新场景描述为准，绝对不要照搬 <image{style_idx}> 的构图或原有景物；"
+            f"{ref_anatomy_part}"
             f"{_text_tail_clause(wants_explicit_text)}。"
         )
         ref_slots = {"style_ref": Path(req.style_ref_path).name}
+        if visual_cues:
+            ref_slots["style_cues"] = visual_cues
         if action_label:
             ref_slots["action"] = action_label
         return CompiledTask(
@@ -924,7 +1173,48 @@ def _compile_single_slice(
         avoid_orig_light = "不要出现违和的白天晴空蓝天或强日光"
         yield_board_desc = "白天晴空光照"
 
-    canvas_rgb = (24, 28, 36) if time_bucket == "night" else (226, 224, 218)
+    if time_bucket == "night":
+        canvas_rgb = (24, 28, 36)
+    elif time_bucket == "sunset" and yield_lighting and style["id"] == "luminous_watercolor":
+        canvas_rgb = (168, 138, 128)
+    else:
+        canvas_rgb = (226, 224, 218)
+
+    oil_soften_part = OIL_FACE_SOFTENING_CLAUSE if style["id"] in OIL_FACE_SOFTENING_STYLES else ""
+
+    if yield_lighting and style["id"] in PAINTING_LIGHTING_BOARD_DROP_STYLES:
+        tex_clean = _strip_no_text_clause(slots["texture"], wants_explicit_text)
+        medium_anchor = PAINTING_MEDIUM_ANCHORS.get(style["id"], f"{tex_clean}，绝不退回3D写实照片")
+        slots_used.update({
+            "lighting": f"已让位给用户描述（{light_kw}）",
+            "palette": f"按“{light_kw}”环境重绘配色",
+            "texture": tex_clean,
+            "composition": "按新场景自由构图",
+        })
+        instruction = (
+            f"在 <image1> 的画布上全新构图创作一幅完整绘画场景："
+            f"{describe_char_refs(2)}；"
+            f"画面环境与场景：{scene_clause}；"
+            f"{action_clause}"
+            f"画风与媒介硬约束：全体采用【{style['name']}】（{medium_anchor}）；"
+            f"画面严格按用户描述的“{light_kw}”环境真实重新布光与配色，{avoid_orig_light}，绝不残留晴天湖景或无关户外背景；"
+            f"{oil_soften_part}"
+            f"{anatomy_part}"
+            f"主体与场景光影自然融合，{_text_tail_clause(wants_explicit_text, strict_seal=True)}。"
+        )
+        return CompiledTask(
+            target_char_ids=[c["id"] for c in target_chars],
+            label=label,
+            reference_strategy="custom_single_canvas",
+            canvas_size=canvas_size,
+            canvas_color=canvas_rgb,
+            reference_images=char_paths,
+            instruction=instruction,
+            conflicts_resolved=conflicts,
+            slots_used=slots_used,
+            style_name=style["name"],
+            style_ref_is_board=False,
+        )
 
     if yield_lighting and style["id"] in LIGHTING_BOARD_DROP_STYLES:
         texture_clause = (
@@ -1044,6 +1334,7 @@ def _compile_single_slice(
         f"画风与媒介严格继承 <image{style_idx}> 的【{style['name']}】质感（{tex_clean}；{palette_part}），"
         f"绝对不要沿用 <image{style_idx}> 原有的风景、建筑或空背景构图，必须 100% 按用户描述重新搭建全新场景；"
         f"{light_clause}；"
+        f"{oil_soften_part}"
         f"{anatomy_part}"
         f"{_text_tail_clause(wants_explicit_text, strict_seal=True)}。"
     )

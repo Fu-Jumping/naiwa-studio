@@ -23,7 +23,13 @@ from pathlib import Path
 from typing import Any, Callable
 
 from app import APP_VERSION
-from app.backends import CloudRefBackend, LocalQwenBackend, LocalSDCppBackend
+from app.backends import (
+    CloudRefBackend,
+    LocalQwenBackend,
+    LocalSDCppBackend,
+    check_sdcpp_vram_advisory,
+    check_sdcpp_vram_preflight,
+)
 from app.captioner import is_caption_active, normalize_caption_config
 from app.presets_loader import PresetBundle, load_presets
 from app.prompt_compiler import CompileRequest, compile_generation_tasks, enhance_scene_prompt
@@ -43,6 +49,53 @@ from app.setup_manager import (
 from app.storage import StudioStorage
 
 
+_ENV_CACHE_TTL_SEC = 20.0
+_ENV_CACHE_LOCK = threading.Lock()
+_ENV_CACHE: dict[tuple[str, str, tuple[Any, ...]], tuple[float, dict[str, Any]]] = {}
+
+
+def _env_settings_sig(settings: dict[str, Any]) -> tuple[Any, ...]:
+    return (
+        str(settings.get("local_backend_mode") or "auto").strip(),
+        str(settings.get("local_qil_path") or "").strip(),
+        str(settings.get("local_sdcpp_path") or "").strip(),
+        str(settings.get("local_sdcpp_models_dir") or "").strip(),
+        str(settings.get("local_sdcpp_vram_gb") or "auto").strip(),
+        str(settings.get("local_endpoint") or "").strip(),
+        str(settings.get("cloud_api_base") or "").strip(),
+        bool(str(settings.get("cloud_api_key") or "").strip()),
+    )
+
+
+def _get_cached_environment(repo_root: Path, data_dir: Path, settings: dict[str, Any]) -> dict[str, Any]:
+    key = (str(repo_root.resolve()), str(data_dir.resolve()), _env_settings_sig(settings))
+    now = time.monotonic()
+    with _ENV_CACHE_LOCK:
+        hit = _ENV_CACHE.get(key)
+        if hit is not None and (now - hit[0]) < _ENV_CACHE_TTL_SEC:
+            return copy.deepcopy(hit[1])
+    fresh = inspect_environment(repo_root, settings, data_dir=data_dir)
+    with _ENV_CACHE_LOCK:
+        _ENV_CACHE[key] = (now, copy.deepcopy(fresh))
+    return fresh
+
+
+def invalidate_environment_cache(repo_root: Path | None = None, data_dir: Path | None = None) -> None:
+    if repo_root is None and data_dir is None:
+        with _ENV_CACHE_LOCK:
+            _ENV_CACHE.clear()
+        return
+    repo_s = str(repo_root.resolve()) if repo_root is not None else None
+    data_s = str(data_dir.resolve()) if data_dir is not None else None
+    with _ENV_CACHE_LOCK:
+        stale = [
+            k for k in _ENV_CACHE
+            if (repo_s is None or k[0] == repo_s) and (data_s is None or k[1] == data_s)
+        ]
+        for k in stale:
+            _ENV_CACHE.pop(k, None)
+
+
 def _create_local_backend(
     repo_root: Path,
     data_dir: Path,
@@ -54,9 +107,9 @@ def _create_local_backend(
     if mode == "qil":
         return LocalQwenBackend(settings, tmp_dir, presets=presets)
     if mode == "sdcpp":
-        env_info = inspect_environment(repo_root, settings, data_dir=data_dir)
+        env_info = _get_cached_environment(repo_root, data_dir, settings)
         return LocalSDCppBackend(settings, tmp_dir, presets=presets, env_info=env_info)
-    env_info = inspect_environment(repo_root, settings, data_dir=data_dir)
+    env_info = _get_cached_environment(repo_root, data_dir, settings)
     if env_info.get("effective_local_engine") == "sdcpp":
         return LocalSDCppBackend(settings, tmp_dir, presets=presets, env_info=env_info)
     return LocalQwenBackend(settings, tmp_dir, presets=presets)
@@ -304,6 +357,50 @@ class JobManager:
                 media_resolver=self.storage.resolve_media_url,
             )
 
+            # Fail fast before canceling active jobs or allocating empty run slots on low-VRAM overflow
+            vram_advisories: list[dict[str, str]] = []
+            preflight_warnings: list[str] = []
+            if channel == "local_qwen" and tasks:
+                local_mode = str(settings.get("local_backend_mode") or "auto").strip()
+                env_info = (
+                    _get_cached_environment(self.repo_root, self.storage.data_dir, settings)
+                    if local_mode != "qil"
+                    else None
+                )
+                eff_engine = (
+                    "sdcpp"
+                    if local_mode == "sdcpp"
+                    else (str((env_info or {}).get("effective_local_engine") or "") if env_info else "qil")
+                )
+                if eff_engine == "sdcpp":
+                    raw_vram = str(settings.get("local_sdcpp_vram_gb") or "auto").strip()
+                    vram_budget = (
+                        float(raw_vram)
+                        if (raw_vram in VALID_SDCPP_VRAM_OPTIONS and raw_vram != "auto")
+                        else float((env_info or {}).get("sdcpp_recommended_vram_gb") or 3.5)
+                    )
+                    for t in tasks:
+                        total_input_images = (
+                            len(t.reference_images)
+                            if t.reference_strategy == "direct_style_embed"
+                            else 1 + len(t.reference_images)
+                        )
+                        preflight_err = check_sdcpp_vram_preflight(
+                            vram_budget,
+                            total_input_images,
+                            len(t.target_char_ids),
+                        )
+                        if preflight_err:
+                            raise ValueError(preflight_err)
+                        advisory = check_sdcpp_vram_advisory(
+                            vram_budget,
+                            total_input_images,
+                            len(t.target_char_ids),
+                        )
+                        if advisory and advisory["type"] not in {a["type"] for a in vram_advisories}:
+                            vram_advisories.append(advisory)
+                            preflight_warnings.append(advisory["message"])
+
             # Handle replace queue mode or conflict override replacement atomically inside _submit_lock
             if replace_existing or settings.get("queue_mode") == "replace":
                 self.cancel_all_pending()
@@ -327,6 +424,10 @@ class JobManager:
                     if c["type"] not in seen_c:
                         seen_c.add(c["type"])
                         conflicts.append(c)
+            for adv in vram_advisories:
+                if adv["type"] not in seen_c:
+                    seen_c.add(adv["type"])
+                    conflicts.append(adv)
 
             run_id = reroll_run_id
             active_run_idx = reroll_run_idx
@@ -377,7 +478,7 @@ class JobManager:
                 "items": [],
                 "conflictsResolved": conflicts,
                 "referenceStrategy": tasks[0].reference_strategy if tasks else "blank_canvas_first",
-                "warnings": [],
+                "warnings": list(preflight_warnings),
                 "error": None,
                 "createdAt": time.time(),
                 "finishedAt": None,
@@ -1551,6 +1652,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             if parsed.path == "/api/settings":
                 body = self._read_json_body()
                 updated = self.server.storage.update_settings(body)
+                invalidate_environment_cache(self.server.repo_root, self.server.storage.data_dir)
                 self._send_json(HTTPStatus.OK, updated)
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "未知接口"})
