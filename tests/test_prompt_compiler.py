@@ -1676,7 +1676,7 @@ class TestPromptCompiler(unittest.TestCase):
         )[0]
         self.assertIn("严格保持柔粉色皮肤与深灰色手脚不串色", t_c03.instruction)
         self.assertIn("面部如洁净哑光粉彩盲盒小玩偶般平滑柔和", t_c03.instruction)
-        self.assertIn("两只小巧哑光浅绿扁圆眼贴近头部两侧宽眼距平贴排列", t_c03.instruction)
+        self.assertIn("两只小巧哑光浅绿圆圈眼（眼内带有清晰圆润的纯黑瞳孔）贴近头部两侧宽眼距平贴排列", t_c03.instruction)
         self.assertIn("保持参考图标志性宽眼距浅绿圆圈眼、简洁平面一字小嘴与圆润光滑卡通面部", t_c03.instruction)
         self.assertIn("背景与环境展现古典油画笔触肌理，主角身躯与面部采用柔和平滑的绘本平涂哑光粉彩质地，保持简洁软萌卡通玩偶神态", t_c03.instruction)
         for forbidden in ("眼窝", "下巴", "肉感", "人鼻", "鼻子", "鼻孔", "粗眉", "写实眼皮"):
@@ -1720,7 +1720,7 @@ class TestPromptCompiler(unittest.TestCase):
             ),
             self.presets,
         )[0]
-        self.assertNotIn("哑光浅绿扁圆眼", t_naifen_sleep.instruction)
+        self.assertNotIn("纯黑瞳孔", t_naifen_sleep.instruction)
         self.assertNotIn("主角身躯与面部采用柔和平滑的绘本平涂哑光粉彩质地", t_naifen_sleep.instruction)
 
         t_naifen_mono = compile_generation_tasks(
@@ -1733,7 +1733,66 @@ class TestPromptCompiler(unittest.TestCase):
             ),
             self.presets,
         )[0]
-        self.assertNotIn("哑光浅绿扁圆眼", t_naifen_mono.instruction)
+        self.assertNotIn("纯黑瞳孔", t_naifen_mono.instruction)
+
+        # S01: Naifen closed-eye facepalm keeps mouth clearly visible
+        t_s01 = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naifen"],
+                creation_type="sticker",
+                action_preset_id="facepalm_sigh",
+                outfit_preset_id="chef_hat",
+                ratio="1:1",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("嘴部轮廓清晰可见绝不漏画嘴巴", t_s01.instruction)
+        self.assertIn("小嘴清晰可见地微微下撇叹气", t_s01.instruction)
+
+        # S07: Naifen free-text shy smile includes explicit black pupils and relaxes flat mouth lock
+        t_s07 = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naifen"],
+                creation_type="sticker",
+                scene_text="双手比心，头顶戴着迷你金色皇冠，脸颊红扑扑害羞微笑",
+                ratio="1:1",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("眼内带有清晰圆润的纯黑瞳孔", t_s07.instruction)
+        self.assertNotIn("简洁平面一字小嘴", t_s07.instruction)
+
+        # S08: Happy free-text relaxes flat mouth lock
+        t_s08 = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                creation_type="sticker",
+                outfit_preset_id="gift_box",
+                scene_text="暴雪夜里站在霓虹闪烁的便利店门口街道上，开心地送出礼物",
+                ratio="1:1",
+            ),
+            self.presets,
+        )[0]
+        self.assertNotIn("简洁平面一字小嘴", t_s08.instruction)
+        self.assertIn("纯黑圆瞳孔外围整片眼底均匀铺满哑光浅草绿色", t_s08.instruction)
+        self.assertIn("自然微弯的简洁平面小嘴", t_s08.instruction)
+        self.assertNotIn("白色眼白", t_s08.instruction)
+
+        # M4: Group happy cheer + propeller cap drops contradictory naimao mouth/hat/ground-prop locks
+        t_m4 = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa", "naimao"],
+                gen_mode="group",
+                creation_type="sticker",
+                action_preset_id="happy_cheer",
+                outfit_preset_id="propeller_cap",
+                ratio="4:3",
+            ),
+            self.presets,
+        )[0]
+        self.assertNotIn("不添未提及帽子或雨伞", t_m4.instruction)
+        self.assertNotIn("物品稳放地面", t_m4.instruction)
+        self.assertNotIn("安静闭嘴一字微笑不露舌", t_m4.instruction)
 
 
 if __name__ == "__main__":

@@ -134,7 +134,7 @@ PHYSICAL_PROP_KEYWORDS: tuple[str, ...] = (
     "托着", "筷子", "碰杯", "抱着", "抓着", "钓鱼", "写代码", "看书", "玩手机", "弹吉他", "烤",
     "放大镜", "颠锅", "平底锅", "杯", "碗", "奶茶", "饮料", "咖啡", "酒", "礼盒", "奖杯", "伞",
 )
-_NON_PROP_POSE_RE = re.compile(r"(?:双手|两手|单手)?(?:悠然)?背在身后|背手")
+_NON_PROP_POSE_RE = re.compile(r"(?:双手|两手|单手)?(?:悠然)?背在身后|背手|(?:高高)?举起(?:双手|两手|双臂|一只手|右手|左手)")
 _HAND_PROP_EXTRA_RE = re.compile(
     r"(?<![小好难爱])吃(?!惊|醋|亏|苦|力|紧)|喝(?!彩|倒彩|西北风|斥|令|止|问)|(?<!火)锅(?!店|馆|摊)"
 )
@@ -142,6 +142,7 @@ HEAD_WEAR_KEYWORDS: tuple[str, ...] = ("帽", "头盔", "眼镜", "墨镜", "耳
 EYE_OCCLUSION_KEYWORDS: tuple[str, ...] = ("墨镜", "太阳镜", "护目镜", "眼罩", "蒙眼", "泳镜")
 EYE_EXPRESSION_KEYWORDS: tuple[str, ...] = ("闭眼", "微闭", "闭合", "闭上眼", "闭着眼", "眯眼", "打瞌睡", "睡觉", "睡着", "打盹", "眨眼", "流泪", "大哭")
 CLOSED_EYE_KEYWORDS: tuple[str, ...] = ("闭眼", "微闭", "闭上眼", "闭着眼", "闭合", "打瞌睡", "睡觉", "睡着", "打盹")
+MOUTH_EXPRESSION_KEYWORDS: tuple[str, ...] = ("开心", "大笑", "欢呼", "灿烂笑意", "微笑", "害羞", "委屈", "叹气", "生气", "吃惊", "震惊", "嘟起", "抿嘴", "张嘴", "撇嘴")
 
 EXPLICIT_TEXT_KEYWORDS: tuple[str, ...] = (
     "写着", "写有", "印着", "印有", "刻着", "挂着写有", "字样", "大字", "小字", "题字",
@@ -620,6 +621,7 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str, monochrome_
     has_headwear = _first_match(scene_text, HEAD_WEAR_KEYWORDS) is not None
     has_eye_occlusion = _first_match(scene_text, EYE_OCCLUSION_KEYWORDS) is not None
     has_eye_change = has_eye_occlusion or (_first_match(scene_text, EYE_EXPRESSION_KEYWORDS) is not None)
+    has_mouth_expr = _first_match(scene_text, MOUTH_EXPRESSION_KEYWORDS) is not None
     has_hair = _first_match(scene_text, HUMAN_HAIR_KEYWORDS) is not None
     has_clothing = _first_match(scene_text, CLOTHING_KEYWORDS) is not None
     is_single = len(chars) == 1
@@ -647,10 +649,11 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str, monochrome_
         elif anatomy == "quadruped":
             if ch["id"] == "naimao":
                 if not has_eye_change:
+                    mouth_lock = "贴合当前情绪的清晰可爱微笑小嘴" if has_mouth_expr else "安静闭嘴一字微笑不露舌"
                     if monochrome_mode:
-                        eye_lock = "，保留宽眼距圆眼、哑光圆圈眼配纯黑瞳孔（无写实高光）、安静闭嘴一字微笑不露舌、无三角形猫鼻头、无猫胡须，绝对不要画成闭眼普通卡通猫"
+                        eye_lock = f"，保留宽眼距圆眼、哑光圆圈眼配纯黑瞳孔（无写实高光）、{mouth_lock}、无三角形猫鼻头、无猫胡须，绝对不要画成闭眼普通卡通猫"
                     else:
-                        eye_lock = "，保留宽眼距绿色圆眼、哑光浅绿圆圈眼配纯黑瞳孔（无写实高光）、安静闭嘴一字微笑不露舌、无三角形猫鼻头、无猫胡须，绝对不要画成闭眼普通卡通猫"
+                        eye_lock = f"，保留宽眼距绿色圆眼、哑光浅绿圆圈眼配纯黑瞳孔（无写实高光）、{mouth_lock}、无三角形猫鼻头、无猫胡须，绝对不要画成闭眼普通卡通猫"
                 else:
                     eye_lock = "，保持简单微笑嘴型、无三角形猫鼻头、无猫胡须"
                 base_tail = f"保持四足奶猫体态与弯翘猫尾，四条短腿绝不长人类手臂或第五肢{eye_lock}"
@@ -684,12 +687,12 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str, monochrome_
             prop_rules: list[str] = []
             if mentions_umbrella and not has_rain_hat_only:
                 prop_rules.append("雨伞可改为自然戴在头顶的雨帽或稳稳立在身旁地面，绝对不要悬空漂浮")
-            if has_hand_prop:
+            if has_armless_prop:
                 if ch["id"] == "naimao":
                     prop_rules.append("四条短腿稳稳着地绝不抬爪抱物，物品稳放地面或用嘴自然轻衔不悬空")
                 else:
                     prop_rules.append("物品稳放地面或用嘴自然轻衔不悬空")
-            if not mentions_umbrella and has_hand_prop:
+            if not mentions_umbrella and not has_headwear and has_armless_prop:
                 prop_rules.append("不添未提及帽子或雨伞")
             if prop_rules:
                 hints.append(f"{name}{base_tail}，{'；'.join(prop_rules)}")
@@ -701,11 +704,18 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str, monochrome_
                 bald_part = "光头圆顶无发" if (ch.get("id") in EARLESS_CHAR_IDS and not has_hair) else ""
                 cloth_part = "无服饰" if not has_clothing else ""
                 head_cloth_suffix = f"，{bald_part}{cloth_part}" if (bald_part or cloth_part) else ""
-                eye_phrase = "宽眼距圆圈眼" if monochrome_mode else "宽眼距浅绿圆圈眼"
+                if monochrome_mode:
+                    eye_phrase = "宽眼距圆圈眼"
+                elif has_mouth_expr:
+                    eye_phrase = "宽眼距哑光浅绿实心圆眼（纯黑圆瞳孔外围整片眼底均匀铺满哑光浅草绿色）"
+                else:
+                    eye_phrase = "宽眼距浅绿圆圈眼"
                 if has_eye_change:
-                    single_face_lock = f"，光滑无鼻卡通脸{head_cloth_suffix}"
+                    single_face_lock = f"，保留清晰可见的可爱小嘴表情、光滑无鼻卡通脸{head_cloth_suffix}"
                 elif ch.get("id") == "naishu":
                     single_face_lock = f"，保持参考图标志性{eye_phrase}与圆润光滑卡通面部{head_cloth_suffix}"
+                elif has_mouth_expr:
+                    single_face_lock = f"，保持参考图标志性{eye_phrase}、自然微弯的简洁平面小嘴与圆润光滑卡通面部{head_cloth_suffix}"
                 else:
                     single_face_lock = f"，保持参考图标志性{eye_phrase}、简洁平面一字小嘴与圆润光滑卡通面部{head_cloth_suffix}"
             if scene_text:
@@ -722,7 +732,7 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str, monochrome_
                     hints.append(f"{name}{action_phrase}，保持大圆鼠耳、门牙笑与自然上翘的暖黄细尾巴，不要画成带长胡须的普通写实老鼠{single_face_lock}")
                 elif ch["id"] == "naifen":
                     naifen_doll_face = (
-                        "，面部如洁净哑光粉彩盲盒小玩偶般平滑柔和，两只小巧哑光浅绿扁圆眼贴近头部两侧宽眼距平贴排列、极短平直细小嘴型、纯真平软萌系绘本神态"
+                        "，面部如洁净哑光粉彩盲盒小玩偶般平滑柔和，两只小巧哑光浅绿圆圈眼（眼内带有清晰圆润的纯黑瞳孔）贴近头部两侧宽眼距平贴排列、清晰可见的小巧嘴型、纯真平软萌系绘本神态"
                         if (not has_eye_change and not monochrome_mode)
                         else ""
                     )
@@ -748,12 +758,12 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str, monochrome_
         if any(ch.get("id") != "naigou" for ch in chars) and not monochrome_mode:
             hints.append(
                 "左右双眼必须同时完全闭合为两条对称简洁的深色下弯弧线（顺应参考图原本宽眼距位置，与面部皮肤平滑一体），"
-                "绝对严禁睁一只眼闭一只眼、半睁露黑瞳或残留绿圈眼珠与凸起绿色眼皮"
+                "绝对严禁睁一只眼闭一只眼、半睁露黑瞳或残留绿圈眼珠与凸起绿色眼皮，且嘴部轮廓清晰可见绝不漏画嘴巴"
             )
         else:
             hints.append(
                 "左右双眼必须同时完全闭合为两条对称简洁的深色下弯弧线（顺应参考图原本宽眼距位置，与面部平滑一体），"
-                "绝对严禁睁一只眼闭一只眼、半睁露黑瞳或残留凸起眼珠"
+                "绝对严禁睁一只眼闭一只眼、半睁露黑瞳或残留凸起眼珠，且嘴部轮廓清晰可见绝不漏画嘴巴"
             )
     return "；".join(hints)
 
