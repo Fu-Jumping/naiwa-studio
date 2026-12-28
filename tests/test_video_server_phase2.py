@@ -788,6 +788,10 @@ class TestVideoServerPhase2(unittest.TestCase):
         with zipfile.ZipFile(io.BytesIO(z_resp.content)) as zf:
             exts = [Path(n).suffix.lower() for n in zf.namelist()]
             self.assertEqual(exts, [".mp4"])
+        # Bounded wait (<=1.0s) so HTTP/1.1 Keep-Alive server `finally: unlink` finishes cleanly on Windows
+        deadline_zip = time.monotonic() + 1.0
+        while list(self.server.storage.tmp_dir.glob("naiwa_export_*.zip")) and time.monotonic() < deadline_zip:
+            time.sleep(0.02)
         self.assertEqual(list(self.server.storage.tmp_dir.glob("naiwa_export_*.zip")), [])
 
         # D16: env-injected API keys expose *_api_key_from_env=True while saved keys report False

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import copy
 import io
+import ipaddress
 import json
 import os
 import re
@@ -65,7 +66,59 @@ BOOL_SETTING_KEYS = {
     "auto_yield_light",
     "onboarding_done",
     "update_check_enabled",
+    "cloud_exact_url",
+    "allow_private_cloud_relay",
+    "video_exact_url",
 }
+VALID_CLOUD_PROTOCOLS = {
+    "auto",
+    "openai_edits",
+    "openai_generations",
+    "openai_chat",
+    "gemini_native",
+    "dashscope_image",
+    "bfl_flux",
+    "fal_queue",
+    "comfyui",
+    "pollinations",
+}
+VALID_AUTH_MODES = {
+    "auto",
+    "bearer",
+    "raw",
+    "key",
+    "token",
+    "appcode",
+    "x_api_key",
+    "api_key",
+    "apikey",
+    "x_goog_api_key",
+    "x_key",
+    "mj_secret",
+    "query_key",
+    "kling_jwt",
+    "pruna_model",
+    "cashu",
+    "none",
+}
+VALID_KEY_POOL_MODES = {"client_rotate", "raw_passthrough"}
+VALID_VIDEO_DIALECTS = {
+    "auto",
+    "openai_videos",
+    "newapi_video",
+    "kling_video",
+    "gemini_veo",
+    "chat_video",
+    "duomi_video",
+    "grsai_video",
+    "suchuang_video",
+    "dashscope_wan",
+    "minimax_video",
+    "volc_seedance",
+}
+_SAFE_URL_QUERY_KEYS = frozenset({"api-version", "key"})
+_DASHSCOPE_FAMILY_SUFFIX = ".maas.aliyuncs.com"
+_DASHSCOPE_FAMILY_HOSTS = frozenset({"dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com"})
 
 _LEGACY_ACTION_MIGRATION: dict[str, tuple[str, str]] = {
     "hold_hot_drink": ("blank_stare", "hot_drink"),
@@ -134,25 +187,147 @@ def _migrate_legacy_caption_item(item: Any) -> bool:
     return changed
 
 
-def _validate_cloud_base_url(raw: str) -> str:
-    clean = (raw or "").strip().rstrip("/")
+_DASHSCOPE_CN_WORKSPACE_RE = re.compile(
+    r"^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)?\.maas\.aliyuncs\.com$"
+)
+
+
+def _is_dashscope_cn_family_host(host: str) -> bool:
+    low = (host or "").strip().lower().rstrip(".")
+    return low == "dashscope.aliyuncs.com" or bool(_DASHSCOPE_CN_WORKSPACE_RE.match(low))
+
+
+def _is_dashscope_intl_family_host(host: str) -> bool:
+    low = (host or "").strip().lower().rstrip(".")
+    return low == "dashscope-intl.aliyuncs.com"
+
+
+def _same_cloud_credential_scope(old_base: str, new_base: str) -> bool:
+    """Return True when changing URL stays on same host/port/scheme or same DashScope region family."""
+    o = (old_base or "").strip().rstrip("/")
+    n = (new_base or "").strip().rstrip("/")
+    if not o or not n:
+        return False
+    if o == n:
+        return True
+    try:
+        po = urllib.parse.urlsplit(o)
+        pn = urllib.parse.urlsplit(n)
+        oh = (po.hostname or "").strip().rstrip(".").lower()
+        nh = (pn.hostname or "").strip().rstrip(".").lower()
+        raw_op = po.port
+        raw_np = pn.port
+    except ValueError:
+        return False
+    if raw_op == 0 or raw_np == 0:
+        return False
+    oscheme = po.scheme.lower()
+    nscheme = pn.scheme.lower()
+    if not oh or not nh or oscheme != nscheme:
+        return False
+    op = raw_op if raw_op is not None else (443 if oscheme == "https" else 80)
+    np = raw_np if raw_np is not None else (443 if nscheme == "https" else 80)
+    if oh == nh and op == np:
+        return True
+    if oscheme == "https" and op == 443 and np == 443:
+        if _is_dashscope_cn_family_host(oh) and _is_dashscope_cn_family_host(nh):
+            return True
+        if _is_dashscope_intl_family_host(oh) and _is_dashscope_intl_family_host(nh):
+            return True
+    return False
+
+
+def _mask_url_secret_query(raw_url: str) -> str:
+    """Redact `?key=...` / `?api_key=...` / `?token=...` values in URLs exposed via public settings."""
+    clean = (raw_url or "").strip()
+    if not clean or "?" not in clean:
+        return clean
+    try:
+        parts = urllib.parse.urlsplit(clean)
+        q_pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    except ValueError:
+        return clean
+    secret_keys = {"key", "api_key", "apikey", "token", "access_token", "sig", "signature"}
+    changed = False
+    masked_pairs: list[tuple[str, str]] = []
+    for k, v in q_pairs:
+        if k.lower() in secret_keys and v:
+            masked_pairs.append((k, mask_secret(v)))
+            changed = True
+        else:
+            masked_pairs.append((k, v))
+    if not changed:
+        return clean
+    new_query = urllib.parse.urlencode(masked_pairs)
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, new_query, parts.fragment))
+
+
+def _register_url_query_secrets(raw_url: str) -> None:
+    clean = (raw_url or "").strip()
+    if not clean or "?" not in clean:
+        return
+    try:
+        parts = urllib.parse.urlsplit(clean)
+        for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=False):
+            if k.lower() in ("key", "api_key", "apikey", "token", "access_token") and v:
+                register_secret(v)
+    except ValueError:
+        return
+
+
+def _validate_cloud_base_url(
+    raw: str,
+    *,
+    allow_private_lan: bool = False,
+    allow_query: bool = False,
+) -> str:
+    clean = (raw or "").strip()
     if not clean:
         return ""
-    if "\x00" in clean:
-        raise ValueError("云端接口地址包含非法字符")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in clean):
+        raise ValueError("云端接口地址包含非法控制字符")
+    if clean == "#":
+        raise ValueError("云端接口地址不能为空（不能仅填一个 #）")
+    if clean.endswith("#"):
+        clean = clean[:-1]
+    clean = clean.rstrip("/")
+    if not clean:
+        return ""
+    if "://" in clean:
+        sc, rest = clean.split("://", 1)
+        clean = f"{sc.lower()}://{rest}"
     try:
         parsed = urllib.parse.urlparse(clean)
-        _ = parsed.port
+        port = parsed.port
     except ValueError as exc:
         raise ValueError("云端接口地址格式或端口无效") from exc
+    if port == 0:
+        raise ValueError("云端接口地址不允许使用端口 0")
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("云端接口地址不允许包含内嵌账号密码")
-    if parsed.query or parsed.fragment:
-        raise ValueError("云端接口地址请勿包含查询参数或锚点")
+    if parsed.fragment:
+        raise ValueError("云端接口地址请勿包含锚点片段（末尾单独 # 可表示原样直连）")
+    if parsed.query:
+        if not allow_query:
+            raise ValueError("云端接口地址请勿包含查询参数或锚点")
+        qs = urllib.parse.parse_qs(parsed.query, keep_blank_values=True)
+        bad_keys = [k for k in qs if k.lower() not in _SAFE_URL_QUERY_KEYS]
+        if bad_keys:
+            raise ValueError(f"云端接口地址含不支持的查询参数：{', '.join(bad_keys)}")
     if parsed.scheme == "https" and parsed.hostname:
         return clean
     if parsed.scheme == "http" and parsed.hostname in ("127.0.0.1", "localhost", "::1"):
         return clean
+    if parsed.scheme == "http" and allow_private_lan and parsed.hostname:
+        from app.cloud_http import is_private_lan_ip, is_valid_private_lan_hostname
+
+        try:
+            ip_obj = ipaddress.ip_address(parsed.hostname)
+            if is_private_lan_ip(ip_obj):
+                return clean
+        except ValueError:
+            if is_valid_private_lan_hostname(parsed.hostname):
+                return clean
     raise ValueError("云端接口地址必须使用 https://（或本机 http://127.0.0.1 / localhost）")
 
 
@@ -245,11 +420,13 @@ class StudioStorage:
         self._sessions_file = self.data_dir / "sessions.json"
         self._custom_chars_file = self.data_dir / "custom_characters.json"
         self._settings_file = self.data_dir / "settings.json"
+        self._cloud_video_jobs_file = self.data_dir / "cloud_video_jobs.json"
         self._lock = threading.RLock()
 
         self._settings = self._load_or_init_settings()
         self._custom_chars = self._load_or_init_custom_chars()
         self._sessions = self._load_or_init_sessions()
+        self._cloud_video_jobs = self._load_cloud_video_jobs()
         self._prune_stale_tmp_files()
         self._prune_stale_upload_files()
 
@@ -334,12 +511,24 @@ class StudioStorage:
             out["queue_mode"] = raw["queue_mode"]
         if raw.get("channel") in valid_channels:
             out["channel"] = raw["channel"]
-        if raw.get("quality") in valid_qualities:
+        if isinstance(raw.get("quality"), str) and raw["quality"] in valid_qualities:
             out["quality"] = raw["quality"]
-        if raw.get("local_backend_mode") in VALID_LOCAL_BACKEND_MODES:
+        if isinstance(raw.get("local_backend_mode"), str) and raw["local_backend_mode"] in VALID_LOCAL_BACKEND_MODES:
             out["local_backend_mode"] = raw["local_backend_mode"]
         if str(raw.get("local_sdcpp_vram_gb") or "").strip() in VALID_SDCPP_VRAM_OPTIONS:
             out["local_sdcpp_vram_gb"] = str(raw["local_sdcpp_vram_gb"]).strip()
+        if str(raw.get("cloud_protocol") or "").strip() in VALID_CLOUD_PROTOCOLS:
+            out["cloud_protocol"] = str(raw["cloud_protocol"]).strip()
+        if str(raw.get("cloud_auth_mode") or "").strip() in VALID_AUTH_MODES:
+            out["cloud_auth_mode"] = str(raw["cloud_auth_mode"]).strip()
+        if str(raw.get("cloud_key_pool_mode") or "").strip() in VALID_KEY_POOL_MODES:
+            out["cloud_key_pool_mode"] = str(raw["cloud_key_pool_mode"]).strip()
+        if str(raw.get("video_dialect") or "").strip() in VALID_VIDEO_DIALECTS:
+            out["video_dialect"] = str(raw["video_dialect"]).strip()
+        if str(raw.get("video_auth_mode") or "").strip() in VALID_AUTH_MODES:
+            out["video_auth_mode"] = str(raw["video_auth_mode"]).strip()
+        if str(raw.get("video_key_pool_mode") or "").strip() in VALID_KEY_POOL_MODES:
+            out["video_key_pool_mode"] = str(raw["video_key_pool_mode"]).strip()
         for bk in BOOL_SETTING_KEYS:
             if isinstance(raw.get(bk), bool):
                 out[bk] = raw[bk]
@@ -349,25 +538,40 @@ class StudioStorage:
             "local_sdcpp_models_dir",
             "local_endpoint",
             "cloud_api_base",
+            "cloud_backup_base",
             "cloud_model",
             "cloud_api_key",
             "video_provider",
             "video_api_base",
+            "video_backup_base",
             "video_model",
             "video_api_key",
             "ffmpeg_path",
         ):
             if isinstance(raw.get(sk), str):
                 out[sk] = raw[sk].strip()
+        allow_lan = bool(out.get("allow_private_cloud_relay"))
         try:
             out["local_endpoint"] = _validate_local_endpoint(str(out.get("local_endpoint") or ""))
         except ValueError:
             out["local_endpoint"] = base.get("local_endpoint", "http://127.0.0.1:8188")
         try:
-            out["cloud_api_base"] = _validate_cloud_base_url(str(out.get("cloud_api_base") or ""))
+            out["cloud_api_base"] = _validate_cloud_base_url(
+                str(out.get("cloud_api_base") or ""),
+                allow_private_lan=allow_lan,
+                allow_query=True,
+            )
         except ValueError:
             out["cloud_api_base"] = base.get("cloud_api_base", DEFAULT_CLOUD_API_BASE)
             out["cloud_api_key"] = ""
+        try:
+            out["cloud_backup_base"] = _validate_cloud_base_url(
+                str(out.get("cloud_backup_base") or ""),
+                allow_private_lan=allow_lan,
+                allow_query=True,
+            )
+        except ValueError:
+            out["cloud_backup_base"] = ""
         if not out.get("cloud_model"):
             out["cloud_model"] = "gpt-image-1"
         valid_video_providers = {
@@ -376,10 +580,22 @@ class StudioStorage:
         if out.get("video_provider") not in valid_video_providers:
             out["video_provider"] = base.get("video_provider", DEFAULT_VIDEO_PROVIDER)
         try:
-            out["video_api_base"] = _validate_cloud_base_url(str(out.get("video_api_base") or ""))
+            out["video_api_base"] = _validate_cloud_base_url(
+                str(out.get("video_api_base") or ""),
+                allow_private_lan=allow_lan,
+                allow_query=True,
+            )
         except ValueError:
             out["video_api_base"] = base.get("video_api_base", DEFAULT_VIDEO_API_BASE)
             out["video_api_key"] = ""
+        try:
+            out["video_backup_base"] = _validate_cloud_base_url(
+                str(out.get("video_backup_base") or ""),
+                allow_private_lan=allow_lan,
+                allow_query=True,
+            )
+        except ValueError:
+            out["video_backup_base"] = ""
         if not out.get("video_model"):
             out["video_model"] = base.get("video_model", DEFAULT_VIDEO_MODEL)
         return out
@@ -392,7 +608,7 @@ class StudioStorage:
             env_local_ep = "http://127.0.0.1:8188"
         raw_cloud_base = os.environ.get("NAIWA_CLOUD_API_BASE", "").strip()
         try:
-            env_cloud_base = _validate_cloud_base_url(raw_cloud_base) or DEFAULT_CLOUD_API_BASE
+            env_cloud_base = _validate_cloud_base_url(raw_cloud_base, allow_query=True) or DEFAULT_CLOUD_API_BASE
         except ValueError:
             env_cloud_base = DEFAULT_CLOUD_API_BASE
         env_cloud_model = os.environ.get("NAIWA_CLOUD_MODEL", "").strip() or "gpt-image-1"
@@ -411,7 +627,7 @@ class StudioStorage:
         default_provider_model = str(default_provider_obj.get("default_model") or DEFAULT_VIDEO_MODEL)
         raw_video_base = os.environ.get("NAIWA_VIDEO_API_BASE", "").strip()
         try:
-            env_video_base = _validate_cloud_base_url(raw_video_base) or default_provider_base
+            env_video_base = _validate_cloud_base_url(raw_video_base, allow_query=True) or default_provider_base
         except ValueError:
             env_video_base = default_provider_base
         env_video_model = os.environ.get("NAIWA_VIDEO_MODEL", "").strip() or default_provider_model
@@ -433,11 +649,22 @@ class StudioStorage:
             "local_sdcpp_vram_gb": "auto",
             "local_endpoint": env_local_ep,
             "cloud_api_base": env_cloud_base,
+            "cloud_backup_base": "",
             "cloud_model": env_cloud_model,
+            "cloud_protocol": "auto",
+            "cloud_auth_mode": "auto",
+            "cloud_key_pool_mode": "client_rotate",
+            "cloud_exact_url": False,
+            "allow_private_cloud_relay": False,
             "cloud_api_key": "",
             "video_provider": env_video_provider,
             "video_api_base": env_video_base,
+            "video_backup_base": "",
             "video_model": env_video_model,
+            "video_dialect": "auto",
+            "video_auth_mode": "auto",
+            "video_key_pool_mode": "client_rotate",
+            "video_exact_url": False,
             "video_api_key": "",
             "ffmpeg_path": "",
             "onboarding_done": False,
@@ -446,7 +673,10 @@ class StudioStorage:
             try:
                 saved = json.loads(self._settings_file.read_text(encoding="utf-8"))
                 if isinstance(saved, dict):
-                    return self._sanitize_settings_dict(saved, defaults)
+                    loaded = self._sanitize_settings_dict(saved, defaults)
+                    for ukey in ("cloud_api_base", "cloud_backup_base", "video_api_base", "video_backup_base"):
+                        _register_url_query_secrets(str(loaded.get(ukey) or ""))
+                    return loaded
             except (OSError, json.JSONDecodeError):
                 pass
         return defaults
@@ -700,11 +930,16 @@ class StudioStorage:
     def get_internal_settings(self) -> dict[str, Any]:
         with self._lock:
             eff = dict(self._settings)
-            # Only fall back to env API key when cur_base strictly matches env_base (or default OpenAI base)
-            env_base = os.environ.get("NAIWA_CLOUD_API_BASE", "").strip().rstrip("/")
+            # Only fall back to env API key when cur_base matches normalized env_base scope
+            env_base = os.environ.get("NAIWA_CLOUD_API_BASE", "").strip()
             expected_env_base = env_base or DEFAULT_CLOUD_API_BASE
-            cur_base = str(eff.get("cloud_api_base") or "").strip().rstrip("/")
-            if not eff.get("cloud_api_key") and cur_base == expected_env_base:
+            cur_base = str(eff.get("cloud_api_base") or "").strip()
+            try:
+                norm_exp_c = _validate_cloud_base_url(expected_env_base, allow_private_lan=True, allow_query=True)
+                norm_cur_c = _validate_cloud_base_url(cur_base, allow_private_lan=True, allow_query=True)
+            except ValueError:
+                norm_exp_c, norm_cur_c = expected_env_base.rstrip("/"), cur_base.rstrip("/")
+            if not eff.get("cloud_api_key") and norm_cur_c.lower() == norm_exp_c.lower():
                 eff["cloud_api_key"] = os.environ.get("NAIWA_CLOUD_API_KEY", "").strip()
             if not eff.get("local_qil_path"):
                 eff["local_qil_path"] = os.environ.get("NAIWA_QIL_PATH", "").strip()
@@ -712,14 +947,19 @@ class StudioStorage:
                 eff["local_sdcpp_path"] = os.environ.get("NAIWA_SDCPP_PATH", "").strip()
             if not eff.get("local_sdcpp_models_dir"):
                 eff["local_sdcpp_models_dir"] = os.environ.get("NAIWA_SDCPP_MODELS_DIR", "").strip()
-            env_video_base = os.environ.get("NAIWA_VIDEO_API_BASE", "").strip().rstrip("/")
+            env_video_base = os.environ.get("NAIWA_VIDEO_API_BASE", "").strip()
             env_video_provider = os.environ.get("NAIWA_VIDEO_PROVIDER", "").strip() or DEFAULT_VIDEO_PROVIDER
             expected_env_video_base = env_video_base or str(
                 self.presets.get_video_provider(env_video_provider, strict=False).get("default_api_base")
                 or DEFAULT_VIDEO_API_BASE
-            ).rstrip("/")
-            cur_video_base = str(eff.get("video_api_base") or "").strip().rstrip("/")
-            if not eff.get("video_api_key") and cur_video_base == expected_env_video_base:
+            )
+            cur_video_base = str(eff.get("video_api_base") or "").strip()
+            try:
+                norm_exp_v = _validate_cloud_base_url(expected_env_video_base, allow_private_lan=True, allow_query=True)
+                norm_cur_v = _validate_cloud_base_url(cur_video_base, allow_private_lan=True, allow_query=True)
+            except ValueError:
+                norm_exp_v, norm_cur_v = expected_env_video_base.rstrip("/"), cur_video_base.rstrip("/")
+            if not eff.get("video_api_key") and norm_cur_v.lower() == norm_exp_v.lower():
                 eff["video_api_key"] = os.environ.get("NAIWA_VIDEO_API_KEY", "").strip()
             if not eff.get("ffmpeg_path"):
                 eff["ffmpeg_path"] = os.environ.get("NAIWA_FFMPEG_PATH", "").strip()
@@ -741,6 +981,8 @@ class StudioStorage:
             pub["saved_local_sdcpp_path"] = str(self._settings.get("local_sdcpp_path") or "")
             pub["saved_local_sdcpp_models_dir"] = str(self._settings.get("local_sdcpp_models_dir") or "")
             pub["saved_ffmpeg_path"] = str(self._settings.get("ffmpeg_path") or "")
+            for ukey in ("cloud_api_base", "cloud_backup_base", "video_api_base", "video_backup_base"):
+                pub[ukey] = _mask_url_secret_query(str(pub.get(ukey) or ""))
             return pub
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
@@ -753,26 +995,59 @@ class StudioStorage:
             "layout", "color_scheme", "submit_key", "queue_mode", "keep_versions",
             "prevent_sleep", "auto_yield_light", "channel", "quality",
             "local_backend_mode", "local_qil_path", "local_sdcpp_path", "local_sdcpp_models_dir",
-            "local_sdcpp_vram_gb", "local_endpoint", "cloud_api_base", "cloud_model",
-            "cloud_api_key", "clear_cloud_api_key",
-            "video_provider", "video_api_base", "video_model", "video_api_key", "clear_video_api_key",
+            "local_sdcpp_vram_gb", "local_endpoint",
+            "cloud_api_base", "cloud_backup_base", "cloud_model",
+            "cloud_protocol", "cloud_auth_mode", "cloud_key_pool_mode", "cloud_exact_url",
+            "allow_private_cloud_relay", "cloud_api_key", "clear_cloud_api_key",
+            "video_provider", "video_api_base", "video_backup_base", "video_model",
+            "video_dialect", "video_auth_mode", "video_key_pool_mode", "video_exact_url",
+            "video_api_key", "clear_video_api_key",
             "ffmpeg_path", "onboarding_done", "update_check_enabled",
         }
         with self._lock:
             # Validate EVERYTHING on an isolated copy before committing to memory or disk
             cand = dict(self._settings)
             new_key = patch.get("cloud_api_key")
-            has_fresh_key = isinstance(new_key, str) and bool(new_key.strip()) and "****" not in new_key
+            has_fresh_key = isinstance(new_key, str) and bool(new_key.strip()) and not new_key.strip().startswith("****")
             new_vkey = patch.get("video_api_key")
-            has_fresh_vkey = isinstance(new_vkey, str) and bool(new_vkey.strip()) and "****" not in new_vkey
+            has_fresh_vkey = isinstance(new_vkey, str) and bool(new_vkey.strip()) and not new_vkey.strip().startswith("****")
+
+            if "allow_private_cloud_relay" in patch:
+                if not isinstance(patch["allow_private_cloud_relay"], bool):
+                    raise ValueError("设置项 allow_private_cloud_relay 必须是布尔开关")
+                cand["allow_private_cloud_relay"] = patch["allow_private_cloud_relay"]
+            eff_allow_lan = bool(cand.get("allow_private_cloud_relay"))
+            forced_cloud_exact = False
+            forced_video_exact = False
 
             if "cloud_api_base" in patch:
                 if not isinstance(patch["cloud_api_base"], str):
                     raise ValueError("云端接口地址必须是字符串")
-                validated_base = _validate_cloud_base_url(patch["cloud_api_base"])
-                if validated_base != cand.get("cloud_api_base", "") and not has_fresh_key:
-                    cand["cloud_api_key"] = ""
+                raw_cb = patch["cloud_api_base"]
+                if raw_cb.strip().endswith("#") and raw_cb.strip() != "#":
+                    forced_cloud_exact = True
+                    cand["cloud_exact_url"] = True
+                validated_base = _validate_cloud_base_url(
+                    raw_cb,
+                    allow_private_lan=eff_allow_lan,
+                    allow_query=True,
+                )
+                prev_cb = str(cand.get("cloud_api_base", ""))
+                if validated_base != prev_cb and not _same_cloud_credential_scope(prev_cb, validated_base):
+                    if not has_fresh_key:
+                        cand["cloud_api_key"] = ""
+                    if "cloud_backup_base" not in patch:
+                        cand["cloud_backup_base"] = ""
                 cand["cloud_api_base"] = validated_base
+
+            if "cloud_backup_base" in patch:
+                if not isinstance(patch["cloud_backup_base"], str):
+                    raise ValueError("云端备用接口地址必须是字符串")
+                cand["cloud_backup_base"] = _validate_cloud_base_url(
+                    patch["cloud_backup_base"],
+                    allow_private_lan=eff_allow_lan,
+                    allow_query=True,
+                )
 
             if patch.get("clear_cloud_api_key") is True:
                 if has_fresh_key:
@@ -782,10 +1057,48 @@ class StudioStorage:
             if "video_api_base" in patch:
                 if not isinstance(patch["video_api_base"], str):
                     raise ValueError("视频接口地址必须是字符串")
-                validated_vbase = _validate_cloud_base_url(patch["video_api_base"])
-                if validated_vbase != cand.get("video_api_base", "") and not has_fresh_vkey:
-                    cand["video_api_key"] = ""
+                raw_vb = patch["video_api_base"]
+                if raw_vb.strip().endswith("#") and raw_vb.strip() != "#":
+                    forced_video_exact = True
+                    cand["video_exact_url"] = True
+                validated_vbase = _validate_cloud_base_url(
+                    raw_vb,
+                    allow_private_lan=eff_allow_lan,
+                    allow_query=True,
+                )
+                prev_vb = str(cand.get("video_api_base", ""))
+                if validated_vbase != prev_vb and not _same_cloud_credential_scope(prev_vb, validated_vbase):
+                    if not has_fresh_vkey:
+                        cand["video_api_key"] = ""
+                    if "video_backup_base" not in patch:
+                        cand["video_backup_base"] = ""
                 cand["video_api_base"] = validated_vbase
+
+            if "video_backup_base" in patch:
+                if not isinstance(patch["video_backup_base"], str):
+                    raise ValueError("视频备用接口地址必须是字符串")
+                cand["video_backup_base"] = _validate_cloud_base_url(
+                    patch["video_backup_base"],
+                    allow_private_lan=eff_allow_lan,
+                    allow_query=True,
+                )
+
+            # Turning OFF allow_private_cloud_relay must immediately validate all saved URLs
+            if "allow_private_cloud_relay" in patch and not eff_allow_lan:
+                for ukey, ulabel in (
+                    ("cloud_api_base", "云端生图主地址"),
+                    ("cloud_backup_base", "云端生图备用地址"),
+                    ("video_api_base", "云端视频主地址"),
+                    ("video_backup_base", "云端视频备用地址"),
+                ):
+                    existing_u = str(cand.get(ukey) or "").strip()
+                    if existing_u:
+                        try:
+                            _validate_cloud_base_url(existing_u, allow_private_lan=False, allow_query=True)
+                        except ValueError as exc:
+                            raise ValueError(
+                                f"当前「{ulabel}」仍指向局域网地址，请先修改或清空该地址后再关闭「允许连接局域网中转」开关。"
+                            ) from exc
 
             if patch.get("clear_video_api_key") is True:
                 if has_fresh_vkey:
@@ -849,7 +1162,9 @@ class StudioStorage:
             for k, v in patch.items():
                 if k not in allowed or k in (
                     "cloud_api_base",
+                    "cloud_backup_base",
                     "video_api_base",
+                    "video_backup_base",
                     "ffmpeg_path",
                     "local_qil_path",
                     "local_sdcpp_path",
@@ -857,20 +1172,60 @@ class StudioStorage:
                     "local_endpoint",
                     "clear_cloud_api_key",
                     "clear_video_api_key",
+                    "allow_private_cloud_relay",
                 ):
                     continue
                 if k == "cloud_api_key":
                     if not isinstance(v, str):
                         raise ValueError("API Key 必须是字符串")
-                    if "****" in v:
+                    from app.cloud_import import sanitize_api_key
+
+                    if v.strip().startswith("****"):
                         continue
-                    cand["cloud_api_key"] = v.strip()
+                    # Empty string preserves existing key unless clear_cloud_api_key=True was explicitly sent
+                    if not v.strip():
+                        continue
+                    cleaned_k = sanitize_api_key(v)["key"]
+                    if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in cleaned_k):
+                        raise ValueError("API Key 包含非法或非英文字符，请检查是否误粘了中文提示")
+                    cand["cloud_api_key"] = cleaned_k
                 elif k == "video_api_key":
                     if not isinstance(v, str):
                         raise ValueError("视频 API Key 必须是字符串")
-                    if "****" in v:
+                    from app.cloud_import import sanitize_api_key
+
+                    if v.strip().startswith("****"):
                         continue
-                    cand["video_api_key"] = v.strip()
+                    if not v.strip():
+                        continue
+                    cleaned_vk = sanitize_api_key(v)["key"]
+                    if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in cleaned_vk):
+                        raise ValueError("视频 API Key 包含非法或非英文字符，请检查是否误粘了中文提示")
+                    cand["video_api_key"] = cleaned_vk
+                elif k == "cloud_protocol":
+                    if not isinstance(v, str) or v.strip() not in VALID_CLOUD_PROTOCOLS:
+                        raise ValueError("无效的云端生图接口协议")
+                    cand["cloud_protocol"] = v.strip()
+                elif k == "cloud_auth_mode":
+                    if not isinstance(v, str) or v.strip() not in VALID_AUTH_MODES:
+                        raise ValueError("无效的云端鉴权方式")
+                    cand["cloud_auth_mode"] = v.strip()
+                elif k == "cloud_key_pool_mode":
+                    if not isinstance(v, str) or v.strip() not in VALID_KEY_POOL_MODES:
+                        raise ValueError("无效的多密钥处理模式")
+                    cand["cloud_key_pool_mode"] = v.strip()
+                elif k == "video_dialect":
+                    if not isinstance(v, str) or v.strip() not in VALID_VIDEO_DIALECTS:
+                        raise ValueError("无效的视频接口方言")
+                    cand["video_dialect"] = v.strip()
+                elif k == "video_auth_mode":
+                    if not isinstance(v, str) or v.strip() not in VALID_AUTH_MODES:
+                        raise ValueError("无效的视频鉴权方式")
+                    cand["video_auth_mode"] = v.strip()
+                elif k == "video_key_pool_mode":
+                    if not isinstance(v, str) or v.strip() not in VALID_KEY_POOL_MODES:
+                        raise ValueError("无效的视频多密钥处理模式")
+                    cand["video_key_pool_mode"] = v.strip()
                 elif k == "video_provider":
                     if not isinstance(v, str) or v.strip() not in valid_video_providers:
                         raise ValueError("无效的视频接口平台")
@@ -880,31 +1235,31 @@ class StudioStorage:
                         raise ValueError("视频模型名称不能为空且不超过 120 字")
                     cand["video_model"] = v.strip()
                 elif k == "layout":
-                    if v not in VALID_LAYOUTS:
+                    if not isinstance(v, str) or v not in VALID_LAYOUTS:
                         raise ValueError("无效的界面布局选项")
                     cand[k] = v
                 elif k == "color_scheme":
-                    if v not in VALID_COLOR_SCHEMES:
+                    if not isinstance(v, str) or v not in VALID_COLOR_SCHEMES:
                         raise ValueError("无效的外观主题选项")
                     cand[k] = v
                 elif k == "submit_key":
-                    if v not in VALID_SUBMIT_KEYS:
+                    if not isinstance(v, str) or v not in VALID_SUBMIT_KEYS:
                         raise ValueError("无效的发送快捷键选项")
                     cand[k] = v
                 elif k == "queue_mode":
-                    if v not in VALID_QUEUE_MODES:
+                    if not isinstance(v, str) or v not in VALID_QUEUE_MODES:
                         raise ValueError("无效的连续生成行为选项")
                     cand[k] = v
                 elif k == "channel":
-                    if v not in valid_channels:
+                    if not isinstance(v, str) or v not in valid_channels:
                         raise ValueError("无效的生图引擎通道")
                     cand[k] = v
                 elif k == "quality":
-                    if v not in valid_qualities:
+                    if not isinstance(v, str) or v not in valid_qualities:
                         raise ValueError("无效的生成质量档位")
                     cand[k] = v
                 elif k == "local_backend_mode":
-                    if v not in VALID_LOCAL_BACKEND_MODES:
+                    if not isinstance(v, str) or v not in VALID_LOCAL_BACKEND_MODES:
                         raise ValueError("无效的本地运行引擎选项")
                     cand[k] = v
                 elif k == "local_sdcpp_vram_gb":
@@ -919,7 +1274,12 @@ class StudioStorage:
                 elif k in BOOL_SETTING_KEYS:
                     if not isinstance(v, bool):
                         raise ValueError(f"设置项 {k} 必须是布尔开关")
-                    cand[k] = v
+                    if k == "cloud_exact_url" and forced_cloud_exact:
+                        cand[k] = True
+                    elif k == "video_exact_url" and forced_video_exact:
+                        cand[k] = True
+                    else:
+                        cand[k] = v
 
             self._atomic_write_json(self._settings_file, cand)
             self._settings = cand
@@ -927,7 +1287,58 @@ class StudioStorage:
                 register_secret(str(cand["cloud_api_key"]))
             if cand.get("video_api_key"):
                 register_secret(str(cand["video_api_key"]))
+            for ukey in ("cloud_api_base", "cloud_backup_base", "video_api_base", "video_backup_base"):
+                _register_url_query_secrets(str(cand.get(ukey) or ""))
             return self.get_public_settings()
+
+    # ---- Persisted Cloud Video Jobs (crash/restart resume) ----
+    def _load_cloud_video_jobs(self) -> list[dict[str, Any]]:
+        if self._cloud_video_jobs_file.is_file():
+            try:
+                saved = json.loads(self._cloud_video_jobs_file.read_text(encoding="utf-8"))
+                if isinstance(saved, list):
+                    return [x for x in saved if isinstance(x, dict)]
+            except (OSError, json.JSONDecodeError):
+                pass
+        return []
+
+    def list_cloud_video_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            return copy.deepcopy(self._cloud_video_jobs)
+
+    def save_cloud_video_job(self, record: dict[str, Any]) -> None:
+        if not isinstance(record, dict) or not record.get("job_id"):
+            return
+        with self._lock:
+            jid = str(record["job_id"])
+            next_list = [r for r in self._cloud_video_jobs if str(r.get("job_id")) != jid]
+            next_list.append(copy.deepcopy(record))
+            self._atomic_write_json(self._cloud_video_jobs_file, next_list)
+            self._cloud_video_jobs = next_list
+
+    def update_cloud_video_job(self, job_id: str, patch: dict[str, Any]) -> None:
+        with self._lock:
+            jid = str(job_id)
+            next_list = copy.deepcopy(self._cloud_video_jobs)
+            found = False
+            for r in next_list:
+                if str(r.get("job_id")) == jid:
+                    r.update(copy.deepcopy(patch))
+                    found = True
+                    break
+            if not found:
+                return
+            self._atomic_write_json(self._cloud_video_jobs_file, next_list)
+            self._cloud_video_jobs = next_list
+
+    def remove_cloud_video_job(self, job_id: str) -> None:
+        with self._lock:
+            jid = str(job_id)
+            next_list = [r for r in self._cloud_video_jobs if str(r.get("job_id")) != jid]
+            if len(next_list) == len(self._cloud_video_jobs):
+                return
+            self._atomic_write_json(self._cloud_video_jobs_file, next_list)
+            self._cloud_video_jobs = next_list
 
     # ---- Custom Characters ----
     def list_custom_characters(self) -> list[dict[str, Any]]:
@@ -1201,6 +1612,9 @@ class StudioStorage:
                 "actionPresetId", "outfitPresetId", "scene",
             ):
                 if k in meta:
+                    # Preserve multi-character session roster when generating video for a single work (VID-L4)
+                    if k == "charIds" and meta.get("kind") == "video" and len(sess.get("charIds") or []) > 1:
+                        continue
                     sess[k] = meta[k]
 
             if str(sess.get("title") or "").startswith("新创作"):

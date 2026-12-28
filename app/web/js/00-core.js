@@ -12,6 +12,7 @@
   let outfitCategories = [];
   let creationTypes = [];
   let aspectRatios = ["1:1", "3:4", "4:3", "2:3", "3:2", "9:16", "16:9", "21:9"];
+  let imageModelsCatalog = null;
   let videoModelsCatalog = null;
   let sessions = [];
   let environment = null;
@@ -238,6 +239,7 @@
     isSubmitting: false,
     jobStartedAt: 0,
     lastConflictContext: null,
+    lastErrorDiagnostic: null,
     pendingUploadReturnToStudio: false,
   };
 

@@ -71,6 +71,7 @@ class PresetBundle:
     channels: list[dict[str, Any]]
     defaults: dict[str, Any]
     video_models: dict[str, Any] = field(default_factory=dict)
+    image_models: dict[str, Any] = field(default_factory=dict)
 
     def get_variant(
         self,
@@ -204,6 +205,7 @@ class PresetBundle:
             "channels": self.channels,
             "defaults": self.defaults,
             "video_models": self.video_models,
+            "image_models": self.image_models,
         })
 
 
@@ -220,6 +222,29 @@ def load_presets(repo_root: Path) -> PresetBundle:
         json.loads((presets_dir / "video_models.json").read_text(encoding="utf-8")),
         "video_models.json",
     )
+    image_models_path = presets_dir / "image_models.json"
+    image_models_raw: dict[str, Any] = {}
+    if image_models_path.is_file():
+        image_models_raw = _require_dict(
+            json.loads(image_models_path.read_text(encoding="utf-8")),
+            "image_models.json",
+        )
+        if image_models_raw.get("schema_version") != "2.0":
+            raise ValueError("预设文件 image_models.json 的 schema_version 必须为 2.0")
+        protocols_list = _require_list(image_models_raw.get("protocols"), "image_models.json.protocols")
+        seen_proto_ids: set[str] = set()
+        for p_idx, proto_obj in enumerate(protocols_list):
+            if not isinstance(proto_obj, dict):
+                raise ValueError(f"image_models.json.protocols[{p_idx}] 必须是对象")
+            pid = str(proto_obj.get("id") or "").strip()
+            if not pid:
+                raise ValueError(f"image_models.json.protocols[{p_idx}] 缺少非空 id")
+            if pid in seen_proto_ids:
+                raise ValueError(f"image_models.json.protocols 存在重复 id：{pid}")
+            seen_proto_ids.add(pid)
+            for req_k in ("label", "default_api_base", "default_model", "default_auth_mode"):
+                if not str(proto_obj.get(req_k) or "").strip():
+                    raise ValueError(f"image_models.json 协议 {pid} 缺少必填字段 {req_k}")
 
     for fname, raw in (
         ("variants.json", variants_raw),
@@ -478,6 +503,7 @@ def load_presets(repo_root: Path) -> PresetBundle:
         channels=channels,
         defaults=defaults,
         video_models=copy.deepcopy(video_models_raw),
+        image_models=copy.deepcopy(image_models_raw),
     )
 
     for req_key in ("char_id", "style_id", "ratio", "quality"):

@@ -148,6 +148,7 @@
       }
 
       state.activeJob = job;
+      state.lastErrorDiagnostic = null;
       state.jobStartedAt = Date.now();
       state.deletedWorkIds.clear();
       acquireWakeLockIfEnabled();
@@ -173,6 +174,13 @@
       if (pausedPrevJobId && state.activeJob?.id === pausedPrevJobId) {
         startPollingJob(pausedPrevJobId);
       }
+      state.lastErrorDiagnostic = {
+        sessionId: submittedSessionId || state.activeSessionId || "",
+        category: err.category || "config",
+        message: err.message || "提交生成任务失败",
+        traceIds: err.traceIds || null,
+      };
+      syncStudioUI();
       showToast(err.message);
       return false;
     } finally {
@@ -310,6 +318,7 @@
         if ($("#work-detail-dialog").open) syncWorkDetailDialog();
 
         if (job.status === "completed") {
+          state.lastErrorDiagnostic = null;
           const chName = CHANNEL_LABELS[job.channel]?.short || "生图引擎";
           const jobRatio = job.ratio || state.ratio;
           const msg = job.rerollWorkId
@@ -334,6 +343,13 @@
         } else if (job.status === "cancelled") {
           showToast(job.stageText || "已取消生成任务");
         } else if (job.status === "failed") {
+          state.lastErrorDiagnostic = {
+            message: job.error || "生成失败，请检查引擎配置",
+            category: job.errorCategory || "relay",
+            traceIds: job.traceIds || {},
+            jobType: "image",
+          };
+          renderErrorDiagnosticCard();
           showToast(job.error || "生成失败，请检查引擎配置");
         }
 
@@ -833,6 +849,7 @@
     if ($("#work-detail-dialog").open) syncWorkDetailDialog();
 
     if (job.status === "completed") {
+      state.lastErrorDiagnostic = null;
       const warnNote = job.warnings?.length ? `（${job.warnings[0]}）` : "";
       const msg = `视频已生成完毕${warnNote}`;
       if ((!stayed || !shouldFocusRun) && job.sessionId) {
@@ -852,6 +869,13 @@
     } else if (job.status === "cancelled") {
       showToast("已取消云端视频任务");
     } else if (job.status === "failed") {
+      state.lastErrorDiagnostic = {
+        message: job.error || "视频生成失败，请检查视频接口配置",
+        category: job.errorCategory || "relay",
+        traceIds: job.traceIds || {},
+        jobType: "video",
+      };
+      renderErrorDiagnosticCard();
       showToast(job.error || "视频生成失败，请检查视频接口配置");
     }
   }
@@ -969,6 +993,7 @@
     if (btn) btn.disabled = true;
     try {
       const job = await apiJson("/api/video/generate", { method: "POST", body: JSON.stringify(payload) });
+      state.lastErrorDiagnostic = null;
       const resSess = await apiJson("/api/sessions");
       trackVideoJob(job, Date.now());
       mergeSessionsFromServer(resSess.sessions, job.sessionId, job.runId);

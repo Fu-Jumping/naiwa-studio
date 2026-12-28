@@ -17,8 +17,9 @@ import codecs
 import contextlib
 import io
 import ipaddress
+import json
 import logging
-import mimetypes
+import math
 import os
 import platform
 import random
@@ -37,8 +38,10 @@ from typing import Any, Callable
 import requests
 from PIL import Image, ImageOps
 
+from app import cloud_http, cloud_media, cloud_parsers
+from app.logging_setup import redact_text, register_secret
 from app.presets_loader import PresetBundle
-from app.prompt_compiler import CompiledTask
+from app.prompt_compiler import CompiledTask, compile_cloud_instruction
 from app.setup_manager import (
     _probe_comfyui,
     collect_sdcpp_model_search_dirs,
@@ -237,6 +240,31 @@ class GenerationResult:
     elapsed_sec: float
     channel_used: str
     reference_strategy: str
+    warnings: list[str] | None = None
+    trace_ids: dict[str, str] | None = None
+
+
+class CloudAPIError(RuntimeError):
+    """Structured cloud failure retaining category, trace IDs, retryability, and billing flag."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        category: str = "relay",
+        status_code: int = 0,
+        trace_ids: dict[str, str] | None = None,
+        retryable: bool = False,
+        billed_or_submitted: bool = False,
+        retry_after: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.category = category
+        self.status_code = int(status_code or 0)
+        self.trace_ids = dict(trace_ids or {})
+        self.retryable = bool(retryable)
+        self.billed_or_submitted = bool(billed_or_submitted)
+        self.retry_after = retry_after
 
 
 def _composite_white_rgb(im: Image.Image) -> Image.Image:
@@ -812,6 +840,7 @@ class LocalQwenBackend:
         progress_cb: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
         proc_register: ProcRegisterCallback | None = None,
+        preserve_full_ref: bool = False,
     ) -> GenerationResult:
         qil = self._require_qil()
         use_seed = seed if seed is not None else random.randint(100000, 999999999)
@@ -1311,6 +1340,7 @@ class LocalSDCppBackend:
         progress_cb: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
         proc_register: ProcRegisterCallback | None = None,
+        preserve_full_ref: bool = False,
     ) -> GenerationResult:
         sdcpp, models = self._require_sdcpp_and_models()
         vram_budget = self._resolve_vram_budget_gb()
@@ -1489,78 +1519,38 @@ def _is_loopback_host(url: str) -> bool:
 
 _NAT64_NET = ipaddress.IPv6Network("64:ff9b::/96")
 _IPV4_TRANSLATED_NET = ipaddress.IPv6Network("::ffff:0:0:0/96")
+_GPT_IMAGE_RE = re.compile(r"(^|/)gpt-image", re.IGNORECASE)
+_UNKNOWN_PARAM_RE = re.compile(
+    r"(?:unknown\s+parameter|unrecognized\s+(?:request\s+)?(?:argument|field|parameter)|extra\s+inputs\s+are\s+not\s+permitted)[^'\"`]*['\"`]([a-zA-Z0-9_]+)['\"`]",
+    re.IGNORECASE,
+)
+_OPTIONAL_STRIPPABLE_PARAMS = ("response_format", "quality", "n", "watermark", "style", "background", "output_format")
 
 
-def _resolve_safe_public_ips(url: str, allow_loopback: bool = False) -> list[str]:
-    """Resolve DNS once and return validated global IPs (or loopback IPs only when explicitly allowed)."""
-    try:
-        parsed = urllib.parse.urlparse(url)
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    except ValueError:
-        return []
-    if parsed.scheme not in ("https", "http") or not parsed.hostname:
-        return []
-    host = parsed.hostname
-    try:
-        infos = socket.getaddrinfo(host, port, type=socket.SOCK_STREAM)
-    except (OSError, ValueError):
-        return []
-    if not infos:
-        return []
-    validated: list[str] = []
-    for info in infos:
-        ip_str = info[4][0]
-        try:
-            ip_obj = ipaddress.ip_address(ip_str)
-        except ValueError:
-            return []
-        ip_obj = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
-        if isinstance(ip_obj, ipaddress.IPv6Address) and (
-            ip_obj in _NAT64_NET or ip_obj in _IPV4_TRANSLATED_NET
-        ):
-            return []
-        if ip_obj.is_loopback:
-            if not allow_loopback:
-                return []
-        elif (
-            ip_obj.is_multicast
-            or ip_obj.is_reserved
-            or ip_obj.is_unspecified
-            or ip_obj.is_link_local
-            or ip_obj.is_private
-            or not ip_obj.is_global
-        ):
-            return []
-        if ip_str not in validated:
-            validated.append(ip_str)
-    return validated
+def _resolve_safe_public_ips(
+    url: str,
+    allow_loopback: bool = False,
+    allow_private_lan: bool = False,
+) -> list[str]:
+    """Resolve DNS once and return validated IPs sorted IPv4-first (delegates to `cloud_http`)."""
+    return cloud_http.resolve_safe_public_ips(
+        url,
+        allow_loopback=allow_loopback,
+        allow_private_lan=allow_private_lan,
+        getaddrinfo_fn=socket.getaddrinfo,
+    )
 
 
 def _is_safe_public_url(url: str, allow_loopback: bool = False) -> bool:
     return bool(_resolve_safe_public_ips(url, allow_loopback=allow_loopback))
 
 
-class _PinnedIPAdapter(requests.adapters.HTTPAdapter):
+class _PinnedIPAdapter(cloud_http.PinnedIPAdapter):
     """HTTPAdapter that pins TLS SNI and certificate hostname verification to `orig_host`."""
-
-    def __init__(self, orig_host: str, is_https: bool, **kwargs: Any) -> None:
-        self._orig_host = orig_host
-        self._is_https = is_https
-        super().__init__(**kwargs)
-
-    def init_poolmanager(self, connections: int, maxsize: int, block: bool = False, **pool_kwargs: Any) -> None:
-        if self._is_https:
-            pool_kwargs["assert_hostname"] = self._orig_host
-            pool_kwargs["server_hostname"] = self._orig_host
-        super().init_poolmanager(connections, maxsize, block=block, **pool_kwargs)
 
 
 def _should_use_proxy(url: str) -> bool:
-    try:
-        proxies = requests.utils.get_environ_proxies(url)
-        return bool(requests.utils.select_proxy(url, proxies))
-    except Exception:
-        return False
+    return cloud_http.should_use_proxy(url)
 
 
 def _prepare_pinned_url_and_headers(
@@ -1568,16 +1558,16 @@ def _prepare_pinned_url_and_headers(
     pinned_ip: str,
     headers: dict[str, str] | None,
 ) -> tuple[str, str, bool, dict[str, str]]:
-    parsed = urllib.parse.urlsplit(url)
-    orig_host = parsed.hostname or ""
-    orig_netloc = parsed.netloc
-    is_https = parsed.scheme.lower() == "https"
-    ip_host = f"[{pinned_ip}]" if ":" in pinned_ip else pinned_ip
-    pinned_netloc = f"{ip_host}:{parsed.port}" if parsed.port is not None else ip_host
-    pinned_url = urllib.parse.urlunsplit((parsed.scheme, pinned_netloc, parsed.path, parsed.query, ""))
-    merged_headers = dict(headers) if headers else {}
-    merged_headers["Host"] = orig_netloc
-    return pinned_url, orig_host, is_https, merged_headers
+    return cloud_http.prepare_pinned_url_and_headers(url, pinned_ip, headers)
+
+
+def _coerce_timeout_pair(timeout: Any, default_connect: float = 12.0, default_read: float = 180.0) -> tuple[float, float]:
+    if isinstance(timeout, tuple) and len(timeout) == 2:
+        return (float(timeout[0]), float(timeout[1]))
+    if isinstance(timeout, (int, float)):
+        t = float(timeout)
+        return (min(default_connect, t), t)
+    return (default_connect, default_read)
 
 
 @contextlib.contextmanager
@@ -1587,22 +1577,21 @@ def _safe_http_stream(
     *,
     pinned_ip: str,
     headers: dict[str, str] | None = None,
+    cancel_event: threading.Event | None = None,
     **kwargs: Any,
 ):
-    """Send a single-hop request pinned to `pinned_ip` for direct connections (preserving proxies if configured)."""
-    kwargs["allow_redirects"] = False
-    if _should_use_proxy(url):
-        # User-configured HTTP/HTTPS proxy performs its own DNS resolution; keep proxy support intact.
-        with requests.request(method, url, headers=headers, stream=True, **kwargs) as resp:
-            yield resp
-        return
-    pinned_url, orig_host, is_https, merged_headers = _prepare_pinned_url_and_headers(url, pinned_ip, headers)
-    scheme_key = "https://" if is_https else "http://"
-    with requests.Session() as sess:
-        sess.trust_env = False
-        sess.mount(scheme_key, _PinnedIPAdapter(orig_host, is_https=is_https))
-        with sess.request(method, pinned_url, headers=merged_headers, stream=True, **kwargs) as resp:
-            yield resp
+    """Send a single-hop streaming request using pooled sessions, proxy-first routing & cancellation."""
+    if "timeout" in kwargs:
+        kwargs["timeout"] = _coerce_timeout_pair(kwargs["timeout"], default_connect=12.0, default_read=60.0)
+    with cloud_http.safe_http_stream(
+        method,
+        url,
+        pinned_ip=pinned_ip,
+        headers=headers,
+        cancel_event=cancel_event,
+        **kwargs,
+    ) as resp:
+        yield resp
 
 
 def _safe_http_request(
@@ -1611,95 +1600,1267 @@ def _safe_http_request(
     *,
     pinned_ip: str,
     headers: dict[str, str] | None = None,
+    cancel_event: threading.Event | None = None,
     **kwargs: Any,
 ) -> requests.Response:
-    """Send a buffered single-hop request pinned to `pinned_ip` for direct connections."""
+    """Send a buffered single-hop request with User-Agent, layered timeout, proxy-first & cancellable TTFB."""
+    cloud_http.inject_system_truststore()
     kwargs["allow_redirects"] = False
-    if _should_use_proxy(url):
-        return requests.request(method, url, headers=headers, **kwargs)
-    pinned_url, orig_host, is_https, merged_headers = _prepare_pinned_url_and_headers(url, pinned_ip, headers)
-    scheme_key = "https://" if is_https else "http://"
-    with requests.Session() as sess:
-        sess.trust_env = False
-        sess.mount(scheme_key, _PinnedIPAdapter(orig_host, is_https=is_https))
-        return sess.request(method, pinned_url, headers=merged_headers, **kwargs)
+    if "timeout" in kwargs:
+        kwargs["timeout"] = _coerce_timeout_pair(kwargs["timeout"], default_connect=12.0, default_read=180.0)
+    merged_headers = dict(headers) if headers else {}
+    merged_headers.setdefault("User-Agent", cloud_http.DEFAULT_USER_AGENT)
+    merged_headers = cloud_http.apply_tunnel_headers(url, merged_headers)
+    with cloud_http.CancellableRequestScope(cancel_event) as scope:
+        if _should_use_proxy(url):
+            proxies = cloud_http.resolve_proxy_config(url)
+            if cancel_event is not None:
+                resp = cloud_http.execute_cancellable_request(
+                    method,
+                    url,
+                    headers=merged_headers,
+                    proxies=proxies,
+                    cancel_event=cancel_event,
+                    trust_env=False,
+                    **kwargs,
+                )
+                scope.attach_response(resp)
+                return resp
+            sess = cloud_http._get_thread_session(key="proxy", trust_env=False)
+            try:
+                resp = sess.request(method, url, headers=merged_headers, proxies=proxies, **kwargs)
+                scope.attach_response(resp)
+                return resp
+            except cloud_http._RETRYABLE_NET_ERRORS:
+                cloud_http.reset_thread_session("proxy")
+                raise
+        pinned_url, orig_host, is_https, pinned_hdrs = _prepare_pinned_url_and_headers(url, pinned_ip, merged_headers)
+        if cancel_event is not None:
+            resp = cloud_http.execute_cancellable_request(
+                method,
+                pinned_url,
+                headers=pinned_hdrs,
+                orig_host=orig_host,
+                is_https=is_https,
+                cancel_event=cancel_event,
+                trust_env=False,
+                **kwargs,
+            )
+            scope.attach_response(resp)
+            return resp
+        sess_key = f"direct:{'https' if is_https else 'http'}:{orig_host}:{pinned_ip}"
+        sess = cloud_http._get_thread_session(key=sess_key, orig_host=orig_host, is_https=is_https, trust_env=False)
+        try:
+            resp = sess.request(method, pinned_url, headers=pinned_hdrs, **kwargs)
+            scope.attach_response(resp)
+            return resp
+        except cloud_http._RETRYABLE_NET_ERRORS:
+            cloud_http.reset_thread_session(sess_key)
+            raise
 
 
 def _decode_safe_image_bytes(raw_bytes: bytes, output_path: Path) -> tuple[int, int]:
-    if not raw_bytes or len(raw_bytes) > MAX_CLOUD_IMAGE_BYTES:
-        raise RuntimeError("云端返回的图片体积异常或超过 30 MB 上限。")
+    return cloud_media.decode_and_save_image_atomic(
+        raw_bytes,
+        output_path,
+        max_bytes=MAX_CLOUD_IMAGE_BYTES,
+        max_pixels=MAX_CLOUD_PIXELS,
+        max_axis=MAX_CLOUD_AXIS,
+    )
+
+
+def _mime_from_bytes(path: Path) -> str:
     try:
-        with Image.open(io.BytesIO(raw_bytes), formats=("PNG", "JPEG", "WEBP")) as probe:
-            if probe.format not in {"PNG", "JPEG", "WEBP"}:
-                raise RuntimeError("云端返回的图片格式不受支持。")
-            if max(probe.size) > MAX_CLOUD_AXIS or probe.width * probe.height > MAX_CLOUD_PIXELS:
-                raise RuntimeError("云端返回的图片分辨率超过安全上限。")
-            probe.verify()
-        with Image.open(io.BytesIO(raw_bytes), formats=("PNG", "JPEG", "WEBP")) as im:
-            clean = _composite_white_rgb(im)
-            output_path.parent.mkdir(parents=True, exist_ok=True)
-            clean.save(output_path, "PNG")
-            return clean.size
-    except RuntimeError:
+        with open(path, "rb") as fh:
+            head = fh.read(64)
+    except OSError:
+        head = b""
+    magic = cloud_parsers.sniff_magic_bytes(head)
+    if magic == "jpeg":
+        return "image/jpeg"
+    if magic == "webp":
+        return "image/webp"
+    if magic == "gif":
+        return "image/gif"
+    return "image/png"
+
+
+def _prepare_cloud_reference_inputs(
+    task: CompiledTask,
+    tmp_dir: Path,
+    *,
+    drop_blank_canvas: bool,
+    preserve_full_ref: bool = False,
+    is_json_base64: bool = False,
+) -> tuple[list[Path], list[Path], bool]:
+    """Scale/compress cloud reference images under gateway budget and optionally strip blank canvas.
+
+    Returns `(image_paths, temp_files_to_cleanup, did_drop_blank_canvas)`.
+    """
+    tmp_files: list[Path] = []
+    did_drop_blank = False
+    raw_refs = list(task.reference_images)
+
+    if task.reference_strategy == "direct_style_embed":
+        raw_inputs = raw_refs
+    elif drop_blank_canvas:
+        did_drop_blank = True
+        raw_inputs = raw_refs
+    else:
+        tmp_canvas = _create_blank_canvas(tmp_dir, task.canvas_size, task.canvas_color)
+        tmp_files.append(tmp_canvas)
+        raw_inputs = [tmp_canvas, *raw_refs]
+
+    if not raw_inputs:
+        return [], tmp_files, did_drop_blank
+
+    n_imgs = len(raw_inputs)
+    max_edge = 1024 if n_imgs >= 4 else 1280
+    is_landscape_or_group = (task.canvas_size[0] >= task.canvas_size[1]) or (len(task.target_char_ids) >= 2)
+    char_count = len(task.target_char_ids)
+    char_start = 0 if (did_drop_blank or task.reference_strategy == "direct_style_embed") else 1
+    style_idx = char_start + char_count if n_imgs > char_start + char_count else -1
+
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+    processed: list[Path] = []
+    try:
+        for idx, img_p in enumerate(raw_inputs):
+            if not img_p.is_file():
+                raise FileNotFoundError(f"缺少角色或风格参考图文件：{img_p.name}")
+            if not did_drop_blank and task.reference_strategy != "direct_style_embed" and idx == 0:
+                processed.append(img_p)
+                continue
+
+            chosen_src = img_p
+            if not preserve_full_ref and idx == style_idx and task.style_ref_is_board:
+                sw = _prepare_style_texture_swatch(tmp_dir, img_p, task.canvas_size, max_edge)
+                tmp_files.append(sw)
+                chosen_src = sw
+            elif (
+                not preserve_full_ref
+                and char_start <= idx < char_start + char_count
+                and (
+                    is_landscape_or_group
+                    or task.target_char_ids[idx - char_start] in PORTRAIT_FRONT_REF_CHAR_IDS
+                )
+            ):
+                char_id = task.target_char_ids[idx - char_start]
+                cropped = _prepare_single_pose_char_ref(
+                    tmp_dir,
+                    img_p,
+                    max_edge,
+                    prefer_front=(char_id in FRONT_REF_PREFERRED_CHAR_IDS),
+                )
+                if cropped is not None:
+                    tmp_files.append(cropped)
+                    chosen_src = cropped
+
+            with Image.open(chosen_src) as raw_im:
+                im = _composite_white_rgb(raw_im)
+                if max(im.size) > max_edge:
+                    im.thumbnail((max_edge, max_edge), Image.Resampling.LANCZOS)
+                out_p = tmp_dir / f"cref_{idx}_{uuid.uuid4().hex[:8]}.jpg"
+                im.save(out_p, "JPEG", quality=90, optimize=True)
+                tmp_files.append(out_p)
+                processed.append(out_p)
+
+        # Enforce tighter budget for JSON Base64 (~1.33x expansion) vs multipart uploads
+        budget_bytes = 5_500_000 if is_json_base64 else 7_500_000
+        total_size = sum(p.stat().st_size for p in processed if p.is_file())
+        if total_size > budget_bytes:
+            for qual, edge_cap in ((80, 960), (70, 800), (62, 640)):
+                shrunk: list[Path] = []
+                for idx, p in enumerate(processed):
+                    with Image.open(p) as im:
+                        rgb = _composite_white_rgb(im)
+                        if max(rgb.size) > edge_cap:
+                            rgb.thumbnail((edge_cap, edge_cap), Image.Resampling.LANCZOS)
+                        sp = tmp_dir / f"cref_s_{idx}_{uuid.uuid4().hex[:8]}.jpg"
+                        rgb.save(sp, "JPEG", quality=qual, optimize=True)
+                        tmp_files.append(sp)
+                        shrunk.append(sp)
+                processed = shrunk
+                total_size = sum(p.stat().st_size for p in processed if p.is_file())
+                if total_size <= budget_bytes:
+                    break
+    except Exception:
+        for tp in tmp_files:
+            try:
+                tp.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise
-    except Exception as exc:
-        raise RuntimeError(f"云端返回的图片数据损坏无法解码：{exc}") from exc
+
+    return processed, tmp_files, did_drop_blank
+
+
+def _ratio_from_size(w: int, h: int) -> str:
+    if w <= 0 or h <= 0:
+        return "1:1"
+    aspect = w / float(h)
+    cands = (
+        ("1:1", 1.0),
+        ("3:4", 3 / 4),
+        ("4:3", 4 / 3),
+        ("2:3", 2 / 3),
+        ("3:2", 3 / 2),
+        ("9:16", 9 / 16),
+        ("16:9", 16 / 9),
+        ("21:9", 21 / 9),
+    )
+    return min(cands, key=lambda item: abs(math.log(aspect / item[1])))[0]
+
+
+def _extract_response_bytes(resp: Any) -> bytes:
+    raw = getattr(resp, "content", None)
+    if isinstance(raw, (bytes, bytearray)):
+        # Decode brotli/zstd when server ignored Accept-Encoding
+        try:
+            enc = (getattr(resp, "headers", {}) or {}).get("Content-Encoding", "").strip().lower()
+            if enc in ("br", "zstd"):
+                return cloud_http.decode_response_content(resp)
+        except Exception:
+            pass
+        return bytes(raw)
+    text_val = getattr(resp, "text", "")
+    return str(text_val or "").encode("utf-8", errors="replace")
+
+
+def _parse_unknown_param_name(text: str) -> str | None:
+    m = _UNKNOWN_PARAM_RE.search(text or "")
+    if m:
+        return m.group(1)
+    low = (text or "").lower()
+    if "unknown parameter" in low or "unrecognized" in low or "extra inputs" in low or "not supported" in low:
+        for opt in _OPTIONAL_STRIPPABLE_PARAMS:
+            if opt in low:
+                return opt
+    return None
 
 
 class CloudRefBackend:
-    """OpenAI-compatible multi-reference image edit backend (`/images/edits`)."""
+    """Multi-protocol cloud image generation & editing backend with auto-discovery and fault tolerance."""
 
-    def __init__(self, settings: dict[str, Any], tmp_dir: Path | None = None) -> None:
-        self.api_base = (settings.get("cloud_api_base") or "").strip().rstrip("/")
-        self.api_key = (settings.get("cloud_api_key") or "").strip()
-        self.model = (settings.get("cloud_model") or "gpt-image-1").strip()
+    def __init__(self, settings: dict[str, Any], tmp_dir: Path | None = None, data_dir: Path | None = None) -> None:
+        self.settings = dict(settings or {})
+        self.api_base, self.exact_url = cloud_http.normalize_cloud_url(
+            str(settings.get("cloud_api_base") or ""),
+            exact_url=bool(settings.get("cloud_exact_url")),
+        )
+        self.backup_base, self.backup_exact_url = cloud_http.normalize_cloud_url(
+            str(settings.get("cloud_backup_base") or "")
+        )
+        self.api_key = str(settings.get("cloud_api_key") or "").strip()
+        self.model = str(settings.get("cloud_model") or "gpt-image-1").strip()
+        self.protocol = str(settings.get("cloud_protocol") or "auto").strip().lower()
+        self.auth_mode = str(settings.get("cloud_auth_mode") or "auto").strip().lower()
+        self.key_pool_mode = str(settings.get("cloud_key_pool_mode") or "client_rotate").strip().lower()
+        self.allow_private_lan = bool(settings.get("allow_private_cloud_relay"))
         self.tmp_dir = tmp_dir
+        self.data_dir = data_dir
+        if self.api_key:
+            register_secret(self.api_key)
 
     def _safe_error(self, msg: str) -> str:
-        if self.api_key and self.api_key in msg:
-            msg = msg.replace(self.api_key, "***")
-        return msg
+        return redact_text(msg, extra_secrets=(self.api_key,))
 
-    def _build_edits_url(self) -> str:
-        parts = urllib.parse.urlsplit(self.api_base)
-        path = parts.path.rstrip("/")
-        if not path.endswith("/images/edits"):
-            path = f"{path}/images/edits"
-        return urllib.parse.urlunsplit((parts.scheme, parts.netloc, path, parts.query, ""))
+    def _build_edits_url(self, base: str | None = None) -> str:
+        target = base if base is not None else self.api_base
+        return cloud_http.build_endpoint_url(target, "/v1/images/edits", exact_url=self.exact_url)
 
-    def _download_cloud_image(self, img_url: str, allow_loopback: bool, cancel_event: threading.Event | None) -> bytes:
-        cur_url = img_url
-        cur_allow_loopback = bool(allow_loopback)
-        prev_scheme = urllib.parse.urlparse(cur_url).scheme.lower()
-        for _ in range(3):
+    def _resolve_protocol(self, base: str | None = None) -> str:
+        return cloud_http.resolve_cloud_image_protocol(
+            base or self.api_base,
+            self.model,
+            self.protocol,
+        )
+
+    def _effective_auth_mode(self, protocol: str) -> str:
+        if self.auth_mode and self.auth_mode != "auto":
+            return self.auth_mode
+        if protocol in ("pollinations", "comfyui") and not self.api_key:
+            return "none"
+        if protocol in ("pollinations", "comfyui") and self.api_key:
+            return "bearer"
+        return cloud_http.resolve_default_auth_mode(protocol, self.api_base, "auto")
+
+    def _map_size(self, task: CompiledTask, protocol: str, base: str | None = None) -> str:
+        w, h = task.canvas_size
+        base_low = (base if base is not None else self.api_base).lower()
+        model_low = self.model.lower()
+        is_gpt_image = bool(_GPT_IMAGE_RE.search(self.model))
+        if is_gpt_image:
+            return "1024x1024" if w == h else ("1024x1536" if h > w else "1536x1024")
+        if protocol == "dashscope_image":
+            return f"{max(512, min(1440, w))}*{max(512, min(1440, h))}"
+        if "dall-e-2" in model_low:
+            return "1024x1024"
+        if "dall-e-3" in model_low:
+            return "1024x1024" if w == h else ("1024x1792" if h > w else "1792x1024")
+        if "siliconflow" in base_low:
+            ratio = w / max(1, h)
+            if abs(ratio - 1.0) < 0.12:
+                return "1024x1024"
+            if ratio < 0.65:
+                return "720x1280"
+            if ratio < 0.9:
+                return "768x1024"
+            if ratio > 1.55:
+                return "1280x720"
+            return "1024x768"
+        if "seedream" in model_low or "ark." in base_low:
+            if "3-0" in model_low or "3.0" in model_low:
+                return "1024x1024" if w == h else ("864x1152" if h > w else "1152x864")
+            if w == h:
+                return "2048x2048"
+            return "1664x2496" if h > w else "2496x1664"
+        if "qwen-image" not in model_low and (w, h) == (896, 1184):
+            return "1024x1536"
+        return f"{w}x{h}"
+
+    def _download_cloud_image(
+        self,
+        img_url: str,
+        allow_loopback: bool,
+        cancel_event: threading.Event | None,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        keep_auth_hosts: tuple[str, ...] = (),
+    ) -> bytes:
+        import tempfile as _tempfile
+
+        dst_dir = self.tmp_dir or Path(_tempfile.gettempdir())
+        tmp_dl = dst_dir / f"cdl_{uuid.uuid4().hex[:10]}.bin"
+        try:
+            info = cloud_media.download_media_safely(
+                img_url,
+                tmp_dl,
+                media_kind="image",
+                api_base=self.api_base,
+                allow_loopback=allow_loopback,
+                allow_private_lan=self.allow_private_lan,
+                headers=extra_headers,
+                keep_auth_hosts=keep_auth_hosts,
+                max_bytes=MAX_CLOUD_IMAGE_BYTES,
+                cancel_event=cancel_event,
+                stream_opener=_safe_http_stream,
+                ip_resolver=_resolve_safe_public_ips,
+                loopback_checker=_is_loopback_host,
+                strict_magic=False,
+            )
+            return Path(info["path"]).read_bytes()
+        except RuntimeError as exc:
+            msg = str(exc)
+            # Keep phrasing compatible with existing tests expecting "降级重定向" / "重定向次数过多"
+            if "降级跳转" in msg:
+                msg = msg.replace("降级跳转", "降级重定向")
+            if "跳转次数过多" in msg:
+                msg = msg.replace("跳转次数过多", "重定向次数过多")
+            raise RuntimeError(msg) from exc
+        finally:
+            tmp_dl.unlink(missing_ok=True)
+
+    def _check_and_unwrap_response(
+        self,
+        resp: Any,
+        *,
+        protocol: str,
+        dialect: str = "",
+    ) -> tuple[bytes, str, Any, dict[str, str]]:
+        code = int(getattr(resp, "status_code", 0) or 0)
+        hdrs = dict(getattr(resp, "headers", {}) or {})
+        raw_bytes = _extract_response_bytes(resp)
+        ctype = str(hdrs.get("Content-Type") or hdrs.get("content-type") or "").strip()
+        text = raw_bytes.decode("utf-8", errors="replace")
+
+        if 300 <= code < 400:
+            raise CloudAPIError(
+                f"云端生图接口拒绝重定向响应（HTTP {code}），请填写最终直连地址。",
+                category="config",
+                status_code=code,
+            )
+
+        payload: Any = None
+        magic = cloud_parsers.sniff_magic_bytes(raw_bytes)
+        if magic == "json" or "json" in ctype.lower():
+            try:
+                payload = cloud_parsers.unwrap_nested_json(json.loads(text), max_depth=3)
+            except ValueError:
+                payload = None
+
+        traces = cloud_http.extract_trace_ids(hdrs, payload)
+        # Skip HTML error check when direct binary image/zip returned
+        if magic not in ("png", "jpeg", "webp", "gif", "avif", "bmp", "zip"):
+            err = cloud_http.detect_embedded_error(code, hdrs, text, payload, dialect=dialect or protocol)
+            retry_after_val = cloud_http.parse_retry_after(hdrs.get("Retry-After") or hdrs.get("retry-after")) if code == 429 else None
+            if err:
+                raise CloudAPIError(
+                    self._safe_error(f"云端接口返回 HTTP {code}：{err['message']}"),
+                    category=str(err.get("category") or "relay"),
+                    status_code=code,
+                    trace_ids=traces,
+                    retryable=bool(err.get("retryable")),
+                    retry_after=retry_after_val,
+                )
+            if code >= 400:
+                raise CloudAPIError(
+                    self._safe_error(f"云端接口返回 HTTP {code}：{text[:240]}"),
+                    category="relay",
+                    status_code=code,
+                    trace_ids=traces,
+                    retry_after=retry_after_val,
+                )
+        elif code >= 400:
+            retry_after_val = cloud_http.parse_retry_after(hdrs.get("Retry-After") or hdrs.get("retry-after")) if code == 429 else None
+            raise CloudAPIError(
+                self._safe_error(f"云端接口返回 HTTP {code}。"),
+                category="relay",
+                status_code=code,
+                trace_ids=traces,
+                retry_after=retry_after_val,
+            )
+        return raw_bytes, ctype, payload, traces
+
+    @staticmethod
+    def _is_literal_blocked_ip(url: str, *, allow_loopback: bool) -> bool:
+        host = (urllib.parse.urlsplit(url).hostname or "").strip().strip("[]")
+        if not host:
+            return True
+        try:
+            ip_obj = ipaddress.ip_address(host)
+        except ValueError:
+            return False
+        return not cloud_http._is_ip_allowed(ip_obj, allow_loopback=allow_loopback, allow_private_lan=False)
+
+    def _safe_send(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str],
+        allow_loopback: bool,
+        cancel_event: threading.Event | None,
+        timeout: tuple[float, float] | float = (12.0, 180.0),
+        **kwargs: Any,
+    ) -> Any:
+        _use_proxy, safe_cands, block_reason = cloud_http.resolve_request_targets(
+            url,
+            allow_loopback=allow_loopback,
+            allow_private_lan=self.allow_private_lan,
+            ip_resolver=_resolve_safe_public_ips,
+        )
+        if not safe_cands:
+            raise CloudAPIError(
+                block_reason or "云端接口地址未通过安全校验（已拦截非法或内网地址）。",
+                category="config",
+            )
+        return _safe_http_request(
+            method,
+            url,
+            pinned_ip=safe_cands[0],
+            headers=headers,
+            cancel_event=cancel_event,
+            timeout=timeout,
+            **kwargs,
+        )
+
+    @staticmethod
+    def _is_private_lan_literal(url: str) -> bool:
+        host = (urllib.parse.urlsplit(url).hostname or "").strip().strip("[]")
+        try:
+            return cloud_http.is_private_lan_ip(ipaddress.ip_address(host))
+        except ValueError:
+            return False
+
+    def _poll_async_image(
+        self,
+        poll_url: str,
+        headers: dict[str, str],
+        *,
+        allow_loopback: bool,
+        cancel_event: threading.Event | None,
+        protocol: str,
+        progress_cb: ProgressCallback | None,
+        deadline_sec: float = 240.0,
+    ) -> dict[str, Any]:
+        deadline = time.time() + deadline_sec
+        interval = 1.5
+        while time.time() < deadline:
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("已取消云端生图任务")
-            cur_scheme = urllib.parse.urlparse(cur_url).scheme.lower()
-            if prev_scheme == "https" and cur_scheme == "http":
-                raise RuntimeError("云端图片下载地址发生 HTTPS 到 HTTP 降级重定向，已拦截。")
-            cur_allow_loopback = cur_allow_loopback and _is_loopback_host(cur_url)
-            safe_ips = _resolve_safe_public_ips(cur_url, allow_loopback=cur_allow_loopback)
-            if not safe_ips:
-                raise RuntimeError("云端返回的图片地址未通过安全校验（已拦截非法或内网地址）。")
-            prev_scheme = cur_scheme
-            with _safe_http_stream("GET", cur_url, pinned_ip=safe_ips[0], timeout=60) as resp:
-                if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
-                    cur_url = urllib.parse.urljoin(cur_url, resp.headers["Location"])
-                    continue
-                resp.raise_for_status()
-                chunks: list[bytes] = []
-                total = 0
-                for chunk in resp.iter_content(chunk_size=65536):
-                    if cancel_event and cancel_event.is_set():
-                        raise InterruptedError("已取消云端生图任务")
-                    if not chunk:
-                        continue
-                    total += len(chunk)
-                    if total > MAX_CLOUD_IMAGE_BYTES:
-                        raise RuntimeError("云端返回图片超过 30 MB 大小上限。")
-                    chunks.append(chunk)
-                return b"".join(chunks)
-        raise RuntimeError("云端图片下载地址重定向次数过多。")
+            resp = cloud_http.request_with_policy(
+                "GET",
+                poll_url,
+                headers=headers,
+                timeout=(10.0, 30.0),
+                allow_loopback=allow_loopback,
+                allow_private_lan=self.allow_private_lan,
+                allow_404_grace_sec=12.0,
+                cancel_event=cancel_event,
+                deadline=deadline,
+            ).response
+            raw_b, ctype, payload, traces = self._check_and_unwrap_response(resp, protocol=protocol)
+            if not isinstance(payload, dict):
+                raise CloudAPIError("异步生图轮询未返回有效 JSON。", category="relay", trace_ids=traces)
+
+            raw_status = (
+                payload.get("status")
+                or (payload.get("output") or {}).get("task_status")
+                or payload.get("state")
+            )
+            norm = cloud_parsers.normalize_status_text(raw_status, payload=payload)
+            if norm == "succeeded":
+                return {"bytes": raw_b, "ctype": ctype, "payload": payload, "headers": dict(resp.headers), "traces": traces}
+            if norm in ("failed", "moderated", "cancelled"):
+                msg = str(
+                    (payload.get("output") or {}).get("message")
+                    or payload.get("error")
+                    or payload.get("message")
+                    or f"异步生图任务失败（{raw_status}）"
+                )
+                raise CloudAPIError(
+                    self._safe_error(msg),
+                    category="safety" if norm == "moderated" else "relay",
+                    trace_ids=traces,
+                )
+            if progress_cb:
+                progress_cb(60, 100, f"云端异步绘图排队/生成中（{raw_status or '处理中'}）…")
+            if cancel_event is not None:
+                if cancel_event.wait(timeout=interval):
+                    raise InterruptedError("已取消云端生图任务")
+            else:
+                time.sleep(interval)
+            interval = min(4.0, interval * 1.25)
+        raise CloudAPIError("云端异步生图等待超时，请稍后到平台查看记录。", category="timeout")
+
+    def _run_openai_edits(
+        self,
+        base: str,
+        api_key: str,
+        task: CompiledTask,
+        instruction: str,
+        size_str: str,
+        quality: str,
+        img_paths: list[Path],
+        *,
+        allow_loopback: bool,
+        cancel_event: threading.Event | None,
+    ) -> tuple[bytes, str, Any, dict[str, str], dict[str, str]]:
+        url = self._build_edits_url(base)
+        eff_auth = self._effective_auth_mode("openai_edits")
+        headers, qparams = cloud_http.build_auth_headers_and_params(
+            api_key, auth_mode=eff_auth, model=self.model
+        )
+        is_gpt_image = bool(_GPT_IMAGE_RE.search(self.model))
+        data: dict[str, str] = {"prompt": instruction, "size": size_str, "n": "1"}
+        if eff_auth != "pruna_model":
+            data["model"] = self.model
+        if is_gpt_image:
+            data["quality"] = "medium" if quality == "turbo" else "high"
+
+        def _send_multipart(field_name: str, cur_data: dict[str, str]) -> Any:
+            opened: list[Any] = []
+            try:
+                files = []
+                for p in img_paths:
+                    fh = open(p, "rb")
+                    opened.append(fh)
+                    files.append((field_name, (p.name, fh, _mime_from_bytes(p))))
+                return self._safe_send(
+                    "POST",
+                    url,
+                    headers=headers,
+                    params=qparams or None,
+                    allow_loopback=allow_loopback,
+                    cancel_event=cancel_event,
+                    data=cur_data,
+                    files=files,
+                    timeout=(12.0, 180.0),
+                )
+            finally:
+                for fh in opened:
+                    try:
+                        fh.close()
+                    except OSError:
+                        pass
+
+        def _send_json_edits(cur_data: dict[str, str]) -> Any:
+            data_urls = [
+                f"data:{_mime_from_bytes(p)};base64,{base64.b64encode(p.read_bytes()).decode('ascii')}"
+                for p in img_paths
+            ]
+            body: dict[str, Any] = dict(cur_data)
+            if "n" in body:
+                try:
+                    body["n"] = int(body["n"])
+                except (TypeError, ValueError):
+                    body["n"] = 1
+            body["images"] = data_urls
+            return self._safe_send(
+                "POST",
+                url,
+                headers={**headers, "Content-Type": "application/json"},
+                params=qparams or None,
+                allow_loopback=allow_loopback,
+                cancel_event=cancel_event,
+                json=body,
+                timeout=(12.0, 180.0),
+            )
+
+        field_mode = "image[]" if len(img_paths) > 1 else "image"
+        resp = _send_multipart(field_mode, data)
+        if cancel_event and cancel_event.is_set():
+            raise InterruptedError("已取消云端生图任务")
+
+        # Safe fallback on 400/415/422 validation errors (not billed):
+        # up to 4 rounds stripping unknown optional params, switching `image[]`->`image`, or JSON `images`
+        for _ in range(4):
+            if resp.status_code not in (400, 415, 422):
+                break
+            err_text = getattr(resp, "text", "") or ""
+            bad_param = _parse_unknown_param_name(err_text)
+            if bad_param and bad_param in data:
+                data.pop(bad_param, None)
+                resp = _send_multipart(field_mode, data)
+                continue
+            low_e = err_text.lower()
+            if field_mode == "image[]" and any(k in low_e for k in ("image", "field", "unexpected", "missing", "unprocessable")):
+                field_mode = "image"
+                resp = _send_multipart(field_mode, data)
+                continue
+            if resp.status_code == 415 or any(k in low_e for k in ("multipart", "json", "content-type", "boundary")):
+                resp = _send_json_edits(data)
+                break
+            break
+
+        raw_b, ctype, payload, traces = self._check_and_unwrap_response(resp, protocol="openai_edits")
+        return raw_b, ctype, payload, dict(getattr(resp, "headers", {}) or {}), traces
+
+    def _run_openai_generations(
+        self,
+        base: str,
+        api_key: str,
+        task: CompiledTask,
+        instruction: str,
+        size_str: str,
+        quality: str,
+        img_paths: list[Path],
+        *,
+        allow_loopback: bool,
+        cancel_event: threading.Event | None,
+    ) -> tuple[bytes, str, Any, dict[str, str], dict[str, str]]:
+        url = cloud_http.build_endpoint_url(base, "/v1/images/generations", exact_url=self.exact_url)
+        eff_auth = self._effective_auth_mode("openai_generations")
+        headers, qparams = cloud_http.build_auth_headers_and_params(
+            api_key, auth_mode=eff_auth, model=self.model
+        )
+        low_b = base.lower()
+        body: dict[str, Any] = {"prompt": instruction, "n": 1}
+        if eff_auth != "pruna_model":
+            body["model"] = self.model
+        if "siliconflow" in low_b:
+            body["image_size"] = size_str
+        else:
+            body["size"] = size_str
+        if _GPT_IMAGE_RE.search(self.model):
+            body["quality"] = "medium" if quality == "turbo" else "high"
+        if ("ark." in low_b or "volces.com" in low_b or "bytepluses.com" in low_b) and img_paths:
+            body["image"] = [
+                f"data:{_mime_from_bytes(p)};base64,{base64.b64encode(p.read_bytes()).decode('ascii')}"
+                for p in img_paths[:4]
+            ]
+        resp = self._safe_send(
+            "POST",
+            url,
+            headers={**headers, "Content-Type": "application/json"},
+            params=qparams or None,
+            allow_loopback=allow_loopback,
+            cancel_event=cancel_event,
+            json=body,
+            timeout=(12.0, 180.0),
+        )
+        for _ in range(3):
+            if resp.status_code not in (400, 422):
+                break
+            bad_param = _parse_unknown_param_name(getattr(resp, "text", "") or "")
+            if bad_param and bad_param in body:
+                body.pop(bad_param, None)
+                resp = self._safe_send(
+                    "POST",
+                    url,
+                    headers={**headers, "Content-Type": "application/json"},
+                    params=qparams or None,
+                    allow_loopback=allow_loopback,
+                    cancel_event=cancel_event,
+                    json=body,
+                    timeout=(12.0, 180.0),
+                )
+            else:
+                break
+        raw_b, ctype, payload, traces = self._check_and_unwrap_response(resp, protocol="openai_generations")
+        return raw_b, ctype, payload, dict(getattr(resp, "headers", {}) or {}), traces
+
+    def _run_openai_chat(
+        self,
+        base: str,
+        api_key: str,
+        task: CompiledTask,
+        instruction: str,
+        img_paths: list[Path],
+        *,
+        allow_loopback: bool,
+        cancel_event: threading.Event | None,
+    ) -> tuple[bytes, str, Any, dict[str, str], dict[str, str]]:
+        url = cloud_http.build_endpoint_url(base, "/v1/chat/completions", exact_url=self.exact_url)
+        eff_auth = self._effective_auth_mode("openai_chat")
+        headers, qparams = cloud_http.build_auth_headers_and_params(
+            api_key, auth_mode=eff_auth, model=self.model
+        )
+        content_parts: list[dict[str, Any]] = [{"type": "text", "text": instruction}]
+        for p in img_paths:
+            b64 = base64.b64encode(p.read_bytes()).decode("ascii")
+            content_parts.append({"type": "image_url", "image_url": {"url": f"data:{_mime_from_bytes(p)};base64,{b64}"}})
+        body: dict[str, Any] = {
+            "messages": [{"role": "user", "content": content_parts}],
+        }
+        if eff_auth != "pruna_model":
+            body["model"] = self.model
+        if "openrouter.ai" in base.lower():
+            body["modalities"] = ["image", "text"]
+            w, h = task.canvas_size
+            body["image_config"] = {"aspect_ratio": _ratio_from_size(w, h)}
+        resp = self._safe_send(
+            "POST",
+            url,
+            headers={**headers, "Content-Type": "application/json"},
+            params=qparams or None,
+            allow_loopback=allow_loopback,
+            cancel_event=cancel_event,
+            json=body,
+            timeout=(12.0, 210.0),
+        )
+        for _ in range(3):
+            if resp.status_code not in (400, 422):
+                break
+            bad_param = _parse_unknown_param_name(getattr(resp, "text", "") or "")
+            if bad_param and bad_param in body:
+                body.pop(bad_param, None)
+                resp = self._safe_send(
+                    "POST",
+                    url,
+                    headers={**headers, "Content-Type": "application/json"},
+                    params=qparams or None,
+                    allow_loopback=allow_loopback,
+                    cancel_event=cancel_event,
+                    json=body,
+                    timeout=(12.0, 210.0),
+                )
+            else:
+                break
+        raw_b, ctype, payload, traces = self._check_and_unwrap_response(resp, protocol="openai_chat")
+        return raw_b, ctype, payload, dict(getattr(resp, "headers", {}) or {}), traces
+
+    @staticmethod
+    def _is_trusted_callback_url(callback_url: str, submit_base: str, allowed_suffixes: tuple[str, ...]) -> bool:
+        """Allow polling callbacks only on same origin or official vendor HTTPS domain; block HTTPS->HTTP downgrade."""
+        try:
+            ps = urllib.parse.urlsplit(submit_base)
+            pc = urllib.parse.urlsplit(callback_url)
+        except ValueError:
+            return False
+        cs = pc.scheme.lower()
+        ss = ps.scheme.lower()
+        if cs not in ("http", "https"):
+            return False
+        if ss == "https" and cs == "http":
+            return False
+        if cloud_http.normalized_origin_key(callback_url) == cloud_http.normalized_origin_key(submit_base):
+            return True
+        if cs != "https":
+            return False
+        ch = (pc.hostname or "").strip().rstrip(".").lower()
+        for suf in allowed_suffixes:
+            bare = suf.lstrip(".")
+            if ch == bare or ch.endswith("." + bare):
+                return True
+        return False
+
+    def _run_gemini_native(
+        self,
+        base: str,
+        api_key: str,
+        task: CompiledTask,
+        instruction: str,
+        img_paths: list[Path],
+        *,
+        allow_loopback: bool,
+        cancel_event: threading.Event | None,
+    ) -> tuple[bytes, str, Any, dict[str, str], dict[str, str]]:
+        clean_model = self.model.removeprefix("models/").strip()
+        url = cloud_http.build_endpoint_url(
+            base, f"/v1beta/models/{urllib.parse.quote(clean_model, safe='')}:generateContent", exact_url=self.exact_url
+        )
+        headers, qparams = cloud_http.build_auth_headers_and_params(
+            api_key, auth_mode=self._effective_auth_mode("gemini_native"), model=self.model
+        )
+        parts: list[dict[str, Any]] = [{"text": instruction}]
+        for p in img_paths:
+            parts.append(
+                {
+                    "inlineData": {
+                        "mimeType": _mime_from_bytes(p),
+                        "data": base64.b64encode(p.read_bytes()).decode("ascii"),
+                    }
+                }
+            )
+        w, h = task.canvas_size
+        body: dict[str, Any] = {
+            "contents": [{"role": "user", "parts": parts}],
+            "generationConfig": {
+                "responseModalities": ["TEXT", "IMAGE"],
+                "imageConfig": {"aspectRatio": _ratio_from_size(w, h)},
+            },
+        }
+        resp = self._safe_send(
+            "POST",
+            url,
+            headers={**headers, "Content-Type": "application/json"},
+            params=qparams or None,
+            allow_loopback=allow_loopback,
+            cancel_event=cancel_event,
+            json=body,
+            timeout=(12.0, 180.0),
+        )
+        raw_b, ctype, payload, traces = self._check_and_unwrap_response(resp, protocol="gemini_native")
+        return raw_b, ctype, payload, dict(getattr(resp, "headers", {}) or {}), traces
+
+    @staticmethod
+    def _dashscope_valid_size(w: int, h: int) -> str:
+        """Map canvas dimensions to common DashScope text2image whitelisted sizes."""
+        ratio = w / max(1, h)
+        if abs(ratio - 1.0) < 0.12:
+            return "1024*1024"
+        if ratio < 0.65:
+            return "720*1280"
+        if ratio < 0.9:
+            return "768*1152"
+        if ratio > 1.55:
+            return "1280*720"
+        return "1152*768"
+
+    def _run_dashscope_image(
+        self,
+        base: str,
+        api_key: str,
+        task: CompiledTask,
+        instruction: str,
+        size_str: str,
+        img_paths: list[Path] | None = None,
+        *,
+        allow_loopback: bool,
+        cancel_event: threading.Event | None,
+        progress_cb: ProgressCallback | None,
+    ) -> tuple[bytes, str, Any, dict[str, str], dict[str, str]]:
+        low_m = self.model.lower()
+        refs = list(img_paths or [])
+        use_multimodal = bool(refs) and (
+            "qwen-image" in low_m
+            or "wan2.6-image" in low_m
+            or "edit" in low_m
+        )
+        headers, qparams = cloud_http.build_auth_headers_and_params(
+            api_key,
+            auth_mode=self._effective_auth_mode("dashscope_image"),
+            model=self.model,
+            extra_headers={"Content-Type": "application/json"},
+        )
+        if use_multimodal:
+            url = cloud_http.build_endpoint_url(
+                base, "/api/v1/services/aigc/multimodal-generation/generation", exact_url=self.exact_url
+            )
+            content_items: list[dict[str, Any]] = []
+            for p in refs[:4]:
+                content_items.append(
+                    {"image": f"data:{_mime_from_bytes(p)};base64,{base64.b64encode(p.read_bytes()).decode('ascii')}"}
+                )
+            content_items.append({"text": instruction})
+            body: dict[str, Any] = {
+                "model": self.model,
+                "input": {"messages": [{"role": "user", "content": content_items}]},
+                "parameters": {"size": size_str, "n": 1, "watermark": False},
+            }
+        else:
+            url = cloud_http.build_endpoint_url(
+                base, "/api/v1/services/aigc/text2image/image-synthesis", exact_url=self.exact_url
+            )
+            headers["X-DashScope-Async"] = "enable"
+            clean_prompt = re.sub(r"<image\d+>", "", instruction).strip()
+            ds_size = self._dashscope_valid_size(*task.canvas_size)
+            body = {"model": self.model, "input": {"prompt": clean_prompt}, "parameters": {"size": ds_size, "n": 1}}
+        resp = self._safe_send(
+            "POST",
+            url,
+            headers=headers,
+            params=qparams or None,
+            allow_loopback=allow_loopback,
+            cancel_event=cancel_event,
+            json=body,
+            timeout=(12.0, 120.0 if use_multimodal else 60.0),
+        )
+        raw_b, ctype, payload, traces = self._check_and_unwrap_response(resp, protocol="dashscope_image")
+        tid = ""
+        if isinstance(payload, dict):
+            tid = str((payload.get("output") or {}).get("task_id") or payload.get("task_id") or "").strip()
+        if tid:
+            # Always derive task poll URL from submit origin (never break under exact_url=True)
+            sp = urllib.parse.urlsplit(url)
+            origin_root = urllib.parse.urlunsplit((sp.scheme, sp.netloc, "", "", ""))
+            poll_url = cloud_http.build_endpoint_url(origin_root, f"/api/v1/tasks/{urllib.parse.quote(tid, safe='')}", exact_url=False)
+            try:
+                polled = self._poll_async_image(
+                    poll_url,
+                    {k: v for k, v in headers.items() if k.lower() != "x-dashscope-async"},
+                    allow_loopback=allow_loopback,
+                    cancel_event=cancel_event,
+                    protocol="dashscope_image",
+                    progress_cb=progress_cb,
+                )
+            except CloudAPIError as exc:
+                exc.billed_or_submitted = True
+                raise
+            except Exception as exc:
+                if isinstance(exc, InterruptedError):
+                    raise
+                raise CloudAPIError(
+                    self._safe_error(f"任务已提交（单号 {tid}），但查询结果失败（为避免重复扣费未重发）：{exc}"),
+                    category="relay",
+                    trace_ids={**traces, "task_id": tid},
+                    billed_or_submitted=True,
+                ) from exc
+            return polled["bytes"], polled["ctype"], polled["payload"], polled["headers"], polled["traces"]
+        return raw_b, ctype, payload, dict(getattr(resp, "headers", {}) or {}), traces
+
+    def _run_bfl_or_fal(
+        self,
+        protocol: str,
+        base: str,
+        api_key: str,
+        task: CompiledTask,
+        instruction: str,
+        img_paths: list[Path] | None = None,
+        *,
+        allow_loopback: bool,
+        cancel_event: threading.Event | None,
+        progress_cb: ProgressCallback | None,
+    ) -> tuple[bytes, str, Any, dict[str, str], dict[str, str]]:
+        headers, qparams = cloud_http.build_auth_headers_and_params(
+            api_key, auth_mode=self._effective_auth_mode(protocol), model=self.model
+        )
+        refs = list(img_paths or [])
+        low_m = self.model.lower()
+        if protocol == "bfl_flux":
+            url = cloud_http.build_endpoint_url(base, f"/v1/{self.model.lstrip('/')}", exact_url=self.exact_url)
+            bw = max(256, min(1440, (int(task.canvas_size[0]) // 32) * 32))
+            bh = max(256, min(1440, (int(task.canvas_size[1]) // 32) * 32))
+            body: dict[str, Any] = {"prompt": instruction, "width": bw, "height": bh}
+            if "kontext" in low_m and refs:
+                body["input_image"] = base64.b64encode(refs[0].read_bytes()).decode("ascii")
+            trusted_domains: tuple[str, ...] = ("bfl.ai",)
+        else:
+            url = cloud_http.build_endpoint_url(base, f"/{self.model.lstrip('/')}", exact_url=self.exact_url)
+            body = {
+                "prompt": instruction,
+                "image_size": {"width": int(task.canvas_size[0]), "height": int(task.canvas_size[1])},
+            }
+            if ("edit" in low_m or "kontext" in low_m) and refs:
+                data_uris = [
+                    f"data:{_mime_from_bytes(p)};base64,{base64.b64encode(p.read_bytes()).decode('ascii')}"
+                    for p in refs[:4]
+                ]
+                if len(data_uris) == 1:
+                    body["image_url"] = data_uris[0]
+                else:
+                    body["image_urls"] = data_uris
+                    body["image_url"] = data_uris[0]
+            trusted_domains = ("fal.run", "fal.ai")
+
+        resp = self._safe_send(
+            "POST",
+            url,
+            headers={**headers, "Content-Type": "application/json"},
+            params=qparams or None,
+            allow_loopback=allow_loopback,
+            cancel_event=cancel_event,
+            json=body,
+            timeout=(12.0, 60.0),
+        )
+        raw_b, ctype, payload, traces = self._check_and_unwrap_response(resp, protocol=protocol)
+        if isinstance(payload, dict):
+            if protocol == "bfl_flux" and payload.get("polling_url"):
+                poll_u = str(payload["polling_url"])
+                if not self._is_trusted_callback_url(poll_u, url, trusted_domains):
+                    raise CloudAPIError(
+                        "BFL 返回了非同源或不受信的回调查询地址，出于密钥安全考虑已拦截。",
+                        category="config",
+                        trace_ids=traces,
+                        billed_or_submitted=True,
+                    )
+                try:
+                    polled = self._poll_async_image(
+                        poll_u,
+                        headers,
+                        allow_loopback=allow_loopback,
+                        cancel_event=cancel_event,
+                        protocol=protocol,
+                        progress_cb=progress_cb,
+                    )
+                except CloudAPIError as exc:
+                    exc.billed_or_submitted = True
+                    raise
+                except Exception as exc:
+                    if isinstance(exc, InterruptedError):
+                        raise
+                    raise CloudAPIError(
+                        self._safe_error(f"异步生图已提交但轮询失败（未重发防重扣）：{exc}"),
+                        category="relay",
+                        trace_ids=traces,
+                        billed_or_submitted=True,
+                    ) from exc
+                return polled["bytes"], polled["ctype"], polled["payload"], polled["headers"], polled["traces"]
+            if protocol == "fal_queue" and payload.get("status_url"):
+                status_u = str(payload["status_url"])
+                if not self._is_trusted_callback_url(status_u, url, trusted_domains):
+                    raise CloudAPIError(
+                        "Fal 返回了非同源或不受信的状态查询地址，出于密钥安全考虑已拦截。",
+                        category="config",
+                        trace_ids=traces,
+                        billed_or_submitted=True,
+                    )
+                try:
+                    self._poll_async_image(
+                        status_u,
+                        headers,
+                        allow_loopback=allow_loopback,
+                        cancel_event=cancel_event,
+                        protocol=protocol,
+                        progress_cb=progress_cb,
+                    )
+                    res_url = str(payload.get("response_url") or "")
+                    if res_url:
+                        if not self._is_trusted_callback_url(res_url, url, trusted_domains):
+                            raise CloudAPIError(
+                                "Fal 返回了非同源或不受信的结果拉取地址，出于密钥安全考虑已拦截。",
+                                category="config",
+                                trace_ids=traces,
+                                billed_or_submitted=True,
+                            )
+                        r_fin = cloud_http.request_with_policy(
+                            "GET",
+                            res_url,
+                            headers=headers,
+                            allow_loopback=allow_loopback,
+                            allow_private_lan=self.allow_private_lan,
+                            cancel_event=cancel_event,
+                        ).response
+                        rb2, ct2, pl2, tr2 = self._check_and_unwrap_response(r_fin, protocol=protocol)
+                        return rb2, ct2, pl2, dict(getattr(r_fin, "headers", {}) or {}), tr2
+                except CloudAPIError as exc:
+                    exc.billed_or_submitted = True
+                    raise
+                except Exception as exc:
+                    if isinstance(exc, InterruptedError):
+                        raise
+                    raise CloudAPIError(
+                        self._safe_error(f"异步生图已提交但轮询/取图失败（未重发防重扣）：{exc}"),
+                        category="relay",
+                        trace_ids=traces,
+                        billed_or_submitted=True,
+                    ) from exc
+        return raw_b, ctype, payload, dict(getattr(resp, "headers", {}) or {}), traces
+
+    def _run_pollinations(
+        self,
+        base: str,
+        api_key: str,
+        task: CompiledTask,
+        instruction: str,
+        seed: int,
+        *,
+        allow_loopback: bool,
+        cancel_event: threading.Event | None,
+    ) -> tuple[bytes, str, Any, dict[str, str], dict[str, str]]:
+        # Enforce encoded URL byte budget <= 1800 to avoid HTTP 414 on Chinese prompts
+        raw_p = instruction
+        enc_prompt = urllib.parse.quote(raw_p, safe="")
+        while len(enc_prompt) > 1800 and len(raw_p) > 20:
+            raw_p = raw_p[: max(20, int(len(raw_p) * 0.8))]
+            enc_prompt = urllib.parse.quote(raw_p, safe="")
+        w, h = task.canvas_size
+        base_clean = base.rstrip("/")
+        path_prefix = "/image" if "gen.pollinations.ai" in base_clean.lower() else "/prompt"
+        url = f"{base_clean}{path_prefix}/{enc_prompt}?width={w}&height={h}&seed={seed}&model={urllib.parse.quote(self.model, safe='')}&nologo=true"
+        headers, qparams = cloud_http.build_auth_headers_and_params(api_key, auth_mode=self._effective_auth_mode("pollinations"))
+        resp = cloud_http.request_with_policy(
+            "GET",
+            url,
+            headers=headers,
+            params=qparams or None,
+            timeout=(12.0, 120.0),
+            allow_loopback=allow_loopback,
+            allow_private_lan=self.allow_private_lan,
+            cancel_event=cancel_event,
+        ).response
+        raw_b, ctype, payload, traces = self._check_and_unwrap_response(resp, protocol="pollinations")
+        return raw_b, ctype, payload, dict(getattr(resp, "headers", {}) or {}), traces
+
+    def _run_comfyui(
+        self,
+        base: str,
+        api_key: str,
+        task: CompiledTask,
+        instruction: str,
+        seed: int,
+        *,
+        allow_loopback: bool,
+        cancel_event: threading.Event | None,
+        progress_cb: ProgressCallback | None,
+    ) -> tuple[bytes, str, Any, dict[str, str], dict[str, str]]:
+        headers, qparams = cloud_http.build_auth_headers_and_params(api_key, auth_mode=self._effective_auth_mode("comfyui"))
+        root_base = re.sub(r"/prompt/?$", "", base.rstrip("/"), flags=re.IGNORECASE)
+        ckpt_name = self.model.strip()
+        # Probe first installed checkpoint if user left default placeholder / empty name
+        if not ckpt_name or ckpt_name in ("default", "gpt-image-1", "auto"):
+            try:
+                oi_resp = cloud_http.request_with_policy(
+                    "GET",
+                    f"{root_base}/object_info/CheckpointLoaderSimple",
+                    headers=headers,
+                    params=qparams or None,
+                    allow_loopback=allow_loopback,
+                    allow_private_lan=self.allow_private_lan,
+                    max_retries=0,
+                    timeout=(5.0, 8.0),
+                    cancel_event=cancel_event,
+                ).response
+                if oi_resp.status_code == 200:
+                    oi_json = cloud_http.decode_response_content(oi_resp)
+                    oi_data = json.loads(oi_json.decode("utf-8", errors="replace")) if oi_json else {}
+                    ckpts = (
+                        ((oi_data.get("CheckpointLoaderSimple") or {}).get("input") or {})
+                        .get("required", {})
+                        .get("ckpt_name", [[]])[0]
+                    )
+                    if isinstance(ckpts, list) and ckpts:
+                        ckpt_name = str(ckpts[0])
+            except Exception:
+                pass
+        if not ckpt_name:
+            ckpt_name = "v1-5-pruned-emaonly.safetensors"
+
+        w = max(64, (int(task.canvas_size[0]) // 64) * 64)
+        h = max(64, (int(task.canvas_size[1]) // 64) * 64)
+        workflow = {
+            "prompt": {
+                "1": {"class_type": "CheckpointLoaderSimple", "inputs": {"ckpt_name": ckpt_name}},
+                "2": {"class_type": "CLIPTextEncode", "inputs": {"text": instruction, "clip": ["1", 1]}},
+                "3": {"class_type": "CLIPTextEncode", "inputs": {"text": "blurry, watermark, text, deformed", "clip": ["1", 1]}},
+                "4": {"class_type": "EmptyLatentImage", "inputs": {"width": w, "height": h, "batch_size": 1}},
+                "5": {
+                    "class_type": "KSampler",
+                    "inputs": {
+                        "seed": int(seed),
+                        "steps": 20,
+                        "cfg": 7.0,
+                        "sampler_name": "euler",
+                        "scheduler": "normal",
+                        "denoise": 1.0,
+                        "model": ["1", 0],
+                        "positive": ["2", 0],
+                        "negative": ["3", 0],
+                        "latent_image": ["4", 0],
+                    },
+                },
+                "6": {"class_type": "VAEDecode", "inputs": {"samples": ["5", 0], "vae": ["1", 2]}},
+                "7": {"class_type": "SaveImage", "inputs": {"filename_prefix": "naiwa", "images": ["6", 0]}},
+            }
+        }
+        p_url = cloud_http.build_endpoint_url(root_base, "/prompt", exact_url=self.exact_url)
+        resp = self._safe_send(
+            "POST",
+            p_url,
+            headers={**headers, "Content-Type": "application/json"},
+            params=qparams or None,
+            allow_loopback=allow_loopback,
+            cancel_event=cancel_event,
+            json=workflow,
+            timeout=(12.0, 60.0),
+        )
+        raw_b, ctype, payload, traces = self._check_and_unwrap_response(resp, protocol="comfyui")
+        prompt_id = str((payload or {}).get("prompt_id") or "").strip() if isinstance(payload, dict) else ""
+        if not prompt_id:
+            return raw_b, ctype, payload, dict(getattr(resp, "headers", {}) or {}), traces
+
+        # Pure HTTP `/history/{prompt_id}` polling (resilient against broken tunnel WebSockets!)
+        hist_url = cloud_http.build_endpoint_url(root_base, f"/history/{urllib.parse.quote(prompt_id, safe='')}", exact_url=False)
+        deadline = time.time() + 240.0
+        while time.time() < deadline:
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("已取消云端生图任务")
+            try:
+                h_resp = cloud_http.request_with_policy(
+                    "GET",
+                    hist_url,
+                    headers=headers,
+                    params=qparams or None,
+                    allow_loopback=allow_loopback,
+                    allow_private_lan=self.allow_private_lan,
+                    allow_404_grace_sec=10.0,
+                    cancel_event=cancel_event,
+                    deadline=deadline,
+                ).response
+                _, _, h_payload, h_traces = self._check_and_unwrap_response(h_resp, protocol="comfyui")
+            except CloudAPIError as exc:
+                exc.billed_or_submitted = True
+                raise
+            except Exception as exc:
+                if isinstance(exc, InterruptedError):
+                    raise
+                raise CloudAPIError(
+                    self._safe_error(f"ComfyUI 任务已提交（{prompt_id}），但查询结果失败（未重发）：{exc}"),
+                    category="relay",
+                    trace_ids={**traces, "prompt_id": prompt_id},
+                    billed_or_submitted=True,
+                ) from exc
+            if isinstance(h_payload, dict) and prompt_id in h_payload:
+                entry = h_payload[prompt_id] or {}
+                status_obj = entry.get("status") if isinstance(entry.get("status"), dict) else {}
+                if str(status_obj.get("status_str") or "").lower() == "error":
+                    raise CloudAPIError(
+                        self._safe_error(f"ComfyUI 工作流执行失败：{status_obj.get('messages') or '未知节点错误'}"),
+                        category="relay",
+                        trace_ids={**h_traces, "prompt_id": prompt_id},
+                        billed_or_submitted=True,
+                    )
+                outputs = entry.get("outputs") or {}
+                for node_out in outputs.values():
+                    imgs = (node_out or {}).get("images") or []
+                    if imgs and isinstance(imgs[0], dict) and imgs[0].get("filename"):
+                        fn = urllib.parse.quote(str(imgs[0]["filename"]), safe="")
+                        sub = urllib.parse.quote(str(imgs[0].get("subfolder") or ""), safe="")
+                        ftype = urllib.parse.quote(str(imgs[0].get("type") or "output"), safe="")
+                        view_url = f"{root_base}/view?filename={fn}&subfolder={sub}&type={ftype}"
+                        v_bytes = self._download_cloud_image(view_url, allow_loopback, cancel_event, extra_headers=headers)
+                        v_magic = cloud_parsers.sniff_magic_bytes(v_bytes)
+                        v_mime = f"image/{v_magic}" if v_magic in ("png", "jpeg", "webp", "gif", "avif") else "application/octet-stream"
+                        return v_bytes, v_mime, h_payload, dict(getattr(h_resp, "headers", {}) or {}), h_traces
+            if progress_cb:
+                progress_cb(58, 100, "ComfyUI 工作流正在执行中…")
+            if cancel_event is not None:
+                if cancel_event.wait(timeout=1.5):
+                    raise InterruptedError("已取消云端生图任务")
+            else:
+                time.sleep(1.5)
+        raise CloudAPIError("ComfyUI 轮询等待超时。", category="timeout", trace_ids=traces, billed_or_submitted=True)
 
     def generate_image(
         self,
@@ -1710,110 +2871,342 @@ class CloudRefBackend:
         progress_cb: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
         proc_register: ProcRegisterCallback | None = None,
+        preserve_full_ref: bool = False,
     ) -> GenerationResult:
-        if not self.api_base or not self.api_key:
-            raise RuntimeError("云端接口尚未填写基础地址或访问密钥（API Key），请先在「设置 → 生图引擎」中配置。")
+        protocol_init = self._resolve_protocol()
+        key_optional = cloud_http.is_cloud_key_optional(
+            self.api_base, self.model, protocol_init, self.auth_mode
+        )
+        if not self.api_base or (not self.api_key and not key_optional):
+            raise CloudAPIError(
+                "云端接口尚未填写基础地址或访问密钥（API Key），请先在「设置 → 生图引擎」中配置。",
+                category="config",
+            )
 
         t0 = time.time()
         use_seed = seed if seed is not None else random.randint(100000, 999999999)
         if progress_cb:
-            progress_cb(20, 100, "正在上传参考图并请求云端生图接口…")
+            progress_cb(20, 100, "正在准备参考图并请求云端生图接口…")
 
-        w, h = task.canvas_size
-        is_gpt_image = self.model.lower().startswith("gpt-image")
-        if is_gpt_image:
-            size_str = "1024x1024" if w == h else ("1024x1536" if h > w else "1536x1024")
-        else:
-            size_str = f"{w}x{h}"
+        # Heartbeat thread advances progress smoothly 20% -> 82% during long cloud wait (IMG-29)
+        hb_stop = threading.Event()
+        hb_thread: threading.Thread | None = None
+        if progress_cb is not None:
+            def _heartbeat() -> None:
+                while not hb_stop.wait(timeout=2.0):
+                    if cancel_event and cancel_event.is_set():
+                        return
+                    elapsed = time.time() - t0
+                    pct = min(82, 20 + int(62 * (1.0 - math.exp(-elapsed / 45.0))))
+                    _safe_progress(pct, 100, f"云端正在绘制中（已等待 {int(elapsed)} 秒）…")
 
-        url = self._build_edits_url()
-        parsed_base = urllib.parse.urlparse(self.api_base)
-        allow_loopback = parsed_base.hostname in ("127.0.0.1", "localhost", "::1")
-        safe_ips = _resolve_safe_public_ips(url, allow_loopback=allow_loopback)
-        if not safe_ips:
-            raise RuntimeError("云端接口地址未通过安全校验（已拦截非法或内网地址）。")
-        headers = {"Authorization": f"Bearer {self.api_key}"}
+            hb_thread = threading.Thread(target=_heartbeat, name="naiwa-cloud-heartbeat", daemon=True)
+            hb_thread.start()
 
-        tmp_canvas: Path | None = None
-        image_inputs: list[Path] = []
-        opened_files = []
+        tmp_files: list[Path] = []
+        bases: list[tuple[str, bool]] = [(self.api_base, self.exact_url)]
+        if self.backup_base and self.backup_base != self.api_base:
+            bases.append((self.backup_base, self.backup_exact_url))
+        keys = cloud_http.split_key_pool(self.api_key, self.key_pool_mode) or [""]
+        warnings: list[str] = []
+        # Serialize progress updates monotonically so heartbeat never regresses polling milestones
+        prog_lock = threading.Lock()
+        max_pct = [0]
+
+        def _safe_progress(pct: int, tot: int, text: str) -> None:
+            if progress_cb is None:
+                return
+            with prog_lock:
+                if pct < max_pct[0]:
+                    pct = max_pct[0]
+                else:
+                    max_pct[0] = pct
+            progress_cb(pct, tot, text)
+
         try:
-            if task.reference_strategy == "direct_style_embed":
-                image_inputs = list(task.reference_images)
-            else:
-                canvas_dir = self.tmp_dir or output_path.parent
-                tmp_canvas = _create_blank_canvas(canvas_dir, task.canvas_size, task.canvas_color)
-                image_inputs = [tmp_canvas, *task.reference_images]
-
-            multipart_files = []
-            for img_p in image_inputs:
-                fh = open(img_p, "rb")
-                opened_files.append(fh)
-                field_name = "image[]" if len(image_inputs) > 1 else "image"
-                mime = mimetypes.guess_type(img_p.name)[0] or "image/png"
-                multipart_files.append((field_name, (img_p.name, fh, mime)))
-
-            data: dict[str, str] = {
-                "model": self.model,
-                "prompt": task.instruction,
-                "size": size_str,
-                "n": "1",
-            }
-            if is_gpt_image:
-                data["quality"] = "medium" if quality == "turbo" else "high"
-
-            resp = _safe_http_request(
-                "POST",
-                url,
-                pinned_ip=safe_ips[0],
-                headers=headers,
-                data=data,
-                files=multipart_files,
-                timeout=180,
+            canvas_dir = self.tmp_dir or output_path.parent
+            drop_blank = (
+                not preserve_full_ref
+                and protocol_init not in ("dashscope_image",)
+                and task.reference_strategy != "direct_style_embed"
             )
+            is_json_b64_init = protocol_init in (
+                "openai_chat",
+                "gemini_native",
+                "dashscope_image",
+                "bfl_flux",
+                "fal_queue",
+            ) or (
+                protocol_init == "openai_generations"
+                and any(tok in self.api_base.lower() for tok in ("ark.", "volces.com", "bytepluses.com"))
+            )
+            img_paths, tmp_files, did_drop_blank = _prepare_cloud_reference_inputs(
+                task,
+                canvas_dir,
+                drop_blank_canvas=drop_blank,
+                preserve_full_ref=preserve_full_ref,
+                is_json_base64=is_json_b64_init,
+            )
+            instruction = compile_cloud_instruction(
+                task, protocol=protocol_init, dropped_blank_canvas=did_drop_blank
+            )
+            blacklist = cloud_parsers.InputFingerprintBlacklist()
+            blacklist.add_prompt_urls(instruction)
+            for p in img_paths:
+                try:
+                    blacklist.add_bytes(p.read_bytes())
+                except OSError:
+                    pass
+
+            last_err: Exception | None = None
+            raw_b = b""
+            ctype = ""
+            payload: Any = None
+            resp_hdrs: dict[str, str] = {}
+            traces: dict[str, str] = {}
+            used_base = self.api_base
+            used_proto = protocol_init
+            allow_loopback_final = False
+
+            for b_idx, (cur_base, cur_exact) in enumerate(bases):
+                used_base = cur_base
+                used_proto = self._resolve_protocol(cur_base)
+                size_str = self._map_size(task, used_proto, base=cur_base)
+                if used_proto != protocol_init:
+                    instruction = compile_cloud_instruction(
+                        task, protocol=used_proto, dropped_blank_canvas=did_drop_blank
+                    )
+                parsed_base = urllib.parse.urlparse(cur_base)
+                allow_loopback = parsed_base.hostname in ("127.0.0.1", "localhost", "::1")
+                allow_loopback_final = allow_loopback
+                saved_exact_flag = self.exact_url
+                self.exact_url = cur_exact
+                try:
+                    # Pre-proxy strict SSRF validation + Fake-IP proxy classification
+                    _use_proxy, safe_cands, block_reason = cloud_http.resolve_request_targets(
+                        cur_base,
+                        allow_loopback=allow_loopback,
+                        allow_private_lan=self.allow_private_lan,
+                        ip_resolver=_resolve_safe_public_ips,
+                    )
+                    if not safe_cands:
+                        is_dns_only = (
+                            block_reason
+                            and ("域名解析" in block_reason or "未返回可用解析" in block_reason)
+                            and "安全校验" not in block_reason
+                            and "拦截" not in block_reason
+                        )
+                        if is_dns_only and b_idx + 1 < len(bases):
+                            last_err = CloudAPIError(block_reason, category="network")
+                            warnings.append("主地址域名解析失败，已自动切换至备用地址。")
+                            continue
+                        raise CloudAPIError(
+                            block_reason or "云端接口地址未通过安全校验（已拦截非法或内网地址）。",
+                            category="config",
+                        )
+
+                    failover_base = False
+                    for k_idx, cur_key in enumerate(keys):
+                        rate_limit_retries = 0
+                        while True:
+                            try:
+                                # Pre-write pending billing intent before unbilled submit POST
+                                cloud_http.append_cloud_audit_record(
+                                    self.data_dir,
+                                    {
+                                        "kind": "image",
+                                        "phase": "pending",
+                                        "protocol": used_proto,
+                                        "api_base": used_base,
+                                        "model": self.model,
+                                    },
+                                    extra_secrets=(cur_key, self.api_key),
+                                )
+                                if used_proto == "openai_generations":
+                                    raw_b, ctype, payload, resp_hdrs, traces = self._run_openai_generations(
+                                        cur_base, cur_key, task, instruction, size_str, quality, img_paths,
+                                        allow_loopback=allow_loopback, cancel_event=cancel_event,
+                                    )
+                                elif used_proto == "openai_chat":
+                                    raw_b, ctype, payload, resp_hdrs, traces = self._run_openai_chat(
+                                        cur_base, cur_key, task, instruction, img_paths,
+                                        allow_loopback=allow_loopback, cancel_event=cancel_event,
+                                    )
+                                elif used_proto == "gemini_native":
+                                    raw_b, ctype, payload, resp_hdrs, traces = self._run_gemini_native(
+                                        cur_base, cur_key, task, instruction, img_paths,
+                                        allow_loopback=allow_loopback, cancel_event=cancel_event,
+                                    )
+                                elif used_proto == "dashscope_image":
+                                    raw_b, ctype, payload, resp_hdrs, traces = self._run_dashscope_image(
+                                        cur_base, cur_key, task, instruction, size_str, img_paths,
+                                        allow_loopback=allow_loopback, cancel_event=cancel_event, progress_cb=_safe_progress,
+                                    )
+                                elif used_proto in ("bfl_flux", "fal_queue"):
+                                    raw_b, ctype, payload, resp_hdrs, traces = self._run_bfl_or_fal(
+                                        used_proto, cur_base, cur_key, task, instruction, img_paths,
+                                        allow_loopback=allow_loopback, cancel_event=cancel_event, progress_cb=_safe_progress,
+                                    )
+                                elif used_proto == "pollinations":
+                                    raw_b, ctype, payload, resp_hdrs, traces = self._run_pollinations(
+                                        cur_base, cur_key, task, instruction, use_seed,
+                                        allow_loopback=allow_loopback, cancel_event=cancel_event,
+                                    )
+                                elif used_proto == "comfyui":
+                                    raw_b, ctype, payload, resp_hdrs, traces = self._run_comfyui(
+                                        cur_base, cur_key, task, instruction, use_seed,
+                                        allow_loopback=allow_loopback, cancel_event=cancel_event, progress_cb=_safe_progress,
+                                    )
+                                else:
+                                    raw_b, ctype, payload, resp_hdrs, traces = self._run_openai_edits(
+                                        cur_base, cur_key, task, instruction, size_str, quality, img_paths,
+                                        allow_loopback=allow_loopback, cancel_event=cancel_event,
+                                    )
+                                last_err = None
+                                break
+                            except InterruptedError:
+                                raise
+                            except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError) as net_exc:
+                                if cancel_event and cancel_event.is_set():
+                                    raise InterruptedError("已取消云端生图任务") from net_exc
+                                # Pre-connect / TCP failure (NOT ReadTimeout!) -> safe to failover to backup host
+                                last_err = CloudAPIError(
+                                    self._safe_error(f"连接主地址失败：{net_exc}"),
+                                    category="network",
+                                )
+                                if b_idx + 1 < len(bases):
+                                    warnings.append("主地址无法建立连接，已自动切换至备用地址。")
+                                    failover_base = True
+                                    break
+                                raise last_err from net_exc
+                            except CloudAPIError as exc:
+                                last_err = exc
+                                # NEVER re-submit an already billed/submitted async task on polling/relay errors!
+                                if getattr(exc, "billed_or_submitted", False):
+                                    raise
+                                # Rotate keys on unbilled auth/billing/rate-limit errors; NEVER retry 410 or timeout!
+                                if (
+                                    k_idx + 1 < len(keys)
+                                    and (exc.status_code in (401, 402, 403, 429) or exc.category in ("auth", "billing", "rate_limit"))
+                                    and exc.category != "deprecated"
+                                ):
+                                    break
+                                # Single/last-key unbilled HTTP 429 backoff (up to 2 retries honoring Retry-After <= 10s)
+                                if exc.status_code == 429 and rate_limit_retries < 2 and exc.category != "deprecated":
+                                    rate_limit_retries += 1
+                                    wait_s = min(10.0, exc.retry_after) if exc.retry_after is not None else float(rate_limit_retries)
+                                    if cancel_event is not None:
+                                        if cancel_event.wait(timeout=wait_s):
+                                            raise InterruptedError("已取消云端生图任务") from exc
+                                    else:
+                                        time.sleep(wait_s)
+                                    continue
+                                # Failover to backup domain ONLY on unbilled route/rate/auth errors (401/402/403/404/429)
+                                if b_idx + 1 < len(bases) and exc.status_code in (401, 402, 403, 404, 429) and exc.category != "deprecated":
+                                    warnings.append(f"主地址返回 {exc.status_code}，已自动切换至备用地址。")
+                                    failover_base = True
+                                    break
+                                raise
+                        if last_err is None or failover_base:
+                            break
+                finally:
+                    self.exact_url = saved_exact_flag
+                if last_err is None:
+                    break
+            if last_err is not None:
+                raise last_err
+
+            hb_stop.set()
+            if hb_thread is not None and hb_thread.is_alive():
+                hb_thread.join(timeout=0.5)
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("已取消云端生图任务")
 
-            if 300 <= resp.status_code < 400:
-                raise RuntimeError(f"云端生图接口拒绝重定向响应（HTTP {resp.status_code}），请填写最终直连地址。")
-            if resp.status_code >= 400:
-                raise RuntimeError(self._safe_error(f"云端接口返回 HTTP {resp.status_code}：{resp.text[:240]}"))
-
-            try:
-                body = resp.json()
-            except ValueError as exc:
-                ctype = resp.headers.get("Content-Type", "unknown")
-                raise RuntimeError(
-                    self._safe_error(f"云端接口未返回有效 JSON（{ctype}）：{resp.text[:160]}")
-                ) from exc
-
-            if not isinstance(body, dict) or not isinstance(body.get("data"), list) or not body["data"]:
-                raise RuntimeError("云端接口返回的 JSON 结构缺少 data 图片数组。")
-            first = body["data"][0]
-            if not isinstance(first, dict):
-                raise RuntimeError("云端接口返回的图片项格式异常。")
-
             if progress_cb:
-                progress_cb(85, 100, "正在保存云端返回成图…")
+                progress_cb(85, 100, "正在校验并保存云端返回成图…")
 
-            if first.get("b64_json"):
-                b64_str = str(first["b64_json"])
-                if len(b64_str) > MAX_CLOUD_B64_CHARS:
-                    raise RuntimeError("云端返回的 base64 图片数据超过安全上限。")
+            extracted = cloud_parsers.extract_media_candidates(
+                raw_b,
+                ctype,
+                resp_hdrs,
+                status_code=200,
+                api_base=used_base,
+                blacklist=blacklist,
+                media_kind="image",
+            )
+            items = extracted.get("items") or []
+            if not items:
+                if extracted.get("errors"):
+                    raise CloudAPIError(self._safe_error(f"云端返回错误：{extracted['errors'][0]}"), category="relay", trace_ids=traces)
+                raise CloudAPIError("云端接口返回的响应中未找到有效图片数据。", category="relay", trace_ids=traces)
+
+            raw_img = b""
+            for cand in items:
                 try:
-                    raw_img = base64.b64decode(b64_str, validate=True)
-                except (ValueError, binascii.Error) as exc:
-                    raise RuntimeError("云端返回的 base64 图片数据无效。") from exc
-                fw, fh_px = _decode_safe_image_bytes(raw_img, output_path)
-            elif first.get("url"):
-                raw_img = self._download_cloud_image(str(first["url"]), allow_loopback, cancel_event)
-                fw, fh_px = _decode_safe_image_bytes(raw_img, output_path)
-            else:
-                raise RuntimeError("云端接口响应中缺少图片数据（b64_json / url）。")
+                    if cand.get("bytes"):
+                        raw_img = bytes(cand["bytes"])
+                    elif cand.get("b64"):
+                        raw_img = cloud_parsers.decode_wild_base64(str(cand["b64"]))
+                    elif cand.get("data_uri"):
+                        raw_img = cloud_parsers.decode_wild_base64(str(cand["data_uri"]))
+                    elif cand.get("url"):
+                        cand_url = str(cand["url"])
+                        if cand_url.strip().lower().startswith("data:"):
+                            raw_img = cloud_parsers.decode_wild_base64(cand_url)
+                        else:
+                            raw_img = self._download_cloud_image(
+                                cand_url,
+                                allow_loopback_final,
+                                cancel_event,
+                                extra_headers=None,
+                            )
+                    if raw_img and blacklist.is_blocked_bytes(raw_img):
+                        warnings.append("检测到中转站回显了输入参考图，已自动跳过并尝试下一个候选结果。")
+                        raw_img = b""
+                        continue
+                    if raw_img:
+                        break
+                except InterruptedError:
+                    raise
+                except Exception as dl_exc:
+                    last_err = dl_exc
+                    continue
 
+            if not raw_img:
+                raise CloudAPIError(
+                    self._safe_error(f"云端返回图片提取或下载失败：{last_err or '数据为空'}"),
+                    category="network",
+                    trace_ids=traces,
+                )
+
+            q_check = cloud_parsers.inspect_image_quality(
+                raw_img,
+                headers=resp_hdrs,
+                payload=payload if isinstance(payload, dict) else None,
+                requested_min_side=max(task.canvas_size) if "2k" in self.model.lower() else 0,
+            )
+            if not q_check["ok"]:
+                raise CloudAPIError(q_check["reason"], category="safety", trace_ids=traces)
+            warnings.extend(q_check.get("warnings") or [])
+
+            fw, fh_px = _decode_safe_image_bytes(raw_img, output_path)
             if cancel_event and cancel_event.is_set():
                 output_path.unlink(missing_ok=True)
                 raise InterruptedError("已取消云端生图任务")
+
+            cloud_http.append_cloud_audit_record(
+                self.data_dir,
+                {
+                    "kind": "image",
+                    "protocol": used_proto,
+                    "api_base": used_base,
+                    "model": self.model,
+                    "status": "completed",
+                    "trace_ids": traces,
+                    "warnings": warnings,
+                },
+                extra_secrets=(self.api_key,),
+            )
 
             if progress_cb:
                 progress_cb(100, 100, "云端渲染完成")
@@ -1826,28 +3219,77 @@ class CloudRefBackend:
                 elapsed_sec=round(time.time() - t0, 1),
                 channel_used="cloud_ref",
                 reference_strategy=task.reference_strategy,
+                warnings=warnings or None,
+                trace_ids=traces or None,
             )
         except InterruptedError:
             raise
+        except CloudAPIError as exc:
+            cloud_http.append_cloud_audit_record(
+                self.data_dir,
+                {
+                    "kind": "image",
+                    "protocol": protocol_init,
+                    "api_base": self.api_base,
+                    "model": self.model,
+                    "status": "failed",
+                    "category": exc.category,
+                    "error": self._safe_error(str(exc)),
+                    "trace_ids": exc.trace_ids,
+                },
+                extra_secrets=(self.api_key,),
+            )
+            raise
+        except requests.exceptions.Timeout as exc:
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("已取消云端生图任务") from exc
+            msg = self._safe_error("云端生图请求超时（结果未知，为避免重复扣费未自动重发，请先核对中转站调用记录）。")
+            cloud_http.append_cloud_audit_record(
+                self.data_dir,
+                {
+                    "kind": "image",
+                    "protocol": protocol_init,
+                    "api_base": self.api_base,
+                    "model": self.model,
+                    "status": "timeout",
+                    "category": "timeout",
+                    "error": msg,
+                },
+                extra_secrets=(self.api_key,),
+            )
+            raise CloudAPIError(msg, category="timeout") from exc
         except requests.RequestException as exc:
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("已取消云端生图任务") from exc
-            raise RuntimeError(self._safe_error(f"连接云端生图接口失败：{exc}")) from exc
+            msg = self._safe_error(f"连接云端生图接口失败：{exc}")
+            cloud_http.append_cloud_audit_record(
+                self.data_dir,
+                {
+                    "kind": "image",
+                    "protocol": protocol_init,
+                    "api_base": self.api_base,
+                    "model": self.model,
+                    "status": "failed",
+                    "category": "network",
+                    "error": msg,
+                },
+                extra_secrets=(self.api_key,),
+            )
+            raise CloudAPIError(msg, category="network") from exc
         except RuntimeError as exc:
-            raise RuntimeError(self._safe_error(str(exc))) from exc
+            raise CloudAPIError(self._safe_error(str(exc)), category="relay") from exc
         except Exception as exc:
-            raise RuntimeError(self._safe_error(f"云端生图处理异常：{exc}")) from exc
+            raise CloudAPIError(self._safe_error(f"云端生图处理异常：{exc}"), category="relay") from exc
         finally:
-            for fh in opened_files:
-                try:
-                    fh.close()
-                except OSError:
-                    pass
-            if tmp_canvas and tmp_canvas.exists():
-                try:
-                    tmp_canvas.unlink(missing_ok=True)
-                except OSError:
-                    pass
+            hb_stop.set()
+            if hb_thread is not None and hb_thread.is_alive():
+                hb_thread.join(timeout=0.5)
+            for tp in tmp_files:
+                if tp and tp.exists():
+                    try:
+                        tp.unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     def generate_custom_sheet(
         self,
@@ -1874,5 +3316,6 @@ class CloudRefBackend:
             seed=seed,
             cancel_event=cancel_event,
             proc_register=proc_register,
+            preserve_full_ref=True,
         )
         return output_path

@@ -1311,7 +1311,150 @@
         syncEnvironmentUI(true);
         const resBox = $("#cloud-test-result");
         if (resBox) resBox.hidden = true;
-        showToast("已清除本地保存的云端 API Key");
+        if (serverSettings.cloud_api_key_from_env) {
+          showToast("已清除界面保存的密钥（当前仍由 .env 中的 NAIWA_CLOUD_API_KEY 提供，如需彻底移除请编辑 .env）");
+        } else {
+          showToast("已清除本地保存的云端 API Key");
+        }
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    // Persistent stage error diagnostic card actions
+    $("#dismiss-error-card-btn")?.addEventListener("click", () => {
+      state.lastErrorDiagnostic = null;
+      renderErrorDiagnosticCard();
+    });
+    $("#studio-error-settings-btn")?.addEventListener("click", () => {
+      openSettingsAt("engine");
+    });
+    $("#studio-error-copy-trace-btn")?.addEventListener("click", async () => {
+      const diag = state.lastErrorDiagnostic;
+      if (!diag?.traceIds) return;
+      const lines = Object.entries(diag.traceIds).map(([k, v]) => `${k}: ${v}`).join("\n");
+      const text = `错误类型: ${diag.category || "relay"}\n错误说明: ${diag.message || ""}\n${lines}`;
+      try {
+        await navigator.clipboard.writeText(text);
+        showToast("已复制排查凭据，可直接发给平台客服核对记录");
+      } catch (_) {
+        showToast("当前环境不支持自动复制，请手动截屏保存");
+      }
+    });
+
+    // 5-in-1 Cloud Config Import
+    $("#toggle-cloud-import-btn")?.addEventListener("click", () => {
+      const box = $("#cloud-import-box");
+      if (!box) return;
+      box.hidden = !box.hidden;
+      if (!box.hidden) $("#cloud-import-textarea")?.focus();
+    });
+    $("#cancel-cloud-import-btn")?.addEventListener("click", () => {
+      const box = $("#cloud-import-box");
+      if (box) box.hidden = true;
+    });
+    $("#apply-cloud-import-btn")?.addEventListener("click", async () => {
+      const raw = ($("#cloud-import-textarea")?.value || "").trim();
+      if (!raw) {
+        showToast("请先粘贴配置文本（支持 cURL / cherrystudio:// / chatbox:// / NextChat / .env）");
+        return;
+      }
+      const parseBtn = $("#apply-cloud-import-btn");
+      if (parseBtn) parseBtn.disabled = true;
+      try {
+        const parsed = await apiJson("/api/setup/parse-import", {
+          method: "POST",
+          body: JSON.stringify({ text: raw }),
+        });
+        const filled = [];
+        if (parsed.api_base && $("#cloud-url-input")) {
+          $("#cloud-url-input").value = parsed.api_base;
+          filled.push("接口地址");
+        }
+        if (parsed.api_key && $("#cloud-key-input")) {
+          $("#cloud-key-input").value = parsed.api_key;
+          filled.push("密钥");
+        }
+        if (parsed.model && $("#cloud-model-input")) {
+          $("#cloud-model-input").value = parsed.model;
+          filled.push("模型名");
+        }
+        if (parsed.protocol && $("#cloud-protocol-select")) {
+          _setSelectValueSafe($("#cloud-protocol-select"), parsed.protocol, "auto");
+          filled.push("接口协议");
+        }
+        if (parsed.auth_mode && $("#cloud-auth-mode-select")) {
+          _setSelectValueSafe($("#cloud-auth-mode-select"), parsed.auth_mode, "auto");
+        }
+        if (typeof parsed.exact_url === "boolean" && $("#cloud-exact-url-switch")) {
+          $("#cloud-exact-url-switch").checked = parsed.exact_url;
+        }
+        updateCloudEndpointPreview();
+        const box = $("#cloud-import-box");
+        if (box) box.hidden = true;
+        if ($("#cloud-import-textarea")) $("#cloud-import-textarea").value = "";
+        const warnText = Array.isArray(parsed.warnings) && parsed.warnings.length
+          ? `；注意：${parsed.warnings.join(" / ")}`
+          : "";
+        showToast(
+          filled.length
+            ? `已解析填入 ${filled.join("、")}（请点击「测试云端连通」后保存）${warnText}`
+            : `未能从文本中识别出接口地址或密钥，请检查粘贴内容${warnText}`
+        );
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        if (parseBtn) parseBtn.disabled = false;
+      }
+    });
+
+    $("#cloud-url-input")?.addEventListener("input", updateCloudEndpointPreview);
+    $("#cloud-model-input")?.addEventListener("input", updateCloudEndpointPreview);
+    $("#cloud-protocol-select")?.addEventListener("change", () => {
+      const pId = $("#cloud-protocol-select")?.value || "auto";
+      const protos = presets?.image_models?.protocols || [];
+      const meta = protos.find((p) => p.id === pId);
+      if (meta) {
+        const knownBases = new Set(protos.map((p) => String(p.default_api_base || "").trim()));
+        const knownModels = new Set(protos.map((p) => String(p.default_model || "").trim()));
+        const uIn = $("#cloud-url-input");
+        if (uIn) {
+          const curU = (uIn.value || "").trim();
+          if (meta.default_api_base) {
+            uIn.placeholder = meta.default_api_base;
+            if (!curU || knownBases.has(curU)) uIn.value = meta.default_api_base;
+          }
+        }
+        const mIn = $("#cloud-model-input");
+        if (mIn) {
+          const curM = (mIn.value || "").trim();
+          if (meta.default_model) {
+            mIn.placeholder = meta.default_model;
+            if (!curM || knownModels.has(curM)) mIn.value = meta.default_model;
+          }
+        }
+        const aSel = $("#cloud-auth-mode-select");
+        if (aSel && meta.default_auth_mode) {
+          _setSelectValueSafe(aSel, meta.default_auth_mode, "auto");
+        }
+      }
+      updateCloudEndpointPreview();
+    });
+    $("#cloud-exact-url-switch")?.addEventListener("change", updateCloudEndpointPreview);
+
+    $("#save-local-settings-btn")?.addEventListener("click", async () => {
+      const patch = {
+        local_backend_mode: getSelectedLocalEngineMode(),
+        local_qil_path: ($("#local-qil-path-input").value || "").trim(),
+        local_sdcpp_path: ($("#local-sdcpp-path-input")?.value || "").trim(),
+        local_sdcpp_models_dir: ($("#local-sdcpp-models-dir-input")?.value || "").trim(),
+        local_sdcpp_vram_gb: $("#local-sdcpp-vram-select")?.value || "auto",
+      };
+      try {
+        serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify(patch) });
+        environment = await apiJson("/api/setup/inspect");
+        syncEnvironmentUI({ hydrateLocal: true, hydrateCloud: false, hydrateVideo: false });
+        showToast("已保存本地引擎设置");
       } catch (err) {
         showToast(err.message);
       }
@@ -1441,17 +1584,32 @@
       const patch = {
         cloud_api_base: nextBase,
         cloud_model: ($("#cloud-model-input").value || "").trim() || "gpt-image-1",
-        local_backend_mode: getSelectedLocalEngineMode(),
-        local_qil_path: ($("#local-qil-path-input").value || "").trim(),
-        local_sdcpp_path: ($("#local-sdcpp-path-input")?.value || "").trim(),
-        local_sdcpp_models_dir: ($("#local-sdcpp-models-dir-input")?.value || "").trim(),
-        local_sdcpp_vram_gb: $("#local-sdcpp-vram-select")?.value || "auto",
+        cloud_protocol: $("#cloud-protocol-select")?.value || "auto",
+        cloud_auth_mode: $("#cloud-auth-mode-select")?.value || "auto",
+        cloud_key_pool_mode: $("#cloud-key-pool-mode-select")?.value || "client_rotate",
+        cloud_backup_base: ($("#cloud-backup-url-input")?.value || "").trim(),
+        cloud_exact_url: Boolean($("#cloud-exact-url-switch")?.checked) || nextBase.endsWith("#"),
+        allow_private_cloud_relay: Boolean($("#allow-private-relay-switch")?.checked),
       };
       if (rawKey) patch.cloud_api_key = rawKey;
+      const curMode = getSelectedLocalEngineMode();
+      const curQil = ($("#local-qil-path-input").value || "").trim();
+      const curSd = ($("#local-sdcpp-path-input")?.value || "").trim();
+      const curMd = ($("#local-sdcpp-models-dir-input")?.value || "").trim();
+      const curVram = $("#local-sdcpp-vram-select")?.value || "auto";
+      if (curMode !== (serverSettings.local_backend_mode || "auto")) patch.local_backend_mode = curMode;
+      if (curQil !== (serverSettings.saved_local_qil_path || "")) patch.local_qil_path = curQil;
+      if (curSd !== (serverSettings.saved_local_sdcpp_path || "")) patch.local_sdcpp_path = curSd;
+      if (curMd !== (serverSettings.saved_local_sdcpp_models_dir || "")) patch.local_sdcpp_models_dir = curMd;
+      if (curVram !== (serverSettings.local_sdcpp_vram_gb || "auto")) patch.local_sdcpp_vram_gb = curVram;
       try {
         serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify(patch) });
         environment = await apiJson("/api/setup/inspect");
-        syncEnvironmentUI(true);
+        syncEnvironmentUI({ hydrateLocal: false, hydrateCloud: true, hydrateVideo: false });
+        const cResBox = $("#cloud-test-result");
+        if (cResBox && /尚未保存/.test(cResBox.textContent || "")) {
+          cResBox.textContent = (cResBox.textContent || "").replace(/（测试通过，尚未保存[^）]*）/g, "");
+        }
         if (hadKey && nextBase !== prevBase && !rawKey && !serverSettings.cloud_api_key_set) {
           showToast("接口地址已变更，为防密钥外泄已自动清空旧 API Key，请重新填写新密钥");
         } else {
@@ -1526,7 +1684,14 @@
         showToast(msg);
         return;
       }
-      if (!keyVal && !serverSettings.cloud_api_key_set) {
+      const protoVal = $("#cloud-protocol-select")?.value || "auto";
+      const authVal = $("#cloud-auth-mode-select")?.value || "auto";
+      const poolVal = $("#cloud-key-pool-mode-select")?.value || "client_rotate";
+      const exactVal = Boolean($("#cloud-exact-url-switch")?.checked) || baseVal.endsWith("#");
+      const allowLanVal = Boolean($("#allow-private-relay-switch")?.checked);
+      const isComfyHint = protoVal === "comfyui" || (protoVal === "auto" && (baseVal.includes(":8188") || /\/prompt\/?$/i.test(baseVal)));
+      const keyOptional = protoVal === "pollinations" || isComfyHint || authVal === "none";
+      if (!keyVal && !keyOptional && !serverSettings.cloud_api_key_set) {
         const msg = "请先填写云端 API Key 后再测试连通";
         if (resBox) { resBox.hidden = false; resBox.className = "cloud-test-result err"; resBox.textContent = msg; }
         showToast(msg);
@@ -1543,13 +1708,30 @@
           cloud_api_base: baseVal,
           cloud_model: ($("#cloud-model-input").value || "").trim() || "gpt-image-1",
           cloud_api_key: keyVal,
+          cloud_protocol: protoVal,
+          cloud_auth_mode: authVal,
+          cloud_key_pool_mode: poolVal,
+          cloud_exact_url: exactVal,
+          allow_private_cloud_relay: allowLanVal,
         };
         const res = await apiJson("/api/setup/test-cloud", { method: "POST", body: JSON.stringify(payload) });
+        const hasUnsaved = Boolean(
+          keyVal
+          || baseVal !== (serverSettings.cloud_api_base || "")
+          || payload.cloud_model !== (serverSettings.cloud_model || "gpt-image-1")
+          || protoVal !== (serverSettings.cloud_protocol || "auto")
+          || authVal !== (serverSettings.cloud_auth_mode || "auto")
+          || poolVal !== (serverSettings.cloud_key_pool_mode || "client_rotate")
+          || (($("#cloud-backup-url-input")?.value || "").trim() !== (serverSettings.cloud_backup_base || ""))
+          || exactVal !== Boolean(serverSettings.cloud_exact_url)
+          || allowLanVal !== Boolean(serverSettings.allow_private_cloud_relay)
+        );
+        const unsavedSuffix = res.ok && hasUnsaved ? "（测试通过，尚未保存，请点击「保存引擎配置」）" : "";
         if (resBox) {
           resBox.className = `cloud-test-result ${res.ok ? "ok" : "err"}`;
-          resBox.textContent = res.message;
+          resBox.textContent = `${res.message}${unsavedSuffix}`;
         }
-        showToast(res.ok ? "云端接口测试通过（记得点“保存引擎配置”）" : res.message);
+        showToast(res.ok ? (hasUnsaved ? "云端接口测试通过（记得点“保存引擎配置”）" : "云端接口连通正常") : res.message);
       } catch (err) {
         if (resBox) {
           resBox.className = "cloud-test-result err";
@@ -1736,13 +1918,99 @@
       refreshVideoDomainWarn();
     });
     $("#video-custom-model-input")?.addEventListener("input", refreshVideoDomainWarn);
-    $("#video-url-input")?.addEventListener("input", refreshVideoDomainWarn);
+    $("#video-url-input")?.addEventListener("input", () => {
+      syncVideoRegionFromUrl();
+      refreshVideoDomainWarn();
+    });
+    $("#toggle-video-import-btn")?.addEventListener("click", () => {
+      const box = $("#video-import-box");
+      const btn = $("#toggle-video-import-btn");
+      if (!box) return;
+      box.hidden = !box.hidden;
+      if (btn) btn.setAttribute("aria-expanded", String(!box.hidden));
+      if (!box.hidden) $("#video-import-textarea")?.focus();
+    });
+    $("#cancel-video-import-btn")?.addEventListener("click", () => {
+      const box = $("#video-import-box");
+      const btn = $("#toggle-video-import-btn");
+      if (box) box.hidden = true;
+      if (btn) btn.setAttribute("aria-expanded", "false");
+    });
+    $("#apply-video-import-btn")?.addEventListener("click", async () => {
+      const raw = ($("#video-import-textarea")?.value || "").trim();
+      if (!raw) {
+        showToast("请先粘贴视频接口配置文本（支持 cURL / cherrystudio:// / chatbox:// / NextChat / .env）");
+        return;
+      }
+      const parseBtn = $("#apply-video-import-btn");
+      if (parseBtn) parseBtn.disabled = true;
+      try {
+        const parsed = await apiJson("/api/setup/parse-import", {
+          method: "POST",
+          body: JSON.stringify({ text: raw }),
+        });
+        const filled = [];
+        if (parsed.api_base && $("#video-url-input")) {
+          $("#video-url-input").value = parsed.api_base;
+          syncVideoRegionFromUrl();
+          filled.push("接口地址");
+        }
+        if (parsed.api_key && $("#video-key-input")) {
+          $("#video-key-input").value = parsed.api_key;
+          filled.push("密钥");
+        }
+        if (parsed.model && $("#video-model-select")) {
+          const mSel = $("#video-model-select");
+          const cIn = $("#video-custom-model-input");
+          const matched = Array.from(mSel.options || []).some((o) => o.value === parsed.model);
+          if (matched) {
+            mSel.value = parsed.model;
+            if (cIn) cIn.hidden = true;
+          } else {
+            mSel.value = "__custom__";
+            if (cIn) {
+              cIn.value = parsed.model;
+              cIn.hidden = false;
+            }
+          }
+          filled.push("模型名");
+        }
+        if (parsed.auth_mode && $("#video-auth-mode-select")) {
+          _setSelectValueSafe($("#video-auth-mode-select"), parsed.auth_mode, "auto");
+        }
+        if (typeof parsed.exact_url === "boolean" && $("#video-exact-url-switch")) {
+          $("#video-exact-url-switch").checked = parsed.exact_url;
+        }
+        refreshVideoDomainWarn();
+        const box = $("#video-import-box");
+        const btn = $("#toggle-video-import-btn");
+        if (box) box.hidden = true;
+        if (btn) btn.setAttribute("aria-expanded", "false");
+        if ($("#video-import-textarea")) $("#video-import-textarea").value = "";
+        const warnText = Array.isArray(parsed.warnings) && parsed.warnings.length
+          ? `；注意：${parsed.warnings.join(" / ")}`
+          : "";
+        showToast(
+          filled.length
+            ? `已解析填入 ${filled.join("、")}（请点击「测试视频连通」后保存）${warnText}`
+            : `未能从文本中识别出视频接口地址或密钥，请检查粘贴内容${warnText}`
+        );
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        if (parseBtn) parseBtn.disabled = false;
+      }
+    });
 
     $("#clear-video-key-btn")?.addEventListener("click", async () => {
       try {
         serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify({ clear_video_api_key: true }) });
         environment = await apiJson("/api/setup/inspect");
         syncEnvironmentUI({ hydrateLocalCloud: false, hydrateVideo: true });
+        const vResBox = $("#video-test-result");
+        if (vResBox && /尚未保存/.test(vResBox.textContent || "")) {
+          vResBox.textContent = (vResBox.textContent || "").replace(/（测试通过，尚未保存[^）]*）/g, "");
+        }
         const resBox = $("#video-test-result");
         if (resBox) resBox.hidden = true;
         if (serverSettings.video_api_key_from_env) {
@@ -1761,13 +2029,23 @@
       const nextBase = ($("#video-url-input")?.value || "").trim();
       const rawKey = ($("#video-key-input")?.value || "").trim();
       const effModel = getEffectiveSettingsVideoModel();
+      if (!nextBase) {
+        showToast("请先填写视频接口地址（Base URL）");
+        return;
+      }
       if (!effModel) {
         showToast("请选择或填写视频模型名称");
         return;
       }
       const patch = {
         video_provider: $("#video-provider-select")?.value || "dashscope_wan",
+        video_dialect: $("#video-dialect-select")?.value || "auto",
         video_api_base: nextBase,
+        video_backup_base: ($("#video-backup-url-input")?.value || "").trim(),
+        video_auth_mode: $("#video-auth-mode-select")?.value || "auto",
+        video_key_pool_mode: $("#video-key-pool-mode-select")?.value || "client_rotate",
+        video_exact_url: Boolean($("#video-exact-url-switch")?.checked) || nextBase.endsWith("#"),
+        allow_private_cloud_relay: Boolean($("#video-allow-private-relay-switch")?.checked ?? $("#allow-private-relay-switch")?.checked),
         video_model: effModel,
         ffmpeg_path: ($("#ffmpeg-path-input")?.value || "").trim(),
       };
@@ -1776,6 +2054,10 @@
         serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify(patch) });
         environment = await apiJson("/api/setup/inspect");
         syncEnvironmentUI({ hydrateLocalCloud: false, hydrateVideo: true });
+        const vResBox = $("#video-test-result");
+        if (vResBox && /尚未保存/.test(vResBox.textContent || "")) {
+          vResBox.textContent = (vResBox.textContent || "").replace(/（测试通过，尚未保存[^）]*）/g, "");
+        }
         if (hadKey && nextBase !== prevBase && !rawKey && !serverSettings.video_api_key_set) {
           showToast("视频接口地址已变更，为防密钥外泄已自动清空旧密钥，请重新填写");
         } else {
@@ -1786,18 +2068,31 @@
       }
     });
 
+    $("#allow-private-relay-switch")?.addEventListener("change", (ev) => {
+      const vSw = $("#video-allow-private-relay-switch");
+      if (vSw) vSw.checked = Boolean(ev.target?.checked);
+    });
+    $("#video-allow-private-relay-switch")?.addEventListener("change", (ev) => {
+      const iSw = $("#allow-private-relay-switch");
+      if (iSw) iSw.checked = Boolean(ev.target?.checked);
+    });
     $("#test-video-btn")?.addEventListener("click", async () => {
       const btn = $("#test-video-btn");
       const resBox = $("#video-test-result");
       const provider = $("#video-provider-select")?.value || "dashscope_wan";
+      const dialectVal = $("#video-dialect-select")?.value || "auto";
+      const authVal = $("#video-auth-mode-select")?.value || "auto";
+      const poolVal = $("#video-key-pool-mode-select")?.value || "client_rotate";
       const baseVal = ($("#video-url-input")?.value || "").trim();
       const keyVal = ($("#video-key-input")?.value || "").trim();
       const modelVal = getEffectiveSettingsVideoModel();
+      const exactVal = Boolean($("#video-exact-url-switch")?.checked) || baseVal.endsWith("#");
+      const allowLanVal = Boolean($("#video-allow-private-relay-switch")?.checked ?? $("#allow-private-relay-switch")?.checked);
       if (!baseVal) {
         showToast("请先填写视频接口地址");
         return;
       }
-      if (!keyVal && !serverSettings.video_api_key_set) {
+      if (!keyVal && authVal !== "none" && !serverSettings.video_api_key_set) {
         showToast("请先填写视频 API Key 后再测试连通");
         return;
       }
@@ -1812,16 +2107,31 @@
           method: "POST",
           body: JSON.stringify({
             video_provider: provider,
+            video_dialect: dialectVal,
+            video_auth_mode: authVal,
+            video_key_pool_mode: poolVal,
+            video_exact_url: exactVal,
+            allow_private_cloud_relay: allowLanVal,
             video_api_base: baseVal,
             video_model: modelVal,
             video_api_key: keyVal,
           }),
         });
+        const hasUnsaved = Boolean(
+          keyVal
+          || provider !== (serverSettings.video_provider || "dashscope_wan")
+          || baseVal !== (serverSettings.video_api_base || "")
+          || modelVal !== (serverSettings.video_model || "")
+          || dialectVal !== (serverSettings.video_dialect || "auto")
+          || authVal !== (serverSettings.video_auth_mode || "auto")
+          || exactVal !== Boolean(serverSettings.video_exact_url)
+        );
+        const unsavedSuffix = res.ok && hasUnsaved ? "（测试通过，尚未保存，请点击「保存视频配置」）" : "";
         if (resBox) {
           resBox.className = `cloud-test-result ${res.ok ? "ok" : "err"}`;
-          resBox.textContent = res.message;
+          resBox.textContent = `${res.message}${unsavedSuffix}`;
         }
-        showToast(res.ok ? "视频接口测试通过（记得点“保存视频配置”）" : res.message);
+        showToast(res.ok ? (hasUnsaved ? "视频接口测试通过（记得点“保存视频配置”）" : "视频接口连通正常") : res.message);
       } catch (err) {
         if (resBox) {
           resBox.className = "cloud-test-result err";
@@ -1871,6 +2181,10 @@
         }
         environment = await apiJson("/api/setup/inspect");
         syncEnvironmentUI({ hydrateLocalCloud: false, hydrateVideo: true });
+        const vResBox = $("#video-test-result");
+        if (vResBox && /尚未保存/.test(vResBox.textContent || "")) {
+          vResBox.textContent = (vResBox.textContent || "").replace(/（测试通过，尚未保存[^）]*）/g, "");
+        }
         showToast(st.error || st.stageText || "FFmpeg 安装已结束");
       } catch (err) {
         ffmpegPollFailCount += 1;

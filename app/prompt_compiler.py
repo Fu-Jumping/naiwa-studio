@@ -1684,3 +1684,63 @@ def compile_video_prompt(
         "negative_prompt": neg_str,
         "conflicts_resolved": conflicts_resolved,
     }
+
+
+def compile_cloud_instruction(
+    task: CompiledTask,
+    *,
+    protocol: str = "openai_edits",
+    dropped_blank_canvas: bool = False,
+) -> str:
+    """Compile a cloud-friendly prompt without touching local Qwen `compile_task()` snapshots.
+
+    Handles both `dropped_blank_canvas=True` (strips `<image1>` blank canvas framing sentences and
+    shifts `<imageN>` down) and `solid_white_canvas` stickers (never emits contradictory anti-white text).
+    """
+    text = str(task.instruction or "").strip()
+    if not text:
+        return text
+    if protocol == "dashscope_image" or not dropped_blank_canvas:
+        return text
+
+    is_white_sticker = bool(
+        task.canvas_color == (255, 255, 255)
+        and (
+            "纯白" in text
+            or "白色背景" in text
+            or "白底" in text
+            or "表情包" in text
+            or "sticker" in text.lower()
+        )
+    )
+
+    cleaned = text
+    # Cover real template phrasings (including optional "的")
+    cleaned = re.sub(
+        r"在\s*<image1>\s*的?(?:空白(?:画布|背景)?|纯[白黑灰]色?(?:的)?(?:画布|背景)?|画布)上(?:全新)?(?:构图|绘制|创作)[，,。；;]?",
+        "全新构图绘制：",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"(?:以|参考|使用)\s*<image1>\s*(?:作为|为)?(?:空白)?(?:画布|底图)[，,。；;]?",
+        "",
+        cleaned,
+    )
+    cleaned = cleaned.replace("<image1>", "目标画幅")
+
+    # Shift `<imageN>` (N >= 2) down by 1 to match the stripped cloud reference image list
+    def _shift_tag(match: re.Match[str]) -> str:
+        idx = int(match.group(1))
+        if idx >= 2:
+            return f"第 {idx - 1} 张参考图"
+        return "目标画幅"
+
+    cleaned = re.sub(r"<image(\d+)>", _shift_tag, cleaned)
+    cleaned = re.sub(r"[，,]{2,}", "，", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+
+    if is_white_sticker:
+        prefix = "请根据以下描述绘制一张干净的纯白背景角色插画/表情包（参考图仅用于锁定角色五官特征与画风质感，切勿原样照搬三视图排版）："
+    else:
+        prefix = "请根据以下描述全新创作一张完整插画（参考图仅用于锁定角色五官特征与画风质感，切勿原样照搬三视图排版或保留空白底图）："
+    return f"{prefix}{cleaned}"

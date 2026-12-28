@@ -15,8 +15,26 @@ LOG_MAX_BYTES = 1_000_000
 LOG_BACKUP_COUNT = 3
 LOG_FORMAT = "%(asctime)s %(levelname)s [%(threadName)s] %(name)s: %(message)s"
 
-_SK_RE = re.compile(r"sk-[A-Za-z0-9_\-]{8,}")
-_BEARER_RE = re.compile(r"(Bearer\s+)(?!Bearer\b)\S+", re.IGNORECASE)
+_SK_RE = re.compile(r"\b(?:sk-[A-Za-z0-9_\-]{8,}|AIza[A-Za-z0-9_\-]{20,}|FK-[A-Za-z0-9_\-]{6,}|r8_[A-Za-z0-9]{8,})\b")
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\.[A-Za-z0-9_\-]{8,}\b")
+_BEARER_RE = re.compile(
+    r"(\b(?:Authorization\s*[:=]\s*(?:Bearer|Key|Token|APPCODE)|Bearer|APPCODE)\s+)(?!(?:Bearer|Key|Token|APPCODE)\b)\S+",
+    re.IGNORECASE,
+)
+_AUTH_HDR_KV_RE = re.compile(
+    r"(\b(?:x-api-key|x-goog-api-key|x-key|x-auth-token|x-access-token|mj-api-secret|cf-access-client-secret|x-cashu|proxy-authorization)\s*[:=]\s*[\"']?)([^\"'\s,;}\]]+)",
+    re.IGNORECASE,
+)
+_PROXY_URL_CREDS_RE = re.compile(r"((?:https?|socks(?:4a?|5h?)?)://)([^:@/\s]+):([^@/\s]+)@", re.IGNORECASE)
+_QUERY_KEY_RE = re.compile(
+    r"([?&](?:key|api_key|apikey|access_token|token|Signature|X-Amz-Signature|X-Amz-Credential|OSSAccessKeyId|X-Goog-Signature|sig)=)[^&\s\"']+",
+    re.IGNORECASE,
+)
+_PROXY_PATH_KEY_RE = re.compile(r"(/proxy(?:-plus)?/)[^/?&\s\"']+", re.IGNORECASE)
+_JSON_APIKEY_RE = re.compile(
+    r'("(?:apiKey|api_key|secretKey|secret_key|access_token|authorization|x-key|x-api-key|x-goog-api-key|cf-access-client-secret)"\s*:\s*")[^"]+(")',
+    re.IGNORECASE,
+)
 
 _LOCK = threading.Lock()
 _SECRETS: set[str] = set()
@@ -26,29 +44,63 @@ _ORIG_EXCEPTHOOK: Any = None
 _EXCEPTHOOK_INSTALLED = False
 
 
-def register_secret(value: str | None) -> None:
-    """Register a sensitive string so it is always masked as `***` in logs and exports."""
+def expand_secret_variants(value: str | None) -> set[str]:
+    """Expand composite keys (comma pools, Kling AK|SK / AK:SK, URL-encoded forms) into redactable variants."""
+    variants: set[str] = set()
     if not value:
-        return
+        return variants
     clean = str(value).strip()
     if len(clean) < 4:
+        return variants
+    import urllib.parse
+
+    variants.add(clean)
+    variants.add(urllib.parse.quote(clean, safe=""))
+    for sep in (",", "|", ":"):
+        if sep in clean:
+            for part in clean.split(sep):
+                p = part.strip()
+                if len(p) >= 4:
+                    variants.add(p)
+                    variants.add(urllib.parse.quote(p, safe=""))
+    return variants
+
+
+def register_secret_variants(value: str | None) -> None:
+    """Register a secret plus its split pool / AK|SK / URL-encoded variants for redaction."""
+    vars_set = expand_secret_variants(value)
+    if not vars_set:
         return
     with _LOCK:
-        _SECRETS.add(clean)
+        _SECRETS.update(vars_set)
 
 
-def redact_text(text: str) -> str:
-    """Mask registered secret literals, `sk-...` tokens, and `Bearer ...` credentials."""
+def register_secret(value: str | None) -> None:
+    """Register a sensitive string (and composite variants) so it is always masked as `***`."""
+    register_secret_variants(value)
+
+
+def redact_text(text: str, extra_secrets: tuple[str, ...] | list[str] | set[str] | None = None) -> str:
+    """Mask registered & ephemeral secrets (with split variants), token patterns, proxy creds, JWT & headers."""
     if not text:
         return text
     out = str(text)
     with _LOCK:
-        secrets = sorted(_SECRETS, key=len, reverse=True)
-    for sec in secrets:
+        combined = set(_SECRETS)
+    if extra_secrets:
+        for es in extra_secrets:
+            combined.update(expand_secret_variants(es))
+    for sec in sorted(combined, key=len, reverse=True):
         if sec in out:
             out = out.replace(sec, "***")
+    out = _PROXY_URL_CREDS_RE.sub(r"\1***:***@", out)
+    out = _JWT_RE.sub("***", out)
     out = _SK_RE.sub("***", out)
     out = _BEARER_RE.sub(r"\1***", out)
+    out = _AUTH_HDR_KV_RE.sub(r"\1***", out)
+    out = _QUERY_KEY_RE.sub(r"\1***", out)
+    out = _PROXY_PATH_KEY_RE.sub(r"\1***", out)
+    out = _JSON_APIKEY_RE.sub(r"\1***\2", out)
     return out
 
 
@@ -89,16 +141,17 @@ class _RedactingFormatter(logging.Formatter):
 
 def _thread_excepthook(args: threading.ExceptHookArgs) -> None:
     try:
+        import traceback
+
         tname = args.thread.name if args.thread is not None else "unknown"
+        tb_txt = "".join(traceback.format_exception(args.exc_type, args.exc_value, args.exc_traceback))
         logging.getLogger("naiwa.thread").error(
-            "Uncaught exception in thread %s",
+            "Uncaught exception in thread %s: %s",
             tname,
-            exc_info=(args.exc_type, args.exc_value, args.exc_traceback),
+            redact_text(tb_txt),
         )
     except Exception:
         pass
-    if _ORIG_EXCEPTHOOK is not None and _ORIG_EXCEPTHOOK is not _thread_excepthook:
-        _ORIG_EXCEPTHOOK(args)
 
 
 def _install_excepthook() -> None:

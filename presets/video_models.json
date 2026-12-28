@@ -71,6 +71,7 @@
         },
         {
           "id": "happywan",
+          "api_schema": "unified_media",
           "label": "HappyWan（最长 45 秒 · 须专属域名）",
           "modes": ["t2v", "i2v", "fl2v", "r2v"],
           "min_duration": 2,
@@ -96,6 +97,7 @@
         },
         {
           "id": "happywan-prime",
+          "api_schema": "unified_media",
           "label": "HappyWan Prime（最长 45 秒 · 须专属域名）",
           "modes": ["t2v", "i2v", "fl2v", "r2v"],
           "min_duration": 2,
@@ -121,6 +123,7 @@
         },
         {
           "id": "wan3.0-video",
+          "api_schema": "unified_media",
           "label": "Wan 3.0 Video（最长 30 秒 · 须专属域名）",
           "modes": ["t2v", "i2v", "fl2v", "r2v"],
           "min_duration": 2,
@@ -146,6 +149,7 @@
         },
         {
           "id": "wan2.7-i2v",
+          "api_schema": "unified_media",
           "label": "Wan 2.7 I2V（支持首尾帧过渡）",
           "modes": ["i2v", "fl2v"],
           "min_duration": 2,
@@ -170,6 +174,7 @@
         },
         {
           "id": "wan2.7-t2v",
+          "api_schema": "unified_media",
           "label": "Wan 2.7 T2V（纯文生视频）",
           "modes": ["t2v"],
           "min_duration": 5,
@@ -194,6 +199,7 @@
         },
         {
           "id": "wan2.7-r2v",
+          "api_schema": "unified_media",
           "label": "Wan 2.7 R2V（多图参考锁角色）",
           "modes": ["r2v"],
           "min_duration": 5,
@@ -461,6 +467,12 @@
           "id": "global",
           "label": "国际版（api.minimax.io）",
           "api_base": "https://api.minimax.io"
+        },
+        {
+          "id": "custom",
+          "label": "自定义中转地址",
+          "api_base": "",
+          "placeholder": "https://your-relay.example.com"
         }
       ],
       "models": [
@@ -848,6 +860,12 @@
           "id": "intl",
           "label": "国际版（BytePlus）",
           "api_base": "https://ark.ap-southeast.bytepluses.com/api/v3"
+        },
+        {
+          "id": "custom",
+          "label": "自定义中转地址",
+          "api_base": "",
+          "placeholder": "https://your-relay.example.com/api/v3"
         }
       ],
       "models": [
@@ -1143,6 +1161,17 @@
       "supports_custom_model": true,
       "supports_server_cancel": false,
       "auth_hint": "填入 OpenAI 或兼容聚合平台（如 OneAPI / NewAPI）的基础地址与密钥，可自由输入任意模型名。",
+      "dialects": [
+        { "id": "auto", "label": "自动识别（推荐）" },
+        { "id": "openai_videos", "label": "OpenAI /v1/videos 标准" },
+        { "id": "newapi_video", "label": "NewAPI / Kie / 通用聚合" },
+        { "id": "kling_video", "label": "可灵原生（AK|SK JWT）" },
+        { "id": "gemini_veo", "label": "Google Veo 原生" },
+        { "id": "chat_video", "label": "对话接口流式返回视频" },
+        { "id": "duomi_video", "label": "多米中转方言" },
+        { "id": "grsai_video", "label": "GrsAI 异步轮询方言" },
+        { "id": "suchuang_video", "label": "速创表单提交方言" }
+      ],
       "regions": [
         {
           "id": "official",

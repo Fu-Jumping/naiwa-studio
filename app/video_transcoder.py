@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any, Callable
@@ -28,13 +29,23 @@ _VIDEO_STREAM_RE = re.compile(
     r"Stream\s+#\d+:\d+.*?Video:.*?(\d{2,5})x(\d{2,5})(?:[^\r\n]*?(\d+(?:\.\d+)?)\s*fps)?",
     re.IGNORECASE,
 )
-_AUDIO_STREAM_RE = re.compile(r"Stream\s+#\d+:\d+.*?Audio:", re.IGNORECASE)
+_VIDEO_CODEC_RE = re.compile(
+    r"Stream\s+#\d+:\d+.*?Video:\s*([a-zA-Z0-9_]+)(?:\s*\([^)]*\))*,\s*([a-zA-Z0-9_]+)",
+    re.IGNORECASE,
+)
+_AUDIO_STREAM_RE = re.compile(r"Stream\s+#\d+:\d+.*?Audio:\s*([a-zA-Z0-9_]+)?", re.IGNORECASE)
+_INPUT_FMT_RE = re.compile(r"Input\s+#0,\s*([a-zA-Z0-9_,]+)\s*,", re.IGNORECASE)
 _HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
 _ENCODER_CANDIDATES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("libx264", ("-c:v", "libx264", "-preset", "veryfast", "-crf", "20")),
     ("h264_mf", ("-c:v", "h264_mf", "-b:v", "3M")),
     ("libopenh264", ("-c:v", "libopenh264", "-b:v", "3M")),
     ("mpeg4", ("-c:v", "mpeg4", "-q:v", "4")),
+)
+_WEBVIEW_H264_ENCODERS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("libx264", ("-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p")),
+    ("h264_mf", ("-c:v", "h264_mf", "-b:v", "4M", "-pix_fmt", "yuv420p")),
+    ("libopenh264", ("-c:v", "libopenh264", "-b:v", "4M", "-pix_fmt", "yuv420p")),
 )
 
 
@@ -260,14 +271,24 @@ def probe_video_info(
     width = 0
     height = 0
     fps = 0.0
+    video_codec = ""
+    pix_fmt = ""
     vid_match = _VIDEO_STREAM_RE.search(output)
     if vid_match:
         width = int(vid_match.group(1))
         height = int(vid_match.group(2))
         if vid_match.group(3):
             fps = round(float(vid_match.group(3)), 3)
+    codec_match = _VIDEO_CODEC_RE.search(output)
+    if codec_match:
+        video_codec = codec_match.group(1).lower()
+        pix_fmt = codec_match.group(2).lower()
 
-    has_audio = bool(_AUDIO_STREAM_RE.search(output))
+    audio_match = _AUDIO_STREAM_RE.search(output)
+    has_audio = bool(audio_match)
+    audio_codec = (audio_match.group(1) or "").lower() if audio_match else ""
+    fmt_match = _INPUT_FMT_RE.search(output)
+    container = (fmt_match.group(1) or "").lower() if fmt_match else ""
     if width <= 0 or height <= 0:
         raise RuntimeError(f"无法读取视频画面尺寸：{src.name}")
 
@@ -277,7 +298,365 @@ def probe_video_info(
         "duration_sec": duration_sec,
         "fps": fps,
         "has_audio": has_audio,
+        "video_codec": video_codec,
+        "pix_fmt": pix_fmt,
+        "audio_codec": audio_codec,
+        "container": container,
     }
+
+
+def _parse_hls_attr_uri(line: str) -> str:
+    """Extract URI="..." value from `#EXT-X-KEY:` or `#EXT-X-MAP:` directives."""
+    m = re.search(r'URI\s*=\s*"([^"]+)"', line, flags=re.IGNORECASE)
+    if m:
+        return m.group(1).strip()
+    m2 = re.search(r"URI\s*=\s*([^,\s]+)", line, flags=re.IGNORECASE)
+    return m2.group(1).strip().strip("'\"") if m2 else ""
+
+
+def _validate_hls_remote_uri(abs_uri: str) -> str:
+    """Strictly allow only http/https URIs when fetching remote HLS playlists/segments."""
+    u = (abs_uri or "").strip()
+    if not u or u.startswith("\\\\") or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in u):
+        raise ValueError("HLS 播放列表包含非法或不支持的地址。")
+    parsed = urllib.parse.urlsplit(u)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+        raise ValueError(f"出于安全考虑，已拦截 HLS 中非 http/https 地址：{parsed.scheme or 'unknown'}")
+    return u
+
+
+def _validate_local_m3u8_safety(m3u8_path: Path) -> bool:
+    """Ensure local `.m3u8` only references plain relative filenames inside `m3u8_path.parent`.
+
+    Returns True when the playlist uses `#EXT-X-KEY` (needs `crypto` in whitelist).
+    """
+    parent_resolved = m3u8_path.parent.resolve()
+    text = m3u8_path.read_text(encoding="utf-8", errors="replace")
+    uses_crypto = False
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        uri_candidate = ""
+        if line.upper().startswith("#EXT-X-KEY"):
+            if "METHOD=NONE" not in line.upper().replace(" ", ""):
+                uses_crypto = True
+            uri_candidate = _parse_hls_attr_uri(line)
+        elif line.upper().startswith("#EXT-X-MAP"):
+            uri_candidate = _parse_hls_attr_uri(line)
+        elif line.startswith("#"):
+            continue
+        else:
+            uri_candidate = line
+        if not uri_candidate:
+            continue
+        low = uri_candidate.lower()
+        if "://" in uri_candidate or low.startswith("file:") or uri_candidate.startswith(("/", "\\")):
+            raise ValueError("本地 HLS 播放列表包含远程或绝对路径引用，已拦截。")
+        if ".." in Path(uri_candidate).parts or (len(uri_candidate) >= 2 and uri_candidate[1] == ":"):
+            raise ValueError("本地 HLS 播放列表包含越权路径引用，已拦截。")
+        resolved_target = (m3u8_path.parent / uri_candidate).resolve()
+        try:
+            resolved_target.relative_to(parent_resolved)
+        except ValueError as exc:
+            raise ValueError("本地 HLS 播放列表引用超出隔离临时目录，已拦截。") from exc
+    return uses_crypto
+
+
+def download_hls_to_local_dir(
+    m3u8_file: Path,
+    base_url: str,
+    dest_dir: Path,
+    *,
+    headers: dict[str, str] | None = None,
+    allow_loopback: bool = False,
+    allow_private_lan: bool = False,
+    cancel_event: threading.Event | None = None,
+    max_total_bytes: int = 300 * 1024 * 1024,
+    max_segments: int = 300,
+    max_depth: int = 2,
+) -> tuple[Path, bool]:
+    """Download remote HLS playlist & segments through safe Python HTTP into `dest_dir` and rewrite local.m3u8."""
+    from app.cloud_media import download_media_safely
+
+    dest = Path(dest_dir)
+    dest.mkdir(parents=True, exist_ok=True)
+    cur_playlist_path = Path(m3u8_file)
+    cur_url = _validate_hls_remote_uri(base_url)
+    bytes_used = 0
+    seg_count = 0
+    key_count = 0
+    map_count = 0
+    has_crypto = False
+
+    def _fetch_bytes_capped(target_url: str, out_name: str, *, strict_magic: bool = False) -> Path:
+        nonlocal bytes_used
+        remain = max_total_bytes - bytes_used
+        if remain <= 0:
+            raise RuntimeError("HLS 视频总下载体积超过 300 MB 安全上限。")
+        out_path = dest / out_name
+        info = download_media_safely(
+            target_url,
+            out_path,
+            media_kind="video",
+            api_base=cur_url,
+            allow_loopback=allow_loopback,
+            allow_private_lan=allow_private_lan,
+            headers=headers,
+            max_bytes=remain,
+            cancel_event=cancel_event,
+            strict_magic=strict_magic,
+        )
+        bytes_used += int(info.get("bytes_size") or 0)
+        return out_path
+
+    # Follow master playlist -> highest-bandwidth variant playlist (depth <= max_depth)
+    depth = 0
+    while True:
+        raw_text = cur_playlist_path.read_text(encoding="utf-8", errors="replace")
+        lines = raw_text.splitlines()
+        variants: list[tuple[int, str]] = []
+        i = 0
+        while i < len(lines):
+            ln = lines[i].strip()
+            if ln.upper().startswith("#EXT-X-STREAM-INF"):
+                bw_m = re.search(r"BANDWIDTH\s*=\s*(\d+)", ln, flags=re.IGNORECASE)
+                bw = int(bw_m.group(1)) if bw_m else 0
+                j = i + 1
+                while j < len(lines) and (not lines[j].strip() or lines[j].strip().startswith("#")):
+                    j += 1
+                if j < len(lines):
+                    variants.append((bw, lines[j].strip()))
+                    i = j
+            i += 1
+        if not variants:
+            break
+        if depth >= max_depth:
+            raise RuntimeError("HLS 主播放列表嵌套层数过多，已拒绝解析。")
+        variants.sort(key=lambda item: item[0], reverse=True)
+        next_uri = _validate_hls_remote_uri(urllib.parse.urljoin(cur_url, variants[0][1]))
+        depth += 1
+        cur_playlist_path = _fetch_bytes_capped(next_uri, f"playlist_{depth}.m3u8", strict_magic=False)
+        cur_url = next_uri
+
+    # Media playlist: fetch keys, init maps, and media segments via Python safe transport
+    rewritten_lines: list[str] = []
+    cached_uris: dict[str, str] = {}
+    for raw_line in cur_playlist_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if line.upper().startswith("#EXT-X-KEY"):
+            raw_uri = _parse_hls_attr_uri(line)
+            if raw_uri:
+                has_crypto = True
+                abs_uri = _validate_hls_remote_uri(urllib.parse.urljoin(cur_url, raw_uri))
+                if abs_uri not in cached_uris:
+                    key_count += 1
+                    local_name = f"key_{key_count}.key"
+                    _fetch_bytes_capped(abs_uri, local_name, strict_magic=False)
+                    cached_uris[abs_uri] = local_name
+                line = re.sub(r'URI\s*=\s*"[^"]+"|URI\s*=\s*[^,\s]+', f'URI="{cached_uris[abs_uri]}"', line, count=1, flags=re.IGNORECASE)
+            rewritten_lines.append(line)
+            continue
+        if line.upper().startswith("#EXT-X-MAP"):
+            raw_uri = _parse_hls_attr_uri(line)
+            if raw_uri:
+                abs_uri = _validate_hls_remote_uri(urllib.parse.urljoin(cur_url, raw_uri))
+                if abs_uri not in cached_uris:
+                    map_count += 1
+                    local_name = f"init_{map_count}.mp4"
+                    _fetch_bytes_capped(abs_uri, local_name, strict_magic=False)
+                    cached_uris[abs_uri] = local_name
+                line = re.sub(r'URI\s*=\s*"[^"]+"|URI\s*=\s*[^,\s]+', f'URI="{cached_uris[abs_uri]}"', line, count=1, flags=re.IGNORECASE)
+            rewritten_lines.append(line)
+            continue
+        if line.startswith("#"):
+            rewritten_lines.append(line)
+            continue
+        seg_count += 1
+        if seg_count > max_segments:
+            raise RuntimeError(f"HLS 视频分片数量超过上限（{max_segments} 片），已中止下载。")
+        abs_seg = _validate_hls_remote_uri(urllib.parse.urljoin(cur_url, line))
+        if abs_seg not in cached_uris:
+            ext = Path(urllib.parse.urlsplit(abs_seg).path).suffix.lower()
+            if ext not in (".ts", ".m4s", ".mp4", ".aac", ".m4a"):
+                ext = ".ts"
+            local_seg = f"seg_{seg_count:05d}{ext}"
+            _fetch_bytes_capped(abs_seg, local_seg, strict_magic=False)
+            cached_uris[abs_seg] = local_seg
+        rewritten_lines.append(cached_uris[abs_seg])
+
+    if seg_count == 0:
+        raise RuntimeError("HLS 播放列表中没有可下载的视频分片。")
+
+    local_m3u8 = dest / "local.m3u8"
+    local_m3u8.write_text("\n".join(rewritten_lines) + "\n", encoding="utf-8")
+    return local_m3u8, has_crypto
+
+
+def remux_hls_to_mp4(
+    m3u8_source: Path | str,
+    dst_mp4: Path,
+    *,
+    ffmpeg_path: str | Path | None = None,
+    cancel_event: threading.Event | None = None,
+    proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
+) -> Path:
+    """Remux a strictly LOCAL `.m3u8` playlist (downloaded via Python) into faststart MP4 atomically."""
+    src_str = str(m3u8_source or "").strip()
+    if not src_str:
+        raise ValueError("HLS 播放列表地址不能为空。")
+    if "://" in src_str or src_str.lower().startswith("file:") or src_str.startswith("\\\\"):
+        raise ValueError("出于安全考虑，FFmpeg 禁止直接拉取远端或协议 URL 的 HLS 播放列表。")
+    src_path = Path(src_str)
+    if not src_path.is_file():
+        raise FileNotFoundError(f"找不到本地 HLS 播放列表文件：{src_path}")
+    uses_crypto = _validate_local_m3u8_safety(src_path)
+    whitelist = "file,crypto" if uses_crypto else "file"
+
+    dst = Path(dst_mp4)
+    exe = _require_ffmpeg(ffmpeg_path)
+    tmp_out = _atomic_tmp_path(dst)
+    try:
+        base_cmd = [
+            str(exe),
+            "-y",
+            "-hide_banner",
+            "-loglevel",
+            "error",
+            "-protocol_whitelist",
+            whitelist,
+            "-allowed_extensions",
+            "ts,m4s,mp4,aac,m4a,key,m3u8",
+            "-i",
+            str(src_path),
+            "-c",
+            "copy",
+        ]
+        cmd_with_bsf = [*base_cmd, "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", "-f", "mp4", str(tmp_out)]
+        res = _run_ffmpeg(cmd_with_bsf, cancel_event=cancel_event, proc_register=proc_register)
+        if res.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
+            _cleanup_quietly(tmp_out)
+            cmd_no_bsf = [*base_cmd, "-movflags", "+faststart", "-f", "mp4", str(tmp_out)]
+            res2 = _run_ffmpeg(cmd_no_bsf, cancel_event=cancel_event, proc_register=proc_register)
+            if res2.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
+                err_txt = (res2.stderr or res.stderr or "").strip() or f"退出码 {res2.returncode}"
+                raise RuntimeError(f"HLS 视频流合并为 MP4 失败：{err_txt}")
+        os.replace(tmp_out, dst)
+        return dst
+    except Exception:
+        _cleanup_quietly(tmp_out)
+        raise
+
+
+def ensure_webview_playable_mp4(
+    src_mp4: Path,
+    *,
+    ffmpeg_path: str | Path | None = None,
+    cancel_event: threading.Event | None = None,
+    proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
+) -> tuple[bool, list[str]]:
+    """Whitelist-ensure WebView playability: MP4 container + H.264 `yuv420p` + even dims + AAC/MP3 audio."""
+    src = Path(src_mp4)
+    if not src.is_file():
+        raise FileNotFoundError(f"找不到视频文件：{src}")
+    exe = _require_ffmpeg(ffmpeg_path)
+    info = probe_video_info(src, ffmpeg_path=exe, cancel_event=cancel_event, proc_register=proc_register)
+    codec = str(info.get("video_codec") or "").lower()
+    pix = str(info.get("pix_fmt") or "").lower()
+    acodec = str(info.get("audio_codec") or "").lower()
+    container = str(info.get("container") or "").lower()
+    w = int(info.get("width") or 0)
+    h = int(info.get("height") or 0)
+    is_mp4_ok = (not container) or any(tok in container for tok in ("mp4", "mov", "m4a"))
+    is_video_ok = codec == "h264" and pix == "yuv420p" and (w % 2 == 0) and (h % 2 == 0) and is_mp4_ok
+    is_audio_ok = (not info.get("has_audio")) or (not acodec) or acodec in ("aac", "mp3")
+    if is_video_ok and is_audio_ok:
+        return False, []
+
+    tmp_out = _atomic_tmp_path(src)
+    try:
+        # Fast audio-only remux when video stream is already WebView-safe H.264 yuv420p even MP4
+        if is_video_ok and not is_audio_ok:
+            cmd_a = [
+                str(exe), "-y", "-hide_banner", "-loglevel", "error", "-i", str(src),
+                "-map", "0:v:0", "-c:v", "copy", "-map", "0:a?", "-c:a", "aac", "-b:a", "128k",
+                "-movflags", "+faststart", "-f", "mp4", str(tmp_out),
+            ]
+            res_a = _run_ffmpeg(cmd_a, cancel_event=cancel_event, proc_register=proc_register)
+            if res_a.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
+                os.replace(tmp_out, src)
+                return True, [f"已将音频编码（{acodec}）自动转为通用 AAC，避免浏览器播放静音。"]
+
+        # Always pad/scale odd dimensions to even so libx264/yuv420p never fails
+        vf_even = "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+        for encoder_name, encoder_args in _WEBVIEW_H264_ENCODERS:
+            _cleanup_quietly(tmp_out)
+            cmd = [
+                str(exe),
+                "-y",
+                "-hide_banner",
+                "-loglevel",
+                "error",
+                "-i",
+                str(src),
+                "-map",
+                "0:v:0",
+                "-vf",
+                vf_even,
+                *encoder_args,
+            ]
+            if info.get("has_audio"):
+                cmd.extend(["-map", "0:a?", "-c:a", "aac", "-b:a", "128k"])
+            cmd.extend(["-movflags", "+faststart", "-f", "mp4", str(tmp_out)])
+            res = _run_ffmpeg(cmd, cancel_event=cancel_event, proc_register=proc_register)
+            if res.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
+                os.replace(tmp_out, src)
+                _log.info("Transcoded %s (%s/%s/%s) to H.264 yuv420p via %s", src.name, codec, pix, acodec, encoder_name)
+                return True, [f"已将高规格编码（{codec or '未知'}/{pix or '未知'}）自动转为通用 H.264，避免浏览器黑屏。"]
+        _cleanup_quietly(tmp_out)
+        return False, [
+            f"视频编码为 {codec or '未知'}/{pix or '未知'}，当前 FFmpeg 缺少 H.264 编码器，部分浏览器可能黑屏但可下载后用播放器观看。"
+        ]
+    except Exception:
+        _cleanup_quietly(tmp_out)
+        raise
+
+
+def ensure_audio_track(
+    src_mp4: Path,
+    *,
+    ffmpeg_path: str | Path | None = None,
+    cancel_event: threading.Event | None = None,
+    proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
+) -> bool:
+    """Inject a silent AAC track via `anullsrc` when a video lacks audio (prevents concat/platform failures)."""
+    src = Path(src_mp4)
+    if not src.is_file():
+        raise FileNotFoundError(f"找不到视频文件：{src}")
+    exe = _require_ffmpeg(ffmpeg_path)
+    info = probe_video_info(src, ffmpeg_path=exe, cancel_event=cancel_event, proc_register=proc_register)
+    if info.get("has_audio"):
+        return False
+    tmp_out = _atomic_tmp_path(src)
+    try:
+        cmd = [
+            str(exe), "-y", "-hide_banner", "-loglevel", "error",
+            "-i", str(src),
+            "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
+            "-map", "0:v:0", "-map", "1:a:0",
+            "-c:v", "copy", "-c:a", "aac", "-shortest",
+            "-movflags", "+faststart", "-f", "mp4", str(tmp_out),
+        ]
+        res = _run_ffmpeg(cmd, cancel_event=cancel_event, proc_register=proc_register)
+        if res.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
+            raise RuntimeError(f"补齐静音音轨失败：{(res.stderr or '').strip() or f'退出码 {res.returncode}'}")
+        os.replace(tmp_out, src)
+        return True
+    except Exception:
+        _cleanup_quietly(tmp_out)
+        raise
 
 
 def extract_poster_png(

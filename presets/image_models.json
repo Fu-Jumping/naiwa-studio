@@ -1,0 +1,92 @@
+{
+  "schema_version": "2.0",
+  "defaults": {
+    "protocol": "auto",
+    "auth_mode": "auto",
+    "key_pool_mode": "client_rotate",
+    "model": "gpt-image-1",
+    "api_base": "https://api.openai.com/v1"
+  },
+  "protocols": [
+    {
+      "id": "auto",
+      "label": "自动识别（推荐）",
+      "endpoint_hint": "根据接口地址与模型名自动选择合适方式",
+      "default_api_base": "https://api.openai.com/v1",
+      "default_model": "gpt-image-1",
+      "default_auth_mode": "auto"
+    },
+    {
+      "id": "openai_edits",
+      "label": "OpenAI 多图编辑（/v1/images/edits）",
+      "endpoint_hint": "POST {base}/images/edits",
+      "default_api_base": "https://api.openai.com/v1",
+      "default_model": "gpt-image-1",
+      "default_auth_mode": "bearer"
+    },
+    {
+      "id": "openai_generations",
+      "label": "通用文生图 / 火山 Seedream / 硅基流动（/v1/images/generations）",
+      "endpoint_hint": "POST {base}/images/generations",
+      "default_api_base": "https://api.openai.com/v1",
+      "default_model": "dall-e-3",
+      "default_auth_mode": "bearer"
+    },
+    {
+      "id": "openai_chat",
+      "label": "OpenRouter / 聊天包装出图（/v1/chat/completions）",
+      "endpoint_hint": "POST {base}/chat/completions",
+      "default_api_base": "https://openrouter.ai/api/v1",
+      "default_model": "google/gemini-2.5-flash-image",
+      "default_auth_mode": "bearer"
+    },
+    {
+      "id": "gemini_native",
+      "label": "Google Gemini 原生（:generateContent）",
+      "endpoint_hint": "POST {base}/v1beta/models/{model}:generateContent",
+      "default_api_base": "https://generativelanguage.googleapis.com",
+      "default_model": "gemini-2.5-flash-image",
+      "default_auth_mode": "x_goog_api_key"
+    },
+    {
+      "id": "dashscope_image",
+      "label": "阿里云百炼通义万相 / 千问图像（异步任务）",
+      "endpoint_hint": "POST {base}/services/aigc/text2image/image-synthesis",
+      "default_api_base": "https://dashscope.aliyuncs.com/api/v1",
+      "default_model": "wanx2.1-t2i-turbo",
+      "default_auth_mode": "bearer"
+    },
+    {
+      "id": "bfl_flux",
+      "label": "BFL Flux 官方（x-key + polling_url）",
+      "endpoint_hint": "POST {base}/{model}",
+      "default_api_base": "https://api.bfl.ai/v1",
+      "default_model": "flux-pro-1.1",
+      "default_auth_mode": "x_key"
+    },
+    {
+      "id": "fal_queue",
+      "label": "Fal.ai 队列（Authorization: Key）",
+      "endpoint_hint": "POST https://queue.fal.run/{model}",
+      "default_api_base": "https://queue.fal.run",
+      "default_model": "fal-ai/flux/dev",
+      "default_auth_mode": "key"
+    },
+    {
+      "id": "comfyui",
+      "label": "ComfyUI 远端工作流（/prompt + /history + /view）",
+      "endpoint_hint": "POST {base}/prompt",
+      "default_api_base": "http://127.0.0.1:8188",
+      "default_model": "default",
+      "default_auth_mode": "none"
+    },
+    {
+      "id": "pollinations",
+      "label": "Pollinations 免费直出（GET 图片流）",
+      "endpoint_hint": "GET {base}/prompt/{text}",
+      "default_api_base": "https://image.pollinations.ai",
+      "default_model": "flux",
+      "default_auth_mode": "none"
+    }
+  ]
+}

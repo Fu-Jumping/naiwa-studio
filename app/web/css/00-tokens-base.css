@@ -69,7 +69,7 @@
   --ok-dark: #6dd47e;
   --amber-light: var(--brand-yellow);
   --amber-dark: var(--brand-yellow);
-  --danger-light: #dc2626;
+  --danger-light: #b91c1c;
   --danger-dark: #f87171;
   --shadow-light: 0 1px 3px rgba(15, 23, 42, 0.06), 0 10px 28px rgba(15, 23, 42, 0.05);
   --shadow-dark: 0 1px 3px rgba(0, 0, 0, 0.34), 0 14px 36px rgba(0, 0, 0, 0.34);

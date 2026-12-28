@@ -351,7 +351,7 @@ class TestBackendAPI(unittest.TestCase):
             with self.assertRaises(RuntimeError) as ctx_latch:
                 cb._download_cloud_image("http://cdn.example.com/a.png", allow_loopback=False, cancel_event=None)
             self.assertIn("安全校验", str(ctx_latch.exception))
-            self.assertFalse(m_safe.call_args_list[1].kwargs["allow_loopback"])
+            self.assertFalse(m_safe.call_args_list[0].kwargs["allow_loopback"])
 
         # Loopback origin redirecting to external and back to loopback MUST NOT retain allow_loopback=True
         redir_ext = mock.MagicMock()
@@ -365,7 +365,8 @@ class TestBackendAPI(unittest.TestCase):
         ):
             with self.assertRaises(RuntimeError):
                 cb._download_cloud_image("http://127.0.0.1:9000/start", allow_loopback=True, cancel_event=None)
-            self.assertFalse(m_safe2.call_args_list[2].kwargs["allow_loopback"])
+            self.assertEqual(len(m_safe2.call_args_list), 2)
+            self.assertFalse(m_safe2.call_args_list[1].kwargs["allow_loopback"])
 
         # HTTPS -> HTTP downgrade redirect rejected cleanly
         redir_downgrade = mock.MagicMock()

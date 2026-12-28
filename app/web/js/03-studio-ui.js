@@ -34,6 +34,41 @@
     }
   }
 
+  const ERROR_CATEGORY_LABELS = {
+    auth: "密钥或权限",
+    billing: "额度不足",
+    rate_limit: "请求过频",
+    network: "网络或代理",
+    timeout: "等待超时",
+    payload: "参数不匹配",
+    config: "配置有误",
+    safety: "内容审核",
+    deprecated: "接口已下线",
+    relay: "中转站异常",
+  };
+
+  function renderErrorDiagnosticCard() {
+    const card = $("#studio-error-card");
+    const badge = $("#studio-error-badge");
+    const msgEl = $("#studio-error-msg");
+    const copyBtn = $("#studio-error-copy-trace-btn");
+    if (!card) return;
+    const diag = state.lastErrorDiagnostic;
+    if (!diag || !diag.message) {
+      card.hidden = true;
+      return;
+    }
+    if (diag.sessionId && state.activeSessionId && diag.sessionId !== state.activeSessionId) {
+      card.hidden = true;
+      return;
+    }
+    if (badge) badge.textContent = ERROR_CATEGORY_LABELS[diag.category] || "接口异常";
+    if (msgEl) msgEl.textContent = String(diag.message);
+    const hasTraces = diag.traceIds && typeof diag.traceIds === "object" && Object.keys(diag.traceIds).length > 0;
+    if (copyBtn) copyBtn.hidden = !hasTraces;
+    card.hidden = false;
+  }
+
   function syncStudioUI() {
     if (!characters.length || !styleWorlds.length) return;
     const chars = getSelectedChars();
@@ -49,6 +84,7 @@
     const isRerollingInRun = isJobActive && !!activeJob.rerollWorkId && (run.items || []).some((it) => it.id === activeJob.rerollWorkId);
 
     renderConflictBanner();
+    renderErrorDiagnosticCard();
 
     const plannedTotal = isRunningThisRun ? activeJob.totalCount : run.items.length;
     const isMultiStage = plannedTotal > 1 || run.items.length > 1;

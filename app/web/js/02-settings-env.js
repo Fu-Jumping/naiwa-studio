@@ -32,30 +32,136 @@
     if (sdGroup) sdGroup.hidden = m === "qil";
   }
 
-  function hydrateEngineInputsFromSettings() {
-    const cloudUrl = $("#cloud-url-input");
-    const cloudModel = $("#cloud-model-input");
-    const cloudKey = $("#cloud-key-input");
+  function populateCloudProtocolSelect() {
+    const sel = $("#cloud-protocol-select");
+    if (!sel) return;
+    const fallback = [
+      { id: "auto", label: "自动识别（推荐）" },
+      { id: "openai_edits", label: "OpenAI 图片编辑 (/images/edits)" },
+      { id: "openai_generations", label: "OpenAI 图片生成 (/images/generations)" },
+      { id: "openai_chat", label: "对话接口出图 (/chat/completions)" },
+      { id: "gemini_native", label: "Google Gemini 原生" },
+      { id: "dashscope_image", label: "阿里云百炼生图" },
+      { id: "bfl_flux", label: "BFL Flux" },
+      { id: "fal_queue", label: "Fal.ai 异步队列" },
+      { id: "comfyui", label: "ComfyUI 本机或局域网" },
+      { id: "pollinations", label: "Pollinations 免费接口" },
+    ];
+    const items = (imageModelsCatalog?.protocols && imageModelsCatalog.protocols.length)
+      ? imageModelsCatalog.protocols
+      : fallback;
+    sel.textContent = "";
+    items.forEach((p) => {
+      const opt = document.createElement("option");
+      opt.value = p.id;
+      opt.textContent = p.label || p.id;
+      sel.appendChild(opt);
+    });
+  }
+
+  function _resolvePreviewCloudProto(rawUrl, modelVal, protoSelVal) {
+    if (protoSelVal && protoSelVal !== "auto") return protoSelVal;
+    const low = String(rawUrl || "").toLowerCase();
+    const lowM = String(modelVal || "").toLowerCase();
+    let host = "";
+    let path = "";
+    let port = "";
+    try {
+      const u = new URL(rawUrl.replace(/#$/, ""));
+      host = (u.hostname || "").toLowerCase();
+      path = (u.pathname || "").toLowerCase();
+      port = u.port || "";
+    } catch {
+      return "openai_edits";
+    }
+    if (path.includes("/compatible-mode")) return /edit|image-1|gpt-image/.test(lowM) ? "openai_edits" : "openai_generations";
+    if (host === "bfl.ai" || host.endsWith(".bfl.ai")) return "bfl_flux";
+    if (host === "fal.run" || host.endsWith(".fal.run") || host === "fal.ai" || host.endsWith(".fal.ai")) return "fal_queue";
+    if (host === "pollinations.ai" || host.endsWith(".pollinations.ai")) return "pollinations";
+    if (port === "8188" || path.replace(/\/+$/, "").endsWith("/prompt")) return "comfyui";
+    if (host === "generativelanguage.googleapis.com") return "gemini_native";
+    if ((host === "dashscope.aliyuncs.com" || host === "dashscope-intl.aliyuncs.com" || host.endsWith(".maas.aliyuncs.com")) && !path.includes("/compatible-mode")) {
+      return "dashscope_image";
+    }
+    if (path.replace(/\/+$/, "").endsWith("/chat/completions") || host.includes("openrouter.ai")) return "openai_chat";
+    if (lowM.includes("imagen") || lowM.includes("dall-e-3")) return "openai_generations";
+    if (low.includes("/images/generations")) return "openai_generations";
+    return "openai_edits";
+  }
+
+  function updateCloudEndpointPreview() {
+    const previewEl = $("#cloud-endpoint-preview");
+    const urlInput = $("#cloud-url-input");
+    const modelInput = $("#cloud-model-input");
+    const protoSel = $("#cloud-protocol-select");
+    const exactSw = $("#cloud-exact-url-switch");
+    if (!previewEl || !urlInput) return;
+    const raw = (urlInput.value || "").trim();
+    if (!raw) {
+      previewEl.hidden = true;
+      previewEl.textContent = "";
+      return;
+    }
+    const modelVal = (modelInput?.value || "gpt-image-1").trim() || "gpt-image-1";
+    const isExact = Boolean(exactSw?.checked) || raw.endsWith("#");
+    const clean = raw.replace(/#$/, "").replace(/\/+$/, "");
+    let finalUrl = clean;
+    if (!isExact) {
+      const effProto = _resolvePreviewCloudProto(clean, modelVal, protoSel?.value || "auto");
+      const suffixMap = {
+        openai_edits: "/v1/images/edits",
+        openai_generations: "/v1/images/generations",
+        openai_chat: "/v1/chat/completions",
+        gemini_native: `/v1beta/models/${encodeURIComponent(modelVal.replace(/^models\//, ""))}:generateContent`,
+        dashscope_image: /qwen-image|wan2\.6-image|edit/i.test(modelVal)
+          ? "/api/v1/services/aigc/multimodal-generation/generation"
+          : "/api/v1/services/aigc/text2image/image-synthesis",
+        bfl_flux: `/v1/${modelVal.replace(/^\/+/, "")}`,
+        fal_queue: `/${modelVal.replace(/^\/+/, "")}`,
+        comfyui: "/prompt",
+        pollinations: clean.toLowerCase().includes("gen.pollinations.ai") ? "/image/{prompt}" : "/prompt/{prompt}",
+      };
+      const suf = suffixMap[effProto] || "/v1/images/edits";
+      try {
+        const u = new URL(clean);
+        let bp = u.pathname.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
+        const verMatch = suf.match(/^((?:\/api)?\/v\d+(?:(?:alpha|beta)\d*)?)(\/.*)$/i);
+        if (bp.toLowerCase().endsWith(suf.toLowerCase())) {
+          u.pathname = bp;
+        } else if (verMatch && bp.toLowerCase().endsWith(verMatch[1].toLowerCase())) {
+          u.pathname = `${bp}${verMatch[2]}`;
+        } else if (verMatch && verMatch[1].toLowerCase() === "/v1" && /\/v\d+(?:(?:alpha|beta)\d*)?$/i.test(bp)) {
+          u.pathname = `${bp}${verMatch[2]}`;
+        } else {
+          u.pathname = `${bp}${suf}`;
+        }
+        u.pathname = u.pathname.replace(/\/{2,}/g, "/");
+        finalUrl = u.toString();
+      } catch {
+        finalUrl = `${clean}${suf}`;
+      }
+    }
+    previewEl.textContent = `实际请求预览：${finalUrl}`;
+    previewEl.hidden = false;
+  }
+
+  function _setSelectValueSafe(sel, val, fallback = "auto") {
+    if (!sel) return;
+    const target = String(val ?? "");
+    const hasOpt = Array.from(sel.options || []).some((o) => o.value === target);
+    sel.value = hasOpt ? target : fallback;
+  }
+
+  function hydrateLocalEngineInputsFromSettings() {
     const qilInput = $("#local-qil-path-input");
     const sdInput = $("#local-sdcpp-path-input");
     const sdModelsInput = $("#local-sdcpp-models-dir-input");
     const sdVramSel = $("#local-sdcpp-vram-select");
-    const clearKeyBtn = $("#clear-cloud-key-btn");
     const mode = serverSettings.local_backend_mode || "auto";
     $$("#setting-local-engine-seg .mini-seg-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.localEngine === mode);
     });
-    if (cloudUrl) cloudUrl.value = serverSettings.cloud_api_base || "";
-    if (cloudModel) cloudModel.value = serverSettings.cloud_model || "gpt-image-1";
-    if (cloudKey) {
-      cloudKey.value = "";
-      cloudKey.placeholder = serverSettings.cloud_api_key_set
-        ? `已配置密钥（${serverSettings.cloud_api_key_masked}），留空则保持不变`
-        : "请输入 API Key（未配置）";
-    }
-    if (clearKeyBtn) clearKeyBtn.hidden = !serverSettings.cloud_api_key_set;
     if (qilInput) {
-      // Only show user-saved explicit path in value; show auto-detected path in placeholder!
       qilInput.value = serverSettings.saved_local_qil_path || "";
       qilInput.placeholder = environment?.qil_path
         ? `自动检测到：${environment.qil_path}（留空即自动使用）`
@@ -74,15 +180,54 @@
         ? `自动复用：${detectedModelsDir}（留空即自动复用）`
         : "例如：D:\\qwen-image-local\\models（留空自动复用）";
     }
-    if (sdVramSel) {
-      sdVramSel.value = serverSettings.local_sdcpp_vram_gb || "auto";
-    }
+    if (sdVramSel) _setSelectValueSafe(sdVramSel, serverSettings.local_sdcpp_vram_gb || "auto", "auto");
     syncLocalEngineModeVisibility(mode);
+  }
+
+  function hydrateCloudEngineInputsFromSettings() {
+    const cloudUrl = $("#cloud-url-input");
+    const cloudModel = $("#cloud-model-input");
+    const cloudKey = $("#cloud-key-input");
+    const cloudProto = $("#cloud-protocol-select");
+    const cloudAuth = $("#cloud-auth-mode-select");
+    const cloudPool = $("#cloud-key-pool-mode-select");
+    const cloudBackup = $("#cloud-backup-url-input");
+    const cloudExact = $("#cloud-exact-url-switch");
+    const allowLan = $("#allow-private-relay-switch");
+    const vAllowLan = $("#video-allow-private-relay-switch");
+    const clearKeyBtn = $("#clear-cloud-key-btn");
+    if (cloudProto) _setSelectValueSafe(cloudProto, serverSettings.cloud_protocol || "auto", "auto");
+    if (cloudUrl) cloudUrl.value = serverSettings.cloud_api_base || "";
+    if (cloudModel) cloudModel.value = serverSettings.cloud_model || "gpt-image-1";
+    if (cloudAuth) _setSelectValueSafe(cloudAuth, serverSettings.cloud_auth_mode || "auto", "auto");
+    if (cloudPool) _setSelectValueSafe(cloudPool, serverSettings.cloud_key_pool_mode || "client_rotate", "client_rotate");
+    if (cloudBackup) cloudBackup.value = serverSettings.cloud_backup_base || "";
+    if (cloudExact) cloudExact.checked = Boolean(serverSettings.cloud_exact_url);
+    if (allowLan) allowLan.checked = Boolean(serverSettings.allow_private_cloud_relay);
+    if (vAllowLan) vAllowLan.checked = Boolean(serverSettings.allow_private_cloud_relay);
+    updateCloudEndpointPreview();
+    if (cloudKey) {
+      cloudKey.value = "";
+      cloudKey.placeholder = serverSettings.cloud_api_key_set
+        ? `已配置密钥（${serverSettings.cloud_api_key_masked}），留空则保持不变`
+        : "请输入 API Key（未配置）";
+    }
+    if (clearKeyBtn) clearKeyBtn.hidden = !serverSettings.cloud_api_key_set;
+  }
+
+  function hydrateEngineInputsFromSettings() {
+    hydrateLocalEngineInputsFromSettings();
+    hydrateCloudEngineInputsFromSettings();
   }
 
   function syncEnvironmentUI(hydrateOpts = false) {
     if (!environment) return;
-    const doHydrateLocalCloud = typeof hydrateOpts === "boolean" ? hydrateOpts : Boolean(hydrateOpts?.hydrateLocalCloud);
+    const doHydrateLocal = typeof hydrateOpts === "boolean"
+      ? hydrateOpts
+      : Boolean(hydrateOpts?.hydrateLocal ?? hydrateOpts?.hydrateLocalCloud);
+    const doHydrateCloud = typeof hydrateOpts === "boolean"
+      ? hydrateOpts
+      : Boolean(hydrateOpts?.hydrateCloud ?? hydrateOpts?.hydrateLocalCloud);
     const doHydrateVideo = typeof hydrateOpts === "boolean" ? hydrateOpts : Boolean(hydrateOpts?.hydrateVideo);
     const gpu = environment.gpu || {};
     const primaryGpu = environment.primary_gpu || gpu;
@@ -286,7 +431,8 @@
       onboardCloudBadge.classList.toggle("ok", !!environment.cloud_configured);
     }
 
-    if (doHydrateLocalCloud) hydrateEngineInputsFromSettings();
+    if (doHydrateLocal) hydrateLocalEngineInputsFromSettings();
+    if (doHydrateCloud) hydrateCloudEngineInputsFromSettings();
     if (doHydrateVideo) hydrateVideoSettingsInputs();
     syncChannelUI();
   }
@@ -330,6 +476,23 @@
     }
   }
 
+  function syncVideoRegionFromUrl() {
+    const provSel = $("#video-provider-select");
+    const regSel = $("#video-region-select");
+    const urlInput = $("#video-url-input");
+    if (!provSel || !regSel || !urlInput || !videoModelsCatalog) return;
+    const provider = getVideoProviderMeta(provSel.value);
+    if (!provider || !(provider.regions || []).length) return;
+    const curBase = (urlInput.value || "").trim().replace(/\/+$/, "");
+    const matched = (provider.regions || []).find((r) => (r.api_base || "").replace(/\/+$/, "") === curBase && curBase);
+    if (matched) {
+      regSel.value = matched.id;
+    } else if (curBase) {
+      const customOpt = (provider.regions || []).find((r) => r.id === "custom" || !r.api_base);
+      if (customOpt) regSel.value = customOpt.id;
+    }
+  }
+
   function syncVideoSettingsProviderControls({ keepBase = false, keepModel = false } = {}) {
     const provSel = $("#video-provider-select");
     const regSel = $("#video-region-select");
@@ -339,6 +502,22 @@
     if (!provSel || !videoModelsCatalog) return;
     const provider = getVideoProviderMeta(provSel.value);
     if (!provider) return;
+
+    if (!keepBase && !keepModel) {
+      const exactSw = $("#video-exact-url-switch");
+      if (exactSw) exactSw.checked = false;
+      const resBox = $("#video-test-result");
+      if (resBox) {
+        resBox.hidden = true;
+        resBox.textContent = "";
+      }
+      if (customModelInput) {
+        customModelInput.value = "";
+        customModelInput.hidden = true;
+      }
+      const dialectReset = $("#video-dialect-select");
+      if (dialectReset) dialectReset.value = "auto";
+    }
 
     if (regSel) {
       regSel.textContent = "";
@@ -356,14 +535,24 @@
       urlInput.value = provider.default_api_base || "";
     }
 
-    if (regSel && urlInput) {
-      const curBase = (urlInput.value || "").trim().replace(/\/+$/, "");
-      const matched = (provider.regions || []).find((r) => (r.api_base || "").replace(/\/+$/, "") === curBase && curBase);
-      if (matched) regSel.value = matched.id;
-      else if ((provider.regions || []).length) {
-        const customOpt = (provider.regions || []).find((r) => !r.api_base);
-        if (customOpt && curBase) regSel.value = customOpt.id;
-      }
+    syncVideoRegionFromUrl();
+
+    const dialectRow = $("#video-dialect-row");
+    const dialectSel = $("#video-dialect-select");
+    const showDialect = provider.id === "openai_video";
+    if (dialectRow) dialectRow.hidden = !showDialect;
+    if (dialectSel && showDialect) {
+      const dialects = (provider.dialects && provider.dialects.length)
+        ? provider.dialects
+        : [{ id: "auto", label: "自动识别（推荐）" }];
+      dialectSel.textContent = "";
+      dialects.forEach((d) => {
+        const opt = document.createElement("option");
+        opt.value = d.id;
+        opt.textContent = d.label || d.id;
+        dialectSel.appendChild(opt);
+      });
+      dialectSel.value = keepModel ? (serverSettings.video_dialect || "auto") : "auto";
     }
 
     if (modelSel) {
@@ -410,10 +599,22 @@
     const keyInput = $("#video-key-input");
     const clearBtn = $("#clear-video-key-btn");
     const ffInput = $("#ffmpeg-path-input");
+    const dialectSel = $("#video-dialect-select");
+    const authSel = $("#video-auth-mode-select");
+    const poolSel = $("#video-key-pool-mode-select");
+    const backupInput = $("#video-backup-url-input");
+    const exactSw = $("#video-exact-url-switch");
+    const vLanSw = $("#video-allow-private-relay-switch");
     if (!provSel) return;
     if (serverSettings.video_provider) provSel.value = serverSettings.video_provider;
     if (urlInput) urlInput.value = serverSettings.video_api_base || getVideoProviderMeta(provSel.value)?.default_api_base || "";
     syncVideoSettingsProviderControls({ keepBase: true, keepModel: true });
+    if (dialectSel && provSel.value === "openai_video") dialectSel.value = serverSettings.video_dialect || "auto";
+    if (authSel) authSel.value = serverSettings.video_auth_mode || "auto";
+    if (poolSel) poolSel.value = serverSettings.video_key_pool_mode || "client_rotate";
+    if (backupInput) backupInput.value = serverSettings.video_backup_base || "";
+    if (exactSw) exactSw.checked = Boolean(serverSettings.video_exact_url);
+    if (vLanSw) vLanSw.checked = Boolean(serverSettings.allow_private_cloud_relay);
     if (keyInput) {
       keyInput.value = "";
       keyInput.placeholder = serverSettings.video_api_key_set

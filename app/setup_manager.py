@@ -949,57 +949,158 @@ def _probe_comfyui(endpoint: str) -> bool:
         return False
 
 
-def test_cloud_connection(api_base: str, api_key: str, model: str = "gpt-image-1") -> dict[str, Any]:
-    """Perform a zero-charge, SSRF-safe connectivity & auth check against an OpenAI-compatible API."""
-    from app.backends import _resolve_safe_public_ips, _safe_http_request
+_IMG_MODEL_RE = re.compile(
+    r"(image|flux|sdxl|sd3|dall-e|qwen-image|kolors|ideogram|recraft|imagen|seedream|jimeng|cogview|midjourney|\bmj\b|playground|hidream)",
+    re.IGNORECASE,
+)
+_VID_MODEL_RE = re.compile(
+    r"(video|sora|veo|kling|\bwan\b|wan\d|hailuo|minimax-h3|seedance|luma|runway|vidu|pixverse|pika|hunyuan-video|cogvideo)",
+    re.IGNORECASE,
+)
+_DASHSCOPE_IMG_PROBE_OK = frozenset(
+    {"tasknotfound", "invalidtaskid", "invalidparameter.taskid", "resourcenotfound", "invalidparameter"}
+)
+
+
+def _classify_model_buckets(model_ids: list[str]) -> dict[str, list[str]]:
+    buckets: dict[str, list[str]] = {"image": [], "video": [], "chat": []}
+    for mid in model_ids:
+        clean = str(mid or "").strip()
+        if not clean:
+            continue
+        if _VID_MODEL_RE.search(clean):
+            buckets["video"].append(clean)
+        elif _IMG_MODEL_RE.search(clean):
+            buckets["image"].append(clean)
+        else:
+            buckets["chat"].append(clean)
+    return buckets
+
+
+def test_cloud_connection(
+    api_base: str,
+    api_key: str,
+    model: str = "gpt-image-1",
+    *,
+    protocol: str = "auto",
+    auth_mode: str = "auto",
+    key_pool_mode: str = "client_rotate",
+    exact_url: bool = False,
+    allow_private_lan: bool = False,
+) -> dict[str, Any]:
+    """Perform a zero-charge, zero-false-positive, SSRF-safe connectivity & auth check."""
+    from app import cloud_http
+    from app.backends import _safe_http_request
+    from app.logging_setup import redact_text
     from app.storage import _validate_cloud_base_url
 
-    clean_base = _validate_cloud_base_url(api_base)
+    raw_proto = (protocol or "auto").strip().lower()
+    raw_auth = (auth_mode or "auto").strip().lower()
+    raw_base = (api_base or "").strip()
+    is_exact = bool(exact_url) or raw_base.endswith("#")
+    clean_base = _validate_cloud_base_url(
+        raw_base,
+        allow_private_lan=allow_private_lan,
+        allow_query=True,
+    )
     clean_key = (api_key or "").strip()
     clean_model = (model or "gpt-image-1").strip()
     if not clean_base:
         raise ValueError("请先填写云端接口地址（例如 https://api.openai.com/v1）")
-    if not clean_key:
+    eff_proto = cloud_http.resolve_cloud_image_protocol(clean_base, clean_model, raw_proto)
+    key_optional = cloud_http.is_cloud_key_optional(clean_base, clean_model, eff_proto, raw_auth)
+    if not clean_key and not key_optional:
         raise ValueError("请先填写云端 API Key（或先保存过密钥后再测试）")
     if any(ch in clean_key for ch in ("\r", "\n", "\x00")):
         raise ValueError("云端 API Key 包含非法控制字符")
 
+    key_pool = cloud_http.split_key_pool(clean_key, key_pool_mode)
+    probe_key = key_pool[0] if key_pool else clean_key
+
     parsed = urllib.parse.urlsplit(clean_base)
     allow_loopback = parsed.hostname in ("127.0.0.1", "localhost", "::1")
-    path = parsed.path.rstrip("/")
-    if path.endswith("/images/edits"):
-        models_path = path[: -len("/images/edits")] + "/models"
-    elif path.endswith("/models"):
-        models_path = path
-    else:
-        models_path = f"{path}/models"
-    probe_url = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, models_path, "", ""))
 
-    safe_ips = _resolve_safe_public_ips(probe_url, allow_loopback=allow_loopback)
+    if eff_proto == "comfyui":
+        base_no_prompt = re.sub(r"/prompt/?$", "", clean_base, flags=re.IGNORECASE)
+        probe_url = cloud_http.build_endpoint_url(base_no_prompt, "/system_stats", exact_url=is_exact)
+    elif eff_proto == "gemini_native":
+        probe_url = cloud_http.build_endpoint_url(clean_base, "/v1beta/models", exact_url=is_exact)
+    elif eff_proto == "dashscope_image":
+        probe_url = cloud_http.build_endpoint_url(
+            clean_base,
+            "/api/v1/tasks/00000000-0000-0000-0000-000000000000",
+            exact_url=is_exact,
+        )
+    elif eff_proto == "bfl_flux":
+        probe_url = cloud_http.build_endpoint_url(clean_base, "/v1/get_result", exact_url=is_exact)
+    elif eff_proto == "fal_queue":
+        fal_model_path = clean_model.strip("/") if "/" in clean_model else "fal-ai/flux/dev"
+        probe_url = cloud_http.build_endpoint_url(
+            clean_base,
+            f"/{fal_model_path}/requests/00000000-0000-0000-0000-000000000000/status",
+            exact_url=is_exact,
+        )
+    elif eff_proto == "pollinations":
+        probe_url = cloud_http.build_endpoint_url(clean_base, "/models", exact_url=is_exact)
+    else:
+        path = parsed.path.rstrip("/")
+        for trim_suf in ("/images/edits", "/images/generations", "/chat/completions"):
+            if path.lower().endswith(trim_suf):
+                path = path[: -len(trim_suf)]
+                break
+        if path.lower().endswith("/models") or is_exact:
+            base_for_models = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
+            probe_url = base_for_models
+        else:
+            base_for_models = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
+            probe_url = cloud_http.build_endpoint_url(base_for_models, "/v1/models", exact_url=False)
+
+    # Unified pre-proxy SSRF validation & Fake-IP / DNS classification
+    _use_proxy, safe_ips, block_reason = cloud_http.resolve_request_targets(
+        probe_url,
+        allow_loopback=allow_loopback,
+        allow_private_lan=allow_private_lan,
+    )
     if not safe_ips:
-        raise ValueError("云端接口地址解析到受保护的内网或非法地址，已出于安全原因拦截")
+        raise ValueError(block_reason or "云端接口地址解析到受保护的内网或非法地址，已出于安全原因拦截")
 
     def _scrub(text: str) -> str:
-        if len(clean_key) >= 8 and clean_key in text:
-            return text.replace(clean_key, "***")
-        return text
+        secrets_tuple = tuple(dict.fromkeys([clean_key, probe_key, *key_pool]))
+        out = redact_text(str(text or ""), extra_secrets=secrets_tuple)
+        for sec in secrets_tuple:
+            if sec and len(sec) >= 4 and sec in out:
+                out = out.replace(sec, "***")
+        return out
+
+    req_auth_mode = cloud_http.resolve_default_auth_mode(eff_proto, clean_base, raw_auth)
+    if key_optional and not probe_key and raw_auth in ("", "auto"):
+        req_auth_mode = "none"
+    hdrs, qparams = cloud_http.build_auth_headers_and_params(
+        probe_key,
+        auth_mode=req_auth_mode,
+        model=clean_model,
+        extra_headers={"Accept": "application/json"},
+    )
+    if eff_proto == "bfl_flux":
+        qparams = dict(qparams or {})
+        qparams["id"] = "00000000-0000-0000-0000-000000000000"
+    hdrs.setdefault("User-Agent", cloud_http.DEFAULT_USER_AGENT)
 
     t0 = time.time()
     try:
-        resp = _safe_http_request(
-            "GET",
-            probe_url,
-            pinned_ip=safe_ips[0],
-            headers={"Authorization": f"Bearer {clean_key}", "Accept": "application/json"},
-            timeout=8,
-        )
+        req_kwargs: dict[str, Any] = {"headers": hdrs, "timeout": (8.0, 12.0)}
+        if qparams:
+            req_kwargs["params"] = qparams
+        resp = _safe_http_request("GET", probe_url, pinned_ip=safe_ips[0], **req_kwargs)
     except requests.exceptions.SSLError as exc:
         return {
             "ok": False,
             "status_code": 0,
             "latency_ms": int((time.time() - t0) * 1000),
             "model_found": False,
-            "message": _scrub(f"安全证书校验失败（SSL 错误），请检查接口域名或本机网络代理：{exc}")[:200],
+            "error_category": "network",
+            "protocol": eff_proto,
+            "message": _scrub(f"安全证书校验失败（SSL 错误），请检查接口域名或本机网络代理：{exc}")[:220],
         }
     except requests.exceptions.Timeout:
         return {
@@ -1007,7 +1108,19 @@ def test_cloud_connection(api_base: str, api_key: str, model: str = "gpt-image-1
             "status_code": 0,
             "latency_ms": int((time.time() - t0) * 1000),
             "model_found": False,
-            "message": "连接超时（8 秒未响应），请检查接口地址是否可访问或网络代理是否开启",
+            "error_category": "timeout",
+            "protocol": eff_proto,
+            "message": "连接超时（12 秒未响应），请检查接口地址是否可访问或网络代理是否开启",
+        }
+    except requests.exceptions.InvalidSchema as exc:
+        return {
+            "ok": False,
+            "status_code": 0,
+            "latency_ms": int((time.time() - t0) * 1000),
+            "model_found": False,
+            "error_category": "network",
+            "protocol": eff_proto,
+            "message": _scrub(cloud_http._translate_request_exception(exc, probe_url))[:220],
         }
     except requests.exceptions.RequestException as exc:
         return {
@@ -1015,11 +1128,20 @@ def test_cloud_connection(api_base: str, api_key: str, model: str = "gpt-image-1
             "status_code": 0,
             "latency_ms": int((time.time() - t0) * 1000),
             "model_found": False,
-            "message": _scrub(f"无法连接到云端接口：{exc}")[:200],
+            "error_category": "network",
+            "protocol": eff_proto,
+            "message": _scrub(f"无法连接到云端接口：{exc}")[:220],
         }
 
     latency_ms = int((time.time() - t0) * 1000)
     code = resp.status_code
+    raw_headers = dict(resp.headers) if getattr(resp, "headers", None) else {}
+    # Decode gzip/br/zstd safely (capped at 2 MB for probe responses) before parsing JSON/text
+    try:
+        decoded_bytes = cloud_http.decode_response_content(resp, max_decompressed_bytes=2 * 1024 * 1024)
+        raw_text = decoded_bytes[: 2 * 1024 * 1024].decode("utf-8", errors="replace") if decoded_bytes else ""
+    except Exception:
+        raw_text = (resp.text if isinstance(getattr(resp, "text", None), str) else "")[: 2 * 1024 * 1024]
 
     if 300 <= code < 400:
         return {
@@ -1027,6 +1149,8 @@ def test_cloud_connection(api_base: str, api_key: str, model: str = "gpt-image-1
             "status_code": code,
             "latency_ms": latency_ms,
             "model_found": False,
+            "error_category": "network",
+            "protocol": eff_proto,
             "message": f"接口返回重定向（HTTP {code}），出于安全考虑已拦截，请填写最终直连地址",
         }
     if code in (401, 403):
@@ -1035,24 +1159,116 @@ def test_cloud_connection(api_base: str, api_key: str, model: str = "gpt-image-1
             "status_code": code,
             "latency_ms": latency_ms,
             "model_found": False,
-            "message": f"服务器可连通，但 API Key 无效或权限不足（HTTP {code}），请核对密钥",
+            "error_category": "auth",
+            "protocol": eff_proto,
+            "message": _scrub(f"服务器可连通，但 API Key 无效或权限不足（HTTP {code}），请核对密钥"),
         }
+
+    parsed_body: Any = None
+    try:
+        parsed_body = json.loads(raw_text) if raw_text else None
+    except ValueError:
+        parsed_body = None
+    trace_ids = cloud_http.extract_trace_ids(raw_headers, parsed_body)
+
+    if eff_proto == "comfyui" and code == 200:
+        if not isinstance(parsed_body, dict) or not isinstance(parsed_body.get("system"), dict):
+            return {
+                "ok": False,
+                "status_code": 200,
+                "latency_ms": latency_ms,
+                "model_found": False,
+                "error_category": "network",
+                "protocol": eff_proto,
+                "trace_ids": trace_ids,
+                "message": "目标地址返回了 HTTP 200，但不包含 ComfyUI system_stats JSON 结构，请确认端口和地址是否正确。",
+            }
+
+    if eff_proto in ("bfl_flux", "fal_queue") and code in (400, 404, 422) and isinstance(parsed_body, dict):
+        return {
+            "ok": True,
+            "status_code": code,
+            "latency_ms": latency_ms,
+            "model_found": False,
+            "model_buckets": {"image": [], "video": [], "chat": []},
+            "protocol": eff_proto,
+            "trace_ids": trace_ids,
+            "message": f"{eff_proto} 接口连通成功（{latency_ms} ms），密钥鉴权已通过。",
+        }
+
+    if eff_proto == "dashscope_image" and code in (400, 404) and isinstance(parsed_body, dict):
+        dcode = str(parsed_body.get("code") or "").strip().lower()
+        rejected_codes = ("invalidapikey", "accessdenied", "unauthorized", "arrearage", "accountarrearage", "invalidaccesskey")
+        if dcode not in rejected_codes and dcode in _DASHSCOPE_IMG_PROBE_OK:
+            return {
+                "ok": True,
+                "status_code": code,
+                "latency_ms": latency_ms,
+                "model_found": False,
+                "model_buckets": {"image": [], "video": [], "chat": []},
+                "protocol": eff_proto,
+                "trace_ids": trace_ids,
+                "message": f"百炼生图接口连通成功（{latency_ms} ms），密钥有效。",
+            }
+
     if code == 200:
-        model_found = False
-        model_count = 0
-        try:
-            body = resp.json()
-            data_list = body.get("data") if isinstance(body, dict) else None
+        embedded = cloud_http.detect_embedded_error(code, raw_headers, raw_text, parsed_body)
+        if embedded:
+            return {
+                "ok": False,
+                "status_code": 200,
+                "latency_ms": latency_ms,
+                "model_found": False,
+                "error_category": str(embedded.get("category") or "relay"),
+                "protocol": eff_proto,
+                "trace_ids": trace_ids,
+                "message": _scrub(embedded.get("message") or "接口返回了网页或隐藏错误内容，未通过连通检查"),
+            }
+        if eff_proto != "comfyui" and parsed_body is None:
+            return {
+                "ok": False,
+                "status_code": 200,
+                "latency_ms": latency_ms,
+                "model_found": False,
+                "error_category": "network",
+                "protocol": eff_proto,
+                "trace_ids": trace_ids,
+                "message": "接口返回了非 JSON 文本或网页内容（HTTP 200），请检查 Base URL 是否漏写 /v1 或填写了后台页面地址",
+            }
+        model_ids: list[str] = []
+        if isinstance(parsed_body, dict):
+            data_list = parsed_body.get("data")
             if isinstance(data_list, list):
-                model_count = len(data_list)
-                ids = {str(m.get("id", "")).strip() for m in data_list if isinstance(m, dict)}
-                model_found = clean_model in ids
-        except ValueError:
-            pass
-        if model_found:
-            msg = f"云端连通成功（{latency_ms} ms），密钥有效且已确认支持模型“{clean_model}”"
+                model_ids = [
+                    str(m.get("id", "")).strip().removeprefix("models/")
+                    for m in data_list
+                    if isinstance(m, dict) and m.get("id")
+                ]
+            elif isinstance(parsed_body.get("models"), list):
+                model_ids = [
+                    str(m.get("name") or m.get("id") or "").strip().removeprefix("models/")
+                    for m in parsed_body["models"]
+                    if isinstance(m, dict) and (m.get("name") or m.get("id"))
+                ]
+        elif isinstance(parsed_body, list):
+            for m in parsed_body:
+                if isinstance(m, str) and m.strip():
+                    model_ids.append(m.strip().removeprefix("models/"))
+                elif isinstance(m, dict) and (m.get("name") or m.get("id")):
+                    model_ids.append(str(m.get("name") or m.get("id") or "").strip().removeprefix("models/"))
+        model_count = len(model_ids)
+        model_buckets = _classify_model_buckets(model_ids)
+        norm_clean_model = clean_model.removeprefix("models/")
+        model_found = norm_clean_model in model_ids or clean_model in model_ids or f"models/{norm_clean_model}" in model_ids
+        bucket_note = ""
+        if model_count > 0:
+            bucket_note = f"（生图 {len(model_buckets['image'])} / 视频 {len(model_buckets['video'])} / 对话 {len(model_buckets['chat'])}）"
+        if eff_proto == "comfyui":
+            msg = f"ComfyUI 服务连通成功（{latency_ms} ms）"
+        elif model_found:
+            msg = f"云端连通成功（{latency_ms} ms），密钥有效且已确认支持模型“{clean_model}”{bucket_note}"
         elif model_count > 0:
-            msg = f"云端连通成功（{latency_ms} ms，密钥有效，共返回 {model_count} 个模型；列表未列出“{clean_model}”，部分中转站仍可直接调用）"
+            msg = f"云端连通成功（{latency_ms} ms，密钥有效，共返回 {model_count} 个模型{bucket_note}；列表未列出“{clean_model}”，部分中转站仍可直接调用）"
         else:
             msg = f"云端连通成功（{latency_ms} ms），密钥验证通过"
         return {
@@ -1060,14 +1276,66 @@ def test_cloud_connection(api_base: str, api_key: str, model: str = "gpt-image-1
             "status_code": code,
             "latency_ms": latency_ms,
             "model_found": model_found,
+            "model_count": model_count,
+            "model_buckets": model_buckets,
+            "protocol": eff_proto,
+            "trace_ids": trace_ids,
             "message": msg,
         }
     if code == 404:
+        if not is_exact and eff_proto in ("openai_edits", "openai_generations", "openai_chat") and probe_url.rstrip("/").lower().endswith("/v1/models"):
+            alt_url = probe_url[: -len("/v1/models")] + "/models"
+            try:
+                _up2, ips2, _br2 = cloud_http.resolve_request_targets(
+                    alt_url,
+                    allow_loopback=allow_loopback,
+                    allow_private_lan=allow_private_lan,
+                )
+                if ips2:
+                    resp2 = _safe_http_request("GET", alt_url, pinned_ip=ips2[0], **req_kwargs)
+                    if resp2.status_code == 200:
+                        dec2 = cloud_http.decode_response_content(resp2, max_decompressed_bytes=2 * 1024 * 1024)
+                        txt2 = dec2[: 2 * 1024 * 1024].decode("utf-8", errors="replace") if dec2 else ""
+                        body2 = json.loads(txt2) if txt2 else None
+                        emb2 = cloud_http.detect_embedded_error(200, dict(resp2.headers or {}), txt2, body2)
+                        if body2 is not None and not emb2:
+                            m_ids2: list[str] = []
+                            if isinstance(body2, dict) and isinstance(body2.get("data"), list):
+                                m_ids2 = [
+                                    str(m.get("id", "")).strip().removeprefix("models/")
+                                    for m in body2["data"]
+                                    if isinstance(m, dict) and m.get("id")
+                                ]
+                            elif isinstance(body2, list):
+                                m_ids2 = [
+                                    str(m.get("name") or m.get("id") or m).strip().removeprefix("models/")
+                                    for m in body2
+                                    if (isinstance(m, str) and m.strip()) or (isinstance(m, dict) and (m.get("name") or m.get("id")))
+                                ]
+                            b2 = _classify_model_buckets(m_ids2)
+                            norm_m = clean_model.removeprefix("models/")
+                            mf2 = norm_m in m_ids2 or clean_model in m_ids2
+                            return {
+                                "ok": True,
+                                "status_code": 200,
+                                "latency_ms": int((time.time() - t0) * 1000),
+                                "model_found": mf2,
+                                "model_count": len(m_ids2),
+                                "model_buckets": b2,
+                                "protocol": eff_proto,
+                                "trace_ids": cloud_http.extract_trace_ids(dict(resp2.headers or {}), body2),
+                                "message": f"云端连通成功（{int((time.time() - t0) * 1000)} ms，经 /models 确认），密钥有效。",
+                            }
+            except Exception:
+                pass
         return {
             "ok": False,
             "status_code": code,
             "latency_ms": latency_ms,
             "model_found": False,
+            "error_category": "payload",
+            "protocol": eff_proto,
+            "trace_ids": trace_ids,
             "message": "服务器已连通，但 /models 地址返回 404（请检查 Base URL 是否漏写 /v1；若中转站仅开放生图接口，可直接点击生成验证）",
         }
     return {
@@ -1075,7 +1343,10 @@ def test_cloud_connection(api_base: str, api_key: str, model: str = "gpt-image-1
         "status_code": code,
         "latency_ms": latency_ms,
         "model_found": False,
-        "message": _scrub(f"云端返回异常状态 HTTP {code}：{resp.text[:140]}"),
+        "error_category": "relay",
+        "protocol": eff_proto,
+        "trace_ids": trace_ids,
+        "message": _scrub(f"云端返回异常状态 HTTP {code}：{raw_text[:140]}"),
     }
 
 
@@ -1876,7 +2147,14 @@ class LocalSetupRunner:
                 if not safe_ips:
                     raise RuntimeError("下载地址未通过安全校验（已拦截非法或内网地址）")
                 prev_scheme = cur_scheme
-                cm = _safe_http_stream("GET", cur_url, pinned_ip=safe_ips[0], headers=req_headers, timeout=(15, 60))
+                cm = _safe_http_stream(
+                    "GET",
+                    cur_url,
+                    pinned_ip=safe_ips[0],
+                    headers=req_headers,
+                    allow_loopback=cur_allow_loopback,
+                    timeout=(15, 60),
+                )
                 resp = cm.__enter__()
                 if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
                     next_url = urllib.parse.urljoin(cur_url, resp.headers["Location"])
@@ -2387,10 +2665,20 @@ def inspect_environment(
         local_ready = False
         models_ready = False
 
+    from app.cloud_http import is_cloud_key_optional, is_video_key_optional
+
     can_run_local = bool(qil_eligible or sdcpp_eligible)
     cloud_configured = bool(
-        str(cfg.get("cloud_api_key") or "").strip()
-        and str(cfg.get("cloud_api_base") or "").strip()
+        str(cfg.get("cloud_api_base") or "").strip()
+        and (
+            str(cfg.get("cloud_api_key") or "").strip()
+            or is_cloud_key_optional(
+                str(cfg.get("cloud_api_base") or ""),
+                str(cfg.get("cloud_model") or ""),
+                str(cfg.get("cloud_protocol") or "auto"),
+                str(cfg.get("cloud_auth_mode") or "auto"),
+            )
+        )
     )
 
     ram_note = f" · 内存 {system_ram_gb} GB" if system_ram_gb > 0 else ""
@@ -2521,8 +2809,11 @@ def inspect_environment(
         app_dir=app_dir,
     )
     video_configured = bool(
-        str(cfg.get("video_api_key") or "").strip()
-        and str(cfg.get("video_api_base") or "").strip()
+        str(cfg.get("video_api_base") or "").strip()
+        and (
+            str(cfg.get("video_api_key") or "").strip()
+            or is_video_key_optional(str(cfg.get("video_auth_mode") or "auto"))
+        )
     )
 
     effective_data_dir = (data_dir or get_default_data_dir(repo_root)).resolve()

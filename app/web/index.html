@@ -163,6 +163,27 @@
                 </button>
               </div>
 
+              <!-- Persistent Closable Cloud Diagnostic Error Card -->
+              <div class="studio-error-card" id="studio-error-card" hidden role="alert">
+                <div class="studio-error-main">
+                  <span class="status-pill err" id="studio-error-badge">接口异常</span>
+                  <span class="studio-error-msg" id="studio-error-msg"></span>
+                </div>
+                <div class="studio-error-actions">
+                  <button type="button" class="mini-action-btn" id="studio-error-copy-trace-btn" hidden>
+                    <i class="ph ph-copy" aria-hidden="true"></i>
+                    <span>复制排查凭据</span>
+                  </button>
+                  <button type="button" class="mini-action-btn" id="studio-error-settings-btn">
+                    <i class="ph ph-sliders-horizontal" aria-hidden="true"></i>
+                    <span>打开接口设置</span>
+                  </button>
+                  <button type="button" class="icon-btn icon-btn-sm icon-btn-bordered" id="dismiss-error-card-btn" aria-label="关闭错误提示">
+                    <i class="ph ph-x" aria-hidden="true"></i>
+                  </button>
+                </div>
+              </div>
+
               <!-- Single Image Artwork View -->
               <div class="artwork-card" id="single-artwork-card">
                 <div class="empty-creation-stage" id="empty-stage-placeholder" hidden>
@@ -1275,18 +1296,46 @@
                   </div>
                   <div class="doctor-checklist-grid" id="local-doctor-checklist" hidden></div>
                 </div>
+                <div class="settings-save-bar">
+                  <button type="button" class="pill-btn" id="save-local-settings-btn">
+                    <i class="ph ph-floppy-disk" aria-hidden="true"></i>
+                    <span>仅保存本地设置</span>
+                  </button>
+                </div>
               </div>
             </div>
 
-            <div class="settings-block" data-search-text="云端 API Key 接口地址 Base URL 清除密钥 连通 测试">
+            <div class="settings-block" data-search-text="云端 API Key 接口地址 Base URL 清除密钥 连通 测试 粘贴 导入 协议">
               <div class="settings-block-head">
                 <div class="settings-block-title">云端接口配置</div>
-                <span class="status-pill" id="setting-cloud-badge">未配置</span>
+                <div class="settings-row-actions">
+                  <button type="button" class="pill-btn" id="toggle-cloud-import-btn" title="从 cURL、Cherry Studio、ChatBox、NextChat 或 .env 一键导入">
+                    <i class="ph ph-clipboard-text" aria-hidden="true"></i>
+                    <span>粘贴导入</span>
+                  </button>
+                  <span class="status-pill" id="setting-cloud-badge">未配置</span>
+                </div>
               </div>
               <div class="settings-card-group">
+                <div class="settings-row settings-row-col cloud-import-box" id="cloud-import-box" hidden>
+                  <label for="cloud-import-textarea" class="wb-row-label">五合一配置粘贴框（cURL / cherrystudio:// / chatbox:// / NextChat / .env）</label>
+                  <textarea id="cloud-import-textarea" class="wb-textarea" rows="3" placeholder="直接粘贴 cURL 命令、导入链接或 .env 文本…"></textarea>
+                  <div class="settings-save-bar">
+                    <button type="button" class="pill-btn" id="cancel-cloud-import-btn">收起</button>
+                    <button type="button" class="pill-btn pill-btn-accent" id="apply-cloud-import-btn">
+                      <i class="ph ph-magic-wand" aria-hidden="true"></i>
+                      <span>解析并填入</span>
+                    </button>
+                  </div>
+                </div>
+                <div class="settings-row settings-row-col">
+                  <label for="cloud-protocol-select" class="wb-row-label">接口协议</label>
+                  <select id="cloud-protocol-select" class="native-select"></select>
+                </div>
                 <div class="settings-row settings-row-col">
                   <label for="cloud-url-input" class="wb-row-label">接口地址（Base URL，需支持参考图上传）</label>
                   <input type="url" id="cloud-url-input" class="popover-input" placeholder="https://api.openai.com/v1" />
+                  <span id="cloud-endpoint-preview" class="settings-diag-note" hidden></span>
                 </div>
                 <div class="settings-row settings-row-col">
                   <label for="cloud-model-input" class="wb-row-label">模型名称（如 gpt-image-1）</label>
@@ -1299,6 +1348,54 @@
                   </div>
                   <input type="password" id="cloud-key-input" class="popover-input" placeholder="请输入 API Key（留空保持原有密钥）" />
                 </div>
+                <details class="settings-advanced-details" id="cloud-advanced-details">
+                  <summary>高级兼容选项</summary>
+                  <div class="settings-advanced-grid">
+                    <label class="vgen-field">
+                      <span class="wb-row-label">鉴权方式</span>
+                      <select id="cloud-auth-mode-select" class="native-select">
+                        <option value="auto">自动识别（推荐）</option>
+                        <option value="bearer">Bearer Token</option>
+                        <option value="x_api_key">X-API-Key</option>
+                        <option value="x_goog_api_key">x-goog-api-key</option>
+                        <option value="api_key">api-key</option>
+                        <option value="apikey">apikey</option>
+                        <option value="key">Authorization: Key</option>
+                        <option value="token">Authorization: Token</option>
+                        <option value="raw">裸密钥 Authorization</option>
+                        <option value="query_key">URL ?key= 参数</option>
+                        <option value="x_key">x-key</option>
+                        <option value="mj_secret">mj-api-secret</option>
+                        <option value="appcode">Authorization: APPCODE</option>
+                        <option value="kling_jwt">可灵 AK|SK 自动签名</option>
+                        <option value="pruna_model">Pruna（apikey + Model 头）</option>
+                        <option value="cashu">X-Cashu 令牌</option>
+                        <option value="none">无需密钥</option>
+                      </select>
+                    </label>
+                    <label class="vgen-field">
+                      <span class="wb-row-label">逗号多密钥模式</span>
+                      <select id="cloud-key-pool-mode-select" class="native-select">
+                        <option value="client_rotate">逐把轮换备用（推荐）</option>
+                        <option value="raw_passthrough">原样透传给网关</option>
+                      </select>
+                    </label>
+                    <label class="vgen-field">
+                      <span class="wb-row-label">备用接口地址（可选，主站故障时切换）</span>
+                      <input type="url" id="cloud-backup-url-input" class="popover-input" placeholder="https://backup-relay.example.com/v1" />
+                    </label>
+                    <div class="vgen-switch-row">
+                      <label class="inline-switch-chip">
+                        <input type="checkbox" switch role="switch" id="cloud-exact-url-switch" class="toggle-switch toggle-switch-sm" />
+                        <span>原样使用地址（不自动补全路径）</span>
+                      </label>
+                      <label class="inline-switch-chip">
+                        <input type="checkbox" switch role="switch" id="allow-private-relay-switch" class="toggle-switch toggle-switch-sm" />
+                        <span>允许连接局域网中转（192.168 / 10.x）</span>
+                      </label>
+                    </div>
+                  </div>
+                </details>
                 <div id="cloud-test-result" class="cloud-test-result" hidden role="status" aria-live="polite"></div>
                 <div class="settings-save-bar">
                   <button type="button" class="pill-btn" id="test-cloud-btn">测试云端连通</button>
@@ -1307,15 +1404,30 @@
               </div>
             </div>
 
-            <div class="settings-block" data-search-text="视频 动图 GIF MP4 百炼 万相 HappyWan MiniMax 海螺 H3 火山方舟 Seedance OpenAI FFmpeg">
+            <div class="settings-block" data-search-text="视频 动图 GIF MP4 百炼 万相 HappyWan MiniMax 海螺 H3 火山方舟 Seedance OpenAI FFmpeg 方言">
               <div class="settings-block-head">
                 <div class="settings-block-title">视频接口配置</div>
                 <span class="status-pill" id="setting-video-badge">未配置</span>
               </div>
               <div class="settings-card-group">
                 <div class="settings-row settings-row-col">
-                  <label for="video-provider-select" class="wb-row-label">视频平台</label>
+                  <div class="settings-key-head">
+                    <label for="video-provider-select" class="wb-row-label">视频平台</label>
+                    <button type="button" class="mini-action-btn" id="toggle-video-import-btn" aria-expanded="false">粘贴导入配置</button>
+                  </div>
                   <select id="video-provider-select" class="native-select"></select>
+                </div>
+                <div class="settings-row settings-row-col cloud-import-box" id="video-import-box" hidden>
+                  <label for="video-import-textarea" class="wb-row-label">粘贴 cURL / Cherry Studio / ChatBox / NextChat / .env 配置文本</label>
+                  <textarea id="video-import-textarea" class="popover-input cloud-import-textarea" rows="3" placeholder="在此粘贴中转站提供的 cURL 命令、链接或 .env 行…"></textarea>
+                  <div class="settings-save-bar">
+                    <button type="button" class="pill-btn" id="cancel-video-import-btn">取消</button>
+                    <button type="button" class="pill-btn pill-btn-accent" id="apply-video-import-btn">识别并填入</button>
+                  </div>
+                </div>
+                <div class="settings-row settings-row-col" id="video-dialect-row" hidden>
+                  <label for="video-dialect-select" class="wb-row-label">中转接口方言</label>
+                  <select id="video-dialect-select" class="native-select"></select>
                 </div>
                 <div class="settings-row settings-row-col">
                   <label for="video-region-select" class="wb-row-label">区域与地址预设</label>
@@ -1338,6 +1450,54 @@
                   </div>
                   <input type="password" id="video-key-input" class="popover-input" placeholder="请输入视频 API Key（留空保持原有密钥）" />
                 </div>
+                <details class="settings-advanced-details" id="video-advanced-details">
+                  <summary>高级兼容选项</summary>
+                  <div class="settings-advanced-grid">
+                    <label class="vgen-field">
+                      <span class="wb-row-label">鉴权方式</span>
+                      <select id="video-auth-mode-select" class="native-select">
+                        <option value="auto">自动识别（推荐）</option>
+                        <option value="bearer">Bearer Token</option>
+                        <option value="raw">裸密钥 Authorization</option>
+                        <option value="key">Authorization: Key</option>
+                        <option value="token">Authorization: Token</option>
+                        <option value="appcode">Authorization: APPCODE</option>
+                        <option value="x_api_key">X-API-Key</option>
+                        <option value="api_key">api-key</option>
+                        <option value="apikey">apikey</option>
+                        <option value="x_goog_api_key">x-goog-api-key</option>
+                        <option value="x_key">x-key</option>
+                        <option value="mj_secret">mj-api-secret</option>
+                        <option value="query_key">URL ?key= 参数</option>
+                        <option value="kling_jwt">可灵 AK|SK 自动签名</option>
+                        <option value="pruna_model">Pruna（apikey + Model 头）</option>
+                        <option value="cashu">X-Cashu 令牌</option>
+                        <option value="none">无需密钥</option>
+                      </select>
+                    </label>
+                    <label class="vgen-field">
+                      <span class="wb-row-label">逗号多密钥模式</span>
+                      <select id="video-key-pool-mode-select" class="native-select">
+                        <option value="client_rotate">逐把轮换备用（推荐）</option>
+                        <option value="raw_passthrough">原样透传给网关</option>
+                      </select>
+                    </label>
+                    <label class="vgen-field">
+                      <span class="wb-row-label">备用视频接口地址（可选）</span>
+                      <input type="url" id="video-backup-url-input" class="popover-input" placeholder="https://backup-video.example.com/v1" />
+                    </label>
+                    <div class="vgen-switch-row">
+                      <label class="inline-switch-chip">
+                        <input type="checkbox" switch role="switch" id="video-exact-url-switch" class="toggle-switch toggle-switch-sm" />
+                        <span>原样使用地址（不自动补全路径）</span>
+                      </label>
+                      <label class="inline-switch-chip">
+                        <input type="checkbox" switch role="switch" id="video-allow-private-relay-switch" class="toggle-switch toggle-switch-sm" />
+                        <span>允许连接局域网中转（与生图共享）</span>
+                      </label>
+                    </div>
+                  </div>
+                </details>
                 <div class="settings-row settings-row-col">
                   <div class="settings-key-head">
                     <label for="ffmpeg-path-input" class="wb-row-label">FFmpeg 动图转换工具（可选，用于转 GIF 与视频加字）</label>

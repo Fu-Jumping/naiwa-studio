@@ -1277,3 +1277,99 @@ dialog.app-dialog[open] {
   }
 }
 
+/* Persistent Cloud Diagnostic Error Card & Advanced Compatibility Controls */
+.status-pill.err {
+  border-color: rgba(248, 113, 113, 0.42);
+  color: var(--danger);
+  background: rgba(248, 113, 113, 0.12);
+}
+
+.studio-error-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  inline-size: 100%;
+  max-block-size: 220px;
+  overflow-y: auto;
+  box-sizing: border-box;
+  padding: 10px 12px;
+  margin-block-end: 10px;
+  border-radius: 12px;
+  border: 1px solid rgba(248, 113, 113, 0.4);
+  background: var(--surface);
+  color: var(--text);
+}
+
+.studio-error-card[hidden] { display: none; }
+
+.studio-error-main {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-inline-size: 0;
+  flex: 1 1 260px;
+}
+
+.studio-error-msg {
+  font-size: 13px;
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.studio-error-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.cloud-import-box {
+  background: var(--canvas-bg);
+  border-block-end: 1px solid var(--border);
+}
+
+.cloud-import-box[hidden] { display: none; }
+
+.settings-advanced-details {
+  border-block-start: 0;
+  padding: 10px 14px;
+}
+
+.settings-advanced-details > summary {
+  cursor: pointer;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-muted);
+  user-select: none;
+}
+
+.settings-advanced-details > summary:hover,
+.settings-advanced-details > summary:focus-visible {
+  color: var(--text);
+}
+
+.mini-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.wb-row-label,
+.inline-switch-chip {
+  overflow-wrap: anywhere;
+  white-space: normal;
+}
+
+.settings-advanced-details[open] > summary {
+  margin-block-end: 10px;
+  color: var(--text);
+}
+
+.settings-advanced-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
