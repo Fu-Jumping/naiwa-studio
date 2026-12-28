@@ -90,6 +90,19 @@ MAX_CLOUD_AXIS = 10_000
 FRONT_REF_PREFERRED_CHAR_IDS: frozenset[str] = frozenset({"naigou", "naifen"})
 # Characters that benefit from a cropped high-detail square front portrait even in single-person vertical frames
 PORTRAIT_FRONT_REF_CHAR_IDS: frozenset[str] = frozenset({"naifen"})
+
+
+def _use_single_pose_char_ref(task: CompiledTask, char_id: str) -> bool:
+    """Decide whether a character's 3-view sheet should be cropped down to one pose before generation.
+
+    Scene canvases always use one pose: with the full turnaround sheet, Qwen-Image-2.1 painted 2-3 copies of
+    the same character in about a quarter of single-character portrait scenes. Pure-white stickers keep the
+    previous rule (crop only for landscape / group canvases or front-preferred characters).
+    """
+    if task.reference_strategy != "solid_white_canvas":
+        return True
+    landscape_or_group = (task.canvas_size[0] >= task.canvas_size[1]) or (len(task.target_char_ids) >= 2)
+    return landscape_or_group or char_id in PORTRAIT_FRONT_REF_CHAR_IDS
 _VULKAN_DEVICE_RE = re.compile(
     r"ggml_vulkan:\s*(\d+)\s*=\s*([^|]+)\|([^\r\n]+)",
     re.IGNORECASE,
@@ -458,7 +471,6 @@ def _prepare_local_reference_inputs(
     # Tune auxiliary reference cap tightly for 8 GB / 4 GB / 6-image VRAM stability
     aux_cap = 320 if n_imgs >= 6 else (384 if n_imgs == 5 else (448 if n_imgs == 4 else (512 if n_imgs == 3 else 640)))
     board_swatch_cap = 288 if n_imgs >= 6 else (320 if n_imgs == 5 else 384)
-    is_landscape_or_group = (task.canvas_size[0] >= task.canvas_size[1]) or (len(task.target_char_ids) >= 2)
     char_ref_count = len(task.target_char_ids)
     char_start_idx = 1
     style_board_idx = (
@@ -476,8 +488,8 @@ def _prepare_local_reference_inputs(
             swatch = _prepare_style_texture_swatch(tmp_dir, img_p, task.canvas_size, board_swatch_cap)
             tmp_files.append(swatch)
             image_inputs.append(swatch)
-        elif char_start_idx <= idx < char_start_idx + char_ref_count and (
-            is_landscape_or_group or task.target_char_ids[idx - char_start_idx] in PORTRAIT_FRONT_REF_CHAR_IDS
+        elif char_start_idx <= idx < char_start_idx + char_ref_count and _use_single_pose_char_ref(
+            task, task.target_char_ids[idx - char_start_idx]
         ):
             char_id = task.target_char_ids[idx - char_start_idx]
             cropped = _prepare_single_pose_char_ref(
@@ -1716,7 +1728,6 @@ def _prepare_cloud_reference_inputs(
 
     n_imgs = len(raw_inputs)
     max_edge = 1024 if n_imgs >= 4 else 1280
-    is_landscape_or_group = (task.canvas_size[0] >= task.canvas_size[1]) or (len(task.target_char_ids) >= 2)
     char_count = len(task.target_char_ids)
     char_start = 0 if (did_drop_blank or task.reference_strategy == "direct_style_embed") else 1
     style_idx = char_start + char_count if n_imgs > char_start + char_count else -1
@@ -1739,10 +1750,7 @@ def _prepare_cloud_reference_inputs(
             elif (
                 not preserve_full_ref
                 and char_start <= idx < char_start + char_count
-                and (
-                    is_landscape_or_group
-                    or task.target_char_ids[idx - char_start] in PORTRAIT_FRONT_REF_CHAR_IDS
-                )
+                and _use_single_pose_char_ref(task, task.target_char_ids[idx - char_start])
             ):
                 char_id = task.target_char_ids[idx - char_start]
                 cropped = _prepare_single_pose_char_ref(

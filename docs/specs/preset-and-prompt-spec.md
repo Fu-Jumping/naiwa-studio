@@ -106,6 +106,8 @@
 | **`direct_style_embed`** | `[风格参考板, 角色三视图]` | 单角色 + `3:4` 比例 + 无光线冲突 + 用户**显式选中**了 `native_embed: true` 的同风格场景预设且文字未改动。系统自动挑选的场景（3.4）永不走此路线。 |
 | **`blank_canvas_first`** | `[空白画布, 角色三视图..., 风格参考板]` | **所有自由编写新场景的默认通用路线**：强锁比例、完全重写背景构图、只迁移风格板笔触质感。 |
 
+> 角色参考图处理：场景画作（除 `solid_white_canvas` 外的全部策略）一律由 `app/backends.py` 的 `_use_single_pose_char_ref()` 判定，先把三视图裁成单个姿态再送入模型（默认取中间斜侧姿态，`FRONT_REF_PREFERRED_CHAR_IDS` 中的角色取正面图），防止把三个视图画成多只角色；纯白表情包仅在横构图、多人或 `PORTRAIT_FRONT_REF_CHAR_IDS` 角色时裁切。
+
 ### 3.2 创作类型隔离、防冲突让位与体态协同（`conflicts_resolved`）
 
 1. **`sticker`（纯白表情包）严格隔离**：选中 `sticker` 后，后端与编译器彻底忽略 `style_mode`、`world_id`、`custom_style`、`style_ref_path` 与 `scene_preset_id`（即使 `style_mode="ref"` 且未上传参考图也不会报错），`/api/enhance-prompt` 原样返回输入不做扩写；若用户自由描述中混入地点环境词，编译器会显式追加忽略背景指令并保持 `#FFFFFF` 纯白背景，绝不自动切换回实景模式。已移除旧版 `solid_bg_yielded`、`auto_yield_bg` 与 `force_solid_bg`。
