@@ -189,6 +189,15 @@ under the GNU Affero General Public License v3.0 (GNU AGPL-3.0). See `LICENSE`.
    Note: Standard MIT, BSD 3-Clause, MIT-0, Apache-2.0, MPL-2.0, and PSF-2.0 terms
    apply respectively to each component listed above.
 
-5. Downloaded at user-initiated setup time (NOT bundled in this repository):
+5. Downloaded at user-initiated setup time (NOT bundled in this repository or Windows portable builds):
    - Qwen-Image-2.1 model weights: Alibaba Qwen Research License (non-commercial).
    - Optional ComfyUI runtime (used only by qil.exe): GNU General Public License v3.0 (GPL-3.0).
+   - Optional FFmpeg (BtbN/FFmpeg-Builds `ffmpeg-master-latest-win64-lgpl.zip`,
+     https://github.com/BtbN/FFmpeg-Builds): GNU Lesser General Public License v2.1 or later
+     (LGPL-2.1-or-later). Downloaded on demand into the user's local data directory (`tools/ffmpeg/`)
+     when enabling MP4-to-GIF conversion, long-video segment clipping, or video caption burning.
+     Not distributed with this repository or Windows portable `.zip` releases; users may also point
+     Naiwa Studio to any existing local `ffmpeg` binary via `NAIWA_FFMPEG_PATH` or Settings.
+   - Optional cloud video generation APIs (Alibaba Cloud Model Studio Wan, MiniMax Video,
+     Volcengine Ark / BytePlus Seedance, and OpenAI-compatible `/v1/videos` endpoints):
+     user-configured third-party cloud services governed by each provider's respective terms of service.

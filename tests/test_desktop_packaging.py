@@ -591,6 +591,34 @@ class TestDesktopPackaging(unittest.TestCase):
             ):
                 self.assertFalse((staged / excluded).exists(), f"Should exclude README-only asset: {excluded}")
 
+    def test_video_presets_and_lgpl_ffmpeg_not_bundled(self) -> None:
+        import json
+        import build_desktop
+
+        video_preset_path = REPO_ROOT / "presets" / "video_models.json"
+        self.assertTrue(video_preset_path.is_file(), "Missing presets/video_models.json")
+        vdata = json.loads(video_preset_path.read_text(encoding="utf-8"))
+        self.assertEqual(vdata.get("schema_version"), "2.0")
+        self.assertEqual(len(vdata.get("providers") or []), 4)
+        self.assertEqual(len(vdata.get("motion_presets") or []), 8)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_dist = Path(tmp) / "dist_app"
+            with mock.patch.object(build_desktop, "DIST_APP_DIR", fake_dist):
+                build_desktop._write_license_notices(bundled_qil=True, bundled_sdcpp=True)
+            notices = (fake_dist / "THIRD_PARTY_LICENSES.txt").read_text(encoding="utf-8")
+            self.assertIn("BtbN/FFmpeg-Builds", notices)
+            self.assertIn("LGPL-2.1-or-later", notices)
+            footer_marker = "Optional Binaries Included in This Windows Portable Build"
+            self.assertIn(footer_marker, notices)
+            footer = notices.split(footer_marker, 1)[1]
+            self.assertNotIn("ffmpeg", footer.lower())
+
+        build_src = (REPO_ROOT / "build_desktop.py").read_text(encoding="utf-8")
+        self.assertIn("REPO_ROOT / 'presets'", build_src)
+        self.assertNotIn('DIST_APP_DIR / "ffmpeg"', build_src)
+        self.assertNotIn("ffmpeg.exe", build_src)
+
 
 if __name__ == "__main__":
     unittest.main()

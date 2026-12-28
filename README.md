@@ -74,9 +74,10 @@
 - **场景画作与纯白表情包彻底分开**：顶层一键切换「场景画作」和「纯白表情包」（对话模式在底部工具栏左侧折叠下拉选择，工作台模式在右侧参数栏顶部双选切换）；纯白表情包模式严格锁定纯白底与原版质感，自动隐藏风格、场景与扩写按钮，只保留「动作与表情」和「装扮与道具」，且两种模式各自记住自己的比例（纯白表情包默认 `1:1`）和草稿文字。
 - **画风 × 场景 × 动作 × 装扮自由混搭**：18 套原创画风，每套自带 2–3 个专属场景（共 45 个）；另有 11 种纯动作/表情与 16 种独立装扮/道具（7 项穿戴 + 9 项道具）可跨画风与纯白表情包自由叠加，也支持自由文字画风和上传参考图。
 - **多种出图方式**：单次 1 / 2 / 4 张对比、多角色套图、2–4 人同框，还能两步自创「奶xx」新角色入库。
-- **配字与生图分开**：10 套梗图模板，最多 5 条文字自由拖放，支持中文竖排、划词改字号/颜色/字体与批量配字；文字由本地渲染，不会糊成乱码，并始终保留无字原图。
+- **配字与生图分开**：10 套梗图模板，最多 5 条文字自由拖放，支持中文竖排、划词改字号/颜色/字体与批量配字；也支持给 MP4 视频与循环 GIF 加字并保留原音轨，文字由本地渲染，不会糊成乱码，并始终保留无字原图。
 - **本地作品库**：作品与收藏全部保存在本机，可筛选、批量管理、一键打包 ZIP。
 - **两条生图路线**：本地 `Qwen-Image-2.1` 完全离线免费（8 GB+ N 卡用经典引擎，4–6 GB 旧 N 卡及 AMD / Intel 显卡用低显存兼容引擎，共用同一套约 13.3 GB 权重）；没有独显也可接入兼容 OpenAI `/images/edits` 的云端接口。详见 [生图引擎配置](#-生图引擎配置界面体检--一键安装--env-均可)。
+- **云端视频与动图创作**：支持将任意静图作品一键「转视频」或纯文字创作视频，内置 **4 大平台 / 44 款 2026 年主流在服模型**（阿里云百炼通义万相 16 款、MiniMax 海螺视频 14 款、火山方舟 Seedance 12 款、OpenAI `/v1/videos` 兼容接口 2 款）与 **8 种体态安全微动预设**，覆盖图生视频（`I2V`）、首尾帧（`FL2V`）、多图参考（`R2V`）和文生视频（`T2V`）。**时长全由用户自定**（1–45 秒按所选模型原生范围开放）：短片（默认 `≤ 8` 秒）自动生成 `MP4 + 循环 GIF` 双格式，长片先出带音轨 `MP4` 并在作品详情内提供「截取片段转 GIF」工具；视频任务走独立后台通道，等待出片期间仍可继续画图，核心运行依赖仍只保留 `Pillow` 与 `requests`。
 - **出问题好排查**：内置自动脱敏的本地运行日志，设置里可一键导出诊断包；有新版本时右下角轻提示，可随时关闭。
 
 ---
@@ -132,7 +133,7 @@ python build_desktop.py
 
 构建完成后会在 `dist/` 目录生成（已被 `.gitignore` 忽略）：
 - `dist/NaiwaStudio/NaiwaStudio.exe`：直接双击打开独立软件窗口，无需安装 Python，支持双屏高清与原生贴靠。
-- `dist/NaiwaStudio/qil/qil.exe` 与 `dist/NaiwaStudio/sdcpp/sd-cli.exe`：构建时若本机检测到这两个程序，会自动随便携包分别附带 MIT 开源的经典启动器（约 5.2 MB）和低显存兼容引擎（约 33 MB），并同步写入 `LICENSE`（GNU AGPL-3.0）与 `THIRD_PARTY_LICENSES.txt`（含 `qwen-image-local` 及 `stable-diffusion.cpp` / `ggml` 完整 MIT 授权声明）。如需精简包、显式指定路径或自动下载固定版本第三方程序，可使用 `--no-bundle-qil`、`--no-bundle-sdcpp`、`--qil-path`、`--sdcpp-path`、`--fetch-thirdparty`。
+- `dist/NaiwaStudio/qil/qil.exe` 与 `dist/NaiwaStudio/sdcpp/sd-cli.exe`：构建时若本机检测到这两个程序，会自动随便携包分别附带 MIT 开源的经典启动器（约 5.2 MB）和低显存兼容引擎（约 33 MB），并同步写入 `LICENSE`（GNU AGPL-3.0）与 `THIRD_PARTY_LICENSES.txt`（含 `qwen-image-local` 及 `stable-diffusion.cpp` / `ggml` 完整 MIT 授权声明）。如需精简包、显式指定路径或自动下载固定版本第三方程序，可使用 `--no-bundle-qil`、`--no-bundle-sdcpp`、`--qil-path`、`--sdcpp-path`、`--fetch-thirdparty`。可选的精简版 FFmpeg（LGPL-2.1+，用于视频转 GIF、长片截片段与视频加字）不随便携压缩包内置，可在软件设置里按需一键安装。
 - **开箱即用**：8 GB+ NVIDIA 独显（驱动 580+）可在 **「配置向导」** 或 **「设置 → 生图引擎」** 中一键安装运行环境与权重；4–6 GB 旧 N 卡或 AMD / Intel 显卡可直接走低显存兼容引擎一键下载共用权重（约 13.3 GB，支持 `hf-mirror` 国内镜像、Turbo 8 步版、实时进度与断点续传，不占 C 盘，全程无需手动装 Python、Git、CUDA 或 ComfyUI）。
 - `dist/NaiwaStudio-v<版本>-Windows-Portable.zip`（附同名 `.sha256` 校验码文件）：可直接发给朋友解压即用的绿色便携包，下载后可核对校验码确认文件完整。
 - **作品持久化说明**：独立 `.exe` 默认将作品、收藏与设置保存在 `%LOCALAPPDATA%\NaiwaStudio\studio_data`（升级替换程序不丢图）；若希望以 U 盘绿色模式保存在程序旁边，在 `NaiwaStudio.exe` 同级新建一个空文件 `portable.flag` 即可。
@@ -165,6 +166,7 @@ python start.py --no-browser --port 8765
   - **经典引擎（`qil.exe`）**：自动运行 `qil doctor` 逐项核对 7 个运行组件与模型权重、检测 NVIDIA 显卡显存/驱动版本（需 580+）与硬盘剩余空间；支持一键将运行环境与权重安装到非 C 盘目录。
   - **低显存兼容引擎（`sd-cli.exe`）**：自动识别 AMD / Intel Vulkan 显卡、4–6 GB 或旧驱动 N 卡以及系统内存容量，支持手动指定或自动复用经典引擎的模型目录、手动调节显存上限（自动估算 / 3.5 / 4 / 5 / 6 / 8 GB），并提供纯 Python 断点续传一键安装（约 13.3 GB，支持 `hf-mirror` 国内镜像，不占 C 盘，免装 Python/CUDA/ComfyUI）。
 - **云端接口**：内置 **「测试云端连通」** 按钮，零费用验证接口地址、模型可用性与 API Key 有效性。
+- **云端视频接口与可选 FFmpeg**：在 **「设置 → 生图引擎 → 视频接口配置」** 可选择阿里云百炼、MiniMax、火山方舟或 OpenAI 兼容视频接口与具体模型，内置零费用测试视频连通按钮（使用 `happywan` 或 `wan3.0-video` 时按提示填入百炼工作空间专属域名）；同时支持按需一键安装精简版 LGPL-2.1+ FFmpeg（用于转 GIF、长片截片段与视频加字，未安装时仍可正常生成并播放 MP4）。
 - **`.env` 预设**：也可将 [`.env.example`](.env.example) 复制为 `.env` 进行预设：
 
 ```env
@@ -180,6 +182,14 @@ NAIWA_LOCAL_ENDPOINT=http://127.0.0.1:8188
 NAIWA_CLOUD_API_BASE=https://api.openai.com/v1
 NAIWA_CLOUD_API_KEY=你的密钥（仅保存在本机，严禁提交到仓库）
 NAIWA_CLOUD_MODEL=gpt-image-1
+
+# 路线三：云端视频 / 动图生成接口（阿里云百炼 / MiniMax / 火山方舟 / OpenAI 兼容）
+NAIWA_VIDEO_PROVIDER=dashscope_wan
+NAIWA_VIDEO_API_BASE=
+NAIWA_VIDEO_API_KEY=你的视频密钥（仅保存在本机，严禁提交到仓库）
+NAIWA_VIDEO_MODEL=
+# 可选：本机 FFmpeg 可执行文件绝对路径（留空自动探测）
+NAIWA_FFMPEG_PATH=
 
 # 可选运行参数：自定义作品数据目录 / 启动脚本默认监听端口
 NAIWA_DATA_DIR=D:\NaiwaStudio\studio_data
@@ -207,14 +217,17 @@ nawa/
 │   ├── scenes.json              # 随风格联动的 45 个风格专属纯环境场景预设（另含 free 共 46 项）
 │   ├── actions.json             # 11 项独立纯动作与表情预设（另含 none 共 12 项）
 │   ├── outfits.json             # 16 项独立装扮与道具预设（7 穿戴 + 9 道具，另含 none 共 17 项）
-│   └── params.json              # 创作类型（场景画作/纯白表情包）、8 档比例、1/2/4 数量、画质、配字与通道配置
+│   ├── params.json              # 创作类型（场景画作/纯白表情包）、8 档比例、1/2/4 数量、画质、配字与通道配置
+│   └── video_models.json        # 4 家云端视频平台、44 款在服视频模型能力表与 8 种微动预设
 ├── app/                         # V2 后端与零构建桌面级前端
 │   ├── naiwa_desktop.manifest   # Windows PerMonitorV2 分屏高清与长路径应用清单
 │   ├── win_native_frame.py      # Windows 原生无边框 Aero Snap 贴靠与跨屏 DPI 钩子
 │   ├── runtime_paths.py         # 源码 / 独立 EXE 路径与持久化数据目录分离器
-│   ├── server.py                # 本地 HTTP 服务、一键安装管理与流式多图任务队列
+│   ├── server.py                # 本地 HTTP 服务、一键安装、流式生图、独立视频后台队列与 HTTP Range 分段流播放
 │   ├── prompt_compiler.py       # 五层自由编译器、防冲突四槽让位与空白画布路由
 │   ├── backends.py              # 本地千问（qil.exe 经典 + sd-cli.exe 低显存兼容）/ 云端多图 / 演示引擎
+│   ├── video_backends.py        # 云端视频四家适配器、安全下载、费用估算与连通测试
+│   ├── video_transcoder.py      # 可选 FFmpeg 检测、MP4/GIF 转码、片段截动图与视频加字
 │   ├── captioner.py             # 本地 Pillow 10 套模板、多条文字层与纯内存预览后期配字引擎
 │   ├── logging_setup.py         # 滚动本地日志、密钥脱敏过滤与线程异常记录
 │   ├── update_check.py          # GitHub 新版本检查（6 小时缓存、可关闭）
@@ -261,4 +274,5 @@ python tools/visual_regression/run.py --limit 1
 - 本项目代码、原创配置与原创风格参考板以 [GNU AGPL-3.0](LICENSE) 开源。
 - 第三方内置/随包组件（`Phosphor Icons` 图标库，以及打包时可选附带的 `qil.exe` 与 `stable-diffusion.cpp` / `ggml`）均遵循 **MIT License**；Windows 独立便携包内同时附带运行所需的 Python 依赖（如 `requests` Apache-2.0、`pywebview` BSD-3-Clause、`Pillow` MIT-CMU、`PyInstaller` GPLv2+ 引导程序豁免条款等），完整版本与版权声明见 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)。
 - 用户按需下载的 `Qwen-Image-2.1` 模型权重不随仓库分发，其使用遵循 **Alibaba Qwen Research License（非商业研究授权）**。
+- 用户按需下载的可选 **FFmpeg**（`BtbN/FFmpeg-Builds` 精简 LGPL 构建版）遵循 **GNU LGPL-2.1+**，不随本仓库或 Windows 便携包分发；用户自行配置的云端视频接口（阿里云百炼、MiniMax、火山方舟、OpenAI 兼容接口）属于第三方服务，受各平台各自使用条款约束。
 - **非商业二次创作声明**：本项目仅用于开源技术研究与个人非商业娱乐表情包创作，请勿用于商标抢注、未经授权的商业授权或商业盈利运营。

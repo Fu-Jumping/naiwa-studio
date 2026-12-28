@@ -359,6 +359,8 @@ def build_exe(
         "2. 本地离线免费生图（第三方授权见 THIRD_PARTY_LICENSES.txt，本项目主授权见 LICENSE）：\n"
         + "\n".join(engine_lines)
         + "\n   - 无独显或轻薄本可直接使用云端多图参考接口。\n"
+        + "   - 云端视频 / 动图创作：可在「设置 → 生图引擎 → 视频接口配置」接入阿里云百炼、MiniMax、火山方舟或 OpenAI 兼容视频接口；\n"
+        + "     如需自动转 GIF、长视频截片段转 GIF 或给视频加梗图文字，可在同一页面按需一键安装精简版 FFmpeg（LGPL-2.1+，不随便携包内置）。\n"
     )
     readme_txt.write_text(
         "Naiwa Studio（奶蛙创作工作台）Windows 独立桌面版\n"
