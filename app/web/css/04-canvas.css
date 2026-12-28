@@ -95,8 +95,43 @@
   object-fit: cover;
 }
 
+.ver-thumb-placeholder {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  inline-size: 100%;
+  block-size: 100%;
+  background: var(--surface);
+  color: var(--text-muted);
+}
+
+.ver-thumb-placeholder .ph,
+.ver-thumb-btn.active .ver-thumb-placeholder .ph {
+  font-family: "Phosphor" !important;
+  font-size: 20px;
+  color: var(--text-muted);
+}
+
+.ver-thumb-btn.active .ver-thumb-placeholder.is-loading .ph {
+  color: var(--accent);
+}
+
+.ver-thumb-btn.is-draft .ver-thumb-placeholder .ph {
+  color: var(--text);
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .ver-thumb-placeholder.is-loading .ph {
+    animation: spin 0.9s linear infinite;
+  }
+}
+
 .ver-thumb-btn:hover { border-color: var(--border-strong); }
 .ver-thumb-btn.active { border-color: var(--text); }
+.ver-thumb-btn.is-draft {
+  border-style: dashed;
+  border-color: var(--text);
+}
 
 .ver-index {
   position: absolute;

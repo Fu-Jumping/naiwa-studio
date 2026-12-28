@@ -241,6 +241,7 @@
     lastConflictContext: null,
     lastErrorDiagnostic: null,
     pendingUploadReturnToStudio: false,
+    draftVersionSessionId: null,
   };
 
   const CAPTION_MAX_USER_SPANS = 24;
@@ -595,6 +596,9 @@
   function getActiveRun() {
     const s = getActiveSession();
     if (!s || !s.runs || !s.runs.length) return { id: "empty", kind: "single", items: [] };
+    if (state.draftVersionSessionId && state.draftVersionSessionId === s.id) {
+      return { id: "draft", kind: "single", items: [] };
+    }
     const idx = Math.max(0, Math.min(s.activeRunIndex || 0, s.runs.length - 1));
     s.activeRunIndex = idx;
     return s.runs[idx];
@@ -1114,8 +1118,15 @@
   function switchRunInActiveSession(newIdx) {
     const sess = getActiveSession();
     if (!sess || !sess.runs?.length) return;
+    state.draftVersionSessionId = null;
     const clamped = Math.max(0, Math.min(newIdx, sess.runs.length - 1));
     sess.activeRunIndex = clamped;
+    const run = sess.runs[clamped];
+    if (run && run.kind !== "video" && run.params && typeof applyComposerParams === "function") {
+      applyComposerParams({ ...sess, ...run.params });
+      renderCharacterSelectors();
+      renderWorldSelectors();
+    }
     state.multiStageView = "grid";
     state.multiFocusIndex = 0;
     lastMultiStageSig = "";

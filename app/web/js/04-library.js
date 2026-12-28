@@ -9,28 +9,57 @@
     $("#version-rail-count").textContent = `版本 ${sess.runs.length}`;
     const rail = $("#version-strip");
     rail.textContent = "";
+    const isDraft = Boolean(state.draftVersionSessionId && state.draftVersionSessionId === sess.id && sess.runs.length > 0);
+    const queuedRunIds = new Set(queuedJobRunIds.values());
 
     sess.runs.forEach((r, idx) => {
       const items = r.items || [];
-      const cover = items[0] ? getWorkDisplayUrl(items[0]) : "assets/showcase/rainy_store_naiwa.png";
       const hasStar = items.some((it) => it.starred);
       const isBatch = items.length > 1;
+      const isImgRunning = isJobRunningStatus(state.activeJob) && state.activeJob.runId === r.id && !state.activeJob.rerollWorkId;
+      const isVidRunning = Boolean(getActiveVideoJobForRun(r.id));
+      const isLoading = isImgRunning || queuedRunIds.has(r.id) || isVidRunning;
+      const isActive = !isDraft && idx === sess.activeRunIndex;
+
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = `ver-thumb-btn${idx === sess.activeRunIndex ? " active" : ""}`;
+      btn.className = `ver-thumb-btn${isActive ? " active" : ""}`;
       btn.setAttribute("role", "option");
-      btn.setAttribute("aria-selected", String(idx === sess.activeRunIndex));
-      btn.title = r.kind === "video"
+      btn.setAttribute("aria-selected", String(isActive));
+      const baseTitle = r.kind === "video"
         ? `视频版本 #${idx + 1}`
         : r.kind === "batch"
           ? `套图版本 #${idx + 1}（${items.length} 张）`
           : isBatch
             ? `多张版本 #${idx + 1}（${items.length} 张）`
             : `版本 #${idx + 1}`;
-      btn.innerHTML = `<img src="${escHtml(cover)}" alt="版本 ${idx + 1}" />${isBatch ? `<span class="ver-badge-batch">×${items.length}</span>` : ""}<span class="ver-index">#${idx + 1}</span>${hasStar ? '<span class="ver-star" aria-hidden="true">★</span>' : ""}`;
+      btn.title = !items[0] && isLoading ? `${baseTitle}（生成中）` : baseTitle;
+      const thumbHtml = items[0]
+        ? `<img src="${escHtml(getWorkDisplayUrl(items[0]))}" alt="版本 ${idx + 1}" />`
+        : isLoading
+          ? '<span class="ver-thumb-placeholder is-loading" aria-label="生成中"><i class="ph ph-circle-notch" aria-hidden="true"></i></span>'
+          : '<span class="ver-thumb-placeholder" aria-label="无画面"><i class="ph ph-image" aria-hidden="true"></i></span>';
+      btn.innerHTML = `${thumbHtml}${isBatch ? `<span class="ver-badge-batch">×${items.length}</span>` : ""}<span class="ver-index">#${idx + 1}</span>${hasStar ? '<span class="ver-star" aria-hidden="true">★</span>' : ""}`;
       btn.addEventListener("click", () => switchRunInActiveSession(idx));
       rail.appendChild(btn);
     });
+
+    if (isDraft) {
+      const draftIdx = sess.runs.length + 1;
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "ver-thumb-btn active is-draft";
+      btn.setAttribute("role", "option");
+      btn.setAttribute("aria-selected", "true");
+      btn.title = "新版本（未生成）";
+      btn.setAttribute("aria-label", "新版本（未生成）");
+      btn.innerHTML = `<span class="ver-thumb-placeholder"><i class="ph ph-plus" aria-hidden="true"></i></span><span class="ver-index">#${draftIdx}</span>`;
+      btn.addEventListener("click", () => {
+        const useChatInput = state.layout === "chat" || window.innerWidth <= 960;
+        (useChatInput ? $("#scene-input") : $("#wb-scene-input"))?.focus();
+      });
+      rail.appendChild(btn);
+    }
   }
 
   function renderHistory() {
@@ -55,37 +84,45 @@
     });
   }
 
-  function loadSessionIntoState(sess) {
-    if (!sess) return;
-    const validCharIds = (sess.charIds || []).filter((id) => characters.some((c) => c.id === id));
+  function applyComposerParams(src) {
+    if (!src) return;
+    const validCharIds = (src.charIds || []).filter((id) => characters.some((c) => c.id === id));
     state.selectedCharIds = validCharIds.length ? validCharIds : [characters[0]?.id || "naiwa"];
-    state.genMode = sess.genMode || (state.selectedCharIds.length >= 2 ? "batch" : "single");
-    state.genCount = sess.genCount || 1;
-    state.multiStageView = "grid";
-    state.multiFocusIndex = 0;
-    lastMultiStageSig = "";
-    state.styleMode = sess.styleMode || "world";
-    state.worldId = sess.worldId || "amber_noir_film";
-    state.customStyleText = sess.customStyleText || "";
-    state.styleRefUrl = sess.styleRefUrl || "";
-    state.styleRefName = sess.styleRefUrl ? (sess.styleRefUrl.includes("azure_horizon") ? "晴空微风纯氛围板" : "已上传风格参考图") : "";
-    state.creationType = sess.creationType === "sticker" ? "sticker" : "scene";
-    state.ratio = sess.ratio || (state.creationType === "sticker" ? "1:1" : "3:4");
+    state.genMode = src.genMode || (state.selectedCharIds.length >= 2 ? "batch" : "single");
+    state.genCount = src.genCount || 1;
+    state.styleMode = src.styleMode || "world";
+    state.worldId = src.worldId || "amber_noir_film";
+    state.customStyleText = src.customStyleText || "";
+    state.styleRefUrl = src.styleRefUrl || "";
+    state.styleRefName = src.styleRefUrl ? (src.styleRefUrl.includes("azure_horizon") ? "晴空微风纯氛围板" : "已上传风格参考图") : "";
+    state.creationType = src.creationType === "sticker" ? "sticker" : "scene";
+    state.ratio = src.ratio || (state.creationType === "sticker" ? "1:1" : "3:4");
     if (state.creationType === "sticker") {
       state.stickerRatio = state.ratio;
-      state.stickerDraftText = sess.scene || "";
+      state.stickerDraftText = src.scene || "";
     } else {
       state.sceneRatio = state.ratio;
-      state.sceneDraftText = sess.scene || "";
+      state.sceneDraftText = src.scene || "";
     }
-    state.scenePresetId = state.creationType === "sticker" ? "free" : (sess.scenePresetId || "free");
-    state.actionPresetId = sess.actionPresetId || "none";
-    state.outfitPresetId = sess.outfitPresetId || "none";
-    $("#scene-input").value = sess.scene || "";
-    $("#wb-scene-input").value = sess.scene || "";
+    state.scenePresetId = state.creationType === "sticker" ? "free" : (src.scenePresetId || "free");
+    state.actionPresetId = src.actionPresetId || "none";
+    state.outfitPresetId = src.outfitPresetId || "none";
+    $("#scene-input").value = src.scene || "";
+    $("#wb-scene-input").value = src.scene || "";
     $("#custom-style-input").value = state.customStyleText;
     $("#wb-custom-style-input").value = state.customStyleText;
     $("#popover-custom-style").value = state.customStyleText;
+  }
+
+  function loadSessionIntoState(sess) {
+    if (!sess) return;
+    state.draftVersionSessionId = null;
+    const run = (sess.runs || [])[sess.activeRunIndex || 0];
+    const src = run && run.kind !== "video" && run.params ? { ...sess, ...run.params } : sess;
+    applyComposerParams(src);
+    state.multiStageView = "grid";
+    state.multiFocusIndex = 0;
+    lastMultiStageSig = "";
     renderCharacterSelectors();
     renderWorldSelectors();
     renderHistory();

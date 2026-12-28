@@ -1880,6 +1880,101 @@ class TestBackendAPI(unittest.TestCase):
             for tf in nf_tmps:
                 tf.unlink(missing_ok=True)
 
+    def test_run_params_snapshot_restore_on_delete_and_sidecar_cleanup(self) -> None:
+        # 1. Ordinary runs snapshot params; video runs do not
+        sess = requests.post(
+            f"{self.base}/api/sessions",
+            json={"title": "版本参数测试", "charIds": ["naiwa"], "scene": "初始场景"},
+            timeout=5,
+        ).json()
+        sid = sess["id"]
+
+        _, r1_id, _, _ = self.server.storage.begin_run_in_session(
+            sid,
+            {
+                "kind": "single",
+                "creationType": "scene",
+                "charIds": ["naiwa"],
+                "genMode": "single",
+                "genCount": 1,
+                "styleMode": "world",
+                "worldId": "amber_noir_film",
+                "ratio": "3:4",
+                "scenePresetId": "free",
+                "actionPresetId": "none",
+                "outfitPresetId": "none",
+                "scene": "版本一",
+            },
+            keep_versions=True,
+        )
+        img1 = self.server.storage.outputs_dir / "gen_test_r1.png"
+        img1.write_bytes(b"\x89PNG\r\n\x1a\n")
+        self.server.storage.append_item_to_run(
+            sid, r1_id, {"id": "w_rp_1", "charId": "naiwa", "label": "大奶蛙", "image": "data/outputs/gen_test_r1.png"}
+        )
+
+        _, r_vid_id, _, _ = self.server.storage.begin_run_in_session(
+            sid, {"kind": "video", "charIds": ["naiwa"], "scene": "视频不应存参数"}, keep_versions=True
+        )
+        listed = requests.get(f"{self.base}/api/sessions", timeout=5).json()["sessions"]
+        s_listed = next(s for s in listed if s["id"] == sid)
+        r1_listed = next(r for r in s_listed["runs"] if r["id"] == r1_id)
+        rv_listed = next(r for r in s_listed["runs"] if r["id"] == r_vid_id)
+        self.assertEqual(r1_listed["params"]["scene"], "版本一")
+        self.assertNotIn("params", rv_listed)
+
+        # Clean up video run so r2 becomes the second run after r1
+        self.assertEqual(self.server.storage.delete_run(sid, r_vid_id), "deleted")
+
+        _, r2_id, _, _ = self.server.storage.begin_run_in_session(
+            sid,
+            {
+                "kind": "single",
+                "creationType": "sticker",
+                "charIds": ["naiwa"],
+                "genMode": "single",
+                "genCount": 1,
+                "styleMode": "world",
+                "worldId": "amber_noir_film",
+                "ratio": "1:1",
+                "scenePresetId": "free",
+                "actionPresetId": "none",
+                "outfitPresetId": "none",
+                "scene": "版本二",
+            },
+            keep_versions=True,
+        )
+        # Put a PNG and matching sidecar JSON in outputs/
+        img2 = self.server.storage.outputs_dir / "gen_test_sidecar.png"
+        json2 = self.server.storage.outputs_dir / "gen_test_sidecar.json"
+        img2.write_bytes(b"\x89PNG\r\n\x1a\n")
+        json2.write_text('{"prompt": "test"}', encoding="utf-8")
+        self.server.storage.append_item_to_run(
+            sid,
+            r2_id,
+            {"id": "w_rp_2", "charId": "naiwa", "label": "大奶蛙", "image": "data/outputs/gen_test_sidecar.png"},
+        )
+
+        # Verify API session reflects version 2 before deletion
+        s_before = self.server.storage.get_session(sid)
+        assert s_before is not None
+        self.assertEqual(s_before["scene"], "版本二")
+        self.assertEqual(s_before["creationType"], "sticker")
+        self.assertTrue(img2.exists() and json2.exists())
+
+        # 2. Deleting run 2 restores session top-level params from run 1 AND deletes sidecar .json
+        res_del = requests.delete(f"{self.base}/api/sessions/{sid}/runs/{r2_id}", timeout=5)
+        self.assertEqual(res_del.status_code, 200)
+        s_after = self.server.storage.get_session(sid)
+        assert s_after is not None
+        self.assertEqual(s_after["scene"], "版本一")
+        self.assertEqual(s_after["creationType"], "scene")
+        self.assertEqual(s_after["ratio"], "3:4")
+        self.assertFalse(img2.exists())
+        self.assertFalse(json2.exists())
+        # Ensure root metadata files remain untouched
+        self.assertTrue((self.data_dir / "sessions.json").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

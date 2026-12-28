@@ -74,10 +74,11 @@
     const submittedSessionId = state.activeSessionId;
     const sess = getActiveSession();
     const curRun = getActiveRun();
+    const wasDraft = curRun.id === "draft";
 
     const payload = {
       sessionId: sess?.id || null,
-      activeRunId: curRun?.id && curRun.id !== "empty" ? curRun.id : null,
+      activeRunId: curRun?.id && curRun.id !== "empty" && curRun.id !== "draft" ? curRun.id : null,
       creationType: state.creationType || "scene",
       charIds: getSelectedChars().map((c) => c.id),
       genMode: state.genMode,
@@ -135,7 +136,12 @@
         // Real queue mode: keep tracking current active job and queue the new job ID!
         state.queuedJobIds.push(job.id);
         if (job.runId) queuedJobRunIds.set(job.id, job.runId);
-        mergeSessionsFromServer(resSess.sessions);
+        if (wasDraft && !userSwitchedAway) {
+          state.draftVersionSessionId = null;
+          mergeSessionsFromServer(resSess.sessions, job.sessionId, job.runId);
+        } else {
+          mergeSessionsFromServer(resSess.sessions);
+        }
         renderHistory();
         syncStudioUI();
         showToast(`已加入队列（当前排队 ${state.queuedJobIds.length} 项）`);
@@ -153,6 +159,7 @@
       state.deletedWorkIds.clear();
       acquireWakeLockIfEnabled();
 
+      if (wasDraft && !userSwitchedAway) state.draftVersionSessionId = null;
       mergeSessionsFromServer(resSess.sessions, userSwitchedAway ? null : job.sessionId, userSwitchedAway ? null : job.runId);
       if (!userSwitchedAway && job.sessionId) {
         state.activeSessionId = job.sessionId;
@@ -305,8 +312,12 @@
 
         const stayedOnJobSession = prevSessionId === job.sessionId;
         const curRun = getActiveRun();
+        const isDraftNow = curRun?.id === "draft";
         const curRunHasOtherVideo = Boolean(curRun?.id && curRun.id !== job.runId && getActiveVideoJobForRun(curRun.id));
-        const shouldFocusRun = stayedOnJobSession && !curRunHasOtherVideo;
+        const userViewingOtherRun = Boolean(
+          !job.rerollWorkId && curRun?.id && curRun.id !== "empty" && curRun.id !== job.runId
+        );
+        const shouldFocusRun = stayedOnJobSession && !isDraftNow && !curRunHasOtherVideo && !userViewingOtherRun;
         mergeSessionsFromServer(
           resSess.sessions,
           shouldFocusRun ? job.sessionId : null,
@@ -829,6 +840,10 @@
     const resSess = await apiJson("/api/sessions");
     if (mySeq !== videoPollSeq) return;
     const curRun = getActiveRun();
+    const isDraftNow = curRun?.id === "draft";
+    const userViewingOtherRun = Boolean(
+      curRun?.id && curRun.id !== "empty" && curRun.id !== job.runId
+    );
     const curRunHasOtherActive = Boolean(
       curRun?.id &&
       curRun.id !== job.runId &&
@@ -837,7 +852,7 @@
         getActiveVideoJobForRun(curRun.id)
       )
     );
-    const shouldFocusRun = stayed && !curRunHasOtherActive;
+    const shouldFocusRun = stayed && !isDraftNow && !userViewingOtherRun && !curRunHasOtherActive;
     mergeSessionsFromServer(
       resSess.sessions,
       shouldFocusRun ? job.sessionId : null,

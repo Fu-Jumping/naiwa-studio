@@ -144,7 +144,21 @@
       state.lastConflictContext = null;
       renderConflictBanner();
     });
-    $("#ver-add-btn").addEventListener("click", () => runRealGeneration());
+    $("#ver-add-btn").addEventListener("click", () => {
+      const sess = getActiveSession();
+      const useChatInput = state.layout === "chat" || window.innerWidth <= 960;
+      const inputEl = useChatInput ? $("#scene-input") : $("#wb-scene-input");
+      if (!sess || !sess.runs?.length) {
+        inputEl?.focus();
+        return;
+      }
+      state.draftVersionSessionId = sess.id;
+      state.multiStageView = "grid";
+      state.multiFocusIndex = 0;
+      lastMultiStageSig = "";
+      syncStudioUI();
+      inputEl?.focus();
+    });
 
     $$(".sidebar-nav .nav-item").forEach((b) => b.addEventListener("click", () => switchView(b.dataset.view)));
     $$("#titlebar-layout-switch .mini-seg-btn").forEach((b) => b.addEventListener("click", () => setStudioLayout(b.dataset.layout)));
@@ -388,6 +402,13 @@
       const sess = getActiveSession();
       if (!sess || !sess.runs?.length) return;
       const run = getActiveRun();
+      if (run.id === "draft") {
+        if (e.key === "ArrowUp" || e.key === "ArrowLeft") {
+          e.preventDefault();
+          switchRunInActiveSession(sess.runs.length - 1);
+        }
+        return;
+      }
       if (run.items.length > 1 && state.multiStageView === "focus" && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
         e.preventDefault();
         state.multiFocusIndex = (state.multiFocusIndex + (e.key === "ArrowRight" ? 1 : -1) + run.items.length) % run.items.length;
@@ -420,6 +441,13 @@
     const deleteCurrentRun = async () => {
       const sess = getActiveSession();
       const run = getActiveRun();
+      if (run.id === "draft") {
+        state.draftVersionSessionId = null;
+        lastMultiStageSig = "";
+        syncStudioUI();
+        showToast("已取消新建版本");
+        return;
+      }
       if (!sess || sess.runs.length <= 1) {
         showToast("当前只剩 1 个版本，无法删除");
         return;
@@ -456,9 +484,14 @@
           return true;
         });
         mergeSessionsFromServer(res.sessions);
-        lastMultiStageSig = "";
+        const afterSess = getActiveSession();
+        if (afterSess && afterSess.runs?.length) {
+          switchRunInActiveSession(afterSess.activeRunIndex);
+        } else {
+          lastMultiStageSig = "";
+          syncStudioUI();
+        }
         renderHistory();
-        syncStudioUI();
         showToast("已删除该版本");
       } catch (err) {
         showToast(err.message);

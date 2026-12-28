@@ -925,6 +925,14 @@ class StudioStorage:
                     target.unlink(missing_ok=True)
                 except OSError:
                     pass
+                if (
+                    target.parent == self.outputs_dir.resolve()
+                    and target.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+                ):
+                    try:
+                        target.with_suffix(".json").unlink(missing_ok=True)
+                    except OSError:
+                        pass
 
     # ---- Settings ----
     def get_internal_settings(self) -> dict[str, Any]:
@@ -1606,11 +1614,12 @@ class StudioStorage:
             if meta.get("styleRefUrl") and not self.resolve_media_url(str(meta["styleRefUrl"])):
                 meta["styleRefUrl"] = ""
 
-            for k in (
+            run_param_keys = (
                 "creationType", "charIds", "genMode", "genCount", "styleMode", "worldId",
                 "customStyleText", "styleRefUrl", "ratio", "scenePresetId",
                 "actionPresetId", "outfitPresetId", "scene",
-            ):
+            )
+            for k in run_param_keys:
                 if k in meta:
                     # Preserve multi-character session roster when generating video for a single work (VID-L4)
                     if k == "charIds" and meta.get("kind") == "video" and len(sess.get("charIds") or []) > 1:
@@ -1655,12 +1664,14 @@ class StudioStorage:
                                 break
 
             run_id = f"r_{uuid.uuid4().hex[:10]}"
-            new_run = {
+            new_run: dict[str, Any] = {
                 "id": run_id,
                 "kind": meta.get("kind", "single"),
                 "createdAt": int(time.time()),
                 "items": [],
             }
+            if meta.get("kind") != "video":
+                new_run["params"] = {k: copy.deepcopy(meta[k]) for k in run_param_keys if k in meta}
             sess["runs"].append(new_run)
             sess["activeRunIndex"] = len(sess["runs"]) - 1
             self._atomic_write_json(self._sessions_file, cand_sessions)
@@ -2363,7 +2374,18 @@ class StudioStorage:
             active = int(sess.get("activeRunIndex", 0))
             if idx < active:
                 active -= 1
-            sess["activeRunIndex"] = max(0, min(active, len(sess["runs"]) - 1))
+            active = max(0, min(active, len(sess["runs"]) - 1))
+            sess["activeRunIndex"] = active
+            cur_run = sess["runs"][active]
+            cur_params = cur_run.get("params")
+            if cur_run.get("kind") != "video" and isinstance(cur_params, dict):
+                for k in (
+                    "creationType", "charIds", "genMode", "genCount", "styleMode", "worldId",
+                    "customStyleText", "styleRefUrl", "ratio", "scenePresetId",
+                    "actionPresetId", "outfitPresetId", "scene",
+                ):
+                    if k in cur_params:
+                        sess[k] = copy.deepcopy(cur_params[k])
             self._atomic_write_json(self._sessions_file, cand_sessions)
             self._sessions = cand_sessions
             self._safe_unlink_data_urls_locked(stale_urls)
