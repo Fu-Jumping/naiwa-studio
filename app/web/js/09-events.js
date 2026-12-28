@@ -38,6 +38,8 @@
       if (browseSdBtn) browseSdBtn.hidden = typeof api.pick_sdcpp_file !== "function";
       const browseSdModelsBtn = $("#browse-sdcpp-models-btn");
       if (browseSdModelsBtn) browseSdModelsBtn.hidden = typeof api.pick_folder !== "function";
+      const browseFfBtn = $("#browse-ffmpeg-btn");
+      if (browseFfBtn) browseFfBtn.hidden = typeof api.pick_ffmpeg_file !== "function";
       const obBrowse = $("#onboard-browse-qil-btn");
       if (obBrowse) obBrowse.hidden = typeof api.pick_qil_file !== "function";
       try {
@@ -430,6 +432,19 @@
         stopPolling();
         state.activeJob = null;
         state.jobStartedAt = 0;
+      }
+      const runVidJobs = [...(state.activeVideoJobs?.values() || [])].filter((vj) => vj.runId === run.id);
+      if (runVidJobs.length > 0) {
+        for (const vj of runVidJobs) {
+          await cancelActiveVideoJob(vj);
+          _dropTrackedVideoJob(vj.id);
+        }
+        if (state.activeVideoJobs.size === 0) stopVideoPolling();
+      } else if (state.activeVideoJob && state.activeVideoJob.runId === run.id) {
+        await cancelActiveVideoJob(state.activeVideoJob);
+        stopVideoPolling();
+        state.activeVideoJob = null;
+        state.videoJobStartedAt = 0;
       }
       try {
         const res = await apiJson(`/api/sessions/${encodeURIComponent(sess.id)}/runs/${encodeURIComponent(run.id)}`, { method: "DELETE" });
@@ -1568,11 +1583,19 @@
       if (startBtn) startBtn.disabled = Boolean(st.running);
       if (cancelBtn) cancelBtn.hidden = !st.running;
     };
+    let ffmpegPollTimer = null;
+    let ffmpegPollFailCount = 0;
+    let renderFfmpegProgress = () => {};
+    let pollFfmpegInstall = () => {};
     const pollLocalInstall = async () => {
       clearTimeout(installPollTimer);
       try {
         const st = await apiJson("/api/setup/install-status");
         installPollFailCount = 0;
+        if (st.engine === "ffmpeg") {
+          pollFfmpegInstall();
+          return;
+        }
         renderLocalInstallProgress(st);
         if (st.running) {
           installPollTimer = setTimeout(pollLocalInstall, 1000);
@@ -1617,6 +1640,17 @@
     resumeLocalInstallIfRunning = async () => {
       try {
         const st = await apiJson("/api/setup/install-status");
+        if (st.engine === "ffmpeg") {
+          if (st.running) {
+            ffmpegPollFailCount = 0;
+            renderFfmpegProgress(st);
+            clearTimeout(ffmpegPollTimer);
+            ffmpegPollTimer = setTimeout(pollFfmpegInstall, 900);
+          } else if (st.status && st.status !== "idle") {
+            renderFfmpegProgress(st);
+          }
+          return;
+        }
         if (st.running) {
           installPollFailCount = 0;
           renderLocalInstallProgress(st);
@@ -1708,10 +1742,14 @@
       try {
         serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify({ clear_video_api_key: true }) });
         environment = await apiJson("/api/setup/inspect");
-        syncEnvironmentUI(true);
+        syncEnvironmentUI({ hydrateLocalCloud: false, hydrateVideo: true });
         const resBox = $("#video-test-result");
         if (resBox) resBox.hidden = true;
-        showToast("已清除本地保存的视频 API Key");
+        if (serverSettings.video_api_key_from_env) {
+          showToast("已清除界面保存的密钥（当前仍由 .env 中的 NAIWA_VIDEO_API_KEY 提供，如需彻底移除请编辑 .env）");
+        } else {
+          showToast("已清除本地保存的视频 API Key");
+        }
       } catch (err) {
         showToast(err.message);
       }
@@ -1737,7 +1775,7 @@
       try {
         serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify(patch) });
         environment = await apiJson("/api/setup/inspect");
-        syncEnvironmentUI(true);
+        syncEnvironmentUI({ hydrateLocalCloud: false, hydrateVideo: true });
         if (hadKey && nextBase !== prevBase && !rawKey && !serverSettings.video_api_key_set) {
           showToast("视频接口地址已变更，为防密钥外泄已自动清空旧密钥，请重新填写");
         } else {
@@ -1795,8 +1833,7 @@
       }
     });
 
-    let ffmpegPollTimer = null;
-    const renderFfmpegProgress = (st) => {
+    renderFfmpegProgress = (st) => {
       const wrap = $("#ffmpeg-install-progress-wrap");
       const txt = $("#ffmpeg-install-status-text");
       const pctEl = $("#ffmpeg-install-pct");
@@ -1811,10 +1848,16 @@
       if (startBtn) startBtn.disabled = Boolean(st.running);
       if (cancelBtn) cancelBtn.hidden = !st.running;
     };
-    const pollFfmpegInstall = async () => {
+    pollFfmpegInstall = async () => {
       clearTimeout(ffmpegPollTimer);
       try {
         const st = await apiJson("/api/setup/install-status");
+        ffmpegPollFailCount = 0;
+        if (st.engine !== "ffmpeg") {
+          if ($("#install-ffmpeg-btn")) $("#install-ffmpeg-btn").disabled = false;
+          if ($("#cancel-ffmpeg-install-btn")) $("#cancel-ffmpeg-install-btn").hidden = true;
+          return;
+        }
         renderFfmpegProgress(st);
         if (st.running) {
           ffmpegPollTimer = setTimeout(pollFfmpegInstall, 900);
@@ -1827,15 +1870,35 @@
           });
         }
         environment = await apiJson("/api/setup/inspect");
-        syncEnvironmentUI(true);
+        syncEnvironmentUI({ hydrateLocalCloud: false, hydrateVideo: true });
         showToast(st.error || st.stageText || "FFmpeg 安装已结束");
       } catch (err) {
+        ffmpegPollFailCount += 1;
+        if (ffmpegPollFailCount <= 3) {
+          ffmpegPollTimer = setTimeout(pollFfmpegInstall, 1200);
+          return;
+        }
         if ($("#install-ffmpeg-btn")) $("#install-ffmpeg-btn").disabled = false;
+        if ($("#cancel-ffmpeg-install-btn")) $("#cancel-ffmpeg-install-btn").hidden = true;
         showToast(`查询 FFmpeg 安装进度失败：${err.message}`);
       }
     };
+    $("#browse-ffmpeg-btn")?.addEventListener("click", async () => {
+      const api = getDesktopApi();
+      if (!api || typeof api.pick_ffmpeg_file !== "function") return;
+      try {
+        const picked = await api.pick_ffmpeg_file();
+        if (!picked) return;
+        const input = $("#ffmpeg-path-input");
+        if (input) input.value = picked;
+        showToast("已选择 FFmpeg 路径，请点击「保存视频配置」生效");
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
     $("#install-ffmpeg-btn")?.addEventListener("click", async () => {
       clearTimeout(ffmpegPollTimer);
+      ffmpegPollFailCount = 0;
       try {
         await apiJson("/api/setup/install-ffmpeg", { method: "POST", body: "{}" });
         showToast("已启动精简版 FFmpeg 下载安装");
@@ -1901,7 +1964,7 @@
       if (customInput) customInput.hidden = e.target.value !== "__custom__";
       syncVideoGenModal();
     });
-    $("#vgen-custom-model-input")?.addEventListener("input", syncVideoGenModal);
+    $("#vgen-custom-model-input")?.addEventListener("input", () => updateVgenDynamicReadouts());
     $("#vgen-last-frame-select")?.addEventListener("change", (e) => {
       const img = $("#vgen-last-frame-img");
       const w = e.target.value ? findWorkById(e.target.value) : null;
@@ -1910,18 +1973,32 @@
         else { img.hidden = true; img.removeAttribute("src"); }
       }
     });
+    const parseVgenDurInput = (val) => {
+      const spec = getVideoModelMeta(
+        $("#vgen-provider-select")?.value || state.vgenProvider,
+        getEffectiveVgenModel()
+      );
+      const minD = Number(spec?.min_duration) || 1;
+      const n = Number(val);
+      return Number.isFinite(n) ? n : minD;
+    };
     $("#vgen-dur-range")?.addEventListener("input", (e) => {
-      state.vgenDurationSec = Number(e.target.value) || 5;
+      state.vgenDurationSec = parseVgenDurInput(e.target.value);
       syncRangeTrackVars(e.target);
-      syncVideoGenModal();
+      updateVgenDynamicReadouts();
+    });
+    $("#vgen-dur-input")?.addEventListener("input", (e) => {
+      if (String(e.target.value ?? "").trim() === "") return;
+      state.vgenDurationSec = parseVgenDurInput(e.target.value);
+      updateVgenDynamicReadouts({ syncDurInputValue: false });
     });
     $("#vgen-dur-input")?.addEventListener("change", (e) => {
-      state.vgenDurationSec = Number(e.target.value) || 5;
-      syncVideoGenModal();
+      state.vgenDurationSec = parseVgenDurInput(e.target.value);
+      updateVgenDynamicReadouts({ syncDurInputValue: true });
     });
     $("#vgen-resolution-select")?.addEventListener("change", syncVideoGenModal);
-    $("#vgen-ratio-select")?.addEventListener("change", syncVideoGenModal);
-    $("#vgen-audio-switch")?.addEventListener("change", syncVideoGenModal);
+    $("#vgen-ratio-select")?.addEventListener("change", () => updateVgenDynamicReadouts());
+    $("#vgen-audio-switch")?.addEventListener("change", () => updateVgenDynamicReadouts());
     $("#vgen-autogif-switch")?.addEventListener("change", () => { state.vgenAutoGifTouched = true; });
     $("#vgen-open-settings-btn")?.addEventListener("click", () => {
       closeDialogSmooth($("#video-gen-dialog"));
@@ -1934,16 +2011,22 @@
     $("#vgen-submit-btn")?.addEventListener("click", submitVideoGeneration);
 
     // Onboarding Wizard (2 Routes: Local / Cloud)
+    let userPickedOnboardRoute = false;
+    let onboardOpenSeq = 0;
     const selectOnboardRoute = (route) => {
       $$("[data-onboard-route]").forEach((x) => x.classList.toggle("active", x.dataset.onboardRoute === route));
     };
     const openOnboarding = async () => {
+      const myOpenSeq = ++onboardOpenSeq;
+      userPickedOnboardRoute = false;
       closeDialogSmooth($("#settings-dialog"));
       $("#onboard-progress-box").hidden = true;
       $("#start-onboard-btn").disabled = false;
       openDialogModal($("#onboarding-dialog"));
       try {
-        environment = await apiJson("/api/setup/inspect");
+        const freshEnv = await apiJson("/api/setup/inspect");
+        if (myOpenSeq !== onboardOpenSeq || !$("#onboarding-dialog").open) return;
+        environment = freshEnv;
         syncEnvironmentUI(false);
         const defaultRoute = environment.local_ready
           ? "local"
@@ -1952,8 +2035,9 @@
             : environment.can_run_local
               ? "local"
               : "cloud";
-        selectOnboardRoute(defaultRoute);
+        if (!userPickedOnboardRoute) selectOnboardRoute(defaultRoute);
       } catch (err) {
+        if (myOpenSeq !== onboardOpenSeq || !$("#onboarding-dialog").open) return;
         $("#onboard-scan-gpu").textContent = "检测失败";
         $("#onboard-scan-engine").textContent = err.message;
       }
@@ -1962,7 +2046,10 @@
     $("#reopen-onboarding-btn").addEventListener("click", openOnboarding);
     const exportDiagBtn = $("#export-diagnostics-btn");
     if (exportDiagBtn) exportDiagBtn.addEventListener("click", exportDiagnosticsZip);
-    $$("[data-onboard-route]").forEach((c) => c.addEventListener("click", () => selectOnboardRoute(c.dataset.onboardRoute)));
+    $$("[data-onboard-route]").forEach((c) => c.addEventListener("click", () => {
+      userPickedOnboardRoute = true;
+      selectOnboardRoute(c.dataset.onboardRoute);
+    }));
     $("#start-onboard-btn").addEventListener("click", async () => {
       if (isOnboardingRunning) return;
       isOnboardingRunning = true;

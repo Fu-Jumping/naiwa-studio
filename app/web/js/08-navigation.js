@@ -5,6 +5,10 @@
   // =========================================================================
   function switchView(viewId) {
     state.view = viewId;
+    if (viewId !== "studio") {
+      const stageVid = $("#stage-video");
+      if (stageVid && !stageVid.paused) stageVid.pause();
+    }
     $$(".sidebar-nav .nav-item").forEach((b) => {
       const active = b.dataset.view === viewId;
       b.classList.toggle("active", active);

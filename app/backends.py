@@ -1487,6 +1487,10 @@ def _is_loopback_host(url: str) -> bool:
     return True
 
 
+_NAT64_NET = ipaddress.IPv6Network("64:ff9b::/96")
+_IPV4_TRANSLATED_NET = ipaddress.IPv6Network("::ffff:0:0:0/96")
+
+
 def _resolve_safe_public_ips(url: str, allow_loopback: bool = False) -> list[str]:
     """Resolve DNS once and return validated global IPs (or loopback IPs only when explicitly allowed)."""
     try:
@@ -1511,10 +1515,21 @@ def _resolve_safe_public_ips(url: str, allow_loopback: bool = False) -> list[str
         except ValueError:
             return []
         ip_obj = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
+        if isinstance(ip_obj, ipaddress.IPv6Address) and (
+            ip_obj in _NAT64_NET or ip_obj in _IPV4_TRANSLATED_NET
+        ):
+            return []
         if ip_obj.is_loopback:
             if not allow_loopback:
                 return []
-        elif not ip_obj.is_global:
+        elif (
+            ip_obj.is_multicast
+            or ip_obj.is_reserved
+            or ip_obj.is_unspecified
+            or ip_obj.is_link_local
+            or ip_obj.is_private
+            or not ip_obj.is_global
+        ):
             return []
         if ip_str not in validated:
             validated.append(ip_str)

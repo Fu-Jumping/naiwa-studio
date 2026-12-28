@@ -1,10 +1,10 @@
 # Naiwa Studio V2 预设数据结构与五层编译规范（Preset & Prompt Spec）
 
-> **适用范围**：本规范定义 `presets/` 目录下 6 个 V2 核心 JSON 文件（`schema_version: "2.0"`）的字段契约，以及 `app/prompt_compiler.py` 的五层提示词编译、创作类型隔离、防冲突让位与参考图路由规则。全部约束受 `tests/test_repo_hygiene.py` 与 `tests/test_prompt_compiler.py` 自动校验。
+> **适用范围**：本规范定义 `presets/` 目录下 7 个 V2 核心 JSON 文件（`schema_version: "2.0"`）的字段契约，以及 `app/prompt_compiler.py` 的五层提示词编译、创作类型隔离、防冲突让位与参考图路由规则。全部约束受 `tests/test_repo_hygiene.py`、`tests/test_prompt_compiler.py` 与 `tests/test_video_backends.py` 自动校验。
 
 ---
 
-## 一、V2 六大预设文件总览
+## 一、V2 七大预设文件总览
 
 | 文件路径 | 核心职责 | 界面对应模块 |
 | --- | --- | --- |
@@ -14,6 +14,7 @@
 | `presets/actions.json` | 与风格和场景完全独立的纯「动作与表情」预设（11 项独立动作/神态，另含 `none` 自由动作，共 12 项） | 动作与表情下拉面板（两种创作类型通用） |
 | `presets/outfits.json` | 与风格、场景和动作完全独立的「装扮与道具」预设（7 项穿戴 `wear` + 9 项道具 `prop`，另含 `none`，共 17 项） | 装扮与道具下拉面板（两种创作类型通用） |
 | `presets/params.json` | 创作类型（`scene` / `sticker`）、8 档纯数字比例、1/2/4 数量、画质档位、后期配字样式、生图通道与默认值 | 创作类型切换、比例选择、张数、设置弹窗与后期配字弹窗 |
+| `presets/video_models.json` | 4 家云端视频平台 / 44 款在服模型能力表与 8 种体态安全微动预设 | 视频接口设置、动态视频生成弹窗与费用估算条 |
 
 ---
 
@@ -76,6 +77,19 @@
   - 5 种可拖拽浮层样式（`overlay`，均支持横排与竖排）：`redbar`（红底白字）、`topstroke`（顶部描边）、`bottom_sub`（电影字幕，支持副文案）、`bubble`（漫画气泡，支持 5 种尖角方向）、`burst`（爆炸框，非对称漫画冲击星爆底框，明黄黑字可调粗墨线）
   - 4 种画幅 / 双区样式（`frame`）：`meme_duet`（上下双梗字，保留原图尺寸，支持上句铺垫 + 下句反转双句）、`whitebar`（底部白条）、`blackbar`（电影黑边，支持副文案）、`polaroid`（拍立得留白，支持副文案）；其中 `whitebar`/`blackbar`/`polaroid` 支持 `frameMode` 双模式（`append` 外扩拼接 / `overlay` 原比例覆盖）
 - **`channels`**：`local_qwen`、`cloud_ref`。
+
+### 2.7 `presets/video_models.json`（云端视频模型能力表）
+
+顶层键：`schema_version` (`"2.0"`)、`usd_to_cny`、`defaults`（含 `provider`、`model`、`mode`、`duration_sec`、`resolution`、`ratio`、`generate_audio`、`motion_preset_id`、`gif_auto_max_sec`、`gif_fps`、`gif_width`）、`providers`（4 项）、`motion_presets`（8 项）。
+
+- **4 大平台 / 44 款在服模型**：
+  - `dashscope_wan`（阿里云百炼通义万相 / HappyWan，16 款；其中 `happywan`、`happywan-prime`、`wan3.0-video` 标记 `requires_workspace_domain: true`，须填入工作空间专属域名）
+  - `minimax_video`（MiniMax H3 V2 / 经典 Hailuo V1，14 款；部分 Hailuo 机型通过 `max_duration_by_resolution` 限制 `1080P` 最高 `6` 秒）
+  - `volc_seedance`（火山方舟 / BytePlus Seedance，12 款；支持服务端 `DELETE` 取消）
+  - `openai_video`（OpenAI `/v1/videos` 兼容接口，2 款）
+- **能力约束字段**：每个模型声明 `modes`（`i2v`/`fl2v`/`r2v`/`t2v`）、`min_duration`/`max_duration`（全表范围 1–45 秒）、可选 `allowed_durations` 与 `quick_durations`、`resolutions`/`default_resolution`、可选 `max_duration_by_resolution`、`supports_audio_toggle`、`supports_negative_prompt`、`supports_server_cancel` 与参考 `pricing`（用于前端与后端统一校验及费用估算）。
+- **8 种体态安全微动预设（`motion_presets`）**：`gentle_blink`、`happy_bounce`、`nod_agree`、`head_shake`、`zoom_shock`、`laugh_shake`、`sleepy_sway`、`custom`；凡 `hand_use != "none"` 的预设均定义 `armless_text` 与 `quadruped_text`，图标均取自本地离线 Phosphor 图标库。
+- **视频提示词编译（`compile_video_prompt()`）**：独立于静图编译流程，按选中角色的解剖体态（双足 / 无手臂 / 四足）自动适配动作描述与反向约束；混合体态同框时按子群组分别归因，避免约束自相矛盾，且支持 `strict=True` 严格校验未知角色或预设 ID。
 
 ---
 

@@ -1587,6 +1587,7 @@ def compile_video_prompt(
     custom_motion: str = "",
     mode: str = "i2v",
     custom_chars: list[dict[str, Any]] | None = None,
+    strict: bool = False,
 ) -> dict[str, Any]:
     """Compile an anatomy-safe Chinese video prompt & negative prompt for cloud video adapters."""
     raw_ids = [str(cid).strip() for cid in (char_ids or []) if str(cid).strip()]
@@ -1595,7 +1596,7 @@ def compile_video_prompt(
     target_chars: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for cid in raw_ids:
-        ch = presets.get_variant(cid, custom_chars, strict=False)
+        ch = presets.get_variant(cid, custom_chars, strict=strict)
         if ch["id"] in seen_ids:
             continue
         seen_ids.add(ch["id"])
@@ -1604,22 +1605,35 @@ def compile_video_prompt(
             break
 
     anatomies = {str(c.get("anatomy") or "biped") for c in target_chars}
-    motion_preset = presets.get_video_motion_preset(motion_preset_id, strict=False)
+    motion_preset = presets.get_video_motion_preset(motion_preset_id, strict=strict)
     preset_text = ""
     if motion_preset:
-        if anatomies == {"armless"}:
-            preset_text = str(motion_preset.get("armless_text") or motion_preset.get("text") or "").strip()
-        elif anatomies == {"quadruped"}:
-            preset_text = str(motion_preset.get("quadruped_text") or motion_preset.get("text") or "").strip()
-        elif "biped" not in anatomies:
-            preset_text = str(
-                motion_preset.get("armless_text")
-                or motion_preset.get("quadruped_text")
-                or motion_preset.get("text")
-                or ""
-            ).strip()
+        base_txt = str(motion_preset.get("text") or "").strip()
+        if len(anatomies) == 1:
+            only = next(iter(anatomies))
+            if only == "armless":
+                preset_text = str(motion_preset.get("armless_text") or base_txt).strip()
+            elif only == "quadruped":
+                preset_text = str(motion_preset.get("quadruped_text") or base_txt).strip()
+            else:
+                preset_text = base_txt
         else:
-            preset_text = str(motion_preset.get("text") or "").strip()
+            a_txt = str(motion_preset.get("armless_text") or base_txt).strip()
+            q_txt = str(motion_preset.get("quadruped_text") or base_txt).strip()
+            if a_txt == base_txt and q_txt == base_txt:
+                preset_text = base_txt
+            else:
+                parts: list[str] = []
+                bipeds = [c["name"] for c in target_chars if (c.get("anatomy") or "biped") == "biped"]
+                armless = [c["name"] for c in target_chars if c.get("anatomy") == "armless"]
+                quads = [c["name"] for c in target_chars if c.get("anatomy") == "quadruped"]
+                if bipeds and base_txt:
+                    parts.append(f"{'、'.join(bipeds)}：{base_txt}")
+                if armless and a_txt:
+                    parts.append(f"{'、'.join(armless)}：{a_txt}")
+                if quads and q_txt:
+                    parts.append(f"{'、'.join(quads)}：{q_txt}")
+                preset_text = "；".join(parts)
 
     conflicts_resolved: list[dict[str, str]] = []
     adapted_custom = ""
@@ -1642,10 +1656,14 @@ def compile_video_prompt(
 
     clauses.append(motion_clause)
 
-    if norm_mode in ("i2v", "fl2v"):
+    if norm_mode == "i2v":
         clauses.append("严格保持首帧角色五官、配色与画风稳定一致，动作平滑自然，无闪烁与扭曲变形")
+    elif norm_mode == "fl2v":
+        clauses.append("严格保持首帧到尾帧的角色五官、配色与画风稳定一致，平滑自然过渡到尾帧画面，无闪烁与扭曲变形")
     elif norm_mode == "r2v":
         clauses.append("严格保持参考图角色形象、五官比例与画风一致，动作连贯流畅")
+    elif norm_mode != "t2v":
+        clauses.append("严格保持画面角色五官、配色与画风稳定一致，动作平滑自然，无闪烁与扭曲变形")
 
     if "armless" in anatomies:
         clauses.append("严格保持无手臂光滑圆润体态，绝不长出手臂或手指")
@@ -1656,7 +1674,9 @@ def compile_video_prompt(
 
     neg_items = ["画面模糊", "五官变形", "闪屏抽搐", "乱码文字", "水印"]
     if "armless" in anatomies or "quadruped" in anatomies:
-        neg_items.extend(["多余手臂", "人类手指", "extra arms", "hands", "fingers"])
+        neg_items.extend(["多余手臂", "extra arms"])
+        if "biped" not in anatomies:
+            neg_items.extend(["人类手指", "hands", "fingers"])
     neg_str = ", ".join(neg_items)
 
     return {

@@ -619,6 +619,100 @@ class TestDesktopPackaging(unittest.TestCase):
         self.assertNotIn('DIST_APP_DIR / "ffmpeg"', build_src)
         self.assertNotIn("ffmpeg.exe", build_src)
 
+        # Verify exact 44 models across 4 providers (16/14/12/2)
+        counts = {str(p["id"]): len(p.get("models") or []) for p in vdata.get("providers") or []}
+        self.assertEqual(
+            counts,
+            {
+                "dashscope_wan": 16,
+                "minimax_video": 14,
+                "volc_seedance": 12,
+                "openai_video": 2,
+            },
+        )
+        self.assertEqual(sum(counts.values()), 44)
+
+        # Verify start.load_dotenv loads all cloud video & FFmpeg env vars
+        import start as launcher
+        from app import video_transcoder
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            env_file = tmp_path / "video.env"
+            env_file.write_text(
+                "NAIWA_VIDEO_PROVIDER=minimax_video\n"
+                "NAIWA_VIDEO_API_BASE=https://api.minimaxi.com\n"
+                "NAIWA_VIDEO_API_KEY=sk-test-video-key-1234\n"
+                "NAIWA_VIDEO_MODEL=MiniMax-H3-Lite\n"
+                f"NAIWA_FFMPEG_PATH={tmp_path / 'ffmpeg.exe'}\n",
+                encoding="utf-8",
+            )
+            with mock.patch.dict(os.environ, {}, clear=True):
+                launcher.load_dotenv(env_file)
+                self.assertEqual(os.environ.get("NAIWA_VIDEO_PROVIDER"), "minimax_video")
+                self.assertEqual(os.environ.get("NAIWA_VIDEO_API_BASE"), "https://api.minimaxi.com")
+                self.assertEqual(os.environ.get("NAIWA_VIDEO_API_KEY"), "sk-test-video-key-1234")
+                self.assertEqual(os.environ.get("NAIWA_VIDEO_MODEL"), "MiniMax-H3-Lite")
+                self.assertEqual(os.environ.get("NAIWA_FFMPEG_PATH"), str(tmp_path / "ffmpeg.exe"))
+
+            # Verify find_ffmpeg_executable() locates <data_dir>/tools/ffmpeg/ffmpeg.exe in frozen std & portable modes
+            meipass = tmp_path / "_internal"
+            exe_dir = tmp_path / "dist_app"
+            local_app = tmp_path / "LocalAppData"
+            meipass.mkdir()
+            exe_dir.mkdir()
+            local_app.mkdir()
+            fake_exe = exe_dir / "NaiwaStudio.exe"
+            fake_exe.write_bytes(b"")
+
+            std_ff = local_app / "NaiwaStudio" / "studio_data" / "tools" / "ffmpeg" / "ffmpeg.exe"
+            std_ff.parent.mkdir(parents=True)
+            std_ff.write_bytes(b"MZ-STD")
+            port_ff = exe_dir / "studio_data" / "tools" / "ffmpeg" / "ffmpeg.exe"
+            port_ff.parent.mkdir(parents=True)
+            port_ff.write_bytes(b"MZ-PORT")
+            if os.name != "nt":
+                std_ff.chmod(0o755)
+                port_ff.chmod(0o755)
+
+            with (
+                mock.patch.object(sys, "frozen", True, create=True),
+                mock.patch.object(sys, "_MEIPASS", str(meipass), create=True),
+                mock.patch.object(sys, "executable", str(fake_exe)),
+                mock.patch.dict(os.environ, {"LOCALAPPDATA": str(local_app)}, clear=False),
+                mock.patch.object(video_transcoder.shutil, "which", return_value=None),
+            ):
+                os.environ.pop("NAIWA_DATA_DIR", None)
+                os.environ.pop("NAIWA_FFMPEG_PATH", None)
+                self.assertEqual(video_transcoder.find_ffmpeg_executable(), std_ff.resolve())
+                (exe_dir / "portable.flag").write_text("", encoding="utf-8")
+                self.assertEqual(video_transcoder.find_ffmpeg_executable(), port_ff.resolve())
+
+        # Verify app/video_transcoder.py sets CREATE_NO_WINDOW on Windows subprocesses
+        transcoder_src = (REPO_ROOT / "app" / "video_transcoder.py").read_text(encoding="utf-8")
+        self.assertIn("CREATE_NO_WINDOW", transcoder_src)
+        self.assertIn("creationflags=_creation_flags()", transcoder_src)
+        with mock.patch.object(video_transcoder.os, "name", "nt"):
+            self.assertNotEqual(video_transcoder._creation_flags(), 0)
+            self.assertEqual(
+                video_transcoder._creation_flags(),
+                int(getattr(video_transcoder.subprocess, "CREATE_NO_WINDOW", 0x08000000)),
+            )
+
+    def test_desktop_pick_ffmpeg_file(self) -> None:
+        import desktop
+
+        with tempfile.TemporaryDirectory() as tmp:
+            api = desktop.DesktopWindowAPI(data_dir=Path(tmp))
+            with mock.patch.object(api, "_pick_single_file", return_value=r"D:\tools\ffmpeg\ffmpeg.exe") as m_pick:
+                picked = api.pick_ffmpeg_file()
+        self.assertEqual(picked, r"D:\tools\ffmpeg\ffmpeg.exe")
+        m_pick.assert_called_once()
+        kw = m_pick.call_args.kwargs
+        self.assertIn("file_types", kw)
+        if os.name == "nt":
+            self.assertTrue(any("*.exe" in ft for ft in kw["file_types"]))
+
 
 if __name__ == "__main__":
     unittest.main()

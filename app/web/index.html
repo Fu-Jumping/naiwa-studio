@@ -1345,6 +1345,7 @@
                   </div>
                   <div class="input-with-action">
                     <input type="text" id="ffmpeg-path-input" class="popover-input" placeholder="留空自动探测本机 FFmpeg" />
+                    <button type="button" class="pill-btn" id="browse-ffmpeg-btn" hidden>浏览…</button>
                     <button type="button" class="pill-btn" id="install-ffmpeg-btn">
                       <i class="ph ph-download-simple" aria-hidden="true"></i>
                       <span>一键安装 FFmpeg</span>
@@ -1975,7 +1976,7 @@
         <div class="vgen-frame-pair">
           <div class="vgen-frame-card" id="vgen-first-frame-wrap">
             <img id="vgen-first-frame-img" src="" alt="首帧参考" />
-            <span class="vgen-frame-tag">首帧</span>
+            <span class="vgen-frame-tag" id="vgen-first-frame-tag">首帧</span>
           </div>
           <div class="vgen-frame-card" id="vgen-last-frame-wrap" hidden>
             <img id="vgen-last-frame-img" src="" alt="尾帧参考" hidden />
@@ -1983,10 +1984,13 @@
             <select id="vgen-last-frame-select" class="native-select native-select-compact" aria-label="选择尾帧作品"></select>
           </div>
         </div>
-        <label class="inline-switch-chip" id="vgen-r2v-wrap" hidden>
-          <input type="checkbox" switch role="switch" id="vgen-include-sheet-check" class="toggle-switch toggle-switch-sm" checked />
-          <span>附加角色三视图作为身份参考</span>
-        </label>
+        <div id="vgen-r2v-wrap" hidden>
+          <label class="inline-switch-chip">
+            <input type="checkbox" switch role="switch" id="vgen-include-sheet-check" class="toggle-switch toggle-switch-sm" checked />
+            <span>附加角色三视图作为身份参考</span>
+          </label>
+          <div id="vgen-r2v-refs-list" class="vgen-r2v-refs-list" hidden></div>
+        </div>
       </div>
 
       <div class="vgen-section">

@@ -166,7 +166,7 @@
     if (isVid) {
       const vidUrl = getWorkVideoUrl(w.item, showOrig);
       const gifUrl = getWorkGifUrl(w.item, showOrig);
-      const posterUrl = safeAssetUrl(showOrig ? (w.item.poster || w.item.image) : (w.item.captionedImage || w.item.poster || w.item.image));
+      const rawPoster = String(showOrig ? (w.item.poster || w.item.image || "") : (w.item.captionedImage || w.item.poster || w.item.image || "")).trim();
       if (vidBar) vidBar.hidden = false;
       if (vidBtn) vidBtn.hidden = true;
       if (copyBtn) copyBtn.hidden = true;
@@ -185,7 +185,8 @@
             vidEl.src = vidUrl;
             vidEl.dataset.currentSrc = vidUrl;
           }
-          vidEl.poster = posterUrl;
+          if (rawPoster) vidEl.poster = safeAssetUrl(rawPoster);
+          else vidEl.removeAttribute("poster");
           vidEl.hidden = false;
         }
       }
@@ -196,11 +197,22 @@
         b.classList.toggle("active", m === state.detailMediaMode);
       });
 
+      const clipStartEl = $("#clip-start-input");
+      const clipEndEl = $("#clip-end-input");
+      const durSec = Number(w.item.durationSec);
+      if (durSec > 0) {
+        const roundedMax = String(Math.round(durSec * 10) / 10);
+        if (clipStartEl) clipStartEl.max = roundedMax;
+        if (clipEndEl) clipEndEl.max = roundedMax;
+      } else {
+        if (clipStartEl) clipStartEl.removeAttribute("max");
+        if (clipEndEl) clipEndEl.removeAttribute("max");
+      }
       if (lastClipPrefillWorkId !== w.id) {
         lastClipPrefillWorkId = w.id;
-        const maxDur = Math.max(0.5, Number(w.item.durationSec) || 5);
-        if ($("#clip-start-input")) $("#clip-start-input").value = "0";
-        if ($("#clip-end-input")) $("#clip-end-input").value = String(Math.min(5, Math.round(maxDur * 10) / 10));
+        const maxDur = Math.max(0.5, durSec > 0 ? durSec : 5);
+        if (clipStartEl) clipStartEl.value = "0";
+        if (clipEndEl) clipEndEl.value = String(Math.min(5, Math.round(maxDur * 10) / 10));
       }
 
       const mp4Dl = getWorkDownloadInfo(w.item, { preferOrig: showOrig, format: "mp4" });
@@ -273,6 +285,9 @@
       origToggle.hidden = !hasCapMedia;
       origToggle.setAttribute("aria-pressed", String(showOrig));
       origToggle.classList.toggle("active", showOrig);
+      origToggle.title = isVid ? "对比无字原视频" : "对比无字原图";
+      const origToggleLbl = origToggle.querySelector("span");
+      if (origToggleLbl) origToggleLbl.textContent = isVid ? "原视频" : "原图";
     }
 
     const sourceLabel = isVid
@@ -313,12 +328,34 @@
     if (state.isClippingGif) return;
     const w = findWorkById(state.activeDetailWorkId);
     if (!w || !isVideoWork(w.item)) return;
-    const startSec = Number($("#clip-start-input")?.value ?? 0);
-    const endSec = Number($("#clip-end-input")?.value ?? 0);
+    if (!environment?.ffmpeg_found) {
+      showToast("尚未安装本地 FFmpeg，请先前往设置一键安装", "去设置", () => {
+        closeDialogSmooth($("#work-detail-dialog"));
+        openSettingsAt("engine");
+      });
+      return;
+    }
+    const rawStart = String($("#clip-start-input")?.value ?? "").trim();
+    const rawEnd = String($("#clip-end-input")?.value ?? "").trim();
+    if (rawStart === "" || rawEnd === "") {
+      showToast("请输入有效的开始与结束秒数");
+      return;
+    }
+    const startSec = Number(rawStart);
+    const endSec = Number(rawEnd);
+    const durSec = Number(w.item.durationSec);
     const width = Number($("#clip-width-select")?.value ?? 480);
     const fps = Number($("#clip-fps-select")?.value ?? 12);
-    if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) {
+    if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || startSec < 0) {
+      showToast("开始秒数不能小于 0");
+      return;
+    }
+    if (endSec <= startSec) {
       showToast("结束秒数必须大于开始秒数");
+      return;
+    }
+    if (durSec > 0 && (startSec >= durSec || endSec > durSec + 0.15)) {
+      showToast(`截取区间需在视频时长 0–${Math.round(durSec * 10) / 10} 秒范围内`);
       return;
     }
     state.isClippingGif = true;
@@ -331,6 +368,7 @@
       });
       if (res.item) Object.assign(w.item, res.item);
       else w.item.gif = res.gif;
+      state.detailShowOrig = false;
       state.detailMediaMode = "gif";
       lastMultiStageSig = "";
       syncWorkDetailDialog();

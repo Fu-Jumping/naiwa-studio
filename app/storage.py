@@ -43,6 +43,10 @@ ALLOWED_DATA_MEDIA_SUBDIRS = {"outputs", "captioned", "uploads", "custom_chars",
 ALLOWED_MEDIA_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".webm"}
 ITEM_MEDIA_URL_KEYS = ("image", "captionedImage", "video", "gif", "poster", "captionedVideo", "captionedGif")
 
+
+class WorkStateConflictError(RuntimeError):
+    """Raised when a compare-and-swap media update detects the work changed concurrently."""
+
 DEFAULT_CLOUD_API_BASE = "https://api.openai.com/v1"
 DEFAULT_VIDEO_PROVIDER = "dashscope_wan"
 DEFAULT_VIDEO_API_BASE = "https://dashscope.aliyuncs.com/api/v1"
@@ -727,9 +731,11 @@ class StudioStorage:
             raw_key = str(pub.pop("cloud_api_key", "") or "")
             pub["cloud_api_key_masked"] = mask_secret(raw_key)
             pub["cloud_api_key_set"] = bool(raw_key.strip())
+            pub["cloud_api_key_from_env"] = bool(raw_key.strip() and not str(self._settings.get("cloud_api_key") or "").strip())
             raw_vkey = str(pub.pop("video_api_key", "") or "")
             pub["video_api_key_masked"] = mask_secret(raw_vkey)
             pub["video_api_key_set"] = bool(raw_vkey.strip())
+            pub["video_api_key_from_env"] = bool(raw_vkey.strip() and not str(self._settings.get("video_api_key") or "").strip())
             # Also expose raw persisted paths separately from env fallback
             pub["saved_local_qil_path"] = str(self._settings.get("local_qil_path") or "")
             pub["saved_local_sdcpp_path"] = str(self._settings.get("local_sdcpp_path") or "")
@@ -1455,15 +1461,21 @@ class StudioStorage:
         *,
         generate_gif: bool,
         ffmpeg_path: str | None,
+        clip_window: dict[str, Any] | None = None,
     ) -> tuple[Path, Path | None, Path]:
         from app.video_transcoder import (
             burn_caption_onto_video,
+            clip_mp4_to_gif,
             extract_poster_png,
             find_ffmpeg_executable,
             probe_video_info,
+            transcode_mp4_to_gif,
         )
 
-        ffmpeg_exe = find_ffmpeg_executable(str(ffmpeg_path or "").strip() or None)
+        ffmpeg_exe = find_ffmpeg_executable(
+            str(ffmpeg_path or "").strip() or None,
+            data_dir=self.data_dir,
+        )
         if ffmpeg_exe is None:
             raise ValueError("给视频或动图逐帧加字需要本地 FFmpeg 工具，请先在「设置」中一键安装 FFmpeg")
 
@@ -1496,8 +1508,42 @@ class StudioStorage:
                 pad_left=int(assets["pad_left"]),
                 pad_right=int(assets["pad_right"]),
                 pad_color=str(assets["pad_color"]),
-                dst_gif=dst_gif,
+                dst_gif=(dst_gif if (dst_gif is not None and not isinstance(clip_window, dict)) else None),
             )
+            if dst_gif is not None and isinstance(clip_window, dict):
+                reclipped = False
+                try:
+                    c_start = clip_window.get("startSec")
+                    c_end = clip_window.get("endSec")
+                    c_fps = clip_window.get("fps", 12)
+                    c_width = clip_window.get("width", 480)
+                    out_info = probe_video_info(dst_mp4, ffmpeg_path=ffmpeg_exe)
+                    dur = float(out_info.get("duration_sec") or 0.0)
+                    if (
+                        isinstance(c_start, (int, float))
+                        and not isinstance(c_start, bool)
+                        and isinstance(c_end, (int, float))
+                        and not isinstance(c_end, bool)
+                    ):
+                        sf, ef = float(c_start), float(c_end)
+                        if sf >= 0 and ef > sf and (dur <= 0 or sf < dur):
+                            clip_end = min(ef, dur) if dur > 0 else ef
+                            if clip_end > sf:
+                                clip_mp4_to_gif(
+                                    dst_mp4,
+                                    dst_gif,
+                                    start_sec=sf,
+                                    end_sec=clip_end,
+                                    ffmpeg_path=ffmpeg_exe,
+                                    fps=int(c_fps) if isinstance(c_fps, (int, float)) and not isinstance(c_fps, bool) else 12,
+                                    width=int(c_width) if isinstance(c_width, (int, float)) and not isinstance(c_width, bool) else 480,
+                                )
+                                reclipped = True
+                except Exception:
+                    dst_gif.unlink(missing_ok=True)
+                    reclipped = False
+                if not reclipped:
+                    transcode_mp4_to_gif(dst_mp4, dst_gif, ffmpeg_path=ffmpeg_exe)
             extract_poster_png(dst_mp4, dst_poster, ffmpeg_path=ffmpeg_exe, timestamp_sec=0.0)
             return dst_mp4, dst_gif, dst_poster
         except Exception:
@@ -1527,7 +1573,13 @@ class StudioStorage:
             is_video = snap_item.get("mediaType") == "video" or bool(snap_item.get("video"))
             snap_image = str(snap_item.get("image") or "")
             snap_video = str(snap_item.get("video") or "")
-            has_gif = bool(snap_item.get("gif"))
+            has_gif = bool(snap_item.get("gif") or snap_item.get("captionedGif"))
+            raw_clip_win = snap_item.get("gifClipWindow")
+            clip_win = (
+                copy.deepcopy(raw_clip_win)
+                if (has_gif and isinstance(raw_clip_win, dict))
+                else None
+            )
             ffmpeg_path = str(self.get_internal_settings().get("ffmpeg_path") or "").strip() or None
             src_path: Path | None = None
             if active:
@@ -1556,6 +1608,7 @@ class StudioStorage:
                     norm,
                     generate_gif=has_gif,
                     ffmpeg_path=ffmpeg_path,
+                    clip_window=clip_win,
                 )
                 new_cap_video_url = f"data/captioned/{new_cap_video_path.name}"
                 new_cap_gif_url = f"data/captioned/{new_cap_gif_path.name}" if new_cap_gif_path is not None else ""
@@ -1653,7 +1706,7 @@ class StudioStorage:
         active = is_caption_active(norm)
 
         # Phase 1: snapshot valid targets under lock (skip works whose source file is missing)
-        snapshots: list[tuple[str, bool, str, Path | None, bool, str | None]] = []
+        snapshots: list[tuple[str, bool, str, Path | None, bool, str | None, dict[str, Any] | None]] = []
         with self._lock:
             target_set = set(unique_ids)
             items_by_id: dict[str, dict[str, Any]] = {}
@@ -1669,14 +1722,20 @@ class StudioStorage:
                     continue
                 is_video = it.get("mediaType") == "video" or bool(it.get("video"))
                 snap_key = str(it.get("video") or "") if is_video else str(it.get("image") or "")
-                has_gif = bool(it.get("gif"))
+                has_gif = bool(it.get("gif") or it.get("captionedGif"))
+                raw_clip_win = it.get("gifClipWindow")
+                clip_win = (
+                    copy.deepcopy(raw_clip_win)
+                    if (has_gif and isinstance(raw_clip_win, dict))
+                    else None
+                )
                 if not active:
-                    snapshots.append((wid, is_video, snap_key, None, has_gif, ffmpeg_path))
+                    snapshots.append((wid, is_video, snap_key, None, has_gif, ffmpeg_path, None))
                 else:
                     src = self.resolve_media_url(snap_key)
                     if src is None:
                         continue
-                    snapshots.append((wid, is_video, snap_key, src, has_gif, ffmpeg_path))
+                    snapshots.append((wid, is_video, snap_key, src, has_gif, ffmpeg_path, clip_win))
 
         if not snapshots:
             return []
@@ -1685,7 +1744,7 @@ class StudioStorage:
         created_paths: list[Path] = []
         rendered_map: dict[str, tuple[bool, str, list[Path], dict[str, str]]] = {}
         try:
-            for wid, is_video, snap_key, src, has_gif, ff_path in snapshots:
+            for wid, is_video, snap_key, src, has_gif, ff_path, clip_win in snapshots:
                 if not active:
                     rendered_map[wid] = (is_video, snap_key, [], {"image": "", "video": "", "gif": ""})
                     continue
@@ -1697,6 +1756,7 @@ class StudioStorage:
                         norm,
                         generate_gif=has_gif,
                         ffmpeg_path=ff_path,
+                        clip_window=clip_win,
                     )
                     item_paths = [dst_mp4, dst_poster, *([dst_gif] if dst_gif is not None else [])]
                     created_paths.extend(item_paths)
@@ -1810,9 +1870,12 @@ class StudioStorage:
             if not found:
                 return None
             _, _, item = found
+            is_video = item.get("mediaType") == "video" or bool(item.get("video"))
             src_url = str(item.get("poster") or item.get("image") or "")
             src = self.resolve_media_url(src_url)
             if not src:
+                if is_video:
+                    raise ValueError("该纯文生视频尚未生成封面帧，请先在「设置」中安装 FFmpeg 后再预览配字")
                 return None
         return render_caption_preview(src, norm["style"], norm["text"], config=norm, max_side=960)
 
@@ -1892,10 +1955,24 @@ class StudioStorage:
             self._safe_unlink_data_urls_locked(stale_urls)
             return "deleted"
 
-    def update_work_media_fields(self, work_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
-        """Atomically update media URL fields (gif/poster/video/captionedVideo/captionedGif/image) on a work."""
-        allowed_keys = {"gif", "poster", "video", "captionedVideo", "captionedGif", "image"}
-        clean_updates = {k: str(v or "") for k, v in (updates or {}).items() if k in allowed_keys}
+    def update_work_media_fields(
+        self,
+        work_id: str,
+        updates: dict[str, Any],
+        *,
+        expected_fields: dict[str, str] | None = None,
+    ) -> dict[str, Any] | None:
+        """Atomically update media URL fields (and optional `gifClipWindow`) with compare-and-swap."""
+        url_keys = {"gif", "poster", "video", "captionedVideo", "captionedGif", "image"}
+        allowed_keys = url_keys | {"gifClipWindow"}
+        clean_updates: dict[str, Any] = {}
+        for k, v in (updates or {}).items():
+            if k not in allowed_keys:
+                continue
+            if k == "gifClipWindow":
+                clean_updates[k] = copy.deepcopy(v) if isinstance(v, dict) else None
+            else:
+                clean_updates[k] = str(v or "")
         if not clean_updates:
             found = self.find_work(work_id)
             return found[2] if found else None
@@ -1906,10 +1983,15 @@ class StudioStorage:
                 for run in sess["runs"]:
                     for item in run["items"]:
                         if item["id"] == work_id:
+                            if expected_fields:
+                                for ek, ev in expected_fields.items():
+                                    if str(item.get(ek) or "") != str(ev or ""):
+                                        raise WorkStateConflictError("作品画面或配字状态刚刚已变化，请刷新后重试截取动图")
                             for k, new_val in clean_updates.items():
-                                old_val = str(item.get(k) or "")
-                                if old_val and old_val != new_val:
-                                    stale_urls.append(old_val)
+                                if k in url_keys:
+                                    old_val = str(item.get(k) or "")
+                                    if old_val and old_val != new_val:
+                                        stale_urls.append(old_val)
                                 item[k] = new_val
                             self._atomic_write_json(self._sessions_file, cand_sessions)
                             self._sessions = cand_sessions
@@ -1917,7 +1999,7 @@ class StudioStorage:
                             return copy.deepcopy(item)
             return None
 
-    def build_works_zip(self, work_ids: list[str]) -> bytes:
+    def _collect_works_zip_entries(self, work_ids: list[str]) -> list[tuple[Path, str]]:
         safe_re = re.compile(r"[^\w\u4e00-\u9fff-]+")
         unique_ids = list(dict.fromkeys(str(w) for w in work_ids))
         if len(unique_ids) > 100:
@@ -1938,14 +2020,16 @@ class StudioStorage:
                 is_video = item.get("mediaType") == "video" or bool(item.get("video"))
                 if is_video:
                     mp4_path = None
+                    used_cap_mp4 = False
                     if item.get("captionedVideo"):
                         mp4_path = self.resolve_media_url(str(item["captionedVideo"]))
+                        used_cap_mp4 = mp4_path is not None
                     if mp4_path is None and item.get("video"):
                         mp4_path = self.resolve_media_url(str(item["video"]))
                     gif_path = None
                     if item.get("captionedGif"):
                         gif_path = self.resolve_media_url(str(item["captionedGif"]))
-                    if gif_path is None and item.get("gif"):
+                    if gif_path is None and not used_cap_mp4 and item.get("gif"):
                         gif_path = self.resolve_media_url(str(item["gif"]))
                     if mp4_path is None and gif_path is None:
                         continue
@@ -1970,14 +2054,36 @@ class StudioStorage:
 
         if not entries:
             raise ValueError("未找到可导出的有效作品")
+        return entries
 
-        buf = io.BytesIO()
+    def build_works_zip_file(self, work_ids: list[str]) -> Path:
+        entries = self._collect_works_zip_entries(work_ids)
+        tmp_path: Path | None = None
         written_count = 0
-        with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_STORED) as zf:
-            for path, arcname in entries:
-                if path.is_file():
-                    zf.write(path, arcname=arcname)
-                    written_count += 1
-        if written_count == 0:
-            raise ValueError("导出过程中作品文件已被移除，未找到可导出的有效作品")
-        return buf.getvalue()
+        try:
+            with tempfile.NamedTemporaryFile(
+                dir=str(self.tmp_dir),
+                prefix="naiwa_export_",
+                suffix=".zip",
+                delete=False,
+            ) as fh:
+                tmp_path = Path(fh.name)
+            with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                for path, arcname in entries:
+                    if path.is_file():
+                        zf.write(path, arcname=arcname)
+                        written_count += 1
+            if written_count == 0:
+                raise ValueError("导出过程中作品文件已被移除，未找到可导出的有效作品")
+            return tmp_path
+        except Exception:
+            if tmp_path is not None:
+                tmp_path.unlink(missing_ok=True)
+            raise
+
+    def build_works_zip(self, work_ids: list[str]) -> bytes:
+        tmp_zip = self.build_works_zip_file(work_ids)
+        try:
+            return tmp_zip.read_bytes()
+        finally:
+            tmp_zip.unlink(missing_ok=True)

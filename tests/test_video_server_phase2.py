@@ -478,6 +478,344 @@ class TestVideoServerPhase2(unittest.TestCase):
         self.assertTrue(env["video_configured"])
         self.assertEqual(env["video_provider"], "dashscope_wan")
 
+    def test_security_validation_cas_bootstrap_and_guards(self) -> None:
+        from app.storage import WorkStateConflictError
+
+        # 1. A1 + B3: reject apiBase override and cross-provider mismatch on /api/video/generate
+        requests.put(
+            f"{self.base}/api/settings",
+            json={
+                "video_provider": "dashscope_wan",
+                "video_api_base": f"{self.mock.base}/api/v1",
+                "video_api_key": "sk-vguard-12345678",
+                "video_model": "wan2.6-i2v-flash",
+            },
+            timeout=5,
+        ).raise_for_status()
+        self.mock.last_video_key = ""
+        bad_base = requests.post(
+            f"{self.base}/api/video/generate",
+            json={"mode": "t2v", "durationSec": 5, "apiBase": "http://127.0.0.1:9/api/v1"},
+            timeout=5,
+        )
+        self.assertEqual(bad_base.status_code, 400)
+        self.assertEqual(self.mock.last_video_key, "")
+
+        bad_prov = requests.post(
+            f"{self.base}/api/video/generate",
+            json={"provider": "minimax_video", "mode": "t2v", "durationSec": 5},
+            timeout=5,
+        )
+        self.assertEqual(bad_prov.status_code, 400)
+
+        # 2. C12: startSec=null & durationSec=1e400 return 400 instead of 500
+        mp = self.server.storage.outputs_dir / "cas_src.mp4"
+        mp.write_bytes(self.mp4_bytes)
+        with self.server.storage._lock:
+            self.server.storage._sessions[0]["runs"][0]["items"].append(
+                {
+                    "id": "wv_cas_test",
+                    "mediaType": "video",
+                    "charId": "naiwa",
+                    "label": "CAS视频",
+                    "video": "data/outputs/cas_src.mp4",
+                    "image": "",
+                    "poster": "",
+                    "gif": "",
+                    "captionedVideo": "data/outputs/cas_src.mp4",
+                    "captionedGif": "",
+                    "captionedImage": "",
+                }
+            )
+        r_null = requests.post(
+            f"{self.base}/api/video/clip-gif",
+            json={"workId": "wv_cas_test", "startSec": None, "endSec": 1.0},
+            timeout=5,
+        )
+        self.assertEqual(r_null.status_code, 400)
+        r_inf = requests.post(
+            f"{self.base}/api/video/generate",
+            data='{"mode":"t2v","durationSec":1e400}',
+            headers={"Content-Type": "application/json"},
+            timeout=5,
+        )
+        self.assertEqual(r_inf.status_code, 400)
+
+        # 3. C16: rerollWorkId targeting a video work returns 400
+        r_reroll = requests.post(
+            f"{self.base}/api/generate",
+            json={"rerollWorkId": "wv_cas_test", "charIds": ["naiwa"], "ratio": "1:1"},
+            timeout=5,
+        )
+        self.assertEqual(r_reroll.status_code, 400)
+
+        # 4. B7: compare-and-swap conflict in storage and HTTP 409 on mid-clip caption change
+        with self.assertRaises(WorkStateConflictError):
+            self.server.storage.update_work_media_fields(
+                "wv_cas_test",
+                {"captionedGif": "data/outputs/nope.gif"},
+                expected_fields={"captionedVideo": "data/outputs/other.mp4"},
+            )
+        if self.ffmpeg_exe is not None:
+            orig_clip = __import__("app.server", fromlist=["clip_mp4_to_gif"]).clip_mp4_to_gif
+
+            def _clear_during_clip(src_mp4: Path, dst_gif: Path, **kw: Any) -> Path:
+                out = orig_clip(src_mp4, dst_gif, **kw)
+                self.server.storage.update_work_media_fields("wv_cas_test", {"captionedVideo": ""})
+                return out
+
+            with patch("app.server.clip_mp4_to_gif", side_effect=_clear_during_clip):
+                r_conflict = requests.post(
+                    f"{self.base}/api/video/clip-gif",
+                    json={"workId": "wv_cas_test", "startSec": 0.0, "endSec": 0.8},
+                    timeout=30,
+                )
+            self.assertEqual(r_conflict.status_code, 409)
+            item_after = self.server.storage.find_work("wv_cas_test")[2]
+            self.assertEqual(item_after["captionedGif"], "")
+
+        # 5. C5: /api/bootstrap exposes activeJobs and activeVideoJobs
+        gate = threading.Event()
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs["vjob_fake_active"] = {
+                "id": "vjob_fake_active",
+                "jobType": "video",
+                "status": "running",
+                "sessionId": "s_rainy",
+                "runId": "r_rainy_1",
+                "createdAt": time.time(),
+                "items": [],
+                "_spec": {"charIds": ["custom_vid_char"]},
+            }
+            self.server.video_jobs._cancels["vjob_fake_active"] = gate
+        boot = requests.get(f"{self.base}/api/bootstrap", timeout=5).json()
+        self.assertIn("activeJobs", boot)
+        self.assertIn("activeVideoJobs", boot)
+        self.assertTrue(any(j["id"] == "vjob_fake_active" for j in boot["activeVideoJobs"]))
+
+        # 6. C15: DELETE /api/custom-characters/<cid> cancels & drains matching video_jobs
+        cdir = self.server.storage.custom_chars_dir / "custom_vid_char"
+        cdir.mkdir(parents=True, exist_ok=True)
+        (cdir / "sheet.png").write_bytes(b"png")
+        with self.server.storage._lock:
+            self.server.storage._custom_chars.append(
+                {
+                    "id": "custom_vid_char",
+                    "name": "奶测",
+                    "sheet_path": "data/custom_chars/custom_vid_char/sheet.png",
+                    "thumb_path": "data/custom_chars/custom_vid_char/sheet.png",
+                }
+            )
+            self.server.storage._atomic_write_json(
+                self.server.storage._custom_chars_file, self.server.storage._custom_chars
+            )
+
+        def _finish_soon() -> None:
+            gate.wait(timeout=2.0)
+            with self.server.video_jobs._lock:
+                self.server.video_jobs._jobs["vjob_fake_active"]["status"] = "cancelled"
+
+        finisher = threading.Thread(target=_finish_soon, daemon=True)
+        finisher.start()
+        del_r = requests.delete(f"{self.base}/api/custom-characters/custom_vid_char", timeout=5)
+        self.assertEqual(del_r.status_code, 200)
+        self.assertTrue(gate.is_set())
+        self.assertFalse(cdir.exists())
+
+    def test_ffmpeg_resumable_if_range_416_and_cancel_extract(self) -> None:
+        # 1. Cancellable extraction refuses to overwrite dst_dir when cancel_event is set
+        cancel_ev = threading.Event()
+        cancel_ev.set()
+        good_zip = self.tmp_dir / "good_ff.zip"
+        good_zip.write_bytes(self.mock.good_zip)
+        out_dir = self.tmp_dir / "ff_cancelled"
+        with self.assertRaises(InterruptedError):
+            _extract_ffmpeg_zip_safe(good_zip, out_dir, cancel_event=cancel_ev)
+        self.assertFalse((out_dir / "ffmpeg.exe").exists())
+
+        # 2. HTTP 416 with expected_bytes=0 retries cleanly from byte 0; If-Range sends validator
+        payload = b"0123456789ABCDEF" * 64
+        seen_headers: list[dict[str, str]] = []
+        state = {"step": 0}
+
+        class _RangeHandler(BaseHTTPRequestHandler):
+            def log_message(self, *a: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                seen_headers.append(
+                    {
+                        "Range": str(self.headers.get("Range") or ""),
+                        "If-Range": str(self.headers.get("If-Range") or ""),
+                    }
+                )
+                state["step"] += 1
+                if state["step"] == 1 and self.headers.get("Range"):
+                    self.send_response(416)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                self.send_response(200)
+                self.send_header("ETag", '"v2-etag"')
+                self.send_header("Content-Length", str(len(payload)))
+                self.end_headers()
+                self.wfile.write(payload)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _RangeHandler)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            dest = self.tmp_dir / "dl" / "ffmpeg.zip"
+            part = dest.with_suffix(".zip.part")
+            val = part.with_suffix(".part.validator")
+            part.parent.mkdir(parents=True, exist_ok=True)
+            part.write_bytes(b"STALE_OLD_BUILD_BYTES" * 100)
+            val.write_text('"v1-etag"', encoding="utf-8")
+            runner = LocalSetupRunner()
+            runner._download_file_resumable(
+                f"http://127.0.0.1:{srv.server_address[1]}/ff.zip",
+                dest,
+                expected_bytes=0,
+                label="FFmpeg",
+                base_pct=0,
+                span_pct=100,
+                models_dir=part.parent,
+            )
+            self.assertEqual(dest.read_bytes(), payload)
+            self.assertEqual(seen_headers[0]["If-Range"], '"v1-etag"')
+            self.assertEqual(seen_headers[1]["Range"], "")
+            self.assertFalse(val.exists())
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2.0)
+
+    def test_p3_scrub_preview_zip_env_flag_license_and_setup_reset(self) -> None:
+        from app.server import _scrub_obj_secrets
+
+        # D12: 4-7 char secrets scrubbed
+        self.assertEqual(_scrub_obj_secrets({"err": "bad key abcd123"}, ["abcd123"]), {"err": "bad key ***"})
+        self.assertEqual(_scrub_obj_secrets({"err": "bad key 1234"}, ["1234"]), {"err": "bad key ***"})
+        self.assertEqual(_scrub_obj_secrets({"err": "short abc"}, ["abc"]), {"err": "short abc"})
+
+        # D10: Duplicate LICENSE.txt in different archive subdirectories does not collide
+        dup_zip = self.tmp_dir / "dup_license.zip"
+        dup_zip.write_bytes(
+            _make_zip_bytes(
+                {
+                    "ffmpeg-master/bin/ffmpeg.exe": b"MZFAKEFFMPEG",
+                    "ffmpeg-master/LICENSE.txt": b"LGPL-ROOT",
+                    "ffmpeg-master/doc/LICENSE.txt": b"LGPL-DOC",
+                }
+            )
+        )
+        dup_out = self.tmp_dir / "ff_dup_ok"
+        exe_out = _extract_ffmpeg_zip_safe(dup_zip, dup_out)
+        self.assertTrue(exe_out.is_file())
+        self.assertEqual((dup_out / "LICENSE.txt").read_bytes(), b"LGPL-ROOT")
+
+        # D17: LocalSetupRunner resets ffmpegPath when starting qil or sdcpp installs
+        runner = LocalSetupRunner()
+        runner._state["ffmpegPath"] = r"D:\stale\ffmpeg.exe"
+        fake_qil = self.tmp_dir / "qil.exe"
+        fake_qil.write_bytes(b"MZ")
+        with patch.object(runner, "_run", return_value=None):
+            st_qil = runner.start(fake_qil, models_dir=str(self.tmp_dir / "m1"))
+        self.assertEqual(st_qil.get("ffmpegPath"), "")
+        with runner._lock:
+            runner._state["running"] = False
+            runner._state["ffmpegPath"] = r"D:\stale\ffmpeg.exe"
+        fake_sd = self.tmp_dir / "sd-cli.exe"
+        fake_sd.write_bytes(b"MZ")
+        with patch.object(runner, "_run_sdcpp", return_value=None):
+            st_sd = runner.start_sdcpp(install_dir=str(self.tmp_dir / "sd1"), existing_sdcpp=fake_sd)
+        self.assertEqual(st_sd.get("ffmpegPath"), "")
+
+        # D13: preview_work_caption returns HTTP 400 for existing posterless t2v video
+        mp_t2v = self.server.storage.outputs_dir / "t2v_noposter.mp4"
+        mp_t2v.write_bytes(self.mp4_bytes)
+        cap_mp4 = self.server.storage.captioned_dir / "cap_vid_only.mp4"
+        cap_mp4.write_bytes(self.mp4_bytes)
+        orig_gif = self.server.storage.outputs_dir / "orig_uncap.gif"
+        orig_gif.write_bytes(b"GIF89a")
+        with self.server.storage._lock:
+            self.server.storage._sessions[0]["runs"][0]["items"].append(
+                {
+                    "id": "wv_p3_noposter",
+                    "mediaType": "video",
+                    "charId": "naiwa",
+                    "label": "无封面视频",
+                    "video": "data/outputs/t2v_noposter.mp4",
+                    "image": "",
+                    "poster": "",
+                    "gif": "",
+                    "captionedVideo": "",
+                    "captionedGif": "",
+                    "captionedImage": "",
+                }
+            )
+            self.server.storage._sessions[0]["runs"][0]["items"].append(
+                {
+                    "id": "wv_p3_cap_no_capgif",
+                    "mediaType": "video",
+                    "charId": "naiwa",
+                    "label": "仅带字MP4",
+                    "video": "data/outputs/t2v_noposter.mp4",
+                    "image": "",
+                    "poster": "",
+                    "gif": "data/outputs/orig_uncap.gif",
+                    "captionedVideo": "data/captioned/cap_vid_only.mp4",
+                    "captionedGif": "",
+                    "captionedImage": "",
+                }
+            )
+        prev_r = requests.post(
+            f"{self.base}/api/works/wv_p3_noposter/caption-preview",
+            json={"captionStyle": "redbar", "captionText": "hi"},
+            timeout=5,
+        )
+        self.assertEqual(prev_r.status_code, 400)
+        self.assertIn("FFmpeg", prev_r.json().get("error", ""))
+
+        # D14: export-zip streams ZIP and does NOT pair captionedVideo with uncaptioned gif
+        z_resp = requests.post(
+            f"{self.base}/api/works/export-zip",
+            json={"workIds": ["wv_p3_cap_no_capgif"]},
+            timeout=10,
+        )
+        self.assertEqual(z_resp.status_code, 200)
+        self.assertEqual(z_resp.headers.get("Content-Length"), str(len(z_resp.content)))
+        with zipfile.ZipFile(io.BytesIO(z_resp.content)) as zf:
+            exts = [Path(n).suffix.lower() for n in zf.namelist()]
+            self.assertEqual(exts, [".mp4"])
+        self.assertEqual(list(self.server.storage.tmp_dir.glob("naiwa_export_*.zip")), [])
+
+        # D16: env-injected API keys expose *_api_key_from_env=True while saved keys report False
+        with patch.dict(
+            os.environ,
+            {
+                "NAIWA_VIDEO_API_BASE": "https://dashscope.aliyuncs.com/api/v1",
+                "NAIWA_VIDEO_API_KEY": "sk-env-video-123456",
+            },
+            clear=False,
+        ):
+            requests.put(
+                f"{self.base}/api/settings",
+                json={"video_api_base": "https://dashscope.aliyuncs.com/api/v1", "clear_video_api_key": True},
+                timeout=5,
+            ).raise_for_status()
+            pub_env = requests.get(f"{self.base}/api/settings", timeout=5).json()
+            self.assertTrue(pub_env["video_api_key_set"])
+            self.assertTrue(pub_env["video_api_key_from_env"])
+            requests.put(
+                f"{self.base}/api/settings",
+                json={"video_api_key": "sk-saved-video-999999"},
+                timeout=5,
+            ).raise_for_status()
+            pub_saved = requests.get(f"{self.base}/api/settings", timeout=5).json()
+            self.assertTrue(pub_saved["video_api_key_set"])
+            self.assertFalse(pub_saved["video_api_key_from_env"])
+
 
 if __name__ == "__main__":
     unittest.main()

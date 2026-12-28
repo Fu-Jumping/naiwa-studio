@@ -156,6 +156,12 @@ class DesktopWindowAPI:
             file_types=("低显存生图程序 (*.exe)", "所有文件 (*.*)") if os.name == "nt" else ("所有文件 (*.*)",),
         )
 
+    def pick_ffmpeg_file(self) -> str:
+        """Open a native OS file picker so users can select ffmpeg.exe without typing Windows paths."""
+        return self._pick_single_file(
+            file_types=("FFmpeg 动图工具 (*.exe)", "所有文件 (*.*)") if os.name == "nt" else ("所有文件 (*.*)",),
+        )
+
     def _pick_single_file(self, file_types: tuple[str, ...]) -> str:
         if self._window is None:
             return ""

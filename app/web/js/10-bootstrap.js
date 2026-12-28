@@ -59,6 +59,24 @@
         renderWorldSelectors();
         syncStudioUI();
       }
+      if (Array.isArray(boot.activeJobs) && boot.activeJobs.length > 0) {
+        const firstJob = boot.activeJobs[0];
+        state.activeJob = firstJob;
+        state.jobStartedAt = Number(firstJob.createdAt) > 0 ? Math.round(Number(firstJob.createdAt) * 1000) : Date.now();
+        for (const extraJob of boot.activeJobs.slice(1)) {
+          if (extraJob?.id) {
+            state.queuedJobIds.push(extraJob.id);
+            if (extraJob.runId) queuedJobRunIds.set(extraJob.id, extraJob.runId);
+          }
+        }
+        syncStudioUI();
+        startPollingJob(firstJob.id);
+      }
+      if (Array.isArray(boot.activeVideoJobs) && boot.activeVideoJobs.length > 0) {
+        boot.activeVideoJobs.forEach((vj) => trackVideoJob(vj));
+        syncStudioUI();
+        ensureVideoPolling();
+      }
       setTimeout(checkForUpdates, 3000);
     } catch (err) {
       showToast(`初始化失败：${err.message}`);

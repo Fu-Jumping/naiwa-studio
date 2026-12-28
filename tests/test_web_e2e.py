@@ -340,8 +340,8 @@ class TestWebE2E(unittest.TestCase):
                 page.keyboard.press("Escape")
                 page.wait_for_timeout(150)
 
-                page.locator("#open-onboarding-btn").click()
-                page.wait_for_timeout(200)
+                with page.expect_response("**/api/setup/inspect", timeout=10000):
+                    page.locator("#open-onboarding-btn").click()
                 self.assertEqual(page.locator("[data-onboard-route]").count(), 2)
                 page.locator("[data-onboard-route='cloud']").click()
                 page.locator("#start-onboard-btn").click()
@@ -361,8 +361,8 @@ class TestWebE2E(unittest.TestCase):
                     _mock.patch.object(_sm, "find_sdcpp_executable", return_value=None),
                     _mock.patch.object(_sm, "collect_sdcpp_model_search_dirs", return_value=[]),
                 ):
-                    page.locator("#open-onboarding-btn").click()
-                    page.wait_for_timeout(200)
+                    with page.expect_response("**/api/setup/inspect", timeout=10000):
+                        page.locator("#open-onboarding-btn").click()
                     page.locator("[data-onboard-route='local']").click()
                     page.locator("#start-onboard-btn").click()
                     page.wait_for_function("() => document.querySelector('#settings-dialog')?.open === true", timeout=8000)
@@ -374,8 +374,8 @@ class TestWebE2E(unittest.TestCase):
 
                 # Switch back to configured cloud_ref for Step 8
                 self.mock_cloud.configure_server(self.server)
-                page.locator("#open-onboarding-btn").click()
-                page.wait_for_timeout(200)
+                with page.expect_response("**/api/setup/inspect", timeout=10000):
+                    page.locator("#open-onboarding-btn").click()
                 page.locator("[data-onboard-route='cloud']").click()
                 page.locator("#start-onboard-btn").click()
                 page.wait_for_function("() => !document.querySelector('#onboarding-dialog').open", timeout=10000)
@@ -757,6 +757,9 @@ class TestWebE2E(unittest.TestCase):
                     page.locator("#video-provider-select").select_option("dashscope_wan")
                     page.locator("#video-model-select").select_option("happywan")
                     self.assertFalse(page.locator("#video-domain-warn").is_hidden())
+                    # D9: empty workspace URL keeps domain warning visible
+                    page.locator("#video-region-select").select_option("workspace")
+                    self.assertFalse(page.locator("#video-domain-warn").is_hidden())
                     page.locator("#video-model-select").select_option("wan2.6-i2v-flash")
                     self.assertTrue(page.locator("#video-domain-warn").is_hidden())
                     page.locator("#video-url-input").fill(vbase)
@@ -766,23 +769,49 @@ class TestWebE2E(unittest.TestCase):
                         "() => document.querySelector('#video-test-result')?.classList.contains('ok')",
                         timeout=8000,
                     )
+                    # Verify C10: saving video settings does not wipe unsaved Cloud Image URL edits
+                    page.locator("#cloud-url-input").fill("https://unsaved-cloud.example.com/v1")
                     page.locator("#save-video-settings-btn").click()
                     page.wait_for_function(
                         "() => document.querySelector('#setting-video-badge')?.textContent?.trim() === '已配置'",
                         timeout=5000,
                     )
+                    self.assertEqual(
+                        page.locator("#cloud-url-input").input_value(),
+                        "https://unsaved-cloud.example.com/v1",
+                    )
                     page.keyboard.press("Escape")
                     page.wait_for_timeout(200)
 
-                    # 2. Open "转视频" modal: dynamic duration range (45s vs 15s) & high-cost warning
+                    # 2. Open "转视频" modal: B3 cross-provider mismatch, B4 r2v ref tag, dynamic duration & cost warning
                     page.locator("#open-video-gen-stage-btn").click()
                     page.wait_for_function("() => document.querySelector('#video-gen-dialog')?.open === true", timeout=5000)
-                    self.assertEqual(page.locator("#vgen-dur-range").get_attribute("max"), "15")
+                    # B3: switching provider without saving in Settings warns & disables submit
+                    page.locator("#vgen-provider-select").select_option("minimax_video")
+                    self.assertFalse(page.locator("#vgen-domain-warn").is_hidden())
+                    self.assertTrue(page.locator("#vgen-submit-btn").is_disabled())
+                    page.locator("#vgen-provider-select").select_option("dashscope_wan")
+                    page.locator("#vgen-model-select").select_option("wan2.6-i2v-flash")
+                    self.assertTrue(page.locator("#vgen-domain-warn").is_hidden())
+                    self.assertFalse(page.locator("#vgen-submit-btn").is_disabled())
+                    # B4: r2v mode labels displayed artwork as "参考图" and shows checked ref item
                     page.locator("#vgen-model-select").select_option("happywan")
                     self.assertEqual(page.locator("#vgen-dur-range").get_attribute("max"), "45")
+                    page.locator("#vgen-mode-seg [data-vgen-mode='r2v']").click()
+                    self.assertEqual(page.locator("#vgen-first-frame-tag").inner_text().strip(), "参考图")
+                    self.assertFalse(page.locator("#vgen-r2v-refs-list").is_hidden())
+                    self.assertGreaterEqual(page.locator("#vgen-r2v-refs-list input[type='checkbox']:checked").count(), 1)
                     page.locator("#vgen-model-select").select_option("wan2.6-i2v-flash")
-                    page.locator("#vgen-dur-input").fill("15")
-                    page.locator("#vgen-dur-input").dispatch_event("change")
+                    self.assertEqual(page.locator("#vgen-dur-range").get_attribute("max"), "15")
+                    # D5: typing 0 clamps to minD (2) without losing focus
+                    dur_input = page.locator("#vgen-dur-input")
+                    dur_input.focus()
+                    dur_input.fill("0")
+                    dur_input.dispatch_event("change")
+                    self.assertEqual(dur_input.input_value(), "2")
+                    self.assertEqual(page.evaluate("() => document.activeElement?.id"), "vgen-dur-input")
+                    dur_input.fill("15")
+                    dur_input.dispatch_event("change")
                     self.assertTrue("warn" in (page.locator("#vgen-cost-bar").get_attribute("class") or ""))
 
                     # Set 5s and submit video generation
@@ -798,9 +827,16 @@ class TestWebE2E(unittest.TestCase):
                     dl_name = page.locator("#download-stage-btn").get_attribute("download") or ""
                     self.assertTrue(dl_name.endswith(".mp4"), f"Expected .mp4 download name, got {dl_name}")
 
-                    # 3. Works Library "video" filter -> open Detail -> toggle GIF -> clip GIF -> dynamic downloads
+                    # 3. C8 pause #stage-video when switching to Works -> "video" filter -> open Detail -> toggle GIF -> clip GIF
+                    page.evaluate("() => { const v = document.querySelector('#stage-video'); if (v) v.play().catch(() => {}); }")
                     page.locator(".sidebar-nav [data-view='works']").click()
+                    self.assertTrue(page.evaluate("() => Boolean(document.querySelector('#stage-video')?.paused)"))
                     page.locator("#works-type-filter").select_option("video")
+                    page.wait_for_function("() => document.querySelectorAll('#works-grid .work-card').length >= 1", timeout=5000)
+                    # D7: Works search matches videoModel
+                    page.locator("#works-search-input").fill("wan2.6-i2v-flash")
+                    page.wait_for_function("() => document.querySelectorAll('#works-grid .work-card').length >= 1", timeout=5000)
+                    page.locator("#works-search-input").fill("")
                     page.wait_for_function("() => document.querySelectorAll('#works-grid .work-card').length >= 1", timeout=5000)
                     page.locator("#works-grid .work-card-media").first.click()
                     page.wait_for_function("() => document.querySelector('#work-detail-dialog')?.open === true", timeout=5000)

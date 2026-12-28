@@ -9,8 +9,11 @@ import re
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
+import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from app.runtime_paths import get_app_dir, get_default_data_dir
 
@@ -51,18 +54,19 @@ def is_safe_ffmpeg_path(raw: str | None) -> bool:
     clean = normalize_ffmpeg_path_input(raw)
     if not clean:
         return False
-    p = Path(clean)
-    if p.name.lower() not in ALLOWED_FFMPEG_NAMES:
-        return False
-    try:
-        resolved = p.resolve()
-        return resolved.is_file()
-    except OSError:
-        return False
+    from app.setup_manager import describe_ffmpeg_path_error
+
+    return describe_ffmpeg_path_error(clean) is None
 
 
-def find_ffmpeg_executable(explicit_path: str | None = None) -> Path | None:
+def find_ffmpeg_executable(
+    explicit_path: str | None = None,
+    *,
+    data_dir: Path | None = None,
+    app_dir: Path | None = None,
+) -> Path | None:
     """Locate a valid local ffmpeg binary in priority order."""
+    exe_names = ("ffmpeg.exe", "ffmpeg") if os.name == "nt" else ("ffmpeg", "ffmpeg.exe")
     candidates: list[str] = []
     if explicit_path:
         candidates.append(normalize_ffmpeg_path_input(explicit_path))
@@ -71,13 +75,15 @@ def find_ffmpeg_executable(explicit_path: str | None = None) -> Path | None:
         candidates.append(normalize_ffmpeg_path_input(env_path))
 
     try:
-        data_tool = get_default_data_dir() / "tools" / "ffmpeg" / "ffmpeg.exe"
-        candidates.append(str(data_tool))
+        base_data = Path(data_dir) if data_dir is not None else get_default_data_dir()
+        for exe_name in exe_names:
+            candidates.append(str(base_data / "tools" / "ffmpeg" / exe_name))
     except Exception:
         pass
     try:
-        app_tool = get_app_dir() / "ffmpeg" / "ffmpeg.exe"
-        candidates.append(str(app_tool))
+        base_app = Path(app_dir) if app_dir is not None else get_app_dir()
+        for exe_name in exe_names:
+            candidates.append(str(base_app / "ffmpeg" / exe_name))
     except Exception:
         pass
 
@@ -95,30 +101,117 @@ def find_ffmpeg_executable(explicit_path: str | None = None) -> Path | None:
     return None
 
 
-def _require_ffmpeg(ffmpeg_path: str | Path | None = None) -> Path:
+def _require_ffmpeg(
+    ffmpeg_path: str | Path | None = None,
+    *,
+    data_dir: Path | None = None,
+    app_dir: Path | None = None,
+) -> Path:
     explicit = str(ffmpeg_path) if ffmpeg_path is not None else None
-    exe = find_ffmpeg_executable(explicit)
+    exe = find_ffmpeg_executable(explicit, data_dir=data_dir, app_dir=app_dir)
     if exe is None:
         raise RuntimeError("未检测到本地 FFmpeg 工具，请先在「设置」中配置或下载 FFmpeg 后再执行动图转换或加字。")
     return exe
 
 
-def _run_ffmpeg(cmd: list[str], *, timeout: float = DEFAULT_SUBPROCESS_TIMEOUT_SEC) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
+def _terminate_popen(proc: subprocess.Popen[bytes]) -> None:
+    if proc.poll() is None:
+        proc.terminate()
+        try:
+            proc.wait(timeout=1.5)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=1.5)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def _run_ffmpeg(
+    cmd: list[str],
+    *,
+    timeout: float = DEFAULT_SUBPROCESS_TIMEOUT_SEC,
+    cancel_event: threading.Event | None = None,
+    proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("已取消 FFmpeg 转码")
+
+    proc = subprocess.Popen(
         cmd,
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        timeout=timeout,
-        check=False,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         creationflags=_creation_flags(),
     )
+    if proc_register is not None:
+        proc_register(proc)
+
+    stdout_chunks: list[bytes] = []
+    stderr_chunks: list[bytes] = []
+
+    def _drain(pipe: Any, sink: list[bytes]) -> None:
+        if pipe is None:
+            return
+        try:
+            while True:
+                chunk = pipe.read(65536)
+                if not chunk:
+                    break
+                sink.append(chunk)
+        except Exception:
+            pass
+        finally:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
+    t_out.start()
+    t_err.start()
+
+    deadline = time.monotonic() + max(0.1, float(timeout))
+    try:
+        while proc.poll() is None:
+            if cancel_event is not None and cancel_event.is_set():
+                _terminate_popen(proc)
+                t_out.join(timeout=1.0)
+                t_err.join(timeout=1.0)
+                raise InterruptedError("已取消 FFmpeg 转码")
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _terminate_popen(proc)
+                t_out.join(timeout=1.0)
+                t_err.join(timeout=1.0)
+                out_s = b"".join(stdout_chunks).decode("utf-8", errors="replace")
+                err_s = b"".join(stderr_chunks).decode("utf-8", errors="replace")
+                raise subprocess.TimeoutExpired(cmd, timeout, output=out_s, stderr=err_s)
+            sleep_for = min(0.15, remaining)
+            if cancel_event is not None:
+                cancel_event.wait(timeout=sleep_for)
+            else:
+                time.sleep(sleep_for)
+
+        t_out.join(timeout=2.0)
+        t_err.join(timeout=2.0)
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("已取消 FFmpeg 转码")
+        return subprocess.CompletedProcess(
+            cmd,
+            proc.returncode,
+            stdout=b"".join(stdout_chunks).decode("utf-8", errors="replace"),
+            stderr=b"".join(stderr_chunks).decode("utf-8", errors="replace"),
+        )
+    finally:
+        if proc_register is not None:
+            proc_register(None)
 
 
 def _atomic_tmp_path(dst_path: Path) -> Path:
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    return dst_path.with_name(f".{dst_path.name}.{os.getpid()}.tmp")
+    return dst_path.with_name(f".{dst_path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
 
 
 def _cleanup_quietly(path: Path | None) -> None:
@@ -138,13 +231,24 @@ def _normalize_pad_color(color: str) -> str:
     return f"0x{match.group(1).upper()}"
 
 
-def probe_video_info(mp4_path: Path, ffmpeg_path: str | Path | None = None) -> dict[str, Any]:
+def probe_video_info(
+    mp4_path: Path,
+    ffmpeg_path: str | Path | None = None,
+    *,
+    cancel_event: threading.Event | None = None,
+    proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
+) -> dict[str, Any]:
     """Read width, height, duration_sec, fps, and has_audio via `ffmpeg -i` stderr."""
     src = Path(mp4_path)
     if not src.is_file():
         raise FileNotFoundError(f"找不到视频文件：{src}")
     exe = _require_ffmpeg(ffmpeg_path)
-    res = _run_ffmpeg([str(exe), "-hide_banner", "-i", str(src)], timeout=30.0)
+    res = _run_ffmpeg(
+        [str(exe), "-hide_banner", "-i", str(src)],
+        timeout=30.0,
+        cancel_event=cancel_event,
+        proc_register=proc_register,
+    )
     output = f"{res.stdout}\n{res.stderr}"
 
     duration_sec = 0.0
@@ -182,6 +286,8 @@ def extract_poster_png(
     *,
     ffmpeg_path: str | Path | None = None,
     timestamp_sec: float = 0.0,
+    cancel_event: threading.Event | None = None,
+    proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
 ) -> Path:
     """Extract one PNG poster frame from a video file using atomic replacement."""
     src = Path(mp4_path)
@@ -208,7 +314,7 @@ def extract_poster_png(
             "image2",
             str(tmp_out),
         ]
-        res = _run_ffmpeg(cmd, timeout=60.0)
+        res = _run_ffmpeg(cmd, timeout=60.0, cancel_event=cancel_event, proc_register=proc_register)
         if res.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
             raise RuntimeError(f"提取视频封面帧失败：{res.stderr.strip() or f'退出码 {res.returncode}'}")
         os.replace(tmp_out, dst)
@@ -227,6 +333,8 @@ def _run_two_pass_gif(
     width: int,
     start_sec: float | None,
     end_sec: float | None,
+    cancel_event: threading.Event | None = None,
+    proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
 ) -> None:
     trim_args: list[str] = []
     if start_sec is not None:
@@ -254,9 +362,11 @@ def _run_two_pass_gif(
             "image2",
             str(palette_path),
         ]
-        res1 = _run_ffmpeg(cmd_pass1)
-        if res1.returncode != 0 or not palette_path.is_file() or palette_path.stat().st_size == 0:
+        res1 = _run_ffmpeg(cmd_pass1, cancel_event=cancel_event, proc_register=proc_register)
+        if res1.returncode != 0:
             raise RuntimeError(f"生成动图调色板失败：{res1.stderr.strip() or f'退出码 {res1.returncode}'}")
+        if not palette_path.is_file() or palette_path.stat().st_size == 0:
+            raise RuntimeError("所选时间范围内未读取到有效画面帧，请检查开始与结束秒数")
 
         cmd_pass2 = [
             str(exe),
@@ -277,9 +387,11 @@ def _run_two_pass_gif(
             "gif",
             str(dst),
         ]
-        res2 = _run_ffmpeg(cmd_pass2)
-        if res2.returncode != 0 or not dst.is_file() or dst.stat().st_size == 0:
+        res2 = _run_ffmpeg(cmd_pass2, cancel_event=cancel_event, proc_register=proc_register)
+        if res2.returncode != 0:
             raise RuntimeError(f"转换循环动图失败：{res2.stderr.strip() or f'退出码 {res2.returncode}'}")
+        if not dst.is_file() or dst.stat().st_size == 0:
+            raise RuntimeError("所选时间范围内未读取到有效画面帧，请检查开始与结束秒数")
 
 
 def transcode_mp4_to_gif(
@@ -292,6 +404,8 @@ def transcode_mp4_to_gif(
     max_mb: float = 0.0,
     start_sec: float | None = None,
     end_sec: float | None = None,
+    cancel_event: threading.Event | None = None,
+    proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
 ) -> Path:
     """Convert an MP4 (or sub-range) to a looping animated GIF via 2-pass palettegen/paletteuse."""
     src = Path(mp4_path)
@@ -315,6 +429,8 @@ def transcode_mp4_to_gif(
                 width=cur_width,
                 start_sec=start_sec,
                 end_sec=end_sec,
+                cancel_event=cancel_event,
+                proc_register=proc_register,
             )
             if target_bytes <= 0 or tmp_out.stat().st_size <= target_bytes or attempt == 3:
                 break
@@ -342,6 +458,8 @@ def clip_mp4_to_gif(
     fps: int = 12,
     width: int = 480,
     max_mb: float = 0.0,
+    cancel_event: threading.Event | None = None,
+    proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
 ) -> Path:
     """Slice a validated [start_sec, end_sec] window from a video and export a looping GIF."""
     start_f = float(start_sec)
@@ -355,15 +473,26 @@ def clip_mp4_to_gif(
     if (end_f - start_f) > MAX_CLIP_DURATION_SEC:
         raise ValueError(f"单次截取动图最长支持 {int(MAX_CLIP_DURATION_SEC)} 秒，请缩短截取范围。")
 
+    exe = _require_ffmpeg(ffmpeg_path)
+    src = Path(mp4_path)
+    if not src.is_file():
+        raise FileNotFoundError(f"找不到视频文件：{src}")
+    info = probe_video_info(src, ffmpeg_path=exe, cancel_event=cancel_event, proc_register=proc_register)
+    dur = float(info.get("duration_sec") or 0.0)
+    if dur > 0 and start_f >= dur:
+        raise ValueError(f"开始秒数（{start_f:.1f} 秒）已超出视频总时长（{dur:.1f} 秒）")
+
     return transcode_mp4_to_gif(
-        mp4_path,
+        src,
         dst_gif,
-        ffmpeg_path=ffmpeg_path,
+        ffmpeg_path=exe,
         fps=fps,
         width=width,
         max_mb=max_mb,
         start_sec=start_f,
         end_sec=end_f,
+        cancel_event=cancel_event,
+        proc_register=proc_register,
     )
 
 
@@ -382,6 +511,8 @@ def burn_caption_onto_video(
     gif_fps: int = 12,
     gif_width: int = 480,
     gif_max_mb: float = 0.0,
+    cancel_event: threading.Event | None = None,
+    proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
 ) -> dict[str, Path]:
     """Composite a transparent RGBA caption PNG onto an MP4 (with optional frame padding & GIF export)."""
     src = Path(src_mp4)
@@ -393,7 +524,7 @@ def burn_caption_onto_video(
         raise FileNotFoundError(f"找不到配字图层文件：{overlay}")
 
     exe = _require_ffmpeg(ffmpeg_path)
-    info = probe_video_info(src, ffmpeg_path=exe)
+    info = probe_video_info(src, ffmpeg_path=exe, cancel_event=cancel_event, proc_register=proc_register)
     pt = max(0, int(pad_top))
     pb = max(0, int(pad_bottom))
     pl = max(0, int(pad_left))
@@ -408,10 +539,19 @@ def burn_caption_onto_video(
         pb += 1
         out_h += 1
 
+    from PIL import Image
+
+    with Image.open(overlay) as ov_im:
+        ov_w, ov_h = ov_im.size
+    if ov_w <= out_w and ov_h <= out_h:
+        ov_filter = f"[1:v]format=rgba,pad={out_w}:{out_h}:0:0:color=0x00000000[ov];"
+    else:
+        ov_filter = f"[1:v]scale={out_w}:{out_h}[ov];"
+
     color_expr = _normalize_pad_color(pad_color)
     filter_complex = (
         f"[0:v]pad={out_w}:{out_h}:{pl}:{pt}:color={color_expr}[bg];"
-        f"[1:v]scale={out_w}:{out_h}[ov];"
+        f"{ov_filter}"
         f"[bg][ov]overlay=0:0:format=auto,format=yuv420p[outv]"
     )
 
@@ -447,7 +587,7 @@ def burn_caption_onto_video(
                     str(tmp_mp4),
                 ]
             )
-            res = _run_ffmpeg(cmd)
+            res = _run_ffmpeg(cmd, cancel_event=cancel_event, proc_register=proc_register)
             if res.returncode == 0 and tmp_mp4.is_file() and tmp_mp4.stat().st_size > 0:
                 os.replace(tmp_mp4, dst)
                 last_err = ""
@@ -465,6 +605,8 @@ def burn_caption_onto_video(
                 fps=gif_fps,
                 width=gif_width,
                 max_mb=gif_max_mb,
+                cancel_event=cancel_event,
+                proc_register=proc_register,
             )
             outputs["gif"] = gif_out
         return outputs

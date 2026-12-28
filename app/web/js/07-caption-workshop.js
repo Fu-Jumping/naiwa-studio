@@ -1117,6 +1117,10 @@
   function openPostCaptionFor(workId, { batchIds = null, batchContext = "" } = {}) {
     const w = findWorkById(workId);
     if (!w) return;
+    const stageVid = $("#stage-video");
+    if (stageVid && !stageVid.paused) stageVid.pause();
+    const detailVid = $("#work-detail-video");
+    if (detailVid && !detailVid.paused) detailVid.pause();
     cancelCaptionPreview();
     state.postCapTargetId = workId;
     state.postCapBatchIds = Array.isArray(batchIds) ? [...new Set(batchIds.filter((id) => Boolean(findWorkById(id))))] : [];
@@ -1375,7 +1379,11 @@
         syncStudioUI();
         if ($("#work-detail-dialog").open) syncWorkDetailDialog();
         await closeDialogSmooth($("#post-caption-dialog"));
-        showToast(updated.captionedImage ? "已合成后期配字（下载即为带字成图）" : "已清除后期配字");
+        if (isVideoWork(updated)) {
+          showToast(updated.captionedVideo ? "已合成视频配字（下载即为带字视频）" : "已清除视频配字");
+        } else {
+          showToast(updated.captionedImage ? "已合成后期配字（下载即为带字成图）" : "已清除后期配字");
+        }
       }
     } catch (err) {
       showToast(err.message);

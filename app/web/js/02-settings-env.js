@@ -80,8 +80,10 @@
     syncLocalEngineModeVisibility(mode);
   }
 
-  function syncEnvironmentUI(hydrateInputs = false) {
+  function syncEnvironmentUI(hydrateOpts = false) {
     if (!environment) return;
+    const doHydrateLocalCloud = typeof hydrateOpts === "boolean" ? hydrateOpts : Boolean(hydrateOpts?.hydrateLocalCloud);
+    const doHydrateVideo = typeof hydrateOpts === "boolean" ? hydrateOpts : Boolean(hydrateOpts?.hydrateVideo);
     const gpu = environment.gpu || {};
     const primaryGpu = environment.primary_gpu || gpu;
     const disk = environment.disk || {};
@@ -228,7 +230,7 @@
       ffBtnSpan.textContent = environment.ffmpeg_found ? "重新安装 / 更新" : "一键安装 FFmpeg";
     }
     const ffInput = $("#ffmpeg-path-input");
-    if (ffInput && hydrateInputs) {
+    if (ffInput && doHydrateVideo) {
       ffInput.value = serverSettings.saved_ffmpeg_path || "";
       ffInput.placeholder = environment.ffmpeg_path
         ? `自动检测到：${environment.ffmpeg_path}`
@@ -284,10 +286,8 @@
       onboardCloudBadge.classList.toggle("ok", !!environment.cloud_configured);
     }
 
-    if (hydrateInputs) {
-      hydrateEngineInputsFromSettings();
-      hydrateVideoSettingsInputs();
-    }
+    if (doHydrateLocalCloud) hydrateEngineInputsFromSettings();
+    if (doHydrateVideo) hydrateVideoSettingsInputs();
     syncChannelUI();
   }
 
@@ -311,9 +311,12 @@
   function updateVideoDomainWarnBox(boxEl, providerId, modelId, apiBaseUrl) {
     if (!boxEl) return;
     const needWs = requiresWorkspaceDomain(providerId, modelId);
-    const badHost = isDashScopePublicHost(apiBaseUrl);
-    if (needWs && badHost) {
-      const msg = `模型 ${modelId} 不支持百炼公共域名，请将接口地址改为控制台中的工作空间专属地址：https://{WorkspaceId}.{region}.maas.aliyuncs.com/api/v1`;
+    const trimmed = String(apiBaseUrl || "").trim();
+    const badHost = isDashScopePublicHost(trimmed);
+    if (needWs && (badHost || !trimmed)) {
+      const msg = !trimmed
+        ? `模型 ${modelId} 需要填写工作空间专属地址：https://{WorkspaceId}.{region}.maas.aliyuncs.com/api/v1`
+        : `模型 ${modelId} 不支持百炼公共域名，请将接口地址改为控制台中的工作空间专属地址：https://{WorkspaceId}.{region}.maas.aliyuncs.com/api/v1`;
       const txtEl = boxEl.querySelector("span") || boxEl;
       if (boxEl.id === "vgen-domain-warn") {
         const t = $("#vgen-domain-warn-text");

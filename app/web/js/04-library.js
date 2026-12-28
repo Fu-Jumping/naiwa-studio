@@ -552,7 +552,7 @@
       list = list.filter((w) => {
         const extraTxt = (w.item.captionConfig?.extraLayers || []).map((l) => l.text || "").join(" ");
         const subTxt = w.item.captionConfig?.subText || "";
-        return `${w.sess.title} ${w.sess.scene} ${w.sess.customStyleText || ""} ${w.item.captionText || ""} ${subTxt} ${extraTxt} ${w.charName} ${w.worldName}`
+        return `${w.sess.title} ${w.sess.scene} ${w.sess.customStyleText || ""} ${w.item.captionText || ""} ${subTxt} ${extraTxt} ${w.charName} ${w.worldName} ${w.item.videoModel || ""}`
           .toLowerCase()
           .includes(q);
       });
@@ -594,7 +594,8 @@
       const isVid = isVideoWork(w.item);
       const dlInfo = getWorkDownloadInfo(w.item);
       const isSticker = w.sess.creationType === "sticker";
-      const durText = isVid ? `${Number(w.item.durationSec || 0)}s` : "";
+      const durNum = Number(w.item.durationSec);
+      const durText = isVid ? (durNum > 0 ? `${durNum}s` : "视频") : "";
       const card = document.createElement("article");
       card.className = `work-card${isSel ? " selected" : ""}`;
       card.innerHTML = `

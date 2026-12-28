@@ -4,6 +4,7 @@ import base64
 import io
 import json
 import re
+import shutil
 import tempfile
 import threading
 import time
@@ -14,8 +15,12 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
+import requests
 from PIL import Image
 
+from app.backends import _resolve_safe_public_ips
+from app.presets_loader import load_presets
+from app.prompt_compiler import compile_video_prompt
 from app.video_backends import (
     DashScopeWanAdapter,
     MiniMaxVideoAdapter,
@@ -23,6 +28,8 @@ from app.video_backends import (
     VALID_VIDEO_MODES,
     VideoGenRequest,
     VolcSeedanceAdapter,
+    _parse_openai_size,
+    _resolution_ratio_to_dashscope_size,
     compute_poll_timeout_sec,
     create_video_backend,
     download_video_safely,
@@ -48,6 +55,7 @@ class _MockVideoServer:
         self.deleted_tasks: list[str] = []
         self.force_401 = False
         self.openai_return_direct_url = False
+        self.openai_reject_multipart_t2v = False
         self.direct_video_url = ""
         self.redir_target_url = ""
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), self._make_handler())
@@ -122,6 +130,22 @@ class _MockVideoServer:
                 if parsed.path == "/media/html":
                     self._send_bytes(200, b"<html>error</html>", "text/html")
                     return
+                if parsed.path == "/media/json":
+                    self._send_json(200, {"error": "not a video"})
+                    return
+                if parsed.path == "/media/text":
+                    self._send_bytes(200, b"error text", "text/plain; charset=utf-8")
+                    return
+                if parsed.path == "/media/redir-no-loc":
+                    self.send_response(302)
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+                if parsed.path == "/media/redir-loop":
+                    self.send_response(302)
+                    self.send_header("Location", f"{outer.base}/media/redir-loop")
+                    self.end_headers()
+                    return
                 if parsed.path == "/media/empty.mp4":
                     self._send_bytes(200, b"")
                     return
@@ -150,6 +174,9 @@ class _MockVideoServer:
                     return
 
                 # MiniMax V2
+                if parsed.path == "/v2/query/video_generation/naiwa_probe":
+                    self._send_json(404, {"base_resp": {"status_code": 2013, "status_msg": "task not found"}})
+                    return
                 if parsed.path.startswith("/v2/query/video_generation/"):
                     cnt = outer._next_poll(parsed.path)
                     if cnt == 1:
@@ -249,6 +276,10 @@ class _MockVideoServer:
                     self._send_json(200, {"id": tid})
                     return
                 if parsed.path == "/v1/videos":
+                    ctype = (self.headers.get("Content-Type") or "").lower()
+                    if outer.openai_reject_multipart_t2v and "multipart/form-data" in ctype and b"input_reference" not in body:
+                        self._send_json(415, {"error": {"message": "unsupported media type"}})
+                        return
                     self._send_json(200, {"id": "oai-1", "status": "queued"})
                     return
 
@@ -369,7 +400,7 @@ class TestVideoAdapters(unittest.TestCase):
                     adapter.validate_request(VideoGenRequest(prompt="眨眼", mode="i2v", first_frame=self.first_img), model)
                 self.assertIn("maas.aliyuncs.com", str(ctx.exception))
 
-        # wan2.7-i2v FL2V sends X-DashScope-Async + task_type="kf2v"
+        # wan2.7-i2v FL2V uses official unified input.media schema (no img_url / task_type="kf2v")
         adapter = create_video_backend(
             {
                 "video_provider": "dashscope_wan",
@@ -389,6 +420,7 @@ class TestVideoAdapters(unittest.TestCase):
                 last_frame=self.last_img,
                 duration_sec=5,
                 resolution="720P",
+                ratio="16:9",
                 negative_prompt="模糊",
             ),
             out_mp4,
@@ -398,11 +430,75 @@ class TestVideoAdapters(unittest.TestCase):
         self.assertEqual(post["headers"].get("x-dashscope-async"), "enable")
         self.assertEqual(post["path"], "/api/v1/services/aigc/video-generation/video-synthesis")
         body = json.loads(post["body"].decode("utf-8"))
-        self.assertEqual(body["parameters"]["task_type"], "kf2v")
+        self.assertNotIn("task_type", body["parameters"])
         self.assertFalse(body["parameters"]["prompt_extend"])
+        self.assertEqual(body["parameters"]["resolution"], "720P")
+        self.assertEqual(body["parameters"]["ratio"], "16:9")
         self.assertEqual(body["input"]["negative_prompt"], "模糊")
-        self.assertTrue(body["input"]["img_url"].startswith("data:image/jpeg;base64,"))
-        self.assertTrue(body["input"]["last_frame_url"].startswith("data:image/jpeg;base64,"))
+        self.assertNotIn("img_url", body["input"])
+        self.assertNotIn("last_frame_url", body["input"])
+        self.assertEqual([m["type"] for m in body["input"]["media"]], ["first_frame", "last_frame"])
+        self.assertTrue(body["input"]["media"][0]["url"].startswith("data:image/jpeg;base64,"))
+        self.assertTrue(body["input"]["media"][1]["url"].startswith("data:image/jpeg;base64,"))
+
+        # wan3.0-video / happywan / wan2.7-r2v also use unified input.media schema
+        adapter.submit_task(
+            VideoGenRequest(prompt="角色参考", mode="r2v", ref_images=[self.first_img, self.last_img], ratio="9:16"),
+            "wan2.7-r2v",
+        )
+        r2v27_body = json.loads([r for r in self.mock.requests_log if r["method"] == "POST"][-1]["body"].decode("utf-8"))
+        self.assertNotIn("reference_urls", r2v27_body["input"])
+        self.assertEqual([m["type"] for m in r2v27_body["input"]["media"]], ["reference_image", "reference_image"])
+        self.assertEqual(r2v27_body["parameters"]["ratio"], "9:16")
+
+        ws_adapter = DashScopeWanAdapter(
+            {
+                "video_api_base": f"{self.mock.base}/api/v1",
+                "video_api_key": "ds-secret-1234",
+                "video_model": "wan3.0-video",
+            }
+        )
+        ws_adapter.submit_task(VideoGenRequest(prompt="文生", mode="t2v", ratio="1:1"), "wan3.0-video")
+        w3_body = json.loads([r for r in self.mock.requests_log if r["method"] == "POST"][-1]["body"].decode("utf-8"))
+        self.assertNotIn("media", w3_body["input"])
+        self.assertEqual(w3_body["parameters"]["resolution"], "720P")
+        self.assertEqual(w3_body["parameters"]["ratio"], "1:1")
+
+        ws_adapter.submit_task(
+            VideoGenRequest(prompt="过渡", mode="fl2v", first_frame=self.first_img, last_frame=self.last_img),
+            "happywan",
+        )
+        hw_body = json.loads([r for r in self.mock.requests_log if r["method"] == "POST"][-1]["body"].decode("utf-8"))
+        self.assertEqual([m["type"] for m in hw_body["input"]["media"]], ["first_frame", "last_frame"])
+        self.assertNotIn("task_type", hw_body["parameters"])
+
+        # wan2.6-r2v uses reference_urls + parameters.size (no resolution)
+        adapter.submit_task(
+            VideoGenRequest(prompt="参考", mode="r2v", ref_images=[self.first_img], resolution="1080P", ratio="9:16"),
+            "wan2.6-r2v",
+        )
+        r2v26_body = json.loads([r for r in self.mock.requests_log if r["method"] == "POST"][-1]["body"].decode("utf-8"))
+        self.assertIn("reference_urls", r2v26_body["input"])
+        self.assertEqual(r2v26_body["parameters"]["size"], "1080*1920")
+        self.assertNotIn("resolution", r2v26_body["parameters"])
+
+        # legacy wan2.6-t2v uses parameters.size (no resolution)
+        adapter.submit_task(
+            VideoGenRequest(prompt="文生", mode="t2v", resolution="480P", ratio="3:4"),
+            "wan2.6-t2v",
+        )
+        t2v26_body = json.loads([r for r in self.mock.requests_log if r["method"] == "POST"][-1]["body"].decode("utf-8"))
+        self.assertEqual(t2v26_body["parameters"]["size"], "544*720")
+        self.assertNotIn("resolution", t2v26_body["parameters"])
+
+        # legacy wan2.6-i2v-flash keeps img_url + parameters.resolution
+        adapter.submit_task(
+            VideoGenRequest(prompt="眨眼", mode="i2v", first_frame=self.first_img, resolution="720P"),
+            "wan2.6-i2v-flash",
+        )
+        i2v26_body = json.loads([r for r in self.mock.requests_log if r["method"] == "POST"][-1]["body"].decode("utf-8"))
+        self.assertIn("img_url", i2v26_body["input"])
+        self.assertEqual(i2v26_body["parameters"]["resolution"], "720P")
 
         # wan2.2-kf2v-flash routes to dedicated image2video endpoint
         adapter.submit_task(
@@ -411,6 +507,8 @@ class TestVideoAdapters(unittest.TestCase):
         )
         last_post = [r for r in self.mock.requests_log if r["method"] == "POST"][-1]
         self.assertEqual(last_post["path"], "/api/v1/services/aigc/image2video/video-synthesis")
+        self.assertEqual(_resolution_ratio_to_dashscope_size("720P", "4:3"), "1088*832")
+        self.assertEqual(_resolution_ratio_to_dashscope_size("720P", "adaptive"), "1280*720")
 
         # Connectivity probe
         ok = test_video_connection({"video_provider": "dashscope_wan", "video_api_base": f"{self.mock.base}/api/v1", "video_api_key": "ds-ok"})
@@ -559,6 +657,26 @@ class TestVideoAdapters(unittest.TestCase):
         self.assertEqual(out_relay.read_bytes(), FAKE_MP4)
         media_req = [r for r in self.cdn_mock.requests_log if r["path"] == "/media/ok.mp4"][-1]
         self.assertNotIn("authorization", media_req["headers"])
+        # Confirm t2v sent multipart/form-data (never application/x-www-form-urlencoded)
+        t2v_posts = [r for r in self.mock.requests_log if r["path"] == "/v1/videos"]
+        self.assertIn("multipart/form-data", t2v_posts[-1]["headers"].get("content-type", ""))
+
+        # Confirm HTTP 415 falls back cleanly to application/json for t2v relays
+        self.mock.openai_reject_multipart_t2v = True
+        before_cnt = len([r for r in self.mock.requests_log if r["path"] == "/v1/videos"])
+        tid_json = adapter.submit_task(VideoGenRequest(prompt="json回退", mode="t2v", duration_sec=4, resolution="2K"), "sora-2")
+        self.assertEqual(tid_json, "oai-1")
+        after_posts = [r for r in self.mock.requests_log if r["path"] == "/v1/videos"][before_cnt:]
+        self.assertEqual(len(after_posts), 2)
+        self.assertIn("multipart/form-data", after_posts[0]["headers"].get("content-type", ""))
+        self.assertIn("application/json", after_posts[1]["headers"].get("content-type", ""))
+        self.assertEqual(json.loads(after_posts[1]["body"].decode("utf-8"))["size"], "1920x1080")
+
+        # _parse_openai_size bounds & 2K mapping
+        self.assertEqual(_parse_openai_size("2K"), ("1920x1080", (1920, 1080)))
+        for bad_size in ("00x00", "10x10", "5000x1000"):
+            with self.assertRaises(ValueError):
+                _parse_openai_size(bad_size)
 
     def test_download_security_and_image_prep(self) -> None:
         # Reject loopback when allow_loopback=False
@@ -597,9 +715,15 @@ class TestVideoAdapters(unittest.TestCase):
         final_req = [r for r in self.cdn_mock.requests_log if r["path"] == "/media/ok.mp4"][-1]
         self.assertNotIn("authorization", final_req["headers"])
 
-        # Reject HTML, empty, and oversized downloads
+        # Reject HTML, JSON, text, 302-without-Location, empty, and oversized downloads
         with self.assertRaises(RuntimeError):
             download_video_safely(f"{self.mock.base}/media/html", self.tmp_dir / "h.mp4", allow_loopback=True)
+        with self.assertRaises(RuntimeError):
+            download_video_safely(f"{self.mock.base}/media/json", self.tmp_dir / "j.mp4", allow_loopback=True)
+        with self.assertRaises(RuntimeError):
+            download_video_safely(f"{self.mock.base}/media/text", self.tmp_dir / "t.mp4", allow_loopback=True)
+        with self.assertRaises(RuntimeError):
+            download_video_safely(f"{self.mock.base}/media/redir-no-loc", self.tmp_dir / "rl.mp4", allow_loopback=True)
         with self.assertRaises(RuntimeError):
             download_video_safely(f"{self.mock.base}/media/empty.mp4", self.tmp_dir / "e.mp4", allow_loopback=True)
         with self.assertRaises(RuntimeError):
@@ -627,6 +751,299 @@ class TestVideoAdapters(unittest.TestCase):
             self.assertGreater(px[0], 245)
             self.assertGreater(px[1], 245)
             self.assertGreater(px[2], 245)
+
+    def test_strict_probes_url_guards_and_ssrf_hardening(self) -> None:
+        # B8: DashScope workspace check + HTML/generic JSON 404 rejection
+        ds_pub = DashScopeWanAdapter(
+            {"video_api_base": "https://dashscope.aliyuncs.com/api/v1", "video_api_key": "k", "video_model": "wan3.0-video"}
+        )
+        res_ws = ds_pub.test_connection()
+        self.assertFalse(res_ws["ok"])
+        self.assertIn("maas.aliyuncs.com", res_ws["message"])
+
+        ds_bad = DashScopeWanAdapter(
+            {"video_api_base": f"{self.mock.base}/api/v1", "video_api_key": "k", "video_model": "wan2.6-i2v-flash"}
+        )
+        with patch.object(ds_bad, "_request_json", return_value=(404, {"raw_text": "<html>Not Found</html>"})):
+            self.assertFalse(ds_bad.test_connection()["ok"])
+        with patch.object(ds_bad, "_request_json", return_value=(404, {"error": "not found"})):
+            self.assertFalse(ds_bad.test_connection()["ok"])
+        with patch.object(ds_bad, "_request_json", return_value=(404, {"request_id": "req-1", "code": "InvalidTaskId"})):
+            self.assertTrue(ds_bad.test_connection()["ok"])
+
+        # B8 + B12: MiniMax trailing /v1 /v2 stripping, V2 probe route, 2049 & HTML rejection
+        mm_v1 = MiniMaxVideoAdapter({"video_api_base": f"{self.mock.base}/v1/", "video_api_key": "k", "video_model": "MiniMax-Hailuo-2.3"})
+        self.assertEqual(mm_v1.api_base, self.mock.base)
+        mm_v2 = MiniMaxVideoAdapter({"video_api_base": f"{self.mock.base}/v2", "video_api_key": "k", "video_model": "MiniMax-H3-Lite"})
+        self.assertEqual(mm_v2.api_base, self.mock.base)
+        self.assertTrue(mm_v2.test_connection()["ok"])
+        self.assertTrue(any(r["path"] == "/v2/query/video_generation/naiwa_probe" for r in self.mock.requests_log))
+        with patch.object(mm_v2, "_request_json", return_value=(200, {"base_resp": {"status_code": 2049, "status_msg": "invalid api key"}})):
+            self.assertFalse(mm_v2.test_connection()["ok"])
+        with patch.object(mm_v2, "_request_json", return_value=(404, {"raw_text": "<html>404</html>"})):
+            self.assertFalse(mm_v2.test_connection()["ok"])
+        with patch.object(mm_v1, "_request_json", return_value=(200, {"base_resp": {"status_code": 1008, "status_msg": "insufficient balance"}})):
+            self.assertFalse(mm_v1.test_connection()["ok"])
+
+        # B12: _validate_base_and_key rejects remote HTTP, userinfo, query, fragment, NUL
+        for bad_url in (
+            "http://example.com/api/v1",
+            "https://user:pass@example.com/api/v1",
+            "https://example.com/api/v1?x=1",
+            "https://example.com/api/v1#frag",
+            "https://example.com/api\x00/v1",
+        ):
+            ad = DashScopeWanAdapter({"video_api_base": bad_url, "video_api_key": "k", "video_model": "wan2.6-i2v-flash"})
+            with self.assertRaises(RuntimeError):
+                ad._validate_base_and_key()
+
+        # B13: SSRF filter blocks multicast & NAT64 / IPv4-translated addresses
+        for blocked in (
+            "http://224.0.0.1/v.mp4",
+            "http://[64:ff9b::127.0.0.1]/v.mp4",
+            "http://[64:ff9b::10.0.0.1]/v.mp4",
+            "http://[::ffff:0:127.0.0.1]/v.mp4",
+            "http://0.0.0.0/v.mp4",
+            "http://169.254.169.254/latest",
+        ):
+            self.assertEqual(_resolve_safe_public_ips(blocked, allow_loopback=False), [], f"Should block {blocked}")
+        self.assertEqual(_resolve_safe_public_ips("http://93.184.216.34/v.mp4", allow_loopback=False), ["93.184.216.34"])
+        self.assertEqual(_resolve_safe_public_ips("http://127.0.0.1/v.mp4", allow_loopback=True), ["127.0.0.1"])
+
+    def test_polling_retries_terminal_states_and_validation(self) -> None:
+        # B10: (model, mode) & Hailuo 1080P+10s validation + cost hint
+        cat = load_video_models_catalog(REPO_ROOT)
+        ds = DashScopeWanAdapter({"video_api_base": f"{self.mock.base}/api/v1", "video_api_key": "k"})
+        with self.assertRaises(ValueError):
+            ds.validate_request(VideoGenRequest(prompt="测试", mode="t2v"), "wan2.2-kf2v-flash")
+
+        mm = MiniMaxVideoAdapter({"video_api_base": self.mock.base, "video_api_key": "k"})
+        with self.assertRaises(ValueError):
+            mm.validate_request(VideoGenRequest(prompt="测试", mode="r2v", ref_images=[self.first_img]), "MiniMax-Hailuo-2.3")
+        for hailuo_model in ("MiniMax-Hailuo-2.3", "MiniMax-Hailuo-2.3-Fast", "MiniMax-Hailuo-02"):
+            with self.assertRaises(ValueError):
+                mm.validate_request(
+                    VideoGenRequest(prompt="测试", mode="i2v", first_frame=self.first_img, duration_sec=10, resolution="1080P"),
+                    hailuo_model,
+                )
+            est = estimate_video_cost(cat, "minimax_video", hailuo_model, 10, "1080P")
+            self.assertFalse(est["known"])
+            self.assertFalse(est["high_cost_warning"])
+            self.assertTrue(est.get("unsupported_combo"))
+
+        # B9: _request_json_with_retry retries 503 & ConnectionError, POST submit does not retry
+        ok_resp = MagicMock(status_code=200)
+        ok_resp.json.return_value = {"output": {"task_status": "SUCCEEDED", "video_url": f"{self.mock.base}/media/ok.mp4"}}
+        bad_503 = MagicMock(status_code=503)
+        bad_503.json.return_value = {"message": "temporary unavailable"}
+        with (
+            patch.object(ds, "_request_raw", side_effect=[requests.exceptions.ConnectionError("blip"), bad_503, ok_resp]) as mock_raw,
+            patch.object(ds, "_sleep_interruptible") as mock_sleep,
+        ):
+            poll_res = ds.poll_task("t-retry", "wan2.6-i2v-flash")
+            self.assertEqual(poll_res.status, "succeeded")
+            self.assertEqual(mock_raw.call_count, 3)
+            self.assertEqual(mock_sleep.call_count, 2)
+
+        with patch.object(ds, "_request_raw", side_effect=requests.exceptions.ConnectionError("down")) as mock_raw:
+            with self.assertRaises(RuntimeError):
+                ds.submit_task(VideoGenRequest(prompt="不重提", mode="i2v", first_frame=self.first_img), "wan2.6-i2v-flash")
+            self.assertEqual(mock_raw.call_count, 1)
+
+        # generate_video retries transient poll errors then cancels on exceeding 5 consecutive failures
+        volc = VolcSeedanceAdapter({"video_api_base": f"{self.mock.base}/api/v3", "video_api_key": "k", "video_model": "doubao-seedance-2-6-flash-261215"})
+        volc.poll_interval_min = 0.01
+        volc.poll_interval_max = 0.02
+        with (
+            patch.object(volc, "submit_task", return_value="t-flaky"),
+            patch.object(volc, "poll_task", side_effect=requests.exceptions.ConnectionError("net down")) as mock_poll,
+            patch.object(volc, "cancel_task", return_value=True) as mock_cancel,
+            patch.object(volc, "_sleep_interruptible"),
+        ):
+            with self.assertRaises(RuntimeError):
+                volc.generate_video(VideoGenRequest(prompt="重试耗尽", mode="t2v"), self.tmp_dir / "never.mp4")
+            self.assertEqual(mock_poll.call_count, 6)
+            mock_cancel.assert_called_once_with("t-flaky", "doubao-seedance-2-6-flash-261215")
+
+        # C18: expired / canceled / cancelled / empty status + OpenAI NaN/bool progress
+        oai = OpenAIVideoAdapter({"video_api_base": f"{self.mock.base}/v1", "video_api_key": "sk-test"})
+        for adapter_obj, model_name, cases in (
+            (
+                ds,
+                "wan2.6-i2v-flash",
+                [
+                    ({"output": {"task_status": "EXPIRED"}}, "failed"),
+                    ({"output": {"task_status": "CANCELLED"}}, "cancelled"),
+                    ({"output": {}}, "failed"),
+                ],
+            ),
+            (
+                mm,
+                "MiniMax-H3-Lite",
+                [
+                    ({"task": {"status": "expired"}}, "failed"),
+                    ({"task": {"status": "canceled"}}, "cancelled"),
+                    ({"task": {}}, "failed"),
+                ],
+            ),
+            (
+                mm,
+                "MiniMax-Hailuo-2.3",
+                [
+                    ({"base_resp": {"status_code": 0}, "status": "Unknown"}, "failed"),
+                    ({"base_resp": {"status_code": 0}, "status": "Cancelled"}, "cancelled"),
+                    ({"base_resp": {"status_code": 0}, "status": "Canceled"}, "cancelled"),
+                    ({"base_resp": {"status_code": 0}}, "failed"),
+                ],
+            ),
+            (
+                volc,
+                "doubao-seedance-2-6-flash-261215",
+                [
+                    ({"status": "expired"}, "failed"),
+                    ({"status": "canceled"}, "cancelled"),
+                    ({}, "failed"),
+                ],
+            ),
+            (
+                oai,
+                "sora-2",
+                [
+                    ({"status": "expired"}, "failed"),
+                    ({"status": "canceled"}, "cancelled"),
+                    ({}, "failed"),
+                ],
+            ),
+        ):
+            for payload, expected in cases:
+                with patch.object(adapter_obj, "_request_json_with_retry", return_value=(200, payload)):
+                    self.assertEqual(adapter_obj.poll_task("t1", model_name).status, expected, f"{model_name} {payload}")
+
+        with patch.object(oai, "_request_json_with_retry", return_value=(200, {"status": "in_progress", "progress": float("nan")})):
+            self.assertIsNone(oai.poll_task("t1", "sora-2").progress_pct)
+        with patch.object(oai, "_request_json_with_retry", return_value=(200, {"status": "in_progress", "progress": True})):
+            self.assertIsNone(oai.poll_task("t1", "sora-2").progress_pct)
+        with patch.object(oai, "_request_json_with_retry", return_value=(200, {"status": "in_progress", "progress": 150})):
+            self.assertEqual(oai.poll_task("t1", "sora-2").progress_pct, 100)
+
+    def test_compile_video_prompt_and_presets_loader_validation(self) -> None:
+        # B11: mixed-anatomy attribution and negative_prompt scoping
+        presets = load_presets(REPO_ROOT)
+        mixed_ba = compile_video_prompt(presets, ["naiwa", "naidan"], motion_preset_id="happy_bounce", mode="i2v")
+        self.assertIn("大奶蛙：", mixed_ba["prompt"])
+        self.assertIn("奶蛋：", mixed_ba["prompt"])
+        self.assertIn("extra arms", mixed_ba["negative_prompt"])
+        self.assertNotIn("hands", mixed_ba["negative_prompt"])
+        self.assertNotIn("fingers", mixed_ba["negative_prompt"])
+
+        mixed_aq = compile_video_prompt(presets, ["naidan", "naimao"], motion_preset_id="happy_bounce", mode="i2v")
+        self.assertIn("奶蛋：", mixed_aq["prompt"])
+        self.assertIn("奶猫：", mixed_aq["prompt"])
+        self.assertIn("四足着地", mixed_aq["prompt"])
+        self.assertIn("hands", mixed_aq["negative_prompt"])
+        self.assertIn("fingers", mixed_aq["negative_prompt"])
+
+        mixed_same = compile_video_prompt(presets, ["naiwa", "naidan"], motion_preset_id="gentle_blink", mode="i2v")
+        self.assertEqual(mixed_same["prompt"].count("轻轻眨眼"), 1)
+
+        # C20: load_presets deep validation rejects malformed video_models.json copies
+        def _load_mutated(mutator: Any) -> None:
+            with tempfile.TemporaryDirectory() as td:
+                tmp_presets = Path(td) / "presets"
+                shutil.copytree(REPO_ROOT / "presets", tmp_presets)
+                vm_path = tmp_presets / "video_models.json"
+                data = json.loads(vm_path.read_text("utf-8"))
+                mutator(data)
+                vm_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    load_presets(Path(td))
+
+        _load_mutated(lambda d: d.__setitem__("usd_to_cny", 0))
+        _load_mutated(lambda d: d["providers"][0]["models"][0].__setitem__("modes", ["bad_mode"]))
+        _load_mutated(lambda d: d["providers"][0]["models"][0].__setitem__("min_duration", 20))
+        _load_mutated(lambda d: d["providers"][1]["models"][7].__setitem__("max_duration_by_resolution", {"999P": 6}))
+        _load_mutated(lambda d: d["providers"][0]["models"][0]["pricing"].__setitem__("unit", "minute"))
+        _load_mutated(lambda d: d["motion_presets"][1].pop("armless_text"))
+        _load_mutated(lambda d: d["defaults"].__setitem__("duration_sec", 99))
+
+    def test_p3_remaining_regressions(self) -> None:
+        # D1: load_video_models_catalog(repo_root=None) routes through get_resource_root
+        with patch("app.video_backends.get_resource_root", return_value=REPO_ROOT) as mock_root:
+            cat_auto = load_video_models_catalog(None)
+            mock_root.assert_called_once()
+        self.assertEqual(cat_auto.get("schema_version"), "2.0")
+
+        # D2/D19: happywan-prime hint, Seedance 2.5 note math, duration_sec<=0 cost check
+        ds_meta = next(p for p in cat_auto["providers"] if p["id"] == "dashscope_wan")
+        self.assertIn("happywan-prime", ds_meta["auth_hint"])
+        ws_region = next(r for r in ds_meta["regions"] if r["id"] == "workspace")
+        self.assertIn("HappyWan Prime", ws_region["label"])
+
+        volc_meta = next(p for p in cat_auto["providers"] if p["id"] == "volc_seedance")
+        s25 = next(m for m in volc_meta["models"] if m["id"] == "doubao-seedance-2-5-260628")
+        self.assertIn("$1.10", s25["pricing"]["note"])
+
+        for bad_dur in (0, -3):
+            est_bad = estimate_video_cost(cat_auto, "minimax_video", "MiniMax-H3-Lite", bad_dur, "480P")
+            self.assertFalse(est_bad["known"])
+            self.assertEqual(est_bad["currency"], "USD")
+            self.assertIsNone(est_bad["estimated_amount"])
+            self.assertIsNone(est_bad["estimated_cny"])
+            self.assertFalse(est_bad["high_cost_warning"])
+            self.assertIn("大于或等于 1 秒", est_bad["note"])
+
+        # D20: compile_video_prompt fl2v tail wording, unknown mode fallback, strict=True
+        presets = load_presets(REPO_ROOT)
+        fl2v_res = compile_video_prompt(presets, ["naiwa"], motion_preset_id="gentle_blink", mode="fl2v")
+        self.assertIn("尾帧", fl2v_res["prompt"])
+        unknown_mode_res = compile_video_prompt(presets, ["naiwa"], motion_preset_id="gentle_blink", mode="custom_mode")
+        self.assertIn("严格保持画面角色五官", unknown_mode_res["prompt"])
+        with self.assertRaises(ValueError):
+            compile_video_prompt(presets, ["missing_char"], motion_preset_id="gentle_blink", strict=True)
+        with self.assertRaises(ValueError):
+            compile_video_prompt(presets, ["naiwa"], motion_preset_id="missing_motion", strict=True)
+
+        # D4: MiniMax S2V-01 subject_reference payload
+        mm = MiniMaxVideoAdapter({"video_api_base": self.mock.base, "video_api_key": "k", "video_model": "S2V-01"})
+        mm.submit_task(
+            VideoGenRequest(prompt="角色参考", mode="r2v", ref_images=[self.first_img], duration_sec=6, resolution="720P"),
+            "S2V-01",
+        )
+        s2v_post = [r for r in self.mock.requests_log if r["path"] == "/v1/video_generation"][-1]
+        s2v_body = json.loads(s2v_post["body"].decode("utf-8"))
+        self.assertEqual(s2v_body["model"], "S2V-01")
+        self.assertEqual(s2v_body["subject_reference"][0]["type"], "character")
+        self.assertTrue(s2v_body["subject_reference"][0]["image"][0].startswith("data:image/jpeg;base64,"))
+
+        # D4: download_video_safely rejects >5 redirect hops
+        with self.assertRaises(RuntimeError) as err_hops:
+            download_video_safely(f"{self.mock.base}/media/redir-loop", self.tmp_dir / "loop.mp4", allow_loopback=True)
+        self.assertIn("跳转次数过多", str(err_hops.exception))
+
+        # D4: download_video_safely cancels mid-stream and cleans temp file
+        cancel_ev = threading.Event()
+        fake_resp = MagicMock()
+        fake_resp.status_code = 200
+        fake_resp.headers = {"Content-Type": "video/mp4", "Content-Length": "2048"}
+
+        def _chunks(chunk_size: int = 65536):
+            yield b"first-chunk"
+            cancel_ev.set()
+            yield b"second-chunk"
+
+        fake_resp.iter_content.side_effect = _chunks
+        ctx_mgr = MagicMock()
+        ctx_mgr.__enter__.return_value = fake_resp
+        ctx_mgr.__exit__.return_value = False
+        cancel_dst = self.tmp_dir / "cancel_dl.mp4"
+        with (
+            patch("app.video_backends._resolve_safe_public_ips", return_value=["93.184.216.34"]),
+            patch("app.video_backends._safe_http_stream", return_value=ctx_mgr),
+        ):
+            with self.assertRaises(InterruptedError):
+                download_video_safely("https://example.com/v.mp4", cancel_dst, cancel_event=cancel_ev)
+        self.assertFalse(cancel_dst.exists())
+        self.assertEqual(list(self.tmp_dir.glob(".cancel_dl.mp4.*")), [])
 
 
 if __name__ == "__main__":

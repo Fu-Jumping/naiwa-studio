@@ -4,15 +4,23 @@ from __future__ import annotations
 
 import copy
 import json
+import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
 VALID_ANATOMIES = frozenset({"biped", "quadruped", "armless"})
+VALID_VIDEO_MODES = frozenset({"i2v", "fl2v", "r2v", "t2v"})
+VALID_VIDEO_HAND_USES = frozenset({"none", "one", "two"})
+VALID_VIDEO_PRICE_UNITS = frozenset({"sec", "clip"})
 
 
 def _is_pos_int(val: Any) -> bool:
     return isinstance(val, int) and not isinstance(val, bool) and val > 0
+
+
+def _is_finite_num(val: Any) -> bool:
+    return isinstance(val, (int, float)) and not isinstance(val, bool) and math.isfinite(val)
 
 
 def _require_dict(val: Any, label: str) -> dict[str, Any]:
@@ -262,19 +270,107 @@ def load_presets(repo_root: Path) -> PresetBundle:
     _check_unique_ids(caption_styles, "params.json.caption_styles")
     channel_ids = _check_unique_ids(channels, "params.json.channels")
 
+    usd_to_cny = video_models_raw.get("usd_to_cny")
+    if not _is_finite_num(usd_to_cny) or float(usd_to_cny) <= 0:
+        raise ValueError(f"video_models.json.usd_to_cny 必须是正数：{usd_to_cny!r}")
+
     video_providers = _require_list(video_models_raw.get("providers"), "video_models.json.providers")
     video_provider_ids = _check_unique_ids(video_providers, "video_models.json.providers")
     video_provider_models: dict[str, set[str]] = {}
+    video_model_specs: dict[tuple[str, str], dict[str, Any]] = {}
     for vp in video_providers:
         pid = str(vp["id"])
         vp_models = _require_list(vp.get("models"), f"video_models.json.providers[{pid}].models")
         vp_model_ids = _check_unique_ids(vp_models, f"video_models.json.providers[{pid}].models")
         video_provider_models[pid] = vp_model_ids
+        for vm in vp_models:
+            mid = str(vm["id"])
+            ctx = f"video_models.json.providers[{pid}].models[{mid}]"
+            vm_modes = _require_list(vm.get("modes"), f"{ctx}.modes")
+            for mode_item in vm_modes:
+                if not isinstance(mode_item, str) or mode_item not in VALID_VIDEO_MODES:
+                    raise ValueError(f"{ctx}.modes 包含无效模式：{mode_item!r}")
+            min_d = vm.get("min_duration")
+            def_d = vm.get("default_duration")
+            max_d = vm.get("max_duration")
+            if not (_is_pos_int(min_d) and _is_pos_int(def_d) and _is_pos_int(max_d)):
+                raise ValueError(f"{ctx} 时长字段必须为正整数")
+            if not (1 <= min_d <= def_d <= max_d <= 60):
+                raise ValueError(f"{ctx} 时长范围无效：min={min_d}, default={def_d}, max={max_d}")
+            allowed_durs = vm.get("allowed_durations")
+            allowed_set: set[int] | None = None
+            if allowed_durs is not None:
+                al = _require_list(allowed_durs, f"{ctx}.allowed_durations")
+                allowed_set = set()
+                for d_item in al:
+                    if not _is_pos_int(d_item) or not (min_d <= d_item <= max_d):
+                        raise ValueError(f"{ctx}.allowed_durations 包含越界或非法值：{d_item!r}")
+                    allowed_set.add(d_item)
+                if def_d not in allowed_set:
+                    raise ValueError(f"{ctx}.default_duration ({def_d}) 不在 allowed_durations 内")
+            quick_durs = vm.get("quick_durations")
+            if quick_durs is not None:
+                ql = _require_list(quick_durs, f"{ctx}.quick_durations", allow_empty=True)
+                for q_item in ql:
+                    if not _is_pos_int(q_item) or not (min_d <= q_item <= max_d):
+                        raise ValueError(f"{ctx}.quick_durations 包含越界或非法值：{q_item!r}")
+                    if allowed_set is not None and q_item not in allowed_set:
+                        raise ValueError(f"{ctx}.quick_durations ({q_item}) 不在 allowed_durations 内")
+            vm_res = _require_list(vm.get("resolutions"), f"{ctx}.resolutions")
+            res_low_set: set[str] = set()
+            for r_item in vm_res:
+                if not isinstance(r_item, str) or not r_item.strip():
+                    raise ValueError(f"{ctx}.resolutions 包含空或非字符串项：{r_item!r}")
+                res_low_set.add(r_item.strip().lower())
+            def_res = vm.get("default_resolution")
+            if not isinstance(def_res, str) or def_res not in vm_res:
+                raise ValueError(f"{ctx}.default_resolution 无效：{def_res!r}")
+            max_dur_by_res = vm.get("max_duration_by_resolution")
+            if max_dur_by_res is not None:
+                mdr = _require_dict(max_dur_by_res, f"{ctx}.max_duration_by_resolution")
+                for rk, rv in mdr.items():
+                    if not isinstance(rk, str) or rk.strip().lower() not in res_low_set:
+                        raise ValueError(f"{ctx}.max_duration_by_resolution 包含未知分辨率：{rk!r}")
+                    if not _is_pos_int(rv) or not (min_d <= rv <= max_d):
+                        raise ValueError(f"{ctx}.max_duration_by_resolution[{rk}] 无效：{rv!r}")
+            pricing = _require_dict(vm.get("pricing"), f"{ctx}.pricing")
+            currency = pricing.get("currency")
+            if not isinstance(currency, str) or not currency.strip():
+                raise ValueError(f"{ctx}.pricing.currency 无效：{currency!r}")
+            unit = pricing.get("unit")
+            if unit not in VALID_VIDEO_PRICE_UNITS:
+                raise ValueError(f"{ctx}.pricing.unit 无效：{unit!r}")
+            rates = _require_dict(pricing.get("rates"), f"{ctx}.pricing.rates")
+            if not rates:
+                raise ValueError(f"{ctx}.pricing.rates 不能为空")
+            for rk, rv in rates.items():
+                if not isinstance(rk, str) or not rk.strip():
+                    raise ValueError(f"{ctx}.pricing.rates 存在空键")
+                if not _is_finite_num(rv) or float(rv) < 0:
+                    raise ValueError(f"{ctx}.pricing.rates[{rk}] 必须为非负数字：{rv!r}")
+            video_model_specs[(pid, mid)] = vm
         def_model = str(vp.get("default_model") or "").strip()
         if not def_model or def_model not in vp_model_ids:
             raise ValueError(f"视频平台 {pid} 的 default_model 无效：{def_model}")
     video_motions = _require_list(video_models_raw.get("motion_presets"), "video_models.json.motion_presets")
     video_motion_ids = _check_unique_ids(video_motions, "video_models.json.motion_presets")
+    for mp in video_motions:
+        mp_id = str(mp["id"])
+        mp_icon = mp.get("icon")
+        if not isinstance(mp_icon, str) or not mp_icon.strip():
+            raise ValueError(f"video_models.json.motion_presets[{mp_id}].icon 不能为空")
+        hand_use = mp.get("hand_use")
+        if hand_use not in VALID_VIDEO_HAND_USES:
+            raise ValueError(f"video_models.json.motion_presets[{mp_id}].hand_use 无效：{hand_use!r}")
+        if mp_id != "custom":
+            mp_text = mp.get("text")
+            if not isinstance(mp_text, str) or not mp_text.strip():
+                raise ValueError(f"video_models.json.motion_presets[{mp_id}].text 不能为空")
+        if hand_use != "none":
+            for alt_key in ("armless_text", "quadruped_text"):
+                alt_val = mp.get(alt_key)
+                if not isinstance(alt_val, str) or not alt_val.strip():
+                    raise ValueError(f"video_models.json.motion_presets[{mp_id}].{alt_key} 不能为空")
     video_defaults = _require_dict(video_models_raw.get("defaults"), "video_models.json.defaults")
     def_vprovider = str(video_defaults.get("provider") or "").strip()
     def_vmodel = str(video_defaults.get("model") or "").strip()
@@ -285,6 +381,23 @@ def load_presets(repo_root: Path) -> PresetBundle:
         raise ValueError(f"video_models.json 默认模型无效：{def_vmodel}")
     if def_vmotion not in video_motion_ids:
         raise ValueError(f"video_models.json 默认动作预设无效：{def_vmotion}")
+    def_vspec = video_model_specs[(def_vprovider, def_vmodel)]
+    if "mode" in video_defaults and video_defaults["mode"] not in VALID_VIDEO_MODES:
+        raise ValueError(f"video_models.json.defaults.mode 无效：{video_defaults['mode']!r}")
+    if "duration_sec" in video_defaults:
+        dv_dur = video_defaults["duration_sec"]
+        if not _is_pos_int(dv_dur) or not (int(def_vspec["min_duration"]) <= dv_dur <= int(def_vspec["max_duration"])):
+            raise ValueError(f"video_models.json.defaults.duration_sec 越界或无效：{dv_dur!r}")
+        def_allowed = def_vspec.get("allowed_durations")
+        if def_allowed is not None and dv_dur not in def_allowed:
+            raise ValueError(f"video_models.json.defaults.duration_sec ({dv_dur}) 不在默认模型 allowed_durations 内")
+    if "resolution" in video_defaults:
+        dv_res = video_defaults["resolution"]
+        if not isinstance(dv_res, str) or dv_res not in def_vspec["resolutions"]:
+            raise ValueError(f"video_models.json.defaults.resolution 无效：{dv_res!r}")
+    for gif_key in ("gif_auto_max_sec", "gif_fps", "gif_width"):
+        if gif_key in video_defaults and not _is_pos_int(video_defaults[gif_key]):
+            raise ValueError(f"video_models.json.defaults.{gif_key} 必须是正整数：{video_defaults[gif_key]!r}")
 
     # Startup invariant verification (L21 cross-reference validation)
     valid_style_cats = style_cat_ids - {"all"}

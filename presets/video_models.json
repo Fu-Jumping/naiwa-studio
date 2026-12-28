@@ -23,7 +23,7 @@
       "default_model": "wan2.6-i2v-flash",
       "supports_custom_model": true,
       "supports_server_cancel": false,
-      "auth_hint": "填入百炼 API Key；使用 happywan 或 wan3.0-video 时，须将接口地址改为控制台中的工作空间专属域名。",
+      "auth_hint": "填入百炼 API Key；使用 happywan、happywan-prime 或 wan3.0-video 时，须将接口地址改为控制台中的工作空间专属域名。",
       "regions": [
         {
           "id": "cn",
@@ -37,7 +37,7 @@
         },
         {
           "id": "workspace",
-          "label": "工作空间专属域名（HappyWan / Wan 3.0 必填）",
+          "label": "工作空间专属域名（HappyWan / HappyWan Prime / Wan 3.0 必填）",
           "api_base": "",
           "placeholder": "https://{WorkspaceId}.{region}.maas.aliyuncs.com/api/v1"
         }
@@ -654,6 +654,9 @@
           "quick_durations": [6, 10],
           "resolutions": ["768P", "1080P"],
           "default_resolution": "768P",
+          "max_duration_by_resolution": {
+            "1080P": 6
+          },
           "supports_audio_toggle": false,
           "supports_negative_prompt": false,
           "supports_server_cancel": false,
@@ -680,6 +683,9 @@
           "quick_durations": [6, 10],
           "resolutions": ["768P", "1080P"],
           "default_resolution": "768P",
+          "max_duration_by_resolution": {
+            "1080P": 6
+          },
           "supports_audio_toggle": false,
           "supports_negative_prompt": false,
           "supports_server_cancel": false,
@@ -706,6 +712,9 @@
           "quick_durations": [6, 10],
           "resolutions": ["512P", "768P", "1080P"],
           "default_resolution": "512P",
+          "max_duration_by_resolution": {
+            "1080P": 6
+          },
           "supports_audio_toggle": false,
           "supports_negative_prompt": false,
           "supports_server_cancel": false,
@@ -911,7 +920,7 @@
               "1080p": 0.44,
               "4K": 0.88
             },
-            "note": "约合 5 秒 720p $1.09 参考"
+            "note": "约合 5 秒 720p $1.10 参考"
           }
         },
         {

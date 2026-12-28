@@ -12,7 +12,8 @@
 
     const plannedTotal = isRunningThisRun ? job.totalCount : run.items.length;
     const isMultiStage = plannedTotal > 1 || run.items.length > 1;
-    const startedAt = (job && job === state.activeVideoJob) ? state.videoJobStartedAt : state.jobStartedAt;
+    const isVid = Boolean(job && (job.jobType === "video" || state.activeVideoJobs?.has(job.id) || job === state.activeVideoJob));
+    const startedAt = isVid ? (videoJobStartedAts.get(job.id) || state.videoJobStartedAt) : state.jobStartedAt;
     if (isMultiStage) {
       const banner = $("#multi-streaming-banner");
       banner.hidden = false;
@@ -37,10 +38,12 @@
     if (!characters.length || !styleWorlds.length) return;
     const chars = getSelectedChars();
     const run = getActiveRun();
-    const activeImgJob = state.activeJob && state.activeJob.status !== "completed" && state.activeJob.status !== "failed" && state.activeJob.status !== "cancelled" ? state.activeJob : null;
-    const activeVidJob = state.activeVideoJob && state.activeVideoJob.status !== "completed" && state.activeVideoJob.status !== "failed" && state.activeVideoJob.status !== "cancelled" ? state.activeVideoJob : null;
-    const activeJob = (activeVidJob && activeVidJob.runId === run.id) ? activeVidJob : activeImgJob;
-    const activeStartedAt = (activeJob && activeJob === activeVidJob) ? state.videoJobStartedAt : state.jobStartedAt;
+    const activeImgJob = isJobRunningStatus(state.activeJob) ? state.activeJob : null;
+    const activeVidJob = getActiveVideoJobForRun(run.id);
+    const activeJob = activeVidJob || activeImgJob;
+    const activeStartedAt = (activeJob && activeJob === activeVidJob)
+      ? (videoJobStartedAts.get(activeVidJob.id) || state.videoJobStartedAt)
+      : state.jobStartedAt;
     const isJobActive = Boolean(activeJob);
     const isRunningThisRun = isJobActive && !activeJob.rerollWorkId && activeJob.runId === run.id;
     const isRerollingInRun = isJobActive && !!activeJob.rerollWorkId && (run.items || []).some((it) => it.id === activeJob.rerollWorkId);
@@ -85,7 +88,7 @@
         artworkFrame.classList.remove("is-empty-stage");
         if (isVid) {
           const vidUrl = dlInfo.href;
-          const posterUrl = safeAssetUrl(item.captionedImage || item.poster || item.image);
+          const rawPoster = String(item.captionedImage || item.poster || item.image || "").trim();
           stageImg.hidden = true;
           stageImg.removeAttribute("src");
           $("#caption-overlay").hidden = true;
@@ -94,7 +97,8 @@
               stageVideo.src = vidUrl;
               stageVideo.dataset.currentSrc = vidUrl;
             }
-            stageVideo.poster = posterUrl;
+            if (rawPoster) stageVideo.poster = safeAssetUrl(rawPoster);
+            else stageVideo.removeAttribute("poster");
             stageVideo.hidden = false;
           }
           if (vidGenBtn) vidGenBtn.hidden = true;

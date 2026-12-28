@@ -19,6 +19,7 @@ import re
 import threading
 import time
 import urllib.parse
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,7 @@ from app.backends import (
     _safe_http_stream,
 )
 from app.logging_setup import redact_text, register_secret
+from app.runtime_paths import get_resource_root
 
 _log = logging.getLogger("naiwa.video_backends")
 
@@ -48,12 +50,76 @@ _RES_TO_OPENAI_SIZE = {
     "480P": "854x480",
     "720P": "1280x720",
     "1080P": "1920x1080",
+    "2K": "1920x1080",
+}
+_DASHSCOPE_SIZE_MAP: dict[tuple[str, str], str] = {
+    ("480P", "16:9"): "832*480",
+    ("480P", "9:16"): "480*832",
+    ("480P", "1:1"): "624*624",
+    ("480P", "4:3"): "720*544",
+    ("480P", "3:4"): "544*720",
+    ("720P", "16:9"): "1280*720",
+    ("720P", "9:16"): "720*1280",
+    ("720P", "1:1"): "960*960",
+    ("720P", "4:3"): "1088*832",
+    ("720P", "3:4"): "832*1088",
+    ("1080P", "16:9"): "1920*1080",
+    ("1080P", "9:16"): "1080*1920",
+    ("1080P", "1:1"): "1440*1440",
+    ("1080P", "4:3"): "1632*1248",
+    ("1080P", "3:4"): "1248*1632",
 }
 _SIZE_RE = re.compile(r"^(\d{2,4})x(\d{2,4})$", re.IGNORECASE)
+_MINIMAX_BASE_SUFFIX_RE = re.compile(r"/v[12]$", re.IGNORECASE)
 _RETRYABLE_NETWORK_EXCEPTIONS = (
     requests.exceptions.Timeout,
     requests.exceptions.ConnectionError,
 )
+_RETRYABLE_HTTP_STATUSES = frozenset({502, 503, 504})
+_RETRY_BACKOFF_SCHEDULE = (0.5, 1.0, 2.0, 4.0, 5.0)
+_DASHSCOPE_PROBE_OK_CODES = frozenset({
+    "tasknotfound",
+    "invalidtaskid",
+    "invalidparameter.taskid",
+    "resourcenotfound",
+    "invalidparameter",
+})
+_DASHSCOPE_AUTH_CODES = frozenset({
+    "invalidapikey",
+    "accessdenied",
+    "unauthorized",
+    "forbidden",
+    "authenticationerror",
+})
+_MINIMAX_PROBE_NOT_FOUND_CODES = frozenset({2013, 1026})
+
+
+def _get_max_duration_for_resolution(spec: dict[str, Any] | None, resolution: str) -> int | None:
+    if not spec:
+        return None
+    mapping = spec.get("max_duration_by_resolution")
+    if not isinstance(mapping, dict) or not mapping:
+        return None
+    target = (resolution or "").strip().lower()
+    for key, val in mapping.items():
+        if str(key).strip().lower() == target:
+            try:
+                return int(val)
+            except (TypeError, ValueError):
+                return None
+    return None
+
+
+def _resolution_ratio_to_dashscope_size(resolution: str, ratio: str) -> str:
+    res_key = (resolution or "720P").strip().upper()
+    ratio_key = (ratio or "").strip()
+    if (res_key, ratio_key) in _DASHSCOPE_SIZE_MAP:
+        return _DASHSCOPE_SIZE_MAP[(res_key, ratio_key)]
+    if res_key == "480P":
+        return "832*480"
+    if res_key == "1080P":
+        return "1920*1080"
+    return "1280*720"
 
 
 @dataclass
@@ -96,7 +162,7 @@ class VideoGenResult:
 
 
 def _default_repo_root() -> Path:
-    return Path(__file__).resolve().parent.parent
+    return get_resource_root(Path(__file__).resolve().parent.parent)
 
 
 def load_video_models_catalog(repo_root: Path | None = None) -> dict[str, Any]:
@@ -136,10 +202,22 @@ def estimate_video_cost(
     resolution: str,
     generate_audio: bool = False,
 ) -> dict[str, Any]:
-    dur = max(1, int(duration_sec or 1))
+    raw_dur = int(duration_sec or 0)
     res_key = (resolution or "").strip()
     usd_to_cny = float(catalog.get("usd_to_cny") or DEFAULT_USD_TO_CNY) if catalog else DEFAULT_USD_TO_CNY
     spec = find_video_model_spec(catalog, provider_id, model_id)
+    pricing = (spec or {}).get("pricing") or {}
+    currency = str(pricing.get("currency") or "CNY").upper()
+    if raw_dur <= 0:
+        return {
+            "known": False,
+            "currency": currency,
+            "estimated_amount": None,
+            "estimated_cny": None,
+            "high_cost_warning": False,
+            "note": "视频时长需大于或等于 1 秒",
+        }
+    dur = raw_dur
     if not spec:
         return {
             "known": False,
@@ -150,11 +228,21 @@ def estimate_video_cost(
             "note": "自定义模型暂无法估算单价，请以平台控制台为准",
         }
 
-    pricing = spec.get("pricing") or {}
-    currency = str(pricing.get("currency") or "CNY").upper()
     unit = str(pricing.get("unit") or "sec").lower()
     rates: dict[str, Any] = pricing.get("rates") or {}
     note = str(pricing.get("note") or "")
+
+    max_dur_for_res = _get_max_duration_for_resolution(spec, res_key)
+    if max_dur_for_res is not None and dur > max_dur_for_res:
+        return {
+            "known": False,
+            "currency": currency,
+            "estimated_amount": None,
+            "estimated_cny": None,
+            "high_cost_warning": False,
+            "unsupported_combo": True,
+            "note": f"{res_key} 分辨率下最长仅支持 {max_dur_for_res} 秒",
+        }
 
     amount: float | None = None
     if unit == "clip":
@@ -322,7 +410,7 @@ def download_video_safely(
         raise RuntimeError("云端未返回可下载的视频地址。")
     dst = Path(dst_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = dst.with_name(f".{dst.name}.{os.getpid()}.tmp")
+    tmp_path = dst.with_name(f".{dst.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
     origin_0 = _origin_key(cur_url)
     cur_headers = dict(headers) if headers else {}
     cur_allow_loopback = bool(allow_loopback)
@@ -348,14 +436,17 @@ def download_video_safely(
                 req_headers = {k: v for k, v in req_headers.items() if k.lower() != "authorization"}
 
             with _safe_http_stream("GET", cur_url, pinned_ip=safe_ips[0], headers=req_headers, timeout=(20, 120)) as resp:
-                if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
-                    cur_url = urllib.parse.urljoin(cur_url, resp.headers["Location"])
+                if 300 <= resp.status_code < 400:
+                    loc = resp.headers.get("Location")
+                    if not loc:
+                        raise RuntimeError(f"云端视频下载地址返回重定向（HTTP {resp.status_code}）但缺少目标地址。")
+                    cur_url = urllib.parse.urljoin(cur_url, loc)
                     continue
                 if resp.status_code >= 400:
                     raise RuntimeError(f"下载云端视频失败（HTTP {resp.status_code}）。")
-                ctype = (resp.headers.get("Content-Type") or "").lower()
-                if "text/html" in ctype:
-                    raise RuntimeError("云端视频地址返回了网页而非视频文件，已拒绝保存。")
+                ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if "text/html" in ctype or "application/json" in ctype or ctype.startswith("text/"):
+                    raise RuntimeError("云端视频地址返回了网页或文本内容而非视频文件，已拒绝保存。")
                 expected_len_raw = resp.headers.get("Content-Length") or ""
                 expected_len = int(expected_len_raw) if expected_len_raw.isdigit() else 0
                 if expected_len > max_bytes:
@@ -427,6 +518,8 @@ def _parse_openai_size(resolution: str) -> tuple[str, tuple[int, int]]:
     match = _SIZE_RE.match(clean)
     if match:
         w, h = int(match.group(1)), int(match.group(2))
+        if not (256 <= w <= 4096 and 256 <= h <= 4096):
+            raise ValueError(f"OpenAI 视频尺寸超出允许范围（256–4096）：{clean}")
         return (f"{w}x{h}", (w, h))
     mapped = _RES_TO_OPENAI_SIZE.get(clean.upper(), "1280x720")
     mw, mh = mapped.split("x", 1)
@@ -494,9 +587,21 @@ class BaseCloudVideoAdapter:
     def _validate_base_and_key(self) -> None:
         if not self.api_base or not self.api_key:
             raise RuntimeError("尚未填写视频接口地址或访问密钥，请先在「设置 → 视频接口」中配置。")
-        parsed = urllib.parse.urlparse(self.api_base)
+        if "\x00" in self.api_base:
+            raise RuntimeError("视频接口地址包含非法字符。")
+        try:
+            parsed = urllib.parse.urlparse(self.api_base)
+            _ = parsed.port
+        except ValueError as exc:
+            raise RuntimeError("视频接口地址格式或端口无效。") from exc
         if parsed.scheme not in ("http", "https") or not parsed.hostname:
             raise RuntimeError("视频接口地址格式无效，请以 http:// 或 https:// 开头。")
+        if parsed.username is not None or parsed.password is not None:
+            raise RuntimeError("视频接口地址不允许包含内嵌账号密码。")
+        if parsed.query or parsed.fragment:
+            raise RuntimeError("视频接口地址请勿包含查询参数或锚点。")
+        if parsed.scheme == "http" and not _is_loopback_host(self.api_base):
+            raise RuntimeError("远程视频接口地址必须使用 https://（仅本机回环地址允许 http://）。")
 
     def _auth_headers(self) -> dict[str, str]:
         return {"Authorization": f"Bearer {self.api_key}"}
@@ -540,6 +645,55 @@ class BaseCloudVideoAdapter:
             raise RuntimeError(normalize_video_error(err_msg, self.provider_id, resp.status_code, self.api_key))
         return resp.status_code, payload
 
+    def _request_json_with_retry(
+        self,
+        method: str,
+        url: str,
+        *,
+        headers: dict[str, str] | None = None,
+        timeout: float = 60.0,
+        allow_error_status: bool = False,
+        max_retries: int = 5,
+        cancel_event: threading.Event | None = None,
+        deadline: float | None = None,
+        **kwargs: Any,
+    ) -> tuple[int, dict[str, Any]]:
+        for attempt in range(max(0, int(max_retries)) + 1):
+            if cancel_event and cancel_event.is_set():
+                raise InterruptedError("已取消云端视频任务")
+            try:
+                resp = self._request_raw(method, url, headers=headers, timeout=timeout, **kwargs)
+            except _RETRYABLE_NETWORK_EXCEPTIONS as exc:
+                if attempt >= max_retries:
+                    raise RuntimeError(normalize_video_error(exc, self.provider_id, api_key=self.api_key)) from exc
+                delay = _RETRY_BACKOFF_SCHEDULE[min(attempt, len(_RETRY_BACKOFF_SCHEDULE) - 1)]
+                if deadline is not None:
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        raise RuntimeError(normalize_video_error(exc, self.provider_id, api_key=self.api_key)) from exc
+                    delay = min(delay, remaining)
+                self._sleep_interruptible(delay, cancel_event)
+                continue
+            except requests.RequestException as exc:
+                raise RuntimeError(normalize_video_error(exc, self.provider_id, api_key=self.api_key)) from exc
+
+            payload = _parse_json_safe(resp)
+            if not allow_error_status and resp.status_code in _RETRYABLE_HTTP_STATUSES and attempt < max_retries:
+                delay = _RETRY_BACKOFF_SCHEDULE[min(attempt, len(_RETRY_BACKOFF_SCHEDULE) - 1)]
+                if deadline is not None:
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        err_msg = _extract_error_message(payload, resp.status_code)
+                        raise RuntimeError(normalize_video_error(err_msg, self.provider_id, resp.status_code, self.api_key))
+                    delay = min(delay, remaining)
+                self._sleep_interruptible(delay, cancel_event)
+                continue
+            if not allow_error_status and resp.status_code >= 400:
+                err_msg = _extract_error_message(payload, resp.status_code)
+                raise RuntimeError(normalize_video_error(err_msg, self.provider_id, resp.status_code, self.api_key))
+            return resp.status_code, payload
+        raise RuntimeError(normalize_video_error("请求重试耗尽", self.provider_id, api_key=self.api_key))
+
     def validate_request(self, req: VideoGenRequest, model: str) -> None:
         self._validate_base_and_key()
         if not (req.prompt or "").strip():
@@ -557,14 +711,36 @@ class BaseCloudVideoAdapter:
             raise ValueError("多图参考模式至少需要提供 1 张参考图片。")
         if not model:
             raise ValueError("未指定视频模型名称。")
+        spec = find_video_model_spec(self.catalog, self.provider_id, model)
+        if spec:
+            allowed_modes = [str(m).strip().lower() for m in (spec.get("modes") or ()) if str(m).strip()]
+            if allowed_modes and mode not in allowed_modes:
+                raise ValueError(f"模型 {model} 不支持「{mode}」模式，仅支持：{', '.join(allowed_modes)}")
+            max_dur_res = _get_max_duration_for_resolution(spec, req.resolution)
+            if max_dur_res is not None and int(req.duration_sec) > max_dur_res:
+                raise ValueError(f"模型 {model} 在 {req.resolution} 分辨率下最长仅支持 {max_dur_res} 秒。")
 
     def submit_task(self, req: VideoGenRequest, model: str) -> str:
         raise NotImplementedError
 
-    def poll_task(self, task_id: str, model: str) -> VideoPollResult:
+    def poll_task(
+        self,
+        task_id: str,
+        model: str,
+        *,
+        cancel_event: threading.Event | None = None,
+        deadline: float | None = None,
+    ) -> VideoPollResult:
         raise NotImplementedError
 
-    def resolve_download_url(self, poll_res: VideoPollResult, model: str) -> str:
+    def resolve_download_url(
+        self,
+        poll_res: VideoPollResult,
+        model: str,
+        *,
+        cancel_event: threading.Event | None = None,
+        deadline: float | None = None,
+    ) -> str:
         return poll_res.video_url
 
     def get_download_headers(self, video_url: str) -> dict[str, str]:
@@ -608,6 +784,7 @@ class BaseCloudVideoAdapter:
         interval = max(0.01, float(self.poll_interval_min))
         max_interval = max(interval, float(self.poll_interval_max))
         poll_count = 0
+        consecutive_poll_errors = 0
         final_poll: VideoPollResult | None = None
 
         while True:
@@ -624,7 +801,27 @@ class BaseCloudVideoAdapter:
                     pass
                 raise RuntimeError(f"云端视频生成超时（超过 {int(timeout_sec // 60)} 分钟），请稍后重试或缩短时长。")
 
-            poll_res = self.poll_task(task_id, model)
+            try:
+                poll_res = self.poll_task(task_id, model, cancel_event=cancel_event, deadline=deadline)
+            except _RETRYABLE_NETWORK_EXCEPTIONS as exc:
+                consecutive_poll_errors += 1
+                if consecutive_poll_errors > 5:
+                    try:
+                        self.cancel_task(task_id, model)
+                    except Exception:
+                        pass
+                    raise RuntimeError(normalize_video_error(exc, self.provider_id, api_key=self.api_key)) from exc
+                delay = _RETRY_BACKOFF_SCHEDULE[min(consecutive_poll_errors - 1, len(_RETRY_BACKOFF_SCHEDULE) - 1)]
+                try:
+                    self._sleep_interruptible(min(delay, max(0.0, deadline - time.time())), cancel_event)
+                except InterruptedError:
+                    try:
+                        self.cancel_task(task_id, model)
+                    except Exception:
+                        pass
+                    raise
+                continue
+            consecutive_poll_errors = 0
             poll_count += 1
             if poll_res.status == "succeeded":
                 final_poll = poll_res
@@ -656,7 +853,7 @@ class BaseCloudVideoAdapter:
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("已取消云端视频任务")
         assert final_poll is not None
-        video_url = self.resolve_download_url(final_poll, model)
+        video_url = self.resolve_download_url(final_poll, model, cancel_event=cancel_event, deadline=deadline)
         if not video_url:
             raise RuntimeError("云端任务显示完成，但未返回视频下载地址。")
 
@@ -709,9 +906,18 @@ class DashScopeWanAdapter(BaseCloudVideoAdapter):
                 "https://{WorkspaceId}.{region}.maas.aliyuncs.com/api/v1"
             )
 
+    @staticmethod
+    def _uses_unified_media_schema(model: str) -> bool:
+        low = (model or "").strip().lower()
+        return low.startswith(("wan2.7-", "wan3.0-", "happywan"))
+
     def submit_task(self, req: VideoGenRequest, model: str) -> str:
         mode = req.mode.lower()
-        is_dedicated_kf2v = "kf2v" in model.lower()
+        low_model = model.lower()
+        is_dedicated_kf2v = "kf2v" in low_model
+        is_unified = self._uses_unified_media_schema(model)
+        is_wan26_r2v = low_model.startswith("wan2.6-r2v")
+        res_upper = str(req.resolution or "720P").upper()
         endpoint = (
             "/services/aigc/image2video/video-synthesis"
             if is_dedicated_kf2v
@@ -722,7 +928,6 @@ class DashScopeWanAdapter(BaseCloudVideoAdapter):
             input_payload["negative_prompt"] = req.negative_prompt.strip()
 
         params: dict[str, Any] = {
-            "resolution": str(req.resolution or "720P").upper(),
             "duration": int(req.duration_sec),
             "prompt_extend": False,
         }
@@ -731,21 +936,44 @@ class DashScopeWanAdapter(BaseCloudVideoAdapter):
             params["audio"] = bool(req.generate_audio)
 
         if is_dedicated_kf2v:
+            params["resolution"] = res_upper
             if req.first_frame:
                 input_payload["first_frame_url"] = prepare_video_init_image_b64(req.first_frame)
             if req.last_frame:
                 input_payload["last_frame_url"] = prepare_video_init_image_b64(req.last_frame)
-        elif mode == "fl2v":
-            if req.first_frame:
-                input_payload["img_url"] = prepare_video_init_image_b64(req.first_frame)
-            if req.last_frame:
-                input_payload["last_frame_url"] = prepare_video_init_image_b64(req.last_frame)
-            params["task_type"] = "kf2v"
-        elif mode == "i2v":
-            if req.first_frame:
-                input_payload["img_url"] = prepare_video_init_image_b64(req.first_frame)
-        elif mode == "r2v":
+        elif is_unified:
+            params["resolution"] = res_upper
+            req_ratio = (req.ratio or "").strip()
+            if req_ratio:
+                params["ratio"] = req_ratio
+            media_items: list[dict[str, str]] = []
+            if mode in ("i2v", "fl2v") and req.first_frame:
+                media_items.append({"type": "first_frame", "url": prepare_video_init_image_b64(req.first_frame)})
+            if mode == "fl2v" and req.last_frame:
+                media_items.append({"type": "last_frame", "url": prepare_video_init_image_b64(req.last_frame)})
+            if mode == "r2v":
+                for img_p in req.ref_images:
+                    media_items.append({"type": "reference_image", "url": prepare_video_init_image_b64(img_p)})
+            if media_items:
+                input_payload["media"] = media_items
+        elif is_wan26_r2v:
+            params["size"] = _resolution_ratio_to_dashscope_size(req.resolution, req.ratio)
             input_payload["reference_urls"] = [prepare_video_init_image_b64(p) for p in req.ref_images]
+        elif mode == "t2v":
+            params["size"] = _resolution_ratio_to_dashscope_size(req.resolution, req.ratio)
+        else:
+            params["resolution"] = res_upper
+            if mode == "fl2v":
+                if req.first_frame:
+                    input_payload["img_url"] = prepare_video_init_image_b64(req.first_frame)
+                if req.last_frame:
+                    input_payload["last_frame_url"] = prepare_video_init_image_b64(req.last_frame)
+                params["task_type"] = "kf2v"
+            elif mode == "i2v":
+                if req.first_frame:
+                    input_payload["img_url"] = prepare_video_init_image_b64(req.first_frame)
+            elif mode == "r2v":
+                input_payload["reference_urls"] = [prepare_video_init_image_b64(p) for p in req.ref_images]
 
         headers = {**self._auth_headers(), "X-DashScope-Async": "enable", "Content-Type": "application/json"}
         body = {"model": model, "input": input_payload, "parameters": params}
@@ -753,24 +981,39 @@ class DashScopeWanAdapter(BaseCloudVideoAdapter):
         output = payload.get("output") if isinstance(payload.get("output"), dict) else {}
         return str(output.get("task_id") or payload.get("task_id") or "").strip()
 
-    def poll_task(self, task_id: str, model: str) -> VideoPollResult:
-        _, payload = self._request_json(
+    def poll_task(
+        self,
+        task_id: str,
+        model: str,
+        *,
+        cancel_event: threading.Event | None = None,
+        deadline: float | None = None,
+    ) -> VideoPollResult:
+        _, payload = self._request_json_with_retry(
             "GET",
             f"{self.api_base}/tasks/{urllib.parse.quote(task_id, safe='')}",
             headers=self._auth_headers(),
             timeout=30.0,
+            cancel_event=cancel_event,
+            deadline=deadline,
         )
         output = payload.get("output") if isinstance(payload.get("output"), dict) else {}
-        raw_status = str(output.get("task_status") or payload.get("task_status") or "").upper()
+        raw_status = str(output.get("task_status") or payload.get("task_status") or "").strip().upper()
+        if not raw_status:
+            return VideoPollResult(
+                status="failed",
+                error_message=str(output.get("message") or payload.get("message") or "百炼未返回任务状态"),
+                raw=payload,
+            )
         if raw_status == "SUCCEEDED":
             return VideoPollResult(status="succeeded", video_url=str(output.get("video_url") or ""), raw=payload)
-        if raw_status in ("FAILED", "UNKNOWN"):
+        if raw_status in ("FAILED", "UNKNOWN", "EXPIRED"):
             return VideoPollResult(
                 status="failed",
                 error_message=str(output.get("message") or payload.get("message") or raw_status),
                 raw=payload,
             )
-        if raw_status == "CANCELED":
+        if raw_status in ("CANCELED", "CANCELLED"):
             return VideoPollResult(status="cancelled", raw=payload)
         if raw_status == "PENDING":
             return VideoPollResult(status="queued", raw=payload)
@@ -780,6 +1023,17 @@ class DashScopeWanAdapter(BaseCloudVideoAdapter):
         model = self._effective_model()
         try:
             self._validate_base_and_key()
+            host = (urllib.parse.urlparse(self.api_base).hostname or "").lower()
+            if self._requires_workspace_domain(model) and host in _DASHSCOPE_PUBLIC_HOSTS:
+                return {
+                    "ok": False,
+                    "provider": self.provider_id,
+                    "model": model,
+                    "message": (
+                        f"模型 {model} 不支持百炼公共域名 {host}，请先填入工作空间专属域名："
+                        "https://{WorkspaceId}.{region}.maas.aliyuncs.com/api/v1"
+                    ),
+                }
             code, payload = self._request_json(
                 "GET",
                 f"{self.api_base}/tasks/naiwa-connectivity-probe",
@@ -787,10 +1041,36 @@ class DashScopeWanAdapter(BaseCloudVideoAdapter):
                 timeout=15.0,
                 allow_error_status=True,
             )
-            if code in (401, 403):
-                return {"ok": False, "provider": self.provider_id, "model": model, "message": normalize_video_error(_extract_error_message(payload, code), self.provider_id, code, self.api_key)}
-            if code in (200, 400, 404):
+            if "raw_text" in payload:
+                return {
+                    "ok": False,
+                    "provider": self.provider_id,
+                    "model": model,
+                    "message": f"百炼接口地址返回的不是有效 JSON（HTTP {code}），请检查基础地址是否正确。",
+                }
+            err_code = str(payload.get("code") or "").strip().lower()
+            if code in (401, 403) or err_code in _DASHSCOPE_AUTH_CODES:
+                return {
+                    "ok": False,
+                    "provider": self.provider_id,
+                    "model": model,
+                    "message": normalize_video_error(_extract_error_message(payload, code), self.provider_id, code, self.api_key),
+                }
+            if code == 200:
                 return {"ok": True, "provider": self.provider_id, "model": model, "message": "百炼视频接口连通正常。"}
+            if code in (400, 404):
+                is_expected_probe_err = (
+                    err_code in _DASHSCOPE_PROBE_OK_CODES
+                    or (bool(payload.get("request_id")) and err_code not in _DASHSCOPE_AUTH_CODES)
+                )
+                if is_expected_probe_err:
+                    return {"ok": True, "provider": self.provider_id, "model": model, "message": "百炼视频接口连通正常。"}
+                return {
+                    "ok": False,
+                    "provider": self.provider_id,
+                    "model": model,
+                    "message": f"百炼接口未找到对应路径或响应格式异常（HTTP {code}），请检查基础地址是否正确。",
+                }
             return {"ok": False, "provider": self.provider_id, "model": model, "message": f"百炼接口返回异常状态（HTTP {code}）。"}
         except Exception as exc:
             return {"ok": False, "provider": self.provider_id, "model": model, "message": normalize_video_error(exc, self.provider_id, api_key=self.api_key)}
@@ -800,6 +1080,16 @@ class MiniMaxVideoAdapter(BaseCloudVideoAdapter):
     """MiniMax video adapter auto-routing `MiniMax-H3*` (V2) vs Hailuo / 01 (V1)."""
 
     provider_id = "minimax_video"
+
+    def __init__(
+        self,
+        settings: dict[str, Any],
+        *,
+        catalog: dict[str, Any] | None = None,
+        tmp_dir: Path | None = None,
+    ) -> None:
+        super().__init__(settings, catalog=catalog, tmp_dir=tmp_dir)
+        self.api_base = _MINIMAX_BASE_SUFFIX_RE.sub("", self.api_base).rstrip("/")
 
     @staticmethod
     def is_v2_model(model: str) -> bool:
@@ -898,58 +1188,89 @@ class MiniMaxVideoAdapter(BaseCloudVideoAdapter):
             raise RuntimeError(normalize_video_error(base_resp.get("status_msg") or "提交失败", self.provider_id, api_key=self.api_key))
         return str(payload.get("task_id") or "").strip()
 
-    def poll_task(self, task_id: str, model: str) -> VideoPollResult:
+    def poll_task(
+        self,
+        task_id: str,
+        model: str,
+        *,
+        cancel_event: threading.Event | None = None,
+        deadline: float | None = None,
+    ) -> VideoPollResult:
         if self.is_v2_model(model):
-            _, payload = self._request_json(
+            _, payload = self._request_json_with_retry(
                 "GET",
                 f"{self.api_base}/v2/query/video_generation/{urllib.parse.quote(task_id, safe='')}",
                 headers=self._auth_headers(),
                 timeout=30.0,
+                cancel_event=cancel_event,
+                deadline=deadline,
             )
             task = payload.get("task") if isinstance(payload.get("task"), dict) else payload
-            raw_status = str(task.get("status") or "").lower()
+            raw_status = str(task.get("status") or "").strip().lower()
+            if not raw_status:
+                err = task.get("error") if isinstance(task.get("error"), dict) else {}
+                return VideoPollResult(
+                    status="failed",
+                    error_message=str(err.get("message") or task.get("message") or "MiniMax 未返回任务状态"),
+                    raw=payload,
+                )
             if raw_status == "succeeded":
                 content = task.get("content") if isinstance(task.get("content"), dict) else {}
                 return VideoPollResult(status="succeeded", video_url=str(content.get("url") or task.get("video_url") or ""), raw=payload)
-            if raw_status == "failed":
+            if raw_status in ("failed", "expired"):
                 err = task.get("error") if isinstance(task.get("error"), dict) else {}
                 return VideoPollResult(status="failed", error_message=str(err.get("message") or task.get("message") or "生成失败"), raw=payload)
-            if raw_status == "cancelled":
+            if raw_status in ("cancelled", "canceled"):
                 return VideoPollResult(status="cancelled", raw=payload)
             if raw_status == "queued":
                 return VideoPollResult(status="queued", raw=payload)
             return VideoPollResult(status="running", raw=payload)
 
-        _, payload = self._request_json(
+        _, payload = self._request_json_with_retry(
             "GET",
             f"{self.api_base}/v1/query/video_generation",
             params={"task_id": task_id},
             headers=self._auth_headers(),
             timeout=30.0,
+            cancel_event=cancel_event,
+            deadline=deadline,
         )
         base_resp = payload.get("base_resp") if isinstance(payload.get("base_resp"), dict) else {}
         if base_resp and int(base_resp.get("status_code") or 0) != 0:
             return VideoPollResult(status="failed", error_message=str(base_resp.get("status_msg") or "查询失败"), raw=payload)
-        raw_status = str(payload.get("status") or "")
-        if raw_status == "Success":
+        raw_status = str(payload.get("status") or "").strip().lower()
+        if not raw_status:
+            return VideoPollResult(status="failed", error_message="MiniMax 未返回任务状态", raw=payload)
+        if raw_status == "success":
             return VideoPollResult(status="succeeded", file_id=str(payload.get("file_id") or ""), raw=payload)
-        if raw_status == "Fail":
+        if raw_status in ("fail", "failed", "unknown", "expired"):
             return VideoPollResult(status="failed", error_message=str(payload.get("error_message") or "生成失败"), raw=payload)
-        if raw_status in ("Preparing", "Queueing"):
+        if raw_status in ("cancelled", "canceled"):
+            return VideoPollResult(status="cancelled", raw=payload)
+        if raw_status in ("preparing", "queueing", "queued"):
             return VideoPollResult(status="queued", raw=payload)
         return VideoPollResult(status="running", raw=payload)
 
-    def resolve_download_url(self, poll_res: VideoPollResult, model: str) -> str:
+    def resolve_download_url(
+        self,
+        poll_res: VideoPollResult,
+        model: str,
+        *,
+        cancel_event: threading.Event | None = None,
+        deadline: float | None = None,
+    ) -> str:
         if poll_res.video_url:
             return poll_res.video_url
         if not poll_res.file_id:
             return ""
-        _, payload = self._request_json(
+        _, payload = self._request_json_with_retry(
             "GET",
             f"{self.api_base}/v1/files/retrieve",
             params={"file_id": poll_res.file_id},
             headers=self._auth_headers(),
             timeout=30.0,
+            cancel_event=cancel_event,
+            deadline=deadline,
         )
         file_obj = payload.get("file") if isinstance(payload.get("file"), dict) else {}
         return str(file_obj.get("download_url") or payload.get("download_url") or "").strip()
@@ -958,20 +1279,56 @@ class MiniMaxVideoAdapter(BaseCloudVideoAdapter):
         model = self._effective_model()
         try:
             self._validate_base_and_key()
-            code, payload = self._request_json(
-                "GET",
-                f"{self.api_base}/v1/query/video_generation",
-                params={"task_id": "naiwa_probe"},
-                headers=self._auth_headers(),
-                timeout=15.0,
-                allow_error_status=True,
-            )
+            if self.is_v2_model(model):
+                code, payload = self._request_json(
+                    "GET",
+                    f"{self.api_base}/v2/query/video_generation/naiwa_probe",
+                    headers=self._auth_headers(),
+                    timeout=15.0,
+                    allow_error_status=True,
+                )
+            else:
+                code, payload = self._request_json(
+                    "GET",
+                    f"{self.api_base}/v1/query/video_generation",
+                    params={"task_id": "naiwa_probe"},
+                    headers=self._auth_headers(),
+                    timeout=15.0,
+                    allow_error_status=True,
+                )
+            if "raw_text" in payload:
+                return {
+                    "ok": False,
+                    "provider": self.provider_id,
+                    "model": model,
+                    "message": f"MiniMax 接口地址返回的不是有效 JSON（HTTP {code}），请检查基础地址是否正确。",
+                }
             base_resp = payload.get("base_resp") if isinstance(payload.get("base_resp"), dict) else {}
-            bcode = int(base_resp.get("status_code") or 0) if base_resp else 0
-            if code in (401, 403) or bcode == 1004:
-                return {"ok": False, "provider": self.provider_id, "model": model, "message": "MiniMax 密钥无效或没有调用权限。"}
-            if code in (200, 400, 404):
+            bcode = 0
+            if base_resp and base_resp.get("status_code") is not None:
+                try:
+                    bcode = int(base_resp.get("status_code"))
+                except (TypeError, ValueError):
+                    bcode = -1
+            if code in (401, 403) or bcode in (1004, 2049, 1008):
+                return {"ok": False, "provider": self.provider_id, "model": model, "message": "MiniMax 密钥无效、额度不足或没有调用权限。"}
+            if bcode != 0 and bcode not in _MINIMAX_PROBE_NOT_FOUND_CODES:
+                msg = str(base_resp.get("status_msg") or f"错误码 {bcode}")
+                return {"ok": False, "provider": self.provider_id, "model": model, "message": normalize_video_error(msg, self.provider_id, code, self.api_key)}
+            if code == 200:
                 return {"ok": True, "provider": self.provider_id, "model": model, "message": "MiniMax 视频接口连通正常。"}
+            if code in (400, 404):
+                err_msg_low = _extract_error_message(payload, code).lower()
+                if bcode in _MINIMAX_PROBE_NOT_FOUND_CODES or (
+                    self.is_v2_model(model) and ("not found" in err_msg_low or "not_found" in err_msg_low)
+                ):
+                    return {"ok": True, "provider": self.provider_id, "model": model, "message": "MiniMax 视频接口连通正常。"}
+                return {
+                    "ok": False,
+                    "provider": self.provider_id,
+                    "model": model,
+                    "message": f"MiniMax 接口未找到对应路径或响应格式异常（HTTP {code}），请检查基础地址是否正确。",
+                }
             return {"ok": False, "provider": self.provider_id, "model": model, "message": f"MiniMax 接口返回异常状态（HTTP {code}）。"}
         except Exception as exc:
             return {"ok": False, "provider": self.provider_id, "model": model, "message": normalize_video_error(exc, self.provider_id, api_key=self.api_key)}
@@ -1030,21 +1387,37 @@ class VolcSeedanceAdapter(BaseCloudVideoAdapter):
         )
         return str(payload.get("id") or payload.get("task_id") or "").strip()
 
-    def poll_task(self, task_id: str, model: str) -> VideoPollResult:
-        _, payload = self._request_json(
+    def poll_task(
+        self,
+        task_id: str,
+        model: str,
+        *,
+        cancel_event: threading.Event | None = None,
+        deadline: float | None = None,
+    ) -> VideoPollResult:
+        _, payload = self._request_json_with_retry(
             "GET",
             f"{self.api_base}/contents/generations/tasks/{urllib.parse.quote(task_id, safe='')}",
             headers=self._auth_headers(),
             timeout=30.0,
+            cancel_event=cancel_event,
+            deadline=deadline,
         )
-        raw_status = str(payload.get("status") or "").lower()
+        raw_status = str(payload.get("status") or "").strip().lower()
+        if not raw_status:
+            err = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+            return VideoPollResult(
+                status="failed",
+                error_message=str(err.get("message") or payload.get("message") or "火山方舟未返回任务状态"),
+                raw=payload,
+            )
         if raw_status == "succeeded":
             content = payload.get("content") if isinstance(payload.get("content"), dict) else {}
             return VideoPollResult(status="succeeded", video_url=str(content.get("video_url") or ""), raw=payload)
-        if raw_status == "failed":
+        if raw_status in ("failed", "expired"):
             err = payload.get("error") if isinstance(payload.get("error"), dict) else {}
-            return VideoPollResult(status="failed", error_message=str(err.get("message") or payload.get("message") or "生成失败"), raw=payload)
-        if raw_status == "cancelled":
+            return VideoPollResult(status="failed", error_message=str(err.get("message") or payload.get("message") or raw_status), raw=payload)
+        if raw_status in ("cancelled", "canceled"):
             return VideoPollResult(status="cancelled", raw=payload)
         if raw_status == "queued":
             return VideoPollResult(status="queued", raw=payload)
@@ -1096,42 +1469,81 @@ class OpenAIVideoAdapter(BaseCloudVideoAdapter):
             "seconds": str(int(req.duration_sec)),
             "size": size_str,
         }
-        files: dict[str, tuple[str, bytes, str]] | None = None
         ref_path = req.first_frame or (req.ref_images[0] if req.ref_images else None)
         if req.mode.lower() != "t2v" and ref_path is not None:
             jpeg_bytes = prepare_resized_jpeg_bytes(ref_path, target_dims)
-            files = {"input_reference": ("input_reference.jpg", jpeg_bytes, "image/jpeg")}
-
-        _, payload = self._request_json(
-            "POST",
-            f"{self.api_base}/videos",
-            headers=self._auth_headers(),
-            data=data,
-            files=files,
-            timeout=120.0,
-        )
+            files: Any = {"input_reference": ("input_reference.jpg", jpeg_bytes, "image/jpeg")}
+            _, payload = self._request_json(
+                "POST",
+                f"{self.api_base}/videos",
+                headers=self._auth_headers(),
+                data=data,
+                files=files,
+                timeout=120.0,
+            )
+        else:
+            mp_fields: list[tuple[str, tuple[None, str]]] = [(k, (None, v)) for k, v in data.items()]
+            code, payload = self._request_json(
+                "POST",
+                f"{self.api_base}/videos",
+                headers=self._auth_headers(),
+                files=mp_fields,
+                timeout=120.0,
+                allow_error_status=True,
+            )
+            if code == 415:
+                code, payload = self._request_json(
+                    "POST",
+                    f"{self.api_base}/videos",
+                    headers={**self._auth_headers(), "Content-Type": "application/json"},
+                    json=data,
+                    timeout=120.0,
+                    allow_error_status=True,
+                )
+            if code >= 400:
+                err_msg = _extract_error_message(payload, code)
+                raise RuntimeError(normalize_video_error(err_msg, self.provider_id, code, self.api_key))
         return str(payload.get("id") or payload.get("task_id") or "").strip()
 
-    def poll_task(self, task_id: str, model: str) -> VideoPollResult:
-        _, payload = self._request_json(
+    def poll_task(
+        self,
+        task_id: str,
+        model: str,
+        *,
+        cancel_event: threading.Event | None = None,
+        deadline: float | None = None,
+    ) -> VideoPollResult:
+        _, payload = self._request_json_with_retry(
             "GET",
             f"{self.api_base}/videos/{urllib.parse.quote(task_id, safe='')}",
             headers=self._auth_headers(),
             timeout=30.0,
+            cancel_event=cancel_event,
+            deadline=deadline,
         )
-        raw_status = str(payload.get("status") or "").lower()
+        raw_status = str(payload.get("status") or "").strip().lower()
+        if not raw_status:
+            err = payload.get("error") if isinstance(payload.get("error"), dict) else {}
+            return VideoPollResult(
+                status="failed",
+                error_message=str(err.get("message") or payload.get("message") or "OpenAI 兼容接口未返回任务状态"),
+                raw=payload,
+            )
         if raw_status in ("completed", "succeeded"):
             direct_url = str(payload.get("video_url") or payload.get("url") or "").strip()
             if not direct_url:
                 direct_url = f"{self.api_base}/videos/{urllib.parse.quote(task_id, safe='')}/content"
             return VideoPollResult(status="succeeded", video_url=direct_url, raw=payload)
-        if raw_status == "failed":
+        if raw_status in ("failed", "expired"):
             err = payload.get("error") if isinstance(payload.get("error"), dict) else {}
-            return VideoPollResult(status="failed", error_message=str(err.get("message") or payload.get("message") or "生成失败"), raw=payload)
-        if raw_status == "cancelled":
+            return VideoPollResult(status="failed", error_message=str(err.get("message") or payload.get("message") or raw_status), raw=payload)
+        if raw_status in ("cancelled", "canceled"):
             return VideoPollResult(status="cancelled", raw=payload)
         prog = payload.get("progress")
-        prog_int = int(prog) if isinstance(prog, (int, float)) else None
+        if not isinstance(prog, bool) and isinstance(prog, (int, float)) and math.isfinite(prog):
+            prog_int: int | None = max(0, min(100, int(prog)))
+        else:
+            prog_int = None
         if raw_status == "queued":
             return VideoPollResult(status="queued", progress_pct=prog_int, raw=payload)
         return VideoPollResult(status="running", progress_pct=prog_int, raw=payload)

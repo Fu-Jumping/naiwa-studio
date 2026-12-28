@@ -8,6 +8,7 @@ import copy
 import io
 import json
 import logging
+import math
 import mimetypes
 import os
 import platform
@@ -53,7 +54,7 @@ from app.setup_manager import (
     normalize_sdcpp_path_input,
     test_cloud_connection,
 )
-from app.storage import StudioStorage
+from app.storage import StudioStorage, WorkStateConflictError
 from app.update_check import check_latest_release
 from app.video_backends import (
     VALID_VIDEO_MODES,
@@ -205,6 +206,41 @@ def _parse_optional_str(raw: Any, field_name: str, default: str = "") -> str:
     return raw
 
 
+def _parse_finite_float(
+    raw: Any,
+    field_name: str,
+    *,
+    default: float | None = None,
+    allow_none: bool = False,
+) -> float:
+    if raw is None:
+        if allow_none and default is not None:
+            return float(default)
+        raise ValueError(f"{field_name} 必须是有效数字")
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        raise ValueError(f"{field_name} 必须是有效数字")
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"{field_name} 不能是无穷大或非数字")
+    return val
+
+
+def _parse_finite_int(
+    raw: Any,
+    field_name: str,
+    *,
+    default: int | None = None,
+    allow_none: bool = False,
+) -> int:
+    val = _parse_finite_float(
+        raw,
+        field_name,
+        default=(float(default) if default is not None else None),
+        allow_none=allow_none,
+    )
+    return int(val)
+
+
 def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"JSON 包含非法数值常量：{token}")
 
@@ -217,6 +253,7 @@ def _get_git_short_head(repo_root: Path) -> str | None:
             text=True,
             timeout=3,
             check=False,
+            creationflags=(int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)) if os.name == "nt" else 0),
         )
         if res.returncode == 0:
             head = res.stdout.strip()
@@ -302,7 +339,7 @@ def _build_diagnostics_zip(
 
 def _scrub_obj_secrets(obj: Any, secrets: str | list[str]) -> Any:
     raw_list = [secrets] if isinstance(secrets, str) else list(secrets)
-    active = [s for s in raw_list if s and len(s) >= 8]
+    active = [s for s in raw_list if s and len(s) >= 4]
     if not active:
         return obj
     if isinstance(obj, str):
@@ -462,7 +499,9 @@ class JobManager:
                 found = self.storage.find_work(reroll_work_id)
                 if not found:
                     raise ValueError("要重抽的目标作品不存在或已被删除")
-                f_sess, f_run, _ = found
+                f_sess, f_run, f_item = found
+                if f_item.get("mediaType") == "video" or f_item.get("video"):
+                    raise ValueError("视频作品不支持静图重抽，请重新发起「转视频」")
                 session_id = f_sess["id"]
                 reroll_run_id = f_run["id"]
                 reroll_run_idx = self.storage.get_run_index(session_id, reroll_run_id)
@@ -652,6 +691,16 @@ class JobManager:
         with self._lock:
             j = self._jobs.get(job_id)
             return self._public_job_locked(j) if j else None
+
+    def list_active_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            active = [
+                self._public_job_locked(j)
+                for j in self._jobs.values()
+                if j.get("status") in ("queued", "running")
+            ]
+        active.sort(key=lambda item: float(item.get("createdAt") or 0.0))
+        return active
 
     def cancel_job(self, job_id: str) -> bool:
         discard_target: tuple[str | None, str | None] | None = None
@@ -1035,9 +1084,24 @@ class VideoJobManager:
         self._cancels: dict[str, threading.Event] = {}
         self._lock = threading.RLock()
         self._submit_lock = threading.RLock()
+        self._active_procs: dict[str, subprocess.Popen[Any]] = {}
         self._shutdown = threading.Event()
         self._worker = threading.Thread(target=self._run_loop, name="naiwa-video-worker", daemon=True)
         self._worker.start()
+
+    def _register_active_proc(self, job_id: str, proc: subprocess.Popen[Any] | None) -> None:
+        with self._lock:
+            if proc is None:
+                self._active_procs.pop(job_id, None)
+                return
+            self._active_procs[job_id] = proc
+            cancel_ev = self._cancels.get(job_id)
+            should_kill = self._shutdown.is_set() or (cancel_ev is not None and cancel_ev.is_set())
+        if should_kill:
+            try:
+                JobManager._terminate_proc(proc)
+            except OSError:
+                pass
 
     def _prune_terminal_jobs_locked(self) -> None:
         terminal = [
@@ -1065,8 +1129,19 @@ class VideoJobManager:
             j = self._jobs.get(job_id)
             return self._public_job_locked(j) if j else None
 
+    def list_active_jobs(self) -> list[dict[str, Any]]:
+        with self._lock:
+            active = [
+                self._public_job_locked(j)
+                for j in self._jobs.values()
+                if j.get("status") in ("queued", "running")
+            ]
+        active.sort(key=lambda item: float(item.get("createdAt") or 0.0))
+        return active
+
     def cancel_job(self, job_id: str) -> bool:
         discard_target: tuple[str | None, str | None] | None = None
+        proc_to_kill: subprocess.Popen[Any] | None = None
         with self._lock:
             ev = self._cancels.get(job_id)
             job = self._jobs.get(job_id)
@@ -1075,6 +1150,7 @@ class VideoJobManager:
             if job["status"] in ("completed", "failed", "cancelled"):
                 return False
             ev.set()
+            proc_to_kill = self._active_procs.get(job_id)
             if job["status"] == "queued":
                 job["status"] = "cancelled"
                 job["stageText"] = "已取消视频任务"
@@ -1084,6 +1160,11 @@ class VideoJobManager:
                     discard_target = (job["sessionId"], job["runId"])
                     job["runId"] = None
                     job["activeRunIndex"] = None
+        if proc_to_kill is not None:
+            try:
+                JobManager._terminate_proc(proc_to_kill)
+            except OSError:
+                pass
         if discard_target:
             self.storage.discard_empty_run(*discard_target)
         return True
@@ -1116,9 +1197,43 @@ class VideoJobManager:
         for jid in targets:
             self.cancel_job(jid)
 
+    def wait_for_jobs_for_char(self, cid: str, timeout: float = 3.0) -> bool:
+        """Cancel queued/running video jobs referencing `cid` and wait up to `timeout` for them to exit."""
+        deadline = time.monotonic() + max(0.0, timeout)
+        with self._submit_lock:
+            matching_ids: list[str] = []
+            with self._lock:
+                for jid, job in self._jobs.items():
+                    if job.get("status") not in ("queued", "running"):
+                        continue
+                    spec = job.get("_spec") or {}
+                    spec_cids = spec.get("charIds") or job.get("_charIds") or []
+                    if cid in spec_cids:
+                        matching_ids.append(jid)
+            for jid in matching_ids:
+                self.cancel_job(jid)
+            while True:
+                with self._lock:
+                    still_active = any(
+                        (self._jobs.get(jid) or {}).get("status") in ("queued", "running")
+                        for jid in matching_ids
+                    )
+                if not still_active:
+                    return True
+                if time.monotonic() >= deadline:
+                    return False
+                time.sleep(0.04)
+
     def shutdown(self, timeout: float = 3.0) -> None:
         self._shutdown.set()
         self.cancel_all_pending()
+        with self._lock:
+            procs = list(self._active_procs.values())
+        for proc in procs:
+            try:
+                JobManager._terminate_proc(proc)
+            except OSError:
+                pass
         self._queue.put(None)
         if self._worker.is_alive():
             self._worker.join(timeout=timeout)
@@ -1132,7 +1247,15 @@ class VideoJobManager:
             custom_chars = self.storage.list_custom_characters()
             vdefaults = self.presets.video_models.get("defaults") or {}
 
-            provider = str(payload.get("provider") or settings.get("video_provider") or vdefaults.get("provider") or "dashscope_wan").strip()
+            saved_provider = str(settings.get("video_provider") or "").strip()
+            saved_base = str(settings.get("video_api_base") or "").strip().rstrip("/")
+            raw_provider = payload.get("provider")
+            if raw_provider is not None and str(raw_provider).strip():
+                provider = str(raw_provider).strip()
+                if saved_provider and provider != saved_provider:
+                    raise ValueError("当前所选视频平台与设置中已保存的平台不一致，请先在「设置 → 视频接口配置」切换平台并保存对应密钥")
+            else:
+                provider = saved_provider or str(vdefaults.get("provider") or "dashscope_wan").strip()
             provider_meta = self.presets.get_video_provider(provider, strict=True)
             model = str(payload.get("model") or settings.get("video_model") or provider_meta.get("default_model") or "").strip()
             if not model or len(model) > 120:
@@ -1143,9 +1266,7 @@ class VideoJobManager:
                 raise ValueError(f"不支持的视频生成模式：{mode}")
 
             raw_dur = payload.get("durationSec", vdefaults.get("duration_sec", 5))
-            if isinstance(raw_dur, bool) or not isinstance(raw_dur, (int, float)):
-                raise ValueError("视频时长必须是整数秒")
-            duration_sec = int(raw_dur)
+            duration_sec = _parse_finite_int(raw_dur, "视频时长")
             model_spec = find_video_model_spec(self.presets.video_models, provider, model)
             if model_spec:
                 min_d = int(model_spec.get("min_duration") or 1)
@@ -1169,15 +1290,11 @@ class VideoJobManager:
             auto_gif_opt = _parse_optional_bool(payload.get("autoGif"), "autoGif", None)
             auto_gif = (duration_sec <= gif_auto_max) if auto_gif_opt is None else bool(auto_gif_opt)
             raw_fps = payload.get("gifFps", vdefaults.get("gif_fps", 12))
-            if isinstance(raw_fps, bool) or not isinstance(raw_fps, (int, float)):
-                raise ValueError("GIF 帧率必须是数字")
-            gif_fps = max(8, min(24, int(raw_fps)))
+            gif_fps = max(8, min(24, _parse_finite_int(raw_fps, "GIF 帧率")))
             raw_width = payload.get("gifWidth", vdefaults.get("gif_width", 480))
-            if isinstance(raw_width, bool) or not isinstance(raw_width, (int, float)):
-                raise ValueError("GIF 宽度必须是数字")
-            gif_width = max(200, min(960, int(raw_width)))
+            gif_width = max(200, min(960, _parse_finite_int(raw_width, "GIF 宽度")))
             raw_max_mb = payload.get("gifMaxMb", 0)
-            gif_max_mb = max(0.0, float(raw_max_mb)) if isinstance(raw_max_mb, (int, float)) and not isinstance(raw_max_mb, bool) else 0.0
+            gif_max_mb = max(0.0, _parse_finite_float(raw_max_mb, "GIF 文件大小上限", default=0.0, allow_none=True))
 
             source_work_id = str(payload.get("sourceWorkId") or "").strip() or None
             session_id = str(payload.get("sessionId") or "").strip() or None
@@ -1291,11 +1408,15 @@ class VideoJobManager:
                 model=model,
             )
 
+            raw_api_base = payload.get("apiBase")
+            if raw_api_base is not None and str(raw_api_base).strip():
+                req_api_base = str(raw_api_base).strip().rstrip("/")
+                if req_api_base != saved_base:
+                    raise ValueError("不允许在生成请求中临时更改视频接口地址，请先在「设置 → 视频接口配置」保存新地址与对应密钥")
+
             eff_settings = dict(settings)
             eff_settings["video_provider"] = provider
             eff_settings["video_model"] = model
-            if payload.get("apiBase"):
-                eff_settings["video_api_base"] = str(payload["apiBase"]).strip().rstrip("/")
             adapter = create_video_backend(eff_settings, catalog=self.presets.video_models, tmp_dir=self.storage.tmp_dir)
             # Fail fast BEFORE allocating an empty session run
             adapter.validate_request(video_req, model)
@@ -1445,20 +1566,43 @@ class VideoJobManager:
         gif_url = ""
         warnings: list[str] = []
 
-        ffmpeg_exe = find_ffmpeg_executable(spec.get("ffmpegPath"))
+        ffmpeg_exe = find_ffmpeg_executable(spec.get("ffmpegPath"), data_dir=self.storage.data_dir)
+        proc_reg = lambda proc: self._register_active_proc(job_id, proc)
         if ffmpeg_exe is not None:
             try:
-                info = probe_video_info(mp4_path, ffmpeg_path=ffmpeg_exe)
+                info = probe_video_info(
+                    mp4_path,
+                    ffmpeg_path=ffmpeg_exe,
+                    cancel_event=cancel_ev,
+                    proc_register=proc_reg,
+                )
                 if info.get("duration_sec"):
                     actual_duration = round(float(info["duration_sec"]), 2)
                 actual_has_audio = bool(info.get("has_audio"))
+            except InterruptedError:
+                mp4_path.unlink(missing_ok=True)
+                self._finalize_cancelled(job)
+                return
             except Exception:
                 pass
             try:
                 p_name = f"poster_{ts}_{stem}.png"
                 poster_path = self.storage.outputs_dir / p_name
-                extract_poster_png(mp4_path, poster_path, ffmpeg_path=ffmpeg_exe, timestamp_sec=0.0)
+                extract_poster_png(
+                    mp4_path,
+                    poster_path,
+                    ffmpeg_path=ffmpeg_exe,
+                    timestamp_sec=0.0,
+                    cancel_event=cancel_ev,
+                    proc_register=proc_reg,
+                )
                 poster_url = f"data/outputs/{p_name}"
+            except InterruptedError:
+                mp4_path.unlink(missing_ok=True)
+                if poster_path is not None:
+                    poster_path.unlink(missing_ok=True)
+                self._finalize_cancelled(job)
+                return
             except Exception as exc:
                 if poster_path is not None:
                     poster_path.unlink(missing_ok=True)
@@ -1477,8 +1621,18 @@ class VideoJobManager:
                         fps=spec["gifFps"],
                         width=spec["gifWidth"],
                         max_mb=spec["gifMaxMb"],
+                        cancel_event=cancel_ev,
+                        proc_register=proc_reg,
                     )
                     gif_url = f"data/outputs/{g_name}"
+                except InterruptedError:
+                    mp4_path.unlink(missing_ok=True)
+                    if poster_path is not None:
+                        poster_path.unlink(missing_ok=True)
+                    if gif_path is not None:
+                        gif_path.unlink(missing_ok=True)
+                    self._finalize_cancelled(job)
+                    return
                 except Exception as exc:
                     if gif_path is not None:
                         gif_path.unlink(missing_ok=True)
@@ -1664,7 +1818,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
     def _safe_write(self, data: bytes) -> None:
         try:
             self.wfile.write(data)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
             self.close_connection = True
             return
 
@@ -1741,7 +1895,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                         break
                     self.wfile.write(chunk)
                     remaining -= len(chunk)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
             self.close_connection = True
 
     def _serve_file(self, base_dir: Path, rel_path: str, head_only: bool = False, is_private: bool = False) -> None:
@@ -1926,6 +2080,8 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                         "sessions": self.server.storage.list_sessions(),
                         "settings": settings,
                         "environment": env_info,
+                        "activeJobs": self.server.jobs.list_active_jobs(),
+                        "activeVideoJobs": self.server.video_jobs.list_active_jobs(),
                     },
                     head_only=head_only,
                 )
@@ -2105,24 +2261,36 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
         raw_start = body.get("startSec", 0.0)
         raw_end = body.get("endSec")
-        if raw_end is None or isinstance(raw_start, bool) or isinstance(raw_end, bool):
-            raise ValueError("请提供有效的开始秒数与结束秒数")
-        start_sec = float(raw_start)
-        end_sec = float(raw_end)
+        start_sec = _parse_finite_float(raw_start, "开始秒数")
+        end_sec = _parse_finite_float(raw_end, "结束秒数")
         raw_fps = body.get("fps", 12)
         raw_width = body.get("width", 480)
         raw_max_mb = body.get("maxMb", 0)
-        fps = max(8, min(24, int(raw_fps))) if isinstance(raw_fps, (int, float)) and not isinstance(raw_fps, bool) else 12
-        width = max(200, min(960, int(raw_width))) if isinstance(raw_width, (int, float)) and not isinstance(raw_width, bool) else 480
-        max_mb = max(0.0, float(raw_max_mb)) if isinstance(raw_max_mb, (int, float)) and not isinstance(raw_max_mb, bool) else 0.0
+        fps = max(8, min(24, _parse_finite_int(raw_fps, "GIF 帧率", default=12, allow_none=True)))
+        width = max(200, min(960, _parse_finite_int(raw_width, "GIF 宽度", default=480, allow_none=True)))
+        max_mb = max(0.0, _parse_finite_float(raw_max_mb, "GIF 文件大小上限", default=0.0, allow_none=True))
 
         settings = self.server.storage.get_internal_settings()
-        ffmpeg_exe = find_ffmpeg_executable(str(settings.get("ffmpeg_path") or "").strip() or None)
+        ffmpeg_exe = find_ffmpeg_executable(
+            str(settings.get("ffmpeg_path") or "").strip() or None,
+            data_dir=self.server.storage.data_dir,
+        )
         if ffmpeg_exe is None:
             raise ValueError("尚未安装本地 FFmpeg 工具，请先在「设置」中一键安装 FFmpeg 后再截取 GIF")
 
         gif_name = f"clip_{int(time.time())}_{uuid.uuid4().hex[:8]}.gif"
         dst_gif = self.server.storage.outputs_dir / gif_name
+        expected_fields = (
+            {"captionedVideo": src_url}
+            if used_captioned
+            else {"captionedVideo": "", "video": src_url}
+        )
+        clip_meta = {
+            "startSec": round(start_sec, 3),
+            "endSec": round(end_sec, 3),
+            "fps": fps,
+            "width": width,
+        }
         try:
             clip_mp4_to_gif(
                 src_mp4,
@@ -2136,7 +2304,15 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             )
             gif_url = f"data/outputs/{gif_name}"
             target_field = "captionedGif" if used_captioned else "gif"
-            updated = self.server.storage.update_work_media_fields(work_id, {target_field: gif_url})
+            updated = self.server.storage.update_work_media_fields(
+                work_id,
+                {target_field: gif_url, "gifClipWindow": clip_meta},
+                expected_fields=expected_fields,
+            )
+        except WorkStateConflictError as exc:
+            dst_gif.unlink(missing_ok=True)
+            self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+            return
         except Exception:
             dst_gif.unlink(missing_ok=True)
             raise
@@ -2202,13 +2378,19 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
     def _post_works_export_zip(self, path: str, body: dict[str, Any]) -> None:
         ids = _parse_str_list(body.get("workIds"), "workIds")
-        zip_bytes = self.server.storage.build_works_zip(ids)
-        self._send_bytes(
-            HTTPStatus.OK,
-            "application/zip",
-            zip_bytes,
-            {"Content-Disposition": 'attachment; filename="naiwa-studio-pack.zip"'},
-        )
+        zip_path = self.server.storage.build_works_zip_file(ids)
+        try:
+            file_size = zip_path.stat().st_size
+            self.send_response(HTTPStatus.OK)
+            self._send_security_headers()
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Length", str(file_size))
+            self.send_header("Content-Disposition", 'attachment; filename="naiwa-studio-pack.zip"')
+            self.end_headers()
+            if file_size > 0:
+                self._stream_file_range(zip_path, 0, file_size - 1)
+        finally:
+            zip_path.unlink(missing_ok=True)
 
     def _post_diagnostics_export(self, path: str, body: dict[str, Any]) -> None:
         zip_bytes = _build_diagnostics_zip(self.server.repo_root, self.server.storage)
@@ -2662,12 +2844,13 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 if not cid:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的角色编号"})
                     return
-                with self.server.jobs._submit_lock:
-                    drained = self.server.jobs.wait_for_jobs_for_char(cid, timeout=3.0)
-                    if not drained:
+                with self.server.jobs._submit_lock, self.server.video_jobs._submit_lock:
+                    drained_img = self.server.jobs.wait_for_jobs_for_char(cid, timeout=3.0)
+                    drained_vid = self.server.video_jobs.wait_for_jobs_for_char(cid, timeout=3.0)
+                    if not (drained_img and drained_vid):
                         self._send_json(
                             HTTPStatus.CONFLICT,
-                            {"error": "该角色仍有生图任务正在收尾退出，请稍后再试删除"},
+                            {"error": "该角色仍有生图或视频任务正在收尾退出，请稍后再试删除"},
                         )
                         return
                     ok = self.server.storage.delete_custom_character(cid)

@@ -56,6 +56,10 @@ SDCPP_WIN_VULKAN_ZIP_SHA256 = ""
 FFMPEG_WIN_LGPL_ZIP_URL = (
     "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip"
 )
+FFMPEG_WIN_LGPL_CHECKSUMS_URL = (
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/checksums.sha256"
+)
+FFMPEG_WIN_LGPL_ZIP_NAME = "ffmpeg-master-latest-win64-lgpl.zip"
 FFMPEG_WIN_LGPL_ZIP_BYTES = 0
 _MAX_FFMPEG_ZIP_ENTRIES = 2000
 _MAX_FFMPEG_ZIP_FILE_BYTES = 250 * 1024 * 1024
@@ -1247,28 +1251,30 @@ def _build_sdcpp_model_url(spec: dict[str, Any], source: str) -> str:
     return f"{base.rstrip('/')}/{SDCPP_MODEL_REPO}/resolve/main/{spec['rel']}"
 
 
-def describe_ffmpeg_path_error(raw: str) -> str | None:
+def describe_ffmpeg_path_error(raw: str | Path | None) -> str | None:
     """Return a plain-Chinese validation error for a user-supplied FFmpeg path, or None if valid."""
-    from app.video_transcoder import ALLOWED_FFMPEG_NAMES, normalize_ffmpeg_path_input
-
-    clean = normalize_ffmpeg_path_input(raw)
-    if not clean:
-        return None
-    p = Path(clean)
-    if p.name.lower() not in ALLOWED_FFMPEG_NAMES:
-        return "请选择名为 ffmpeg 或 ffmpeg.exe 的可执行程序文件"
-    try:
-        if not p.is_file():
-            return f"未找到指定的 FFmpeg 文件：{clean}"
-    except OSError:
-        return f"无法访问指定的 FFmpeg 路径：{clean}"
-    return None
-
-
-def _extract_ffmpeg_zip_safe(zip_path: Path, dst_dir: Path) -> Path:
-    """Safely extract ffmpeg executable (+ sibling DLL/LICENSE files) with Zip Slip & bomb guards."""
     from app.video_transcoder import ALLOWED_FFMPEG_NAMES
 
+    return _describe_exe_path_error(
+        raw,
+        set(ALLOWED_FFMPEG_NAMES),
+        label_zh="FFmpeg 动图工具",
+        example_zh=r"D:\tools\ffmpeg\ffmpeg.exe",
+        exe_display="ffmpeg.exe",
+    )
+
+
+def _extract_ffmpeg_zip_safe(
+    zip_path: Path,
+    dst_dir: Path,
+    *,
+    cancel_event: threading.Event | None = None,
+) -> Path:
+    """Safely extract ffmpeg executable (+ sibling DLL/LICENSE files) with Zip Slip, bomb & cancel guards."""
+    from app.video_transcoder import ALLOWED_FFMPEG_NAMES
+
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("已取消 FFmpeg 解压")
     dst_dir.mkdir(parents=True, exist_ok=True)
     dst_resolved = dst_dir.resolve()
     staging_dir = Path(tempfile.mkdtemp(prefix=".ffmpeg_extract_", dir=str(dst_resolved.parent)))
@@ -1281,6 +1287,8 @@ def _extract_ffmpeg_zip_safe(zip_path: Path, dst_dir: Path) -> Path:
         staged_files: list[Path] = []
         with zipfile.ZipFile(zip_path, "r") as zf:
             for info in zf.infolist():
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("已取消 FFmpeg 解压")
                 if info.is_dir():
                     continue
                 if ((info.external_attr >> 16) & 0o170000) == 0o120000:
@@ -1307,6 +1315,8 @@ def _extract_ffmpeg_zip_safe(zip_path: Path, dst_dir: Path) -> Path:
                 if not is_wanted:
                     continue
                 if low_name in seen_names:
+                    if low_name.startswith("license"):
+                        continue
                     raise ValueError(f"FFmpeg 压缩包内存在同名文件冲突：{flat_name}")
                 seen_names.add(low_name)
 
@@ -1316,6 +1326,8 @@ def _extract_ffmpeg_zip_safe(zip_path: Path, dst_dir: Path) -> Path:
                 file_written = 0
                 with zf.open(info, "r") as src_fh, open(target, "wb") as out_fh:
                     while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise InterruptedError("已取消 FFmpeg 解压")
                         chunk = src_fh.read(65536)
                         if not chunk:
                             break
@@ -1333,7 +1345,11 @@ def _extract_ffmpeg_zip_safe(zip_path: Path, dst_dir: Path) -> Path:
         if exe_staged_name is None:
             raise RuntimeError("解压后的 FFmpeg 压缩包中未找到 ffmpeg.exe 程序文件")
 
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("已取消 FFmpeg 解压")
         for src_file in staged_files:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("已取消 FFmpeg 解压")
             os.replace(src_file, dst_resolved / src_file.name)
         exe_final = (dst_resolved / exe_staged_name).resolve()
         if not exe_final.is_file():
@@ -1453,6 +1469,7 @@ class LocalSetupRunner:
                 "runtimeDir": clean_runtime,
                 "modelsDir": clean_models,
                 "sdcppPath": "",
+                "ffmpegPath": "",
                 "source": source,
                 "speed": speed,
                 "error": None,
@@ -1756,6 +1773,7 @@ class LocalSetupRunner:
                 "runtimeDir": clean_sdcpp_dir,
                 "modelsDir": clean_models,
                 "sdcppPath": str(existing_sdcpp) if existing_sdcpp else "",
+                "ffmpegPath": "",
                 "source": source,
                 "speed": speed,
                 "error": None,
@@ -1797,11 +1815,36 @@ class LocalSetupRunner:
 
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         part_path = dest_path.with_suffix(dest_path.suffix + ".part")
+        validator_path = part_path.with_suffix(part_path.suffix + ".validator")
         max_attempts = 6
         last_err: Exception | None = None
         pin_sha256 = (expected_sha256 or "").strip().lower()
         init_host = (urllib.parse.urlparse(url).hostname or "").lower()
         allow_loopback_origin = init_host in ("127.0.0.1", "localhost", "::1")
+
+        def _read_validator() -> str:
+            try:
+                if validator_path.is_file():
+                    return validator_path.read_text(encoding="utf-8").strip()
+            except OSError:
+                pass
+            return ""
+
+        def _write_validator(resp_obj: Any) -> None:
+            etag = str(resp_obj.headers.get("ETag") or "").strip()
+            last_mod = str(resp_obj.headers.get("Last-Modified") or "").strip()
+            token = etag if (etag and not etag.startswith("W/")) else last_mod
+            if token:
+                try:
+                    validator_path.write_text(token, encoding="utf-8")
+                except OSError:
+                    pass
+            else:
+                validator_path.unlink(missing_ok=True)
+
+        def _clear_part_and_validator() -> None:
+            part_path.unlink(missing_ok=True)
+            validator_path.unlink(missing_ok=True)
 
         def _parse_content_length(raw_val: str | None) -> int:
             try:
@@ -1815,6 +1858,7 @@ class LocalSetupRunner:
             actual_hash = _sha256_file(target)
             if actual_hash != pin_sha256:
                 target.unlink(missing_ok=True)
+                validator_path.unlink(missing_ok=True)
                 raise RuntimeError(f"文件 SHA-256 校验失败（{dest_path.name}），已移除损坏或被篡改的文件")
 
         def _open_checked_stream(cur_start_url: str, req_headers: dict[str, str]):
@@ -1846,22 +1890,29 @@ class LocalSetupRunner:
             if self._cancel.is_set():
                 raise InterruptedError("已取消下载")
             existing_size = part_path.stat().st_size if part_path.is_file() else 0
+            saved_validator = _read_validator() if existing_size > 0 else ""
+            if existing_size > 0 and expected_bytes <= 0 and not saved_validator:
+                _clear_part_and_validator()
+                existing_size = 0
             headers = {"User-Agent": "NaiwaStudio/2.0"}
             if existing_size > 0:
                 headers["Range"] = f"bytes={existing_size}-"
+                if saved_validator:
+                    headers["If-Range"] = saved_validator
 
             cm = None
             try:
                 cm, resp = _open_checked_stream(url, headers)
                 if resp.status_code == 416 and existing_size > 0:
                     if expected_bytes <= 0:
-                        part_path.unlink(missing_ok=True)
-                        raise RuntimeError("续传返回 HTTP 416 且未指定期望文件大小，已放弃写入")
+                        _clear_part_and_validator()
+                        continue
                     if existing_size != expected_bytes:
-                        part_path.unlink(missing_ok=True)
+                        _clear_part_and_validator()
                         continue
                     _verify_sha256_or_unlink(part_path)
                     os.replace(part_path, dest_path)
+                    validator_path.unlink(missing_ok=True)
                     return
 
                 if resp.status_code == 206:
@@ -1870,17 +1921,19 @@ class LocalSetupRunner:
                     content_range = (resp.headers.get("Content-Range") or "").strip()
                     m_cr = _CONTENT_RANGE_RE.fullmatch(content_range)
                     if not m_cr or int(m_cr.group(1)) != existing_size:
-                        part_path.unlink(missing_ok=True)
+                        _clear_part_and_validator()
                         raise RuntimeError("续传响应 Content-Range 偏移不一致，已重置临时文件并重试")
                     mode = "ab"
                     received = existing_size
                     content_len = _parse_content_length(resp.headers.get("Content-Length"))
                     total_bytes = existing_size + content_len if content_len > 0 else expected_bytes
+                    _write_validator(resp)
                 elif resp.status_code == 200:
                     mode = "wb"
                     received = 0
                     content_len = _parse_content_length(resp.headers.get("Content-Length"))
                     total_bytes = content_len if content_len > 0 else expected_bytes
+                    _write_validator(resp)
                 else:
                     raise RuntimeError(f"下载服务返回 HTTP {resp.status_code}")
 
@@ -1918,6 +1971,7 @@ class LocalSetupRunner:
                     raise RuntimeError(f"下载未完成（已收 {actual_size} 字节，期望 {total_bytes} 字节）")
                 _verify_sha256_or_unlink(part_path)
                 os.replace(part_path, dest_path)
+                validator_path.unlink(missing_ok=True)
                 return
             except InterruptedError:
                 raise
@@ -2080,7 +2134,7 @@ class LocalSetupRunner:
 
         th = threading.Thread(
             target=self._run_ffmpeg,
-            args=(target_dir, zip_url),
+            args=(target_dir, zip_url, bool(zip_url_override)),
             name="naiwa-ffmpeg-setup",
             daemon=True,
         )
@@ -2089,10 +2143,64 @@ class LocalSetupRunner:
         th.start()
         return self.get_status()
 
-    def _run_ffmpeg(self, target_dir: Path, zip_url: str) -> None:
+    def _fetch_ffmpeg_checksum_sha256(self, checksums_url: str = FFMPEG_WIN_LGPL_CHECKSUMS_URL) -> str | None:
+        from app.backends import _resolve_safe_public_ips, _safe_http_stream
+
+        cur_url = checksums_url
+        prev_scheme = urllib.parse.urlparse(cur_url).scheme.lower()
+        try:
+            for _ in range(5):
+                if self._cancel.is_set():
+                    raise InterruptedError("已取消下载")
+                cur_scheme = urllib.parse.urlparse(cur_url).scheme.lower()
+                if prev_scheme == "https" and cur_scheme == "http":
+                    return None
+                safe_ips = _resolve_safe_public_ips(cur_url, allow_loopback=False)
+                if not safe_ips:
+                    return None
+                prev_scheme = cur_scheme
+                with _safe_http_stream(
+                    "GET",
+                    cur_url,
+                    pinned_ip=safe_ips[0],
+                    headers={"User-Agent": "NaiwaStudio/2.0"},
+                    timeout=(5, 10),
+                ) as resp:
+                    if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
+                        cur_url = urllib.parse.urljoin(cur_url, resp.headers["Location"])
+                        continue
+                    if resp.status_code != 200:
+                        return None
+                    chunks: list[bytes] = []
+                    total = 0
+                    for chunk in resp.iter_content(chunk_size=16384):
+                        if self._cancel.is_set():
+                            raise InterruptedError("已取消下载")
+                        total += len(chunk)
+                        if total > 512 * 1024:
+                            return None
+                        chunks.append(chunk)
+                    body = b"".join(chunks).decode("utf-8", errors="replace")
+                    for line in body.splitlines():
+                        parts = line.strip().split()
+                        if len(parts) >= 2 and parts[1].lstrip("*").endswith(FFMPEG_WIN_LGPL_ZIP_NAME):
+                            cand = parts[0].strip().lower()
+                            if re.fullmatch(r"[0-9a-f]{64}", cand):
+                                return cand
+                    return None
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            _log.warning("ffmpeg checksum fetch skipped: %s", exc)
+        return None
+
+    def _run_ffmpeg(self, target_dir: Path, zip_url: str, used_override: bool = False) -> None:
         zip_path = target_dir / "ffmpeg-lgpl-download.zip"
         try:
             target_dir.mkdir(parents=True, exist_ok=True)
+            expected_sha256: str | None = None
+            if not used_override and zip_url == FFMPEG_WIN_LGPL_ZIP_URL:
+                expected_sha256 = self._fetch_ffmpeg_checksum_sha256()
             self._download_file_resumable(
                 zip_url,
                 zip_path,
@@ -2101,12 +2209,17 @@ class LocalSetupRunner:
                 base_pct=8,
                 span_pct=78,
                 models_dir=target_dir,
+                expected_sha256=expected_sha256,
             )
+            if self._cancel.is_set():
+                raise InterruptedError("已取消 FFmpeg 安装")
             with self._lock:
                 self._state["stageText"] = "正在校验并解压 FFmpeg 可执行文件…"
                 self._state["progressPct"] = 90
-            exe_path = _extract_ffmpeg_zip_safe(zip_path, target_dir)
+            exe_path = _extract_ffmpeg_zip_safe(zip_path, target_dir, cancel_event=self._cancel)
             zip_path.unlink(missing_ok=True)
+            if self._cancel.is_set():
+                raise InterruptedError("已取消 FFmpeg 安装")
             with self._lock:
                 self._state.update(
                     running=False,
@@ -2119,6 +2232,7 @@ class LocalSetupRunner:
                     finishedAt=time.time(),
                 )
         except InterruptedError:
+            zip_path.unlink(missing_ok=True)
             with self._lock:
                 self._state.update(
                     running=False,
@@ -2401,7 +2515,11 @@ def inspect_environment(
 
     from app.video_transcoder import find_ffmpeg_executable
 
-    ffmpeg_exe = find_ffmpeg_executable(str(cfg.get("ffmpeg_path") or "").strip() or None)
+    ffmpeg_exe = find_ffmpeg_executable(
+        str(cfg.get("ffmpeg_path") or "").strip() or None,
+        data_dir=data_dir,
+        app_dir=app_dir,
+    )
     video_configured = bool(
         str(cfg.get("video_api_key") or "").strip()
         and str(cfg.get("video_api_base") or "").strip()

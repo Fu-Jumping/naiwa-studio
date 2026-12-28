@@ -1879,6 +1879,100 @@ class TestCaptionStudio(unittest.TestCase):
             self.assertTrue(items_map["wv_cap_test1"]["captionedVideo"].endswith(".mp4"))
             self.assertTrue(items_map["wv_cap_test1"]["captionedGif"].endswith(".gif"))
 
+            # C14: Video without original gif -> caption -> clip-gif -> re-caption preserves/re-clips captionedGif
+            nogif_mp4_name = "cap_nogif_src.mp4"
+            nogif_mp4_path = server.storage.outputs_dir / nogif_mp4_name
+            nogif_mp4_path.write_bytes(vid_path.read_bytes())
+            with server.storage._lock:
+                server.storage._sessions[0]["runs"][0]["items"].append(
+                    {
+                        "id": "wv_cap_nogif",
+                        "mediaType": "video",
+                        "charId": "naiwa",
+                        "label": "无GIF视频",
+                        "image": "",
+                        "poster": "",
+                        "video": f"data/outputs/{nogif_mp4_name}",
+                        "gif": "",
+                        "captionedImage": "",
+                        "captionedVideo": "",
+                        "captionedGif": "",
+                        "captionStyle": "none",
+                        "captionText": "",
+                        "captionConfig": None,
+                    }
+                )
+                server.storage._atomic_write_json(server.storage._sessions_file, server.storage._sessions)
+            ng1 = requests.post(
+                f"{base}/api/works/wv_cap_nogif/caption",
+                json={"captionStyle": "redbar", "captionText": "第一版"},
+                timeout=60,
+            ).json()
+            self.assertTrue(ng1["captionedVideo"].endswith(".mp4"))
+            self.assertEqual(ng1["captionedGif"], "")
+            ng_clip = requests.post(
+                f"{base}/api/video/clip-gif",
+                json={"workId": "wv_cap_nogif", "startSec": 0.2, "endSec": 0.8, "fps": 10, "width": 240},
+                timeout=30,
+            ).json()
+            self.assertTrue(ng_clip["item"]["captionedGif"].endswith(".gif"))
+            self.assertEqual(ng_clip["item"]["gifClipWindow"]["startSec"], 0.2)
+            self.assertEqual(ng_clip["item"]["gifClipWindow"]["endSec"], 0.8)
+            with Image.open(server.storage.resolve_media_url(ng_clip["item"]["captionedGif"])) as g1:
+                clip_frames_1 = getattr(g1, "n_frames", 1)
+            ng2 = requests.post(
+                f"{base}/api/works/wv_cap_nogif/caption",
+                json={"captionStyle": "redbar", "captionText": "第二版"},
+                timeout=60,
+            ).json()
+            self.assertTrue(ng2["captionedGif"].endswith(".gif"))
+            self.assertNotEqual(ng2["captionedGif"], ng_clip["item"]["captionedGif"])
+            with Image.open(server.storage.resolve_media_url(ng2["captionedGif"])) as g2:
+                clip_frames_2 = getattr(g2, "n_frames", 1)
+            self.assertEqual(clip_frames_2, clip_frames_1)
+
+            # O1: Clip uncaptioned video first (sets gif + gifClipWindow), then apply caption -> captionedGif preserves window
+            o1_mp4_name = "cap_o1_src.mp4"
+            o1_mp4_path = server.storage.outputs_dir / o1_mp4_name
+            o1_mp4_path.write_bytes(vid_path.read_bytes())
+            with server.storage._lock:
+                server.storage._sessions[0]["runs"][0]["items"].append(
+                    {
+                        "id": "wv_cap_o1",
+                        "mediaType": "video",
+                        "charId": "naiwa",
+                        "label": "先裁后配字",
+                        "image": "",
+                        "poster": "",
+                        "video": f"data/outputs/{o1_mp4_name}",
+                        "gif": "",
+                        "captionedImage": "",
+                        "captionedVideo": "",
+                        "captionedGif": "",
+                        "captionStyle": "none",
+                        "captionText": "",
+                        "captionConfig": None,
+                    }
+                )
+                server.storage._atomic_write_json(server.storage._sessions_file, server.storage._sessions)
+            o1_clip = requests.post(
+                f"{base}/api/video/clip-gif",
+                json={"workId": "wv_cap_o1", "startSec": 0.2, "endSec": 0.8, "fps": 10, "width": 240},
+                timeout=30,
+            ).json()
+            self.assertTrue(o1_clip["item"]["gif"].endswith(".gif"))
+            with Image.open(server.storage.resolve_media_url(o1_clip["item"]["gif"])) as o1g1:
+                o1_frames_1 = getattr(o1g1, "n_frames", 1)
+            o1_cap = requests.post(
+                f"{base}/api/works/wv_cap_o1/caption",
+                json={"captionStyle": "redbar", "captionText": "O1配字"},
+                timeout=60,
+            ).json()
+            self.assertTrue(o1_cap["captionedGif"].endswith(".gif"))
+            with Image.open(server.storage.resolve_media_url(o1_cap["captionedGif"])) as o1g2:
+                o1_frames_2 = getattr(o1g2, "n_frames", 1)
+            self.assertEqual(o1_frames_2, o1_frames_1)
+
             # Missing FFmpeg returns clear HTTP 400 error
             with mock.patch("app.video_transcoder.find_ffmpeg_executable", return_value=None):
                 no_ff_r = requests.post(

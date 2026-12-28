@@ -57,9 +57,79 @@ class TestVideoTranscoder(unittest.TestCase):
         self.assertFalse(is_safe_ffmpeg_path(""))
         self.assertFalse(is_safe_ffmpeg_path(sys.executable))
         self.assertFalse(is_safe_ffmpeg_path(r"C:\nonexistent\ffmpeg.exe"))
+        self.assertFalse(is_safe_ffmpeg_path("relative/ffmpeg.exe"))
+        self.assertFalse(is_safe_ffmpeg_path(r"\\evil-server\share\ffmpeg.exe"))
+        self.assertFalse(is_safe_ffmpeg_path("C:\\ffmpeg.exe\x00"))
         exe = find_ffmpeg_executable()
         if exe is not None:
             self.assertTrue(is_safe_ffmpeg_path(str(exe)))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            # Symlink named ffmpeg.exe pointing to a non-ffmpeg file must be rejected
+            target = tdir / "other.exe"
+            target.write_bytes(b"MZ")
+            sym = tdir / "ffmpeg.exe"
+            try:
+                sym.symlink_to(target)
+                self.assertFalse(is_safe_ffmpeg_path(str(sym)))
+            except OSError:
+                pass
+            # Custom data_dir lookup finds <data_dir>/tools/ffmpeg/ffmpeg.exe
+            custom_data = tdir / "custom_data"
+            ff_dir = custom_data / "tools" / "ffmpeg"
+            ff_dir.mkdir(parents=True)
+            fake_ff = ff_dir / "ffmpeg.exe"
+            fake_ff.write_bytes(b"MZ")
+            import os
+
+            if os.name != "nt":
+                fake_ff.chmod(0o755)
+            found = find_ffmpeg_executable(data_dir=custom_data)
+            self.assertEqual(found, fake_ff.resolve())
+
+    def test_cancel_event_and_unique_atomic_tmp(self) -> None:
+        import threading
+        from app.video_transcoder import _atomic_tmp_path
+
+        dst = Path(tempfile.gettempdir()) / "naiwa_atomic_check.gif"
+        self.assertNotEqual(_atomic_tmp_path(dst), _atomic_tmp_path(dst))
+
+        exe = find_ffmpeg_executable()
+        if exe is None:
+            self.skipTest("Local ffmpeg executable not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            src_mp4 = tdir / "sample.mp4"
+            _synthesize_test_mp4(exe, src_mp4)
+            cancel_ev = threading.Event()
+            cancel_ev.set()
+            with self.assertRaises(InterruptedError):
+                transcode_mp4_to_gif(src_mp4, tdir / "cancelled.gif", ffmpeg_path=exe, cancel_event=cancel_ev)
+            self.assertFalse((tdir / "cancelled.gif").exists())
+
+            # Mid-run cancel kills live ffmpeg subprocess cleanly
+            long_ev = threading.Event()
+            registered: list[object] = []
+
+            def _reg(proc: object | None) -> None:
+                if proc is not None:
+                    registered.append(proc)
+                    long_ev.set()
+
+            with self.assertRaises(InterruptedError):
+                transcode_mp4_to_gif(
+                    src_mp4,
+                    tdir / "mid_cancel.gif",
+                    ffmpeg_path=exe,
+                    fps=24,
+                    width=640,
+                    cancel_event=long_ev,
+                    proc_register=_reg,
+                )
+            self.assertTrue(registered)
+            self.assertFalse((tdir / "mid_cancel.gif").exists())
 
     def test_real_ffmpeg_probe_poster_gif_clip_and_caption_burn(self) -> None:
         exe = find_ffmpeg_executable()
@@ -168,6 +238,49 @@ class TestVideoTranscoder(unittest.TestCase):
             with Image.open(out_pad["gif"]) as pgim:
                 self.assertEqual(pgim.format, "GIF")
                 self.assertGreater(getattr(pgim, "n_frames", 1), 5)
+
+            # D6: start_sec >= duration raises clear ValueError; returncode=0 empty output raises friendly message
+            with self.assertRaisesRegex(ValueError, "超出视频总时长"):
+                clip_mp4_to_gif(src_mp4, tdir / "oob.gif", start_sec=5.0, end_sec=8.0, ffmpeg_path=exe)
+
+            import subprocess as _sp
+            from unittest.mock import patch as _patch
+            from app.video_transcoder import _run_two_pass_gif
+
+            with _patch(
+                "app.video_transcoder._run_ffmpeg",
+                return_value=_sp.CompletedProcess(["ffmpeg"], 0, stdout="", stderr=""),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "未读取到有效画面帧"):
+                    _run_two_pass_gif(exe, src_mp4, tdir / "empty.gif", fps=10, width=240, start_sec=0.0, end_sec=1.0)
+
+            # D18: Odd overlay height (e.g., 320x283) uses transparent pad instead of stretching overlay
+            odd_ov_path = tdir / "overlay_odd.png"
+            odd_ov = Image.new("RGBA", (320, 283), (0, 0, 0, 0))
+            ImageDraw.Draw(odd_ov).rectangle([10, 250, 310, 280], fill=(20, 20, 20, 255))
+            odd_ov.save(odd_ov_path, "PNG")
+            captured_cmds: list[list[str]] = []
+            real_run_ff = __import__("app.video_transcoder", fromlist=["_run_ffmpeg"])._run_ffmpeg
+
+            def _spy_run_ff(cmd: list[str], **kw: object) -> object:
+                captured_cmds.append(list(cmd))
+                return real_run_ff(cmd, **kw)
+
+            with _patch("app.video_transcoder._run_ffmpeg", side_effect=_spy_run_ff):
+                out_odd = burn_caption_onto_video(
+                    src_mp4,
+                    odd_ov_path,
+                    tdir / "cap_odd.mp4",
+                    ffmpeg_path=exe,
+                    pad_bottom=43,
+                    pad_color="#FFFFFF",
+                )
+            odd_info = probe_video_info(out_odd["mp4"], ffmpeg_path=exe)
+            self.assertEqual((odd_info["width"], odd_info["height"]), (320, 284))
+            burn_cmd = next(c for c in captured_cmds if "-filter_complex" in c)
+            fc = burn_cmd[burn_cmd.index("-filter_complex") + 1]
+            self.assertIn("[1:v]format=rgba,pad=320:284:0:0:color=0x00000000[ov]", fc)
+            self.assertNotIn("[1:v]scale=", fc)
 
 
 if __name__ == "__main__":

@@ -60,7 +60,18 @@
 ## 四、本地安全与隐私边界设计
 
 1. **回环地址与跨站写操作防护**：服务仅绑定 `127.0.0.1`，所有接口校验 `Host` 头，所有 `POST`/`PUT`/`DELETE` 写接口校验 `Origin` 与 `Sec-Fetch-Site`，并附加 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。
-2. **媒体访问严格白名单**：`/data/` 静态媒体路由仅放行白名单图片子目录（`outputs`、`captioned`、`uploads`、`custom_chars`、`tmp`）下的图片扩展名（`.png`/`.jpg`/`.jpeg`/`.webp`），彻底封堵读取 `settings.json` 等配置的风险。
+2. **媒体访问严格白名单**：`/data/` 静态媒体路由仅放行白名单媒体子目录（`outputs`、`captioned`、`uploads`、`custom_chars`、`tmp`）下的图片与音视频扩展名（`.png`/`.jpg`/`.jpeg`/`.webp`/`.gif`/`.mp4`/`.webm`），彻底封堵读取 `settings.json` 等配置的风险。
 3. **密钥防泄露机制**：API Key 仅保存在本机隔离配置或 `.env`，对外返回自动脱敏，错误响应自动清洗密钥原文；当用户在设置中修改 `cloud_api_base` 而未同时传入新密钥时，自动清空原保存密钥并跳过环境变量回退，防止将旧密钥发送到新地址。
 4. **本地程序路径、模型目录与上传文件校验**：本地 `qil`/`qil.exe`、`sd-cli`/`sd-cli.exe` 路径与自定义模型权重目录均只允许本机固定硬盘上的绝对路径，拒绝符号链接、目录联接与 UNC 网络共享路径；一键下载 `sd-cli` 压缩包解压时执行路径越界（Zip Slip）防护与字节长度校验；用户上传风格参考图严格限制 15 MB、2500 万像素上限、单边 10000 像素上限及 PNG/JPEG/WEBP 格式校验。
 5. **公开资产零元数据残留**：`assets/` 下所有公开 PNG 在入库前均剥离内部生成提示词元数据，并通过 `tests/test_repo_hygiene.py` 自动化校验。
+
+---
+
+## 五、云端视频与动图管线
+
+在静图主链路之外，Naiwa Studio V2 额外提供一套完全解耦、零新增核心 Python 依赖（仍仅需 `Pillow` 与 `requests`）的云端视频与 GIF 创作管线：
+
+- **能力表与提示词编译**：`presets/video_models.json` 驱动 4 大平台 / 44 款在服模型与 8 种体态安全微动预设；`app/prompt_compiler.py` 的 `compile_video_prompt()` 独立按体态改写动作并避免与静图 `compile_generation_tasks()` 耦合。
+- **四家云端适配器与安全下载（`app/video_backends.py`）**：覆盖阿里云百炼（`dashscope_wan`，支持 `wan2.7-*`/`wan3.0-*`/`happywan*` 统一 `input.media` 与旧版协议分流）、MiniMax（`minimax_video`，按模型自动路由 H3 V2 与 Hailuo V1）、火山方舟 / BytePlus（`volc_seedance`，支持服务端 `DELETE` 取消）以及 OpenAI `/v1/videos` 兼容接口。远程成片下载强制公网 IP/SSRF 校验、禁 HTTPS→HTTP 降级、限重定向跳数、跨域剥离 `Authorization` 头与 300 MB 体积上限。
+- **独立视频后台队列（`VideoJobManager`）与分段流播放**：视频任务在独立工作线程运行，绝不占用本地生图 `gpu_lock`，等待出片期间仍可继续画图；本地 HTTP 服务支持 RFC 9110 `Range` 分段流（`200`/`206`/`416`/`HEAD`），保障前端 `<video>` 流畅拖拽进度条与循环播放。
+- **可选按需 LGPL-2.1+ FFmpeg（`app/video_transcoder.py`）**：不随本仓库或 Windows 便携压缩包分发，用户可在设置里按需一键下载至本机数据目录 `tools/ffmpeg/` 或通过 `NAIWA_FFMPEG_PATH` 指定本机二进制（严格执行绝对路径、防 UNC/网络盘/符号链接/目录联接校验与 Windows `CREATE_NO_WINDOW` 无闪烁调用）。安装后支持自动压制 `MP4 + 循环 GIF`、长视频「截取片段转 GIF」、封面提取以及保留原音轨的视频/GIF 逐帧加字；未安装时仍可正常生成、播放和下载 MP4。

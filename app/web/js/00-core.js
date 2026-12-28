@@ -222,6 +222,7 @@
     // Streaming generation & queue tracking
     activeJob: null,
     activeVideoJob: null,
+    activeVideoJobs: new Map(),
     videoJobStartedAt: 0,
     detailMediaMode: "mp4",
     vgenSourceWorkId: null,
@@ -251,6 +252,8 @@
   let videoPollSeq = 0;
   let videoPollAbort = null;
   let videoPollFailCount = 0;
+  const videoJobFailCounts = new Map();
+  const videoJobStartedAts = new Map();
   const queuedJobRunIds = new Map();
   let wakeLockSentinel = null;
   let enhanceToken = 0;
@@ -608,6 +611,35 @@
     return state.genMode === "group" && state.selectedCharIds.length >= 2;
   }
 
+  function isJobRunningStatus(job) {
+    return Boolean(job && job.status !== "completed" && job.status !== "failed" && job.status !== "cancelled");
+  }
+
+  function getActiveVideoJobForRun(runId) {
+    if (!runId) return null;
+    if (state.activeVideoJobs instanceof Map) {
+      for (const vj of state.activeVideoJobs.values()) {
+        if (isJobRunningStatus(vj) && vj.runId === runId) return vj;
+      }
+    }
+    if (isJobRunningStatus(state.activeVideoJob) && state.activeVideoJob.runId === runId) {
+      return state.activeVideoJob;
+    }
+    return null;
+  }
+
+  function syncLegacyActiveVideoJob() {
+    const curRunId = getActiveRun()?.id || null;
+    let chosen = curRunId ? getActiveVideoJobForRun(curRunId) : null;
+    if (!chosen && state.activeVideoJobs instanceof Map) {
+      for (const vj of state.activeVideoJobs.values()) {
+        if (isJobRunningStatus(vj)) chosen = vj;
+      }
+    }
+    state.activeVideoJob = chosen || null;
+    state.videoJobStartedAt = chosen ? (videoJobStartedAts.get(chosen.id) || Date.now()) : 0;
+  }
+
   function isVideoWork(item) {
     return Boolean(item && (item.mediaType === "video" || item.video));
   }
@@ -624,8 +656,17 @@
     return raw ? safeAssetUrl(raw) : "";
   }
 
+  const VIDEO_PLACEHOLDER_POSTER =
+    "data:image/svg+xml," +
+    encodeURIComponent(
+      '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 240"><rect width="320" height="240" fill="#181c24"/><polygon points="136,88 136,152 194,120" fill="#94a3b8"/></svg>'
+    );
+
   function getWorkDisplayUrl(item) {
-    return safeAssetUrl(item?.captionedImage || item?.image || item?.poster || "assets/showcase/rainy_store_naiwa.png");
+    const raw = item?.captionedImage || item?.image || item?.poster || "";
+    if (String(raw).trim()) return safeAssetUrl(raw);
+    if (isVideoWork(item)) return VIDEO_PLACEHOLDER_POSTER;
+    return safeAssetUrl("assets/showcase/rainy_store_naiwa.png");
   }
 
   function getWorkDownloadInfo(item, { preferOrig = false, format = "auto" } = {}) {
@@ -633,7 +674,10 @@
     if (isVideoWork(item)) {
       if (format === "gif") {
         const gifHref = getWorkGifUrl(item, preferOrig);
-        return { href: gifHref, filename: `naiwa-${idTail}.gif`, label: preferOrig ? "下载无字 GIF" : "下载 GIF" };
+        const gifLabel = Boolean(item?.captionedGif) && !preferOrig
+          ? "下载带字 GIF"
+          : (preferOrig ? "下载无字 GIF" : "下载 GIF");
+        return { href: gifHref, filename: `naiwa-${idTail}.gif`, label: gifLabel };
       }
       const vidHref = getWorkVideoUrl(item, preferOrig);
       const extMatch = vidHref.match(/\.(mp4|webm)(?:\?|$)/i);
@@ -681,12 +725,38 @@
     return Boolean(getVideoModelMeta(providerId, modelId)?.requires_workspace_domain);
   }
 
+  function getModelMaxDurationForRes(spec, resolution) {
+    const map = spec?.max_duration_by_resolution;
+    if (!map || typeof map !== "object") return null;
+    const target = String(resolution || "").trim().toLowerCase();
+    if (!target) return null;
+    for (const [k, v] of Object.entries(map)) {
+      if (String(k).trim().toLowerCase() === target) {
+        const n = Number(v);
+        if (Number.isFinite(n) && n > 0) return Math.floor(n);
+      }
+    }
+    return null;
+  }
+
   function estimateVideoCostClient(providerId, modelId, durationSec, resolution, generateAudio = false) {
     const dur = Math.max(1, Number(durationSec) || 1);
     const spec = getVideoModelMeta(providerId, modelId);
     const usdToCny = Number(videoModelsCatalog?.usd_to_cny || 7.2);
     if (!spec || !spec.pricing) {
       return { known: false, currency: "CNY", estimatedAmount: null, estimatedCny: null, highCostWarning: dur >= 15, note: "自定义模型暂无法估算单价，请以平台控制台为准" };
+    }
+    const resCap = getModelMaxDurationForRes(spec, resolution);
+    if (resCap !== null && dur > resCap) {
+      return {
+        known: false,
+        currency: String(spec.pricing.currency || "CNY").toUpperCase(),
+        estimatedAmount: null,
+        estimatedCny: null,
+        highCostWarning: false,
+        unsupportedCombo: true,
+        note: `当前清晰度 ${resolution} 最高仅支持 ${resCap} 秒`,
+      };
     }
     const pricing = spec.pricing;
     const currency = String(pricing.currency || "CNY").toUpperCase();
