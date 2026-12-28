@@ -11,7 +11,7 @@
 一只大肚腩黄蛙带着 7 位圆润亲戚冲进你的电脑，离线免费画高清梗图——<br>
 不靠玄学写咒语 · 不锁死背景 · 无手奶蛋绝不偷长小手 · 四足奶狗绝不乱长黑鼻头！
 
-**[📦 直接下载 Windows 便携包 (v0.1.2)](https://github.com/Fu-Jumping/naiwa-studio/releases/latest)** · [✨ 实拍效果](#-界面与真机出图效果预览) · [🧩 认识 8 位奶家族](#-内置-8-位角色与-18-套原创风格) · [🚀 快速上手](#-快速开始独立桌面窗口--浏览器--打包-exe) · [English](README.en.md)
+**[🌐 产品官网](https://fu-jumping.github.io/naiwa-studio/)** · **[📦 直接下载 Windows 便携包 (v0.1.2)](https://github.com/Fu-Jumping/naiwa-studio/releases/latest)** · [✨ 实拍效果](#-界面与真机出图效果预览) · [🧩 认识 8 位奶家族](#-内置-8-位角色与-18-套原创风格) · [🚀 快速上手](#-快速开始独立桌面窗口--浏览器--打包-exe) · [English](README.en.md)
 
 <p>
   <a href="https://github.com/Fu-Jumping/naiwa-studio/releases/latest"><img src="assets/badges/release.svg" height="24" alt="Release v0.1.2" /></a>
