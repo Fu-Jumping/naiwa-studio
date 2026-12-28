@@ -1,0 +1,809 @@
+<!doctype html>
+<html lang="zh-CN" data-version="{{APP_VERSION}}">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <title>Naiwa Studio 奶蛙抽象梗图工作台</title>
+    <meta
+      name="description"
+      content="离线免费画高清奶家族梗图与表情包，三视图锁形象、不锁死背景、配字与生图分离。"
+    />
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="Naiwa Studio 奶蛙抽象梗图工作台" />
+    <meta
+      property="og:description"
+      content="离线免费画高清奶家族梗图与表情包，三视图锁形象、不锁死背景、配字与生图分离。"
+    />
+    <meta property="og:image" content="assets/og-banner.jpg" />
+    <link rel="icon" href="assets/favicon.ico" sizes="any" />
+    <link rel="icon" type="image/png" href="assets/favicon-192.png" sizes="192x192" />
+    <link rel="apple-touch-icon" href="assets/favicon-192.png" />
+    <link rel="stylesheet" href="styles.css" />
+  </head>
+  <body>
+    <header class="site-header" id="site-header">
+      <div class="container header-inner">
+        <a class="brand" href="#top" aria-label="Naiwa Studio">
+          <img
+            class="brand-icon"
+            src="assets/characters/xiaonaiwa/front.webp"
+            alt=""
+            width="32"
+            height="32"
+          />
+          <span class="brand-name">Naiwa Studio</span>
+        </a>
+
+        <nav class="site-nav" aria-label="主导航" data-i18n-attr="aria-label:nav.aria">
+          <a href="#preview" data-i18n="nav.preview">界面实拍</a>
+          <a href="#features" data-i18n="nav.features">核心亮点</a>
+          <a href="#gallery" data-i18n="nav.gallery">样图画廊</a>
+          <a href="#download" data-i18n="nav.download">下载上手</a>
+        </nav>
+
+        <div class="header-actions">
+          <div
+            class="lang-switch"
+            role="group"
+            aria-label="语言切换"
+            data-i18n-attr="aria-label:lang.aria"
+          >
+            <button
+              type="button"
+              class="lang-btn"
+              data-lang="zh"
+              aria-pressed="true"
+            >
+              中文
+            </button>
+            <button
+              type="button"
+              class="lang-btn"
+              data-lang="en"
+              aria-pressed="false"
+            >
+              EN
+            </button>
+          </div>
+
+          <a
+            class="btn btn-outline btn-header-repo"
+            href="https://github.com/Fu-Jumping/naiwa-studio"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path
+                fill="currentColor"
+                d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"
+              />
+            </svg>
+            <span>GitHub</span>
+          </a>
+        </div>
+      </div>
+    </header>
+
+    <main id="top">
+      <section class="hero">
+        <div class="container hero-inner">
+          <h1 class="hero-title" data-i18n="hero.title">奶蛙抽象梗图工作台</h1>
+          <p class="hero-lead" data-i18n="hero.lead">
+            离线免费画高清奶家族梗图与表情包，三视图锁形象、不锁死背景、配字与生图分离。
+          </p>
+          <div class="cta-row">
+            <a
+              class="btn btn-primary"
+              href="https://github.com/Fu-Jumping/naiwa-studio/releases/latest"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M12 3v12m0 0-5-5m5 5 5-5M5 19h14"
+                />
+              </svg>
+              <span data-i18n="cta.download">下载 Windows 便携包 (v{{APP_VERSION}})</span>
+            </a>
+            <a
+              class="btn btn-outline"
+              href="https://github.com/Fu-Jumping/naiwa-studio"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path
+                  fill="currentColor"
+                  d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"
+                />
+              </svg>
+              <span data-i18n="cta.repo">查看 GitHub 仓库</span>
+            </a>
+          </div>
+
+          <figure class="hero-stage">
+            <img
+              src="assets/hero-banner.webp"
+              alt="Naiwa Studio 奶家族 8 位角色合影海报"
+              width="1008"
+              height="432"
+              decoding="async"
+              fetchpriority="high"
+              data-i18n-attr="alt:hero.bannerAlt"
+            />
+          </figure>
+        </div>
+      </section>
+
+      <section class="section" id="preview">
+        <div class="container">
+          <div class="section-head">
+            <h2 class="section-title" data-i18n="preview.title">打开软件，直接开画</h2>
+            <p class="section-desc" data-i18n="preview.desc">
+              独立桌面窗口支持深浅双色，一键在极简对话与参数工作台之间切换。
+            </p>
+          </div>
+
+          <div
+            class="tablist"
+            role="tablist"
+            aria-label="界面视图切换"
+            data-i18n-attr="aria-label:preview.tablistAria"
+          >
+            <button
+              type="button"
+              class="tab-btn"
+              role="tab"
+              id="tab-chat"
+              aria-selected="true"
+              aria-controls="preview-panel"
+              data-preview-index="0"
+              data-i18n="preview.tabChat"
+            >
+              对话创作台
+            </button>
+            <button
+              type="button"
+              class="tab-btn"
+              role="tab"
+              id="tab-workbench"
+              aria-selected="false"
+              aria-controls="preview-panel"
+              tabindex="-1"
+              data-preview-index="1"
+              data-i18n="preview.tabWorkbench"
+            >
+              多图对比工作台
+            </button>
+            <button
+              type="button"
+              class="tab-btn"
+              role="tab"
+              id="tab-caption"
+              aria-selected="false"
+              aria-controls="preview-panel"
+              tabindex="-1"
+              data-preview-index="2"
+              data-i18n="preview.tabCaption"
+            >
+              后期配字工作坊
+            </button>
+          </div>
+
+          <div
+            class="preview-panel"
+            role="tabpanel"
+            id="preview-panel"
+            aria-labelledby="tab-chat"
+          >
+            <figure class="preview-frame">
+              <img
+                id="preview-image"
+                src="assets/ui-preview-main.webp"
+                alt="对话创作台深色模式实拍界面"
+                width="1600"
+                height="1000"
+                loading="lazy"
+                decoding="async"
+              />
+              <figcaption class="preview-caption" id="preview-caption" data-i18n="preview.cap0">
+                对话创作台：极简输入框搭配左侧竖排版本条，单张灵感快速出图。
+              </figcaption>
+            </figure>
+          </div>
+        </div>
+      </section>
+
+      <section class="section section-tinted" id="features">
+        <div class="container">
+          <div class="section-head">
+            <h2 class="section-title" data-i18n="features.title">专治普通 AI 画梗图的四个痛点</h2>
+            <p class="section-desc" data-i18n="features.desc">
+              把常用约束提前做进工具里，不用每次反复写又长又玄学的提示词。
+            </p>
+          </div>
+
+          <div class="features-grid">
+            <article class="feature-item">
+              <svg class="feature-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M12 3 4 7v6c0 4.5 3.4 7.7 8 8 4.6-.3 8-3.5 8-8V7l-8-4Z"
+                />
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="m9 12 2 2 4-4"
+                />
+              </svg>
+              <h3 class="feature-title" data-i18n="features.f1Title">三视图强锁形象</h3>
+              <p class="feature-desc" data-i18n="features.f1Desc">
+                8 位角色自带纯白标准三视图，无手奶蛋绝不偷长小手，四足奶狗稳住本来体态。
+              </p>
+            </article>
+
+            <article class="feature-item">
+              <svg class="feature-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <rect
+                  x="3"
+                  y="4"
+                  width="18"
+                  height="16"
+                  rx="2.5"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                />
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="m3 16 5-5 4 4 3-3 6 5"
+                />
+                <circle cx="8.5" cy="9" r="1.5" fill="currentColor" />
+              </svg>
+              <h3 class="feature-title" data-i18n="features.f2Title">画风自由不锁背景</h3>
+              <p class="feature-desc" data-i18n="features.f2Desc">
+                18 套原创画风只借笔触与配色，先铺空白画布重绘新场景，8 档比例随时切换。
+              </p>
+            </article>
+
+            <article class="feature-item">
+              <svg class="feature-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M4 6V4h16v2M12 4v16M9 20h6"
+                />
+              </svg>
+              <h3 class="feature-title" data-i18n="features.f3Title">本地配字清晰不糊</h3>
+              <p class="feature-desc" data-i18n="features.f3Desc">
+                10 套梗图模板、多条文字自由拖拽与竖排排版，中文由本地字体渲染并保留无字原图。
+              </p>
+            </article>
+
+            <article class="feature-item">
+              <svg class="feature-icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <rect
+                  x="4"
+                  y="5"
+                  width="16"
+                  height="11"
+                  rx="2"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                />
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                  d="M8 20h8M12 16v4"
+                />
+              </svg>
+              <h3 class="feature-title" data-i18n="features.f4Title">离线免费也能接云端</h3>
+              <p class="feature-desc" data-i18n="features.f4Desc">
+                本地显卡可免费离线出图（含低显存兼容模式），无独显电脑也能一键接入云端接口。
+              </p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="gallery">
+        <div class="container">
+          <div class="section-head">
+            <h2 class="section-title" data-i18n="gallery.title">本地实拍样图，未经人工修图</h2>
+            <p class="section-desc" data-i18n="gallery.desc">
+              全部由内置标准三视图与原创风格参考板直出，点击任意作品可放大查看。
+            </p>
+          </div>
+
+          <div class="gallery-grid">
+            <button type="button" class="gallery-item" data-gallery-index="0">
+              <span class="gallery-media">
+                <img
+                  src="assets/showcase/oil_pond_naiwa.webp"
+                  alt="大奶蛙 印象派厚涂池塘垂钓"
+                  width="760"
+                  height="1004"
+                  loading="lazy"
+                  decoding="async"
+                />
+              </span>
+              <span class="gallery-meta">
+                <strong data-i18n="gallery.g0Name">大奶蛙</strong>
+                <span data-i18n="gallery.g0Style">印象派厚涂</span>
+              </span>
+            </button>
+
+            <button type="button" class="gallery-item" data-gallery-index="1">
+              <span class="gallery-media">
+                <img
+                  src="assets/showcase/azure_xiaonaiwa.webp"
+                  alt="小奶蛙 晴空微风湖面听歌"
+                  width="760"
+                  height="1004"
+                  loading="lazy"
+                  decoding="async"
+                />
+              </span>
+              <span class="gallery-meta">
+                <strong data-i18n="gallery.g1Name">小奶蛙</strong>
+                <span data-i18n="gallery.g1Style">晴空微风</span>
+              </span>
+            </button>
+
+            <button type="button" class="gallery-item" data-gallery-index="2">
+              <span class="gallery-media">
+                <img
+                  src="assets/showcase/felt_naidan.webp"
+                  alt="奶蛋 羊毛毡手作山坡晒太阳"
+                  width="760"
+                  height="1004"
+                  loading="lazy"
+                  decoding="async"
+                />
+              </span>
+              <span class="gallery-meta">
+                <strong data-i18n="gallery.g2Name">奶蛋</strong>
+                <span data-i18n="gallery.g2Style">羊毛毡手作</span>
+              </span>
+            </button>
+
+            <button type="button" class="gallery-item" data-gallery-index="3">
+              <span class="gallery-media">
+                <img
+                  src="assets/showcase/ramen_ukiyoe_naiwa.webp"
+                  alt="大奶蛙 浮世绘木刻深夜拉面摊"
+                  width="760"
+                  height="1004"
+                  loading="lazy"
+                  decoding="async"
+                />
+              </span>
+              <span class="gallery-meta">
+                <strong data-i18n="gallery.g3Name">大奶蛙</strong>
+                <span data-i18n="gallery.g3Style">浮世绘木刻</span>
+              </span>
+            </button>
+
+            <button type="button" class="gallery-item" data-gallery-index="4">
+              <span class="gallery-media">
+                <img
+                  src="assets/showcase/shuimo_naishu.webp"
+                  alt="奶鼠 写意水墨观远山"
+                  width="760"
+                  height="1004"
+                  loading="lazy"
+                  decoding="async"
+                />
+              </span>
+              <span class="gallery-meta">
+                <strong data-i18n="gallery.g4Name">奶鼠</strong>
+                <span data-i18n="gallery.g4Style">写意水墨</span>
+              </span>
+            </button>
+
+            <button type="button" class="gallery-item" data-gallery-index="5">
+              <span class="gallery-media">
+                <img
+                  src="assets/showcase/picnic_group.webp"
+                  alt="大奶蛙与奶粉 柔雾晨光多人同框野餐"
+                  width="760"
+                  height="1004"
+                  loading="lazy"
+                  decoding="async"
+                />
+              </span>
+              <span class="gallery-meta">
+                <strong data-i18n="gallery.g5Name">大奶蛙与奶粉</strong>
+                <span data-i18n="gallery.g5Style">柔雾晨光多人同框</span>
+              </span>
+            </button>
+
+            <button type="button" class="gallery-item" data-gallery-index="6">
+              <span class="gallery-media">
+                <img
+                  src="assets/showcase/shuimo_sunglasses_xiaonaiwa.webp"
+                  alt="小奶蛙 写意水墨戴墨镜叉腰"
+                  width="760"
+                  height="1004"
+                  loading="lazy"
+                  decoding="async"
+                />
+              </span>
+              <span class="gallery-meta">
+                <strong data-i18n="gallery.g6Name">小奶蛙</strong>
+                <span data-i18n="gallery.g6Style">写意水墨戴墨镜</span>
+              </span>
+            </button>
+
+            <button type="button" class="gallery-item" data-gallery-index="7">
+              <span class="gallery-media">
+                <img
+                  src="assets/showcase/clay_nap_naifen.webp"
+                  alt="奶粉 黏土定格壁炉旁裹毛毯打盹"
+                  width="760"
+                  height="760"
+                  loading="lazy"
+                  decoding="async"
+                />
+              </span>
+              <span class="gallery-meta">
+                <strong data-i18n="gallery.g7Name">奶粉</strong>
+                <span data-i18n="gallery.g7Style">黏土定格打盹</span>
+              </span>
+            </button>
+
+            <button type="button" class="gallery-item" data-gallery-index="8">
+              <span class="gallery-media">
+                <img
+                  src="assets/showcase/riso_cafe_naiwa.webp"
+                  alt="大奶蛙 孔版复古印咖啡馆喝奶茶"
+                  width="760"
+                  height="1004"
+                  loading="lazy"
+                  decoding="async"
+                />
+              </span>
+              <span class="gallery-meta">
+                <strong data-i18n="gallery.g8Name">大奶蛙</strong>
+                <span data-i18n="gallery.g8Style">孔版复古印咖啡馆</span>
+              </span>
+            </button>
+          </div>
+        </div>
+      </section>
+
+      <section class="section section-tinted" id="cast">
+        <div class="container">
+          <div class="section-head">
+            <h2 class="section-title" data-i18n="cast.title">内置 8 位奶家族标准角色</h2>
+            <p class="section-desc" data-i18n="cast.desc">
+              每位角色都配好标准三视图，也支持在软件里两步自创专属新角色入库。
+            </p>
+          </div>
+
+          <div class="cast-grid">
+            <article class="cast-item">
+              <img
+                src="assets/characters/naiwa/front.webp"
+                alt="大奶蛙"
+                width="256"
+                height="256"
+                loading="lazy"
+                decoding="async"
+                data-i18n-attr="alt:cast.c0Name"
+              />
+              <h3 class="cast-name" data-i18n="cast.c0Name">大奶蛙</h3>
+              <p class="cast-note" data-i18n="cast.c0Note">双足暖黄大肚腩，棕褐手脚</p>
+            </article>
+
+            <article class="cast-item">
+              <img
+                src="assets/characters/xiaonaiwa/front.webp"
+                alt="小奶蛙"
+                width="256"
+                height="256"
+                loading="lazy"
+                decoding="async"
+                data-i18n-attr="alt:cast.c1Name"
+              />
+              <h3 class="cast-name" data-i18n="cast.c1Name">小奶蛙</h3>
+              <p class="cast-note" data-i18n="cast.c1Note">娇小圆胖无尾，温和微笑</p>
+            </article>
+
+            <article class="cast-item">
+              <img
+                src="assets/characters/naidan/front.webp"
+                alt="奶蛋"
+                width="256"
+                height="256"
+                loading="lazy"
+                decoding="async"
+                data-i18n-attr="alt:cast.c2Name"
+              />
+              <h3 class="cast-name" data-i18n="cast.c2Name">奶蛋</h3>
+              <p class="cast-note" data-i18n="cast.c2Note">光滑椭圆蛋形，无手无脚</p>
+            </article>
+
+            <article class="cast-item">
+              <img
+                src="assets/characters/naishu/front.webp"
+                alt="奶鼠"
+                width="256"
+                height="256"
+                loading="lazy"
+                decoding="async"
+                data-i18n-attr="alt:cast.c3Name"
+              />
+              <h3 class="cast-name" data-i18n="cast.c3Name">奶鼠</h3>
+              <p class="cast-note" data-i18n="cast.c3Note">大圆鼠耳，小门牙与卷尾</p>
+            </article>
+
+            <article class="cast-item">
+              <img
+                src="assets/characters/naidou/front.webp"
+                alt="奶豆"
+                width="256"
+                height="256"
+                loading="lazy"
+                decoding="async"
+                data-i18n-attr="alt:cast.c4Name"
+              />
+              <h3 class="cast-name" data-i18n="cast.c4Name">奶豆</h3>
+              <p class="cast-note" data-i18n="cast.c4Note">圆球身材配短脚，无手臂</p>
+            </article>
+
+            <article class="cast-item">
+              <img
+                src="assets/characters/naigou/front.webp"
+                alt="奶狗"
+                width="256"
+                height="256"
+                loading="lazy"
+                decoding="async"
+                data-i18n-attr="alt:cast.c5Name"
+              />
+              <h3 class="cast-name" data-i18n="cast.c5Name">奶狗</h3>
+              <p class="cast-note" data-i18n="cast.c5Note">四足棕垂耳，上翘暖黄尾</p>
+            </article>
+
+            <article class="cast-item">
+              <img
+                src="assets/characters/naimao/front.webp"
+                alt="奶猫"
+                width="256"
+                height="256"
+                loading="lazy"
+                decoding="async"
+                data-i18n-attr="alt:cast.c6Name"
+              />
+              <h3 class="cast-name" data-i18n="cast.c6Name">奶猫</h3>
+              <p class="cast-note" data-i18n="cast.c6Note">四足尖猫耳，弯翘长猫尾</p>
+            </article>
+
+            <article class="cast-item">
+              <img
+                src="assets/characters/naifen/front.webp"
+                alt="奶粉"
+                width="256"
+                height="256"
+                loading="lazy"
+                decoding="async"
+                data-i18n-attr="alt:cast.c7Name"
+              />
+              <h3 class="cast-name" data-i18n="cast.c7Name">奶粉</h3>
+              <p class="cast-note" data-i18n="cast.c7Note">柔粉圆润身躯，深灰手脚</p>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <section class="section" id="download">
+        <div class="container download-inner">
+          <div class="section-head">
+            <h2 class="section-title" data-i18n="download.title">下载解压，三步开画</h2>
+            <p class="section-desc" data-i18n="download.desc">
+              Windows 便携包免装环境，打开即可进入配置向导并开始创作。
+            </p>
+          </div>
+
+          <ol class="steps-grid">
+            <li class="step-item">
+              <span class="step-num" aria-hidden="true">1</span>
+              <h3 class="step-title" data-i18n="download.s1Title">下载 Windows 便携压缩包</h3>
+              <p class="step-desc" data-i18n="download.s1Desc">
+                点击下方按钮前往 GitHub 官方发布页获取最新版压缩包与校验文件。
+              </p>
+            </li>
+            <li class="step-item">
+              <span class="step-num" aria-hidden="true">2</span>
+              <h3 class="step-title" data-i18n="download.s2Title">解压并双击打开程序</h3>
+              <p class="step-desc" data-i18n="download.s2Desc">
+                解压到任意文件夹，双击 NaiwaStudio.exe（遇未签名提示点仍要运行）。
+              </p>
+            </li>
+            <li class="step-item">
+              <span class="step-num" aria-hidden="true">3</span>
+              <h3 class="step-title" data-i18n="download.s3Title">选择本地或云端引擎</h3>
+              <p class="step-desc" data-i18n="download.s3Desc">
+                跟随首次配置向导一键准备本地离线模型，或直接填入兼容的云端接口密钥。
+              </p>
+            </li>
+          </ol>
+
+          <div class="cta-row download-cta">
+            <a
+              class="btn btn-primary"
+              href="https://github.com/Fu-Jumping/naiwa-studio/releases/latest"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                  d="M12 3v12m0 0-5-5m5 5 5-5M5 19h14"
+                />
+              </svg>
+              <span data-i18n="cta.download">下载 Windows 便携包 (v{{APP_VERSION}})</span>
+            </a>
+            <a
+              class="btn btn-outline"
+              href="https://github.com/Fu-Jumping/naiwa-studio"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+                <path
+                  fill="currentColor"
+                  d="M12 2C6.477 2 2 6.484 2 12.017c0 4.425 2.865 8.18 6.839 9.504.5.092.682-.217.682-.483 0-.237-.008-.868-.013-1.703-2.782.605-3.369-1.343-3.369-1.343-.454-1.158-1.11-1.466-1.11-1.466-.908-.62.069-.608.069-.608 1.003.07 1.53 1.032 1.53 1.032.892 1.53 2.341 1.088 2.91.832.092-.647.35-1.088.636-1.338-2.22-.253-4.555-1.113-4.555-4.951 0-1.093.39-1.988 1.029-2.688-.103-.253-.446-1.272.098-2.65 0 0 .84-.27 2.75 1.026A9.564 9.564 0 0 1 12 6.844a9.59 9.59 0 0 1 2.504.337c1.909-1.296 2.747-1.027 2.747-1.027.546 1.379.202 2.398.1 2.651.64.7 1.028 1.595 1.028 2.688 0 3.848-2.339 4.695-4.566 4.943.359.309.678.92.678 1.855 0 1.338-.012 2.419-.012 2.747 0 .268.18.58.688.482A10.02 10.02 0 0 0 22 12.017C22 6.484 17.522 2 12 2Z"
+                />
+              </svg>
+              <span data-i18n="cta.repo">查看 GitHub 仓库</span>
+            </a>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="site-footer">
+      <div class="container footer-inner">
+        <div class="footer-brand">
+          <strong class="footer-name">Naiwa Studio</strong>
+          <p class="footer-note" data-i18n="footer.license">
+            遵循 GNU AGPL-3.0 开源协议，仅用于开源技术研究与个人非商业娱乐创作。
+          </p>
+        </div>
+
+        <nav class="footer-links" aria-label="相关链接" data-i18n-attr="aria-label:footer.aria">
+          <a
+            href="https://github.com/Fu-Jumping/naiwa-studio"
+            target="_blank"
+            rel="noopener noreferrer"
+            data-i18n="footer.repo"
+          >
+            GitHub 仓库
+          </a>
+          <a
+            href="https://github.com/Fu-Jumping/naiwa-studio/releases"
+            target="_blank"
+            rel="noopener noreferrer"
+            data-i18n="footer.releases"
+          >
+            发布历史
+          </a>
+          <a
+            href="https://github.com/Fu-Jumping/naiwa-studio/blob/master/docs/guides/quickstart.md"
+            target="_blank"
+            rel="noopener noreferrer"
+            data-i18n="footer.quickstart"
+          >
+            快速上手指南
+          </a>
+          <a
+            href="https://github.com/Fu-Jumping/naiwa-studio/blob/master/CHANGELOG.md"
+            target="_blank"
+            rel="noopener noreferrer"
+            data-i18n="footer.changelog"
+          >
+            更新日志
+          </a>
+        </nav>
+      </div>
+    </footer>
+
+    <dialog class="lightbox" id="lightbox" aria-labelledby="lightbox-caption">
+      <div class="lightbox-surface">
+        <div class="lightbox-bar">
+          <p class="lightbox-caption" id="lightbox-caption"></p>
+          <button
+            type="button"
+            class="icon-btn"
+            id="lightbox-close"
+            aria-label="关闭大图"
+            data-i18n-attr="aria-label:lightbox.close"
+          >
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                d="M6 6l12 12M18 6 6 18"
+              />
+            </svg>
+          </button>
+        </div>
+
+        <div class="lightbox-stage">
+          <button
+            type="button"
+            class="icon-btn lightbox-nav"
+            id="lightbox-prev"
+            aria-label="上一张"
+            data-i18n-attr="aria-label:lightbox.prev"
+          >
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                d="m15 18-6-6 6-6"
+              />
+            </svg>
+          </button>
+
+          <img id="lightbox-image" src="assets/showcase/oil_pond_naiwa.webp" alt="" />
+
+          <button
+            type="button"
+            class="icon-btn lightbox-nav"
+            id="lightbox-next"
+            aria-label="下一张"
+            data-i18n-attr="aria-label:lightbox.next"
+          >
+            <svg class="icon" viewBox="0 0 24 24" aria-hidden="true" focusable="false">
+              <path
+                fill="none"
+                stroke="currentColor"
+                stroke-width="2"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+                d="m9 18 6-6-6-6"
+              />
+            </svg>
+          </button>
+        </div>
+      </div>
+    </dialog>
+
+    <script src="main.js" defer></script>
+  </body>
+</html>
