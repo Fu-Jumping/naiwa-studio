@@ -174,6 +174,7 @@
 
                 <div class="artwork-frame" id="artwork-frame">
                   <img id="stage-image" src="assets/showcase/rainy_store_naiwa.png" alt="当前生成的奶蛙作品" />
+                  <video id="stage-video" class="stage-video-player" controls loop playsinline muted hidden></video>
                   <div class="caption-overlay" id="caption-overlay" data-skip-if-rendered="true" hidden></div>
                   <div class="gen-progress-overlay" id="gen-progress-overlay" hidden role="status" aria-live="polite">
                     <div class="spinner" aria-hidden="true"></div>
@@ -192,6 +193,14 @@
                   <button type="button" class="tool-btn" id="open-post-caption-btn" title="为当前成图叠加表情包文字">
                     <i class="ph ph-text-t" aria-hidden="true"></i>
                     <span>后期配字</span>
+                  </button>
+                  <button type="button" class="tool-btn" id="open-video-gen-stage-btn" title="用当前画面生成动态视频或 GIF">
+                    <i class="ph ph-film-strip" aria-hidden="true"></i>
+                    <span>转视频</span>
+                  </button>
+                  <button type="button" class="tool-btn" id="open-video-detail-stage-btn" hidden title="查看视频详情并截取片段转 GIF">
+                    <i class="ph ph-scissors" aria-hidden="true"></i>
+                    <span>截 GIF</span>
                   </button>
                   <button type="button" class="icon-btn icon-btn-bordered" id="copy-stage-btn" aria-label="复制图片" title="复制图片到剪贴板">
                     <i class="ph ph-copy" aria-hidden="true"></i>
@@ -262,6 +271,10 @@
                       <button type="button" class="tool-btn" id="multi-focus-caption-btn">
                         <i class="ph ph-text-t" aria-hidden="true"></i>
                         <span>后期配字</span>
+                      </button>
+                      <button type="button" class="tool-btn" id="multi-focus-video-btn" title="用当前候选图生成视频或动图">
+                        <i class="ph ph-film-strip" aria-hidden="true"></i>
+                        <span>转视频</span>
                       </button>
                       <button type="button" class="icon-btn icon-btn-bordered" id="multi-focus-copy-btn" aria-label="复制当前图片" title="复制图片到剪贴板">
                         <i class="ph ph-copy" aria-hidden="true"></i>
@@ -730,6 +743,7 @@
                 <option value="multi">单次多张</option>
                 <option value="batch">角色套图</option>
                 <option value="captioned">已配字作品</option>
+                <option value="video">视频与动图</option>
               </select>
               <select id="works-sort-select" class="native-select works-select" aria-label="排序方式">
                 <option value="newest">最新生成</option>
@@ -1292,6 +1306,68 @@
                 </div>
               </div>
             </div>
+
+            <div class="settings-block" data-search-text="视频 动图 GIF MP4 百炼 万相 HappyWan MiniMax 海螺 H3 火山方舟 Seedance OpenAI FFmpeg">
+              <div class="settings-block-head">
+                <div class="settings-block-title">视频接口配置</div>
+                <span class="status-pill" id="setting-video-badge">未配置</span>
+              </div>
+              <div class="settings-card-group">
+                <div class="settings-row settings-row-col">
+                  <label for="video-provider-select" class="wb-row-label">视频平台</label>
+                  <select id="video-provider-select" class="native-select"></select>
+                </div>
+                <div class="settings-row settings-row-col">
+                  <label for="video-region-select" class="wb-row-label">区域与地址预设</label>
+                  <select id="video-region-select" class="native-select"></select>
+                </div>
+                <div class="settings-row settings-row-col">
+                  <label for="video-url-input" class="wb-row-label">接口地址（Base URL）</label>
+                  <input type="url" id="video-url-input" class="popover-input" placeholder="https://dashscope.aliyuncs.com/api/v1" />
+                </div>
+                <div id="video-domain-warn" class="cloud-test-result err" hidden role="alert"></div>
+                <div class="settings-row settings-row-col">
+                  <label for="video-model-select" class="wb-row-label">默认模型</label>
+                  <select id="video-model-select" class="native-select"></select>
+                  <input type="text" id="video-custom-model-input" class="popover-input" placeholder="输入自定义模型名称或接入点 ID" hidden />
+                </div>
+                <div class="settings-row settings-row-col">
+                  <div class="settings-key-head">
+                    <label for="video-key-input" class="wb-row-label">视频 API Key（仅保存在本机，绝不回传明文）</label>
+                    <button type="button" class="mini-action-btn" id="clear-video-key-btn" hidden>清除已存密钥</button>
+                  </div>
+                  <input type="password" id="video-key-input" class="popover-input" placeholder="请输入视频 API Key（留空保持原有密钥）" />
+                </div>
+                <div class="settings-row settings-row-col">
+                  <div class="settings-key-head">
+                    <label for="ffmpeg-path-input" class="wb-row-label">FFmpeg 动图转换工具（可选，用于转 GIF 与视频加字）</label>
+                    <span class="status-pill" id="setting-ffmpeg-badge">未安装</span>
+                  </div>
+                  <div class="input-with-action">
+                    <input type="text" id="ffmpeg-path-input" class="popover-input" placeholder="留空自动探测本机 FFmpeg" />
+                    <button type="button" class="pill-btn" id="install-ffmpeg-btn">
+                      <i class="ph ph-download-simple" aria-hidden="true"></i>
+                      <span>一键安装 FFmpeg</span>
+                    </button>
+                  </div>
+                  <div class="install-progress-wrap" id="ffmpeg-install-progress-wrap" hidden>
+                    <div class="onboard-progress-head">
+                      <span id="ffmpeg-install-status-text">准备下载…</span>
+                      <span id="ffmpeg-install-pct">0%</span>
+                    </div>
+                    <div class="progress-bar-track onboard-track">
+                      <div class="progress-bar-fill" id="ffmpeg-install-bar-fill"></div>
+                    </div>
+                    <button type="button" class="mini-action-btn" id="cancel-ffmpeg-install-btn" hidden>取消下载</button>
+                  </div>
+                </div>
+                <div id="video-test-result" class="cloud-test-result" hidden role="status" aria-live="polite"></div>
+                <div class="settings-save-bar">
+                  <button type="button" class="pill-btn" id="test-video-btn">测试视频连通</button>
+                  <button type="button" class="pill-btn pill-btn-accent" id="save-video-settings-btn">保存视频配置</button>
+                </div>
+              </div>
+            </div>
           </div>
 
           <!-- TAB: Storage & Wizard -->
@@ -1638,7 +1714,38 @@
       <div class="post-preview-stage detail-preview-stage">
         <div class="post-preview-frame">
           <img id="work-detail-img" src="" alt="作品大图" />
+          <video id="work-detail-video" class="detail-video-player" controls loop playsinline hidden></video>
           <div class="caption-overlay" id="work-detail-caption" hidden></div>
+        </div>
+      </div>
+      <div class="detail-video-bar" id="work-detail-video-bar" hidden>
+        <div class="mini-seg" id="detail-media-mode-seg" role="group" aria-label="媒体预览格式">
+          <button type="button" class="mini-seg-btn active" data-media-mode="mp4">
+            <i class="ph ph-play" aria-hidden="true"></i>
+            <span>MP4 视频</span>
+          </button>
+          <button type="button" class="mini-seg-btn" data-media-mode="gif">
+            <i class="ph ph-gif" aria-hidden="true"></i>
+            <span>GIF 动图</span>
+          </button>
+        </div>
+        <div class="detail-clip-row" id="detail-clip-gif-box">
+          <label class="clip-field"><span>开始秒</span><input type="number" id="clip-start-input" class="clip-num-input" min="0" step="0.1" value="0" /></label>
+          <label class="clip-field"><span>结束秒</span><input type="number" id="clip-end-input" class="clip-num-input" min="0.2" step="0.1" value="5" /></label>
+          <select id="clip-width-select" class="native-select native-select-compact" aria-label="动图宽度">
+            <option value="320">320px</option>
+            <option value="480" selected>480px</option>
+            <option value="640">640px</option>
+          </select>
+          <select id="clip-fps-select" class="native-select native-select-compact" aria-label="动图帧率">
+            <option value="10">10fps</option>
+            <option value="12" selected>12fps</option>
+            <option value="15">15fps</option>
+          </select>
+          <button type="button" class="tool-btn" id="clip-gif-submit-btn">
+            <i class="ph ph-scissors" aria-hidden="true"></i>
+            <span>截取片段转 GIF</span>
+          </button>
         </div>
       </div>
       <div class="work-detail-meta" id="work-detail-meta"></div>
@@ -1651,6 +1758,10 @@
         <button type="button" class="tool-btn" id="work-detail-caption-btn">
           <i class="ph ph-text-t" aria-hidden="true"></i>
           <span>后期配字</span>
+        </button>
+        <button type="button" class="tool-btn" id="work-detail-video-btn" title="生成动态视频或 GIF">
+          <i class="ph ph-film-strip" aria-hidden="true"></i>
+          <span>转视频</span>
         </button>
         <button type="button" class="icon-btn icon-btn-bordered" id="work-detail-copy-btn" aria-label="复制图片" title="复制图片到剪贴板">
           <i class="ph ph-copy" aria-hidden="true"></i>
@@ -1671,6 +1782,10 @@
         <a class="tool-btn" id="work-detail-download-orig-btn" href="" download="naiwa-original.png" hidden>
           <i class="ph ph-image" aria-hidden="true"></i>
           <span>下载原图</span>
+        </a>
+        <a class="tool-btn" id="work-detail-download-gif-btn" href="" download="naiwa-work.gif" hidden>
+          <i class="ph ph-gif" aria-hidden="true"></i>
+          <span>下载 GIF</span>
         </a>
         <a class="tool-btn tool-btn-accent" id="work-detail-download-btn" href="" download="naiwa-work.png">
           <i class="ph ph-download-simple" aria-hidden="true"></i>
@@ -1820,6 +1935,117 @@
         <span>选用</span>
         <i class="ph ph-arrow-right" aria-hidden="true"></i>
       </button>
+    </div>
+  </dialog>
+
+  <!-- DIALOG 7: Dynamic Model-Driven Cloud Video & GIF Modal -->
+  <dialog id="video-gen-dialog" closedby="any" aria-labelledby="video-gen-title" class="app-dialog app-dialog-wide video-gen-dialog">
+    <div class="dialog-header">
+      <h2 id="video-gen-title">生成动态视频 / 动图</h2>
+      <button type="button" class="icon-btn" data-close-dialog="video-gen-dialog" aria-label="关闭">
+        <i class="ph ph-x" aria-hidden="true"></i>
+      </button>
+    </div>
+    <div class="dialog-body vgen-body">
+      <div class="mini-seg mini-seg-4" id="vgen-mode-seg" role="group" aria-label="视频生成模式">
+        <button type="button" class="mini-seg-btn active" data-vgen-mode="i2v"><i class="ph ph-image" aria-hidden="true"></i><span>图生视频</span></button>
+        <button type="button" class="mini-seg-btn" data-vgen-mode="fl2v"><i class="ph ph-arrows-left-right" aria-hidden="true"></i><span>首尾帧</span></button>
+        <button type="button" class="mini-seg-btn" data-vgen-mode="r2v"><i class="ph ph-stack" aria-hidden="true"></i><span>多图参考</span></button>
+        <button type="button" class="mini-seg-btn" data-vgen-mode="t2v"><i class="ph ph-text-t" aria-hidden="true"></i><span>纯文生</span></button>
+      </div>
+
+      <div class="vgen-grid-2">
+        <label class="vgen-field">
+          <span class="wb-row-label">视频平台</span>
+          <select id="vgen-provider-select" class="native-select"></select>
+        </label>
+        <label class="vgen-field">
+          <span class="wb-row-label">视频模型</span>
+          <select id="vgen-model-select" class="native-select"></select>
+          <input type="text" id="vgen-custom-model-input" class="popover-input" placeholder="输入自定义模型名称" hidden />
+        </label>
+      </div>
+
+      <div id="vgen-domain-warn" class="cloud-test-result err vgen-warn-row" hidden role="alert">
+        <span id="vgen-domain-warn-text"></span>
+        <button type="button" class="mini-action-btn" id="vgen-warn-open-settings-btn">去设置地址</button>
+      </div>
+
+      <div class="vgen-media-section" id="vgen-media-section">
+        <div class="vgen-frame-pair">
+          <div class="vgen-frame-card" id="vgen-first-frame-wrap">
+            <img id="vgen-first-frame-img" src="" alt="首帧参考" />
+            <span class="vgen-frame-tag">首帧</span>
+          </div>
+          <div class="vgen-frame-card" id="vgen-last-frame-wrap" hidden>
+            <img id="vgen-last-frame-img" src="" alt="尾帧参考" hidden />
+            <span class="vgen-frame-tag">尾帧</span>
+            <select id="vgen-last-frame-select" class="native-select native-select-compact" aria-label="选择尾帧作品"></select>
+          </div>
+        </div>
+        <label class="inline-switch-chip" id="vgen-r2v-wrap" hidden>
+          <input type="checkbox" switch role="switch" id="vgen-include-sheet-check" class="toggle-switch toggle-switch-sm" checked />
+          <span>附加角色三视图作为身份参考</span>
+        </label>
+      </div>
+
+      <div class="vgen-section">
+        <div class="wb-section-head"><span class="wb-title">时长与清晰度</span></div>
+        <div class="vgen-dur-chips" id="vgen-dur-chips"></div>
+        <div class="vgen-dur-row" id="vgen-dur-continuous-wrap">
+          <input type="range" id="vgen-dur-range" class="vgen-range" min="2" max="15" step="1" value="5" aria-label="视频时长滑块" />
+          <label class="clip-field">
+            <input type="number" id="vgen-dur-input" class="clip-num-input" min="2" max="15" step="1" value="5" aria-label="视频时长秒数" />
+            <span>秒</span>
+          </label>
+        </div>
+        <div class="vgen-grid-2">
+          <label class="vgen-field">
+            <span class="wb-row-label">清晰度</span>
+            <select id="vgen-resolution-select" class="native-select"></select>
+          </label>
+          <label class="vgen-field">
+            <span class="wb-row-label">画面比例</span>
+            <select id="vgen-ratio-select" class="native-select"></select>
+          </label>
+        </div>
+        <div class="vgen-switch-row">
+          <label class="inline-switch-chip" id="vgen-audio-wrap">
+            <input type="checkbox" switch role="switch" id="vgen-audio-switch" class="toggle-switch toggle-switch-sm" />
+            <span><i class="ph ph-speaker-high" aria-hidden="true"></i> 生成声音</span>
+          </label>
+          <label class="inline-switch-chip">
+            <input type="checkbox" switch role="switch" id="vgen-autogif-switch" class="toggle-switch toggle-switch-sm" checked />
+            <span><i class="ph ph-gif" aria-hidden="true"></i> 同时压制循环 GIF</span>
+          </label>
+        </div>
+      </div>
+
+      <div class="vgen-section">
+        <div class="wb-section-head"><span class="wb-title">动作预设</span></div>
+        <div class="vgen-motion-grid" id="vgen-motion-grid"></div>
+        <textarea id="vgen-custom-motion" class="wb-textarea" rows="2" maxlength="600" placeholder="可选：补充镜头推进、表情变化或剧情细节…"></textarea>
+      </div>
+
+      <div class="vgen-cost-bar" id="vgen-cost-bar" role="status" aria-live="polite">
+        <i class="ph ph-warning" id="vgen-cost-icon" aria-hidden="true" hidden></i>
+        <span id="vgen-cost-text">预估参考费用计算中…</span>
+      </div>
+    </div>
+    <div class="dialog-footer detail-footer">
+      <div class="detail-footer-left">
+        <button type="button" class="tool-btn" id="vgen-open-settings-btn">
+          <i class="ph ph-sliders-horizontal" aria-hidden="true"></i>
+          <span>视频接口设置</span>
+        </button>
+      </div>
+      <div class="detail-footer-right">
+        <button type="button" class="pill-btn" data-close-dialog="video-gen-dialog">取消</button>
+        <button type="button" class="pill-btn pill-btn-accent" id="vgen-submit-btn">
+          <i class="ph ph-film-strip" aria-hidden="true"></i>
+          <span>开始生成视频</span>
+        </button>
+      </div>
     </div>
   </dialog>
 

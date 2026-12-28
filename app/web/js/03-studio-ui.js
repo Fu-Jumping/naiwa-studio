@@ -12,10 +12,11 @@
 
     const plannedTotal = isRunningThisRun ? job.totalCount : run.items.length;
     const isMultiStage = plannedTotal > 1 || run.items.length > 1;
+    const startedAt = (job && job === state.activeVideoJob) ? state.videoJobStartedAt : state.jobStartedAt;
     if (isMultiStage) {
       const banner = $("#multi-streaming-banner");
       banner.hidden = false;
-      $("#multi-streaming-text").textContent = `${job.stageText || "正在生成…"}${formatElapsed(state.jobStartedAt)}`;
+      $("#multi-streaming-text").textContent = `${job.stageText || "正在生成…"}${formatElapsed(startedAt)}`;
       const overallPct = Math.min(
         98,
         Math.round(
@@ -27,7 +28,7 @@
       const singleOverlay = $("#gen-progress-overlay");
       singleOverlay.hidden = false;
       const pct = job.stepTotal > 0 ? Math.max(8, Math.round((job.stepCurrent / job.stepTotal) * 100)) : 12;
-      $("#progress-step").textContent = `${job.stageText || "正在生成…"}${formatElapsed(state.jobStartedAt)}`;
+      $("#progress-step").textContent = `${job.stageText || "正在生成…"}${formatElapsed(startedAt)}`;
       $("#progress-bar-fill").style.inlineSize = `${pct}%`;
     }
   }
@@ -36,13 +37,11 @@
     if (!characters.length || !styleWorlds.length) return;
     const chars = getSelectedChars();
     const run = getActiveRun();
-    const activeJob = state.activeJob;
-    const isJobActive = !!(
-      activeJob &&
-      activeJob.status !== "completed" &&
-      activeJob.status !== "failed" &&
-      activeJob.status !== "cancelled"
-    );
+    const activeImgJob = state.activeJob && state.activeJob.status !== "completed" && state.activeJob.status !== "failed" && state.activeJob.status !== "cancelled" ? state.activeJob : null;
+    const activeVidJob = state.activeVideoJob && state.activeVideoJob.status !== "completed" && state.activeVideoJob.status !== "failed" && state.activeVideoJob.status !== "cancelled" ? state.activeVideoJob : null;
+    const activeJob = (activeVidJob && activeVidJob.runId === run.id) ? activeVidJob : activeImgJob;
+    const activeStartedAt = (activeJob && activeJob === activeVidJob) ? state.videoJobStartedAt : state.jobStartedAt;
+    const isJobActive = Boolean(activeJob);
     const isRunningThisRun = isJobActive && !activeJob.rerollWorkId && activeJob.runId === run.id;
     const isRerollingInRun = isJobActive && !!activeJob.rerollWorkId && (run.items || []).some((it) => it.id === activeJob.rerollWorkId);
 
@@ -65,8 +64,12 @@
       const artworkFrame = $("#artwork-frame");
       const actionBar = $("#single-artwork-actions");
       const stageImg = $("#stage-image");
+      const stageVideo = $("#stage-video");
       const starBtn = $("#star-run-btn");
       const capBtn = $("#open-post-caption-btn");
+      const vidGenBtn = $("#open-video-gen-stage-btn");
+      const vidDetailBtn = $("#open-video-detail-stage-btn");
+      const regenBtn = $("#regenerate-btn");
       const copyBtn = $("#copy-stage-btn");
       const dlOrigBtn = $("#download-orig-stage-btn");
       const dlBtn = $("#download-stage-btn");
@@ -76,34 +79,88 @@
       if (actionBar) actionBar.hidden = !item;
 
       if (item) {
-        const displayUrl = getWorkDisplayUrl(item);
+        const isVid = isVideoWork(item);
+        const dlInfo = getWorkDownloadInfo(item);
         const hasCap = getWorkCaptionActive(item);
         artworkFrame.classList.remove("is-empty-stage");
-        stageImg.src = displayUrl;
-        stageImg.hidden = false;
-        dlBtn.href = displayUrl;
+        if (isVid) {
+          const vidUrl = dlInfo.href;
+          const posterUrl = safeAssetUrl(item.captionedImage || item.poster || item.image);
+          stageImg.hidden = true;
+          stageImg.removeAttribute("src");
+          $("#caption-overlay").hidden = true;
+          if (stageVideo) {
+            if (stageVideo.dataset.currentSrc !== vidUrl) {
+              stageVideo.src = vidUrl;
+              stageVideo.dataset.currentSrc = vidUrl;
+            }
+            stageVideo.poster = posterUrl;
+            stageVideo.hidden = false;
+          }
+          if (vidGenBtn) vidGenBtn.hidden = true;
+          if (vidDetailBtn) vidDetailBtn.hidden = false;
+          if (copyBtn) copyBtn.hidden = true;
+          if (regenBtn) regenBtn.hidden = true;
+          if (dlOrigBtn) {
+            dlOrigBtn.hidden = !item.captionedVideo;
+            if (item.captionedVideo) {
+              const origInfo = getWorkDownloadInfo(item, { preferOrig: true });
+              dlOrigBtn.href = origInfo.href;
+              dlOrigBtn.download = origInfo.filename;
+            } else {
+              dlOrigBtn.removeAttribute("href");
+            }
+          }
+        } else {
+          if (stageVideo) {
+            stageVideo.pause();
+            stageVideo.hidden = true;
+            stageVideo.removeAttribute("src");
+            stageVideo.dataset.currentSrc = "";
+          }
+          stageImg.src = dlInfo.href;
+          stageImg.hidden = false;
+          if (vidGenBtn) vidGenBtn.hidden = false;
+          if (vidDetailBtn) vidDetailBtn.hidden = true;
+          if (copyBtn) { copyBtn.hidden = false; copyBtn.disabled = false; }
+          if (regenBtn) regenBtn.hidden = false;
+          if (dlOrigBtn) {
+            dlOrigBtn.hidden = !item.captionedImage;
+            if (item.captionedImage) {
+              const origInfo = getWorkDownloadInfo(item, { preferOrig: true });
+              dlOrigBtn.href = origInfo.href;
+              dlOrigBtn.download = origInfo.filename;
+            } else {
+              dlOrigBtn.removeAttribute("href");
+            }
+          }
+          applyCaptionOverlay($("#caption-overlay"), item);
+        }
+        dlBtn.href = dlInfo.href;
+        dlBtn.download = dlInfo.filename;
         dlBtn.classList.remove("disabled");
         dlBtn.removeAttribute("aria-disabled");
         starBtn.disabled = false;
         capBtn.disabled = false;
         capBtn.classList.toggle("has-caption", hasCap);
-        if (copyBtn) copyBtn.disabled = false;
-        if (dlOrigBtn) {
-          dlOrigBtn.hidden = !item.captionedImage;
-          if (item.captionedImage) dlOrigBtn.href = safeAssetUrl(item.image);
-          else dlOrigBtn.removeAttribute("href");
-        }
         starBtn.classList.toggle("starred", !!item.starred);
-        applyCaptionOverlay($("#caption-overlay"), item);
       } else {
         artworkFrame.classList.add("is-empty-stage");
         stageImg.removeAttribute("src");
         stageImg.hidden = true;
+        if (stageVideo) {
+          stageVideo.pause();
+          stageVideo.hidden = true;
+          stageVideo.removeAttribute("src");
+          stageVideo.dataset.currentSrc = "";
+        }
         $("#caption-overlay").hidden = true;
         starBtn.disabled = true;
         starBtn.classList.remove("starred");
         capBtn.disabled = true;
         capBtn.classList.remove("has-caption");
+        if (vidGenBtn) vidGenBtn.hidden = true;
+        if (vidDetailBtn) vidDetailBtn.hidden = true;
         if (copyBtn) copyBtn.disabled = true;
         if (dlOrigBtn) {
           dlOrigBtn.hidden = true;
@@ -118,7 +175,7 @@
       if (isGeneratingSingle) {
         singleOverlay.hidden = false;
         const pct = activeJob.stepTotal > 0 ? Math.max(8, Math.round((activeJob.stepCurrent / activeJob.stepTotal) * 100)) : 12;
-        $("#progress-step").textContent = `${activeJob.stageText || "正在生成…"}${formatElapsed(state.jobStartedAt)}`;
+        $("#progress-step").textContent = `${activeJob.stageText || "正在生成…"}${formatElapsed(activeStartedAt)}`;
         $("#progress-bar-fill").style.inlineSize = `${pct}%`;
       } else {
         singleOverlay.hidden = true;
@@ -344,6 +401,7 @@
       const isRerollingThis = Boolean(runningJob?.rerollWorkId && runningJob.rerollWorkId === item.id);
       const card = document.createElement("article");
       card.className = `batch-item-card${idx === state.multiFocusIndex ? " focused" : ""}`;
+      const dlInfo = getWorkDownloadInfo(item);
       card.innerHTML = `
         <div class="batch-item-media${hasCap ? " has-caption" : ""}${isRerollingThis ? " batch-card-rerolling" : ""}" data-focus-pick="${idx}" role="button" tabindex="0" aria-label="聚焦查看 ${escHtml(cardTitle)}">
           <img src="${escHtml(dispUrl)}" alt="${escHtml(cardTitle)}" loading="lazy" />
@@ -365,7 +423,7 @@
             <button type="button" class="icon-btn icon-btn-sm" data-reroll-item="${escHtml(item.id)}" title="单张重抽" aria-label="重抽 ${escHtml(cardTitle)}" ${isRerollingThis ? "disabled" : ""}>
               <i class="ph ph-arrows-clockwise" aria-hidden="true"></i>
             </button>
-            <a class="icon-btn icon-btn-sm" href="${escHtml(dispUrl)}" download="naiwa-${escHtml(item.id)}.png" title="保存此张" aria-label="保存 ${escHtml(cardTitle)}">
+            <a class="icon-btn icon-btn-sm" href="${escHtml(dlInfo.href)}" download="${escHtml(dlInfo.filename)}" title="保存此张" aria-label="保存 ${escHtml(cardTitle)}">
               <i class="ph ph-download-simple" aria-hidden="true"></i>
             </a>
           </div>
@@ -420,7 +478,9 @@
       $("#multi-focus-caption-btn").classList.toggle("has-caption", getWorkCaptionActive(curItem));
       if ($("#multi-focus-copy-btn")) $("#multi-focus-copy-btn").disabled = isRerollingCur;
       $("#multi-focus-reroll-btn").disabled = isRerollingCur;
-      $("#multi-focus-download-btn").href = curUrl;
+      const curDl = getWorkDownloadInfo(curItem);
+      $("#multi-focus-download-btn").href = curDl.href;
+      $("#multi-focus-download-btn").download = curDl.filename;
 
       const strip = $("#multi-focus-strip");
       strip.textContent = "";

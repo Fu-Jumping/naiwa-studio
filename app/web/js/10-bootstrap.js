@@ -16,6 +16,7 @@
       outfitPresets = presets.outfits || [];
       outfitCategories = presets.outfit_categories || [];
       creationTypes = presets.creation_types || [];
+      videoModelsCatalog = presets.video_models || null;
       aspectRatios = presets.aspect_ratios.map((r) => r.id);
       sessions = boot.sessions || [];
       serverSettings = boot.settings || {};
@@ -44,6 +45,7 @@
       $$("#setting-queue-seg .mini-seg-btn").forEach((x) => x.classList.toggle("active", x.dataset.queueMode === (serverSettings.queue_mode || "queue")));
 
       renderScenePresetsAndRatios();
+      populateVideoSettingsSelects();
       applyScheme(getCurrentScheme(), false);
       setStudioLayout(serverSettings.layout || "chat", false);
       syncEnvironmentUI(true);

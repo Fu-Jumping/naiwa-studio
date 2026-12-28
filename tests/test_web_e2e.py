@@ -665,6 +665,171 @@ class TestWebE2E(unittest.TestCase):
         self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
         self.assertEqual(failed_reqs, [], f"HTTP >=400 requests: {failed_reqs}")
 
+    def test_video_ui_settings_modal_playback_and_clip_gif(self) -> None:
+        import subprocess
+        import urllib.parse
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from app.video_transcoder import find_ffmpeg_executable
+
+        ffmpeg_exe = find_ffmpeg_executable()
+        if ffmpeg_exe is None:
+            self.skipTest("Local ffmpeg executable not available")
+
+        mp4_path = Path(self._tmp.name) / "e2e_vid.mp4"
+        res = subprocess.run(
+            [
+                str(ffmpeg_exe), "-y", "-hide_banner", "-loglevel", "error",
+                "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+                "-t", "2", "-c:v", "mpeg4", "-q:v", "4", "-c:a", "aac", "-b:a", "64k", "-shortest",
+                str(mp4_path),
+            ],
+            capture_output=True, text=True, check=False,
+        )
+        self.assertEqual(res.returncode, 0, res.stderr)
+        mp4_bytes = mp4_path.read_bytes()
+
+        class _VideoMockHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def _send_json(self, code: int, obj: dict) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path == "/api/v1/tasks/naiwa-connectivity-probe":
+                    self._send_json(404, {"code": "TaskNotFound", "message": "not found"})
+                    return
+                if parsed.path.startswith("/api/v1/tasks/"):
+                    port = self.server.server_address[1]
+                    self._send_json(
+                        200,
+                        {"output": {"task_status": "SUCCEEDED", "video_url": f"http://127.0.0.1:{port}/media/e2e.mp4"}},
+                    )
+                    return
+                if parsed.path == "/media/e2e.mp4":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Length", str(len(mp4_bytes)))
+                    self.end_headers()
+                    self.wfile.write(mp4_bytes)
+                    return
+                self._send_json(404, {"message": "not found"})
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                if length > 0:
+                    self.rfile.read(length)
+                self._send_json(200, {"output": {"task_id": "ds-e2e-1", "task_status": "PENDING"}})
+
+        vmock = ThreadingHTTPServer(("127.0.0.1", 0), _VideoMockHandler)
+        vbase = f"http://127.0.0.1:{vmock.server_address[1]}/api/v1"
+        vthread = threading.Thread(target=vmock.serve_forever, daemon=True)
+        vthread.start()
+
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        failed_reqs: list[str] = []
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True)
+                ctx = None
+                try:
+                    ctx = browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="dark")
+                    page = ctx.new_page()
+                    page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+                    page.on("pageerror", lambda e: page_errors.append(str(e)))
+                    page.on("response", lambda r: failed_reqs.append(f"{r.status} {r.url}") if r.status >= 400 else None)
+
+                    page.goto(self.url, wait_until="networkidle")
+                    page.wait_for_timeout(300)
+
+                    # 1. Settings -> Video Interface: 4 providers, happywan public-domain warning, test & save
+                    page.locator("#open-engine-btn").click()
+                    page.wait_for_function("() => document.querySelector('#settings-dialog')?.open === true", timeout=5000)
+                    self.assertEqual(page.locator("#video-provider-select option").count(), 4)
+                    page.locator("#video-provider-select").select_option("dashscope_wan")
+                    page.locator("#video-model-select").select_option("happywan")
+                    self.assertFalse(page.locator("#video-domain-warn").is_hidden())
+                    page.locator("#video-model-select").select_option("wan2.6-i2v-flash")
+                    self.assertTrue(page.locator("#video-domain-warn").is_hidden())
+                    page.locator("#video-url-input").fill(vbase)
+                    page.locator("#video-key-input").fill("sk-e2e-video-123456")
+                    page.locator("#test-video-btn").click()
+                    page.wait_for_function(
+                        "() => document.querySelector('#video-test-result')?.classList.contains('ok')",
+                        timeout=8000,
+                    )
+                    page.locator("#save-video-settings-btn").click()
+                    page.wait_for_function(
+                        "() => document.querySelector('#setting-video-badge')?.textContent?.trim() === '已配置'",
+                        timeout=5000,
+                    )
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(200)
+
+                    # 2. Open "转视频" modal: dynamic duration range (45s vs 15s) & high-cost warning
+                    page.locator("#open-video-gen-stage-btn").click()
+                    page.wait_for_function("() => document.querySelector('#video-gen-dialog')?.open === true", timeout=5000)
+                    self.assertEqual(page.locator("#vgen-dur-range").get_attribute("max"), "15")
+                    page.locator("#vgen-model-select").select_option("happywan")
+                    self.assertEqual(page.locator("#vgen-dur-range").get_attribute("max"), "45")
+                    page.locator("#vgen-model-select").select_option("wan2.6-i2v-flash")
+                    page.locator("#vgen-dur-input").fill("15")
+                    page.locator("#vgen-dur-input").dispatch_event("change")
+                    self.assertTrue("warn" in (page.locator("#vgen-cost-bar").get_attribute("class") or ""))
+
+                    # Set 5s and submit video generation
+                    page.locator("#vgen-dur-input").fill("5")
+                    page.locator("#vgen-dur-input").dispatch_event("change")
+                    page.locator("#vgen-submit-btn").click()
+
+                    # Wait for <video id="stage-video"> to become visible with real .mp4 src & download name
+                    page.wait_for_function(
+                        "() => { const v = document.querySelector('#stage-video'); return v && !v.hidden && (v.getAttribute('src') || '').endsWith('.mp4'); }",
+                        timeout=30000,
+                    )
+                    dl_name = page.locator("#download-stage-btn").get_attribute("download") or ""
+                    self.assertTrue(dl_name.endswith(".mp4"), f"Expected .mp4 download name, got {dl_name}")
+
+                    # 3. Works Library "video" filter -> open Detail -> toggle GIF -> clip GIF -> dynamic downloads
+                    page.locator(".sidebar-nav [data-view='works']").click()
+                    page.locator("#works-type-filter").select_option("video")
+                    page.wait_for_function("() => document.querySelectorAll('#works-grid .work-card').length >= 1", timeout=5000)
+                    page.locator("#works-grid .work-card-media").first.click()
+                    page.wait_for_function("() => document.querySelector('#work-detail-dialog')?.open === true", timeout=5000)
+                    self.assertFalse(page.locator("#work-detail-video-bar").is_hidden())
+                    self.assertTrue((page.locator("#work-detail-download-btn").get_attribute("download") or "").endswith(".mp4"))
+                    self.assertTrue((page.locator("#work-detail-download-gif-btn").get_attribute("download") or "").endswith(".gif"))
+
+                    # Clip segment 0.3 -> 1.1s to GIF
+                    page.locator("#clip-start-input").fill("0.3")
+                    page.locator("#clip-end-input").fill("1.1")
+                    page.locator("#clip-gif-submit-btn").click()
+                    page.wait_for_function(
+                        "() => { const i = document.querySelector('#work-detail-img'); return i && !i.hidden && (i.getAttribute('src') || '').endsWith('.gif'); }",
+                        timeout=20000,
+                    )
+                    page.keyboard.press("Escape")
+                finally:
+                    if ctx is not None:
+                        ctx.close()
+                    browser.close()
+        finally:
+            vmock.shutdown()
+            vmock.server_close()
+            vthread.join(timeout=2.0)
+
+        self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
+        self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
+        self.assertEqual(failed_reqs, [], f"HTTP >=400 requests: {failed_reqs}")
+
 
 if __name__ == "__main__":
     unittest.main()

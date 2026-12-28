@@ -20,7 +20,13 @@
       btn.className = `ver-thumb-btn${idx === sess.activeRunIndex ? " active" : ""}`;
       btn.setAttribute("role", "option");
       btn.setAttribute("aria-selected", String(idx === sess.activeRunIndex));
-      btn.title = r.kind === "batch" ? `套图版本 #${idx + 1}（${items.length} 张）` : isBatch ? `多张版本 #${idx + 1}（${items.length} 张）` : `版本 #${idx + 1}`;
+      btn.title = r.kind === "video"
+        ? `视频版本 #${idx + 1}`
+        : r.kind === "batch"
+          ? `套图版本 #${idx + 1}（${items.length} 张）`
+          : isBatch
+            ? `多张版本 #${idx + 1}（${items.length} 张）`
+            : `版本 #${idx + 1}`;
       btn.innerHTML = `<img src="${escHtml(cover)}" alt="版本 ${idx + 1}" />${isBatch ? `<span class="ver-badge-batch">×${items.length}</span>` : ""}<span class="ver-index">#${idx + 1}</span>${hasStar ? '<span class="ver-star" aria-hidden="true">★</span>' : ""}`;
       btn.addEventListener("click", () => switchRunInActiveSession(idx));
       rail.appendChild(btn);
@@ -539,6 +545,7 @@
     else if (state.worksTypeFilter === "multi") list = list.filter((w) => w.runKind === "multi");
     else if (state.worksTypeFilter === "batch") list = list.filter((w) => w.runKind === "batch");
     else if (state.worksTypeFilter === "captioned") list = list.filter((w) => getWorkCaptionActive(w.item));
+    else if (state.worksTypeFilter === "video") list = list.filter((w) => isVideoWork(w.item));
 
     if (state.worksSearch.trim()) {
       const q = state.worksSearch.trim().toLowerCase();
@@ -584,7 +591,10 @@
       const isSel = state.worksSelectedIds.has(w.id);
       const dispUrl = getWorkDisplayUrl(w.item);
       const hasCap = getWorkCaptionActive(w.item);
+      const isVid = isVideoWork(w.item);
+      const dlInfo = getWorkDownloadInfo(w.item);
       const isSticker = w.sess.creationType === "sticker";
+      const durText = isVid ? `${Number(w.item.durationSec || 0)}s` : "";
       const card = document.createElement("article");
       card.className = `work-card${isSel ? " selected" : ""}`;
       card.innerHTML = `
@@ -592,15 +602,16 @@
           <img src="${escHtml(dispUrl)}" alt="${escHtml(w.sess.title)}" loading="lazy" />
           <div class="caption-overlay" data-work-cap="${escHtml(w.id)}" data-skip-if-rendered="true" hidden></div>
           ${state.worksBatchMode ? `<span class="work-select-badge" aria-hidden="true"><i class="ph ${isSel ? "ph-check" : "ph-square"}"></i></span>` : ""}
-          ${w.batchLabel ? `<span class="work-batch-pill">${escHtml(w.batchLabel)}</span>` : ""}
+          ${isVid ? `<span class="work-video-pill"><i class="ph ph-film-strip" aria-hidden="true"></i> ${escHtml(durText)}</span>` : (w.batchLabel ? `<span class="work-batch-pill">${escHtml(w.batchLabel)}</span>` : "")}
           ${hasCap ? `<span class="work-caption-pill">已配字</span>` : ""}
         </div>
         <div class="work-card-body">
           <div class="work-card-meta">
-            <strong>${escHtml(w.charName)} · ${escHtml(w.worldName)}</strong>
-            <span>${escHtml(w.sess.ratio)} · ${escHtml(w.sess.title)}</span>
+            <strong>${escHtml(w.charName)} · ${escHtml(isVid ? (w.item.videoModel || "视频") : w.worldName)}</strong>
+            <span>${escHtml(isVid ? (w.item.resolution || w.sess.ratio) : w.sess.ratio)} · ${escHtml(w.sess.title)}</span>
           </div>
           <div class="work-card-actions">
+            ${isVid ? "" : `<button type="button" class="icon-btn icon-btn-sm" data-work-video="${escHtml(w.id)}" title="生成视频/动图" aria-label="生成视频/动图"><i class="ph ph-film-strip" aria-hidden="true"></i></button>`}
             <button type="button" class="icon-btn icon-btn-sm${hasCap ? " has-caption" : ""}" data-work-caption="${escHtml(w.id)}" title="后期配字" aria-label="后期配字">
               <i class="ph ph-text-t" aria-hidden="true"></i>
             </button>
@@ -610,7 +621,7 @@
             <button type="button" class="icon-btn icon-btn-sm" data-work-reuse="${escHtml(w.id)}" title="同款再创作" aria-label="同款再创作">
               <i class="ph ph-sparkle" aria-hidden="true"></i>
             </button>
-            <a class="icon-btn icon-btn-sm" href="${escHtml(dispUrl)}" download="naiwa-${escHtml(w.id)}.png" title="下载原图" aria-label="下载原图">
+            <a class="icon-btn icon-btn-sm" href="${escHtml(dlInfo.href)}" download="${escHtml(dlInfo.filename)}" title="${escHtml(dlInfo.label)}" aria-label="${escHtml(dlInfo.label)}">
               <i class="ph ph-download-simple" aria-hidden="true"></i>
             </a>
             <button type="button" class="icon-btn icon-btn-sm" data-work-del="${escHtml(w.id)}" title="删除" aria-label="删除">
@@ -641,6 +652,7 @@
         }
       });
     });
+    $$("[data-work-video]").forEach((btn) => btn.addEventListener("click", () => openVideoGenDialog(btn.dataset.workVideo)));
     $$("[data-work-caption]").forEach((btn) => btn.addEventListener("click", () => openPostCaptionFor(btn.dataset.workCaption)));
     $$("[data-work-star]").forEach((btn) => btn.addEventListener("click", () => toggleWorkStar(btn.dataset.workStar)));
     $$("[data-work-reuse]").forEach((btn) => btn.addEventListener("click", () => reuseWorkInStudio(btn.dataset.workReuse)));

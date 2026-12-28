@@ -12,6 +12,7 @@
   let outfitCategories = [];
   let creationTypes = [];
   let aspectRatios = ["1:1", "3:4", "4:3", "2:3", "3:2", "9:16", "16:9", "21:9"];
+  let videoModelsCatalog = null;
   let sessions = [];
   let environment = null;
   let serverSettings = {};
@@ -220,6 +221,18 @@
     ccPreviewUrl: "",
     // Streaming generation & queue tracking
     activeJob: null,
+    activeVideoJob: null,
+    videoJobStartedAt: 0,
+    detailMediaMode: "mp4",
+    vgenSourceWorkId: null,
+    vgenMode: "i2v",
+    vgenMotionPresetId: "gentle_blink",
+    vgenProvider: "dashscope_wan",
+    vgenModel: "wan2.6-i2v-flash",
+    vgenDurationSec: 5,
+    vgenAutoGifTouched: false,
+    isSubmittingVideo: false,
+    isClippingGif: false,
     queuedJobIds: [],
     isSubmitting: false,
     jobStartedAt: 0,
@@ -234,6 +247,10 @@
   let pollSeq = 0;
   let pollAbort = null;
   let pollFailCount = 0;
+  let videoPollTimer = null;
+  let videoPollSeq = 0;
+  let videoPollAbort = null;
+  let videoPollFailCount = 0;
   const queuedJobRunIds = new Map();
   let wakeLockSentinel = null;
   let enhanceToken = 0;
@@ -591,8 +608,118 @@
     return state.genMode === "group" && state.selectedCharIds.length >= 2;
   }
 
+  function isVideoWork(item) {
+    return Boolean(item && (item.mediaType === "video" || item.video));
+  }
+
+  function getWorkVideoUrl(item, preferOrig = false) {
+    if (!item) return "";
+    const raw = preferOrig ? item.video : (item.captionedVideo || item.video);
+    return raw ? safeAssetUrl(raw) : "";
+  }
+
+  function getWorkGifUrl(item, preferOrig = false) {
+    if (!item) return "";
+    const raw = preferOrig ? item.gif : (item.captionedGif || item.gif);
+    return raw ? safeAssetUrl(raw) : "";
+  }
+
   function getWorkDisplayUrl(item) {
-    return safeAssetUrl(item?.captionedImage || item?.image || "assets/showcase/rainy_store_naiwa.png");
+    return safeAssetUrl(item?.captionedImage || item?.image || item?.poster || "assets/showcase/rainy_store_naiwa.png");
+  }
+
+  function getWorkDownloadInfo(item, { preferOrig = false, format = "auto" } = {}) {
+    const idTail = String(item?.id || "work").replace(/[^a-zA-Z0-9_-]/g, "").slice(-10) || "work";
+    if (isVideoWork(item)) {
+      if (format === "gif") {
+        const gifHref = getWorkGifUrl(item, preferOrig);
+        return { href: gifHref, filename: `naiwa-${idTail}.gif`, label: preferOrig ? "下载无字 GIF" : "下载 GIF" };
+      }
+      const vidHref = getWorkVideoUrl(item, preferOrig);
+      const extMatch = vidHref.match(/\.(mp4|webm)(?:\?|$)/i);
+      const ext = extMatch ? extMatch[1].toLowerCase() : "mp4";
+      const hasCap = Boolean(item?.captionedVideo);
+      return {
+        href: vidHref,
+        filename: `naiwa-${idTail}.${ext}`,
+        label: hasCap && !preferOrig ? "下载带字 MP4" : "下载 MP4",
+      };
+    }
+    const imgHref = preferOrig ? safeAssetUrl(item?.image) : getWorkDisplayUrl(item);
+    const hasCap = Boolean(item?.captionedImage);
+    return {
+      href: imgHref,
+      filename: `naiwa-${idTail}.png`,
+      label: hasCap && !preferOrig ? "保存成图" : "下载原图",
+    };
+  }
+
+  function getVideoProviderMeta(providerId) {
+    const providers = videoModelsCatalog?.providers || [];
+    return providers.find((p) => p.id === providerId) || providers[0] || null;
+  }
+
+  function getVideoModelMeta(providerId, modelId) {
+    const provider = getVideoProviderMeta(providerId);
+    const target = String(modelId || "").trim().toLowerCase();
+    return (provider?.models || []).find((m) => String(m.id || "").trim().toLowerCase() === target) || null;
+  }
+
+  function isDashScopePublicHost(urlStr) {
+    try {
+      const host = new URL(String(urlStr || "").trim()).hostname.toLowerCase();
+      return host === "dashscope.aliyuncs.com" || host === "dashscope-intl.aliyuncs.com";
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function requiresWorkspaceDomain(providerId, modelId) {
+    if (providerId !== "dashscope_wan") return false;
+    const low = String(modelId || "").trim().toLowerCase();
+    if (low.startsWith("happywan") || low.startsWith("wan3.0")) return true;
+    return Boolean(getVideoModelMeta(providerId, modelId)?.requires_workspace_domain);
+  }
+
+  function estimateVideoCostClient(providerId, modelId, durationSec, resolution, generateAudio = false) {
+    const dur = Math.max(1, Number(durationSec) || 1);
+    const spec = getVideoModelMeta(providerId, modelId);
+    const usdToCny = Number(videoModelsCatalog?.usd_to_cny || 7.2);
+    if (!spec || !spec.pricing) {
+      return { known: false, currency: "CNY", estimatedAmount: null, estimatedCny: null, highCostWarning: dur >= 15, note: "自定义模型暂无法估算单价，请以平台控制台为准" };
+    }
+    const pricing = spec.pricing;
+    const currency = String(pricing.currency || "CNY").toUpperCase();
+    const rates = pricing.rates || {};
+    const resKey = String(resolution || "").trim();
+    let amount = null;
+    if (pricing.unit === "clip") {
+      const key = `${resKey}_${dur}`.toLowerCase();
+      const matched = Object.entries(rates).find(([k]) => k.toLowerCase() === key);
+      if (matched) amount = Number(matched[1]);
+    } else {
+      const suffix = generateAudio ? "_audio" : "_silent";
+      const candidates = [`${resKey}${suffix}`.toLowerCase(), resKey.toLowerCase()];
+      for (const cand of candidates) {
+        const matched = Object.entries(rates).find(([k]) => k.toLowerCase() === cand);
+        if (matched) {
+          amount = Number(matched[1]) * dur;
+          break;
+        }
+      }
+    }
+    if (amount === null || !Number.isFinite(amount)) {
+      return { known: false, currency, estimatedAmount: null, estimatedCny: null, highCostWarning: dur >= 15, note: pricing.note || "当前清晰度或时长暂无参考单价" };
+    }
+    const estimatedCny = Math.round((currency === "USD" ? amount * usdToCny : amount) * 100) / 100;
+    return {
+      known: true,
+      currency,
+      estimatedAmount: Math.round(amount * 10000) / 10000,
+      estimatedCny,
+      highCostWarning: estimatedCny >= 5.0 || dur >= 15,
+      note: pricing.note || "",
+    };
   }
 
   function getCaptionStyleMeta(styleId) {
@@ -615,7 +742,7 @@
 
   function getWorkCaptionActive(item) {
     if (!item) return false;
-    if (item.captionedImage) return true;
+    if (item.captionedImage || item.captionedVideo) return true;
     const cfg = item.captionConfig;
     if (cfg && typeof cfg === "object") {
       const st = normalizeCaptionStyleId(cfg.style || item.captionStyle || "none");

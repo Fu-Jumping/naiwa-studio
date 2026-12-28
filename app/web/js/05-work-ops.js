@@ -119,9 +119,13 @@
     showToast("已载入该作品参数到创作台");
   }
 
+  let lastClipPrefillWorkId = null;
+
   function openWorkDetail(workId, contextIds = null) {
     state.activeDetailWorkId = workId;
     state.detailShowOrig = false;
+    state.detailMediaMode = "mp4";
+    lastClipPrefillWorkId = null;
     state.detailContextIds =
       Array.isArray(contextIds) && contextIds.length ? [...contextIds] : getFilteredWorks().map((w) => w.id);
     syncWorkDetailDialog();
@@ -140,38 +144,140 @@
     $("#work-prev-btn").disabled = disableNav;
     $("#work-next-btn").disabled = disableNav;
 
-    const hasCapImg = Boolean(w.item.captionedImage);
+    const isVid = isVideoWork(w.item);
+    const hasCapMedia = isVid ? Boolean(w.item.captionedVideo) : Boolean(w.item.captionedImage);
     const hasCap = getWorkCaptionActive(w.item);
-    const dispUrl = getWorkDisplayUrl(w.item);
-    const showOrig = state.detailShowOrig && hasCapImg;
+    const showOrig = state.detailShowOrig && hasCapMedia;
+    const imgEl = $("#work-detail-img");
+    const vidEl = $("#work-detail-video");
+    const capOverlay = $("#work-detail-caption");
+    const vidBar = $("#work-detail-video-bar");
+    const vidBtn = $("#work-detail-video-btn");
+    const copyBtn = $("#work-detail-copy-btn");
+    const origToggle = $("#work-detail-orig-toggle-btn");
+    const dlOrigBtn = $("#work-detail-download-orig-btn");
+    const dlGifBtn = $("#work-detail-download-gif-btn");
+    const dlBtn = $("#work-detail-download-btn");
+    const dlLabel = $("#work-detail-download-label");
+
     $("#work-detail-title").textContent = `${w.charName} · ${w.sess.title}`;
-    $("#work-detail-img").src = showOrig ? safeAssetUrl(w.item.image) : dispUrl;
-    $("#work-detail-caption").dataset.skipIfRendered = "true";
-    if (showOrig) {
-      $("#work-detail-caption").hidden = true;
-      $("#work-detail-caption").textContent = "";
+    capOverlay.dataset.skipIfRendered = "true";
+
+    if (isVid) {
+      const vidUrl = getWorkVideoUrl(w.item, showOrig);
+      const gifUrl = getWorkGifUrl(w.item, showOrig);
+      const posterUrl = safeAssetUrl(showOrig ? (w.item.poster || w.item.image) : (w.item.captionedImage || w.item.poster || w.item.image));
+      if (vidBar) vidBar.hidden = false;
+      if (vidBtn) vidBtn.hidden = true;
+      if (copyBtn) copyBtn.hidden = true;
+      capOverlay.hidden = true;
+      capOverlay.textContent = "";
+
+      if (state.detailMediaMode === "gif" && gifUrl) {
+        if (vidEl) { vidEl.pause(); vidEl.hidden = true; }
+        imgEl.src = gifUrl;
+        imgEl.hidden = false;
+      } else {
+        state.detailMediaMode = "mp4";
+        imgEl.hidden = true;
+        if (vidEl) {
+          if (vidEl.dataset.currentSrc !== vidUrl) {
+            vidEl.src = vidUrl;
+            vidEl.dataset.currentSrc = vidUrl;
+          }
+          vidEl.poster = posterUrl;
+          vidEl.hidden = false;
+        }
+      }
+
+      $$("#detail-media-mode-seg .mini-seg-btn").forEach((b) => {
+        const m = b.dataset.mediaMode;
+        if (m === "gif") b.disabled = !gifUrl;
+        b.classList.toggle("active", m === state.detailMediaMode);
+      });
+
+      if (lastClipPrefillWorkId !== w.id) {
+        lastClipPrefillWorkId = w.id;
+        const maxDur = Math.max(0.5, Number(w.item.durationSec) || 5);
+        if ($("#clip-start-input")) $("#clip-start-input").value = "0";
+        if ($("#clip-end-input")) $("#clip-end-input").value = String(Math.min(5, Math.round(maxDur * 10) / 10));
+      }
+
+      const mp4Dl = getWorkDownloadInfo(w.item, { preferOrig: showOrig, format: "mp4" });
+      dlBtn.href = mp4Dl.href;
+      dlBtn.download = mp4Dl.filename;
+      if (dlLabel) dlLabel.textContent = mp4Dl.label;
+
+      if (dlGifBtn) {
+        dlGifBtn.hidden = !gifUrl;
+        if (gifUrl) {
+          const gifDl = getWorkDownloadInfo(w.item, { preferOrig: showOrig, format: "gif" });
+          dlGifBtn.href = gifDl.href;
+          dlGifBtn.download = gifDl.filename;
+        } else {
+          dlGifBtn.removeAttribute("href");
+        }
+      }
+      if (dlOrigBtn) {
+        dlOrigBtn.hidden = !hasCapMedia;
+        const origLbl = dlOrigBtn.querySelector("span");
+        if (origLbl) origLbl.textContent = "下载无字 MP4";
+        if (hasCapMedia) {
+          const origDl = getWorkDownloadInfo(w.item, { preferOrig: true, format: "mp4" });
+          dlOrigBtn.href = origDl.href;
+          dlOrigBtn.download = origDl.filename;
+        } else {
+          dlOrigBtn.removeAttribute("href");
+        }
+      }
     } else {
-      applyCaptionOverlay($("#work-detail-caption"), w.item);
+      if (vidEl) {
+        vidEl.pause();
+        vidEl.hidden = true;
+        vidEl.removeAttribute("src");
+        vidEl.dataset.currentSrc = "";
+      }
+      if (vidBar) vidBar.hidden = true;
+      if (vidBtn) vidBtn.hidden = false;
+      if (copyBtn) copyBtn.hidden = false;
+      if (dlGifBtn) { dlGifBtn.hidden = true; dlGifBtn.removeAttribute("href"); }
+      imgEl.hidden = false;
+      const dlInfo = getWorkDownloadInfo(w.item, { preferOrig: showOrig });
+      imgEl.src = dlInfo.href;
+      if (showOrig) {
+        capOverlay.hidden = true;
+        capOverlay.textContent = "";
+      } else {
+        applyCaptionOverlay(capOverlay, w.item);
+      }
+      if (dlOrigBtn) {
+        dlOrigBtn.hidden = !hasCapMedia;
+        const origLbl = dlOrigBtn.querySelector("span");
+        if (origLbl) origLbl.textContent = "下载原图";
+        if (hasCapMedia) {
+          const origDl = getWorkDownloadInfo(w.item, { preferOrig: true });
+          dlOrigBtn.href = origDl.href;
+          dlOrigBtn.download = origDl.filename;
+        } else {
+          dlOrigBtn.removeAttribute("href");
+        }
+      }
+      dlBtn.href = dlInfo.href;
+      dlBtn.download = dlInfo.filename;
+      if (dlLabel) dlLabel.textContent = dlInfo.label;
     }
+
     $("#work-detail-star-btn").classList.toggle("starred", !!w.item.starred);
     $("#work-detail-caption-btn").classList.toggle("has-caption", hasCap);
-    const origToggle = $("#work-detail-orig-toggle-btn");
     if (origToggle) {
-      origToggle.hidden = !hasCapImg;
+      origToggle.hidden = !hasCapMedia;
       origToggle.setAttribute("aria-pressed", String(showOrig));
       origToggle.classList.toggle("active", showOrig);
     }
-    const dlOrigBtn = $("#work-detail-download-orig-btn");
-    if (dlOrigBtn) {
-      dlOrigBtn.hidden = !hasCapImg;
-      if (hasCapImg) dlOrigBtn.href = safeAssetUrl(w.item.image);
-      else dlOrigBtn.removeAttribute("href");
-    }
-    $("#work-detail-download-btn").href = dispUrl;
-    const dlLabel = $("#work-detail-download-label");
-    if (dlLabel) dlLabel.textContent = hasCapImg ? "保存成图" : "下载原图";
-    const sourceLabel =
-      w.runKind === "batch"
+
+    const sourceLabel = isVid
+      ? `云端视频（${w.item.videoMode || "i2v"}）`
+      : w.runKind === "batch"
         ? `套图批次（共 ${w.batchCount} 张）`
         : w.runKind === "multi"
           ? `单次多张（共 ${w.batchCount} 张）`
@@ -187,17 +293,56 @@
       }
     }
     const extraMeta = [
+      isVid && w.item.videoModel ? `<span>模型：<strong>${escHtml(w.item.videoModel)}</strong></span>` : "",
+      isVid && w.item.durationSec ? `<span>时长：<strong>${escHtml(w.item.durationSec)} 秒</strong></span>` : "",
+      isVid ? `<span>音轨：<strong>${w.item.hasAudio ? "有声" : "静音"}</strong></span>` : "",
       w.item.seed ? `<span>随机种子：<strong>${escHtml(w.item.seed)}</strong></span>` : "",
       w.item.elapsedSec ? `<span>耗时：<strong>${escHtml(w.item.elapsedSec)} 秒</strong></span>` : "",
       hasCap ? `<span>配字：<strong>${escHtml(capStyleLabel)}</strong></span>` : "",
     ].join("");
     $("#work-detail-meta").innerHTML = `
       <span>角色：<strong>${escHtml(w.charName)}</strong></span>
-      <span>风格：<strong>${escHtml(w.worldName)}</strong></span>
+      <span>${isVid ? "清晰度" : "风格"}：<strong>${escHtml(isVid ? (w.item.resolution || w.sess.ratio) : w.worldName)}</strong></span>
       <span>比例：<strong>${escHtml(w.sess.ratio)}</strong></span>
       <span>来源：<strong>${escHtml(sourceLabel)}</strong></span>
       ${extraMeta}
     `;
+  }
+
+  async function clipWorkToGif() {
+    if (state.isClippingGif) return;
+    const w = findWorkById(state.activeDetailWorkId);
+    if (!w || !isVideoWork(w.item)) return;
+    const startSec = Number($("#clip-start-input")?.value ?? 0);
+    const endSec = Number($("#clip-end-input")?.value ?? 0);
+    const width = Number($("#clip-width-select")?.value ?? 480);
+    const fps = Number($("#clip-fps-select")?.value ?? 12);
+    if (!Number.isFinite(startSec) || !Number.isFinite(endSec) || endSec <= startSec) {
+      showToast("结束秒数必须大于开始秒数");
+      return;
+    }
+    state.isClippingGif = true;
+    const btn = $("#clip-gif-submit-btn");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiJson("/api/video/clip-gif", {
+        method: "POST",
+        body: JSON.stringify({ workId: w.id, startSec, endSec, width, fps }),
+      });
+      if (res.item) Object.assign(w.item, res.item);
+      else w.item.gif = res.gif;
+      state.detailMediaMode = "gif";
+      lastMultiStageSig = "";
+      syncWorkDetailDialog();
+      if (state.view === "works") renderWorksView();
+      const kb = Math.max(1, Math.round((Number(res.bytesSize) || 0) / 1024));
+      showToast(`已截取生成 GIF 动图（约 ${kb} KB）`);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      state.isClippingGif = false;
+      if (btn) btn.disabled = false;
+    }
   }
 
   function stepWorkDetail(delta) {
@@ -208,6 +353,8 @@
     const nextIdx = (base + delta + ids.length) % ids.length;
     state.activeDetailWorkId = ids[nextIdx];
     state.detailShowOrig = false;
+    state.detailMediaMode = "mp4";
+    lastClipPrefillWorkId = null;
     syncWorkDetailDialog();
   }
 

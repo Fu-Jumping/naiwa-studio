@@ -1666,6 +1666,273 @@
       }
     });
 
+    // Video Interface Settings & FFmpeg Installer
+    const getEffectiveSettingsVideoModel = () => {
+      const sel = $("#video-model-select");
+      const custom = $("#video-custom-model-input");
+      return sel?.value === "__custom__" ? (custom?.value || "").trim() : (sel?.value || "").trim();
+    };
+    const refreshVideoDomainWarn = () => {
+      updateVideoDomainWarnBox(
+        $("#video-domain-warn"),
+        $("#video-provider-select")?.value || "",
+        getEffectiveSettingsVideoModel(),
+        $("#video-url-input")?.value || ""
+      );
+    };
+    $("#video-provider-select")?.addEventListener("change", () => {
+      syncVideoSettingsProviderControls({ keepBase: false, keepModel: false });
+    });
+    $("#video-region-select")?.addEventListener("change", (e) => {
+      const opt = e.target.selectedOptions?.[0];
+      const apiBase = opt?.dataset.apiBase || "";
+      const urlInput = $("#video-url-input");
+      if (urlInput) {
+        if (apiBase) urlInput.value = apiBase;
+        else {
+          urlInput.value = "";
+          urlInput.placeholder = opt?.dataset.placeholder || "请输入专属接口地址";
+        }
+      }
+      refreshVideoDomainWarn();
+    });
+    $("#video-model-select")?.addEventListener("change", (e) => {
+      const customInput = $("#video-custom-model-input");
+      if (customInput) customInput.hidden = e.target.value !== "__custom__";
+      refreshVideoDomainWarn();
+    });
+    $("#video-custom-model-input")?.addEventListener("input", refreshVideoDomainWarn);
+    $("#video-url-input")?.addEventListener("input", refreshVideoDomainWarn);
+
+    $("#clear-video-key-btn")?.addEventListener("click", async () => {
+      try {
+        serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify({ clear_video_api_key: true }) });
+        environment = await apiJson("/api/setup/inspect");
+        syncEnvironmentUI(true);
+        const resBox = $("#video-test-result");
+        if (resBox) resBox.hidden = true;
+        showToast("已清除本地保存的视频 API Key");
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $("#save-video-settings-btn")?.addEventListener("click", async () => {
+      const hadKey = Boolean(serverSettings.video_api_key_set);
+      const prevBase = serverSettings.video_api_base || "";
+      const nextBase = ($("#video-url-input")?.value || "").trim();
+      const rawKey = ($("#video-key-input")?.value || "").trim();
+      const effModel = getEffectiveSettingsVideoModel();
+      if (!effModel) {
+        showToast("请选择或填写视频模型名称");
+        return;
+      }
+      const patch = {
+        video_provider: $("#video-provider-select")?.value || "dashscope_wan",
+        video_api_base: nextBase,
+        video_model: effModel,
+        ffmpeg_path: ($("#ffmpeg-path-input")?.value || "").trim(),
+      };
+      if (rawKey) patch.video_api_key = rawKey;
+      try {
+        serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify(patch) });
+        environment = await apiJson("/api/setup/inspect");
+        syncEnvironmentUI(true);
+        if (hadKey && nextBase !== prevBase && !rawKey && !serverSettings.video_api_key_set) {
+          showToast("视频接口地址已变更，为防密钥外泄已自动清空旧密钥，请重新填写");
+        } else {
+          showToast("已保存视频接口配置");
+        }
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    $("#test-video-btn")?.addEventListener("click", async () => {
+      const btn = $("#test-video-btn");
+      const resBox = $("#video-test-result");
+      const provider = $("#video-provider-select")?.value || "dashscope_wan";
+      const baseVal = ($("#video-url-input")?.value || "").trim();
+      const keyVal = ($("#video-key-input")?.value || "").trim();
+      const modelVal = getEffectiveSettingsVideoModel();
+      if (!baseVal) {
+        showToast("请先填写视频接口地址");
+        return;
+      }
+      if (!keyVal && !serverSettings.video_api_key_set) {
+        showToast("请先填写视频 API Key 后再测试连通");
+        return;
+      }
+      btn.disabled = true;
+      if (resBox) {
+        resBox.hidden = false;
+        resBox.className = "cloud-test-result";
+        resBox.textContent = "正在测试视频接口连通与密钥有效性…";
+      }
+      try {
+        const res = await apiJson("/api/setup/test-video", {
+          method: "POST",
+          body: JSON.stringify({
+            video_provider: provider,
+            video_api_base: baseVal,
+            video_model: modelVal,
+            video_api_key: keyVal,
+          }),
+        });
+        if (resBox) {
+          resBox.className = `cloud-test-result ${res.ok ? "ok" : "err"}`;
+          resBox.textContent = res.message;
+        }
+        showToast(res.ok ? "视频接口测试通过（记得点“保存视频配置”）" : res.message);
+      } catch (err) {
+        if (resBox) {
+          resBox.className = "cloud-test-result err";
+          resBox.textContent = err.message;
+        }
+        showToast(err.message);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    let ffmpegPollTimer = null;
+    const renderFfmpegProgress = (st) => {
+      const wrap = $("#ffmpeg-install-progress-wrap");
+      const txt = $("#ffmpeg-install-status-text");
+      const pctEl = $("#ffmpeg-install-pct");
+      const barEl = $("#ffmpeg-install-bar-fill");
+      const startBtn = $("#install-ffmpeg-btn");
+      const cancelBtn = $("#cancel-ffmpeg-install-btn");
+      if (wrap) wrap.hidden = false;
+      const pct = Math.max(0, Math.min(100, Number(st.progressPct) || 0));
+      if (txt) txt.textContent = st.error ? `${st.stageText}：${st.error}` : (st.stageText || "正在安装 FFmpeg…");
+      if (pctEl) pctEl.textContent = `${pct}%`;
+      if (barEl) barEl.style.inlineSize = `${pct}%`;
+      if (startBtn) startBtn.disabled = Boolean(st.running);
+      if (cancelBtn) cancelBtn.hidden = !st.running;
+    };
+    const pollFfmpegInstall = async () => {
+      clearTimeout(ffmpegPollTimer);
+      try {
+        const st = await apiJson("/api/setup/install-status");
+        renderFfmpegProgress(st);
+        if (st.running) {
+          ffmpegPollTimer = setTimeout(pollFfmpegInstall, 900);
+          return;
+        }
+        if (st.status === "completed" && st.ffmpegPath) {
+          serverSettings = await apiJson("/api/settings", {
+            method: "PUT",
+            body: JSON.stringify({ ffmpeg_path: st.ffmpegPath }),
+          });
+        }
+        environment = await apiJson("/api/setup/inspect");
+        syncEnvironmentUI(true);
+        showToast(st.error || st.stageText || "FFmpeg 安装已结束");
+      } catch (err) {
+        if ($("#install-ffmpeg-btn")) $("#install-ffmpeg-btn").disabled = false;
+        showToast(`查询 FFmpeg 安装进度失败：${err.message}`);
+      }
+    };
+    $("#install-ffmpeg-btn")?.addEventListener("click", async () => {
+      clearTimeout(ffmpegPollTimer);
+      try {
+        await apiJson("/api/setup/install-ffmpeg", { method: "POST", body: "{}" });
+        showToast("已启动精简版 FFmpeg 下载安装");
+        pollFfmpegInstall();
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+    $("#cancel-ffmpeg-install-btn")?.addEventListener("click", async () => {
+      try {
+        await apiJson("/api/setup/install-cancel", { method: "POST", body: "{}" });
+      } catch (err) {
+        showToast(err.message);
+      }
+    });
+
+    // Video Generation Entry Buttons (4 entry points)
+    $("#open-video-gen-stage-btn")?.addEventListener("click", () => {
+      const it = getActiveRun().items?.[0];
+      openVideoGenDialog(it && !isVideoWork(it) ? it.id : null);
+    });
+    $("#open-video-detail-stage-btn")?.addEventListener("click", () => {
+      const it = getActiveRun().items?.[0];
+      if (it) openWorkDetail(it.id, [it.id]);
+    });
+    $("#multi-focus-video-btn")?.addEventListener("click", () => {
+      const it = getActiveRun().items?.[state.multiFocusIndex];
+      openVideoGenDialog(it && !isVideoWork(it) ? it.id : null);
+    });
+    $("#work-detail-video-btn")?.addEventListener("click", () => {
+      const w = findWorkById(state.activeDetailWorkId);
+      if (w && !isVideoWork(w.item)) openVideoGenDialog(w.id);
+    });
+
+    // Work Detail Video Controls & Pause on Close
+    $("#work-detail-dialog")?.addEventListener("close", () => {
+      const v = $("#work-detail-video");
+      if (v) v.pause();
+    });
+    $$("#detail-media-mode-seg .mini-seg-btn").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (btn.disabled) return;
+        state.detailMediaMode = btn.dataset.mediaMode || "mp4";
+        syncWorkDetailDialog();
+      });
+    });
+    $("#clip-gif-submit-btn")?.addEventListener("click", clipWorkToGif);
+
+    // Dynamic Video Generation Modal Controls
+    $$("#vgen-mode-seg [data-vgen-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        if (btn.disabled) return;
+        state.vgenMode = btn.dataset.vgenMode || "i2v";
+        syncVideoGenModal();
+      });
+    });
+    $("#vgen-provider-select")?.addEventListener("change", () => {
+      populateVgenModels("");
+      syncVideoGenModal();
+    });
+    $("#vgen-model-select")?.addEventListener("change", (e) => {
+      const customInput = $("#vgen-custom-model-input");
+      if (customInput) customInput.hidden = e.target.value !== "__custom__";
+      syncVideoGenModal();
+    });
+    $("#vgen-custom-model-input")?.addEventListener("input", syncVideoGenModal);
+    $("#vgen-last-frame-select")?.addEventListener("change", (e) => {
+      const img = $("#vgen-last-frame-img");
+      const w = e.target.value ? findWorkById(e.target.value) : null;
+      if (img) {
+        if (w) { img.src = getWorkDisplayUrl(w.item); img.hidden = false; }
+        else { img.hidden = true; img.removeAttribute("src"); }
+      }
+    });
+    $("#vgen-dur-range")?.addEventListener("input", (e) => {
+      state.vgenDurationSec = Number(e.target.value) || 5;
+      syncRangeTrackVars(e.target);
+      syncVideoGenModal();
+    });
+    $("#vgen-dur-input")?.addEventListener("change", (e) => {
+      state.vgenDurationSec = Number(e.target.value) || 5;
+      syncVideoGenModal();
+    });
+    $("#vgen-resolution-select")?.addEventListener("change", syncVideoGenModal);
+    $("#vgen-ratio-select")?.addEventListener("change", syncVideoGenModal);
+    $("#vgen-audio-switch")?.addEventListener("change", syncVideoGenModal);
+    $("#vgen-autogif-switch")?.addEventListener("change", () => { state.vgenAutoGifTouched = true; });
+    $("#vgen-open-settings-btn")?.addEventListener("click", () => {
+      closeDialogSmooth($("#video-gen-dialog"));
+      openSettingsAt("engine");
+    });
+    $("#vgen-warn-open-settings-btn")?.addEventListener("click", () => {
+      closeDialogSmooth($("#video-gen-dialog"));
+      openSettingsAt("engine");
+    });
+    $("#vgen-submit-btn")?.addEventListener("click", submitVideoGeneration);
+
     // Onboarding Wizard (2 Routes: Local / Cloud)
     const selectOnboardRoute = (route) => {
       $$("[data-onboard-route]").forEach((x) => x.classList.toggle("active", x.dataset.onboardRoute === route));

@@ -1708,3 +1708,36 @@ button.toolbar-btn.has-active > .ph:first-child {
 
 .wb-gen-btn { flex: 1 1 auto; }
 
+/* Stage Video Player & Works Video Badge */
+.stage-video-player,
+.detail-video-player {
+  display: block;
+  max-inline-size: 100%;
+  max-block-size: min(56dvh, 520px);
+  inline-size: auto;
+  block-size: auto;
+  border-radius: inherit;
+  background: #000;
+  object-fit: contain;
+}
+
+.stage-video-player[hidden],
+.detail-video-player[hidden] { display: none; }
+
+.work-video-pill {
+  position: absolute;
+  inset-block-start: 8px;
+  inset-inline-start: 8px;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: rgba(12, 14, 18, 0.78);
+  color: #f8fafc;
+  font-size: 11px;
+  font-weight: 600;
+  backdrop-filter: blur(6px);
+  pointer-events: none;
+}
+

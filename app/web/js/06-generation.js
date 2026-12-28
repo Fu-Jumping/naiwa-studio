@@ -368,10 +368,441 @@
   }
 
   async function cancelActiveJob() {
+    const run = getActiveRun();
+    if (state.activeVideoJob && state.activeVideoJob.runId === run.id) {
+      await cancelActiveVideoJob();
+      return;
+    }
     if (!state.activeJob) return;
     try {
       await apiJson(`/api/jobs/${encodeURIComponent(state.activeJob.id)}/cancel`, { method: "POST", body: "{}" });
       showToast("正在取消当前任务…");
+    } catch (err) {
+      showToast(err.message);
+    }
+  }
+
+  // =========================================================================
+  // Cloud Video & GIF Modal + Non-Blocking Video Job Polling
+  // =========================================================================
+  function getEffectiveVgenModel() {
+    const sel = $("#vgen-model-select");
+    const custom = $("#vgen-custom-model-input");
+    if (sel?.value === "__custom__") return (custom?.value || "").trim();
+    return (sel?.value || state.vgenModel || "").trim();
+  }
+
+  function populateVgenModels(preferredModel = "") {
+    const provSel = $("#vgen-provider-select");
+    const modelSel = $("#vgen-model-select");
+    const customInput = $("#vgen-custom-model-input");
+    if (!provSel || !modelSel) return;
+    const provider = getVideoProviderMeta(provSel.value);
+    if (!provider) return;
+    const models = provider.models || [];
+    modelSel.textContent = "";
+    models.forEach((m) => {
+      const opt = document.createElement("option");
+      opt.value = m.id;
+      opt.textContent = m.label || m.id;
+      modelSel.appendChild(opt);
+    });
+    if (provider.supports_custom_model !== false) {
+      const cOpt = document.createElement("option");
+      cOpt.value = "__custom__";
+      cOpt.textContent = "自定义模型名称…";
+      modelSel.appendChild(cOpt);
+    }
+    const target = preferredModel || provider.default_model || models[0]?.id || "";
+    if (models.some((m) => m.id === target)) {
+      modelSel.value = target;
+      if (customInput) customInput.hidden = true;
+    } else if (target && provider.supports_custom_model !== false) {
+      modelSel.value = "__custom__";
+      if (customInput) {
+        customInput.value = target;
+        customInput.hidden = false;
+      }
+    } else {
+      modelSel.value = provider.default_model || models[0]?.id || "";
+      if (customInput) customInput.hidden = true;
+    }
+    state.vgenModel = getEffectiveVgenModel();
+  }
+
+  function syncVideoGenModal() {
+    if (!videoModelsCatalog) return;
+    const provId = $("#vgen-provider-select")?.value || state.vgenProvider || "dashscope_wan";
+    state.vgenProvider = provId;
+    const provider = getVideoProviderMeta(provId);
+    const modelId = getEffectiveVgenModel();
+    state.vgenModel = modelId;
+    const spec = getVideoModelMeta(provId, modelId);
+
+    const allowedModes = spec?.modes || ["i2v", "fl2v", "r2v", "t2v"];
+    if (!allowedModes.includes(state.vgenMode)) {
+      state.vgenMode = allowedModes.includes("i2v") ? "i2v" : allowedModes[0];
+    }
+    $$("#vgen-mode-seg [data-vgen-mode]").forEach((btn) => {
+      const m = btn.dataset.vgenMode;
+      const ok = allowedModes.includes(m);
+      btn.disabled = !ok;
+      btn.classList.toggle("active", m === state.vgenMode);
+    });
+
+    const srcWork = state.vgenSourceWorkId ? findWorkById(state.vgenSourceWorkId) : null;
+    const hasSrc = Boolean(srcWork);
+    const mediaSec = $("#vgen-media-section");
+    const firstWrap = $("#vgen-first-frame-wrap");
+    const firstImg = $("#vgen-first-frame-img");
+    const lastWrap = $("#vgen-last-frame-wrap");
+    const r2vWrap = $("#vgen-r2v-wrap");
+    if (mediaSec) mediaSec.hidden = state.vgenMode === "t2v";
+    if (firstWrap) firstWrap.hidden = !hasSrc || state.vgenMode === "t2v";
+    if (firstImg && srcWork) firstImg.src = getWorkDisplayUrl(srcWork.item);
+    if (lastWrap) lastWrap.hidden = state.vgenMode !== "fl2v";
+    if (r2vWrap) r2vWrap.hidden = state.vgenMode !== "r2v";
+
+    // Duration chips + continuous range/number input
+    const chipsWrap = $("#vgen-dur-chips");
+    const contWrap = $("#vgen-dur-continuous-wrap");
+    const durRange = $("#vgen-dur-range");
+    const durInput = $("#vgen-dur-input");
+    const hasDiscrete = Array.isArray(spec?.allowed_durations) && spec.allowed_durations.length > 0;
+    let curDur = Number(state.vgenDurationSec) || Number(spec?.default_duration) || 5;
+
+    if (hasDiscrete) {
+      const list = spec.allowed_durations.map((x) => Number(x));
+      if (!list.includes(curDur)) curDur = Number(spec.default_duration) || list[0];
+      state.vgenDurationSec = curDur;
+      if (contWrap) contWrap.hidden = true;
+      if (chipsWrap) {
+        chipsWrap.textContent = "";
+        list.forEach((sec) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = `mini-pill${sec === curDur ? " active" : ""}`;
+          b.dataset.vgenDur = String(sec);
+          b.textContent = `${sec} 秒`;
+          b.addEventListener("click", () => {
+            state.vgenDurationSec = sec;
+            syncVideoGenModal();
+          });
+          chipsWrap.appendChild(b);
+        });
+      }
+    } else {
+      const minD = Number(spec?.min_duration) || 1;
+      const maxD = Number(spec?.max_duration) || 60;
+      curDur = Math.max(minD, Math.min(maxD, Math.round(curDur)));
+      state.vgenDurationSec = curDur;
+      if (contWrap) contWrap.hidden = false;
+      if (durRange) { durRange.min = String(minD); durRange.max = String(maxD); durRange.value = String(curDur); syncRangeTrackVars(durRange); }
+      if (durInput) { durInput.min = String(minD); durInput.max = String(maxD); durInput.value = String(curDur); }
+      const quickList = (Array.isArray(spec?.quick_durations) && spec.quick_durations.length)
+        ? spec.quick_durations.map((x) => Number(x))
+        : [Math.max(minD, 4), Math.min(maxD, 8), Math.min(maxD, 15), maxD].filter((v, i, a) => a.indexOf(v) === i && v >= minD && v <= maxD);
+      if (chipsWrap) {
+        chipsWrap.textContent = "";
+        quickList.forEach((sec) => {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.className = `mini-pill${sec === curDur ? " active" : ""}`;
+          b.dataset.vgenDur = String(sec);
+          b.textContent = `${sec} 秒`;
+          b.addEventListener("click", () => {
+            state.vgenDurationSec = sec;
+            syncVideoGenModal();
+          });
+          chipsWrap.appendChild(b);
+        });
+      }
+    }
+
+    // Resolutions
+    const resSel = $("#vgen-resolution-select");
+    const resolutions = spec?.resolutions || ["480P", "720P", "1080P"];
+    const prevRes = resSel?.value || "";
+    if (resSel) {
+      resSel.textContent = "";
+      resolutions.forEach((r) => {
+        const opt = document.createElement("option");
+        opt.value = r;
+        opt.textContent = r;
+        resSel.appendChild(opt);
+      });
+      resSel.value = resolutions.includes(prevRes) ? prevRes : (spec?.default_resolution || resolutions[0]);
+    }
+
+    // Ratios
+    const ratioSel = $("#vgen-ratio-select");
+    const forbidAdaptive = provId === "minimax_video" && (
+      state.vgenMode === "t2v" || (state.vgenMode === "r2v" && Boolean(spec?.requires_explicit_ratio_in_r2v))
+    );
+    const ratioOptions = forbidAdaptive
+      ? ["1:1", "3:4", "4:3", "16:9", "9:16"]
+      : ["adaptive", "1:1", "3:4", "4:3", "16:9", "9:16"];
+    const prevRatio = ratioSel?.value || "";
+    if (ratioSel) {
+      ratioSel.textContent = "";
+      ratioOptions.forEach((rt) => {
+        const opt = document.createElement("option");
+        opt.value = rt;
+        opt.textContent = rt === "adaptive" ? "自动跟随首帧" : rt;
+        ratioSel.appendChild(opt);
+      });
+      ratioSel.value = ratioOptions.includes(prevRatio) ? prevRatio : ratioOptions[0];
+    }
+
+    // Audio toggle & Auto-GIF default
+    const audioWrap = $("#vgen-audio-wrap");
+    const audioSw = $("#vgen-audio-switch");
+    const canAudio = spec ? Boolean(spec.supports_audio_toggle) : true;
+    if (audioWrap) audioWrap.hidden = !canAudio;
+    if (audioSw && !canAudio) audioSw.checked = false;
+
+    const autoGifSw = $("#vgen-autogif-switch");
+    const autoMax = Number(videoModelsCatalog?.defaults?.gif_auto_max_sec || 8);
+    if (autoGifSw && !state.vgenAutoGifTouched) {
+      autoGifSw.checked = curDur <= autoMax;
+    }
+
+    // Motion presets grid
+    const motionGrid = $("#vgen-motion-grid");
+    if (motionGrid) {
+      const motions = videoModelsCatalog?.motion_presets || [];
+      motionGrid.textContent = "";
+      motions.forEach((mp) => {
+        const b = document.createElement("button");
+        b.type = "button";
+        b.className = `vgen-motion-btn${state.vgenMotionPresetId === mp.id ? " active" : ""}`;
+        b.dataset.motionId = mp.id;
+        b.innerHTML = `<i class="ph ${escHtml(mp.icon || "ph-sparkle")}" aria-hidden="true"></i><span>${escHtml(mp.label)}</span>`;
+        b.addEventListener("click", () => {
+          state.vgenMotionPresetId = mp.id;
+          syncVideoGenModal();
+        });
+        motionGrid.appendChild(b);
+      });
+    }
+
+    // Workspace domain warning
+    const effBase = (provId === (serverSettings.video_provider || ""))
+      ? (serverSettings.video_api_base || provider?.default_api_base || "")
+      : (provider?.default_api_base || "");
+    updateVideoDomainWarnBox($("#vgen-domain-warn"), provId, modelId, effBase);
+
+    // Live Cost Bar
+    const est = estimateVideoCostClient(provId, modelId, curDur, resSel?.value || "", Boolean(audioSw?.checked));
+    const costBar = $("#vgen-cost-bar");
+    const costIcon = $("#vgen-cost-icon");
+    const costText = $("#vgen-cost-text");
+    if (costBar && costText) {
+      costBar.classList.toggle("warn", Boolean(est.highCostWarning));
+      if (costIcon) costIcon.hidden = !est.highCostWarning;
+      if (est.known) {
+        const rawPart = est.currency === "USD"
+          ? `$${est.estimatedAmount}（约 ¥${est.estimatedCny.toFixed(2)}）`
+          : `¥${est.estimatedCny.toFixed(2)}`;
+        const warnTag = est.highCostWarning ? " · 长视频或高价档位，请确认后提交" : "";
+        costText.textContent = `预估参考费用：${rawPart}${est.note ? `（${est.note}）` : ""}${warnTag}`;
+      } else {
+        costText.textContent = `${est.note}${est.highCostWarning ? " · 当前为长视频档位，请注意费用" : ""}`;
+      }
+    }
+  }
+
+  function openVideoGenDialog(sourceWorkId = null) {
+    if (!videoModelsCatalog) {
+      showToast("视频模型能力表尚未加载，请稍后重试");
+      return;
+    }
+    let resolvedId = sourceWorkId;
+    if (!resolvedId) {
+      const curItem = getActiveRun().items?.[0];
+      if (curItem && !isVideoWork(curItem)) resolvedId = curItem.id;
+    }
+    state.vgenSourceWorkId = resolvedId || null;
+    state.vgenMode = resolvedId ? "i2v" : "t2v";
+    state.vgenProvider = serverSettings.video_provider || videoModelsCatalog.defaults?.provider || "dashscope_wan";
+    state.vgenModel = serverSettings.video_model || getVideoProviderMeta(state.vgenProvider)?.default_model || "";
+    state.vgenDurationSec = Number(videoModelsCatalog.defaults?.duration_sec || 5);
+    state.vgenMotionPresetId = videoModelsCatalog.defaults?.motion_preset_id || "gentle_blink";
+    state.vgenAutoGifTouched = false;
+
+    const provSel = $("#vgen-provider-select");
+    if (provSel) provSel.value = state.vgenProvider;
+    populateVgenModels(state.vgenModel);
+
+    // Populate tail-frame selector with static image works
+    const lastSel = $("#vgen-last-frame-select");
+    const lastImg = $("#vgen-last-frame-img");
+    if (lastSel) {
+      const staticWorks = getAllWorks().filter((w) => !isVideoWork(w.item) && w.id !== resolvedId);
+      lastSel.textContent = "";
+      const emptyOpt = document.createElement("option");
+      emptyOpt.value = "";
+      emptyOpt.textContent = "选择尾帧作品…";
+      lastSel.appendChild(emptyOpt);
+      staticWorks.forEach((w) => {
+        const opt = document.createElement("option");
+        opt.value = w.id;
+        opt.textContent = `${w.charName} · ${w.sess.title}`.slice(0, 28);
+        lastSel.appendChild(opt);
+      });
+      if (lastImg) { lastImg.hidden = true; lastImg.removeAttribute("src"); }
+    }
+    if ($("#vgen-custom-motion")) $("#vgen-custom-motion").value = "";
+    syncVideoGenModal();
+    openDialogModal($("#video-gen-dialog"));
+  }
+
+  function stopVideoPolling() {
+    videoPollSeq += 1;
+    clearTimeout(videoPollTimer);
+    videoPollTimer = null;
+    if (videoPollAbort) {
+      try { videoPollAbort.abort(); } catch (_) {}
+      videoPollAbort = null;
+    }
+  }
+
+  function startPollingVideoJob(jobId) {
+    stopVideoPolling();
+    const mySeq = videoPollSeq;
+    videoPollFailCount = 0;
+
+    const poll = async () => {
+      videoPollTimer = null;
+      if (mySeq !== videoPollSeq) return;
+      videoPollAbort = new AbortController();
+      try {
+        const job = await apiJson(`/api/jobs/${encodeURIComponent(jobId)}`, { signal: videoPollAbort.signal });
+        if (mySeq !== videoPollSeq) return;
+        videoPollFailCount = 0;
+        state.activeVideoJob = job;
+
+        if (job.status === "queued" || job.status === "running") {
+          updateLiveProgressOnly(job);
+          videoPollTimer = setTimeout(poll, 1000);
+          return;
+        }
+
+        state.activeVideoJob = null;
+        state.videoJobStartedAt = 0;
+        const stayed = state.activeSessionId === job.sessionId;
+        const resSess = await apiJson("/api/sessions");
+        if (mySeq !== videoPollSeq) return;
+        mergeSessionsFromServer(resSess.sessions, stayed ? job.sessionId : null, stayed ? job.runId : null);
+        lastMultiStageSig = "";
+        renderHistory();
+        syncStudioUI();
+        if ($("#work-detail-dialog").open) syncWorkDetailDialog();
+
+        if (job.status === "completed") {
+          const warnNote = job.warnings?.length ? `（${job.warnings[0]}）` : "";
+          const msg = `视频已生成完毕${warnNote}`;
+          if (!stayed && job.sessionId) {
+            showToast(msg, "去查看", () => {
+              state.activeSessionId = job.sessionId;
+              const target = sessions.find((s) => s.id === job.sessionId);
+              if (target) {
+                const idx = job.runId ? target.runs.findIndex((r) => r.id === job.runId) : -1;
+                target.activeRunIndex = idx >= 0 ? idx : Math.max(0, target.runs.length - 1);
+                loadSessionIntoState(target);
+                switchView("studio");
+              }
+            });
+          } else {
+            showToast(msg);
+          }
+        } else if (job.status === "cancelled") {
+          showToast("已取消云端视频任务");
+        } else if (job.status === "failed") {
+          showToast(job.error || "视频生成失败，请检查视频接口配置");
+        }
+      } catch (err) {
+        if (err?.name === "AbortError" || mySeq !== videoPollSeq) return;
+        videoPollFailCount += 1;
+        if (videoPollFailCount <= 3) {
+          videoPollTimer = setTimeout(poll, 1500);
+          return;
+        }
+        state.activeVideoJob = null;
+        state.videoJobStartedAt = 0;
+        syncStudioUI();
+        showToast(`查询视频进度中断：${err.message}`);
+      }
+    };
+    videoPollTimer = setTimeout(poll, 450);
+  }
+
+  async function submitVideoGeneration() {
+    if (state.isSubmittingVideo) return;
+    if (!environment?.video_configured) {
+      showToast("请先在「设置 → 视频接口配置」填写并保存密钥", "去设置", () => {
+        closeDialogSmooth($("#video-gen-dialog"));
+        $("#open-engine-btn")?.click();
+      });
+      return;
+    }
+    const provider = $("#vgen-provider-select")?.value || state.vgenProvider;
+    const model = getEffectiveVgenModel();
+    if (!model) {
+      showToast("请选择或输入有效的视频模型名称");
+      return;
+    }
+    const payload = {
+      sourceWorkId: state.vgenMode === "t2v" ? null : state.vgenSourceWorkId,
+      mode: state.vgenMode,
+      provider,
+      model,
+      durationSec: Number(state.vgenDurationSec) || 5,
+      resolution: $("#vgen-resolution-select")?.value || "720P",
+      ratio: $("#vgen-ratio-select")?.value || "adaptive",
+      generateAudio: Boolean($("#vgen-audio-switch")?.checked),
+      autoGif: Boolean($("#vgen-autogif-switch")?.checked),
+      motionPresetId: state.vgenMotionPresetId || "gentle_blink",
+      customMotion: ($("#vgen-custom-motion")?.value || "").trim(),
+      lastFrameWorkId: state.vgenMode === "fl2v" ? ($("#vgen-last-frame-select")?.value || "") : "",
+      includeCharSheet: state.vgenMode === "r2v" && Boolean($("#vgen-include-sheet-check")?.checked),
+    };
+    if (payload.mode === "fl2v" && !payload.lastFrameWorkId) {
+      showToast("首尾帧模式请选择一张尾帧作品");
+      return;
+    }
+
+    state.isSubmittingVideo = true;
+    const btn = $("#vgen-submit-btn");
+    if (btn) btn.disabled = true;
+    try {
+      const job = await apiJson("/api/video/generate", { method: "POST", body: JSON.stringify(payload) });
+      const resSess = await apiJson("/api/sessions");
+      state.activeVideoJob = job;
+      state.videoJobStartedAt = Date.now();
+      mergeSessionsFromServer(resSess.sessions, job.sessionId, job.runId);
+      if (job.sessionId) state.activeSessionId = job.sessionId;
+      await closeDialogSmooth($("#video-gen-dialog"));
+      if ($("#work-detail-dialog").open) await closeDialogSmooth($("#work-detail-dialog"));
+      switchView("studio");
+      lastMultiStageSig = "";
+      renderHistory();
+      syncStudioUI();
+      startPollingVideoJob(job.id);
+      showToast(`已提交视频任务（${model} · ${payload.durationSec}s）`);
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      state.isSubmittingVideo = false;
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function cancelActiveVideoJob() {
+    if (!state.activeVideoJob) return;
+    try {
+      await apiJson(`/api/jobs/${encodeURIComponent(state.activeVideoJob.id)}/cancel`, { method: "POST", body: "{}" });
+      showToast("正在取消视频任务…");
     } catch (err) {
       showToast(err.message);
     }
