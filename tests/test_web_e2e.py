@@ -45,6 +45,70 @@ class TestWebE2E(unittest.TestCase):
         else:
             os.environ["NAIWA_DISABLE_UPDATE_CHECK"] = self._prev_upd_disable
 
+    def test_empty_scene_shows_auto_and_records_picked_background(self) -> None:
+        page_errors: list[str] = []
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                page = browser.new_page(viewport={"width": 1440, "height": 900}, color_scheme="dark")
+                page.on("pageerror", lambda e: page_errors.append(str(e)))
+                page.goto(self.url, wait_until="networkidle")
+                # Fresh launch opens a blank creation (no preselected scene) while demo sessions stay in history
+                page.wait_for_function(
+                    "() => document.querySelector('#chip-scene-preset-label')?.textContent.trim() === '自动场景'",
+                    timeout=5000,
+                )
+                count_js = "() => fetch('/api/bootstrap').then(r => r.json()).then(b => b.sessions)"
+                boot_sessions = page.evaluate(count_js)
+                self.assertTrue(boot_sessions[0]["title"].startswith("新创作"))
+                self.assertFalse(any(r.get("items") for r in boot_sessions[0].get("runs", [])))
+                self.assertTrue(any(s["id"] == "s_rainy" for s in boot_sessions))
+                # Reloading reuses the untouched blank creation instead of piling up empty ones
+                page.reload(wait_until="networkidle")
+                page.wait_for_timeout(300)
+                self.assertEqual(len(page.evaluate(count_js)), len(boot_sessions))
+
+                page.locator(".sidebar-nav [data-view='studio']").click()
+                page.locator("#titlebar-layout-switch [data-layout='workbench']").click()
+                page.locator("#new-creation-btn").click()
+                page.wait_for_function(
+                    "() => document.querySelector('#wb-scene-preset-label')?.textContent.trim() === '自动场景'",
+                    timeout=5000,
+                )
+                self.assertEqual(page.locator("#chip-scene-preset-label").inner_text().strip(), "自动场景")
+
+                # Typing a description switches the slot back to free description; clearing returns to auto
+                page.locator("#wb-scene-input").fill("在海边堆沙堡")
+                self.assertEqual(page.locator("#wb-scene-preset-label").inner_text().strip(), "自由描述")
+                page.locator("#wb-scene-input").fill("")
+                self.assertEqual(page.locator("#wb-scene-preset-label").inner_text().strip(), "自动场景")
+
+                # Impressionist oil + bamboo fishing rod with no scene should land on the waterside pond scene
+                page.locator("#wb-world-grid [data-world-id='impressionist_oil']").click()
+                page.locator("#wb-outfit-preset-trigger").click()
+                page.wait_for_timeout(120)
+                page.locator("#wb-outfit-preset-list [data-outfit-id='fishing_rod']").click()
+                self.assertEqual(page.locator("#wb-scene-preset-label").inner_text().strip(), "自动场景")
+                page.locator("#wb-channel-select").select_option("cloud_ref")
+                page.locator("#wb-count-seg [data-gen-count='1']").click()
+                before = page.evaluate("() => fetch('/api/bootstrap').then(r => r.json()).then(b => (b.sessions || []).reduce((n, s) => n + s.runs.reduce((m, r) => m + r.items.length, 0), 0))")
+                page.locator("#wb-generate-btn").click()
+                page.wait_for_function(
+                    """(prev) => fetch('/api/bootstrap').then(r => r.json()).then(b =>
+                      (b.sessions || []).reduce((n, s) => n + s.runs.reduce((m, r) => m + r.items.length, 0), 0) > prev)""",
+                    arg=before,
+                    timeout=15000,
+                )
+                page.locator(".sidebar-nav [data-view='works']").click()
+                page.wait_for_timeout(250)
+                page.locator("#works-grid .work-card-media").first.click()
+                page.wait_for_function("() => document.querySelector('#work-detail-dialog')?.open === true", timeout=5000)
+                meta = page.locator("#work-detail-meta").inner_text()
+                self.assertIn("睡莲池塘小木桥（自动）", meta)
+                self.assertEqual(page_errors, [])
+            finally:
+                browser.close()
+
     def test_studio_assets_works_and_multi_gen_end_to_end(self) -> None:
         console_errors: list[str] = []
         page_errors: list[str] = []
@@ -588,6 +652,8 @@ class TestWebE2E(unittest.TestCase):
                 page.on("response", lambda r: failed_reqs.append(f"{r.status} {r.url}") if r.status >= 400 else None)
 
                 page.goto(self.url, wait_until="networkidle")
+                # Launch opens a blank creation; reopen the demo session that already has a generated image
+                page.locator("#history-list [data-session-id='s_rainy']").click()
                 page.locator("#open-post-caption-btn").click()
                 page.wait_for_function("() => document.querySelector('#post-caption-dialog')?.open === true", timeout=5000)
 
@@ -749,6 +815,8 @@ class TestWebE2E(unittest.TestCase):
 
                     page.goto(self.url, wait_until="networkidle")
                     page.wait_for_timeout(300)
+                    # Launch opens a blank creation; reopen the demo session that already has generated images
+                    page.locator("#history-list [data-session-id='s_rainy']").click()
 
                     # 1. Settings -> Video Interface: 4 providers, happywan public-domain warning, test & save
                     page.locator("#open-engine-btn").click()

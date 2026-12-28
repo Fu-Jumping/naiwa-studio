@@ -18,7 +18,7 @@ Key architectural principles validated by local Qwen-Image-2.1 benchmarks:
 from __future__ import annotations
 
 import colorsys
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 import math
 from pathlib import Path
 import re
@@ -250,6 +250,8 @@ class CompileRequest:
     auto_yield_light: bool = True
     allow_direct_scene_embed: bool = True
     quality: str = "turbo"
+    # Filled internally by `apply_auto_scene` when the user left both scene preset and description empty
+    auto_scene: dict[str, str] | None = None
 
 
 @dataclass
@@ -265,6 +267,7 @@ class CompiledTask:
     slots_used: dict[str, str] = field(default_factory=dict)
     style_name: str = ""
     style_ref_is_board: bool = False
+    auto_scene: dict[str, str] | None = None
 
 
 def _first_match(text: str, keywords: tuple[str, ...]) -> str | None:
@@ -337,6 +340,8 @@ def _detect_lighting_conflict(scene_text: str, style_id: str | None) -> tuple[bo
 
 def _is_explicit_native_preset(req: CompileRequest, style: dict[str, Any], presets: PresetBundle) -> bool:
     """Only allow fast direct-embed when scene is empty OR user kept an explicit native_embed preset intact."""
+    if req.auto_scene:
+        return False
     cleaned = (req.scene_text or "").strip()
     if not cleaned:
         return True
@@ -349,6 +354,80 @@ def _is_explicit_native_preset(req: CompileRequest, style: dict[str, Any], prese
         return False
     preset_txt = (preset.get("text") or "").strip()
     return bool(preset_txt and cleaned == preset_txt)
+
+
+# The first tag of an outfit/action is its strongest place hint; later tags only break near-ties
+AUTO_SCENE_OUTFIT_WEIGHTS = (3, 1)
+AUTO_SCENE_ACTION_WEIGHTS = (2, 1)
+CUSTOM_MINIMAL_BACKDROP = (
+    "简洁干净的氛围背景：只用与画面风格协调的柔和光线、色调与材质渐变铺底，配一片简单地面承托角色，"
+    "不画具体建筑、街道或室内陈设，角色是画面唯一焦点"
+)
+REF_MINIMAL_BACKDROP = (
+    "简洁干净的氛围背景：沿用参考图的色调、光线与笔触质感铺出柔和渐变背景，配一片简单地面承托角色，"
+    "不画具体建筑、街道或室内陈设，角色是画面唯一焦点"
+)
+
+
+def resolve_auto_scene(req: CompileRequest, presets: PresetBundle) -> tuple[str, dict[str, str] | None]:
+    """Decide the scene text for a world-style scene request whose description box is empty.
+
+    Returns `(scene_text, auto_scene)`. `auto_scene` is None when nothing was auto-picked
+    (sticker / custom / ref modes, user-typed text, or an explicitly chosen preset of this style).
+    """
+    raw_text = (req.scene_text or "").strip()
+    if raw_text or (req.creation_type or "scene") != "scene" or req.style_mode != "world":
+        return req.scene_text, None
+    style_id = (req.style_id or "").strip() or presets.defaults["style_id"]
+    style_scenes = [sc for sc in presets.scenes if sc.get("id") != "free" and sc.get("style_id") == style_id]
+    if not style_scenes:
+        return req.scene_text, None
+
+    chosen_id = (req.scene_preset_id or "free").strip() or "free"
+    if chosen_id != "free":
+        explicit = next((sc for sc in style_scenes if sc["id"] == chosen_id), None)
+        if explicit and str(explicit.get("text") or "").strip():
+            return str(explicit["text"]).strip(), None
+
+    signature = presets.get_default_scene_for_style(style_id) or style_scenes[0]
+    action_id = (req.action_preset_id or "none").strip() or "none"
+    outfit_id = (req.outfit_preset_id or "none").strip() or "none"
+    action_cfg = presets.get_action(action_id) if action_id != "none" else {}
+    outfit_cfg = presets.get_outfit(outfit_id) if outfit_id != "none" else {}
+    outfit_tags = list(outfit_cfg.get("scene_tags") or [])
+    action_tags = list(action_cfg.get("scene_tags") or [])
+
+    def _tag_score(hint_tags: list[str], weights: tuple[int, int], sc_tags: set[str]) -> int:
+        return sum((weights[0] if i == 0 else weights[1]) for i, t in enumerate(hint_tags) if t in sc_tags)
+
+    best_score = 0
+    best: dict[str, Any] | None = None
+    for sc in style_scenes:
+        sc_tags = set(sc.get("tags") or [])
+        score = _tag_score(outfit_tags, AUTO_SCENE_OUTFIT_WEIGHTS, sc_tags)
+        score += _tag_score(action_tags, AUTO_SCENE_ACTION_WEIGHTS, sc_tags)
+        if score > best_score or (score == best_score and score > 0 and sc["id"] == signature["id"]):
+            best_score, best = score, sc
+
+    if best is not None and best_score > 0:
+        outfit_hit = any(t in set(best.get("tags") or []) for t in outfit_tags)
+        if outfit_hit:
+            reason = f"按道具「{outfit_cfg.get('label')}」挑选"
+        else:
+            reason = f"按动作「{action_cfg.get('label')}」挑选"
+        picked = best
+    else:
+        reason = "风格招牌场景"
+        picked = signature
+    auto = {"id": str(picked["id"]), "label": str(picked.get("label") or ""), "reason": reason}
+    return str(picked.get("text") or "").strip(), auto
+
+
+def apply_auto_scene(req: CompileRequest, presets: PresetBundle) -> CompileRequest:
+    scene_text, auto = resolve_auto_scene(req, presets)
+    if scene_text == req.scene_text and auto is None:
+        return req
+    return replace(req, scene_text=scene_text, auto_scene=auto)
 
 
 def _has_explicit_text_request(text: str) -> bool:
@@ -1142,17 +1221,19 @@ def _compile_sticker_task(ctx: _SliceContext) -> CompiledTask:
 
 def _compile_custom_style_task(ctx: _SliceContext) -> CompiledTask:
     custom_style = ctx.req.custom_style_text.strip() or "自然高清摄影质感，细腻真实光影"
-    scene_clause = ctx.scene_text or "在轻松治愈的日常环境里自然放松"
+    scene_clause = ctx.scene_text or CUSTOM_MINIMAL_BACKDROP
+    props_clause = "场景环境与配套生活道具（紧扣上述场景主题）自然丰富完整；" if ctx.scene_text else ""
+    finish_clause = "构图饱满协调" if ctx.scene_text else "构图简洁突出角色"
     bucket, _, _ = _classify_scene_lighting(ctx.scene_text)
     instruction = (
         f"在 <image1> 的画布上全新创作一幅完整画面："
         f"{_describe_char_refs(ctx.target_chars, 2)}；"
         f"画面环境与场景：{scene_clause}；"
-        f"场景环境与配套生活道具（紧扣上述场景主题）自然丰富完整；"
+        f"{props_clause}"
         f"{ctx.action_clause}"
         f"画面风格与材质完全按用户要求表现：{custom_style}；"
         f"{ctx.anatomy_part}"
-        f"主体与场景光影真实融合，构图饱满协调，{_text_tail_clause(ctx.wants_explicit_text)}。"
+        f"主体与场景光影真实融合，{finish_clause}，{_text_tail_clause(ctx.wants_explicit_text)}。"
     )
     custom_slots = {"custom_style": custom_style}
     if ctx.action_label:
@@ -1177,7 +1258,7 @@ def _compile_ref_style_task(ctx: _SliceContext) -> CompiledTask:
     req = ctx.req
     assert req.style_ref_path is not None
     style_idx = 2 + len(ctx.char_paths)
-    scene_clause = ctx.scene_text or "在符合参考图色调与氛围的环境中悠闲停留"
+    scene_clause = ctx.scene_text or REF_MINIMAL_BACKDROP
     bucket, _, _ = _classify_scene_lighting(ctx.raw_scene_text)
     visual_cues = _describe_style_ref_visual_cues(Path(req.style_ref_path))
     is_mono_ref = _is_monochrome_style_cue(visual_cues)
@@ -1346,7 +1427,10 @@ def _compile_world_style_task(ctx: _SliceContext) -> CompiledTask:
 
     # Layer 2 conflict check: lighting / time conflict yielding
     light_conflict, light_kw, time_bucket = _detect_lighting_conflict(ctx.scene_text, style["id"])
-    yield_lighting = bool(light_conflict and req.auto_yield_light and not req.force_preset_lighting)
+    # Auto-picked scenes are the style's own presets, so never surface a lighting-yield notice the user never asked for
+    yield_lighting = bool(
+        light_conflict and req.auto_yield_light and not req.force_preset_lighting and not req.auto_scene
+    )
     if yield_lighting:
         ctx.conflicts.append(
             {
@@ -1537,7 +1621,10 @@ def _compile_single_slice(
         return _compile_custom_style_task(ctx)
     if req.style_mode == "ref":
         return _compile_ref_style_task(ctx)
-    return _compile_world_style_task(ctx)
+    task = _compile_world_style_task(ctx)
+    if req.auto_scene:
+        task.auto_scene = dict(req.auto_scene)
+    return task
 
 
 def compile_generation_tasks(
@@ -1553,6 +1640,9 @@ def compile_generation_tasks(
         raise ValueError(f"不支持的创作类型：{req.creation_type}")
     if (req.creation_type or "scene") == "scene" and req.style_mode not in _VALID_STYLE_MODES:
         raise ValueError(f"不支持的风格模式：{req.style_mode}")
+    if (req.creation_type or "scene") == "scene" and req.style_mode == "world":
+        presets.get_style((req.style_id or "").strip() or presets.defaults["style_id"], strict=True)
+    req = apply_auto_scene(req, presets)
 
     raw_ids = req.char_ids or [presets.defaults["char_id"]]
     chars: list[dict[str, Any]] = []

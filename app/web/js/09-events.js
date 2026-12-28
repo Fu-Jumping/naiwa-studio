@@ -3,6 +3,46 @@
   // =========================================================================
   // Event Binding
   // =========================================================================
+  let isCreatingSession = false;
+
+  // Create an empty creation session (free scene, no action/outfit) and make it active.
+  // Returns false when another creation request is already in flight.
+  async function startBlankCreation() {
+    if (isCreatingSession) return false;
+    isCreatingSession = true;
+    const ch = getSelectedChars()[0] || characters[0];
+    try {
+      const newSess = await apiJson("/api/sessions", {
+        method: "POST",
+        body: JSON.stringify({
+          title: `新创作 · ${ch.name}`,
+          creationType: state.creationType,
+          charIds: [ch.id],
+          genMode: "single",
+          genCount: state.genCount || 1,
+          styleMode: "world",
+          worldId: state.worldId,
+          ratio: state.ratio,
+          scenePresetId: "free",
+          actionPresetId: "none",
+          outfitPresetId: "none",
+          scene: "",
+        }),
+      });
+      sessions.unshift(newSess);
+      state.activeSessionId = newSess.id;
+      state.lastConflictContext = null;
+      loadSessionIntoState(newSess);
+      return true;
+    } finally {
+      isCreatingSession = false;
+    }
+  }
+
+  function isBlankSession(sess) {
+    return Boolean(sess) && !(sess.runs || []).some((r) => (r.items || []).length > 0);
+  }
+
   function bindEvents() {
     $("#sidebar-toggle-btn").addEventListener("click", () => {
       const collapsed = $("#app-shell").classList.toggle("sidebar-collapsed");
@@ -292,44 +332,18 @@
       if (it) rerollSingleWorkItem(it.id);
     });
 
-    let isCreatingSession = false;
     $("#new-creation-btn").addEventListener("click", async () => {
-      if (isCreatingSession) return;
       if (!characters.length) {
         showToast("正在等待数据加载，请稍候");
         return;
       }
-      isCreatingSession = true;
-      const ch = getSelectedChars()[0] || characters[0];
       try {
-        const newSess = await apiJson("/api/sessions", {
-          method: "POST",
-          body: JSON.stringify({
-            title: `新创作 · ${ch.name}`,
-            creationType: state.creationType,
-            charIds: [ch.id],
-            genMode: "single",
-            genCount: state.genCount || 1,
-            styleMode: "world",
-            worldId: state.worldId,
-            ratio: state.ratio,
-            scenePresetId: "free",
-            actionPresetId: "none",
-            outfitPresetId: "none",
-            scene: "",
-          }),
-        });
-        sessions.unshift(newSess);
-        state.activeSessionId = newSess.id;
-        state.lastConflictContext = null;
-        loadSessionIntoState(newSess);
+        if (!(await startBlankCreation())) return;
         switchView("studio");
         const useChatInput = state.layout === "chat" || window.innerWidth <= 960;
         (useChatInput ? $("#scene-input") : $("#wb-scene-input")).focus();
       } catch (err) {
         showToast(err.message);
-      } finally {
-        isCreatingSession = false;
       }
     });
 
@@ -339,10 +353,11 @@
       if (state.creationType === "sticker") state.stickerDraftText = val;
       else state.sceneDraftText = val;
       state.scenePresetId = "free";
-      setComposerSlotState("composer-slot-scene", false, "场景", "clear-scene-preset-btn");
-      $("#wb-scene-preset-label").textContent = "自由描述";
-      $("#chip-scene-icon").className = "ph ph-pencil-simple";
-      $("#wb-preset-icon").className = "ph ph-pencil-simple";
+      const idle = getIdleSceneDisplay();
+      setComposerSlotState("composer-slot-scene", false, idle.chip, "clear-scene-preset-btn");
+      $("#wb-scene-preset-label").textContent = idle.wb;
+      $("#chip-scene-icon").className = `ph ${idle.icon}`;
+      $("#wb-preset-icon").className = `ph ${idle.icon}`;
       $("#wb-scene-preset-trigger").classList.remove("has-active");
       $$("[data-preset-id]").forEach((o) => o.classList.toggle("active", o.dataset.presetId === "free"));
       syncComposerDeckState();

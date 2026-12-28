@@ -57,6 +57,7 @@ nawa/
    - 每套风格须包含无主体无文字的原创参考板 `board_path`（位于 `assets/styles/`）与非空四槽位 `slots`（`lighting` / `palette` / `texture` / `composition`）。
 3. **场景预设（`presets/scenes.json`）、动作预设（`presets/actions.json`）与装扮/道具预设（`presets/outfits.json`）**：
    - `scenes.json` 首项固定为 `id: "free"`；其余场景严格归属某个 `style_id`（跟着选定风格走，每套风格至少 2 个独有纯环境场景，不得硬绑定角色 `char_id`）；仅当与同风格参考板 3:4 构图天然契合时标记 `native_embed: true`。
+   - 每个风格场景必须带 `tags`（词表见 `app/presets_loader.py` 的 `VALID_SCENE_TAGS`），每套风格必须在 `styles.json` 用 `default_scene_id` 指定一个本风格的招牌场景；装扮/动作可选 `scene_tags`。三者共同决定“没选场景也没写描述”时自动画什么背景（规则见 `docs/specs/preset-and-prompt-spec.md` 3.4），新增场景或道具时需同步补标签。
    - `actions.json` 首项固定为 `id: "none"`；其余 11 项（共 12 项）只控制纯角色动作与神态（含 `hand_use` 字段，以及需双手/单手动作的 `armless_text` / `quadruped_text` 适配文本），不得包含 `style_id` 或 `char_id`。
    - `outfits.json` 首项固定为 `id: "none"`；其余 16 项（共 17 项，含 7 项穿戴 `wear` 与 9 项道具 `prop`）只控制角色装扮与手持道具（含 `needs_hands` 与体态适配文本），在「场景画作」与「纯白表情包」两种创作类型下均可独立叠加。
 4. **参数预设（`presets/params.json`）**：

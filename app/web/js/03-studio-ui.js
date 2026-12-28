@@ -296,9 +296,10 @@
     if (preset) {
       if (state.scenePresetId !== preset.id) state.scenePresetId = preset.id;
       const isCustomScene = preset.id === "free";
-      setComposerSlotState("composer-slot-scene", !isCustomScene, isCustomScene ? "场景" : preset.label, "clear-scene-preset-btn");
-      $("#wb-scene-preset-label").textContent = preset.label;
-      const iconCls = `ph ${preset.icon || "ph-pencil-simple"}`;
+      const idle = isCustomScene ? getIdleSceneDisplay() : null;
+      setComposerSlotState("composer-slot-scene", !isCustomScene, isCustomScene ? idle.chip : preset.label, "clear-scene-preset-btn");
+      $("#wb-scene-preset-label").textContent = isCustomScene ? idle.wb : preset.label;
+      const iconCls = `ph ${isCustomScene ? idle.icon : preset.icon || "ph-pencil-simple"}`;
       $("#chip-scene-icon").className = iconCls;
       $("#wb-preset-icon").className = iconCls;
       $("#wb-scene-preset-trigger").classList.toggle("has-active", !isCustomScene);

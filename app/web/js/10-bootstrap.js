@@ -53,15 +53,28 @@
       syncEnvironmentUI(true);
       renderAssetsView();
 
-      if (sessions.length > 0) {
+      const hasActiveJobs = Array.isArray(boot.activeJobs) && boot.activeJobs.length > 0;
+      if (sessions.length > 0 && (hasActiveJobs || isBlankSession(sessions[0]))) {
+        // Resume the running job's view, or reuse an untouched blank creation instead of piling up new ones
         state.activeSessionId = sessions[0].id;
         loadSessionIntoState(sessions[0]);
       } else {
-        renderCharacterSelectors();
-        renderWorldSelectors();
-        syncStudioUI();
+        let opened = false;
+        try {
+          opened = await startBlankCreation();
+        } catch (createErr) {
+          console.warn("startBlankCreation failed", createErr);
+        }
+        if (!opened && sessions.length > 0) {
+          state.activeSessionId = sessions[0].id;
+          loadSessionIntoState(sessions[0]);
+        } else if (!opened) {
+          renderCharacterSelectors();
+          renderWorldSelectors();
+          syncStudioUI();
+        }
       }
-      if (Array.isArray(boot.activeJobs) && boot.activeJobs.length > 0) {
+      if (hasActiveJobs) {
         const firstJob = boot.activeJobs[0];
         state.activeJob = firstJob;
         state.jobStartedAt = Number(firstJob.createdAt) > 0 ? Math.round(Number(firstJob.createdAt) * 1000) : Date.now();

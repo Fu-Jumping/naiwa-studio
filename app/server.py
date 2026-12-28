@@ -1034,6 +1034,7 @@ class JobManager:
                             "channel": res.channel_used,
                             "strategy": res.reference_strategy,
                             "charIds": list(task.target_char_ids),
+                            "autoScene": dict(task.auto_scene) if task.auto_scene else None,
                         },
                     )
                 except Exception:
@@ -1065,6 +1066,8 @@ class JobManager:
                     "channel": res.channel_used,
                     "strategy": res.reference_strategy,
                 }
+                if task.auto_scene:
+                    item_obj["autoScene"] = dict(task.auto_scene)
                 cap_path: Path | None = None
                 if post_caption:
                     try:

@@ -20,6 +20,7 @@
       "category": "wear",
       "icon": "ph-sunglasses",
       "needs_hands": "none",
+      "scene_tags": ["sunny", "water"],
       "text": "脸部正前方端正戴着一副宽镜框黑色墨镜（黑色镜片完整遮住原本的双眼位置，完全看不到眼睛）"
     },
     {
@@ -28,6 +29,7 @@
       "category": "wear",
       "icon": "ph-headphones",
       "needs_hands": "none",
+      "scene_tags": ["street"],
       "text": "头戴复古头戴式耳机"
     },
     {
@@ -36,6 +38,7 @@
       "category": "wear",
       "icon": "ph-baseball-cap",
       "needs_hands": "none",
+      "scene_tags": ["sunny", "vista"],
       "text": "头戴宽檐编织草帽"
     },
     {
@@ -44,6 +47,7 @@
       "category": "wear",
       "icon": "ph-fan",
       "needs_hands": "none",
+      "scene_tags": ["vista"],
       "text": "头顶稳稳戴着一顶彩色拼接带迷你竹蜻蜓螺旋桨的小圆帽"
     },
     {
@@ -52,6 +56,7 @@
       "category": "wear",
       "icon": "ph-chef-hat",
       "needs_hands": "none",
+      "scene_tags": ["food"],
       "text": "头戴高高的白色蓬松厨师帽"
     },
     {
@@ -60,6 +65,7 @@
       "category": "wear",
       "icon": "ph-coat-hanger",
       "needs_hands": "none",
+      "scene_tags": ["rain"],
       "text": "身上披穿着半透明轻薄雨衣"
     },
     {
@@ -68,6 +74,7 @@
       "category": "wear",
       "icon": "ph-hoodie",
       "needs_hands": "none",
+      "scene_tags": ["cozy"],
       "text": "身上披裹着柔软蓬松的米色小毛毯"
     },
     {
@@ -76,6 +83,7 @@
       "category": "prop",
       "icon": "ph-coffee",
       "needs_hands": "two",
+      "scene_tags": ["drink", "cozy"],
       "text": "双手捧着一杯冒着热气的温热饮品",
       "placed_text": "身前稳稳放着一杯冒着热气的温热饮品",
       "armless_text": "身前地面稳稳放着一杯冒着热气的温热饮品，保持无手臂光滑圆润体态",
@@ -87,6 +95,7 @@
       "category": "prop",
       "icon": "ph-ice-cream",
       "needs_hands": "one",
+      "scene_tags": ["drink", "street"],
       "text": "手捧一杯插着吸管的珍珠奶茶",
       "placed_text": "身前稳稳放着一杯插着吸管的珍珠奶茶",
       "armless_text": "身前稳稳放着一杯插着吸管的珍珠奶茶，保持无手臂光滑圆润体态",
@@ -98,6 +107,7 @@
       "category": "prop",
       "icon": "ph-bowl-steam",
       "needs_hands": "two",
+      "scene_tags": ["ramen", "food"],
       "text": "面前摆着一大碗热气腾腾的拉面并举起筷子准备吃面",
       "placed_text": "身前稳稳摆着一大碗热气腾腾的拉面和一双筷子",
       "armless_text": "面前稳稳摆着一大碗热气腾腾的拉面，保持无手臂光滑圆润体态凑到碗边",
@@ -109,6 +119,7 @@
       "category": "prop",
       "icon": "ph-umbrella",
       "needs_hands": "one",
+      "scene_tags": ["rain"],
       "text": "撑着一把干净的透明长柄雨伞",
       "placed_text": "身旁稳稳立着一把干净的透明长柄雨伞",
       "armless_text": "头顶戴着一顶可爱的透明小雨帽，身旁稳稳斜靠一把透明长柄雨伞，保持无手臂光滑圆润体态",
@@ -120,6 +131,7 @@
       "category": "prop",
       "icon": "ph-gift",
       "needs_hands": "two",
+      "scene_tags": ["show"],
       "text": "双手开心地抱着一个系着缎带蝴蝶结的精美礼盒",
       "placed_text": "身前紧贴着稳稳放着一个系着缎带蝴蝶结的精美礼盒",
       "armless_text": "身前紧贴着稳稳放有一个系着缎带蝴蝶结的精美礼盒，保持无手臂光滑圆润体态",
@@ -131,6 +143,7 @@
       "category": "prop",
       "icon": "ph-magnifying-glass",
       "needs_hands": "one",
+      "scene_tags": ["explore"],
       "text": "手里拿着一把复古圆框放大镜",
       "placed_text": "身旁立架稳稳架着一把复古圆框放大镜",
       "armless_text": "身旁立架稳稳架着一把复古圆框放大镜，保持无手臂光滑圆润体态",
@@ -142,6 +155,7 @@
       "category": "prop",
       "icon": "ph-fish-simple",
       "needs_hands": "one",
+      "scene_tags": ["water"],
       "text": "手里悠闲握着一根细竹钓竿",
       "placed_text": "身旁地面上稳稳斜靠放着一根带细鱼线和小浮漂的竹钓竿（与角色身体左右分开保持明显空隙，不贴背不穿插）",
       "armless_text": "身旁地面上稳稳斜靠放着一根带细鱼线和小浮漂的竹钓竿（与身体保持清晰空隙），保持无手臂光滑圆润体态",
@@ -153,6 +167,7 @@
       "category": "prop",
       "icon": "ph-laptop",
       "needs_hands": "none",
+      "scene_tags": ["work", "drink"],
       "text": "身前一张简洁浅色小桌面上稳稳平放着一台亮着屏幕的纯色无标识笔记本电脑，以及放在桌面空位上的一杯冰美式咖啡（杯子独立立于桌面不压键盘）",
       "placed_text": "身前一张简洁浅色小桌面上稳稳平放着一台亮着屏幕的纯色无标识笔记本电脑，以及放在桌面空位上的一杯冰美式咖啡（杯子独立立于桌面不压键盘）",
       "armless_text": "身前一张简洁浅色小桌面上稳稳平放着纯色无标识笔记本电脑和一杯独立的冰美式咖啡，保持无手臂光滑圆润体态",
@@ -164,6 +179,7 @@
       "category": "prop",
       "icon": "ph-cooking-pot",
       "needs_hands": "one",
+      "scene_tags": ["food", "cozy"],
       "text": "手握一口黑色平底锅",
       "placed_text": "身前稳稳放着一口热气腾腾的黑色平底锅",
       "armless_text": "身前稳稳放着一口热气腾腾的黑色平底锅，保持无手臂光滑圆润体态",

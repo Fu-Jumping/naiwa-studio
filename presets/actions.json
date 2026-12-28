@@ -70,6 +70,7 @@
       "category": "pose",
       "icon": "ph-compass",
       "hand_use": "two",
+      "scene_tags": ["vista"],
       "text": "双手悠然背在身后，挺直身板带着淡淡笑意眺望远方",
       "armless_text": "保持无手臂光滑圆润体态微微仰头，带着淡淡笑意安静眺望远方",
       "quadruped_text": "四足端正乖巧蹲坐，微微昂起头带着淡淡笑意悠然眺望远方"
@@ -88,6 +89,7 @@
       "category": "mood",
       "icon": "ph-moon-stars",
       "hand_use": "none",
+      "scene_tags": ["cozy"],
       "text": "左右双眼完全闭合成两条对称柔和的下弯弧线，香甜惬意地打瞌睡，神态柔软放松"
     },
     {
@@ -96,6 +98,7 @@
       "category": "mood",
       "icon": "ph-bed",
       "hand_use": "two",
+      "scene_tags": ["work", "cozy"],
       "text": "顶着淡淡黑眼圈一脸疲惫软塌塌趴着，双臂无力摊在身前，生无可恋又呆萌",
       "armless_text": "顶着淡淡黑眼圈一脸疲惫安稳软塌塌靠躺着，保持无手臂光滑圆润体态，生无可恋又呆萌",
       "quadruped_text": "顶着淡淡黑眼圈一脸疲惫四足软趴趴伏在平面上，下巴轻轻贴地生无可恋又呆萌"

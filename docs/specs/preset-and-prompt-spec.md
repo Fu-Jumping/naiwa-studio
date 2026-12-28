@@ -44,6 +44,7 @@
   - `id`、`name`、`en_name`、`category`
   - `board_path`（指向 `assets/styles/<id>.jpg`，无主体无文字原创参考板）
   - `sample_image`、`recommended_ratio`、`scene_affinity`
+  - `default_scene_id`（风格招牌场景，必须指向 `scenes.json` 中归属本风格的场景；用于空场景自动背景，见 3.4）
   - **`slots`（四个独立可让位槽位）**：`lighting`（光线）、`palette`（配色）、`texture`（质感与媒介）、`composition`（构图），均不得为空。
 
 ### 2.3 `presets/scenes.json`（风格专属场景）
@@ -51,24 +52,25 @@
 顶层键：`schema_version` (`"2.0"`)、`scenes`（共 46 项：`free` + 45 个风格专属纯环境场景）。
 - 第一项固定为 `id: "free"`（自由描述，无预设文本）。
 - 其余 45 条场景预设严格归属 `style_id`（必须存在于 `presets/styles.json`），每套风格各自提供 2–3 个（至少 2 个）该风格独有的纯环境场景，且**绝不绑定具体角色（无 `char_id`）或硬编码动作道具**；可选布尔值 `native_embed` 仅在 3:4 构图与同风格参考板天然契合时设为 `true`。
+- 每条风格场景必须带 `tags` 数组（可为空），取值限定为 `app/presets_loader.py` 中 `VALID_SCENE_TAGS` 登记的词表：`water`（水边）、`rain`（雨天）、`food`（吃饭）、`ramen`（面食摊）、`drink`（饮品）、`cozy`（温暖室内）、`work`（办公书桌）、`vista`（远眺开阔）、`sunny`（晴天户外）、`street`（街头）、`explore`（探索观察）、`show`（展示台）。
 
 ### 2.4 `presets/actions.json`（纯动作与表情预设）
 
 顶层键：`schema_version` (`"2.0"`)、`categories`、`actions`（共 12 项：`none` + 11 项纯动作与表情预设）。
 - 第一项固定为 `id: "none"`（自由动作，不强制动作或神态）。
-- 其余 11 项只描述角色姿态与神态（含 `id`、`label`、`category`、`icon`、`hand_use`、`text`），其中 `hand_use` 取值 `"none"` / `"one"` / `"two"`；与画面风格、场景及装扮道具完全独立、可任意自由组合，且自动受角色解剖护栏保护（`hand_use != "none"` 的预设必须提供 `armless_text` 与 `quadruped_text`）。
+- 其余 11 项只描述角色姿态与神态（含 `id`、`label`、`category`、`icon`、`hand_use`、`text`），其中 `hand_use` 取值 `"none"` / `"one"` / `"two"`；与画面风格、场景及装扮道具完全独立、可任意自由组合，且自动受角色解剖护栏保护（`hand_use != "none"` 的预设必须提供 `armless_text` 与 `quadruped_text`）。可选 `scene_tags`（同一词表）仅用于空场景时推断背景，不进入提示词文本。
 
 ### 2.5 `presets/outfits.json`（独立装扮与道具预设）
 
 顶层键：`schema_version` (`"2.0"`)、`categories`、`outfits`（共 17 项：`none` + 7 项穿戴 `wear` + 9 项道具 `prop`）。
 - 第一项固定为 `id: "none"`（无装扮/道具）。
-- 其余 16 项只描述穿戴服饰或随身道具（含 `id`、`label`、`category`、`icon`、`needs_hands`、`text`），与画面风格、场景及动作表情正交拆分、可任意自由组合。需要手部配合的道具须提供 `placed_text`、`armless_text` 与 `quadruped_text`，当双足角色同时选中占手动作与占手道具时，编译器自动协同改写（如一只手做动作、另一只手拿道具，或将道具稳放身前/身旁），严格保持双臂数量不长出多余手臂。
+- 其余 16 项只描述穿戴服饰或随身道具（含 `id`、`label`、`category`、`icon`、`needs_hands`、`text`），与画面风格、场景及动作表情正交拆分、可任意自由组合。需要手部配合的道具须提供 `placed_text`、`armless_text` 与 `quadruped_text`，当双足角色同时选中占手动作与占手道具时，编译器自动协同改写（如一只手做动作、另一只手拿道具，或将道具稳放身前/身旁），严格保持双臂数量不长出多余手臂。可选 `scene_tags`（同一词表）仅用于空场景时推断背景。
 
 ### 2.6 `presets/params.json`
 
 顶层键：`schema_version` (`"2.0"`)、`creation_types`、`aspect_ratios`、`generation_counts`、`quality_presets`、`caption_styles`、`channels`、`defaults`。
 - **`creation_types`**：固定提供 2 种顶级创作类型——`scene`（场景画作，可使用全部风格/场景/动作/装扮能力）与 `sticker`（纯白表情包，严格锁定原版柔光哑光质感与 `#FFFFFF` 纯白底，隐藏并忽略风格/场景与提示词扩写，仅开放动作与装扮/道具控制，切换时默认比例为 `1:1` 且与 `scene` 独立记忆草稿和比例）。
-- **`defaults`**：包含 `creation_type: "scene"`、`outfit_id: "none"`、`action_id: "none"` 等有效默认项（已移除旧版 `solid_bg`）。
+- **`defaults`**：包含 `creation_type: "scene"`、`scene_id: "free"`（不预选场景）、`outfit_id: "none"`、`action_id: "none"` 等有效默认项（已移除旧版 `solid_bg`）。
 - **`aspect_ratios`**：固定提供 8 档纯数字比例，宽高均按 32 倍数对齐（其中 `1:1`、`9:16`、`16:9`、`21:9` 为 64 倍数对齐）：`1:1` (1024×1024)、`3:4` (896×1184)、`4:3` (1184×896)、`2:3` (832×1248)、`3:2` (1248×832)、`9:16` (768×1344)、`16:9` (1344×768)、`21:9` (1536×640)。
 - **`generation_counts`**：固定为 `[1, 2, 4]`。
 - **`quality_presets`**：`turbo`（快速模式）与 `base`（标准精绘）。
@@ -101,7 +103,7 @@
 | --- | --- | --- |
 | **`solid_white_canvas`** | `[纯白画布, 角色三视图...]` | 用户选择顶层创作类型 `sticker`（纯白表情包）。严格屏蔽任何风格板、风格参考图与场景预设，始终锁定原版哑光软胶质感与纯白 `#FFFFFF` 无影背景。 |
 | **`custom_single_canvas`** | `[空白画布, 角色三视图...]` | 用户选择「自定义画风」；或选择了**摄影类风格**且触发了昼夜/天气光线冲突让位（剥离冲突摄影底图以防串色并加速）。 |
-| **`direct_style_embed`** | `[风格参考板, 角色三视图]` | 单角色 + `3:4` 比例 + 无光线冲突 + 画面描述为空或显式选中了 `native_embed: true` 的同风格场景预设。 |
+| **`direct_style_embed`** | `[风格参考板, 角色三视图]` | 单角色 + `3:4` 比例 + 无光线冲突 + 用户**显式选中**了 `native_embed: true` 的同风格场景预设且文字未改动。系统自动挑选的场景（3.4）永不走此路线。 |
 | **`blank_canvas_first`** | `[空白画布, 角色三视图..., 风格参考板]` | **所有自由编写新场景的默认通用路线**：强锁比例、完全重写背景构图、只迁移风格板笔触质感。 |
 
 ### 3.2 创作类型隔离、防冲突让位与体态协同（`conflicts_resolved`）
@@ -113,6 +115,16 @@
 ### 3.3 历史会话兼容迁移
 
 `app/storage.py` 在加载本地会话时自动将旧版 `solidBg` 无损映射为 `creationType`（`true` → `"sticker"`，`false` → `"scene"`），并将旧版复合 `actionPresetId` 按映射表拆分为独立的 `actionPresetId` + `outfitPresetId`。
+
+### 3.4 空场景自动背景（`resolve_auto_scene()`）
+
+当创作类型为 `scene`、画风来自风格库（`style_mode="world"`）且画面描述为空时，编译器在 `compile_generation_tasks()` 入口按以下顺序决定背景：
+
+1. **显式场景优先**：`scene_preset_id` 指向当前风格自带的场景时，直接使用该场景文字（不算自动）。属于其他风格的场景 ID 视为未选。
+2. **按道具/动作推断**：对本风格每个场景打分——装扮道具 `scene_tags` 首个标签命中计 3 分、其余计 1 分；动作 `scene_tags` 首个标签命中计 2 分、其余计 1 分。取最高分场景；同分时招牌场景优先，其次按列表顺序。
+3. **风格招牌场景**：全部为 0 分时使用 `styles.json[].default_scene_id`。
+
+自动挑选的场景文字会像用户输入一样经过体态适配等后续层，但：不走 `direct_style_embed`；不触发 `lighting_yielded` 让位提示；结果写入 `CompiledTask.auto_scene`（`id` / `label` / `reason`），由服务端保存到作品的 `autoScene` 字段并在作品详情展示。多人同框与角色套图共用同一个背景。自定义画风与风格参考图模式没有自带场景，空描述时改用简约氛围底（`CUSTOM_MINIMAL_BACKDROP` / `REF_MINIMAL_BACKDROP`：只铺与风格协调的光线、色调、材质与一片简单地面，不画具体场所）。纯白表情包不受影响。
 
 ### 3.3 多角色编译与上限
 

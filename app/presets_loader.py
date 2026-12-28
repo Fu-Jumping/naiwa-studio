@@ -13,6 +13,10 @@ VALID_ANATOMIES = frozenset({"biped", "quadruped", "armless"})
 VALID_VIDEO_MODES = frozenset({"i2v", "fl2v", "r2v", "t2v"})
 VALID_VIDEO_HAND_USES = frozenset({"none", "one", "two"})
 VALID_VIDEO_PRICE_UNITS = frozenset({"sec", "clip"})
+# Shared vocabulary linking outfits/actions to style scenes when the user leaves the scene empty
+VALID_SCENE_TAGS = frozenset({
+    "water", "rain", "food", "ramen", "drink", "cozy", "work", "vista", "sunny", "street", "explore", "show",
+})
 
 
 def _is_pos_int(val: Any) -> bool:
@@ -49,6 +53,18 @@ def _check_unique_ids(items: list[Any], label: str) -> set[str]:
             raise ValueError(f"{label} 存在重复 id：{raw_id}")
         seen.add(raw_id)
     return seen
+
+
+def _check_scene_tags(val: Any, label: str, required: bool) -> None:
+    if val is None and not required:
+        return
+    if not isinstance(val, list):
+        raise ValueError(f"{label} 必须是数组")
+    for tag in val:
+        if not isinstance(tag, str) or tag not in VALID_SCENE_TAGS:
+            raise ValueError(f"{label} 包含未登记的标签：{tag!r}")
+    if len(set(val)) != len(val):
+        raise ValueError(f"{label} 存在重复标签")
 
 
 @dataclass(frozen=True)
@@ -171,6 +187,17 @@ class PresetBundle:
             if item.get("id") == default_mid:
                 return copy.deepcopy(item)
         return copy.deepcopy(motions[0]) if motions else {}
+
+    def get_default_scene_for_style(self, style_id: str | None) -> dict[str, Any] | None:
+        """Return the signature scene declared by `styles.json[].default_scene_id`, or None."""
+        style = next((s for s in self.styles if s.get("id") == style_id), None)
+        if not style:
+            return None
+        def_id = style.get("default_scene_id")
+        for sc in self.scenes:
+            if sc.get("id") == def_id and sc.get("style_id") == style_id:
+                return copy.deepcopy(sc)
+        return None
 
     def get_scenes_for_style(self, style_id: str | None) -> list[dict[str, Any]]:
         """Return `free` plus scenes belonging exclusively to `style_id`."""
@@ -438,6 +465,7 @@ def load_presets(repo_root: Path) -> PresetBundle:
 
     if scenes[0].get("id") != "free":
         raise ValueError("scenes.json 第一项必须为 'free'")
+    scene_style_map: dict[str, str] = {}
     for sc in scenes[1:]:
         if "char_id" in sc:
             raise ValueError(f"场景 {sc.get('id')} 不得绑定 char_id")
@@ -447,6 +475,13 @@ def load_presets(repo_root: Path) -> PresetBundle:
         sc_text = sc.get("text")
         if not isinstance(sc_text, str) or not sc_text.strip():
             raise ValueError(f"场景 {sc.get('id')} 的 text 不能为空")
+        _check_scene_tags(sc.get("tags"), f"场景 {sc.get('id')} 的 tags", required=True)
+        scene_style_map[str(sc["id"])] = str(sc_style)
+
+    for st in styles:
+        def_sc = st.get("default_scene_id")
+        if not isinstance(def_sc, str) or scene_style_map.get(def_sc) != st.get("id"):
+            raise ValueError(f"风格 {st.get('id')} 的 default_scene_id 必须指向本风格自带的场景：{def_sc!r}")
 
     if actions[0].get("id") != "none":
         raise ValueError("actions.json 第一项必须为 'none'")
@@ -458,6 +493,7 @@ def load_presets(repo_root: Path) -> PresetBundle:
         ac_text = ac.get("text")
         if not isinstance(ac_text, str) or not ac_text.strip():
             raise ValueError(f"动作 {ac.get('id')} 的 text 不能为空")
+        _check_scene_tags(ac.get("scene_tags"), f"动作 {ac.get('id')} 的 scene_tags", required=False)
 
     if outfits[0].get("id") != "none":
         raise ValueError("outfits.json 第一项必须为 'none'")
@@ -471,6 +507,7 @@ def load_presets(repo_root: Path) -> PresetBundle:
             raise ValueError(f"装扮与道具 {of.get('id')} 的 text 不能为空")
         if of.get("needs_hands", "none") not in ("none", "one", "two"):
             raise ValueError(f"装扮与道具 {of.get('id')} 的 needs_hands 无效")
+        _check_scene_tags(of.get("scene_tags"), f"装扮与道具 {of.get('id')} 的 scene_tags", required=False)
 
     for v in variants:
         anatomy = v.get("anatomy")

@@ -1760,6 +1760,12 @@ class StudioStorage:
                                 for k in ("seed", "elapsedSec", "channel", "strategy", "charIds"):
                                     if k in extra_fields and extra_fields[k] is not None:
                                         item[k] = extra_fields[k]
+                                if "autoScene" in extra_fields:
+                                    # A reroll recompiles the scene, so drop a stale auto label when it no longer applies
+                                    if isinstance(extra_fields["autoScene"], dict):
+                                        item["autoScene"] = copy.deepcopy(extra_fields["autoScene"])
+                                    else:
+                                        item.pop("autoScene", None)
                             new_cap_path: Path | None = None
                             _migrate_legacy_caption_item(item)
                             raw_cfg = item.get("captionConfig")

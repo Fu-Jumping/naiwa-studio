@@ -182,7 +182,7 @@
     customStyleText: "",
     styleRefUrl: "",
     styleRefName: "",
-    scenePresetId: "rainy_store",
+    scenePresetId: "free",
     actionPresetId: "none",
     outfitPresetId: "none",
     creationType: "scene",

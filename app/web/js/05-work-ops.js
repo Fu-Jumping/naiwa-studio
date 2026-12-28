@@ -307,7 +307,9 @@
         capStyleLabel = firstExtra ? getCaptionStyleMeta(normalizeCaptionStyleId(firstExtra.style)).label : "贴纸配字";
       }
     }
+    const autoScene = !isVid && w.item.autoScene && w.item.autoScene.label ? w.item.autoScene : null;
     const extraMeta = [
+      autoScene ? `<span title="${escHtml(autoScene.reason || "")}">场景：<strong>${escHtml(autoScene.label)}（自动）</strong></span>` : "",
       isVid && w.item.videoModel ? `<span>模型：<strong>${escHtml(w.item.videoModel)}</strong></span>` : "",
       isVid && w.item.durationSec ? `<span>时长：<strong>${escHtml(w.item.durationSec)} 秒</strong></span>` : "",
       isVid ? `<span>音轨：<strong>${w.item.hasAudio ? "有声" : "静音"}</strong></span>` : "",

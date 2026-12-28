@@ -14,6 +14,10 @@
       "label": "晴空浅水湖面",
       "style_id": "azure_horizon",
       "icon": "ph-waves",
+      "tags": [
+        "water",
+        "sunny"
+      ],
       "thumb": null,
       "native_embed": true,
       "text": "清透高调的晴空白云倒映在平静的浅水湖面上，远处微风轻拂水面泛起细碎涟漪"
@@ -23,6 +27,11 @@
       "label": "海岸白色木栈道",
       "style_id": "azure_horizon",
       "icon": "ph-sun-horizon",
+      "tags": [
+        "water",
+        "sunny",
+        "vista"
+      ],
       "thumb": null,
       "text": "延伸向蔚蓝大海的洁白木栈道与护栏，头顶漂浮着蓬松洁白的积雨云，海风清爽通透"
     },
@@ -31,6 +40,10 @@
       "label": "晴朗草坡大白云",
       "style_id": "azure_horizon",
       "icon": "ph-cloud-sun",
+      "tags": [
+        "sunny",
+        "vista"
+      ],
       "thumb": null,
       "text": "开阔清爽的翠绿山坡草地，低地平线之上是澄澈天蓝与巨幅蓬松白云"
     },
@@ -39,6 +52,11 @@
       "label": "雨夜便利店屋檐",
       "style_id": "amber_noir_film",
       "icon": "ph-storefront",
+      "tags": [
+        "rain",
+        "street",
+        "drink"
+      ],
       "thumb": null,
       "text": "深夜下着细雨的街角便利店屋檐下，暖琥珀色橱窗灯光倒映在湿漉漉的柏油路面上"
     },
@@ -47,6 +65,9 @@
       "label": "凌晨高楼办公工位",
       "style_id": "amber_noir_film",
       "icon": "ph-buildings",
+      "tags": [
+        "work"
+      ],
       "thumb": null,
       "text": "周末凌晨两点空荡荡的高层办公室工位与桌面，落地窗外是深青蓝夜色中的城市万家灯火"
     },
@@ -55,6 +76,9 @@
       "label": "深夜末班地铁车厢",
       "style_id": "amber_noir_film",
       "icon": "ph-train",
+      "tags": [
+        "street"
+      ],
       "thumb": null,
       "text": "深夜略显空旷的末班地铁车厢与暖黄顶灯，金属扶手和车窗玻璃映出漆黑隧道光影"
     },
@@ -63,6 +87,9 @@
       "label": "市井热气老火锅店",
       "style_id": "retro_ccd_flash",
       "icon": "ph-cooking-pot",
+      "tags": [
+        "food"
+      ],
       "thumb": null,
       "text": "热气腾腾的市井川味老火锅店木桌旁，四周是温暖喧闹的餐馆灯光与真实生活烟火气"
     },
@@ -71,6 +98,11 @@
       "label": "复古街角零食小铺",
       "style_id": "retro_ccd_flash",
       "icon": "ph-storefront",
+      "tags": [
+        "food",
+        "drink",
+        "street"
+      ],
       "thumb": null,
       "text": "千禧年代感满满的街角饮料零食小铺柜台前，货架与冰柜泛着直闪抓拍的生活质感"
     },
@@ -79,6 +111,9 @@
       "label": "居家暖光客厅沙发",
       "style_id": "retro_ccd_flash",
       "icon": "ph-couch",
+      "tags": [
+        "cozy"
+      ],
       "thumb": null,
       "text": "普通温馨的居家客厅布艺沙发与原木茶几旁，带着复古家用数码相机的日常随手拍氛围"
     },
@@ -87,6 +122,10 @@
       "label": "晨雾草地野餐垫",
       "style_id": "pastel_mist",
       "icon": "ph-park",
+      "tags": [
+        "sunny",
+        "food"
+      ],
       "thumb": null,
       "native_embed": true,
       "text": "清晨柔和薄雾与斜射金光笼罩的开阔草地，地面铺着温柔浅色的格子野餐布"
@@ -96,6 +135,9 @@
       "label": "薄雾柔和花海小径",
       "style_id": "pastel_mist",
       "icon": "ph-flower-tulip",
+      "tags": [
+        "sunny"
+      ],
       "thumb": null,
       "text": "微风轻拂的淡粉与浅紫花海乡间小路，远方树林笼罩在轻盈柔美的清晨薄雾中"
     },
@@ -104,6 +146,9 @@
       "label": "清晨林间木长椅",
       "style_id": "pastel_mist",
       "icon": "ph-tree",
+      "tags": [
+        "sunny"
+      ],
       "thumb": null,
       "text": "安静的清晨公园林荫小道木质长椅，温柔逆光穿过枝叶洒下斑驳空气感薄雾"
     },
@@ -112,6 +157,9 @@
       "label": "深钴蓝美术馆展墙",
       "style_id": "cobalt_gallery",
       "icon": "ph-frame-corners",
+      "tags": [
+        "show"
+      ],
       "thumb": null,
       "native_embed": true,
       "text": "极简纯色深钴蓝美术馆主展厅哑光展墙前，一束柔和雕塑感展厅顶光垂直洒下"
@@ -121,6 +169,9 @@
       "label": "画廊极简圆形展台",
       "style_id": "cobalt_gallery",
       "icon": "ph-cube",
+      "tags": [
+        "show"
+      ],
       "thumb": null,
       "text": "深蓝群青色艺术画廊中央的极简白色圆形展台，背景呈丝绒般径向明暗渐变"
     },
@@ -129,6 +180,10 @@
       "label": "燕麦米色柔光桌面",
       "style_id": "biscuit_softbox",
       "icon": "ph-lamp",
+      "tags": [
+        "show",
+        "food"
+      ],
       "thumb": null,
       "native_embed": true,
       "text": "干净温暖的象牙白与燕麦米色静物棚拍桌面，大面积柔光箱漫射出细腻柔和的奶油光影"
@@ -138,6 +193,9 @@
       "label": "奶油色潮玩展示台",
       "style_id": "biscuit_softbox",
       "icon": "ph-cube",
+      "tags": [
+        "show"
+      ],
       "thumb": null,
       "text": "浅饼干米色极简无杂物立体展示台，柔和金边轮廓光勾勒出温润高级的棚拍质感"
     },
@@ -146,6 +204,10 @@
       "label": "睡莲池塘小木桥",
       "style_id": "impressionist_oil",
       "icon": "ph-flower-lotus",
+      "tags": [
+        "water",
+        "sunny"
+      ],
       "thumb": null,
       "native_embed": true,
       "text": "开满粉色睡莲的宁静池塘与古朴小木桥，斑驳阳光透过垂柳洒在水面上波光粼粼"
@@ -155,6 +217,9 @@
       "label": "阳光花园花丛小径",
       "style_id": "impressionist_oil",
       "icon": "ph-flower",
+      "tags": [
+        "sunny"
+      ],
       "thumb": null,
       "text": "鲜花盛开的法式阳光花园砾石小径，温暖日照与冷蓝阴影交织出丰富油画光影层次"
     },
@@ -163,6 +228,10 @@
       "label": "金色麦田微风午后",
       "style_id": "impressionist_oil",
       "icon": "ph-sun",
+      "tags": [
+        "sunny",
+        "vista"
+      ],
       "thumb": null,
       "text": "午后阳光下随风起伏的明快金色麦田与淡蓝色远山，充满律动感的户外风景构图"
     },
@@ -171,6 +240,9 @@
       "label": "青松奇石云海山巅",
       "style_id": "shuimo_ink",
       "icon": "ph-mountains",
+      "tags": [
+        "vista"
+      ],
       "thumb": null,
       "native_embed": true,
       "text": "云雾缭绕的青松奇石崖畔，远处水墨群山若隐若现，上方保留大面积诗意宣纸留白"
@@ -180,6 +252,10 @@
       "label": "江南烟雨青石拱桥",
       "style_id": "shuimo_ink",
       "icon": "ph-bridge",
+      "tags": [
+        "water",
+        "rain"
+      ],
       "thumb": null,
       "text": "细雨朦胧的江南水乡青石拱桥与河岸垂柳，淡墨晕染出空灵悠远的东方水景"
     },
@@ -188,6 +264,10 @@
       "label": "幽静竹林石桌小院",
       "style_id": "shuimo_ink",
       "icon": "ph-tree-evergreen",
+      "tags": [
+        "cozy",
+        "drink"
+      ],
       "thumb": null,
       "text": "淡墨轻笼的清幽翠竹林小院与古朴青石桌，疏密有致的枝叶与柔和留白空间"
     },
@@ -196,6 +276,11 @@
       "label": "街头深夜木质拉面摊",
       "style_id": "ukiyoe_woodblock",
       "icon": "ph-bowl-steam",
+      "tags": [
+        "ramen",
+        "food",
+        "street"
+      ],
       "thumb": null,
       "text": "热气腾腾的街头深夜木质拉面摊吧台前，身后挂着温暖布帘与暖红纸灯笼"
     },
@@ -204,6 +289,10 @@
       "label": "海岸翻涌浪花礁石",
       "style_id": "ukiyoe_woodblock",
       "icon": "ph-waves",
+      "tags": [
+        "water",
+        "vista"
+      ],
       "thumb": null,
       "native_embed": true,
       "text": "层次分明的靛蓝海浪拍打海岸松柏礁石，远处地平线浮现静谧雄伟的山影"
@@ -213,6 +302,10 @@
       "label": "蒸汽袅袅露天温泉",
       "style_id": "ukiyoe_woodblock",
       "icon": "ph-drop",
+      "tags": [
+        "cozy",
+        "water"
+      ],
       "thumb": null,
       "text": "古朴木质围栏与山石环绕的露天热汤温泉池，水面升起柔和白雾与飘落红叶"
     },
@@ -221,6 +314,10 @@
       "label": "几何撞色太阳山丘",
       "style_id": "risograph_zine",
       "icon": "ph-sun-horizon",
+      "tags": [
+        "sunny",
+        "vista"
+      ],
       "thumb": null,
       "native_embed": true,
       "text": "大胆珊瑚橙、深钴蓝与明黄叠印的几何曲线山丘，天际悬着一轮简约圆日"
@@ -230,6 +327,9 @@
       "label": "复古色块插画街角",
       "style_id": "risograph_zine",
       "icon": "ph-buildings",
+      "tags": [
+        "street"
+      ],
       "thumb": null,
       "text": "明快几何建筑色块与简约路树构成的复古独立杂志街角，保留干净留白构图"
     },
@@ -238,6 +338,10 @@
       "label": "手作毛毡绿草山坡",
       "style_id": "needle_felt_craft",
       "icon": "ph-cloud",
+      "tags": [
+        "sunny",
+        "vista"
+      ],
       "thumb": null,
       "native_embed": true,
       "text": "毛茸茸的鼠尾草绿手工针戳毛毡小山坡草地，天空悬吊着蓬松柔软的羊毛白云"
@@ -247,6 +351,9 @@
       "label": "微缩毛毡童话木屋",
       "style_id": "needle_felt_craft",
       "icon": "ph-house-line",
+      "tags": [
+        "cozy"
+      ],
       "thumb": null,
       "text": "精致可爱的微缩手工羊毛毡小木屋与毛毡小蘑菇草坪，充满童话定格动画微距景深"
     },
@@ -255,6 +362,10 @@
       "label": "积水霓虹赛博雨巷",
       "style_id": "neon_rain_cyber",
       "icon": "ph-cloud-rain",
+      "tags": [
+        "rain",
+        "street"
+      ],
       "thumb": null,
       "native_embed": true,
       "text": "电光青蓝与品红霓虹倒映在湿漉漉沥青水洼中的未来感雨巷，空气弥漫细密雨丝与体积雾"
@@ -264,6 +375,10 @@
       "label": "霓虹雾气都市天台",
       "style_id": "neon_rain_cyber",
       "icon": "ph-buildings",
+      "tags": [
+        "rain",
+        "vista"
+      ],
       "thumb": null,
       "text": "未来感高楼雨夜天台与护栏边缘，远处层叠摩天楼在霓虹雨雾中闪烁冷暖光斑"
     },
@@ -272,6 +387,10 @@
       "label": "阳光水彩湖畔草地",
       "style_id": "luminous_watercolor",
       "icon": "ph-sun-horizon",
+      "tags": [
+        "water",
+        "sunny"
+      ],
       "thumb": null,
       "native_embed": true,
       "text": "清透阳光洒在翠绿水彩草坡与波光粼粼的宁静湖面上，远处层叠浅蓝青山与洁白水彩云朵融为一体"
@@ -281,6 +400,12 @@
       "label": "河畔水彩露天咖啡座",
       "style_id": "luminous_watercolor",
       "icon": "ph-coffee",
+      "tags": [
+        "drink",
+        "food",
+        "work",
+        "sunny"
+      ],
       "thumb": null,
       "text": "阳光透过树影洒在河畔石板路的露天咖啡座木桌椅上，空气中飘着清甜咖啡香与轻盈水彩氛围"
     },
@@ -289,6 +414,9 @@
       "label": "透明水彩玻璃花房",
       "style_id": "luminous_watercolor",
       "icon": "ph-plant",
+      "tags": [
+        "explore"
+      ],
       "thumb": null,
       "text": "通透明亮的复古玻璃花房内部，阳光穿过玻璃顶棚照亮满室郁郁葱葱的盆栽与湿润花草"
     },
@@ -297,6 +425,10 @@
       "label": "烛光丝绒胡桃木书桌",
       "style_id": "baroque_chiaroscuro",
       "icon": "ph-flame",
+      "tags": [
+        "work",
+        "cozy"
+      ],
       "thumb": null,
       "native_embed": true,
       "text": "深沉典雅的暗调古典室内一角，铜烛台摇曳暖金火光映照在深红天鹅绒帷幔与胡桃木书桌上"
@@ -306,6 +438,10 @@
       "label": "烛光古典木质书阁",
       "style_id": "baroque_chiaroscuro",
       "icon": "ph-books",
+      "tags": [
+        "explore",
+        "cozy"
+      ],
       "thumb": null,
       "text": "高大古朴的深胡桃木顶天立地古典书架书阁，几盏暖金烛火在浓郁暗影中照亮复古皮面典籍"
     },
@@ -314,6 +450,9 @@
       "label": "普鲁士蓝植物标本印",
       "style_id": "cyanotype_blueprint",
       "icon": "ph-leaf",
+      "tags": [
+        "explore"
+      ],
       "thumb": null,
       "native_embed": true,
       "text": "深邃普鲁士蓝手工蓝晒棉浆纸上印着纤细精致的象牙白蕨类与野花植物标本剪影，四周带着化学药液刷痕边框"
@@ -323,6 +462,10 @@
       "label": "蓝晒海风海岸灯塔",
       "style_id": "cyanotype_blueprint",
       "icon": "ph-lighthouse",
+      "tags": [
+        "water",
+        "vista"
+      ],
       "thumb": null,
       "text": "海风吹拂的悬崖海岸边矗立着一座静谧灯塔，整幅画面化作普鲁士蓝与象牙白交织的复古蓝晒光影印画"
     },
@@ -331,6 +474,9 @@
       "label": "鸢尾垂柳金色河湾",
       "style_id": "art_nouveau_litho",
       "icon": "ph-flower-lotus",
+      "tags": [
+        "water"
+      ],
       "thumb": null,
       "native_embed": true,
       "text": "柔和金黄暮色下的宁静河湾，两岸盛开优雅紫色鸢尾花并垂落细密柳枝，四周环绕着新艺术曲线装饰花框"
@@ -340,6 +486,9 @@
       "label": "彩绘玻璃新艺术花厅",
       "style_id": "art_nouveau_litho",
       "icon": "ph-sparkle",
+      "tags": [
+        "explore"
+      ],
       "thumb": null,
       "text": "充满曲线铁艺拱窗与彩绘玻璃穹顶的典雅新艺术花厅，柔和暖光穿过彩色玻璃照亮四周藤蔓花枝"
     },
@@ -348,6 +497,9 @@
       "label": "黏土蘑菇苔藓林地",
       "style_id": "clay_stopmotion",
       "icon": "ph-tree",
+      "tags": [
+        "explore"
+      ],
       "thumb": null,
       "native_embed": true,
       "text": "手工捏塑的苔藓绿黏土林地小径，路旁点缀着红白斑点黏土小蘑菇、圆润松树与悬吊棉花感黏土白云"
@@ -357,6 +509,10 @@
       "label": "定格黏土迷你面包铺",
       "style_id": "clay_stopmotion",
       "icon": "ph-bread",
+      "tags": [
+        "food",
+        "cozy"
+      ],
       "thumb": null,
       "text": "温暖治愈的微缩手工黏土面包小铺柜台前，木架上摆满胖乎乎的黏土牛角包与法棍，散发温柔暖光"
     },
@@ -365,6 +521,7 @@
       "label": "黏土微缩夜晚篝火营地",
       "style_id": "clay_stopmotion",
       "icon": "ph-campfire",
+      "tags": [],
       "thumb": null,
       "text": "定格动画微缩森林空地上搭着可爱小帐篷，中央燃起橘黄暖光黏土篝火，头顶是深蓝夜空"
     },
@@ -373,6 +530,10 @@
       "label": "暮色像素悬崖木栈桥",
       "style_id": "pixel_16bit",
       "icon": "ph-waves",
+      "tags": [
+        "water",
+        "vista"
+      ],
       "thumb": null,
       "native_embed": true,
       "text": "夕阳余晖洒在暮紫与暖橘交织的复古像素天际线上，悬崖下方是浪花拍岸的深蓝大海与木质海边栈桥"
@@ -382,6 +543,9 @@
       "label": "复古像素夜景游戏街角",
       "style_id": "pixel_16bit",
       "icon": "ph-game-controller",
+      "tags": [
+        "street"
+      ],
       "thumb": null,
       "text": "霓虹点阵闪烁的复古像素风夜晚游戏厅街角，色彩明快的点阵店铺门面与发光像素街灯营造怀旧氛围"
     }

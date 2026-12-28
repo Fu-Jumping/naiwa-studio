@@ -17,6 +17,7 @@
       "sample_image": "assets/showcase/azure_xiaonaiwa.png",
       "recommended_ratio": "3:4",
       "scene_affinity": ["湖面", "天空", "白云", "海边", "水镜", "晴空"],
+      "default_scene_id": "azure_lake",
       "slots": {
         "lighting": "清透高调自然晴空日光，柔和通透的大气透视与水面镜面微光",
         "palette": "澄澈天蓝、洁白积雨云与淡青色水光反差",
@@ -33,6 +34,7 @@
       "sample_image": "assets/showcase/rainy_store_naiwa.png",
       "recommended_ratio": "3:4",
       "scene_affinity": ["夜", "便利店", "街道", "橱窗", "加班", "地铁", "咖啡"],
+      "default_scene_id": "rainy_store",
       "slots": {
         "lighting": "暖琥珀色室内/橱窗钨丝光与深青蓝暗部环境光形成电影感冷暖反差",
         "palette": "琥珀暖金高光搭配深青蓝阴影，路灯微带胶片红晕",
@@ -49,6 +51,7 @@
       "sample_image": "assets/showcase/office_xiaonaiwa.png",
       "recommended_ratio": "3:4",
       "scene_affinity": ["餐馆", "火锅", "零食", "食堂", "聚餐", "居家", "抓拍"],
+      "default_scene_id": "ccd_living_room",
       "slots": {
         "lighting": "复古家用数码卡片机轻微直闪光感，高光自然微溢",
         "palette": "微褪色怀旧暖调中间色与真实生活烟火色彩",
@@ -65,6 +68,7 @@
       "sample_image": "assets/showcase/picnic_group.png",
       "recommended_ratio": "3:4",
       "scene_affinity": ["草地", "野餐", "山坡", "晨雾", "清晨", "花海", "公园"],
+      "default_scene_id": "pastel_picnic",
       "slots": {
         "lighting": "清晨柔和斜射金光穿过薄雾，形成轻盈温柔的逆光轮廓",
         "palette": "柔金蜜桃、淡薰衣草雾气与低饱和北欧草木色",
@@ -81,6 +85,7 @@
       "sample_image": "assets/showcase/cobalt_naiwa.png",
       "recommended_ratio": "3:4",
       "scene_affinity": ["画廊", "展厅", "棚拍", "肖像", "海报", "单色"],
+      "default_scene_id": "cobalt_wall",
       "slots": {
         "lighting": "美术馆展厅雕塑感顶光聚光，背景呈丝绒般径向明暗渐变",
         "palette": "高雅饱和深钴蓝与群青单色背景强衬主体暖色",
@@ -97,6 +102,7 @@
       "sample_image": "assets/showcase/sticker_naidan.png",
       "recommended_ratio": "1:1",
       "scene_affinity": ["影棚", "头像", "桌拍", "甜品", "礼物", "室内"],
+      "default_scene_id": "biscuit_table",
       "slots": {
         "lighting": "大面积柔光箱均匀漫射主光配温暖金边轮廓光，阴影极柔和",
         "palette": "象牙白、燕麦奶与浅饼干米色温暖和谐色调",
@@ -113,6 +119,7 @@
       "sample_image": "assets/showcase/oil_pond_naiwa.png",
       "recommended_ratio": "3:4",
       "scene_affinity": ["池塘", "花园", "睡莲", "垂柳", "公园", "野餐"],
+      "default_scene_id": "pond_fishing",
       "slots": {
         "lighting": "印象派户外斑驳阳光与带蓝紫冷色调的通透阴影",
         "palette": "明快金黄受光面、翠绿与柔和紫蓝补色交织",
@@ -129,6 +136,7 @@
       "sample_image": "assets/showcase/shuimo_naishu.png",
       "recommended_ratio": "3:4",
       "scene_affinity": ["山", "松", "云雾", "竹", "江南", "石桥", "茶"],
+      "default_scene_id": "shuimo_mountain",
       "slots": {
         "lighting": "柔和散射东方画境光感，靠墨色浓淡干湿表现虚实层次",
         "palette": "焦墨、淡墨灰与古朴暖宣纸底色为主，点缀克制淡黄与微青绿淡彩",
@@ -145,6 +153,7 @@
       "sample_image": "assets/showcase/ukiyoe_naimao.png",
       "recommended_ratio": "3:4",
       "scene_affinity": ["海浪", "礁石", "拉面", "温泉", "灯笼", "木屋"],
+      "default_scene_id": "ukiyoe_waves",
       "slots": {
         "lighting": "传统版画式平面装饰光感，以套色明暗渐变替代写实投影",
         "palette": "普鲁士靛蓝、暖朱红、复古赭黄与温润米白经典套色",
@@ -161,6 +170,7 @@
       "sample_image": "assets/showcase/riso_naigou.png",
       "recommended_ratio": "3:4",
       "scene_affinity": ["山丘", "太阳", "海报", "奔跑", "玩耍", "插画"],
+      "default_scene_id": "riso_hills",
       "slots": {
         "lighting": "明快平面插画光影，使用颗粒网点密度表现明暗过渡",
         "palette": "荧光珊瑚橙、深钴蓝与向日葵黄半透明油墨叠印",
@@ -177,6 +187,7 @@
       "sample_image": "assets/showcase/felt_naidan.png",
       "recommended_ratio": "3:4",
       "scene_affinity": ["山坡", "白云", "草地", "太阳", "毛绒", "微缩"],
+      "default_scene_id": "felt_hill",
       "slots": {
         "lighting": "温暖柔和的自然漫射逆光，照亮边缘蓬松毛茸绒毛纤维，随画面场景自然呈现户外日光或室内光感",
         "palette": "柔和莫兰迪鼠尾草绿、奶白与暖杏色手染羊毛色系",
@@ -193,6 +204,7 @@
       "sample_image": "assets/showcase/cyber_naiwa.png",
       "recommended_ratio": "3:4",
       "scene_affinity": ["雨夜", "雨巷", "赛博", "霓虹", "夜宵", "雨衣", "未来"],
+      "default_scene_id": "cyber_rain",
       "slots": {
         "lighting": "电光青蓝与品红霓虹灯柱强烈边缘逆光，穿过体积雨雾反射在湿漉漉路面",
         "palette": "深邃午夜墨蓝暗部配高饱和青蓝与洋红霓虹光斑",
@@ -209,6 +221,7 @@
       "sample_image": "assets/showcase/watercolor_naiwa.png",
       "recommended_ratio": "3:4",
       "scene_affinity": ["湖畔", "草地", "花园", "花房", "咖啡", "阳光", "清晨"],
+      "default_scene_id": "wc_lakeside_meadow",
       "slots": {
         "lighting": "通透饱满的户外晴朗日光，高光保留自然纸白留白，柔和透明阴影泛着冷蓝浅紫水彩反射",
         "palette": "明亮澄澈天蓝、暖蜜桃金、嫩草绿与透明钴蓝颜料层次晕染",
@@ -225,6 +238,7 @@
       "sample_image": "assets/showcase/baroque_xiaonaiwa.png",
       "recommended_ratio": "3:4",
       "scene_affinity": ["烛光", "木桌", "书阁", "丝绒", "古典", "油画", "室内"],
+      "default_scene_id": "baroque_candle_desk",
       "slots": {
         "lighting": "伦勃朗式强烈侧向暖金聚光与烛火高光，周围环境沉入深邃浓郁的暗褐投影",
         "palette": "深胡桃木褐、暗酒红天鹅绒、古铜金高光与厚重暗棕阴影",
@@ -241,6 +255,7 @@
       "sample_image": "assets/showcase/cyano_naidan.png",
       "recommended_ratio": "3:4",
       "scene_affinity": ["植物", "标本", "蕨叶", "海岸", "灯塔", "蓝晒", "复古"],
+      "default_scene_id": "cyano_botanical",
       "slots": {
         "lighting": "经典铁盐日光显影单色成像光感，以普鲁士蓝深浅阶调表现轮廓与剪影层次",
         "palette": "浓郁普鲁士深蓝底色搭配清透象牙白与浅灰蓝反白成像",
@@ -257,6 +272,7 @@
       "sample_image": "assets/showcase/nouveau_naishu.png",
       "recommended_ratio": "3:4",
       "scene_affinity": ["花藤", "垂柳", "拱门", "花厅", "彩绘玻璃", "河畔", "装饰画"],
+      "default_scene_id": "nouveau_willow_river",
       "slots": {
         "lighting": "优雅柔和的古典石版印刷平面装饰光感，以暖金高光与柔和线描区分前后层次",
         "palette": "温润奶油米纸底色配鼠尾草绿、复古赭金、淡陶红与紫罗兰鸢尾色调",
@@ -273,6 +289,7 @@
       "sample_image": "assets/showcase/clay_naigou.png",
       "recommended_ratio": "3:4",
       "scene_affinity": ["森林", "蘑菇", "面包铺", "营地", "草坡", "微缩", "黏土"],
+      "default_scene_id": "clay_woodland",
       "slots": {
         "lighting": "温暖明亮的微缩自然侧逆光，清晰勾勒手工捏塑边缘立体感与柔焦浅景深，随画面场景自然呈现户外日光或室内光影",
         "palette": "饱和温润的手工软陶明快色调，按用户场景真实环境自然配色",
@@ -289,6 +306,7 @@
       "sample_image": "assets/showcase/pixel_naimao.png",
       "recommended_ratio": "3:4",
       "scene_affinity": ["海岸", "栈桥", "游戏厅", "复古", "像素", "暮色", "RPG"],
+      "default_scene_id": "pixel_coastal_pier",
       "slots": {
         "lighting": "怀旧 16 位主机游戏像素光影与有序抖动渐变高光过渡",
         "palette": "高对比度复古像素配色：暮紫蓝夜海、暖橘金霞光、翠绿草丛与亮丽点阵色彩",

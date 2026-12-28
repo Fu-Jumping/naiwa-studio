@@ -73,6 +73,7 @@
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `history-item${sess.id === state.activeSessionId ? " active" : ""}`;
+      btn.dataset.sessionId = sess.id;
       btn.setAttribute("role", "listitem");
       btn.innerHTML = `<img class="history-thumb" src="${escHtml(cover)}" alt="" /><span class="history-title">${escHtml(sess.title)}</span><span class="history-runs">×${totalImgs}</span>`;
       btn.addEventListener("click", () => {
@@ -129,6 +130,16 @@
     syncStudioUI();
   }
 
+  function getIdleSceneDisplay() {
+    const isAuto =
+      state.creationType !== "sticker" &&
+      state.styleMode === "world" &&
+      !String($("#scene-input")?.value || "").trim();
+    return isAuto
+      ? { chip: "自动场景", wb: "自动场景", icon: "ph-mountains" }
+      : { chip: "场景", wb: "自由描述", icon: "ph-pencil-simple" };
+  }
+
   function getStyleScopedScenes() {
     if (!scenePresets.length) return [];
     const freeItem = scenePresets.find((p) => p.id === "free") || scenePresets[0];
@@ -153,9 +164,10 @@
     const activePreset = scoped.find((p) => p.id === state.scenePresetId) || scoped[0];
     if (activePreset) {
       const isFree = activePreset.id === "free";
-      setComposerSlotState("composer-slot-scene", !isFree, isFree ? "场景" : activePreset.label, "clear-scene-preset-btn");
-      $("#wb-scene-preset-label").textContent = activePreset.label;
-      const iconCls = `ph ${activePreset.icon || "ph-pencil-simple"}`;
+      const idle = isFree ? getIdleSceneDisplay() : null;
+      setComposerSlotState("composer-slot-scene", !isFree, isFree ? idle.chip : activePreset.label, "clear-scene-preset-btn");
+      $("#wb-scene-preset-label").textContent = isFree ? idle.wb : activePreset.label;
+      const iconCls = `ph ${isFree ? idle.icon : activePreset.icon || "ph-pencil-simple"}`;
       $("#chip-scene-icon").className = iconCls;
       $("#wb-preset-icon").className = iconCls;
       $("#wb-scene-preset-trigger").classList.toggle("has-active", !isFree);
