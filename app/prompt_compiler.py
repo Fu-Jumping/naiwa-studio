@@ -1577,3 +1577,90 @@ def compile_generation_tasks(
 
     ch = chars[0]
     return [_compile_single_slice(req, [ch], presets, label=ch["name"], media_resolver=media_resolver)]
+
+
+def compile_video_prompt(
+    presets: PresetBundle,
+    char_ids: list[str],
+    *,
+    motion_preset_id: str = "gentle_blink",
+    custom_motion: str = "",
+    mode: str = "i2v",
+    custom_chars: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """Compile an anatomy-safe Chinese video prompt & negative prompt for cloud video adapters."""
+    raw_ids = [str(cid).strip() for cid in (char_ids or []) if str(cid).strip()]
+    if not raw_ids:
+        raw_ids = [presets.defaults["char_id"]]
+    target_chars: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for cid in raw_ids:
+        ch = presets.get_variant(cid, custom_chars, strict=False)
+        if ch["id"] in seen_ids:
+            continue
+        seen_ids.add(ch["id"])
+        target_chars.append(ch)
+        if len(target_chars) >= 4:
+            break
+
+    anatomies = {str(c.get("anatomy") or "biped") for c in target_chars}
+    motion_preset = presets.get_video_motion_preset(motion_preset_id, strict=False)
+    preset_text = ""
+    if motion_preset:
+        if anatomies == {"armless"}:
+            preset_text = str(motion_preset.get("armless_text") or motion_preset.get("text") or "").strip()
+        elif anatomies == {"quadruped"}:
+            preset_text = str(motion_preset.get("quadruped_text") or motion_preset.get("text") or "").strip()
+        elif "biped" not in anatomies:
+            preset_text = str(
+                motion_preset.get("armless_text")
+                or motion_preset.get("quadruped_text")
+                or motion_preset.get("text")
+                or ""
+            ).strip()
+        else:
+            preset_text = str(motion_preset.get("text") or "").strip()
+
+    conflicts_resolved: list[dict[str, str]] = []
+    adapted_custom = ""
+    clean_custom = str(custom_motion or "").strip()
+    if clean_custom:
+        adapted_custom, conflicts_resolved = _adapt_scene_text_for_anatomy(clean_custom, target_chars)
+
+    motion_parts = [p for p in (preset_text, adapted_custom) if p]
+    motion_clause = "；".join(motion_parts) if motion_parts else "画面自然微动，表情生动流畅"
+
+    clauses: list[str] = []
+    norm_mode = (mode or "i2v").strip().lower()
+    if norm_mode in ("t2v", "r2v"):
+        anchors = "；".join(
+            f"{c['name']}（{c.get('identity_anchor') or c['name']}）"
+            for c in target_chars
+        )
+        if anchors:
+            clauses.append(f"主体角色：{anchors}")
+
+    clauses.append(motion_clause)
+
+    if norm_mode in ("i2v", "fl2v"):
+        clauses.append("严格保持首帧角色五官、配色与画风稳定一致，动作平滑自然，无闪烁与扭曲变形")
+    elif norm_mode == "r2v":
+        clauses.append("严格保持参考图角色形象、五官比例与画风一致，动作连贯流畅")
+
+    if "armless" in anatomies:
+        clauses.append("严格保持无手臂光滑圆润体态，绝不长出手臂或手指")
+    if "quadruped" in anatomies:
+        clauses.append("严格保持四足体态，绝不长出额外手臂或人类手指")
+
+    prompt_str = "，".join(c.rstrip("，。；; ") for c in clauses if c.strip()) + "。"
+
+    neg_items = ["画面模糊", "五官变形", "闪屏抽搐", "乱码文字", "水印"]
+    if "armless" in anatomies or "quadruped" in anatomies:
+        neg_items.extend(["多余手臂", "人类手指", "extra arms", "hands", "fingers"])
+    neg_str = ", ".join(neg_items)
+
+    return {
+        "prompt": prompt_str,
+        "negative_prompt": neg_str,
+        "conflicts_resolved": conflicts_resolved,
+    }

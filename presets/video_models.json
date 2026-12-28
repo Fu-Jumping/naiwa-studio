@@ -1,0 +1,1265 @@
+{
+  "schema_version": "2.0",
+  "usd_to_cny": 7.2,
+  "defaults": {
+    "provider": "dashscope_wan",
+    "model": "wan2.6-i2v-flash",
+    "mode": "i2v",
+    "duration_sec": 5,
+    "resolution": "720P",
+    "ratio": "adaptive",
+    "generate_audio": false,
+    "motion_preset_id": "gentle_blink",
+    "gif_auto_max_sec": 8,
+    "gif_fps": 12,
+    "gif_width": 480
+  },
+  "providers": [
+    {
+      "id": "dashscope_wan",
+      "label": "阿里云百炼（通义万相 / HappyWan）",
+      "en_label": "Alibaba DashScope (Wan / HappyWan)",
+      "default_api_base": "https://dashscope.aliyuncs.com/api/v1",
+      "default_model": "wan2.6-i2v-flash",
+      "supports_custom_model": true,
+      "supports_server_cancel": false,
+      "auth_hint": "填入百炼 API Key；使用 happywan 或 wan3.0-video 时，须将接口地址改为控制台中的工作空间专属域名。",
+      "regions": [
+        {
+          "id": "cn",
+          "label": "中国大陆公共域名（Wan 2.2–2.7）",
+          "api_base": "https://dashscope.aliyuncs.com/api/v1"
+        },
+        {
+          "id": "intl",
+          "label": "国际版公共域名（新加坡）",
+          "api_base": "https://dashscope-intl.aliyuncs.com/api/v1"
+        },
+        {
+          "id": "workspace",
+          "label": "工作空间专属域名（HappyWan / Wan 3.0 必填）",
+          "api_base": "",
+          "placeholder": "https://{WorkspaceId}.{region}.maas.aliyuncs.com/api/v1"
+        }
+      ],
+      "models": [
+        {
+          "id": "wan2.6-i2v-flash",
+          "label": "Wan 2.6 I2V Flash（静音半价主力）",
+          "modes": ["i2v"],
+          "min_duration": 2,
+          "max_duration": 15,
+          "default_duration": 5,
+          "quick_durations": [3, 5, 10, 15],
+          "resolutions": ["720P", "1080P"],
+          "default_resolution": "720P",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": true,
+          "supports_server_cancel": false,
+          "requires_workspace_domain": false,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "720P_silent": 0.15,
+              "720P_audio": 0.30,
+              "1080P_silent": 0.25,
+              "1080P_audio": 0.50
+            },
+            "note": "静音档半价参考"
+          }
+        },
+        {
+          "id": "happywan",
+          "label": "HappyWan（最长 45 秒 · 须专属域名）",
+          "modes": ["t2v", "i2v", "fl2v", "r2v"],
+          "min_duration": 2,
+          "max_duration": 45,
+          "default_duration": 5,
+          "quick_durations": [5, 10, 20, 45],
+          "resolutions": ["480P", "720P", "1080P"],
+          "default_resolution": "720P",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": true,
+          "supports_server_cancel": false,
+          "requires_workspace_domain": true,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "480P": 0.30,
+              "720P": 0.60,
+              "1080P": 1.20
+            },
+            "note": "参考原价"
+          }
+        },
+        {
+          "id": "happywan-prime",
+          "label": "HappyWan Prime（最长 45 秒 · 须专属域名）",
+          "modes": ["t2v", "i2v", "fl2v", "r2v"],
+          "min_duration": 2,
+          "max_duration": 45,
+          "default_duration": 5,
+          "quick_durations": [5, 10, 20, 45],
+          "resolutions": ["480P", "720P", "1080P"],
+          "default_resolution": "720P",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": true,
+          "supports_server_cancel": false,
+          "requires_workspace_domain": true,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "480P": 0.30,
+              "720P": 0.60,
+              "1080P": 1.20
+            },
+            "note": "参考原价，以控制台为准"
+          }
+        },
+        {
+          "id": "wan3.0-video",
+          "label": "Wan 3.0 Video（最长 30 秒 · 须专属域名）",
+          "modes": ["t2v", "i2v", "fl2v", "r2v"],
+          "min_duration": 2,
+          "max_duration": 30,
+          "default_duration": 5,
+          "quick_durations": [4, 8, 15, 30],
+          "resolutions": ["480P", "720P", "1080P"],
+          "default_resolution": "720P",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": true,
+          "supports_server_cancel": false,
+          "requires_workspace_domain": true,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "480P": 0.30,
+              "720P": 0.60,
+              "1080P": 1.20
+            },
+            "note": "估算参考，实际以百炼控制台实时单价为准"
+          }
+        },
+        {
+          "id": "wan2.7-i2v",
+          "label": "Wan 2.7 I2V（支持首尾帧过渡）",
+          "modes": ["i2v", "fl2v"],
+          "min_duration": 2,
+          "max_duration": 15,
+          "default_duration": 5,
+          "quick_durations": [3, 5, 10, 15],
+          "resolutions": ["720P", "1080P"],
+          "default_resolution": "720P",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": true,
+          "supports_server_cancel": false,
+          "requires_workspace_domain": false,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "720P": 0.60,
+              "1080P": 1.00
+            },
+            "note": "参考原价"
+          }
+        },
+        {
+          "id": "wan2.7-t2v",
+          "label": "Wan 2.7 T2V（纯文生视频）",
+          "modes": ["t2v"],
+          "min_duration": 5,
+          "max_duration": 15,
+          "default_duration": 5,
+          "quick_durations": [5, 8, 12, 15],
+          "resolutions": ["720P", "1080P"],
+          "default_resolution": "720P",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": true,
+          "supports_server_cancel": false,
+          "requires_workspace_domain": false,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "720P": 0.60,
+              "1080P": 1.00
+            },
+            "note": "参考原价"
+          }
+        },
+        {
+          "id": "wan2.7-r2v",
+          "label": "Wan 2.7 R2V（多图参考锁角色）",
+          "modes": ["r2v"],
+          "min_duration": 5,
+          "max_duration": 15,
+          "default_duration": 5,
+          "quick_durations": [5, 8, 12, 15],
+          "resolutions": ["720P", "1080P"],
+          "default_resolution": "720P",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": true,
+          "supports_server_cancel": false,
+          "requires_workspace_domain": false,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "720P": 0.60,
+              "1080P": 1.00
+            },
+            "note": "参考原价"
+          }
+        },
+        {
+          "id": "wan2.6-i2v",
+          "label": "Wan 2.6 I2V（旗舰图生视频）",
+          "modes": ["i2v"],
+          "min_duration": 2,
+          "max_duration": 15,
+          "default_duration": 5,
+          "quick_durations": [3, 5, 10, 15],
+          "resolutions": ["720P", "1080P"],
+          "default_resolution": "720P",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": true,
+          "supports_server_cancel": false,
+          "requires_workspace_domain": false,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "720P": 0.60,
+              "1080P": 1.00
+            },
+            "note": "参考原价"
+          }
+        },
+        {
+          "id": "wan2.6-t2v",
+          "label": "Wan 2.6 T2V（纯文生视频）",
+          "modes": ["t2v"],
+          "min_duration": 2,
+          "max_duration": 15,
+          "default_duration": 5,
+          "quick_durations": [3, 5, 10, 15],
+          "resolutions": ["720P", "1080P"],
+          "default_resolution": "720P",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": true,
+          "supports_server_cancel": false,
+          "requires_workspace_domain": false,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "720P": 0.60,
+              "1080P": 1.00
+            },
+            "note": "参考原价"
+          }
+        },
+        {
+          "id": "wan2.6-r2v",
+          "label": "Wan 2.6 R2V（多图参考）",
+          "modes": ["r2v"],
+          "min_duration": 2,
+          "max_duration": 10,
+          "default_duration": 5,
+          "quick_durations": [3, 5, 8, 10],
+          "resolutions": ["720P", "1080P"],
+          "default_resolution": "720P",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": true,
+          "supports_server_cancel": false,
+          "requires_workspace_domain": false,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "720P": 0.60,
+              "1080P": 1.00
+            },
+            "note": "参考原价"
+          }
+        },
+        {
+          "id": "wan2.5-i2v-preview",
+          "label": "Wan 2.5 I2V Preview",
+          "modes": ["i2v"],
+          "min_duration": 5,
+          "max_duration": 10,
+          "allowed_durations": [5, 10],
+          "default_duration": 5,
+          "quick_durations": [5, 10],
+          "resolutions": ["480P", "720P", "1080P"],
+          "default_resolution": "720P",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": true,
+          "supports_server_cancel": false,
+          "requires_workspace_domain": false,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "480P": 0.30,
+              "720P": 0.60,
+              "1080P": 1.00
+            },
+            "note": "参考原价"
+          }
+        },
+        {
+          "id": "wan2.5-t2v-preview",
+          "label": "Wan 2.5 T2V Preview",
+          "modes": ["t2v"],
+          "min_duration": 5,
+          "max_duration": 10,
+          "allowed_durations": [5, 10],
+          "default_duration": 5,
+          "quick_durations": [5, 10],
+          "resolutions": ["480P", "720P", "1080P"],
+          "default_resolution": "720P",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": true,
+          "supports_server_cancel": false,
+          "requires_workspace_domain": false,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "480P": 0.30,
+              "720P": 0.60,
+              "1080P": 1.00
+            },
+            "note": "参考原价"
+          }
+        },
+        {
+          "id": "wan2.2-i2v-flash",
+          "label": "Wan 2.2 I2V Flash（经济无声档）",
+          "modes": ["i2v"],
+          "min_duration": 5,
+          "max_duration": 5,
+          "allowed_durations": [5],
+          "default_duration": 5,
+          "quick_durations": [5],
+          "resolutions": ["480P", "720P"],
+          "default_resolution": "480P",
+          "supports_audio_toggle": false,
+          "supports_negative_prompt": true,
+          "supports_server_cancel": false,
+          "requires_workspace_domain": false,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "480P": 0.10,
+              "720P": 0.20
+            },
+            "note": "经典超低价无声档"
+          }
+        },
+        {
+          "id": "wan2.2-kf2v-flash",
+          "label": "Wan 2.2 KF2V Flash（经典首尾帧）",
+          "modes": ["fl2v"],
+          "min_duration": 5,
+          "max_duration": 5,
+          "allowed_durations": [5],
+          "default_duration": 5,
+          "quick_durations": [5],
+          "resolutions": ["480P", "720P"],
+          "default_resolution": "480P",
+          "supports_audio_toggle": false,
+          "supports_negative_prompt": true,
+          "supports_server_cancel": false,
+          "requires_workspace_domain": false,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "480P": 0.10,
+              "720P": 0.20
+            },
+            "note": "经典首尾帧无声档"
+          }
+        },
+        {
+          "id": "wan2.2-i2v-plus",
+          "label": "Wan 2.2 I2V Plus（经典 1080P）",
+          "modes": ["i2v"],
+          "min_duration": 5,
+          "max_duration": 5,
+          "allowed_durations": [5],
+          "default_duration": 5,
+          "quick_durations": [5],
+          "resolutions": ["480P", "1080P"],
+          "default_resolution": "480P",
+          "supports_audio_toggle": false,
+          "supports_negative_prompt": true,
+          "supports_server_cancel": false,
+          "requires_workspace_domain": false,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "480P": 0.20,
+              "1080P": 0.70
+            },
+            "note": "参考阶梯单价"
+          }
+        },
+        {
+          "id": "wan2.2-t2v-plus",
+          "label": "Wan 2.2 T2V Plus（经典文生视频）",
+          "modes": ["t2v"],
+          "min_duration": 5,
+          "max_duration": 5,
+          "allowed_durations": [5],
+          "default_duration": 5,
+          "quick_durations": [5],
+          "resolutions": ["480P", "1080P"],
+          "default_resolution": "480P",
+          "supports_audio_toggle": false,
+          "supports_negative_prompt": true,
+          "supports_server_cancel": false,
+          "requires_workspace_domain": false,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "480P": 0.20,
+              "1080P": 0.70
+            },
+            "note": "参考阶梯单价"
+          }
+        }
+      ]
+    },
+    {
+      "id": "minimax_video",
+      "label": "MiniMax（海螺 H3 / 经典 Hailuo）",
+      "en_label": "MiniMax (H3 V2 / Hailuo V1)",
+      "default_api_base": "https://api.minimaxi.com",
+      "default_model": "MiniMax-H3-Lite",
+      "supports_custom_model": true,
+      "supports_server_cancel": false,
+      "auth_hint": "填入 MiniMax 开放平台 API Key；系统按模型名自动区分新版 H3 与经典 Hailuo 接口。",
+      "regions": [
+        {
+          "id": "cn",
+          "label": "国内版（api.minimaxi.com）",
+          "api_base": "https://api.minimaxi.com"
+        },
+        {
+          "id": "global",
+          "label": "国际版（api.minimax.io）",
+          "api_base": "https://api.minimax.io"
+        }
+      ],
+      "models": [
+        {
+          "id": "MiniMax-H3-Lite",
+          "label": "MiniMax H3 Lite（高性价比主力）",
+          "api_version": "v2",
+          "modes": ["t2v", "i2v", "fl2v", "r2v"],
+          "min_duration": 4,
+          "max_duration": 15,
+          "default_duration": 5,
+          "quick_durations": [4, 6, 10, 15],
+          "resolutions": ["480P", "768P"],
+          "default_resolution": "480P",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": false,
+          "requires_explicit_ratio_in_r2v": true,
+          "pricing": {
+            "currency": "USD",
+            "unit": "sec",
+            "rates": {
+              "480P": 0.025,
+              "768P": 0.04
+            },
+            "note": "国际版按量参考价"
+          }
+        },
+        {
+          "id": "MiniMax-H3",
+          "label": "MiniMax H3（旗舰 2K 全模态）",
+          "api_version": "v2",
+          "modes": ["t2v", "i2v", "fl2v", "r2v"],
+          "min_duration": 4,
+          "max_duration": 15,
+          "default_duration": 5,
+          "quick_durations": [4, 6, 10, 15],
+          "resolutions": ["480P", "768P", "2K"],
+          "default_resolution": "768P",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": false,
+          "requires_explicit_ratio_in_r2v": false,
+          "pricing": {
+            "currency": "USD",
+            "unit": "sec",
+            "rates": {
+              "480P": 0.038,
+              "768P": 0.08,
+              "2K": 0.13
+            },
+            "note": "前 5 张参考图免费"
+          }
+        },
+        {
+          "id": "MiniMax-H3-Highspeed",
+          "label": "MiniMax H3 Highspeed（均衡加速）",
+          "api_version": "v2",
+          "modes": ["t2v", "i2v", "fl2v", "r2v"],
+          "min_duration": 4,
+          "max_duration": 15,
+          "default_duration": 5,
+          "quick_durations": [4, 6, 10, 15],
+          "resolutions": ["480P", "768P"],
+          "default_resolution": "768P",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": false,
+          "requires_explicit_ratio_in_r2v": false,
+          "pricing": {
+            "currency": "USD",
+            "unit": "sec",
+            "rates": {
+              "480P": 0.04,
+              "768P": 0.06
+            },
+            "note": "国际版按量参考价"
+          }
+        },
+        {
+          "id": "MiniMax-H3-Max",
+          "label": "MiniMax H3 Max（1080P 扩展）",
+          "api_version": "v2",
+          "modes": ["t2v", "i2v", "fl2v", "r2v"],
+          "min_duration": 5,
+          "max_duration": 15,
+          "default_duration": 5,
+          "quick_durations": [5, 8, 12, 15],
+          "resolutions": ["480P", "768P", "1080P"],
+          "default_resolution": "768P",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": false,
+          "requires_explicit_ratio_in_r2v": false,
+          "pricing": {
+            "currency": "USD",
+            "unit": "sec",
+            "rates": {
+              "480P": 0.05,
+              "768P": 0.08,
+              "1080P": 0.16
+            },
+            "note": "国际版按量参考价"
+          }
+        },
+        {
+          "id": "MiniMax-H3-Max-Turbo",
+          "label": "MiniMax H3 Max Turbo（1080P 实惠）",
+          "api_version": "v2",
+          "modes": ["t2v", "i2v", "fl2v", "r2v"],
+          "min_duration": 5,
+          "max_duration": 15,
+          "default_duration": 5,
+          "quick_durations": [5, 8, 12, 15],
+          "resolutions": ["480P", "768P", "1080P"],
+          "default_resolution": "768P",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": false,
+          "requires_explicit_ratio_in_r2v": false,
+          "pricing": {
+            "currency": "USD",
+            "unit": "sec",
+            "rates": {
+              "480P": 0.025,
+              "768P": 0.04,
+              "1080P": 0.08
+            },
+            "note": "国际版按量参考价"
+          }
+        },
+        {
+          "id": "MiniMax-H3-MG",
+          "label": "MiniMax H3 MG（免图费 2K）",
+          "api_version": "v2",
+          "modes": ["t2v", "i2v", "fl2v", "r2v"],
+          "min_duration": 4,
+          "max_duration": 15,
+          "default_duration": 5,
+          "quick_durations": [4, 6, 10, 15],
+          "resolutions": ["768P", "2K"],
+          "default_resolution": "768P",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": false,
+          "requires_explicit_ratio_in_r2v": false,
+          "pricing": {
+            "currency": "USD",
+            "unit": "sec",
+            "rates": {
+              "768P": 0.04,
+              "2K": 0.10
+            },
+            "note": "图片输入免费"
+          }
+        },
+        {
+          "id": "MiniMax-H3-NC",
+          "label": "MiniMax H3 NC（超低价预览）",
+          "api_version": "v2",
+          "modes": ["t2v", "i2v", "fl2v", "r2v"],
+          "min_duration": 4,
+          "max_duration": 15,
+          "default_duration": 5,
+          "quick_durations": [4, 6, 10, 15],
+          "resolutions": ["480P", "768P"],
+          "default_resolution": "480P",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": false,
+          "requires_explicit_ratio_in_r2v": true,
+          "pricing": {
+            "currency": "USD",
+            "unit": "sec",
+            "rates": {
+              "480P": 0.022,
+              "768P": 0.03
+            },
+            "note": "全系低价预览档"
+          }
+        },
+        {
+          "id": "MiniMax-Hailuo-2.3",
+          "label": "Hailuo 2.3（经典海螺）",
+          "api_version": "v1",
+          "modes": ["t2v", "i2v"],
+          "min_duration": 6,
+          "max_duration": 10,
+          "allowed_durations": [6, 10],
+          "default_duration": 6,
+          "quick_durations": [6, 10],
+          "resolutions": ["768P", "1080P"],
+          "default_resolution": "768P",
+          "supports_audio_toggle": false,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": false,
+          "pricing": {
+            "currency": "USD",
+            "unit": "clip",
+            "rates": {
+              "768P_6": 0.28,
+              "768P_10": 0.56,
+              "1080P_6": 0.49
+            },
+            "note": "按条计费"
+          }
+        },
+        {
+          "id": "MiniMax-Hailuo-2.3-Fast",
+          "label": "Hailuo 2.3 Fast（经典快速版）",
+          "api_version": "v1",
+          "modes": ["t2v", "i2v"],
+          "min_duration": 6,
+          "max_duration": 10,
+          "allowed_durations": [6, 10],
+          "default_duration": 6,
+          "quick_durations": [6, 10],
+          "resolutions": ["768P", "1080P"],
+          "default_resolution": "768P",
+          "supports_audio_toggle": false,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": false,
+          "pricing": {
+            "currency": "USD",
+            "unit": "clip",
+            "rates": {
+              "768P_6": 0.19,
+              "768P_10": 0.32,
+              "1080P_6": 0.33
+            },
+            "note": "按条计费"
+          }
+        },
+        {
+          "id": "MiniMax-Hailuo-02",
+          "label": "Hailuo 02（低价经典 · 512P）",
+          "api_version": "v1",
+          "modes": ["t2v", "i2v", "fl2v"],
+          "min_duration": 6,
+          "max_duration": 10,
+          "allowed_durations": [6, 10],
+          "default_duration": 6,
+          "quick_durations": [6, 10],
+          "resolutions": ["512P", "768P", "1080P"],
+          "default_resolution": "512P",
+          "supports_audio_toggle": false,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": false,
+          "pricing": {
+            "currency": "USD",
+            "unit": "clip",
+            "rates": {
+              "512P_6": 0.10,
+              "512P_10": 0.15,
+              "768P_6": 0.28,
+              "768P_10": 0.56,
+              "1080P_6": 0.49
+            },
+            "note": "按条计费"
+          }
+        },
+        {
+          "id": "I2V-01-live",
+          "label": "I2V-01-live（插画动图专精）",
+          "api_version": "v1",
+          "modes": ["i2v"],
+          "min_duration": 6,
+          "max_duration": 6,
+          "allowed_durations": [6],
+          "default_duration": 6,
+          "quick_durations": [6],
+          "resolutions": ["720P"],
+          "default_resolution": "720P",
+          "supports_audio_toggle": false,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": false,
+          "pricing": {
+            "currency": "USD",
+            "unit": "clip",
+            "rates": {
+              "720P_6": 0.43
+            },
+            "note": "固定 6 秒按条计费"
+          }
+        },
+        {
+          "id": "I2V-01",
+          "label": "I2V-01（经典图生视频）",
+          "api_version": "v1",
+          "modes": ["i2v"],
+          "min_duration": 6,
+          "max_duration": 6,
+          "allowed_durations": [6],
+          "default_duration": 6,
+          "quick_durations": [6],
+          "resolutions": ["720P"],
+          "default_resolution": "720P",
+          "supports_audio_toggle": false,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": false,
+          "pricing": {
+            "currency": "USD",
+            "unit": "clip",
+            "rates": {
+              "720P_6": 0.43
+            },
+            "note": "固定 6 秒按条计费"
+          }
+        },
+        {
+          "id": "T2V-01",
+          "label": "T2V-01（经典文生视频）",
+          "api_version": "v1",
+          "modes": ["t2v"],
+          "min_duration": 6,
+          "max_duration": 6,
+          "allowed_durations": [6],
+          "default_duration": 6,
+          "quick_durations": [6],
+          "resolutions": ["720P"],
+          "default_resolution": "720P",
+          "supports_audio_toggle": false,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": false,
+          "pricing": {
+            "currency": "USD",
+            "unit": "clip",
+            "rates": {
+              "720P_6": 0.43
+            },
+            "note": "固定 6 秒按条计费"
+          }
+        },
+        {
+          "id": "S2V-01",
+          "label": "S2V-01（经典主体参考）",
+          "api_version": "v1",
+          "modes": ["r2v"],
+          "min_duration": 6,
+          "max_duration": 6,
+          "allowed_durations": [6],
+          "default_duration": 6,
+          "quick_durations": [6],
+          "resolutions": ["720P"],
+          "default_resolution": "720P",
+          "supports_audio_toggle": false,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": false,
+          "pricing": {
+            "currency": "USD",
+            "unit": "clip",
+            "rates": {
+              "720P_6": 0.65
+            },
+            "note": "固定 6 秒按条计费"
+          }
+        }
+      ]
+    },
+    {
+      "id": "volc_seedance",
+      "label": "字节火山方舟 / BytePlus（Seedance）",
+      "en_label": "ByteDance Volcengine Ark / BytePlus (Seedance)",
+      "default_api_base": "https://ark.cn-beijing.volces.com/api/v3",
+      "default_model": "doubao-seedance-2-6-flash-261215",
+      "supports_custom_model": true,
+      "supports_server_cancel": true,
+      "auth_hint": "填入火山方舟或 BytePlus API Key；国际版可手动填写 dreamina-seedance-* 模型名或接入点 ID。",
+      "regions": [
+        {
+          "id": "cn",
+          "label": "中国大陆（火山方舟）",
+          "api_base": "https://ark.cn-beijing.volces.com/api/v3"
+        },
+        {
+          "id": "intl",
+          "label": "国际版（BytePlus）",
+          "api_base": "https://ark.ap-southeast.bytepluses.com/api/v3"
+        }
+      ],
+      "models": [
+        {
+          "id": "doubao-seedance-2-6-flash-261215",
+          "label": "Seedance 2.6 Flash（最长 30 秒极速）",
+          "modes": ["t2v", "i2v", "fl2v", "r2v"],
+          "min_duration": 4,
+          "max_duration": 30,
+          "default_duration": 5,
+          "quick_durations": [4, 8, 15, 30],
+          "resolutions": ["720p", "1080p"],
+          "default_resolution": "720p",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": true,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "720p": 0.90,
+              "1080p": 1.80
+            },
+            "note": "按像素计量近似折算，实际以控制台为准"
+          }
+        },
+        {
+          "id": "doubao-seedance-2-6-261215",
+          "label": "Seedance 2.6（最长 30 秒 4K 旗舰）",
+          "modes": ["t2v", "i2v", "fl2v", "r2v"],
+          "min_duration": 4,
+          "max_duration": 30,
+          "default_duration": 5,
+          "quick_durations": [4, 8, 15, 30],
+          "resolutions": ["720p", "1080p", "4K"],
+          "default_resolution": "720p",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": true,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "720p": 1.50,
+              "1080p": 3.00,
+              "4K": 6.00
+            },
+            "note": "720p 无视频输入约 70 元/百万计量点，实际以控制台为准"
+          }
+        },
+        {
+          "id": "doubao-seedance-2-5-260628",
+          "label": "Seedance 2.5（最长 30 秒全能）",
+          "modes": ["t2v", "i2v", "fl2v", "r2v"],
+          "min_duration": 4,
+          "max_duration": 30,
+          "default_duration": 5,
+          "quick_durations": [4, 8, 15, 30],
+          "resolutions": ["480p", "720p", "1080p", "4K"],
+          "default_resolution": "720p",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": true,
+          "pricing": {
+            "currency": "USD",
+            "unit": "sec",
+            "rates": {
+              "480p": 0.10,
+              "720p": 0.22,
+              "1080p": 0.44,
+              "4K": 0.88
+            },
+            "note": "约合 5 秒 720p $1.09 参考"
+          }
+        },
+        {
+          "id": "doubao-seedance-2-5-flash-261115",
+          "label": "Seedance 2.5 Flash（最长 30 秒）",
+          "modes": ["t2v", "i2v", "fl2v", "r2v"],
+          "min_duration": 4,
+          "max_duration": 30,
+          "default_duration": 5,
+          "quick_durations": [4, 8, 15, 30],
+          "resolutions": ["720p"],
+          "default_resolution": "720p",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": true,
+          "pricing": {
+            "currency": "USD",
+            "unit": "sec",
+            "rates": {
+              "720p": 0.144
+            },
+            "note": "约合 5 秒 720p $0.72 参考"
+          }
+        },
+        {
+          "id": "doubao-seedance-2-0-260128",
+          "label": "Seedance 2.0（经典 4K 旗舰）",
+          "modes": ["t2v", "i2v", "fl2v", "r2v"],
+          "min_duration": 4,
+          "max_duration": 15,
+          "default_duration": 5,
+          "quick_durations": [4, 6, 10, 15],
+          "resolutions": ["480p", "720p", "1080p", "4K"],
+          "default_resolution": "720p",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": true,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "480p": 0.45,
+              "720p": 1.00,
+              "1080p": 2.00,
+              "4K": 4.00
+            },
+            "note": "720p 约 46 元/百万计量点折算"
+          }
+        },
+        {
+          "id": "doubao-seedance-2-0-fast-260128",
+          "label": "Seedance 2.0 Fast（加速版）",
+          "modes": ["t2v", "i2v", "fl2v", "r2v"],
+          "min_duration": 4,
+          "max_duration": 15,
+          "default_duration": 5,
+          "quick_durations": [4, 6, 10, 15],
+          "resolutions": ["720p"],
+          "default_resolution": "720p",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": true,
+          "pricing": {
+            "currency": "USD",
+            "unit": "sec",
+            "rates": {
+              "720p": 0.116
+            },
+            "note": "约合 5 秒 720p $0.58 参考"
+          }
+        },
+        {
+          "id": "doubao-seedance-2-0-mini-260615",
+          "label": "Seedance 2.0 Mini（经济版）",
+          "modes": ["t2v", "i2v", "fl2v", "r2v"],
+          "min_duration": 4,
+          "max_duration": 15,
+          "default_duration": 5,
+          "quick_durations": [4, 6, 10, 15],
+          "resolutions": ["720p"],
+          "default_resolution": "720p",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": true,
+          "pricing": {
+            "currency": "USD",
+            "unit": "sec",
+            "rates": {
+              "720p": 0.072
+            },
+            "note": "约合 5 秒 720p $0.36 参考"
+          }
+        },
+        {
+          "id": "doubao-seedance-1-5-pro-251215",
+          "label": "Seedance 1.5 Pro（音画同步）",
+          "modes": ["t2v", "i2v", "fl2v"],
+          "min_duration": 4,
+          "max_duration": 12,
+          "default_duration": 5,
+          "quick_durations": [4, 6, 8, 12],
+          "resolutions": ["480p", "720p", "1080p"],
+          "default_resolution": "720p",
+          "supports_audio_toggle": true,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": true,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "480p": 0.25,
+              "720p": 0.55,
+              "1080p": 1.15
+            },
+            "note": "按像素计量近似折算"
+          }
+        },
+        {
+          "id": "doubao-seedance-1-0-pro",
+          "label": "Seedance 1.0 Pro（经典接入点）",
+          "modes": ["t2v", "i2v"],
+          "min_duration": 4,
+          "max_duration": 12,
+          "default_duration": 5,
+          "quick_durations": [4, 6, 8, 12],
+          "resolutions": ["480p", "720p", "1080p"],
+          "default_resolution": "480p",
+          "supports_audio_toggle": false,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": true,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "480p": 0.20,
+              "720p": 0.45,
+              "1080p": 0.90
+            },
+            "note": "按像素计量近似折算"
+          }
+        },
+        {
+          "id": "doubao-seedance-1-0-pro-fast",
+          "label": "Seedance 1.0 Pro Fast（快速接入点）",
+          "modes": ["t2v", "i2v"],
+          "min_duration": 4,
+          "max_duration": 12,
+          "default_duration": 5,
+          "quick_durations": [4, 6, 8, 12],
+          "resolutions": ["480p", "720p", "1080p"],
+          "default_resolution": "480p",
+          "supports_audio_toggle": false,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": true,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "480p": 0.12,
+              "720p": 0.28,
+              "1080p": 0.56
+            },
+            "note": "按像素计量近似折算"
+          }
+        },
+        {
+          "id": "doubao-seedance-1-0-lite-i2v",
+          "label": "Seedance 1.0 Lite I2V（入门图生）",
+          "modes": ["i2v", "fl2v"],
+          "min_duration": 4,
+          "max_duration": 12,
+          "default_duration": 5,
+          "quick_durations": [4, 6, 8, 12],
+          "resolutions": ["480p", "720p"],
+          "default_resolution": "480p",
+          "supports_audio_toggle": false,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": true,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "480p": 0.10,
+              "720p": 0.22
+            },
+            "note": "入门档参考"
+          }
+        },
+        {
+          "id": "doubao-seedance-1-0-lite-t2v",
+          "label": "Seedance 1.0 Lite T2V（入门文生）",
+          "modes": ["t2v"],
+          "min_duration": 4,
+          "max_duration": 12,
+          "default_duration": 5,
+          "quick_durations": [4, 6, 8, 12],
+          "resolutions": ["480p", "720p"],
+          "default_resolution": "480p",
+          "supports_audio_toggle": false,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": true,
+          "pricing": {
+            "currency": "CNY",
+            "unit": "sec",
+            "rates": {
+              "480p": 0.10,
+              "720p": 0.22
+            },
+            "note": "入门档参考"
+          }
+        }
+      ]
+    },
+    {
+      "id": "openai_video",
+      "label": "OpenAI /v1/videos 及兼容聚合中转",
+      "en_label": "OpenAI /v1/videos & Compatible Relays",
+      "default_api_base": "https://api.openai.com/v1",
+      "default_model": "sora-2",
+      "supports_custom_model": true,
+      "supports_server_cancel": false,
+      "auth_hint": "填入 OpenAI 或兼容聚合平台（如 OneAPI / NewAPI）的基础地址与密钥，可自由输入任意模型名。",
+      "regions": [
+        {
+          "id": "official",
+          "label": "OpenAI 官方（api.openai.com/v1）",
+          "api_base": "https://api.openai.com/v1"
+        },
+        {
+          "id": "custom",
+          "label": "自定义聚合中转地址",
+          "api_base": "",
+          "placeholder": "https://your-relay.example.com/v1"
+        }
+      ],
+      "models": [
+        {
+          "id": "sora-2",
+          "label": "Sora 2（标准版）",
+          "modes": ["t2v", "i2v"],
+          "min_duration": 1,
+          "max_duration": 20,
+          "default_duration": 4,
+          "quick_durations": [4, 8, 12],
+          "resolutions": ["720x1280", "1280x720", "1024x1024"],
+          "default_resolution": "720x1280",
+          "supports_audio_toggle": false,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": false,
+          "pricing": {
+            "currency": "USD",
+            "unit": "sec",
+            "rates": {
+              "720x1280": 0.10,
+              "1280x720": 0.10,
+              "1024x1024": 0.10
+            },
+            "note": "估算参考，实际以对应平台计费为准"
+          }
+        },
+        {
+          "id": "sora-2-pro",
+          "label": "Sora 2 Pro（高清版）",
+          "modes": ["t2v", "i2v"],
+          "min_duration": 1,
+          "max_duration": 20,
+          "default_duration": 4,
+          "quick_durations": [4, 8, 12],
+          "resolutions": ["720x1280", "1280x720", "1024x1792", "1792x1024"],
+          "default_resolution": "720x1280",
+          "supports_audio_toggle": false,
+          "supports_negative_prompt": false,
+          "supports_server_cancel": false,
+          "pricing": {
+            "currency": "USD",
+            "unit": "sec",
+            "rates": {
+              "720x1280": 0.30,
+              "1280x720": 0.30,
+              "1024x1792": 0.50,
+              "1792x1024": 0.50
+            },
+            "note": "估算参考，实际以对应平台计费为准"
+          }
+        }
+      ]
+    }
+  ],
+  "motion_presets": [
+    {
+      "id": "gentle_blink",
+      "label": "轻眨微呼吸",
+      "icon": "ph-smiley-wink",
+      "hand_use": "none",
+      "text": "主体保持原有五官与画风稳定，轻轻眨眼两下并伴随柔和呼吸起伏，眼神灵动自然，镜头固定无剧烈晃动"
+    },
+    {
+      "id": "happy_bounce",
+      "label": "开心小弹跳",
+      "icon": "ph-confetti",
+      "hand_use": "two",
+      "text": "角色面带灿烂微笑在原地轻快小幅弹跳两下，举起双手开心晃动，表情饱满流畅",
+      "armless_text": "角色面带灿烂微笑在原地轻快小幅弹跳两下，光滑圆润的身子微微左右摇摆庆祝，严禁长出手臂或手掌",
+      "quadruped_text": "角色四足着地轻快小跳并摇动尾巴，面带灿烂微笑，严格保持原有四肢总数绝不长出额外手臂"
+    },
+    {
+      "id": "nod_agree",
+      "label": "连连点头",
+      "icon": "ph-check-circle",
+      "hand_use": "none",
+      "text": "角色温和友善地连续点头两次表示赞同，嘴角带笑，头部轮廓与五官始终清晰稳定"
+    },
+    {
+      "id": "head_shake",
+      "label": "连连摇头",
+      "icon": "ph-arrows-left-right",
+      "hand_use": "none",
+      "text": "角色表情呆萌无奈地轻轻左右摇头两次，幅度和缓自然，保持角色轮廓与画风一致不扭曲"
+    },
+    {
+      "id": "zoom_shock",
+      "label": "镜头急推吃惊",
+      "icon": "ph-lightning",
+      "hand_use": "one",
+      "text": "镜头平稳小幅推进聚焦角色面部，角色瞪大双眼、抬起一只手轻捂小嘴露出搞笑吃惊神情",
+      "armless_text": "镜头平稳小幅推进聚焦角色面部，角色瞪大双眼、张圆小嘴微微后仰露出搞笑吃惊神情，保持无手臂光滑圆润体态",
+      "quadruped_text": "镜头平稳小幅推进聚焦角色面部，角色瞪大双眼、耳朵竖起微微后仰露出搞笑吃惊神情，严格保持原有四肢总数"
+    },
+    {
+      "id": "laugh_shake",
+      "label": "捧腹笑抖",
+      "icon": "ph-smiley",
+      "hand_use": "none",
+      "text": "角色眯起双眼开怀大笑，圆润身体跟着笑声轻快微微抖动，整体线条干净不发糊"
+    },
+    {
+      "id": "sleepy_sway",
+      "label": "打盹轻晃",
+      "icon": "ph-moon-stars",
+      "hand_use": "none",
+      "text": "角色半眯或轻闭双眼打瞌睡，身体随着节奏缓慢左右轻晃，神态柔软治愈"
+    },
+    {
+      "id": "custom",
+      "label": "自由描述",
+      "icon": "ph-sparkle",
+      "hand_use": "none",
+      "text": null
+    }
+  ]
+}

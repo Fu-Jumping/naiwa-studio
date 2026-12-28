@@ -38,7 +38,7 @@ from app.backends import (
 from app.captioner import is_caption_active, normalize_caption_config
 from app.logging_setup import redact_text, register_secret, scrub_home_dir, setup_logging, shutdown_logging
 from app.presets_loader import PresetBundle, load_presets
-from app.prompt_compiler import CompileRequest, compile_generation_tasks, enhance_scene_prompt
+from app.prompt_compiler import CompileRequest, compile_generation_tasks, compile_video_prompt, enhance_scene_prompt
 from app.runtime_paths import is_frozen
 from app.setup_manager import (
     VALID_LOCAL_BACKEND_MODES,
@@ -55,6 +55,20 @@ from app.setup_manager import (
 )
 from app.storage import StudioStorage
 from app.update_check import check_latest_release
+from app.video_backends import (
+    VALID_VIDEO_MODES,
+    VideoGenRequest,
+    create_video_backend,
+    find_video_model_spec,
+    test_video_connection,
+)
+from app.video_transcoder import (
+    clip_mp4_to_gif,
+    extract_poster_png,
+    find_ffmpeg_executable,
+    probe_video_info,
+    transcode_mp4_to_gif,
+)
 
 
 _log = logging.getLogger("naiwa.server")
@@ -74,6 +88,10 @@ def _env_settings_sig(settings: dict[str, Any]) -> tuple[Any, ...]:
         str(settings.get("local_endpoint") or "").strip(),
         str(settings.get("cloud_api_base") or "").strip(),
         bool(str(settings.get("cloud_api_key") or "").strip()),
+        str(settings.get("ffmpeg_path") or "").strip(),
+        str(settings.get("video_provider") or "").strip(),
+        str(settings.get("video_api_base") or "").strip(),
+        bool(str(settings.get("video_api_key") or "").strip()),
     )
 
 
@@ -142,8 +160,12 @@ EXPLICIT_MIME_MAP: dict[str, str] = {
     ".jpg": "image/jpeg",
     ".jpeg": "image/jpeg",
     ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
     ".ico": "image/x-icon",
 }
+_FILE_STREAM_CHUNK_BYTES = 65536
 
 
 def _parse_str_list(raw: Any, field_name: str, allow_empty: bool = False) -> list[str]:
@@ -230,9 +252,10 @@ def _build_diagnostics_zip(
 ) -> bytes:
     """Assemble a redacted ZIP archive of logs, environment snapshot, settings, and system metadata."""
     internal_settings = storage.get_internal_settings()
-    raw_secret = str(internal_settings.get("cloud_api_key") or "").strip()
-    if raw_secret:
-        register_secret(raw_secret)
+    for skey in ("cloud_api_key", "video_api_key"):
+        raw_secret = str(internal_settings.get(skey) or "").strip()
+        if raw_secret:
+            register_secret(raw_secret)
 
     def _clean_text(raw: str) -> str:
         return scrub_home_dir(redact_text(raw))
@@ -277,15 +300,20 @@ def _build_diagnostics_zip(
     return buf.getvalue()
 
 
-def _scrub_obj_secrets(obj: Any, secret: str) -> Any:
-    if not secret or len(secret) < 8:
+def _scrub_obj_secrets(obj: Any, secrets: str | list[str]) -> Any:
+    raw_list = [secrets] if isinstance(secrets, str) else list(secrets)
+    active = [s for s in raw_list if s and len(s) >= 8]
+    if not active:
         return obj
     if isinstance(obj, str):
-        return obj.replace(secret, "***")
+        out = obj
+        for sec in active:
+            out = out.replace(sec, "***")
+        return out
     if isinstance(obj, list):
-        return [_scrub_obj_secrets(x, secret) for x in obj]
+        return [_scrub_obj_secrets(x, active) for x in obj]
     if isinstance(obj, dict):
-        return {k: _scrub_obj_secrets(v, secret) for k, v in obj.items()}
+        return {k: _scrub_obj_secrets(v, active) for k, v in obj.items()}
     return obj
 
 
@@ -995,6 +1023,530 @@ class JobManager:
             job.pop("_units", None)
 
 
+class VideoJobManager:
+    """Dedicated cloud video generation queue (NEVER acquires gpu_lock so local image gen stays responsive)."""
+
+    def __init__(self, presets: PresetBundle, storage: StudioStorage, repo_root: Path | None = None) -> None:
+        self.presets = presets
+        self.storage = storage
+        self.repo_root = (repo_root or Path(__file__).resolve().parent.parent).resolve()
+        self._queue: queue.Queue[str | None] = queue.Queue()
+        self._jobs: dict[str, dict[str, Any]] = {}
+        self._cancels: dict[str, threading.Event] = {}
+        self._lock = threading.RLock()
+        self._submit_lock = threading.RLock()
+        self._shutdown = threading.Event()
+        self._worker = threading.Thread(target=self._run_loop, name="naiwa-video-worker", daemon=True)
+        self._worker.start()
+
+    def _prune_terminal_jobs_locked(self) -> None:
+        terminal = [
+            (j.get("finishedAt") or j.get("createdAt") or 0, jid)
+            for jid, j in self._jobs.items()
+            if j.get("status") in ("completed", "failed", "cancelled")
+        ]
+        if len(terminal) <= MAX_RETAINED_TERMINAL_JOBS:
+            return
+        terminal.sort()
+        for _, jid in terminal[: len(terminal) - MAX_RETAINED_TERMINAL_JOBS]:
+            self._jobs.pop(jid, None)
+            self._cancels.pop(jid, None)
+
+    def _public_job_locked(self, job: dict[str, Any]) -> dict[str, Any]:
+        pub = copy.deepcopy({k: v for k, v in job.items() if not k.startswith("_")})
+        if pub.get("sessionId") and pub.get("runId"):
+            live_idx = self.storage.get_run_index(pub["sessionId"], pub["runId"])
+            if live_idx is not None:
+                pub["activeRunIndex"] = live_idx
+        return pub
+
+    def get_job(self, job_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            j = self._jobs.get(job_id)
+            return self._public_job_locked(j) if j else None
+
+    def cancel_job(self, job_id: str) -> bool:
+        discard_target: tuple[str | None, str | None] | None = None
+        with self._lock:
+            ev = self._cancels.get(job_id)
+            job = self._jobs.get(job_id)
+            if not ev or not job:
+                return False
+            if job["status"] in ("completed", "failed", "cancelled"):
+                return False
+            ev.set()
+            if job["status"] == "queued":
+                job["status"] = "cancelled"
+                job["stageText"] = "已取消视频任务"
+                job["finishedAt"] = time.time()
+                job.pop("_spec", None)
+                if not job["items"]:
+                    discard_target = (job["sessionId"], job["runId"])
+                    job["runId"] = None
+                    job["activeRunIndex"] = None
+        if discard_target:
+            self.storage.discard_empty_run(*discard_target)
+        return True
+
+    def cancel_jobs_for_run(self, run_id: str) -> None:
+        targets: list[str] = []
+        with self._lock:
+            for jid, j in self._jobs.items():
+                if j["status"] in ("queued", "running") and j.get("runId") == run_id:
+                    targets.append(jid)
+        for jid in targets:
+            self.cancel_job(jid)
+
+    def cancel_jobs_for_works(self, work_ids: list[str]) -> None:
+        id_set = set(work_ids)
+        targets: list[str] = []
+        with self._lock:
+            for jid, j in self._jobs.items():
+                if j["status"] in ("queued", "running") and j.get("sourceWorkId") in id_set:
+                    targets.append(jid)
+        for jid in targets:
+            self.cancel_job(jid)
+
+    def cancel_all_pending(self) -> None:
+        targets: list[str] = []
+        with self._lock:
+            for jid, j in self._jobs.items():
+                if j["status"] in ("queued", "running"):
+                    targets.append(jid)
+        for jid in targets:
+            self.cancel_job(jid)
+
+    def shutdown(self, timeout: float = 3.0) -> None:
+        self._shutdown.set()
+        self.cancel_all_pending()
+        self._queue.put(None)
+        if self._worker.is_alive():
+            self._worker.join(timeout=timeout)
+
+    def submit_video_generation(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._submit_lock:
+            if self._shutdown.is_set():
+                raise ValueError("服务正在关闭，无法提交视频任务")
+
+            settings = self.storage.get_internal_settings()
+            custom_chars = self.storage.list_custom_characters()
+            vdefaults = self.presets.video_models.get("defaults") or {}
+
+            provider = str(payload.get("provider") or settings.get("video_provider") or vdefaults.get("provider") or "dashscope_wan").strip()
+            provider_meta = self.presets.get_video_provider(provider, strict=True)
+            model = str(payload.get("model") or settings.get("video_model") or provider_meta.get("default_model") or "").strip()
+            if not model or len(model) > 120:
+                raise ValueError("视频模型名称不能为空且不超过 120 字")
+
+            mode = str(payload.get("mode") or vdefaults.get("mode") or "i2v").strip().lower()
+            if mode not in VALID_VIDEO_MODES:
+                raise ValueError(f"不支持的视频生成模式：{mode}")
+
+            raw_dur = payload.get("durationSec", vdefaults.get("duration_sec", 5))
+            if isinstance(raw_dur, bool) or not isinstance(raw_dur, (int, float)):
+                raise ValueError("视频时长必须是整数秒")
+            duration_sec = int(raw_dur)
+            model_spec = find_video_model_spec(self.presets.video_models, provider, model)
+            if model_spec:
+                min_d = int(model_spec.get("min_duration") or 1)
+                max_d = int(model_spec.get("max_duration") or 60)
+                if duration_sec < min_d or duration_sec > max_d:
+                    raise ValueError(f"模型 {model} 支持的时长范围为 {min_d}–{max_d} 秒")
+                allowed_durs = model_spec.get("allowed_durations")
+                if isinstance(allowed_durs, list) and allowed_durs and duration_sec not in [int(x) for x in allowed_durs]:
+                    raise ValueError(f"模型 {model} 仅支持这些固定时长：{allowed_durs}")
+            elif duration_sec < 1 or duration_sec > 60:
+                raise ValueError("自定义视频模型时长需在 1–60 秒之间")
+
+            default_res = str(
+                (model_spec or {}).get("default_resolution") or vdefaults.get("resolution") or "720P"
+            )
+            resolution = str(payload.get("resolution") or default_res).strip()
+            ratio = str(payload.get("ratio") or vdefaults.get("ratio") or "adaptive").strip() or "adaptive"
+            generate_audio = bool(_parse_optional_bool(payload.get("generateAudio"), "generateAudio", False))
+
+            gif_auto_max = int(vdefaults.get("gif_auto_max_sec") or 8)
+            auto_gif_opt = _parse_optional_bool(payload.get("autoGif"), "autoGif", None)
+            auto_gif = (duration_sec <= gif_auto_max) if auto_gif_opt is None else bool(auto_gif_opt)
+            raw_fps = payload.get("gifFps", vdefaults.get("gif_fps", 12))
+            if isinstance(raw_fps, bool) or not isinstance(raw_fps, (int, float)):
+                raise ValueError("GIF 帧率必须是数字")
+            gif_fps = max(8, min(24, int(raw_fps)))
+            raw_width = payload.get("gifWidth", vdefaults.get("gif_width", 480))
+            if isinstance(raw_width, bool) or not isinstance(raw_width, (int, float)):
+                raise ValueError("GIF 宽度必须是数字")
+            gif_width = max(200, min(960, int(raw_width)))
+            raw_max_mb = payload.get("gifMaxMb", 0)
+            gif_max_mb = max(0.0, float(raw_max_mb)) if isinstance(raw_max_mb, (int, float)) and not isinstance(raw_max_mb, bool) else 0.0
+
+            source_work_id = str(payload.get("sourceWorkId") or "").strip() or None
+            session_id = str(payload.get("sessionId") or "").strip() or None
+            source_img_url = ""
+            first_frame_path: Path | None = None
+            label = "云端视频"
+            char_ids: list[str] = []
+
+            if source_work_id:
+                found = self.storage.find_work(source_work_id)
+                if not found:
+                    raise ValueError("来源作品不存在或已被删除")
+                src_sess, _, src_item = found
+                if not session_id:
+                    session_id = src_sess["id"]
+                char_ids = list(src_item.get("charIds") or ([src_item["charId"]] if src_item.get("charId") else []))
+                label = f"{src_item.get('label') or '作品'} · 视频"
+                source_img_url = str(src_item.get("captionedImage") or src_item.get("image") or "")
+                if mode in ("i2v", "fl2v") and source_img_url:
+                    first_frame_path = self.storage.resolve_media_url(source_img_url)
+                    if first_frame_path is None:
+                        raise ValueError("来源作品图片文件不存在或不可读取")
+
+            if payload.get("charIds"):
+                char_ids = _parse_str_list(payload.get("charIds"), "charIds")
+            if not char_ids:
+                char_ids = [self.presets.defaults["char_id"]]
+
+            if first_frame_path is None and payload.get("firstFrameUrl"):
+                f_url = str(payload.get("firstFrameUrl") or "").strip()
+                resolved_f = self.storage.resolve_media_url(f_url)
+                if resolved_f is None:
+                    raise ValueError("首帧图片地址无效或文件不存在")
+                first_frame_path = resolved_f
+                source_img_url = f_url.lstrip("/")
+
+            last_frame_path: Path | None = None
+            last_work_id = str(payload.get("lastFrameWorkId") or "").strip()
+            if last_work_id:
+                lf_found = self.storage.find_work(last_work_id)
+                if not lf_found:
+                    raise ValueError("尾帧来源作品不存在")
+                lf_url = str(lf_found[2].get("captionedImage") or lf_found[2].get("image") or "")
+                last_frame_path = self.storage.resolve_media_url(lf_url)
+                if last_frame_path is None:
+                    raise ValueError("尾帧作品图片文件不存在")
+            elif payload.get("lastFrameUrl"):
+                lf_url = str(payload.get("lastFrameUrl") or "").strip()
+                last_frame_path = self.storage.resolve_media_url(lf_url)
+                if last_frame_path is None:
+                    raise ValueError("尾帧图片地址无效或文件不存在")
+
+            ref_images: list[Path] = []
+            if mode == "r2v":
+                for rwid in (payload.get("refWorkIds") or []):
+                    rf = self.storage.find_work(str(rwid).strip())
+                    if not rf:
+                        continue
+                    rurl = str(rf[2].get("captionedImage") or rf[2].get("image") or "")
+                    rp = self.storage.resolve_media_url(rurl)
+                    if rp is not None:
+                        ref_images.append(rp)
+                for rurl in (payload.get("refUrls") or []):
+                    rp = self.storage.resolve_media_url(str(rurl).strip())
+                    if rp is not None:
+                        ref_images.append(rp)
+                if bool(_parse_optional_bool(payload.get("includeCharSheet"), "includeCharSheet", False)):
+                    for cid in char_ids[:2]:
+                        ch = self.presets.get_variant(cid, custom_chars, strict=False)
+                        sp = str(ch.get("sheet_path") or "").strip()
+                        if sp:
+                            rp = self.storage.resolve_media_url(sp)
+                            if rp is None and sp.startswith("assets/"):
+                                cand_p = self.presets.resolve_path(sp)
+                                rp = cand_p if cand_p.is_file() else None
+                            if rp is not None:
+                                ref_images.append(rp)
+                if not ref_images and source_img_url:
+                    sp = self.storage.resolve_media_url(source_img_url)
+                    if sp is not None:
+                        ref_images.append(sp)
+
+            motion_preset_id = _parse_optional_str(
+                payload.get("motionPresetId"),
+                "motionPresetId",
+                str(vdefaults.get("motion_preset_id") or "gentle_blink"),
+            ).strip() or "gentle_blink"
+            custom_motion = _parse_optional_str(payload.get("customMotion"), "customMotion", "")[:600]
+            compiled = compile_video_prompt(
+                self.presets,
+                char_ids,
+                motion_preset_id=motion_preset_id,
+                custom_motion=custom_motion,
+                mode=mode,
+                custom_chars=custom_chars,
+            )
+            user_neg = _parse_optional_str(payload.get("negativePrompt"), "negativePrompt", "")[:300].strip()
+            neg_prompt = f"{compiled['negative_prompt']}, {user_neg}" if user_neg else compiled["negative_prompt"]
+
+            video_req = VideoGenRequest(
+                prompt=compiled["prompt"],
+                mode=mode,
+                first_frame=first_frame_path if mode in ("i2v", "fl2v") else None,
+                last_frame=last_frame_path if mode == "fl2v" else None,
+                ref_images=ref_images if mode == "r2v" else [],
+                duration_sec=duration_sec,
+                resolution=resolution,
+                ratio=ratio,
+                generate_audio=generate_audio,
+                negative_prompt=neg_prompt,
+                model=model,
+            )
+
+            eff_settings = dict(settings)
+            eff_settings["video_provider"] = provider
+            eff_settings["video_model"] = model
+            if payload.get("apiBase"):
+                eff_settings["video_api_base"] = str(payload["apiBase"]).strip().rstrip("/")
+            adapter = create_video_backend(eff_settings, catalog=self.presets.video_models, tmp_dir=self.storage.tmp_dir)
+            # Fail fast BEFORE allocating an empty session run
+            adapter.validate_request(video_req, model)
+
+            session_id, run_id, active_run_idx, _ = self.storage.begin_run_in_session(
+                session_id,
+                {"kind": "video", "charIds": char_ids},
+                keep_versions=True,
+            )
+
+            job_id = f"vjob_{uuid.uuid4().hex[:12]}"
+            cancel_ev = threading.Event()
+            job = {
+                "id": job_id,
+                "jobType": "video",
+                "status": "queued",
+                "provider": provider,
+                "model": model,
+                "mode": mode,
+                "durationSec": duration_sec,
+                "resolution": resolution,
+                "sessionId": session_id,
+                "runId": run_id,
+                "activeRunIndex": active_run_idx,
+                "sourceWorkId": source_work_id,
+                "totalCount": 1,
+                "completedCount": 0,
+                "currentIndex": 0,
+                "stepCurrent": 0,
+                "stepTotal": 100,
+                "stageText": f"视频任务已加入队列（{model} · {duration_sec}s）…",
+                "items": [],
+                "conflictsResolved": compiled["conflicts_resolved"],
+                "warnings": [],
+                "error": None,
+                "createdAt": time.time(),
+                "finishedAt": None,
+                "_spec": {
+                    "adapter": adapter,
+                    "req": video_req,
+                    "charIds": char_ids,
+                    "label": label,
+                    "sourceImgUrl": source_img_url,
+                    "autoGif": auto_gif,
+                    "gifFps": gif_fps,
+                    "gifWidth": gif_width,
+                    "gifMaxMb": gif_max_mb,
+                    "ffmpegPath": str(settings.get("ffmpeg_path") or "").strip() or None,
+                },
+            }
+            with self._lock:
+                self._prune_terminal_jobs_locked()
+                self._jobs[job_id] = job
+                self._cancels[job_id] = cancel_ev
+                snapshot = self._public_job_locked(job)
+            _log.info("video job queued id=%s provider=%s model=%s mode=%s dur=%ds", job_id, provider, model, mode, duration_sec)
+            self._queue.put(job_id)
+            return snapshot
+
+    def _run_loop(self) -> None:
+        while True:
+            job_id = self._queue.get()
+            if job_id is None:
+                self._queue.task_done()
+                break
+            try:
+                self._execute_job(job_id)
+            except Exception as exc:
+                _log.exception("video job failed id=%s err=%s", job_id, exc)
+                discard_target = None
+                with self._lock:
+                    j = self._jobs.get(job_id)
+                    if j and j["status"] not in ("cancelled", "completed"):
+                        j["status"] = "failed"
+                        j["error"] = str(exc)
+                        j["stageText"] = f"视频生成失败：{exc}"
+                        j["finishedAt"] = time.time()
+                        j.pop("_spec", None)
+                        if not j["items"]:
+                            discard_target = (j["sessionId"], j["runId"])
+                            j["runId"] = None
+                            j["activeRunIndex"] = None
+                if discard_target:
+                    self.storage.discard_empty_run(*discard_target)
+            finally:
+                self._queue.task_done()
+
+    def _finalize_cancelled(self, job: dict[str, Any]) -> None:
+        discard_target = None
+        with self._lock:
+            job["status"] = "cancelled"
+            job["stageText"] = "已取消视频任务"
+            job["finishedAt"] = time.time()
+            job.pop("_spec", None)
+            if not job["items"]:
+                discard_target = (job["sessionId"], job["runId"])
+                job["runId"] = None
+                job["activeRunIndex"] = None
+        if discard_target:
+            self.storage.discard_empty_run(*discard_target)
+
+    def _execute_job(self, job_id: str) -> None:
+        with self._lock:
+            job = self._jobs.get(job_id)
+            cancel_ev = self._cancels.get(job_id)
+            if not job or not cancel_ev or cancel_ev.is_set():
+                if job and job["status"] != "cancelled":
+                    self._finalize_cancelled(job)
+                return
+            job["status"] = "running"
+            job["currentIndex"] = 1
+            spec = job.get("_spec") or {}
+
+        adapter = spec["adapter"]
+        req: VideoGenRequest = spec["req"]
+        ts = int(time.time())
+        stem = uuid.uuid4().hex[:8]
+        mp4_name = f"vid_{ts}_{stem}.mp4"
+        mp4_path = self.storage.outputs_dir / mp4_name
+        poster_path: Path | None = None
+        gif_path: Path | None = None
+
+        def on_progress(cur: int, tot: int, text: str) -> None:
+            with self._lock:
+                job["stepCurrent"] = cur
+                job["stepTotal"] = max(1, tot)
+                job["stageText"] = text
+
+        try:
+            res = adapter.generate_video(req, mp4_path, progress_cb=on_progress, cancel_event=cancel_ev)
+        except InterruptedError:
+            mp4_path.unlink(missing_ok=True)
+            self._finalize_cancelled(job)
+            return
+        except Exception:
+            mp4_path.unlink(missing_ok=True)
+            raise
+
+        if cancel_ev.is_set():
+            mp4_path.unlink(missing_ok=True)
+            self._finalize_cancelled(job)
+            return
+
+        actual_duration = res.duration_sec
+        actual_has_audio = res.has_audio
+        poster_url = spec["sourceImgUrl"]
+        gif_url = ""
+        warnings: list[str] = []
+
+        ffmpeg_exe = find_ffmpeg_executable(spec.get("ffmpegPath"))
+        if ffmpeg_exe is not None:
+            try:
+                info = probe_video_info(mp4_path, ffmpeg_path=ffmpeg_exe)
+                if info.get("duration_sec"):
+                    actual_duration = round(float(info["duration_sec"]), 2)
+                actual_has_audio = bool(info.get("has_audio"))
+            except Exception:
+                pass
+            try:
+                p_name = f"poster_{ts}_{stem}.png"
+                poster_path = self.storage.outputs_dir / p_name
+                extract_poster_png(mp4_path, poster_path, ffmpeg_path=ffmpeg_exe, timestamp_sec=0.0)
+                poster_url = f"data/outputs/{p_name}"
+            except Exception as exc:
+                if poster_path is not None:
+                    poster_path.unlink(missing_ok=True)
+                    poster_path = None
+                warnings.append(f"提取视频封面失败：{exc}"[:160])
+
+            if spec.get("autoGif"):
+                on_progress(95, 100, "正在用 FFmpeg 压制循环 GIF…")
+                try:
+                    g_name = f"gif_{ts}_{stem}.gif"
+                    gif_path = self.storage.outputs_dir / g_name
+                    transcode_mp4_to_gif(
+                        mp4_path,
+                        gif_path,
+                        ffmpeg_path=ffmpeg_exe,
+                        fps=spec["gifFps"],
+                        width=spec["gifWidth"],
+                        max_mb=spec["gifMaxMb"],
+                    )
+                    gif_url = f"data/outputs/{g_name}"
+                except Exception as exc:
+                    if gif_path is not None:
+                        gif_path.unlink(missing_ok=True)
+                        gif_path = None
+                    warnings.append(f"自动转 GIF 失败（已保留 MP4）：{exc}"[:160])
+        else:
+            warnings.append("未检测到 FFmpeg，已保存高清 MP4；如需自动转 GIF 或截取片段转 GIF，请在设置中一键安装 FFmpeg。")
+
+        item_obj = {
+            "id": f"wv_{uuid.uuid4().hex[:10]}",
+            "mediaType": "video",
+            "charId": spec["charIds"][0],
+            "charIds": list(spec["charIds"]),
+            "label": spec["label"],
+            "image": poster_url,
+            "poster": poster_url,
+            "video": f"data/outputs/{mp4_name}",
+            "gif": gif_url,
+            "captionedImage": "",
+            "captionedVideo": "",
+            "captionedGif": "",
+            "sourceWorkId": job.get("sourceWorkId"),
+            "videoMode": req.mode,
+            "videoProvider": res.provider,
+            "videoModel": res.model,
+            "durationSec": actual_duration,
+            "resolution": res.resolution,
+            "hasAudio": actual_has_audio,
+            "elapsedSec": res.elapsed_sec,
+            "taskId": res.task_id,
+            "starred": False,
+            "captionStyle": "none",
+            "captionText": "",
+            "captionConfig": None,
+        }
+        if cancel_ev.is_set():
+            mp4_path.unlink(missing_ok=True)
+            if poster_path is not None:
+                poster_path.unlink(missing_ok=True)
+            if gif_path is not None:
+                gif_path.unlink(missing_ok=True)
+            self._finalize_cancelled(job)
+            return
+
+        appended = self.storage.append_item_to_run(job["sessionId"], job["runId"], item_obj)
+        if not appended:
+            mp4_path.unlink(missing_ok=True)
+            if poster_path is not None:
+                poster_path.unlink(missing_ok=True)
+            if gif_path is not None:
+                gif_path.unlink(missing_ok=True)
+            self._finalize_cancelled(job)
+            return
+
+        with self._lock:
+            job["items"].append(item_obj)
+            job["completedCount"] = 1
+            job["stepCurrent"] = 100
+            job["stepTotal"] = 100
+            if warnings:
+                job["warnings"].extend(warnings)
+            job["status"] = "completed"
+            job["stageText"] = "视频已生成完毕（部分附加转换未执行，详见提示）" if warnings else "视频已生成完毕"
+            job["finishedAt"] = time.time()
+            job.pop("_spec", None)
+        _log.info("video job done id=%s elapsed=%.1fs bytes=%d", job_id, res.elapsed_sec, res.bytes_size)
+
+
 class NaiwaServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
     daemon_threads = True
@@ -1008,9 +1560,11 @@ class NaiwaServer(ThreadingHTTPServer):
         self.presets = load_presets(self.repo_root)
         self.storage = StudioStorage(self.repo_root, self.presets, data_dir=data_dir)
         setup_logging(self.storage.data_dir)
-        initial_secret = str(self.storage.get_internal_settings().get("cloud_api_key") or "").strip()
-        if initial_secret:
-            register_secret(initial_secret)
+        initial_settings = self.storage.get_internal_settings()
+        for skey in ("cloud_api_key", "video_api_key"):
+            initial_secret = str(initial_settings.get(skey) or "").strip()
+            if initial_secret:
+                register_secret(initial_secret)
         self.gpu_lock = threading.Lock()
         self.setup_runner = LocalSetupRunner()
         self._shutdown_event = threading.Event()
@@ -1023,6 +1577,7 @@ class NaiwaServer(ThreadingHTTPServer):
             shutdown_logging()
             raise
         self.jobs = JobManager(self.presets, self.storage, gpu_lock=self.gpu_lock, repo_root=self.repo_root)
+        self.video_jobs = VideoJobManager(self.presets, self.storage, repo_root=self.repo_root)
         _log.info(
             "server started version=%s port=%d data_dir=%s platform=%s python=%s frozen=%s",
             APP_VERSION,
@@ -1067,6 +1622,7 @@ class NaiwaServer(ThreadingHTTPServer):
             except OSError:
                 pass
         self.jobs.shutdown(timeout=max(0.2, deadline - time.monotonic()))
+        self.video_jobs.shutdown(timeout=max(0.2, deadline - time.monotonic()))
         self.setup_runner.shutdown(timeout=max(0.2, deadline - time.monotonic()))
 
     def server_bind(self) -> None:
@@ -1113,8 +1669,12 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             return
 
     def _send_json(self, status: int, payload: Any, head_only: bool = False) -> None:
-        secret = str(self.server.storage.get_internal_settings().get("cloud_api_key") or "").strip()
-        cleaned = _scrub_obj_secrets(payload, secret)
+        internal = self.server.storage.get_internal_settings()
+        secrets = [
+            str(internal.get("cloud_api_key") or "").strip(),
+            str(internal.get("video_api_key") or "").strip(),
+        ]
+        cleaned = _scrub_obj_secrets(payload, secrets)
         raw = json.dumps(cleaned, ensure_ascii=False).encode("utf-8")
         self.send_response(status)
         self._send_security_headers()
@@ -1169,6 +1729,21 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("请求格式必须是 JSON 对象")
         return data
 
+    def _stream_file_range(self, target: Path, start: int, end: int) -> None:
+        remaining = end - start + 1
+        try:
+            with open(target, "rb") as fh:
+                if start > 0:
+                    fh.seek(start)
+                while remaining > 0:
+                    chunk = fh.read(min(_FILE_STREAM_CHUNK_BYTES, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+
     def _serve_file(self, base_dir: Path, rel_path: str, head_only: bool = False, is_private: bool = False) -> None:
         # Normalize backslashes BEFORE stripping leading slashes so Windows UNC (%5C%5Chost%5Cshare) can NEVER reach resolve()
         clean = urllib.parse.unquote(rel_path).replace("\\", "/").lstrip("/")
@@ -1193,14 +1768,73 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
         ext = target.suffix.lower()
         ctype = EXPLICIT_MIME_MAP.get(ext) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
-        data = target.read_bytes()
+        file_size = target.stat().st_size
         if is_private:
             cache = "private, max-age=3600"
         elif base_dir == self.server.web_root and not clean.startswith("vendor/"):
             cache = "no-cache"
         else:
             cache = "public, max-age=86400"
-        self._send_bytes(HTTPStatus.OK, ctype, data, {"Cache-Control": cache}, head_only=head_only)
+
+        range_header = (self.headers.get("Range") or "").strip()
+        if range_header.lower().startswith("bytes="):
+            spec = range_header[6:].strip()
+            if "," not in spec and "-" in spec:
+                start_s, end_s = spec.split("-", 1)
+                start_s, end_s = start_s.strip(), end_s.strip()
+                valid_range = True
+                start = 0
+                end = file_size - 1
+                try:
+                    if start_s == "" and end_s != "":
+                        suffix = int(end_s)
+                        if suffix <= 0 or file_size == 0:
+                            valid_range = False
+                        else:
+                            start = max(0, file_size - suffix)
+                            end = file_size - 1
+                    elif start_s != "" and end_s == "":
+                        start = int(start_s)
+                        end = file_size - 1
+                    elif start_s != "" and end_s != "":
+                        start = int(start_s)
+                        end = min(int(end_s), file_size - 1)
+                    else:
+                        valid_range = False
+                except ValueError:
+                    valid_range = False
+
+                if not valid_range or start < 0 or start >= file_size or start > end:
+                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    self._send_security_headers()
+                    self.send_header("Accept-Ranges", "bytes")
+                    self.send_header("Content-Range", f"bytes */{file_size}")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
+
+                length = end - start + 1
+                self.send_response(HTTPStatus.PARTIAL_CONTENT)
+                self._send_security_headers()
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                self.send_header("Content-Length", str(length))
+                self.send_header("Cache-Control", cache)
+                self.end_headers()
+                if not head_only:
+                    self._stream_file_range(target, start, end)
+                return
+
+        self.send_response(HTTPStatus.OK)
+        self._send_security_headers()
+        self.send_header("Content-Type", ctype)
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Content-Length", str(file_size))
+        self.send_header("Cache-Control", cache)
+        self.end_headers()
+        if not head_only and file_size > 0:
+            self._stream_file_range(target, 0, file_size - 1)
 
     def _verify_host_header(self, head_only: bool = False) -> bool:
         host = (self.headers.get("Host") or "").strip()
@@ -1339,9 +1973,11 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
             if path.startswith("/api/jobs/"):
                 job_id = self._decode_segment(path[len("/api/jobs/"):])
-                job = self.server.jobs.get_job(job_id) if job_id else None
+                job = None
+                if job_id:
+                    job = self.server.jobs.get_job(job_id) or self.server.video_jobs.get_job(job_id)
                 if not job:
-                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到生图任务"}, head_only=head_only)
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到生成任务"}, head_only=head_only)
                     return
                 self._send_json(HTTPStatus.OK, job, head_only=head_only)
                 return
@@ -1373,6 +2009,8 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
     _POST_EXACT_ROUTES: dict[str, str] = {
         "/api/generate": "_post_generate",
+        "/api/video/generate": "_post_video_generate",
+        "/api/video/clip-gif": "_post_video_clip_gif",
         "/api/enhance-prompt": "_post_enhance_prompt",
         "/api/sessions": "_post_create_session",
         "/api/works/batch-star": "_post_works_batch_star",
@@ -1384,7 +2022,9 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         "/api/custom-characters/save": "_post_custom_char_save",
         "/api/setup/test-engine": "_post_setup_test_engine",
         "/api/setup/test-cloud": "_post_setup_test_cloud",
+        "/api/setup/test-video": "_post_setup_test_video",
         "/api/setup/install-local": "_post_setup_install_local",
+        "/api/setup/install-ffmpeg": "_post_setup_install_ffmpeg",
         "/api/setup/install-cancel": "_post_setup_install_cancel",
     }
 
@@ -1442,9 +2082,78 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         job = self.server.jobs.submit_generation(body)
         self._send_json(HTTPStatus.ACCEPTED, job)
 
+    def _post_video_generate(self, path: str, body: dict[str, Any]) -> None:
+        job = self.server.video_jobs.submit_video_generation(body)
+        self._send_json(HTTPStatus.ACCEPTED, job)
+
+    def _post_video_clip_gif(self, path: str, body: dict[str, Any]) -> None:
+        work_id = str(body.get("workId") or "").strip()
+        if not work_id:
+            raise ValueError("缺少作品编号 workId")
+        found = self.server.storage.find_work(work_id)
+        if not found:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到该视频作品"})
+            return
+        _, _, item = found
+        used_captioned = bool(item.get("captionedVideo"))
+        src_url = str(item.get("captionedVideo") or item.get("video") or "").strip()
+        if not src_url:
+            raise ValueError("该作品不是视频作品，无法截取片段转 GIF")
+        src_mp4 = self.server.storage.resolve_media_url(src_url)
+        if src_mp4 is None:
+            raise ValueError("找不到该作品的 MP4 视频文件")
+
+        raw_start = body.get("startSec", 0.0)
+        raw_end = body.get("endSec")
+        if raw_end is None or isinstance(raw_start, bool) or isinstance(raw_end, bool):
+            raise ValueError("请提供有效的开始秒数与结束秒数")
+        start_sec = float(raw_start)
+        end_sec = float(raw_end)
+        raw_fps = body.get("fps", 12)
+        raw_width = body.get("width", 480)
+        raw_max_mb = body.get("maxMb", 0)
+        fps = max(8, min(24, int(raw_fps))) if isinstance(raw_fps, (int, float)) and not isinstance(raw_fps, bool) else 12
+        width = max(200, min(960, int(raw_width))) if isinstance(raw_width, (int, float)) and not isinstance(raw_width, bool) else 480
+        max_mb = max(0.0, float(raw_max_mb)) if isinstance(raw_max_mb, (int, float)) and not isinstance(raw_max_mb, bool) else 0.0
+
+        settings = self.server.storage.get_internal_settings()
+        ffmpeg_exe = find_ffmpeg_executable(str(settings.get("ffmpeg_path") or "").strip() or None)
+        if ffmpeg_exe is None:
+            raise ValueError("尚未安装本地 FFmpeg 工具，请先在「设置」中一键安装 FFmpeg 后再截取 GIF")
+
+        gif_name = f"clip_{int(time.time())}_{uuid.uuid4().hex[:8]}.gif"
+        dst_gif = self.server.storage.outputs_dir / gif_name
+        try:
+            clip_mp4_to_gif(
+                src_mp4,
+                dst_gif,
+                start_sec=start_sec,
+                end_sec=end_sec,
+                ffmpeg_path=ffmpeg_exe,
+                fps=fps,
+                width=width,
+                max_mb=max_mb,
+            )
+            gif_url = f"data/outputs/{gif_name}"
+            target_field = "captionedGif" if used_captioned else "gif"
+            updated = self.server.storage.update_work_media_fields(work_id, {target_field: gif_url})
+        except Exception:
+            dst_gif.unlink(missing_ok=True)
+            raise
+        if updated is None:
+            dst_gif.unlink(missing_ok=True)
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "作品在保存期间已被删除"})
+            return
+        self._send_json(
+            HTTPStatus.OK,
+            {"gif": gif_url, "item": updated, "bytesSize": dst_gif.stat().st_size},
+        )
+
     def _post_job_cancel(self, path: str, body: dict[str, Any]) -> None:
         job_id = self._decode_segment(path[len("/api/jobs/") : -len("/cancel")])
-        ok = self.server.jobs.cancel_job(job_id) if job_id else False
+        ok = False
+        if job_id:
+            ok = self.server.jobs.cancel_job(job_id) or self.server.video_jobs.cancel_job(job_id)
         self._send_json(HTTPStatus.OK, {"cancelled": ok})
 
     def _post_enhance_prompt(self, path: str, body: dict[str, Any]) -> None:
@@ -1472,9 +2181,11 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
     def _post_works_batch_delete(self, path: str, body: dict[str, Any]) -> None:
         ids = _parse_str_list(body.get("workIds"), "workIds", allow_empty=True)
         self.server.jobs.cancel_jobs_for_works(ids)
+        self.server.video_jobs.cancel_jobs_for_works(ids)
         count, removed_runs = self.server.storage.delete_works(ids)
         for rid in removed_runs:
             self.server.jobs.cancel_jobs_for_run(rid)
+            self.server.video_jobs.cancel_jobs_for_run(rid)
         self._send_json(HTTPStatus.OK, {"deleted": count, "sessions": self.server.storage.list_sessions()})
 
     def _post_works_batch_caption(self, path: str, body: dict[str, Any]) -> None:
@@ -1725,6 +2436,49 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         res_cloud = test_cloud_connection(req_base, req_key, req_model)
         self._send_json(HTTPStatus.OK, res_cloud)
 
+    def _post_setup_test_video(self, path: str, body: dict[str, Any]) -> None:
+        internal = self.server.storage.get_internal_settings()
+        saved_base = str(internal.get("video_api_base") or "").strip().rstrip("/")
+        raw_provider = body.get("video_provider")
+        req_provider = (
+            str(raw_provider).strip()
+            if isinstance(raw_provider, str) and raw_provider.strip()
+            else str(internal.get("video_provider") or "dashscope_wan")
+        )
+        raw_base = body.get("video_api_base")
+        req_base = str(raw_base).strip().rstrip("/") if isinstance(raw_base, str) else saved_base
+        raw_model = body.get("video_model")
+        req_model = (
+            str(raw_model).strip()
+            if isinstance(raw_model, str) and raw_model.strip()
+            else str(internal.get("video_model") or "")
+        )
+        raw_key = body.get("video_api_key")
+        req_key = str(raw_key).strip() if isinstance(raw_key, str) else ""
+        if not req_key or "****" in req_key:
+            if req_base == saved_base:
+                req_key = str(internal.get("video_api_key") or "").strip()
+            else:
+                raise ValueError("视频接口地址已变更，请先输入新地址对应的 API Key 再测试连通")
+        res_video = test_video_connection(
+            {
+                "video_provider": req_provider,
+                "video_api_base": req_base,
+                "video_api_key": req_key,
+                "video_model": req_model,
+            },
+            catalog=self.server.presets.video_models,
+        )
+        self._send_json(HTTPStatus.OK, res_video)
+
+    def _post_setup_install_ffmpeg(self, path: str, body: dict[str, Any]) -> None:
+        install_dir = str(body.get("installDir") or "").strip() or None
+        st = self.server.setup_runner.start_ffmpeg(
+            install_dir=install_dir,
+            data_dir=self.server.storage.data_dir,
+        )
+        self._send_json(HTTPStatus.ACCEPTED, st)
+
     def _post_setup_install_local(self, path: str, body: dict[str, Any]) -> None:
         eff_settings = self.server.storage.get_internal_settings()
         if "local_qil_path" in body and isinstance(body.get("local_qil_path"), str):
@@ -1875,9 +2629,11 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的作品编号"})
                     return
                 self.server.jobs.cancel_jobs_for_works([work_id])
+                self.server.video_jobs.cancel_jobs_for_works([work_id])
                 count, removed_runs = self.server.storage.delete_works([work_id])
                 for rid in removed_runs:
                     self.server.jobs.cancel_jobs_for_run(rid)
+                    self.server.video_jobs.cancel_jobs_for_run(rid)
                 self._send_json(HTTPStatus.OK, {"deleted": count, "sessions": self.server.storage.list_sessions()})
                 return
 
@@ -1890,6 +2646,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的会话或版本编号"})
                     return
                 self.server.jobs.cancel_jobs_for_run(rid)
+                self.server.video_jobs.cancel_jobs_for_run(rid)
                 outcome = self.server.storage.delete_run(sid, rid)
                 if outcome == "not_found":
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到对应的会话或版本"})

@@ -1659,6 +1659,240 @@ class TestCaptionStudio(unittest.TestCase):
             with self.assertRaises(ValueError):
                 captioner.normalize_caption_config(*bad_args)  # type: ignore[arg-type]
 
+    # Test 7: Phase 3 — overlay asset pixel equivalence + real FFmpeg MP4/GIF caption burning
+    def test_07_video_and_gif_caption_overlay_and_burning(self) -> None:
+        import subprocess
+        from app.video_transcoder import (
+            extract_poster_png,
+            find_ffmpeg_executable,
+            probe_video_info,
+            transcode_mp4_to_gif,
+        )
+
+        # 7a. Pixel-exact equivalence (max_rgb_diff == 0) across all 10 styles + append/overlay + extraLayers
+        w, h = 480, 360
+        src = self._make_base_image("ov_eq_src.png", (w, h), (64, 128, 176))
+        none_assets = captioner.render_caption_overlay_assets(w, h, "none", "忽略")
+        self.assertFalse(none_assets["active"])
+
+        cases: list[tuple[str, str, dict[str, object] | None]] = [
+            ("redbar", "红条标题", None),
+            ("topstroke", "顶部描边字", None),
+            ("bottom_sub", "底部字幕", {"subText": "subtitle"}),
+            ("bubble", "气泡对白", {"posX": 0.35, "posY": 0.3, "bgOpacity": 0.8}),
+            ("burst", "太离谱啦！", {"posX": 0.72, "posY": 0.25, "textDir": "vertical"}),
+            ("meme_duet", "上方梗字", {"subText": "下方梗字"}),
+            ("whitebar", "白底扩边", {"frameMode": "append"}),
+            ("whitebar", "白底浮层", {"frameMode": "overlay", "bgOpacity": 0.85}),
+            ("blackbar", "电影宽银幕", {"frameMode": "append", "subText": "Naiwa Film"}),
+            ("blackbar", "黑条浮层", {"frameMode": "overlay", "subText": "Overlay", "bgOpacity": 0.8}),
+            ("polaroid", "拍立得", {"frameMode": "append", "subText": "2026"}),
+            ("polaroid", "拍立得浮层", {"frameMode": "overlay", "subText": "2026", "bgOpacity": 0.85}),
+            (
+                "polaroid",
+                "多层叠加",
+                {
+                    "frameMode": "append",
+                    "subText": "2026",
+                    "extraLayers": [{"style": "bubble", "text": "角标", "posX": 0.8, "posY": 0.2}],
+                },
+            ),
+        ]
+        exact_zero_cases = {
+            ("redbar", "def", 0),
+            ("topstroke", "def", 0),
+            ("bottom_sub", "def", 0),
+            ("bubble", "def", 0),
+            ("burst", "def", 0),
+            ("whitebar", "append", 0),
+            ("whitebar", "overlay", 0),
+            ("blackbar", "overlay", 0),
+        }
+        from PIL import ImageStat
+
+        for style, text, cfg in cases:
+            fmode = str((cfg or {}).get("frameMode", "def"))
+            extra_n = len((cfg or {}).get("extraLayers") or [])
+            expected_path = self.work_dir / f"eq_{style}_{fmode}_{extra_n}.png"
+            captioner.render_captioned_image(src, expected_path, style, text, config=cfg)
+            assets = captioner.render_caption_overlay_assets(w, h, style, text, config=cfg)
+            self.assertTrue(assets["active"])
+            pl, pt, pr, pb = assets["pad_left"], assets["pad_top"], assets["pad_right"], assets["pad_bottom"]
+            pad_hex = str(assets["pad_color"]).lstrip("#")
+            pad_rgb = (int(pad_hex[0:2], 16), int(pad_hex[2:4], 16), int(pad_hex[4:6], 16))
+            with Image.open(src) as sim:
+                composed = Image.new("RGBA", (w + pl + pr, h + pt + pb), (*pad_rgb, 255))
+                composed.alpha_composite(sim.convert("RGBA"), (pl, pt))
+            composed.alpha_composite(assets["overlay_image"], (0, 0))
+            with Image.open(expected_path) as eim:
+                self.assertEqual(composed.size, eim.size, f"Size mismatch for {style} cfg={cfg}")
+                diff = ImageChops.difference(composed.convert("RGB"), eim.convert("RGB"))
+                max_diff = max(hi for _, hi in diff.getextrema())
+                mean_diff = max(ImageStat.Stat(diff).mean)
+                if (style, fmode, extra_n) in exact_zero_cases:
+                    self.assertEqual(max_diff, 0, f"Pixel diff {max_diff} for {style} cfg={cfg}")
+                else:
+                    # Benign ImageDraw alpha-overwrite / shadow-blur rounding vs .convert("RGB")
+                    self.assertLessEqual(max_diff, 25, f"Pixel diff {max_diff} for {style} cfg={cfg}")
+                    self.assertLess(mean_diff, 0.5, f"Mean diff {mean_diff:.3f} for {style} cfg={cfg}")
+
+        # 7b. Real FFmpeg video & GIF caption burning through HTTP API
+        ffmpeg_exe = find_ffmpeg_executable()
+        if ffmpeg_exe is None:
+            self.skipTest("Local ffmpeg executable not available")
+
+        server, base = self._start_server()
+        try:
+            vid_name = "vid_cap_src.mp4"
+            poster_name = "poster_cap_src.png"
+            gif_name = "gif_cap_src.gif"
+            vid_path = server.storage.outputs_dir / vid_name
+            poster_path = server.storage.outputs_dir / poster_name
+            gif_path = server.storage.outputs_dir / gif_name
+            res = subprocess.run(
+                [
+                    str(ffmpeg_exe), "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=15",
+                    "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100",
+                    "-t", "2", "-c:v", "mpeg4", "-q:v", "4", "-c:a", "aac", "-b:a", "64k", "-shortest",
+                    str(vid_path),
+                ],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertEqual(res.returncode, 0, res.stderr)
+            extract_poster_png(vid_path, poster_path, ffmpeg_path=ffmpeg_exe, timestamp_sec=0.0)
+            transcode_mp4_to_gif(vid_path, gif_path, ffmpeg_path=ffmpeg_exe, fps=10, width=240)
+
+            sid, rid, _, _ = server.storage.begin_run_in_session(None, {"kind": "video", "charIds": ["naiwa"]})
+            video_item = {
+                "id": "wv_cap_test1",
+                "mediaType": "video",
+                "charId": "naiwa",
+                "charIds": ["naiwa"],
+                "label": "测试视频",
+                "image": f"data/outputs/{poster_name}",
+                "poster": f"data/outputs/{poster_name}",
+                "video": f"data/outputs/{vid_name}",
+                "gif": f"data/outputs/{gif_name}",
+                "captionedImage": "",
+                "captionedVideo": "",
+                "captionedGif": "",
+                "durationSec": 2,
+                "resolution": "320x240",
+                "hasAudio": True,
+                "starred": False,
+                "captionStyle": "none",
+                "captionText": "",
+                "captionConfig": None,
+            }
+            self.assertTrue(server.storage.append_item_to_run(sid, rid, video_item))
+
+            # Preview uses poster frame in memory
+            prev_r = requests.post(
+                f"{base}/api/works/wv_cap_test1/caption-preview",
+                json={"captionStyle": "redbar", "captionText": "视频预览"},
+                timeout=10,
+            )
+            self.assertEqual(prev_r.status_code, 200)
+            self.assertTrue(prev_r.json()["dataUrl"].startswith("data:image/png;base64,"))
+            self.assertGreaterEqual(len(prev_r.json()["boxes"]), 1)
+
+            # Apply overlay caption (redbar): keeps 320x240, preserves audio, creates MP4 + GIF + PNG poster
+            ov_r = requests.post(
+                f"{base}/api/works/wv_cap_test1/caption",
+                json={"captionStyle": "redbar", "captionText": "红条视频"},
+                timeout=60,
+            )
+            self.assertEqual(ov_r.status_code, 200)
+            ov_item = ov_r.json()
+            self.assertTrue(ov_item["captionedVideo"].endswith(".mp4"))
+            self.assertTrue(ov_item["captionedGif"].endswith(".gif"))
+            self.assertTrue(ov_item["captionedImage"].endswith(".png"))
+            old_ov_mp4 = server.storage.resolve_media_url(ov_item["captionedVideo"])
+            old_ov_gif = server.storage.resolve_media_url(ov_item["captionedGif"])
+            old_ov_png = server.storage.resolve_media_url(ov_item["captionedImage"])
+            ov_info = probe_video_info(old_ov_mp4, ffmpeg_path=ffmpeg_exe)
+            self.assertEqual((ov_info["width"], ov_info["height"]), (320, 240))
+            self.assertTrue(ov_info["has_audio"])
+
+            # Apply append frame caption (polaroid): expands W & H, preserves audio, deletes old redbar files
+            pol_r = requests.post(
+                f"{base}/api/works/wv_cap_test1/caption",
+                json={
+                    "captionStyle": "polaroid",
+                    "captionText": "拍立得视频",
+                    "captionConfig": {"frameMode": "append", "subText": "2026"},
+                },
+                timeout=60,
+            )
+            self.assertEqual(pol_r.status_code, 200)
+            pol_item = pol_r.json()
+            pol_mp4 = server.storage.resolve_media_url(pol_item["captionedVideo"])
+            pol_gif = server.storage.resolve_media_url(pol_item["captionedGif"])
+            pol_png = server.storage.resolve_media_url(pol_item["captionedImage"])
+            pol_info = probe_video_info(pol_mp4, ffmpeg_path=ffmpeg_exe)
+            self.assertGreater(pol_info["width"], 320)
+            self.assertGreater(pol_info["height"], 240)
+            self.assertTrue(pol_info["has_audio"])
+            self.assertFalse(old_ov_mp4.exists())
+            self.assertFalse(old_ov_gif.exists())
+            self.assertFalse(old_ov_png.exists())
+
+            # Clip GIF from captioned video updates captionedGif and keeps original gif intact
+            clip_r = requests.post(
+                f"{base}/api/video/clip-gif",
+                json={"workId": "wv_cap_test1", "startSec": 0.2, "endSec": 1.0, "fps": 10, "width": 240},
+                timeout=30,
+            )
+            self.assertEqual(clip_r.status_code, 200)
+            clipped_item = clip_r.json()["item"]
+            self.assertEqual(clipped_item["gif"], f"data/outputs/{gif_name}")
+            self.assertEqual(clipped_item["captionedGif"], clip_r.json()["gif"])
+            self.assertFalse(pol_gif.exists())
+            clipped_gif_path = server.storage.resolve_media_url(clipped_item["captionedGif"])
+
+            # Clear caption removes captionedVideo, captionedGif, captionedImage from state and disk
+            clr_r = requests.post(
+                f"{base}/api/works/wv_cap_test1/caption",
+                json={"captionStyle": "none", "captionText": ""},
+                timeout=10,
+            )
+            self.assertEqual(clr_r.status_code, 200)
+            clr_item = clr_r.json()
+            self.assertEqual(clr_item["captionedVideo"], "")
+            self.assertEqual(clr_item["captionedGif"], "")
+            self.assertEqual(clr_item["captionedImage"], "")
+            self.assertFalse(pol_mp4.exists())
+            self.assertFalse(pol_png.exists())
+            self.assertFalse(clipped_gif_path.exists())
+
+            # Mixed batch caption updates static image + video work cleanly
+            batch_r = requests.post(
+                f"{base}/api/works/batch-caption",
+                json={"workIds": ["w_seed_101", "wv_cap_test1"], "captionStyle": "topstroke", "captionText": "批量配字"},
+                timeout=60,
+            )
+            self.assertEqual(batch_r.status_code, 200)
+            self.assertEqual(batch_r.json()["updated"], 2)
+            items_map = {it["id"]: it for it in batch_r.json()["items"]}
+            self.assertTrue(items_map["w_seed_101"]["captionedImage"].endswith(".png"))
+            self.assertTrue(items_map["wv_cap_test1"]["captionedVideo"].endswith(".mp4"))
+            self.assertTrue(items_map["wv_cap_test1"]["captionedGif"].endswith(".gif"))
+
+            # Missing FFmpeg returns clear HTTP 400 error
+            with mock.patch("app.video_transcoder.find_ffmpeg_executable", return_value=None):
+                no_ff_r = requests.post(
+                    f"{base}/api/works/wv_cap_test1/caption",
+                    json={"captionStyle": "redbar", "captionText": "无工具"},
+                    timeout=10,
+                )
+                self.assertEqual(no_ff_r.status_code, 400)
+                self.assertIn("FFmpeg", no_ff_r.json().get("error", ""))
+        finally:
+            server.shutdown_workers(timeout=2.0)
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

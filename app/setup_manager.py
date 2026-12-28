@@ -53,6 +53,14 @@ SDCPP_WIN_VULKAN_ZIP_URL = (
 SDCPP_WIN_VULKAN_ZIP_BYTES = 32_977_078
 # Optional verified SHA-256 pins (leave empty until upstream release digests are verified & pinned by maintainer)
 SDCPP_WIN_VULKAN_ZIP_SHA256 = ""
+FFMPEG_WIN_LGPL_ZIP_URL = (
+    "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip"
+)
+FFMPEG_WIN_LGPL_ZIP_BYTES = 0
+_MAX_FFMPEG_ZIP_ENTRIES = 2000
+_MAX_FFMPEG_ZIP_FILE_BYTES = 250 * 1024 * 1024
+_MAX_FFMPEG_ZIP_TOTAL_BYTES = 400 * 1024 * 1024
+_MAX_FFMPEG_ZIP_RATIO = 40.0
 HF_MIRROR_BASE = "https://hf-mirror.com"
 HF_OFFICIAL_BASE = "https://huggingface.co"
 SDCPP_MODEL_REPO = "Comfy-Org/Qwen-Image-2.1"
@@ -1239,6 +1247,102 @@ def _build_sdcpp_model_url(spec: dict[str, Any], source: str) -> str:
     return f"{base.rstrip('/')}/{SDCPP_MODEL_REPO}/resolve/main/{spec['rel']}"
 
 
+def describe_ffmpeg_path_error(raw: str) -> str | None:
+    """Return a plain-Chinese validation error for a user-supplied FFmpeg path, or None if valid."""
+    from app.video_transcoder import ALLOWED_FFMPEG_NAMES, normalize_ffmpeg_path_input
+
+    clean = normalize_ffmpeg_path_input(raw)
+    if not clean:
+        return None
+    p = Path(clean)
+    if p.name.lower() not in ALLOWED_FFMPEG_NAMES:
+        return "请选择名为 ffmpeg 或 ffmpeg.exe 的可执行程序文件"
+    try:
+        if not p.is_file():
+            return f"未找到指定的 FFmpeg 文件：{clean}"
+    except OSError:
+        return f"无法访问指定的 FFmpeg 路径：{clean}"
+    return None
+
+
+def _extract_ffmpeg_zip_safe(zip_path: Path, dst_dir: Path) -> Path:
+    """Safely extract ffmpeg executable (+ sibling DLL/LICENSE files) with Zip Slip & bomb guards."""
+    from app.video_transcoder import ALLOWED_FFMPEG_NAMES
+
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst_resolved = dst_dir.resolve()
+    staging_dir = Path(tempfile.mkdtemp(prefix=".ffmpeg_extract_", dir=str(dst_resolved.parent)))
+    staging_resolved = staging_dir.resolve()
+    exe_staged_name: str | None = None
+    try:
+        seen_names: set[str] = set()
+        entry_count = 0
+        total_written = 0
+        staged_files: list[Path] = []
+        with zipfile.ZipFile(zip_path, "r") as zf:
+            for info in zf.infolist():
+                if info.is_dir():
+                    continue
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                    continue
+                entry_count += 1
+                if entry_count > _MAX_FFMPEG_ZIP_ENTRIES:
+                    raise ValueError(f"FFmpeg 压缩包文件数量超过安全上限（{_MAX_FFMPEG_ZIP_ENTRIES}）")
+                member_name = info.filename.replace("\\", "/")
+                if not member_name or member_name.startswith("/") or ".." in member_name.split("/") or "\x00" in member_name:
+                    raise ValueError(f"FFmpeg 压缩包包含不安全路径：{info.filename}")
+                if info.file_size > _MAX_FFMPEG_ZIP_FILE_BYTES:
+                    raise ValueError(f"FFmpeg 压缩包单个文件超出大小上限：{info.filename}")
+                if info.compress_size > 0 and info.file_size > 1024 * 1024:
+                    if (info.file_size / float(info.compress_size)) > _MAX_FFMPEG_ZIP_RATIO:
+                        raise ValueError(f"FFmpeg 压缩包压缩比异常：{info.filename}")
+
+                flat_name = Path(member_name).name
+                low_name = flat_name.lower()
+                is_wanted = (
+                    low_name in ALLOWED_FFMPEG_NAMES
+                    or low_name.endswith(".dll")
+                    or low_name.startswith("license")
+                )
+                if not is_wanted:
+                    continue
+                if low_name in seen_names:
+                    raise ValueError(f"FFmpeg 压缩包内存在同名文件冲突：{flat_name}")
+                seen_names.add(low_name)
+
+                target = (staging_resolved / flat_name).resolve()
+                if not target.is_relative_to(staging_resolved):
+                    raise ValueError(f"FFmpeg 压缩包路径越界：{info.filename}")
+                file_written = 0
+                with zf.open(info, "r") as src_fh, open(target, "wb") as out_fh:
+                    while True:
+                        chunk = src_fh.read(65536)
+                        if not chunk:
+                            break
+                        file_written += len(chunk)
+                        total_written += len(chunk)
+                        if file_written > _MAX_FFMPEG_ZIP_FILE_BYTES or total_written > _MAX_FFMPEG_ZIP_TOTAL_BYTES:
+                            raise ValueError("FFmpeg 压缩包解压体积超过安全上限")
+                        out_fh.write(chunk)
+                staged_files.append(target)
+                if low_name in ALLOWED_FFMPEG_NAMES:
+                    if platform.system() != "Windows":
+                        target.chmod(target.stat().st_mode | 0o755)
+                    exe_staged_name = flat_name
+
+        if exe_staged_name is None:
+            raise RuntimeError("解压后的 FFmpeg 压缩包中未找到 ffmpeg.exe 程序文件")
+
+        for src_file in staged_files:
+            os.replace(src_file, dst_resolved / src_file.name)
+        exe_final = (dst_resolved / exe_staged_name).resolve()
+        if not exe_final.is_file():
+            raise RuntimeError("解压后的 FFmpeg 压缩包中未找到 ffmpeg.exe 程序文件")
+        return exe_final
+    finally:
+        shutil.rmtree(staging_dir, ignore_errors=True)
+
+
 class LocalSetupRunner:
     """Background resumable local engine installer supporting both `qil.exe setup` and pure-Python `sd-cli` downloads."""
 
@@ -1260,6 +1364,7 @@ class LocalSetupRunner:
             "runtimeDir": "",
             "modelsDir": "",
             "sdcppPath": "",
+            "ffmpegPath": "",
             "source": "mirror",
             "speed": "turbo",
             "error": None,
@@ -1929,6 +2034,110 @@ class LocalSetupRunner:
                     finishedAt=time.time(),
                 )
 
+    def start_ffmpeg(
+        self,
+        install_dir: str | None = None,
+        *,
+        data_dir: Path | None = None,
+        zip_url_override: str | None = None,
+    ) -> dict[str, Any]:
+        """Download and safely extract the LGPL-2.1+ Windows FFmpeg build on demand."""
+        from app.video_transcoder import normalize_ffmpeg_path_input
+
+        default_dir = (data_dir or get_default_data_dir()) / "tools" / "ffmpeg"
+        clean_dir = normalize_ffmpeg_path_input(install_dir) if install_dir else str(default_dir)
+        if not _is_safe_models_dir(clean_dir):
+            raise ValueError("FFmpeg 安装目录必须是本机固定硬盘上的绝对路径（不支持网络共享路径）")
+        if platform.system() != "Windows" and not zip_url_override:
+            raise ValueError("当前一键下载 FFmpeg 仅内置 Windows 版本；macOS/Linux 请先使用系统包管理器安装 ffmpeg 后自动探测")
+
+        zip_url = (zip_url_override or FFMPEG_WIN_LGPL_ZIP_URL).strip()
+        target_dir = Path(clean_dir)
+        with self._lock:
+            if self._state["running"]:
+                raise ValueError("已有本地组件安装任务正在运行，请等待完成或先取消")
+            self._cancel.clear()
+            self._state = {
+                "running": True,
+                "engine": "ffmpeg",
+                "status": "running",
+                "stageText": "正在准备下载精简版 FFmpeg（LGPL 许可，用于动图转换与视频加字）…",
+                "lastLine": "",
+                "progressPct": 5,
+                "stepsDone": 0,
+                "stepsTotal": 1,
+                "downloadedGb": 0.0,
+                "runtimeDir": clean_dir,
+                "modelsDir": "",
+                "sdcppPath": "",
+                "ffmpegPath": "",
+                "source": "official",
+                "speed": "turbo",
+                "error": None,
+                "startedAt": time.time(),
+                "finishedAt": 0.0,
+            }
+
+        th = threading.Thread(
+            target=self._run_ffmpeg,
+            args=(target_dir, zip_url),
+            name="naiwa-ffmpeg-setup",
+            daemon=True,
+        )
+        with self._lock:
+            self._thread = th
+        th.start()
+        return self.get_status()
+
+    def _run_ffmpeg(self, target_dir: Path, zip_url: str) -> None:
+        zip_path = target_dir / "ffmpeg-lgpl-download.zip"
+        try:
+            target_dir.mkdir(parents=True, exist_ok=True)
+            self._download_file_resumable(
+                zip_url,
+                zip_path,
+                expected_bytes=FFMPEG_WIN_LGPL_ZIP_BYTES,
+                label="FFmpeg 动图工具",
+                base_pct=8,
+                span_pct=78,
+                models_dir=target_dir,
+            )
+            with self._lock:
+                self._state["stageText"] = "正在校验并解压 FFmpeg 可执行文件…"
+                self._state["progressPct"] = 90
+            exe_path = _extract_ffmpeg_zip_safe(zip_path, target_dir)
+            zip_path.unlink(missing_ok=True)
+            with self._lock:
+                self._state.update(
+                    running=False,
+                    status="completed",
+                    progressPct=100,
+                    stepsDone=1,
+                    stepsTotal=1,
+                    ffmpegPath=str(exe_path),
+                    stageText="FFmpeg 安装完成！现在可以使用动图转换、片段裁切与视频加字。",
+                    finishedAt=time.time(),
+                )
+        except InterruptedError:
+            with self._lock:
+                self._state.update(
+                    running=False,
+                    status="cancelled",
+                    stageText="已取消 FFmpeg 下载",
+                    finishedAt=time.time(),
+                )
+        except Exception as exc:
+            _log.exception("ffmpeg setup failed: %s", exc)
+            zip_path.unlink(missing_ok=True)
+            with self._lock:
+                self._state.update(
+                    running=False,
+                    status="failed",
+                    stageText="FFmpeg 下载或解压失败，请检查网络后重试",
+                    error=str(exc)[:260],
+                    finishedAt=time.time(),
+                )
+
 
 def inspect_environment(
     repo_root: Path,
@@ -2190,6 +2399,14 @@ def inspect_environment(
         else str(Path(rec_base_dir) / "runtime")
     )
 
+    from app.video_transcoder import find_ffmpeg_executable
+
+    ffmpeg_exe = find_ffmpeg_executable(str(cfg.get("ffmpeg_path") or "").strip() or None)
+    video_configured = bool(
+        str(cfg.get("video_api_key") or "").strip()
+        and str(cfg.get("video_api_base") or "").strip()
+    )
+
     effective_data_dir = (data_dir or get_default_data_dir(repo_root)).resolve()
     return {
         "os": f"{platform.system()} {platform.release()}",
@@ -2227,6 +2444,11 @@ def inspect_environment(
         "comfyui_online": comfy_online,
         "model_dirs_found": model_dirs_found,
         "cloud_configured": cloud_configured,
+        "video_configured": video_configured,
+        "video_provider": str(cfg.get("video_provider") or ""),
+        "video_model": str(cfg.get("video_model") or ""),
+        "ffmpeg_found": ffmpeg_exe is not None,
+        "ffmpeg_path": str(ffmpeg_exe) if ffmpeg_exe else None,
         "recommended_channel": recommended_channel,
         "local_status_text": local_status_text,
         "data_dir": str(effective_data_dir),

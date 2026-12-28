@@ -3521,3 +3521,107 @@ def render_caption_preview(
         "height": out_im.size[1],
         "boxes": boxes,
     }
+
+
+def render_caption_overlay_assets(
+    width: int,
+    height: int,
+    style: str,
+    text: str,
+    config: dict[str, Any] | None = None,
+    dst_overlay_png: Path | None = None,
+) -> dict[str, Any]:
+    """Render a transparent RGBA caption overlay PNG plus exact frame-padding geometry for video burning."""
+    w = int(width)
+    h = int(height)
+    if w <= 0 or h <= 0 or w > _MAX_IMAGE_SIDE or h > _MAX_IMAGE_SIDE or (w * h) > _MAX_IMAGE_PIXELS:
+        raise ValueError("视频尺寸超出安全限制（最大 10000×10000 且不超过 2500 万像素）")
+
+    norm_cfg = normalize_caption_config(style, text, config)
+    if not is_caption_active(norm_cfg):
+        return {
+            "active": False,
+            "overlay_image": None,
+            "overlay_path": None,
+            "width": w,
+            "height": h,
+            "pad_top": 0,
+            "pad_bottom": 0,
+            "pad_left": 0,
+            "pad_right": 0,
+            "pad_color": "#FFFFFF",
+        }
+
+    font_cache: dict[tuple[str, int], tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool]] = {}
+    base_im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    p_style = norm_cfg["style"]
+    p_text = norm_cfg["text"]
+    p_sub = norm_cfg["subText"]
+    primary_active = p_style != "none" and (bool(p_text) or (p_style == "meme_duet" and bool(p_sub)))
+
+    pad_top = 0
+    pad_bottom = 0
+    pad_left = 0
+    pad_right = 0
+    pad_color = "#FFFFFF"
+
+    if primary_active and p_style in FRAME_CAPTION_STYLES:
+        if p_style == "whitebar":
+            plate_im, box = _draw_whitebar(base_im, norm_cfg, font_cache)
+        elif p_style == "blackbar":
+            plate_im, box = _draw_blackbar(base_im, norm_cfg, font_cache)
+        elif p_style == "polaroid":
+            plate_im, box = _draw_polaroid(base_im, norm_cfg, font_cache)
+        else:
+            plate_im, box = _draw_meme_duet(base_im, norm_cfg, font_cache)
+        out_w, out_h = plate_im.size
+        frame_mode = str(norm_cfg.get("frameMode") or "append")
+        if frame_mode == "append" and p_style == "whitebar":
+            pad_bottom = max(0, out_h - h)
+            pad_color = norm_cfg["accentColor"] or "#FFFFFF"
+        elif frame_mode == "append" and p_style == "blackbar":
+            pad_top = max(0, box[1] - h)
+            pad_bottom = max(0, out_h - h - pad_top)
+            pad_color = norm_cfg["accentColor"] or "#0D0F13"
+        elif frame_mode == "append" and p_style == "polaroid":
+            pad_left = max(0, (out_w - w) // 2)
+            pad_right = max(0, out_w - w - pad_left)
+            pad_top = max(0, box[1] - h)
+            pad_bottom = max(0, out_h - h - pad_top)
+            pad_color = norm_cfg["accentColor"] or "#FAF7F2"
+        if pad_top > 0 or pad_bottom > 0 or pad_left > 0 or pad_right > 0:
+            # Punch the inner video window transparent so frames show through cleanly while borders stay intact
+            plate_im.paste((0, 0, 0, 0), (pad_left, pad_top, pad_left + w, pad_top + h))
+    else:
+        plate_im = base_im
+
+    final_w, final_h = plate_im.size
+    overlay_specs: list[dict[str, Any]] = []
+    if primary_active and p_style in OVERLAY_CAPTION_STYLES:
+        overlay_specs.append(norm_cfg)
+    for extra in norm_cfg.get("extraLayers") or []:
+        overlay_specs.append(extra)
+
+    for l_cfg in overlay_specs:
+        layer_im = Image.new("RGBA", (final_w, final_h), (0, 0, 0, 0))
+        _draw_overlay_layer(layer_im, l_cfg, font_cache)
+        plate_im.alpha_composite(layer_im, (0, 0))
+
+    out_path: Path | None = None
+    if dst_overlay_png is not None:
+        out_path = Path(dst_overlay_png)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        plate_im.save(out_path, "PNG")
+
+    return {
+        "active": True,
+        "overlay_image": plate_im,
+        "overlay_path": out_path,
+        "width": final_w,
+        "height": final_h,
+        "pad_top": pad_top,
+        "pad_bottom": pad_bottom,
+        "pad_left": pad_left,
+        "pad_right": pad_right,
+        "pad_color": pad_color,
+    }

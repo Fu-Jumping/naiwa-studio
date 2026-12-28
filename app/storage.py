@@ -27,6 +27,7 @@ from app.captioner import (
     VALID_CAPTION_STYLES,
     is_caption_active,
     normalize_caption_config,
+    render_caption_overlay_assets,
     render_caption_preview,
     render_captioned_image,
 )
@@ -39,9 +40,13 @@ MAX_IMAGE_PIXELS = 25_000_000  # 25 MP decompression bomb guard
 MAX_IMAGE_AXIS = 10_000
 ALLOWED_UPLOAD_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
 ALLOWED_DATA_MEDIA_SUBDIRS = {"outputs", "captioned", "uploads", "custom_chars", "tmp"}
-ALLOWED_MEDIA_EXTS = {".png", ".jpg", ".jpeg", ".webp"}
+ALLOWED_MEDIA_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".gif", ".mp4", ".webm"}
+ITEM_MEDIA_URL_KEYS = ("image", "captionedImage", "video", "gif", "poster", "captionedVideo", "captionedGif")
 
 DEFAULT_CLOUD_API_BASE = "https://api.openai.com/v1"
+DEFAULT_VIDEO_PROVIDER = "dashscope_wan"
+DEFAULT_VIDEO_API_BASE = "https://dashscope.aliyuncs.com/api/v1"
+DEFAULT_VIDEO_MODEL = "wan2.6-i2v-flash"
 VALID_LOCAL_BACKEND_MODES = {"auto", "qil", "sdcpp"}
 VALID_SDCPP_VRAM_OPTIONS = {"auto", "3.5", "4", "5", "6", "8"}
 
@@ -342,6 +347,11 @@ class StudioStorage:
             "cloud_api_base",
             "cloud_model",
             "cloud_api_key",
+            "video_provider",
+            "video_api_base",
+            "video_model",
+            "video_api_key",
+            "ffmpeg_path",
         ):
             if isinstance(raw.get(sk), str):
                 out[sk] = raw[sk].strip()
@@ -356,6 +366,18 @@ class StudioStorage:
             out["cloud_api_key"] = ""
         if not out.get("cloud_model"):
             out["cloud_model"] = "gpt-image-1"
+        valid_video_providers = {
+            str(p.get("id") or "") for p in (self.presets.video_models.get("providers") or []) if p.get("id")
+        } or {DEFAULT_VIDEO_PROVIDER}
+        if out.get("video_provider") not in valid_video_providers:
+            out["video_provider"] = base.get("video_provider", DEFAULT_VIDEO_PROVIDER)
+        try:
+            out["video_api_base"] = _validate_cloud_base_url(str(out.get("video_api_base") or ""))
+        except ValueError:
+            out["video_api_base"] = base.get("video_api_base", DEFAULT_VIDEO_API_BASE)
+            out["video_api_key"] = ""
+        if not out.get("video_model"):
+            out["video_model"] = base.get("video_model", DEFAULT_VIDEO_MODEL)
         return out
 
     def _load_or_init_settings(self) -> dict[str, Any]:
@@ -370,6 +392,25 @@ class StudioStorage:
         except ValueError:
             env_cloud_base = DEFAULT_CLOUD_API_BASE
         env_cloud_model = os.environ.get("NAIWA_CLOUD_MODEL", "").strip() or "gpt-image-1"
+        video_defaults = self.presets.video_models.get("defaults") or {}
+        valid_video_providers = {
+            str(p.get("id") or "") for p in (self.presets.video_models.get("providers") or []) if p.get("id")
+        } or {DEFAULT_VIDEO_PROVIDER}
+        raw_video_provider = os.environ.get("NAIWA_VIDEO_PROVIDER", "").strip()
+        env_video_provider = (
+            raw_video_provider
+            if raw_video_provider in valid_video_providers
+            else str(video_defaults.get("provider") or DEFAULT_VIDEO_PROVIDER)
+        )
+        default_provider_obj = self.presets.get_video_provider(env_video_provider, strict=False)
+        default_provider_base = str(default_provider_obj.get("default_api_base") or DEFAULT_VIDEO_API_BASE)
+        default_provider_model = str(default_provider_obj.get("default_model") or DEFAULT_VIDEO_MODEL)
+        raw_video_base = os.environ.get("NAIWA_VIDEO_API_BASE", "").strip()
+        try:
+            env_video_base = _validate_cloud_base_url(raw_video_base) or default_provider_base
+        except ValueError:
+            env_video_base = default_provider_base
+        env_video_model = os.environ.get("NAIWA_VIDEO_MODEL", "").strip() or default_provider_model
         defaults = {
             "layout": "chat",
             "color_scheme": "light dark",
@@ -390,6 +431,11 @@ class StudioStorage:
             "cloud_api_base": env_cloud_base,
             "cloud_model": env_cloud_model,
             "cloud_api_key": "",
+            "video_provider": env_video_provider,
+            "video_api_base": env_video_base,
+            "video_model": env_video_model,
+            "video_api_key": "",
+            "ffmpeg_path": "",
             "onboarding_done": False,
         }
         if self._settings_file.is_file():
@@ -622,7 +668,7 @@ class StudioStorage:
                 refs.add(str(sess["styleRefUrl"]).lstrip("/"))
             for run in sess.get("runs") or []:
                 for item in run.get("items") or []:
-                    for k in ("image", "captionedImage"):
+                    for k in ITEM_MEDIA_URL_KEYS:
                         if item.get(k):
                             refs.add(str(item[k]).lstrip("/"))
         for ch in self._custom_chars:
@@ -662,6 +708,17 @@ class StudioStorage:
                 eff["local_sdcpp_path"] = os.environ.get("NAIWA_SDCPP_PATH", "").strip()
             if not eff.get("local_sdcpp_models_dir"):
                 eff["local_sdcpp_models_dir"] = os.environ.get("NAIWA_SDCPP_MODELS_DIR", "").strip()
+            env_video_base = os.environ.get("NAIWA_VIDEO_API_BASE", "").strip().rstrip("/")
+            env_video_provider = os.environ.get("NAIWA_VIDEO_PROVIDER", "").strip() or DEFAULT_VIDEO_PROVIDER
+            expected_env_video_base = env_video_base or str(
+                self.presets.get_video_provider(env_video_provider, strict=False).get("default_api_base")
+                or DEFAULT_VIDEO_API_BASE
+            ).rstrip("/")
+            cur_video_base = str(eff.get("video_api_base") or "").strip().rstrip("/")
+            if not eff.get("video_api_key") and cur_video_base == expected_env_video_base:
+                eff["video_api_key"] = os.environ.get("NAIWA_VIDEO_API_KEY", "").strip()
+            if not eff.get("ffmpeg_path"):
+                eff["ffmpeg_path"] = os.environ.get("NAIWA_FFMPEG_PATH", "").strip()
             return eff
 
     def get_public_settings(self) -> dict[str, Any]:
@@ -670,27 +727,38 @@ class StudioStorage:
             raw_key = str(pub.pop("cloud_api_key", "") or "")
             pub["cloud_api_key_masked"] = mask_secret(raw_key)
             pub["cloud_api_key_set"] = bool(raw_key.strip())
+            raw_vkey = str(pub.pop("video_api_key", "") or "")
+            pub["video_api_key_masked"] = mask_secret(raw_vkey)
+            pub["video_api_key_set"] = bool(raw_vkey.strip())
             # Also expose raw persisted paths separately from env fallback
             pub["saved_local_qil_path"] = str(self._settings.get("local_qil_path") or "")
             pub["saved_local_sdcpp_path"] = str(self._settings.get("local_sdcpp_path") or "")
             pub["saved_local_sdcpp_models_dir"] = str(self._settings.get("local_sdcpp_models_dir") or "")
+            pub["saved_ffmpeg_path"] = str(self._settings.get("ffmpeg_path") or "")
             return pub
 
     def update_settings(self, patch: dict[str, Any]) -> dict[str, Any]:
         valid_channels = {c["id"] for c in self.presets.channels}
         valid_qualities = {q["id"] for q in self.presets.quality_presets}
+        valid_video_providers = {
+            str(p.get("id") or "") for p in (self.presets.video_models.get("providers") or []) if p.get("id")
+        } or {DEFAULT_VIDEO_PROVIDER}
         allowed = {
             "layout", "color_scheme", "submit_key", "queue_mode", "keep_versions",
             "prevent_sleep", "auto_yield_light", "channel", "quality",
             "local_backend_mode", "local_qil_path", "local_sdcpp_path", "local_sdcpp_models_dir",
             "local_sdcpp_vram_gb", "local_endpoint", "cloud_api_base", "cloud_model",
-            "cloud_api_key", "clear_cloud_api_key", "onboarding_done", "update_check_enabled",
+            "cloud_api_key", "clear_cloud_api_key",
+            "video_provider", "video_api_base", "video_model", "video_api_key", "clear_video_api_key",
+            "ffmpeg_path", "onboarding_done", "update_check_enabled",
         }
         with self._lock:
             # Validate EVERYTHING on an isolated copy before committing to memory or disk
             cand = dict(self._settings)
             new_key = patch.get("cloud_api_key")
             has_fresh_key = isinstance(new_key, str) and bool(new_key.strip()) and "****" not in new_key
+            new_vkey = patch.get("video_api_key")
+            has_fresh_vkey = isinstance(new_vkey, str) and bool(new_vkey.strip()) and "****" not in new_vkey
 
             if "cloud_api_base" in patch:
                 if not isinstance(patch["cloud_api_base"], str):
@@ -704,6 +772,32 @@ class StudioStorage:
                 if has_fresh_key:
                     raise ValueError("不能同时清空并设置新的云端 API Key")
                 cand["cloud_api_key"] = ""
+
+            if "video_api_base" in patch:
+                if not isinstance(patch["video_api_base"], str):
+                    raise ValueError("视频接口地址必须是字符串")
+                validated_vbase = _validate_cloud_base_url(patch["video_api_base"])
+                if validated_vbase != cand.get("video_api_base", "") and not has_fresh_vkey:
+                    cand["video_api_key"] = ""
+                cand["video_api_base"] = validated_vbase
+
+            if patch.get("clear_video_api_key") is True:
+                if has_fresh_vkey:
+                    raise ValueError("不能同时清空并设置新的视频 API Key")
+                cand["video_api_key"] = ""
+
+            if "ffmpeg_path" in patch:
+                if not isinstance(patch["ffmpeg_path"], str):
+                    raise ValueError("FFmpeg 程序路径必须是字符串")
+                from app.setup_manager import describe_ffmpeg_path_error
+                from app.video_transcoder import normalize_ffmpeg_path_input
+
+                fpath = normalize_ffmpeg_path_input(patch["ffmpeg_path"])
+                if fpath:
+                    err_msg = describe_ffmpeg_path_error(fpath)
+                    if err_msg:
+                        raise ValueError(err_msg)
+                cand["ffmpeg_path"] = fpath
 
             if "local_qil_path" in patch:
                 if not isinstance(patch["local_qil_path"], str):
@@ -749,11 +843,14 @@ class StudioStorage:
             for k, v in patch.items():
                 if k not in allowed or k in (
                     "cloud_api_base",
+                    "video_api_base",
+                    "ffmpeg_path",
                     "local_qil_path",
                     "local_sdcpp_path",
                     "local_sdcpp_models_dir",
                     "local_endpoint",
                     "clear_cloud_api_key",
+                    "clear_video_api_key",
                 ):
                     continue
                 if k == "cloud_api_key":
@@ -762,6 +859,20 @@ class StudioStorage:
                     if "****" in v:
                         continue
                     cand["cloud_api_key"] = v.strip()
+                elif k == "video_api_key":
+                    if not isinstance(v, str):
+                        raise ValueError("视频 API Key 必须是字符串")
+                    if "****" in v:
+                        continue
+                    cand["video_api_key"] = v.strip()
+                elif k == "video_provider":
+                    if not isinstance(v, str) or v.strip() not in valid_video_providers:
+                        raise ValueError("无效的视频接口平台")
+                    cand["video_provider"] = v.strip()
+                elif k == "video_model":
+                    if not isinstance(v, str) or not v.strip() or len(v.strip()) > 120:
+                        raise ValueError("视频模型名称不能为空且不超过 120 字")
+                    cand["video_model"] = v.strip()
                 elif k == "layout":
                     if v not in VALID_LAYOUTS:
                         raise ValueError("无效的界面布局选项")
@@ -808,6 +919,8 @@ class StudioStorage:
             self._settings = cand
             if cand.get("cloud_api_key"):
                 register_secret(str(cand["cloud_api_key"]))
+            if cand.get("video_api_key"):
+                register_secret(str(cand["video_api_key"]))
             return self.get_public_settings()
 
     # ---- Custom Characters ----
@@ -1159,7 +1272,7 @@ class StudioStorage:
                 if old_idx >= 0 and len(sess["runs"]) > 1:
                     old_run = sess["runs"].pop(old_idx)
                     for old_it in old_run.get("items") or []:
-                        for k in ("image", "captionedImage"):
+                        for k in ITEM_MEDIA_URL_KEYS:
                             if old_it.get(k):
                                 stale_urls.append(str(old_it[k]))
                     new_idx = next((i for i, r in enumerate(sess["runs"]) if r["id"] == run_id), len(sess["runs"]) - 1)
@@ -1334,6 +1447,68 @@ class StudioStorage:
         item["captionConfig"] = copy.deepcopy(norm)
         return self._render_caption_locked(item)
 
+    def _render_video_caption_files(
+        self,
+        work_id: str,
+        src_mp4: Path,
+        norm: dict[str, Any],
+        *,
+        generate_gif: bool,
+        ffmpeg_path: str | None,
+    ) -> tuple[Path, Path | None, Path]:
+        from app.video_transcoder import (
+            burn_caption_onto_video,
+            extract_poster_png,
+            find_ffmpeg_executable,
+            probe_video_info,
+        )
+
+        ffmpeg_exe = find_ffmpeg_executable(str(ffmpeg_path or "").strip() or None)
+        if ffmpeg_exe is None:
+            raise ValueError("给视频或动图逐帧加字需要本地 FFmpeg 工具，请先在「设置」中一键安装 FFmpeg")
+
+        info = probe_video_info(src_mp4, ffmpeg_path=ffmpeg_exe)
+        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(work_id))[:32] or "work"
+        uid = uuid.uuid4().hex[:6]
+        tmp_overlay = self.tmp_dir / f"vcap_ov_{safe_id}_{uid}.png"
+        dst_mp4 = self.captioned_dir / f"cap_{safe_id}_{uid}.mp4"
+        dst_gif = (self.captioned_dir / f"cap_{safe_id}_{uid}.gif") if generate_gif else None
+        dst_poster = self.captioned_dir / f"cap_{safe_id}_{uid}.png"
+
+        try:
+            assets = render_caption_overlay_assets(
+                int(info["width"]),
+                int(info["height"]),
+                norm["style"],
+                norm["text"],
+                config=norm,
+                dst_overlay_png=tmp_overlay,
+            )
+            if not assets["active"]:
+                raise ValueError("配字内容为空，无法生成带字视频")
+            burn_caption_onto_video(
+                src_mp4,
+                tmp_overlay,
+                dst_mp4,
+                ffmpeg_path=ffmpeg_exe,
+                pad_top=int(assets["pad_top"]),
+                pad_bottom=int(assets["pad_bottom"]),
+                pad_left=int(assets["pad_left"]),
+                pad_right=int(assets["pad_right"]),
+                pad_color=str(assets["pad_color"]),
+                dst_gif=dst_gif,
+            )
+            extract_poster_png(dst_mp4, dst_poster, ffmpeg_path=ffmpeg_exe, timestamp_sec=0.0)
+            return dst_mp4, dst_gif, dst_poster
+        except Exception:
+            dst_mp4.unlink(missing_ok=True)
+            if dst_gif is not None:
+                dst_gif.unlink(missing_ok=True)
+            dst_poster.unlink(missing_ok=True)
+            raise
+        finally:
+            tmp_overlay.unlink(missing_ok=True)
+
     def apply_work_caption(
         self,
         work_id: str,
@@ -1349,30 +1524,60 @@ class StudioStorage:
             if not found:
                 return None
             _, _, snap_item = found
+            is_video = snap_item.get("mediaType") == "video" or bool(snap_item.get("video"))
             snap_image = str(snap_item.get("image") or "")
+            snap_video = str(snap_item.get("video") or "")
+            has_gif = bool(snap_item.get("gif"))
+            ffmpeg_path = str(self.get_internal_settings().get("ffmpeg_path") or "").strip() or None
             src_path: Path | None = None
             if active:
-                src_path = self.resolve_media_url(snap_image)
-                if not src_path:
-                    raise ValueError("作品原图文件不存在或已被移除，无法合成配字")
+                if is_video:
+                    src_path = self.resolve_media_url(snap_video)
+                    if not src_path:
+                        raise ValueError("作品原视频文件不存在或已被移除，无法合成配字")
+                else:
+                    src_path = self.resolve_media_url(snap_image)
+                    if not src_path:
+                        raise ValueError("作品原图文件不存在或已被移除，无法合成配字")
 
-        # Phase 2: render PNG outside _lock so HTTP reads & job polling never stall
+        # Phase 2: render outside _lock so HTTP reads & job polling never stall
         new_cap_path: Path | None = None
         new_cap_url = ""
+        new_cap_video_path: Path | None = None
+        new_cap_video_url = ""
+        new_cap_gif_path: Path | None = None
+        new_cap_gif_url = ""
         if active:
             assert src_path is not None
-            safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(work_id))[:32] or "work"
-            fname = f"cap_{safe_id}_{uuid.uuid4().hex[:6]}.png"
-            dst = self.captioned_dir / fname
-            try:
-                render_captioned_image(src_path, dst, norm["style"], norm["text"], config=norm)
-            except Exception:
-                dst.unlink(missing_ok=True)
-                raise
-            new_cap_path = dst
-            new_cap_url = f"data/captioned/{fname}"
+            if is_video:
+                new_cap_video_path, new_cap_gif_path, new_cap_path = self._render_video_caption_files(
+                    work_id,
+                    src_path,
+                    norm,
+                    generate_gif=has_gif,
+                    ffmpeg_path=ffmpeg_path,
+                )
+                new_cap_video_url = f"data/captioned/{new_cap_video_path.name}"
+                new_cap_gif_url = f"data/captioned/{new_cap_gif_path.name}" if new_cap_gif_path is not None else ""
+                new_cap_url = f"data/captioned/{new_cap_path.name}"
+            else:
+                safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(work_id))[:32] or "work"
+                fname = f"cap_{safe_id}_{uuid.uuid4().hex[:6]}.png"
+                dst = self.captioned_dir / fname
+                try:
+                    render_captioned_image(src_path, dst, norm["style"], norm["text"], config=norm)
+                except Exception:
+                    dst.unlink(missing_ok=True)
+                    raise
+                new_cap_path = dst
+                new_cap_url = f"data/captioned/{fname}"
 
-        # Phase 3: verify image URL unchanged and commit atomically under lock
+        def _cleanup_new() -> None:
+            for p in (new_cap_path, new_cap_video_path, new_cap_gif_path):
+                if p is not None:
+                    p.unlink(missing_ok=True)
+
+        # Phase 3: verify source URL unchanged and commit atomically under lock
         with self._lock:
             cand_sessions = copy.deepcopy(self._sessions)
             target_item: dict[str, Any] | None = None
@@ -1387,20 +1592,29 @@ class StudioStorage:
                 if target_item is not None:
                     break
             if target_item is None:
-                if new_cap_path is not None:
-                    new_cap_path.unlink(missing_ok=True)
+                _cleanup_new()
                 return None
-            if str(target_item.get("image") or "") != snap_image:
-                if new_cap_path is not None:
-                    new_cap_path.unlink(missing_ok=True)
+            if is_video and str(target_item.get("video") or "") != snap_video:
+                _cleanup_new()
+                raise ValueError("作品原视频刚刚已更新，请重新预览后再应用配字")
+            if not is_video and str(target_item.get("image") or "") != snap_image:
+                _cleanup_new()
                 raise ValueError("作品原图刚刚已更新，请重新预览后再应用配字")
 
-            old_cap = str(target_item.get("captionedImage") or "")
+            old_caps = [
+                str(target_item.get(k) or "")
+                for k in ("captionedImage", "captionedVideo", "captionedGif")
+                if target_item.get(k)
+            ]
             if not active:
                 target_item["captionStyle"] = "none"
                 target_item["captionText"] = ""
                 target_item["captionConfig"] = None
                 target_item["captionedImage"] = ""
+                if is_video or "captionedVideo" in target_item:
+                    target_item["captionedVideo"] = ""
+                if is_video or "captionedGif" in target_item:
+                    target_item["captionedGif"] = ""
             else:
                 target_item["captionStyle"] = norm["style"]
                 target_item["captionText"] = norm["text"] or (
@@ -1410,15 +1624,17 @@ class StudioStorage:
                 )
                 target_item["captionConfig"] = copy.deepcopy(norm)
                 target_item["captionedImage"] = new_cap_url
+                if is_video:
+                    target_item["captionedVideo"] = new_cap_video_url
+                    target_item["captionedGif"] = new_cap_gif_url
             try:
                 self._atomic_write_json(self._sessions_file, cand_sessions)
             except Exception:
-                if new_cap_path is not None:
-                    new_cap_path.unlink(missing_ok=True)
+                _cleanup_new()
                 raise
             self._sessions = cand_sessions
-            if old_cap:
-                self._safe_unlink_data_urls_locked([old_cap])
+            if old_caps:
+                self._safe_unlink_data_urls_locked(old_caps)
             return copy.deepcopy(target_item)
 
     def batch_apply_work_caption(
@@ -1436,11 +1652,12 @@ class StudioStorage:
             return []
         active = is_caption_active(norm)
 
-        # Phase 1: snapshot valid targets under lock (skip works whose source image is missing)
-        snapshots: list[tuple[str, str, Path | None]] = []
+        # Phase 1: snapshot valid targets under lock (skip works whose source file is missing)
+        snapshots: list[tuple[str, bool, str, Path | None, bool, str | None]] = []
         with self._lock:
             target_set = set(unique_ids)
             items_by_id: dict[str, dict[str, Any]] = {}
+            ffmpeg_path = str(self.get_internal_settings().get("ffmpeg_path") or "").strip() or None
             for sess in self._sessions:
                 for run in sess["runs"]:
                     for item in run["items"]:
@@ -1450,37 +1667,60 @@ class StudioStorage:
                 it = items_by_id.get(wid)
                 if it is None:
                     continue
-                img_url = str(it.get("image") or "")
+                is_video = it.get("mediaType") == "video" or bool(it.get("video"))
+                snap_key = str(it.get("video") or "") if is_video else str(it.get("image") or "")
+                has_gif = bool(it.get("gif"))
                 if not active:
-                    snapshots.append((wid, img_url, None))
+                    snapshots.append((wid, is_video, snap_key, None, has_gif, ffmpeg_path))
                 else:
-                    src = self.resolve_media_url(img_url)
+                    src = self.resolve_media_url(snap_key)
                     if src is None:
                         continue
-                    snapshots.append((wid, img_url, src))
+                    snapshots.append((wid, is_video, snap_key, src, has_gif, ffmpeg_path))
 
         if not snapshots:
             return []
 
         # Phase 2: render outside _lock so concurrent reads/polls stay responsive
         created_paths: list[Path] = []
-        rendered_map: dict[str, tuple[str, Path | None, str]] = {}
+        rendered_map: dict[str, tuple[bool, str, list[Path], dict[str, str]]] = {}
         try:
-            for wid, img_url, src in snapshots:
+            for wid, is_video, snap_key, src, has_gif, ff_path in snapshots:
                 if not active:
-                    rendered_map[wid] = (img_url, None, "")
+                    rendered_map[wid] = (is_video, snap_key, [], {"image": "", "video": "", "gif": ""})
                     continue
                 assert src is not None
-                safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(wid))[:32] or "work"
-                fname = f"cap_{safe_id}_{uuid.uuid4().hex[:6]}.png"
-                dst = self.captioned_dir / fname
-                try:
-                    render_captioned_image(src, dst, norm["style"], norm["text"], config=norm)
-                except Exception:
-                    dst.unlink(missing_ok=True)
-                    raise
-                created_paths.append(dst)
-                rendered_map[wid] = (img_url, dst, f"data/captioned/{fname}")
+                if is_video:
+                    dst_mp4, dst_gif, dst_poster = self._render_video_caption_files(
+                        wid,
+                        src,
+                        norm,
+                        generate_gif=has_gif,
+                        ffmpeg_path=ff_path,
+                    )
+                    item_paths = [dst_mp4, dst_poster, *([dst_gif] if dst_gif is not None else [])]
+                    created_paths.extend(item_paths)
+                    rendered_map[wid] = (
+                        True,
+                        snap_key,
+                        item_paths,
+                        {
+                            "image": f"data/captioned/{dst_poster.name}",
+                            "video": f"data/captioned/{dst_mp4.name}",
+                            "gif": f"data/captioned/{dst_gif.name}" if dst_gif is not None else "",
+                        },
+                    )
+                else:
+                    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(wid))[:32] or "work"
+                    fname = f"cap_{safe_id}_{uuid.uuid4().hex[:6]}.png"
+                    dst = self.captioned_dir / fname
+                    try:
+                        render_captioned_image(src, dst, norm["style"], norm["text"], config=norm)
+                    except Exception:
+                        dst.unlink(missing_ok=True)
+                        raise
+                    created_paths.append(dst)
+                    rendered_map[wid] = (False, snap_key, [dst], {"image": f"data/captioned/{fname}", "video": "", "gif": ""})
         except Exception:
             for cp in created_paths:
                 try:
@@ -1491,7 +1731,6 @@ class StudioStorage:
 
         # Phase 3: commit atomically under lock for items still present & unchanged
         unused_paths: list[Path] = []
-        committed_paths: list[Path] = []
         old_caps: list[str] = []
         updated_items: list[dict[str, Any]] = []
         with self._lock:
@@ -1509,27 +1748,33 @@ class StudioStorage:
                 if norm["style"] == "meme_duet"
                 else (norm["extraLayers"][0]["text"] if norm["extraLayers"] else "")
             )
-            for wid, (snap_img, dst_path, cap_url) in rendered_map.items():
+            for wid, (is_video, snap_key, item_paths, urls) in rendered_map.items():
                 target_item = items_by_id.get(wid)
-                if target_item is None or str(target_item.get("image") or "") != snap_img:
-                    if dst_path is not None:
-                        unused_paths.append(dst_path)
+                cur_key = str(target_item.get("video") or "") if (target_item and is_video) else (str(target_item.get("image") or "") if target_item else "")
+                if target_item is None or cur_key != snap_key:
+                    unused_paths.extend(item_paths)
                     continue
-                old_cap = str(target_item.get("captionedImage") or "")
-                if old_cap:
-                    old_caps.append(old_cap)
+                for ck in ("captionedImage", "captionedVideo", "captionedGif"):
+                    old_val = str(target_item.get(ck) or "")
+                    if old_val:
+                        old_caps.append(old_val)
                 if not active:
                     target_item["captionStyle"] = "none"
                     target_item["captionText"] = ""
                     target_item["captionConfig"] = None
                     target_item["captionedImage"] = ""
+                    if is_video or "captionedVideo" in target_item:
+                        target_item["captionedVideo"] = ""
+                    if is_video or "captionedGif" in target_item:
+                        target_item["captionedGif"] = ""
                 else:
                     target_item["captionStyle"] = norm["style"]
                     target_item["captionText"] = caption_display_text
                     target_item["captionConfig"] = copy.deepcopy(norm)
-                    target_item["captionedImage"] = cap_url
-                if dst_path is not None:
-                    committed_paths.append(dst_path)
+                    target_item["captionedImage"] = urls["image"]
+                    if is_video:
+                        target_item["captionedVideo"] = urls["video"]
+                        target_item["captionedGif"] = urls["gif"]
                 updated_items.append(copy.deepcopy(target_item))
 
             if updated_items:
@@ -1565,7 +1810,8 @@ class StudioStorage:
             if not found:
                 return None
             _, _, item = found
-            src = self.resolve_media_url(str(item.get("image") or ""))
+            src_url = str(item.get("poster") or item.get("image") or "")
+            src = self.resolve_media_url(src_url)
             if not src:
                 return None
         return render_caption_preview(src, norm["style"], norm["text"], config=norm, max_side=960)
@@ -1587,7 +1833,7 @@ class StudioStorage:
                     for it in run["items"]:
                         if it["id"] in id_set:
                             removed += 1
-                            for k in ("image", "captionedImage"):
+                            for k in ITEM_MEDIA_URL_KEYS:
                                 if it.get(k):
                                     stale_urls.append(str(it[k]))
                         else:
@@ -1634,7 +1880,7 @@ class StudioStorage:
                 return "last_run"
             old_run = sess["runs"].pop(idx)
             for it in old_run.get("items") or []:
-                for k in ("image", "captionedImage"):
+                for k in ITEM_MEDIA_URL_KEYS:
                     if it.get(k):
                         stale_urls.append(str(it[k]))
             active = int(sess.get("activeRunIndex", 0))
@@ -1645,6 +1891,31 @@ class StudioStorage:
             self._sessions = cand_sessions
             self._safe_unlink_data_urls_locked(stale_urls)
             return "deleted"
+
+    def update_work_media_fields(self, work_id: str, updates: dict[str, Any]) -> dict[str, Any] | None:
+        """Atomically update media URL fields (gif/poster/video/captionedVideo/captionedGif/image) on a work."""
+        allowed_keys = {"gif", "poster", "video", "captionedVideo", "captionedGif", "image"}
+        clean_updates = {k: str(v or "") for k, v in (updates or {}).items() if k in allowed_keys}
+        if not clean_updates:
+            found = self.find_work(work_id)
+            return found[2] if found else None
+        stale_urls: list[str] = []
+        with self._lock:
+            cand_sessions = copy.deepcopy(self._sessions)
+            for sess in cand_sessions:
+                for run in sess["runs"]:
+                    for item in run["items"]:
+                        if item["id"] == work_id:
+                            for k, new_val in clean_updates.items():
+                                old_val = str(item.get(k) or "")
+                                if old_val and old_val != new_val:
+                                    stale_urls.append(old_val)
+                                item[k] = new_val
+                            self._atomic_write_json(self._sessions_file, cand_sessions)
+                            self._sessions = cand_sessions
+                            self._safe_unlink_data_urls_locked(stale_urls)
+                            return copy.deepcopy(item)
+            return None
 
     def build_works_zip(self, work_ids: list[str]) -> bytes:
         safe_re = re.compile(r"[^\w\u4e00-\u9fff-]+")
@@ -1661,20 +1932,41 @@ class StudioStorage:
                 if not found:
                     continue
                 _, _, item = found
-                path = None
-                if item.get("captionedImage"):
-                    path = self.resolve_media_url(str(item["captionedImage"]))
-                if path is None and item.get("image"):
-                    path = self.resolve_media_url(str(item["image"]))
-                if path is None:
-                    continue
-                idx += 1
                 ch = self.presets.get_variant(item.get("charId", "naiwa"), self._custom_chars)
                 slug = safe_re.sub("_", f"{ch['name']}_{item.get('label', '')}").strip("_") or "naiwa"
-                tail = safe_re.sub("", wid[-6:]) or str(idx)
-                ext = path.suffix.lower() or ".png"
-                arcname = f"{idx:02d}_{slug}_{tail}{ext}"
-                entries.append((path, arcname))
+                tail = safe_re.sub("", wid[-6:]) or str(idx + 1)
+                is_video = item.get("mediaType") == "video" or bool(item.get("video"))
+                if is_video:
+                    mp4_path = None
+                    if item.get("captionedVideo"):
+                        mp4_path = self.resolve_media_url(str(item["captionedVideo"]))
+                    if mp4_path is None and item.get("video"):
+                        mp4_path = self.resolve_media_url(str(item["video"]))
+                    gif_path = None
+                    if item.get("captionedGif"):
+                        gif_path = self.resolve_media_url(str(item["captionedGif"]))
+                    if gif_path is None and item.get("gif"):
+                        gif_path = self.resolve_media_url(str(item["gif"]))
+                    if mp4_path is None and gif_path is None:
+                        continue
+                    idx += 1
+                    if mp4_path is not None:
+                        ext = mp4_path.suffix.lower() or ".mp4"
+                        entries.append((mp4_path, f"{idx:02d}_{slug}_{tail}{ext}"))
+                    if gif_path is not None:
+                        entries.append((gif_path, f"{idx:02d}_{slug}_{tail}.gif"))
+                else:
+                    path = None
+                    if item.get("captionedImage"):
+                        path = self.resolve_media_url(str(item["captionedImage"]))
+                    if path is None and item.get("image"):
+                        path = self.resolve_media_url(str(item["image"]))
+                    if path is None:
+                        continue
+                    idx += 1
+                    ext = path.suffix.lower() or ".png"
+                    arcname = f"{idx:02d}_{slug}_{tail}{ext}"
+                    entries.append((path, arcname))
 
         if not entries:
             raise ValueError("未找到可导出的有效作品")

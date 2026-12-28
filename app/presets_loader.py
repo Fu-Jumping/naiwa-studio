@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -62,6 +62,7 @@ class PresetBundle:
     caption_styles: list[dict[str, Any]]
     channels: list[dict[str, Any]]
     defaults: dict[str, Any]
+    video_models: dict[str, Any] = field(default_factory=dict)
 
     def get_variant(
         self,
@@ -136,6 +137,32 @@ class PresetBundle:
             raise ValueError(f"未知的装扮与道具预设：{outfit_id}")
         return copy.deepcopy(self.outfits[0])
 
+    def get_video_provider(self, provider_id: str, strict: bool = False) -> dict[str, Any]:
+        providers = self.video_models.get("providers") or []
+        for item in providers:
+            if item.get("id") == provider_id:
+                return copy.deepcopy(item)
+        if strict:
+            raise ValueError(f"未知的视频接口平台：{provider_id}")
+        default_pid = (self.video_models.get("defaults") or {}).get("provider")
+        for item in providers:
+            if item.get("id") == default_pid:
+                return copy.deepcopy(item)
+        return copy.deepcopy(providers[0]) if providers else {}
+
+    def get_video_motion_preset(self, motion_id: str, strict: bool = False) -> dict[str, Any]:
+        motions = self.video_models.get("motion_presets") or []
+        for item in motions:
+            if item.get("id") == motion_id:
+                return copy.deepcopy(item)
+        if strict:
+            raise ValueError(f"未知的视频动作预设：{motion_id}")
+        default_mid = (self.video_models.get("defaults") or {}).get("motion_preset_id")
+        for item in motions:
+            if item.get("id") == default_mid:
+                return copy.deepcopy(item)
+        return copy.deepcopy(motions[0]) if motions else {}
+
     def get_scenes_for_style(self, style_id: str | None) -> list[dict[str, Any]]:
         """Return `free` plus scenes belonging exclusively to `style_id`."""
         return copy.deepcopy([
@@ -168,6 +195,7 @@ class PresetBundle:
             "caption_styles": self.caption_styles,
             "channels": self.channels,
             "defaults": self.defaults,
+            "video_models": self.video_models,
         })
 
 
@@ -180,6 +208,10 @@ def load_presets(repo_root: Path) -> PresetBundle:
     actions_raw = _require_dict(json.loads((presets_dir / "actions.json").read_text(encoding="utf-8")), "actions.json")
     outfits_raw = _require_dict(json.loads((presets_dir / "outfits.json").read_text(encoding="utf-8")), "outfits.json")
     params_raw = _require_dict(json.loads((presets_dir / "params.json").read_text(encoding="utf-8")), "params.json")
+    video_models_raw = _require_dict(
+        json.loads((presets_dir / "video_models.json").read_text(encoding="utf-8")),
+        "video_models.json",
+    )
 
     for fname, raw in (
         ("variants.json", variants_raw),
@@ -188,6 +220,7 @@ def load_presets(repo_root: Path) -> PresetBundle:
         ("actions.json", actions_raw),
         ("outfits.json", outfits_raw),
         ("params.json", params_raw),
+        ("video_models.json", video_models_raw),
     ):
         if raw.get("schema_version") != "2.0":
             raise ValueError(f"预设文件 {fname} 的 schema_version 必须为 2.0")
@@ -228,6 +261,30 @@ def load_presets(repo_root: Path) -> PresetBundle:
     _check_unique_ids(qualities, "params.json.quality_presets")
     _check_unique_ids(caption_styles, "params.json.caption_styles")
     channel_ids = _check_unique_ids(channels, "params.json.channels")
+
+    video_providers = _require_list(video_models_raw.get("providers"), "video_models.json.providers")
+    video_provider_ids = _check_unique_ids(video_providers, "video_models.json.providers")
+    video_provider_models: dict[str, set[str]] = {}
+    for vp in video_providers:
+        pid = str(vp["id"])
+        vp_models = _require_list(vp.get("models"), f"video_models.json.providers[{pid}].models")
+        vp_model_ids = _check_unique_ids(vp_models, f"video_models.json.providers[{pid}].models")
+        video_provider_models[pid] = vp_model_ids
+        def_model = str(vp.get("default_model") or "").strip()
+        if not def_model or def_model not in vp_model_ids:
+            raise ValueError(f"视频平台 {pid} 的 default_model 无效：{def_model}")
+    video_motions = _require_list(video_models_raw.get("motion_presets"), "video_models.json.motion_presets")
+    video_motion_ids = _check_unique_ids(video_motions, "video_models.json.motion_presets")
+    video_defaults = _require_dict(video_models_raw.get("defaults"), "video_models.json.defaults")
+    def_vprovider = str(video_defaults.get("provider") or "").strip()
+    def_vmodel = str(video_defaults.get("model") or "").strip()
+    def_vmotion = str(video_defaults.get("motion_preset_id") or "").strip()
+    if def_vprovider not in video_provider_ids:
+        raise ValueError(f"video_models.json 默认平台无效：{def_vprovider}")
+    if def_vmodel not in video_provider_models.get(def_vprovider, set()):
+        raise ValueError(f"video_models.json 默认模型无效：{def_vmodel}")
+    if def_vmotion not in video_motion_ids:
+        raise ValueError(f"video_models.json 默认动作预设无效：{def_vmotion}")
 
     # Startup invariant verification (L21 cross-reference validation)
     valid_style_cats = style_cat_ids - {"all"}
@@ -307,6 +364,7 @@ def load_presets(repo_root: Path) -> PresetBundle:
         caption_styles=caption_styles,
         channels=channels,
         defaults=defaults,
+        video_models=copy.deepcopy(video_models_raw),
     )
 
     for req_key in ("char_id", "style_id", "ratio", "quality"):
