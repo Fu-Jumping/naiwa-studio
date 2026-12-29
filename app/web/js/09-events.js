@@ -601,8 +601,19 @@
           await cancelActiveJob();
         } finally {
           btn.dataset.cancelling = "";
-          btn.disabled = false;
-          btn.textContent = prevText;
+          const activeId = state.activeJob?.id || "";
+          const stillCancelling = Boolean(
+            (activeId && typeof cancellingJobIds !== "undefined" && cancellingJobIds.has(activeId))
+            || state.activeJob?.status === "cancelling"
+          );
+          if (stillCancelling) {
+            btn.disabled = true;
+            btn.textContent = "取消中…";
+          } else {
+            btn.disabled = false;
+            btn.textContent = prevText;
+          }
+          if (typeof syncStudioUI === "function") syncStudioUI();
         }
       });
     };
@@ -770,32 +781,41 @@
         showToast("当前只剩 1 个版本，无法删除");
         return;
       }
-      // If deleting the currently running run, cancel active job & seamlessly hand off to queued job if any!
+      // Cancel active job on server; only tear down local tracking after DELETE succeeds so errors remain recoverable.
       let deletedActiveJob = false;
-      if (state.activeJob && state.activeJob.runId === run.id) {
+      const deletingRunId = run.id;
+      const hadActiveImgJob = Boolean(state.activeJob && state.activeJob.runId === deletingRunId);
+      const runVidJobs = [...(state.activeVideoJobs?.values() || [])].filter((vj) => vj.runId === deletingRunId);
+      const legacyVidJob = (!runVidJobs.length && state.activeVideoJob && state.activeVideoJob.runId === deletingRunId)
+        ? state.activeVideoJob
+        : null;
+      if (hadActiveImgJob) {
         deletedActiveJob = true;
         await cancelActiveJob();
-        stopPolling();
-        state.activeJob = null;
-        state.jobStartedAt = 0;
       }
-      const runVidJobs = [...(state.activeVideoJobs?.values() || [])].filter((vj) => vj.runId === run.id);
-      if (runVidJobs.length > 0) {
-        for (const vj of runVidJobs) {
-          await cancelActiveVideoJob(vj);
-          _dropTrackedVideoJob(vj.id);
-        }
-        if (state.activeVideoJobs.size === 0) stopVideoPolling();
-      } else if (state.activeVideoJob && state.activeVideoJob.runId === run.id) {
-        await cancelActiveVideoJob(state.activeVideoJob);
-        stopVideoPolling();
-        state.activeVideoJob = null;
-        state.videoJobStartedAt = 0;
+      for (const vj of runVidJobs) {
+        await cancelActiveVideoJob(vj);
+      }
+      if (legacyVidJob) {
+        await cancelActiveVideoJob(legacyVidJob);
       }
       try {
-        const res = await apiJson(`/api/sessions/${encodeURIComponent(sess.id)}/runs/${encodeURIComponent(run.id)}`, { method: "DELETE" });
+        const res = await apiJson(`/api/sessions/${encodeURIComponent(sess.id)}/runs/${encodeURIComponent(deletingRunId)}`, { method: "DELETE" });
+        if (hadActiveImgJob && state.activeJob?.runId === deletingRunId) {
+          stopPolling();
+          state.activeJob = null;
+          state.jobStartedAt = 0;
+        }
+        for (const vj of runVidJobs) {
+          _dropTrackedVideoJob(vj.id);
+        }
+        if (legacyVidJob && state.activeVideoJob?.runId === deletingRunId) {
+          state.activeVideoJob = null;
+          state.videoJobStartedAt = 0;
+        }
+        if (state.activeVideoJobs && state.activeVideoJobs.size === 0) stopVideoPolling();
         state.queuedJobIds = state.queuedJobIds.filter((jid) => {
-          if (queuedJobRunIds.get(jid) === run.id) {
+          if (queuedJobRunIds.get(jid) === deletingRunId) {
             queuedJobRunIds.delete(jid);
             return false;
           }
@@ -810,16 +830,21 @@
           syncStudioUI();
         }
         renderHistory();
+        if (typeof broadcastSyncEvent === "function") {
+          broadcastSyncEvent("sessions_changed", { sessionId: sess.id });
+        }
         showToast("已删除该版本");
       } catch (err) {
         showToast(err.message);
       } finally {
         if (deletedActiveJob) {
-          if (state.queuedJobIds.length > 0) {
+          if (state.queuedJobIds.length > 0 && !state.activeJob) {
             const nextJobId = state.queuedJobIds.shift();
             queuedJobRunIds.delete(nextJobId);
             state.jobStartedAt = Date.now();
             startPollingJob(nextJobId, { fromQueue: true });
+          } else if (typeof releaseWakeLockIfIdle === "function") {
+            releaseWakeLockIfIdle();
           } else {
             releaseWakeLock();
           }
@@ -1428,7 +1453,11 @@
         const prevSessTitle = getActiveSession()?.title;
         const res = await apiJson("/api/works/batch-delete", { method: "POST", body: JSON.stringify({ workIds: ids }) });
         ids.forEach((id) => state.deletedWorkIds.add(id));
-        mergeSessionsFromServer(res.sessions);
+        if (typeof pruneDeletedRunAndWorkState === "function") {
+          pruneDeletedRunAndWorkState(ids, res.sessions);
+        } else {
+          mergeSessionsFromServer(res.sessions);
+        }
         state.worksSelectedIds.clear();
         if (!sessions.some((s) => s.id === state.activeSessionId)) {
           state.activeSessionId = sessions[0]?.id || null;
@@ -1440,6 +1469,9 @@
         renderHistory();
         syncStudioUI();
         renderWorksView();
+        if (typeof broadcastSyncEvent === "function") {
+          broadcastSyncEvent("works_deleted", { workIds: ids });
+        }
         showToast(`已删除 ${res.deleted} 张作品`);
       } catch (err) {
         showToast(err.message);
@@ -1787,7 +1819,10 @@
         }
         syncChannelUI();
         lastTestedCloudSig = "";
+        state.lastCloudTestSig = "";
+        state.lastCloudKeyResults = [];
         if (typeof invalidateCloudTestResult === "function") invalidateCloudTestResult("image");
+        if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
         const resBox = $("#cloud-test-result");
         if (resBox) { resBox.hidden = true; resBox.textContent = ""; }
         snapshotSettingsFallback("image");
@@ -2205,12 +2240,15 @@
           if (lastTestedCloudSig && lastTestedCloudSig === preSaveSig) {
             cResBox.textContent = (cResBox.textContent || "").replace(/（测试通过，尚未保存[^）]*）/g, "");
             lastTestedCloudSig = getLocalConfigSig("image");
+            state.lastCloudTestSig = lastTestedCloudSig;
           } else {
             cResBox.className = "cloud-test-result warn";
             cResBox.textContent = "配置已修改，请重新测试连通";
             lastTestedCloudSig = "";
+            state.lastCloudTestSig = "";
           }
         }
+        if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
         snapshotSettingsFallback("image");
         if (hadKey && nextBase !== prevBase && !rawKey && !serverSettings.cloud_api_key_set) {
           showToast("接口地址已变更，为防密钥外泄已自动清空旧 API Key，请重新填写新密钥");
@@ -2341,6 +2379,14 @@
           return;
         }
         lastTestedCloudSig = res.ok ? testedSig : "";
+        state.lastCloudTestSig = lastTestedCloudSig;
+        if (Array.isArray(res.key_results)) {
+          state.lastCloudKeyResults = res.key_results;
+          const kmPanel = $("#cloud-key-manager-panel");
+          if (kmPanel && !kmPanel.hidden && typeof renderKeyManagerPanel === "function") {
+            renderKeyManagerPanel("image");
+          }
+        }
         const hasUnsaved = Boolean(
           keyVal
           || baseVal !== (serverSettings.cloud_api_base || "")
@@ -2667,6 +2713,52 @@
           syncVideoRegionFromUrl();
           filled.push("接口地址");
         }
+        // UI-05: Auto-infer & switch video provider and dialect from imported config/URL
+        const provSel = $("#video-provider-select");
+        if (provSel) {
+          let inferredProv = String(parsed.video_provider || parsed.provider || "").trim().toLowerCase();
+          let inferredDialect = String(parsed.video_dialect || parsed.dialect || "").trim().toLowerCase();
+          if (!inferredProv && parsed.api_base) {
+            const lowB = String(parsed.api_base).toLowerCase();
+            if (lowB.includes("dashscope") || lowB.includes("maas.aliyuncs.com") || lowB.includes("qianwenaiapi.com")) {
+              inferredProv = "dashscope_wan";
+            } else if (lowB.includes("minimaxi.com") || lowB.includes("minimax.io") || lowB.includes("minimax.chat")) {
+              inferredProv = "minimax_video";
+            } else if (lowB.includes("ark.cn-") || lowB.includes("ark.ap-") || lowB.includes("volces.com") || lowB.includes("bytepluses.com")) {
+              inferredProv = "volc_seedance";
+            } else if (
+              lowB.includes("openai.com")
+              || lowB.includes("generativelanguage.googleapis.com")
+              || lowB.includes("klingai.com")
+              || lowB.includes("/v1/videos")
+              || lowB.includes("/video/generations")
+            ) {
+              inferredProv = "openai_video";
+            }
+          }
+          if (inferredProv && Array.from(provSel.options || []).some((o) => o.value === inferredProv)) {
+            if (provSel.value !== inferredProv) {
+              provSel.value = inferredProv;
+              syncVideoSettingsProviderControls({ keepBase: true, keepModel: true });
+              filled.push("视频平台");
+            }
+          }
+          if (!inferredDialect && parsed.api_base) {
+            const lowB = String(parsed.api_base).toLowerCase();
+            if (lowB.includes("generativelanguage.googleapis.com") || lowB.includes("predictlongrunning")) {
+              inferredDialect = "gemini_veo";
+            } else if (lowB.includes("klingai.com") || lowB.includes("image2video") || lowB.includes("text2video")) {
+              inferredDialect = "kling_video";
+            } else if (lowB.includes("/video/generations")) {
+              inferredDialect = "newapi_video";
+            }
+          }
+          const dSel = $("#video-dialect-select");
+          if (dSel && inferredDialect && Array.from(dSel.options || []).some((o) => o.value === inferredDialect)) {
+            dSel.value = inferredDialect;
+            filled.push("兼容方言");
+          }
+        }
         if (vidSwitchedDomain) {
           if (!parsed.api_key && $("#video-key-input")) {
             $("#video-key-input").value = "";
@@ -2758,7 +2850,10 @@
           vBadge.classList.toggle("ok", Boolean(environment?.video_configured));
         }
         lastTestedVideoSig = "";
+        state.lastVideoTestSig = "";
+        state.lastVideoKeyResults = [];
         if (typeof invalidateCloudTestResult === "function") invalidateCloudTestResult("video");
+        if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
         const resBox = $("#video-test-result");
         if (resBox) { resBox.hidden = true; resBox.textContent = ""; }
         snapshotSettingsFallback("video");
@@ -2841,12 +2936,15 @@
           if (lastTestedVideoSig && lastTestedVideoSig === preSaveSig) {
             vResBox.textContent = (vResBox.textContent || "").replace(/（测试通过，尚未保存[^）]*）/g, "");
             lastTestedVideoSig = getLocalConfigSig("video");
+            state.lastVideoTestSig = lastTestedVideoSig;
           } else {
             vResBox.className = "cloud-test-result warn";
             vResBox.textContent = "配置已修改，请重新测试连通";
             lastTestedVideoSig = "";
+            state.lastVideoTestSig = "";
           }
         }
+        if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
         snapshotSettingsFallback("video");
         if (hadKey && nextBase !== prevBase && !rawKey && !serverSettings.video_api_key_set) {
           showToast("视频接口地址已变更，为防密钥外泄已自动清空旧密钥，请重新填写");
@@ -2936,6 +3034,14 @@
           return;
         }
         lastTestedVideoSig = res.ok ? testedSig : "";
+        state.lastVideoTestSig = lastTestedVideoSig;
+        if (Array.isArray(res.key_results)) {
+          state.lastVideoKeyResults = res.key_results;
+          const vkmPanel = $("#video-key-manager-panel");
+          if (vkmPanel && !vkmPanel.hidden && typeof renderKeyManagerPanel === "function") {
+            renderKeyManagerPanel("video");
+          }
+        }
         const hasUnsaved = Boolean(
           keyVal
           || provider !== (serverSettings.video_provider || "dashscope_wan")

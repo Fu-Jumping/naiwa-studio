@@ -518,6 +518,9 @@
           } else {
             showToast(msg);
           }
+          if (typeof broadcastSyncEvent === "function") {
+            broadcastSyncEvent("sessions_changed", { sessionId: job.sessionId || "" });
+          }
         } else if (job.status === "cancelled") {
           showToast(job.stageText || "已取消生成任务");
         } else if (job.status === "failed") {
@@ -1091,6 +1094,21 @@
     state.vgenMode = requestedMode || (resolvedId ? "i2v" : "t2v");
     state.vgenProvider = serverSettings.video_provider || videoModelsCatalog.defaults?.provider || "dashscope_wan";
     state.vgenModel = serverSettings.video_model || getVideoProviderMeta(state.vgenProvider)?.default_model || "";
+    // E2E-09: When opening blank-page T2V explicitly, pick a T2V-capable model on this provider
+    // instead of silently flipping back to i2v when the saved default model is i2v-only.
+    let autoSwitchedT2vModel = "";
+    if (requestedMode === "t2v") {
+      const provMeta = getVideoProviderMeta(state.vgenProvider);
+      const curSpec = getVideoModelMeta(state.vgenProvider, state.vgenModel);
+      const curModes = Array.isArray(curSpec?.modes) ? curSpec.modes : [];
+      if (curSpec && curModes.length > 0 && !curModes.includes("t2v")) {
+        const altModel = (provMeta?.models || []).find((m) => Array.isArray(m.modes) && m.modes.includes("t2v"));
+        if (altModel && altModel.id) {
+          state.vgenModel = altModel.id;
+          autoSwitchedT2vModel = altModel.id;
+        }
+      }
+    }
     const reset = computeVideoParamReset(
       { durationSec: Number(videoModelsCatalog.defaults?.duration_sec || 5), generateAudio: false },
       state.vgenProvider,
@@ -1098,6 +1116,9 @@
       state.vgenMode
     );
     state.vgenMode = reset.mode;
+    if (autoSwitchedT2vModel) {
+      showToast(`当前默认模型不支持纯文生视频，已自动切换为 ${autoSwitchedT2vModel}`);
+    }
     state.vgenDurationSec = reset.durationSec;
     state.vgenMotionPresetId = videoModelsCatalog.defaults?.motion_preset_id || "gentle_blink";
     state.vgenAutoGifTouched = false;

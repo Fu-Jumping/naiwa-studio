@@ -107,11 +107,43 @@
     return out;
   }
 
+  function _canonicalHeadersJson(objOrRaw) {
+    if (objOrRaw === null || objOrRaw === undefined) return "{}";
+    let obj = objOrRaw;
+    if (typeof objOrRaw === "string") {
+      const txt = objOrRaw.trim();
+      if (!txt) return "{}";
+      if (!txt.startsWith("{")) return `__INVALID__:${txt}`;
+      try {
+        obj = JSON.parse(txt);
+      } catch (_) {
+        return `__INVALID__:${txt}`;
+      }
+    }
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
+      return typeof objOrRaw === "string" ? `__INVALID__:${objOrRaw.trim()}` : "{}";
+    }
+    const sorted = {};
+    Object.keys(obj)
+      .filter((k) => String(k).trim())
+      .sort()
+      .forEach((k) => {
+        sorted[String(k).trim()] = String(obj[k] ?? "");
+      });
+    return JSON.stringify(sorted);
+  }
+
   function _formatCustomHeadersForInput(headersObj) {
     if (!headersObj || typeof headersObj !== "object" || Array.isArray(headersObj)) return "";
-    const entries = Object.entries(headersObj).filter(([k]) => String(k).trim());
-    if (!entries.length) return "";
-    return entries.map(([k, v]) => `${k}: ${v}`).join("\n");
+    const sorted = {};
+    Object.keys(headersObj)
+      .filter((k) => String(k).trim())
+      .sort()
+      .forEach((k) => {
+        sorted[String(k).trim()] = String(headersObj[k] ?? "");
+      });
+    if (!Object.keys(sorted).length) return "";
+    return JSON.stringify(sorted, null, 2);
   }
 
   function _resolvePreviewCloudProto(rawUrl, modelVal, protoSelVal) {
@@ -474,8 +506,8 @@
       if ($("#allow-private-relay-switch") && Boolean($("#allow-private-relay-switch").checked) !== Boolean(serverSettings.allow_private_cloud_relay)) return true;
       if ($("#cloud-key-input") && ($("#cloud-key-input").value || "").trim() !== "") return true;
       if ($("#cloud-custom-headers-input")) {
-        const curH = JSON.stringify(_parseCustomHeadersText($("#cloud-custom-headers-input").value));
-        const savedH = JSON.stringify(serverSettings.cloud_custom_headers || {});
+        const curH = _canonicalHeadersJson($("#cloud-custom-headers-input").value);
+        const savedH = _canonicalHeadersJson(serverSettings.cloud_custom_headers || {});
         if (curH !== savedH) return true;
       }
     }
@@ -492,8 +524,8 @@
       if ($("#video-key-input") && ($("#video-key-input").value || "").trim() !== "") return true;
       if ($("#ffmpeg-path-input") && ($("#ffmpeg-path-input").value || "").trim() !== (serverSettings.saved_ffmpeg_path || "")) return true;
       if ($("#video-custom-headers-input")) {
-        const curH = JSON.stringify(_parseCustomHeadersText($("#video-custom-headers-input").value));
-        const savedH = JSON.stringify(serverSettings.video_custom_headers || {});
+        const curH = _canonicalHeadersJson($("#video-custom-headers-input").value);
+        const savedH = _canonicalHeadersJson(serverSettings.video_custom_headers || {});
         if (curH !== savedH) return true;
       }
     }
@@ -605,18 +637,36 @@
 
     const metaMap = _keyManagerMeta[mode];
     const probeResults = isVideo ? (state.lastVideoKeyResults || []) : (state.lastCloudKeyResults || []);
-    const keys = _splitRawKeyInput(keyInput.value);
+    const activeKeys = _splitRawKeyInput(keyInput.value);
+    const activeSet = new Set(activeKeys);
 
-    // Ensure metadata entries exist for each active token (never saved to localStorage)
+    // Register active tokens into metaMap preserving original order so unchecking a row never shifts sibling rows.
+    activeKeys.forEach((k) => {
+      const id = _hashKeyMarker(k);
+      if (!metaMap.has(id)) metaMap.set(id, { enabled: true, note: "", raw: k });
+      else metaMap.get(id).raw = k;
+    });
+    const allDisplayKeys = [];
+    metaMap.forEach((meta) => {
+      if (meta && meta.raw && (activeSet.has(meta.raw) || meta.enabled === false)) {
+        allDisplayKeys.push(meta.raw);
+      }
+    });
+    // Include any duplicate active tokens at the end so duplicate detection still surfaces them
+    const seenOnce = new Set();
+    activeKeys.forEach((k) => {
+      if (seenOnce.has(k)) allDisplayKeys.push(k);
+      else seenOnce.add(k);
+    });
+
     const seen = new Set();
-    const rows = keys.map((k, idx) => {
+    const rows = allDisplayKeys.map((k, idx) => {
       const id = _hashKeyMarker(k);
       const isDup = seen.has(k);
       seen.add(k);
-      if (!metaMap.has(id)) metaMap.set(id, { enabled: true, note: "" });
-      const meta = metaMap.get(id);
+      const meta = metaMap.get(id) || { enabled: true, note: "", raw: k };
       const probe = probeResults[idx] || null;
-      return { raw: k, id, idx, isDup, enabled: meta.enabled !== false, note: meta.note || "", probe };
+      return { raw: k, id, idx, isDup, enabled: activeSet.has(k) && meta.enabled !== false, note: meta.note || "", probe };
     });
 
     panel.textContent = "";
@@ -629,7 +679,11 @@
     closeBtn.type = "button";
     closeBtn.className = "mini-action-btn";
     closeBtn.textContent = "收起";
-    closeBtn.addEventListener("click", () => { panel.hidden = true; });
+    closeBtn.addEventListener("click", () => {
+      panel.hidden = true;
+      const trigBtn = $(isVideo ? "#video-key-manager-btn" : "#cloud-key-manager-btn");
+      if (trigBtn) trigBtn.setAttribute("aria-expanded", "false");
+    });
     head.append(title, closeBtn);
     panel.appendChild(head);
 
@@ -666,8 +720,19 @@
       enCb.checked = r.enabled;
       enCb.title = "启用或暂存（取消勾选会移出待保存池）";
       enCb.addEventListener("change", () => {
-        metaMap.set(r.id, { ...metaMap.get(r.id), enabled: enCb.checked });
-        if (!enCb.checked) showToast(`已标记停用 ${_maskKeyPreview(r.raw)}（保存前可随时恢复）`);
+        const nextEnabled = enCb.checked;
+        metaMap.set(r.id, { ...metaMap.get(r.id), enabled: nextEnabled, raw: r.raw });
+        const curList = _splitRawKeyInput(keyInput.value);
+        let nextList;
+        if (nextEnabled) {
+          nextList = curList.includes(r.raw) ? curList : [...curList, r.raw];
+        } else {
+          nextList = curList.filter((k) => k !== r.raw);
+        }
+        keyInput.value = nextList.join(", ");
+        invalidateCloudTestResult(mode);
+        if (!nextEnabled) showToast(`已停用 ${_maskKeyPreview(r.raw)}（保存时不会下发，可随时勾选恢复）`);
+        renderKeyManagerPanel(mode);
       });
 
       const codeSpan = document.createElement("span");

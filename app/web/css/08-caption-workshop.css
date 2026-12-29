@@ -1389,31 +1389,31 @@ input.cap-hue-range::-moz-range-thumb {
   gap: 6px;
 }
 
-/* CS-EDGE-08: Dock Toast at bottom-right so it never covers #studio-error-card at top-center */
+/* CS-EDGE-08: Dock Toast at bottom-right away from top #studio-error-card and prompt bar */
 .toast-region {
   position: fixed;
-  inset: auto 20px 68px auto;
+  inset: auto 16px 16px auto;
   z-index: 90;
   display: flex;
   flex-direction: column-reverse;
   align-items: flex-end;
   gap: 8px;
   pointer-events: none;
-  max-inline-size: min(420px, calc(100dvw - 32px));
+  max-inline-size: min(400px, calc(100dvw - 32px));
 }
 
 body:has(#update-banner:not([hidden])) .toast-region {
-  inset-block-end: 84px;
+  inset-block-end: 64px;
 }
 
 .toast-card {
-  inset: auto 20px 68px auto;
+  inset: auto 16px 16px auto;
   translate: 0 0;
   pointer-events: auto;
 }
 
 body:has(#update-banner:not([hidden])) .toast-card {
-  inset-block-end: 84px;
+  inset-block-end: 64px;
 }
 
 .toast-region > .toast-card.is-stacked {
