@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import logging
 import os
 import subprocess
@@ -21,8 +22,178 @@ from start import load_dotenv, resolve_port
 
 PREFERRED_DESKTOP_PORT = 18765
 INFLIGHT_PERSIST_GRACE_SEC = 3.0
+_WINDOW_TITLE = "Naiwa Studio · 奶蛙创作工作台"
 _CONFIRM_QUIT_DIALOG_TITLE = "确认退出 Naiwa Studio"
+_ERROR_ALREADY_EXISTS = 183
+_ERROR_ACCESS_DENIED = 5
+_SW_SHOW = 5
+_SW_RESTORE = 9
 _confirm_quit_cb: Callable[[dict[str, Any]], bool] | None = None
+
+
+def _instance_mutex_name(data_dir: Path) -> str:
+    canonical = str(data_dir.resolve()).lower().encode("utf-8")
+    digest = hashlib.sha256(canonical).hexdigest()
+    return f"Local\\NaiwaStudio_{digest}"
+
+
+class _SingleInstanceLock:
+    """Per-data_dir single-instance lock (Win32 CreateMutexW on Windows, flock/msvcrt elsewhere)."""
+
+    def __init__(self, data_dir: Path) -> None:
+        self.data_dir = data_dir.resolve()
+        self.name = _instance_mutex_name(self.data_dir)
+        self._win_handle: int = 0
+        self._win_owned = False
+        self._lock_fd: int | None = None
+        self._acquired = False
+
+    def acquire(self) -> bool:
+        if self._acquired:
+            return True
+        if os.name == "nt":
+            import ctypes
+            import ctypes.wintypes as wt
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
+            kernel32.CreateMutexW.restype = wt.HANDLE
+            kernel32.CloseHandle.argtypes = [wt.HANDLE]
+            kernel32.CloseHandle.restype = wt.BOOL
+            ctypes.set_last_error(0)
+            handle = kernel32.CreateMutexW(None, True, self.name)
+            err = ctypes.get_last_error()
+            if not handle:
+                if err == _ERROR_ACCESS_DENIED:
+                    return False
+                raise OSError(err, f"CreateMutexW failed for {self.name}")
+            if err == _ERROR_ALREADY_EXISTS:
+                kernel32.CloseHandle(handle)
+                return False
+            self._win_handle = int(handle)
+            self._win_owned = True
+            self._acquired = True
+            return True
+
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        lock_path = self.data_dir / ".naiwa_studio.instance.lock"
+        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            try:
+                import fcntl
+
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except ImportError:
+                import msvcrt
+
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except OSError:
+            os.close(fd)
+            return False
+        self._lock_fd = fd
+        self._acquired = True
+        return True
+
+    def release(self) -> None:
+        if not self._acquired:
+            return
+        self._acquired = False
+        if os.name == "nt":
+            if self._win_handle:
+                import ctypes
+                import ctypes.wintypes as wt
+
+                handle = wt.HANDLE(self._win_handle)
+                self._win_handle = 0
+                was_owned = self._win_owned
+                self._win_owned = False
+                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+                kernel32.ReleaseMutex.argtypes = [wt.HANDLE]
+                kernel32.ReleaseMutex.restype = wt.BOOL
+                kernel32.CloseHandle.argtypes = [wt.HANDLE]
+                kernel32.CloseHandle.restype = wt.BOOL
+                try:
+                    if was_owned:
+                        kernel32.ReleaseMutex(handle)
+                except Exception:
+                    pass
+                finally:
+                    try:
+                        kernel32.CloseHandle(handle)
+                    except Exception:
+                        pass
+            return
+
+        if self._lock_fd is not None:
+            fd = self._lock_fd
+            self._lock_fd = None
+            try:
+                try:
+                    import fcntl
+
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except ImportError:
+                    import msvcrt
+
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+
+def _activate_existing_window(title: str = _WINDOW_TITLE) -> bool:
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        import ctypes.wintypes as wt
+
+        user32 = ctypes.windll.user32
+        user32.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
+        user32.FindWindowW.restype = wt.HWND
+        user32.IsIconic.argtypes = [wt.HWND]
+        user32.IsIconic.restype = wt.BOOL
+        user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
+        user32.ShowWindow.restype = wt.BOOL
+        user32.SetForegroundWindow.argtypes = [wt.HWND]
+        user32.SetForegroundWindow.restype = wt.BOOL
+
+        hwnd = user32.FindWindowW(None, title)
+        if not hwnd:
+            return False
+        user32.ShowWindow(hwnd, _SW_RESTORE if user32.IsIconic(hwnd) else _SW_SHOW)
+        user32.SetForegroundWindow(hwnd)
+        return True
+    except Exception as exc:
+        logging.getLogger("naiwa.desktop").warning("激活已有桌面窗口失败：%s", exc)
+        return False
+
+
+def _notify_already_running() -> None:
+    activated = _activate_existing_window(_WINDOW_TITLE)
+    msg = "Naiwa Studio 已在运行，请切换到已打开的窗口。"
+    try:
+        if sys.stderr is not None:
+            print(msg, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+    if not activated and os.name == "nt":
+        try:
+            import ctypes
+            import ctypes.wintypes as wt
+
+            user32 = ctypes.windll.user32
+            user32.MessageBoxW.argtypes = [wt.HWND, wt.LPCWSTR, wt.LPCWSTR, wt.UINT]
+            user32.MessageBoxW.restype = ctypes.c_int
+            # MB_ICONINFORMATION (0x40) | MB_SETFOREGROUND (0x10000)
+            user32.MessageBoxW(None, msg, "Naiwa Studio", 0x00000040 | 0x00010000)
+        except Exception as exc:
+            logging.getLogger("naiwa.desktop").warning("弹出已在运行提示失败：%s", exc)
 
 
 def _parse_count(value: Any) -> int:
@@ -330,11 +501,24 @@ def _default_confirm_quit_dialog(summary: dict[str, Any], window: Any = None) ->
     if os.name == "nt":
         try:
             import ctypes
+            import ctypes.wintypes as wt
 
+            user32 = ctypes.windll.user32
+            user32.MessageBoxW.argtypes = [wt.HWND, wt.LPCWSTR, wt.LPCWSTR, wt.UINT]
+            user32.MessageBoxW.restype = ctypes.c_int
             # MB_YESNO (0x04) | MB_ICONWARNING (0x30) | MB_DEFBUTTON2 (0x100) | MB_SETFOREGROUND (0x10000) | MB_TOPMOST (0x40000)
             flags = 0x00000004 | 0x00000030 | 0x00000100 | 0x00010000 | 0x00040000
-            result = ctypes.windll.user32.MessageBoxW(None, message, _CONFIRM_QUIT_DIALOG_TITLE, flags)
-            return result == 6  # IDYES
+            owner_hwnd = 0
+            if window is not None and win_native_frame.get_winforms_instance(window) is not None:
+                ran_on_ui, ui_res = win_native_frame.invoke_on_window_ui_thread(
+                    window,
+                    lambda hwnd: int(user32.MessageBoxW(hwnd or None, message, _CONFIRM_QUIT_DIALOG_TITLE, flags)),
+                )
+                if ran_on_ui and ui_res is not None:
+                    return int(ui_res) == 6  # IDYES
+                owner_hwnd = win_native_frame.get_window_hwnd(window)
+            result = user32.MessageBoxW(owner_hwnd or None, message, _CONFIRM_QUIT_DIALOG_TITLE, flags)
+            return int(result) == 6  # IDYES
         except Exception as exc:
             logging.getLogger("naiwa.desktop").warning("系统退出确认弹窗调用失败：%s", exc)
 
@@ -428,6 +612,9 @@ class DesktopWindowAPI:
         self._close_in_flight = False
         self._close_done_event = threading.Event()
         self._close_flight_result: list[bool] = [False]
+        self._form_closing_depth = 0
+        self._form_closing_confirmed = False
+        self._destroy_dispatched = False
         self._shutdown_done = False
 
     def attach(self, window: Any) -> None:
@@ -466,9 +653,11 @@ class DesktopWindowAPI:
             persist_grace_sec=self._persist_grace_sec,
         )
 
-    def _authorize_close(self) -> bool:
+    def _authorize_close(self, *, from_form_event: bool = False) -> bool:
         with self._close_lock:
             if self._close_confirmed:
+                if from_form_event:
+                    self._form_closing_confirmed = True
                 return True
             if self._close_in_flight:
                 wait_ev = self._close_done_event
@@ -483,13 +672,19 @@ class DesktopWindowAPI:
                 is_owner = True
         if not is_owner:
             wait_ev.wait()
-            return bool(wait_res[0])
+            allowed = bool(wait_res[0])
+            if allowed and from_form_event:
+                with self._close_lock:
+                    self._form_closing_confirmed = True
+            return allowed
         allowed = False
         try:
             allowed = self._confirm_quit_if_needed()
             if allowed:
                 with self._close_lock:
                     self._close_confirmed = True
+                    if from_form_event:
+                        self._form_closing_confirmed = True
                 self._run_graceful_shutdown_once()
             wait_res[0] = allowed
             return allowed
@@ -498,9 +693,33 @@ class DesktopWindowAPI:
                 self._close_in_flight = False
                 wait_ev.set()
 
+    def _destroy_window_once(self) -> None:
+        if self._window is None:
+            return
+        has_native_form = win_native_frame.get_winforms_instance(self._window) is not None
+        with self._close_lock:
+            if self._destroy_dispatched:
+                return
+            if has_native_form and (self._form_closing_depth > 0 or self._form_closing_confirmed):
+                self._destroy_dispatched = True
+                return
+            self._destroy_dispatched = True
+        if has_native_form and win_native_frame.is_window_disposing(self._window):
+            return
+        try:
+            self._window.destroy()
+        except Exception as exc:
+            logging.getLogger("naiwa.desktop").warning("关闭桌面窗口时出现异常：%s", exc)
+
     def handle_closing(self) -> bool:
         """pywebview `window.events.closing` hook; returning literal False cancels window close."""
-        return True if self._authorize_close() else False
+        with self._close_lock:
+            self._form_closing_depth += 1
+        try:
+            return True if self._authorize_close(from_form_event=True) else False
+        finally:
+            with self._close_lock:
+                self._form_closing_depth = max(0, self._form_closing_depth - 1)
 
     def _query_native_maximized(self) -> bool:
         """Query live Win32 IsZoomed / WinForms state so Aero Snap & Win+Arrow stays 100% in sync."""
@@ -557,9 +776,9 @@ class DesktopWindowAPI:
     def close(self) -> bool:
         if self._window is None:
             return False
-        if not self._authorize_close():
+        if not self._authorize_close(from_form_event=False):
             return False
-        self._window.destroy()
+        self._destroy_window_once()
         return True
 
     def open_data_folder(self) -> bool:
@@ -708,119 +927,132 @@ def main(argv: list[str] | None = None) -> int:
         _report_fatal_error(str(exc), data_dir=data_dir)
         return 2
 
+    instance_lock = _SingleInstanceLock(data_dir)
     try:
-        server = _create_desktop_server(repo_root=repo_root, data_dir=data_dir, requested_port=requested_port)
+        acquired = instance_lock.acquire()
     except OSError as exc:
-        target_port = requested_port if requested_port is not None else PREFERRED_DESKTOP_PORT
-        _report_fatal_error(
-            f"无法在 127.0.0.1:{target_port} 启动本地服务（端口可能已被占用）：{exc}",
-            data_dir=data_dir,
-        )
+        _report_fatal_error(f"无法创建单实例互斥锁：{exc}", data_dir=data_dir)
         return 1
-    except Exception as exc:
-        _report_fatal_error(f"本地服务初始化失败：{exc}", data_dir=data_dir)
-        return 1
+    if not acquired:
+        _notify_already_running()
+        return 0
 
-    actual_port = server.server_address[1]
-    url = f"http://127.0.0.1:{actual_port}/"
-
-    server_started = threading.Event()
-    server_errors: list[BaseException] = []
-
-    def _serve() -> None:
-        server_started.set()
-        try:
-            server.serve_forever()
-        except BaseException as exc:
-            server_errors.append(exc)
-
-    server_thread = threading.Thread(target=_serve, name="naiwa-http-server", daemon=True)
-    server_thread.start()
-    started = server_started.wait(timeout=2.0)
-    if started:
-        server_thread.join(timeout=0.05)
-    if not started or not server_thread.is_alive():
-        detail = f"：{server_errors[0]}" if server_errors else "（启动超时）"
-        _report_fatal_error(f"本地服务线程未能正常启动{detail}", data_dir=data_dir)
-        try:
-            server.shutdown_workers(timeout=2.0)
-        except Exception:
-            pass
-        try:
-            server.server_close()
-        except Exception:
-            pass
-        return 1
-
-    # On Windows, use real Win32 WS_THICKFRAME + WM_NCCALCSIZE frameless hook so native Aero Snap
-    # (drag to edge half/quarter snap, top maximize, Win+Arrow, Snap Layouts) works 100% natively!
-    use_win_native_snap = os.name == "nt"
-    webview.settings["ALLOW_DOWNLOADS"] = True
-    webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
-    webview.settings["DRAG_REGION_SELECTOR"] = (
-        ".__naiwa_native_win32_drag__" if use_win_native_snap else ".pywebview-drag-region"
-    )
-    webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = True
-
-    api = DesktopWindowAPI(data_dir=data_dir, server=server)
-    window = webview.create_window(
-        title="Naiwa Studio · 奶蛙创作工作台",
-        url=url,
-        js_api=api,
-        width=1380,
-        height=880,
-        min_size=(820, 620),
-        resizable=True,
-        frameless=not use_win_native_snap,
-        easy_drag=False,
-        shadow=True,
-        text_select=True,
-        zoomable=False,
-        background_color="#121417",
-    )
-    api.attach(window)
-    events = getattr(window, "events", None)
-    if events is not None and hasattr(events, "closing"):
-        events.closing += api.handle_closing
-
-    if use_win_native_snap:
-        window.events.before_show += lambda: win_native_frame.install_native_frameless_snap(window)
-        window.events.shown += lambda: win_native_frame.install_native_frameless_snap(window)
-
-    ico_path = repo_root / "assets" / "naiwa_studio.ico"
-    icon_arg = str(ico_path) if ico_path.is_file() else None
-    storage_dir = data_dir / "webview_cache"
-    storage_dir.mkdir(parents=True, exist_ok=True)
-
-    exit_code = 0
     try:
-        webview.start(
-            debug=args.debug,
-            private_mode=False,
-            storage_path=str(storage_dir),
-            icon=icon_arg,
-        )
-    except Exception as exc:
-        _report_fatal_error(f"桌面窗口运行出错：{exc}", title="Naiwa Studio 运行异常", data_dir=data_dir)
-        exit_code = 1
-    finally:
-        api._run_graceful_shutdown_once(timeout=3.0)
-        if server_started.is_set() and server_thread.is_alive():
-            def _shutdown_loop() -> None:
-                try:
-                    server.shutdown()
-                except Exception:
-                    pass
-
-            stopper = threading.Thread(target=_shutdown_loop, name="naiwa-http-shutdown", daemon=True)
-            stopper.start()
-            stopper.join(timeout=3.0)
-            server_thread.join(timeout=2.0)
         try:
-            server.server_close()
-        except Exception:
-            pass
-    return exit_code
+            server = _create_desktop_server(repo_root=repo_root, data_dir=data_dir, requested_port=requested_port)
+        except OSError as exc:
+            target_port = requested_port if requested_port is not None else PREFERRED_DESKTOP_PORT
+            _report_fatal_error(
+                f"无法在 127.0.0.1:{target_port} 启动本地服务（端口可能已被占用）：{exc}",
+                data_dir=data_dir,
+            )
+            return 1
+        except Exception as exc:
+            _report_fatal_error(f"本地服务初始化失败：{exc}", data_dir=data_dir)
+            return 1
+
+        actual_port = server.server_address[1]
+        url = f"http://127.0.0.1:{actual_port}/"
+
+        server_started = threading.Event()
+        server_errors: list[BaseException] = []
+
+        def _serve() -> None:
+            server_started.set()
+            try:
+                server.serve_forever()
+            except BaseException as exc:
+                server_errors.append(exc)
+
+        server_thread = threading.Thread(target=_serve, name="naiwa-http-server", daemon=True)
+        server_thread.start()
+        started = server_started.wait(timeout=2.0)
+        if started:
+            server_thread.join(timeout=0.05)
+        if not started or not server_thread.is_alive():
+            detail = f"：{server_errors[0]}" if server_errors else "（启动超时）"
+            _report_fatal_error(f"本地服务线程未能正常启动{detail}", data_dir=data_dir)
+            try:
+                server.shutdown_workers(timeout=2.0)
+            except Exception:
+                pass
+            try:
+                server.server_close()
+            except Exception:
+                pass
+            return 1
+
+        # On Windows, use real Win32 WS_THICKFRAME + WM_NCCALCSIZE frameless hook so native Aero Snap
+        # (drag to edge half/quarter snap, top maximize, Win+Arrow, Snap Layouts) works 100% natively!
+        use_win_native_snap = os.name == "nt"
+        webview.settings["ALLOW_DOWNLOADS"] = True
+        webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
+        webview.settings["DRAG_REGION_SELECTOR"] = (
+            ".__naiwa_native_win32_drag__" if use_win_native_snap else ".pywebview-drag-region"
+        )
+        webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = True
+
+        api = DesktopWindowAPI(data_dir=data_dir, server=server)
+        window = webview.create_window(
+            title=_WINDOW_TITLE,
+            url=url,
+            js_api=api,
+            width=1380,
+            height=880,
+            min_size=(820, 620),
+            resizable=True,
+            frameless=not use_win_native_snap,
+            easy_drag=False,
+            shadow=True,
+            text_select=True,
+            zoomable=False,
+            background_color="#121417",
+        )
+        api.attach(window)
+        events = getattr(window, "events", None)
+        if events is not None and hasattr(events, "closing"):
+            events.closing += api.handle_closing
+
+        if use_win_native_snap:
+            window.events.before_show += lambda: win_native_frame.install_native_frameless_snap(window)
+            window.events.shown += lambda: win_native_frame.install_native_frameless_snap(window)
+
+        ico_path = repo_root / "assets" / "naiwa_studio.ico"
+        icon_arg = str(ico_path) if ico_path.is_file() else None
+        storage_dir = data_dir / "webview_cache"
+        storage_dir.mkdir(parents=True, exist_ok=True)
+
+        exit_code = 0
+        try:
+            webview.start(
+                debug=args.debug,
+                private_mode=False,
+                storage_path=str(storage_dir),
+                icon=icon_arg,
+            )
+        except Exception as exc:
+            _report_fatal_error(f"桌面窗口运行出错：{exc}", title="Naiwa Studio 运行异常", data_dir=data_dir)
+            exit_code = 1
+        finally:
+            api._run_graceful_shutdown_once(timeout=3.0)
+            if server_started.is_set() and server_thread.is_alive():
+                def _shutdown_loop() -> None:
+                    try:
+                        server.shutdown()
+                    except Exception:
+                        pass
+
+                stopper = threading.Thread(target=_shutdown_loop, name="naiwa-http-shutdown", daemon=True)
+                stopper.start()
+                stopper.join(timeout=3.0)
+                server_thread.join(timeout=2.0)
+            try:
+                server.server_close()
+            except Exception:
+                pass
+        return exit_code
+    finally:
+        instance_lock.release()
 
 
 if __name__ == "__main__":

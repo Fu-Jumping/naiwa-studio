@@ -1118,6 +1118,188 @@ class TestDesktopPackaging(unittest.TestCase):
                     self.assertEqual(win.destroyed, choice)
                     self.assertEqual(srv.shutdown_calls, 1 if choice else 0)
 
+    def test_up06_single_instance_lock_same_dir_vs_different_dirs(self) -> None:
+        import types
+
+        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
+            d1 = Path(tmp1) / "data"
+            d2 = Path(tmp2) / "data"
+            d1.mkdir()
+            d2.mkdir()
+
+            # Different data_dirs acquire concurrently without blocking
+            lock1 = desktop._SingleInstanceLock(d1)
+            lock2 = desktop._SingleInstanceLock(d2)
+            self.assertTrue(lock1.acquire())
+            try:
+                self.assertTrue(lock2.acquire())
+                try:
+                    # Same data_dir (including case difference on Windows) is rejected while held
+                    d1_dup = Path(str(d1).upper()) if os.name == "nt" else d1
+                    lock1_dup = desktop._SingleInstanceLock(d1_dup)
+                    self.assertFalse(lock1_dup.acquire())
+
+                    # desktop.main() notifies existing instance and exits 0 without starting a server
+                    fake_webview = types.ModuleType("webview")
+                    fake_webview.settings = {}
+                    with (
+                        mock.patch.dict(sys.modules, {"webview": fake_webview}),
+                        mock.patch.object(desktop, "get_resource_root", return_value=REPO_ROOT),
+                        mock.patch.object(desktop, "get_app_dir", return_value=REPO_ROOT),
+                        mock.patch.object(desktop, "get_default_data_dir", return_value=d1),
+                        mock.patch.object(desktop, "get_dotenv_candidates", return_value=[]),
+                        mock.patch.object(desktop, "_notify_already_running") as m_notify,
+                        mock.patch.object(desktop, "_create_desktop_server") as m_srv,
+                    ):
+                        rc = desktop.main([])
+                    self.assertEqual(rc, 0)
+                    m_notify.assert_called_once()
+                    m_srv.assert_not_called()
+                finally:
+                    lock2.release()
+            finally:
+                lock1.release()
+
+            # Re-acquiring after release succeeds cleanly
+            lock1_re = desktop._SingleInstanceLock(d1)
+            self.assertTrue(lock1_re.acquire())
+            lock1_re.release()
+
+        # _notify_already_running skips MessageBox when existing window is found & activated
+        with (
+            mock.patch.object(desktop, "_activate_existing_window", return_value=True),
+            mock.patch("ctypes.windll.user32.MessageBoxW") if os.name == "nt" else mock.MagicMock() as m_box,
+        ):
+            desktop._notify_already_running()
+            if os.name == "nt":
+                m_box.assert_not_called()
+
+    def test_up55_confirm_quit_owner_hwnd_destroy_guard_and_ui_thread_maximize(self) -> None:
+        import threading
+
+        # 1. query_native_maximized marshals form.Handle + IsZoomed onto UI thread
+        class _FakeHandle:
+            def __init__(self, val: int) -> None:
+                self._val = val
+
+            def ToInt64(self) -> int:
+                return self._val
+
+        class _FakeForm:
+            def __init__(self, hwnd: int) -> None:
+                self.Handle = _FakeHandle(hwnd)
+                self.IsDisposed = False
+                self.Disposing = False
+                self.InvokeRequired = True
+
+        fake_form = _FakeForm(0x1234)
+        fake_user32 = mock.Mock()
+        fake_user32.IsZoomed.return_value = True
+        invoked_calls: list[int] = []
+
+        def _fake_invoke(form, fn):
+            invoked_calls.append(id(form))
+            fn()
+            return True
+
+        with (
+            mock.patch.object(os, "name", "nt"),
+            mock.patch.object(win_native_frame, "get_winforms_instance", return_value=fake_form),
+            mock.patch.object(win_native_frame, "_configure_win32_apis", return_value=(fake_user32, mock.Mock())),
+            mock.patch.object(win_native_frame, "_invoke_on_ui_thread", side_effect=_fake_invoke),
+        ):
+            self.assertIs(win_native_frame.query_native_maximized(_FakeWindow()), True)
+            self.assertEqual(invoked_calls, [id(fake_form)])
+            fake_user32.IsZoomed.assert_called_once_with(0x1234)
+
+        # If _invoke_on_ui_thread fails (e.g. form disposed), return None without reading Handle
+        with (
+            mock.patch.object(os, "name", "nt"),
+            mock.patch.object(win_native_frame, "get_winforms_instance", return_value=fake_form),
+            mock.patch.object(win_native_frame, "_invoke_on_ui_thread", return_value=False),
+        ):
+            self.assertIsNone(win_native_frame.query_native_maximized(_FakeWindow()))
+
+        # 2. _default_confirm_quit_dialog passes owner hwnd on Windows via UI thread
+        if os.name == "nt":
+            captured_owner: list[int | None] = []
+
+            def _fake_msgbox(owner, _msg, _title, _flags):
+                captured_owner.append(owner)
+                return 6  # IDYES
+
+            with (
+                mock.patch.object(win_native_frame, "get_winforms_instance", return_value=fake_form),
+                mock.patch.object(
+                    win_native_frame,
+                    "invoke_on_window_ui_thread",
+                    side_effect=lambda _win, fn: (True, fn(0xABCD)),
+                ),
+                mock.patch("ctypes.windll.user32.MessageBoxW", side_effect=_fake_msgbox),
+            ):
+                self.assertTrue(desktop._default_confirm_quit_dialog({"message": "确认？"}, window=_FakeWindow()))
+            self.assertEqual(captured_owner, [0xABCD])
+
+        # 3. With a native WinForms form, FormClosing path suppresses concurrent window.destroy()
+        dialog_entered = threading.Event()
+        release_dialog = threading.Event()
+
+        class _NativeDestroySpy(_FakeWindow):
+            def __init__(self) -> None:
+                super().__init__()
+                self.destroy_calls = 0
+
+            def destroy(self) -> None:
+                self.destroy_calls += 1
+                self.destroyed = True
+
+        class _BusyServer:
+            def get_active_tasks_summary(self) -> dict:
+                return {"video": 1}
+
+            def shutdown_workers(self, timeout: float = 3.0) -> None:
+                return None
+
+        def _slow_confirm(_summary: dict) -> bool:
+            dialog_entered.set()
+            release_dialog.wait(timeout=3.0)
+            return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            api = desktop.DesktopWindowAPI(
+                data_dir=Path(tmp),
+                server=_BusyServer(),
+                confirm_quit_cb=_slow_confirm,
+                persist_grace_sec=0.0,
+            )
+            spy_win = _NativeDestroySpy()
+            api.attach(spy_win)
+            res: dict[str, bool] = {}
+            with (
+                mock.patch.object(win_native_frame, "get_winforms_instance", return_value=fake_form),
+                mock.patch.object(win_native_frame, "is_window_disposing", return_value=False),
+            ):
+                t_form = threading.Thread(target=lambda: res.__setitem__("closing", api.handle_closing()))
+                t_api = threading.Thread(target=lambda: res.__setitem__("close", api.close()))
+                t_form.start()
+                self.assertTrue(dialog_entered.wait(timeout=3.0))
+                t_api.start()
+                release_dialog.set()
+                t_form.join(timeout=3.0)
+                t_api.join(timeout=3.0)
+            self.assertTrue(res["closing"])
+            self.assertTrue(res["close"])
+            self.assertEqual(spy_win.destroy_calls, 0)
+
+        # 4. Outside FormClosing, repeated api.close() calls destroy() at most once
+        with tempfile.TemporaryDirectory() as tmp:
+            api2 = desktop.DesktopWindowAPI(data_dir=Path(tmp))
+            spy2 = _NativeDestroySpy()
+            api2.attach(spy2)
+            self.assertTrue(api2.close())
+            self.assertTrue(api2.close())
+            self.assertEqual(spy2.destroy_calls, 1)
+
 
 if __name__ == "__main__":
     unittest.main()

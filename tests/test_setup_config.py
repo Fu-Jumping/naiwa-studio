@@ -1732,6 +1732,185 @@ class TestSetupConfiguration(unittest.TestCase):
             with mock.patch.dict(os.environ, {"NAIWA_SDCPP_BACKEND": "Vulkan0"}, clear=False):
                 self.assertEqual(st.get_internal_settings()["local_sdcpp_backend"], "Vulkan0")
 
+    def test_up04_up05_on_complete_callbacks_and_unified_busy_error(self) -> None:
+        import subprocess
+        import sys
+        import zipfile
+
+        tmp_path = Path(self._tmp.name)
+        seen_events: list[tuple[str, dict]] = []
+
+        def _capture(status: dict) -> None:
+            # Must NOT deadlock on self._lock when callback reads get_status()
+            live = runner.get_status()
+            seen_events.append((str(live.get("engine")), live))
+
+        runner = setup_manager.LocalSetupRunner(on_complete=_capture)
+
+        # 1. qil _run completion invokes on_complete outside lock with accurate snapshot fields
+        models_qil = tmp_path / "up04_qil_models"
+        runtime_qil = tmp_path / "up04_qil_runtime"
+        ok_script = tmp_path / "ok_qil.py"
+        ok_script.write_text("import sys; print('✓ ready. ok', flush=True)\n", encoding="utf-8")
+        orig_popen = subprocess.Popen
+        with mock.patch.object(setup_manager.subprocess, "Popen", side_effect=lambda cmd, **kw: orig_popen([sys.executable, str(ok_script)], **kw)):
+            runner.start(tmp_path / "qil.exe", models_dir=str(models_qil), runtime_dir=str(runtime_qil))
+            if runner._thread is not None:
+                runner._thread.join(timeout=5.0)
+        self.assertEqual(runner.get_status()["status"], "completed", runner.get_status())
+        self.assertEqual(len(seen_events), 1)
+        eng, st_qil = seen_events[-1]
+        self.assertEqual(eng, "qil")
+        self.assertEqual(st_qil["status"], "completed")
+        self.assertEqual(st_qil["modelsDir"], str(models_qil))
+        self.assertEqual(st_qil["runtimeDir"], str(runtime_qil))
+        self.assertEqual(st_qil["sdcppPath"], "")
+        self.assertEqual(st_qil["ffmpegPath"], "")
+
+        # 2. sdcpp _run_sdcpp completion invokes on_complete even when callback raises
+        sd_exe = tmp_path / "sd-cli.exe"
+        sd_exe.write_bytes(b"MZ")
+        models_sd = tmp_path / "up04_sd_models"
+        sd_dir = tmp_path / "up04_sd_dir"
+        boom_events: list[dict] = []
+
+        def _boom(status: dict) -> None:
+            boom_events.append(dict(status))
+            raise RuntimeError("callback boom")
+
+        runner_sd = setup_manager.LocalSetupRunner(on_complete=_boom)
+        with mock.patch.object(runner_sd, "_download_file_resumable", return_value=None):
+            with runner_sd._lock:
+                runner_sd._state["running"] = True
+                runner_sd._state["engine"] = "sdcpp"
+                runner_sd._state["modelsDir"] = str(models_sd)
+                runner_sd._state["runtimeDir"] = str(sd_dir)
+                runner_sd._state["sdcppPath"] = str(sd_exe)
+            runner_sd._run_sdcpp([], models_sd, sd_dir, "mirror", sd_exe, None, None)
+        st_sd = runner_sd.get_status()
+        self.assertEqual(st_sd["status"], "completed")
+        self.assertEqual(st_sd["engine"], "sdcpp")
+        self.assertEqual(st_sd["modelsDir"], str(models_sd))
+        self.assertEqual(st_sd["runtimeDir"], str(sd_dir))
+        self.assertEqual(st_sd["sdcppPath"], str(sd_exe))
+        self.assertEqual(st_sd["ffmpegPath"], "")
+        self.assertEqual(len(boom_events), 1)
+
+        # 3. ffmpeg _run_ffmpeg completion invokes on_complete with accurate ffmpegPath/runtimeDir
+        ff_dir = tmp_path / "up04_ffmpeg"
+        ff_dir.mkdir()
+        ff_zip = ff_dir / "ffmpeg-lgpl-download.zip"
+        with zipfile.ZipFile(ff_zip, "w") as zf:
+            zf.writestr("bin/ffmpeg.exe", b"MZ-FF")
+        ff_events: list[dict] = []
+        runner_ff = setup_manager.LocalSetupRunner(on_complete=lambda s: ff_events.append(dict(s)))
+
+        def _write_fake_ff(_url, dest_path, **_kw):
+            with zipfile.ZipFile(dest_path, "w") as zf:
+                zf.writestr("bin/ffmpeg.exe", b"MZ-FF")
+
+        with mock.patch.object(runner_ff, "_download_file_resumable", side_effect=_write_fake_ff):
+            with runner_ff._lock:
+                runner_ff._state["running"] = True
+                runner_ff._state["engine"] = "ffmpeg"
+            runner_ff._run_ffmpeg(ff_dir, "http://127.0.0.1/ff.zip", used_override=True)
+        self.assertEqual(len(ff_events), 1)
+        self.assertEqual(ff_events[0]["engine"], "ffmpeg")
+        self.assertEqual(ff_events[0]["runtimeDir"], str(ff_dir))
+        self.assertEqual(ff_events[0]["modelsDir"], "")
+        self.assertEqual(ff_events[0]["sdcppPath"], "")
+        self.assertTrue(ff_events[0]["ffmpegPath"].endswith("ffmpeg.exe"))
+
+        # 4. UP-05: start / start_sdcpp / start_ffmpeg return unified busy error message
+        busy_runner = setup_manager.LocalSetupRunner()
+        with busy_runner._lock:
+            busy_runner._state["running"] = True
+        expected_msg = "已有本地组件安装任务正在运行，请等待完成或先取消"
+        with self.assertRaises(ValueError) as ctx1:
+            busy_runner.start(tmp_path / "qil.exe", models_dir=str(tmp_path / "m1"))
+        self.assertEqual(str(ctx1.exception), expected_msg)
+        with self.assertRaises(ValueError) as ctx2:
+            busy_runner.start_sdcpp(install_dir=str(tmp_path / "s1"), existing_sdcpp=sd_exe)
+        self.assertEqual(str(ctx2.exception), expected_msg)
+        with self.assertRaises(ValueError) as ctx3:
+            busy_runner.start_ffmpeg(install_dir=str(tmp_path / "f1"), zip_url_override="http://127.0.0.1/ff.zip")
+        self.assertEqual(str(ctx3.exception), expected_msg)
+
+    def test_up31_url_query_key_optional_and_inspect_environment(self) -> None:
+        from app import cloud_http
+
+        # 1. Shared extract_url_query_secrets ignores masked placeholders and blank values
+        self.assertEqual(
+            cloud_http.extract_url_query_secrets("https://example.com/v1?key=RealKey123"),
+            (["RealKey123"], True),
+        )
+        self.assertEqual(
+            cloud_http.extract_url_query_secrets("https://example.com/v1?api_key=RealKey456"),
+            (["RealKey456"], True),
+        )
+        self.assertEqual(
+            cloud_http.extract_url_query_secrets("https://example.com/v1?apikey=RealKey789"),
+            (["RealKey789"], True),
+        )
+        self.assertEqual(
+            cloud_http.extract_url_query_secrets("https://example.com/v1?key=****1234"),
+            ([], False),
+        )
+        self.assertEqual(
+            cloud_http.extract_url_query_secrets("https://example.com/v1?key=***"),
+            ([], False),
+        )
+        self.assertEqual(
+            cloud_http.extract_url_query_secrets("https://example.com/v1?token=NonCredTok"),
+            (["NonCredTok"], False),
+        )
+        self.assertEqual(
+            setup_manager._extract_url_query_secrets("https://example.com/v1?key=RealKey123"),
+            cloud_http.extract_url_query_secrets("https://example.com/v1?key=RealKey123"),
+        )
+
+        # 2. is_cloud_key_optional & is_video_key_optional accept valid URL query keys only
+        self.assertTrue(cloud_http.is_cloud_key_optional("https://generativelanguage.googleapis.com/v1beta?key=AIzaReal123", "gemini-2.5-flash-image"))
+        self.assertFalse(cloud_http.is_cloud_key_optional("https://generativelanguage.googleapis.com/v1beta?key=****1234", "gemini-2.5-flash-image"))
+        self.assertTrue(cloud_http.is_video_key_optional("auto", "https://relay-vid.example.com/api/v1?key=vidReal123"))
+        self.assertFalse(cloud_http.is_video_key_optional("auto", "https://relay-vid.example.com/api/v1?key=****1234"))
+        self.assertFalse(cloud_http.is_video_key_optional("auto", "https://relay-vid.example.com/api/v1"))
+        self.assertTrue(cloud_http.is_video_key_optional("none"))
+
+        # 3. inspect_environment marks cloud_configured / video_configured True for valid ?key= URLs
+        no_nv = {"detected": False, "name": None, "vram_gb": 0.0, "free_vram_gb": 0.0, "driver_version": None, "vendor": None}
+        with (
+            mock.patch.object(setup_manager, "_detect_gpu", return_value=no_nv),
+            mock.patch.object(setup_manager, "_detect_non_nvidia_gpus", return_value=[]),
+            mock.patch.object(setup_manager, "find_qil_executable", return_value=None),
+            mock.patch.object(setup_manager, "find_sdcpp_executable", return_value=None),
+        ):
+            env_ok = setup_manager.inspect_environment(
+                REPO_ROOT,
+                settings={
+                    "cloud_api_base": "https://generativelanguage.googleapis.com/v1beta?key=AIzaReal123",
+                    "cloud_api_key": "",
+                    "video_api_base": "https://relay-vid.example.com/api/v1?api_key=vkReal123",
+                    "video_api_key": "",
+                },
+                data_dir=self.data_dir,
+            )
+            self.assertTrue(env_ok["cloud_configured"])
+            self.assertTrue(env_ok["video_configured"])
+
+            env_masked = setup_manager.inspect_environment(
+                REPO_ROOT,
+                settings={
+                    "cloud_api_base": "https://generativelanguage.googleapis.com/v1beta?key=****1234",
+                    "cloud_api_key": "",
+                    "video_api_base": "https://relay-vid.example.com/api/v1?key=***",
+                    "video_api_key": "",
+                },
+                data_dir=self.data_dir,
+            )
+            self.assertFalse(env_masked["cloud_configured"])
+            self.assertFalse(env_masked["video_configured"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1761,23 +1761,66 @@ def resolve_default_auth_mode(protocol: str, api_base: str = "", auth_mode: str 
     return "bearer"
 
 
+URL_SECRET_QUERY_KEYS: frozenset[str] = frozenset(
+    {"key", "api_key", "apikey", "token", "access_token", "sig", "signature"}
+)
+QUERY_CREDENTIAL_KEYS: frozenset[str] = frozenset({"key", "api_key", "apikey"})
+
+
+def extract_url_query_secrets(*urls: str) -> tuple[list[str], bool]:
+    """Return `(secret_values, has_credential_query_key)` across given URLs.
+
+    Masked placeholders (`***` / `****...`) and blank values are NOT treated as
+    valid credentials.
+    """
+    secrets: list[str] = []
+    has_cred_key = False
+    for raw_u in urls:
+        clean = (raw_u or "").strip()
+        if not clean or "?" not in clean:
+            continue
+        try:
+            parts = urllib.parse.urlsplit(clean)
+            for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=False):
+                kl = k.lower()
+                if kl in URL_SECRET_QUERY_KEYS and v:
+                    val = v.strip()
+                    if not val:
+                        continue
+                    if val != "***" and not val.startswith("****"):
+                        secrets.append(val)
+                        if kl in QUERY_CREDENTIAL_KEYS:
+                            has_cred_key = True
+        except ValueError:
+            continue
+    return list(dict.fromkeys(secrets)), has_cred_key
+
+
 def is_cloud_key_optional(
     api_base: str = "",
     model: str = "",
     protocol: str = "auto",
     auth_mode: str = "auto",
 ) -> bool:
-    """Single source of truth: True when cloud image channel can operate without an API key."""
+    """Single source of truth: True when cloud image channel can operate without a separate API key."""
     eff_auth = (auth_mode or "auto").strip().lower()
     if eff_auth == "none":
         return True
     eff_proto = resolve_cloud_image_protocol(api_base, model, protocol)
-    return eff_proto in ("pollinations", "comfyui")
+    if eff_proto in ("pollinations", "comfyui"):
+        return True
+    if api_base and extract_url_query_secrets(api_base)[1]:
+        return True
+    return False
 
 
-def is_video_key_optional(auth_mode: str = "auto") -> bool:
-    """Single source of truth: True when cloud video channel explicitly disables auth."""
-    return (auth_mode or "auto").strip().lower() == "none"
+def is_video_key_optional(auth_mode: str = "auto", api_base: str = "") -> bool:
+    """Single source of truth: True when cloud video channel disables auth or carries a valid URL query key."""
+    if (auth_mode or "auto").strip().lower() == "none":
+        return True
+    if api_base and extract_url_query_secrets(api_base)[1]:
+        return True
+    return False
 
 
 def build_auth_headers_and_params(

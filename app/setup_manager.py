@@ -23,7 +23,7 @@ import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 import requests
 
@@ -31,6 +31,7 @@ from app.process_registry import get_global_process_registry, terminate_process_
 from app.runtime_paths import get_app_dir, get_default_data_dir
 
 _log = logging.getLogger("naiwa.setup")
+_INSTALL_BUSY_ERROR = "已有本地组件安装任务正在运行，请等待完成或先取消"
 
 KNOWN_QIL_CANDIDATES: tuple[str, ...] = (
     r"C:\Program Files\qwen-image-local\qil.exe",
@@ -1075,24 +1076,9 @@ def _extract_model_ids_strict(parsed_body: Any) -> tuple[list[str], int]:
 
 def _extract_url_query_secrets(*urls: str) -> tuple[list[str], bool]:
     """Return `(secret_values, has_credential_query_key)` across given URLs."""
-    secrets: list[str] = []
-    has_cred_key = False
-    for raw_u in urls:
-        clean = (raw_u or "").strip()
-        if not clean or "?" not in clean:
-            continue
-        try:
-            parts = urllib.parse.urlsplit(clean)
-            for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=False):
-                kl = k.lower()
-                if kl in _URL_SECRET_QUERY_KEYS and v:
-                    if v != "***" and not v.startswith("****"):
-                        secrets.append(v)
-                    if kl in _QUERY_CREDENTIAL_KEYS:
-                        has_cred_key = True
-        except ValueError:
-            continue
-    return list(dict.fromkeys(secrets)), has_cred_key
+    from app import cloud_http
+
+    return cloud_http.extract_url_query_secrets(*urls)
 
 
 def _extract_nested_msg_from_json(parsed: Any) -> str:
@@ -2364,12 +2350,13 @@ def _build_subprocess_proxy_env(base_env: dict[str, str], probe_url: str = HF_OF
 class LocalSetupRunner:
     """Background resumable local engine installer supporting both `qil.exe setup` and pure-Python `sd-cli` downloads."""
 
-    def __init__(self) -> None:
+    def __init__(self, on_complete: Callable[[dict[str, Any]], None] | None = None) -> None:
         self._lock = threading.Lock()
         self._cancel = threading.Event()
         self._sealed = False
         self._thread: threading.Thread | None = None
         self._active_proc: subprocess.Popen[bytes] | None = None
+        self._on_complete = on_complete
         self._state: dict[str, Any] = {
             "running": False,
             "engine": "qil",
@@ -2394,6 +2381,15 @@ class LocalSetupRunner:
     def get_status(self) -> dict[str, Any]:
         with self._lock:
             return dict(self._state)
+
+    def _notify_complete(self) -> None:
+        cb = self._on_complete
+        if not callable(cb):
+            return
+        try:
+            cb(self.get_status())
+        except Exception as exc:
+            _log.exception("setup on_complete callback failed: %s", exc)
 
     @staticmethod
     def _terminate_proc(proc: subprocess.Popen[bytes]) -> None:
@@ -2451,7 +2447,7 @@ class LocalSetupRunner:
             if self._sealed:
                 raise RuntimeError("软件正在关闭，已拒绝启动新的本地安装任务")
             if self._state["running"]:
-                raise ValueError("已有本地模型安装任务正在运行，请等待完成或先取消")
+                raise ValueError(_INSTALL_BUSY_ERROR)
             self._cancel.clear()
             self._state = {
                 "running": True,
@@ -2668,13 +2664,19 @@ class LocalSetupRunner:
                 with self._lock:
                     self._state.update(
                         running=False,
+                        engine="qil",
                         status="completed",
                         progressPct=100,
                         stepsDone=7,
                         downloadedGb=_measure_models_downloaded_gb(models_path),
+                        modelsDir=str(models_path),
+                        runtimeDir=runtime_dir,
+                        sdcppPath="",
+                        ffmpegPath="",
                         stageText="本地运行环境与模型权重安装完成！",
                         finishedAt=time.time(),
                     )
+                self._notify_complete()
             else:
                 tail = " | ".join(last_lines[-3:]) or f"exit={proc.returncode}"
                 _log.error("qil setup failed rc=%s tail=%s", proc.returncode, tail[:260])
@@ -2765,7 +2767,7 @@ class LocalSetupRunner:
             if self._sealed:
                 raise RuntimeError("软件正在关闭，已拒绝启动新的本地安装任务")
             if self._state["running"]:
-                raise ValueError("已有本地模型安装任务正在运行，请等待完成或先取消")
+                raise ValueError(_INSTALL_BUSY_ERROR)
             self._cancel.clear()
             self._state = {
                 "running": True,
@@ -3078,15 +3080,20 @@ class LocalSetupRunner:
             with self._lock:
                 self._state.update(
                     running=False,
+                    engine="sdcpp",
                     status="completed",
                     progressPct=100,
                     stepsDone=total_steps,
                     stepsTotal=total_steps,
                     downloadedGb=_measure_models_downloaded_gb(models_path),
+                    modelsDir=str(models_path),
+                    runtimeDir=str(sdcpp_dir),
                     sdcppPath=str(final_sdcpp_exe) if final_sdcpp_exe else "",
+                    ffmpegPath="",
                     stageText="低显存兼容引擎与模型权重安装完成！",
                     finishedAt=time.time(),
                 )
+            self._notify_complete()
         except InterruptedError:
             _log.info("sdcpp setup cancelled")
             with self._lock:
@@ -3132,7 +3139,7 @@ class LocalSetupRunner:
             if self._sealed:
                 raise RuntimeError("软件正在关闭，已拒绝启动新的本地安装任务")
             if self._state["running"]:
-                raise ValueError("已有本地组件安装任务正在运行，请等待完成或先取消")
+                raise ValueError(_INSTALL_BUSY_ERROR)
             self._cancel.clear()
             self._state = {
                 "running": True,
@@ -3269,14 +3276,19 @@ class LocalSetupRunner:
             with self._lock:
                 self._state.update(
                     running=False,
+                    engine="ffmpeg",
                     status="completed",
                     progressPct=100,
                     stepsDone=1,
                     stepsTotal=1,
+                    modelsDir="",
+                    runtimeDir=str(target_dir),
+                    sdcppPath="",
                     ffmpegPath=str(exe_path),
                     stageText="FFmpeg 安装完成！现在可以使用动图转换、片段裁切与视频加字。",
                     finishedAt=time.time(),
                 )
+            self._notify_complete()
         except InterruptedError:
             zip_path.unlink(missing_ok=True)
             with self._lock:
@@ -3580,7 +3592,10 @@ def inspect_environment(
         str(cfg.get("video_api_base") or "").strip()
         and (
             str(cfg.get("video_api_key") or "").strip()
-            or is_video_key_optional(str(cfg.get("video_auth_mode") or "auto"))
+            or is_video_key_optional(
+                str(cfg.get("video_auth_mode") or "auto"),
+                str(cfg.get("video_api_base") or ""),
+            )
         )
     )
 

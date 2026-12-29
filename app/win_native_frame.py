@@ -451,15 +451,93 @@ def begin_native_resize(pywebview_window: Any, edge: str) -> bool:
     return _invoke_on_ui_thread(form, _trigger)
 
 
+def get_window_hwnd(pywebview_window: Any) -> int:
+    """Safely retrieve the Win32 HWND on the WinForms UI thread (returns 0 if unavailable)."""
+    if os.name != "nt":
+        return 0
+    form = get_winforms_instance(pywebview_window)
+    if form is None:
+        return 0
+    holder = [0]
+
+    def _read() -> None:
+        try:
+            holder[0] = int(form.Handle.ToInt64())
+        except Exception:
+            holder[0] = 0
+
+    if not _invoke_on_ui_thread(form, _read):
+        return 0
+    return holder[0]
+
+
+def invoke_on_window_ui_thread(pywebview_window: Any, fn: Any) -> tuple[bool, Any]:
+    """Run `fn(hwnd)` synchronously on the WinForms UI thread; returns `(invoked, result)`."""
+    if os.name != "nt":
+        return False, None
+    form = get_winforms_instance(pywebview_window)
+    if form is None:
+        return False, None
+    holder: list[Any] = [None]
+    err_holder: list[BaseException | None] = [None]
+
+    def _run() -> None:
+        hwnd = 0
+        try:
+            hwnd = int(form.Handle.ToInt64())
+        except Exception:
+            hwnd = 0
+        try:
+            holder[0] = fn(hwnd)
+        except BaseException as exc:
+            err_holder[0] = exc
+
+    if not _invoke_on_ui_thread(form, _run):
+        return False, None
+    if err_holder[0] is not None:
+        raise err_holder[0]
+    return True, holder[0]
+
+
+def is_window_disposing(pywebview_window: Any) -> bool:
+    """Safely check on the WinForms UI thread whether the underlying form is disposing/disposed."""
+    if os.name != "nt":
+        return False
+    form = get_winforms_instance(pywebview_window)
+    if form is None:
+        return False
+    holder = [False]
+
+    def _read() -> None:
+        try:
+            holder[0] = bool(getattr(form, "IsDisposed", False) or getattr(form, "Disposing", False))
+        except Exception:
+            holder[0] = True
+
+    if not _invoke_on_ui_thread(form, _read):
+        return True
+    return holder[0]
+
+
 def query_native_maximized(pywebview_window: Any) -> bool | None:
     if os.name != "nt":
         return None
     form = get_winforms_instance(pywebview_window)
     if form is None:
         return None
-    try:
-        user32, _ = _configure_win32_apis()
-        hwnd = int(form.Handle.ToInt64())
-        return bool(user32.IsZoomed(hwnd))
-    except Exception:
+    holder: list[bool | None] = [None]
+
+    def _read() -> None:
+        try:
+            user32, _ = _configure_win32_apis()
+            hwnd = int(form.Handle.ToInt64())
+            if not hwnd:
+                holder[0] = None
+                return
+            holder[0] = bool(user32.IsZoomed(hwnd))
+        except Exception:
+            holder[0] = None
+
+    if not _invoke_on_ui_thread(form, _read):
         return None
+    return holder[0]
