@@ -662,27 +662,30 @@
           await cancelActiveJob(explicitJobId);
         } finally {
           btn.dataset.cancelling = "";
-          const curRunId = typeof getActiveRun === "function" ? getActiveRun()?.id : null;
-          const curRunJob = explicitJobId
-            ? null
-            : (
-                (typeof getActiveVideoJobForRun === "function" ? getActiveVideoJobForRun(curRunId) : null)
-                || (typeof getActiveImageJobForRun === "function" ? getActiveImageJobForRun(curRunId) : null)
-                || state.activeJob
-              );
-          const checkId = explicitJobId || curRunJob?.id || "";
-          const stillCancelling = Boolean(
-            (checkId && state.cancellingJobIds && state.cancellingJobIds.has(checkId))
-            || curRunJob?.status === "cancelling"
-          );
-          if (stillCancelling) {
-            btn.disabled = true;
-            btn.textContent = "取消中…";
+          if (typeof syncStudioUI === "function") {
+            syncStudioUI();
           } else {
-            btn.disabled = false;
-            btn.textContent = prevText;
+            const activeRun = typeof getActiveRun === "function" ? getActiveRun() : null;
+            const curRunId = activeRun?.id || null;
+            const curRunJob =
+              (typeof getActiveVideoJobForRun === "function" ? getActiveVideoJobForRun(curRunId) : null)
+              || (typeof getActiveImageJobForRun === "function" ? getActiveImageJobForRun(curRunId) : null)
+              || (typeof getActiveRerollJobForRun === "function" ? getActiveRerollJobForRun(activeRun) : null)
+              || (curRunId && state.activeJob?.runId === curRunId ? state.activeJob : (!explicitJobId ? state.activeJob : null));
+            const checkId = curRunJob?.id || explicitJobId || "";
+            const stillCancelling = Boolean(
+              (checkId && state.cancellingJobIds && state.cancellingJobIds.has(checkId))
+              || curRunJob?.cancelRequested === true
+              || curRunJob?.status === "cancelling"
+            );
+            if (stillCancelling) {
+              btn.disabled = true;
+              btn.textContent = "取消中…";
+            } else {
+              btn.disabled = false;
+              btn.textContent = prevText;
+            }
           }
-          if (typeof syncStudioUI === "function") syncStudioUI();
         }
       });
     };
@@ -947,6 +950,9 @@
         state.queuedJobIds = state.queuedJobIds.filter((jid) => {
           if (queuedJobRunIds.get(jid) === deletingRunId) {
             queuedJobRunIds.delete(jid);
+            if (typeof queuedJobSessionIds !== "undefined" && queuedJobSessionIds instanceof Map) {
+              queuedJobSessionIds.delete(jid);
+            }
             return false;
           }
           return true;
@@ -994,6 +1000,9 @@
             } else if (!state.activeJob) {
               const nextJobId = state.queuedJobIds.shift();
               queuedJobRunIds.delete(nextJobId);
+              if (typeof queuedJobSessionIds !== "undefined" && queuedJobSessionIds instanceof Map) {
+                queuedJobSessionIds.delete(nextJobId);
+              }
               state.jobStartedAt = Date.now();
               startPollingJob(nextJobId, { fromQueue: true });
               promotedQueue = true;
