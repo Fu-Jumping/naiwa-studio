@@ -1,10 +1,10 @@
 # Naiwa Studio V2 预设数据结构与五层编译规范（Preset & Prompt Spec）
 
-> **适用范围**：本规范定义 `presets/` 目录下 7 个 V2 核心 JSON 文件（`schema_version: "2.0"`）的字段契约，以及 `app/prompt_compiler.py` 的五层提示词编译、创作类型隔离、防冲突让位与参考图路由规则。全部约束受 `tests/test_repo_hygiene.py`、`tests/test_prompt_compiler.py` 与 `tests/test_video_backends.py` 自动校验。
+> **适用范围**：本规范定义 `presets/` 目录下 8 个 V2 核心 JSON 文件（`schema_version: "2.0"`）的字段契约，以及 `app/prompt_compiler.py` 的五层提示词编译、创作类型隔离、防冲突让位与参考图路由规则。全部约束受 `tests/test_repo_hygiene.py`、`tests/test_prompt_compiler.py`、`tests/test_cloud_image_stage2.py` 与 `tests/test_video_backends.py` 自动校验。
 
 ---
 
-## 一、V2 七大预设文件总览
+## 一、V2 八大预设文件总览
 
 | 文件路径 | 核心职责 | 界面对应模块 |
 | --- | --- | --- |
@@ -14,6 +14,7 @@
 | `presets/actions.json` | 与风格和场景完全独立的纯「动作与表情」预设（11 项独立动作/神态，另含 `none` 自由动作，共 12 项） | 动作与表情下拉面板（两种创作类型通用） |
 | `presets/outfits.json` | 与风格、场景和动作完全独立的「装扮与道具」预设（7 项穿戴 `wear` + 9 项道具 `prop`，另含 `none`，共 17 项） | 装扮与道具下拉面板（两种创作类型通用） |
 | `presets/params.json` | 创作类型（`scene` / `sticker`）、8 档纯数字比例、1/2/4 数量、画质档位、后期配字样式、生图通道与默认值 | 创作类型切换、比例选择、张数、设置弹窗与后期配字弹窗 |
+| `presets/image_models.json` | 10 种云端生图协议模式、默认地址/模型/鉴权方式、模型别名与百炼路由提示 | 设置页云端生图协议下拉、默认回填与兼容说明 |
 | `presets/video_models.json` | 4 家云端视频平台 / 44 款在服模型能力表与 8 种体态安全微动预设 | 视频接口设置、动态视频生成弹窗与费用估算条 |
 
 ---
@@ -92,6 +93,13 @@
 - **能力约束字段**：每个模型声明 `modes`（`i2v`/`fl2v`/`r2v`/`t2v`）、`min_duration`/`max_duration`（全表范围 1–45 秒）、可选 `allowed_durations` 与 `quick_durations`、`resolutions`/`default_resolution`、可选 `max_duration_by_resolution`、`supports_audio_toggle`、`supports_negative_prompt`、`supports_server_cancel` 与参考 `pricing`（用于前端与后端统一校验及费用估算）。
 - **8 种体态安全微动预设（`motion_presets`）**：`gentle_blink`、`happy_bounce`、`nod_agree`、`head_shake`、`zoom_shock`、`laugh_shake`、`sleepy_sway`、`custom`；凡 `hand_use != "none"` 的预设均定义 `armless_text` 与 `quadruped_text`，图标均取自本地离线 Phosphor 图标库。
 - **视频提示词编译（`compile_video_prompt()`）**：独立于静图编译流程，按选中角色的解剖体态（双足 / 无手臂 / 四足）自动适配动作描述与反向约束；混合体态同框时按子群组分别归因，避免约束自相矛盾，且支持 `strict=True` 严格校验未知角色或预设 ID。
+
+### 2.8 `presets/image_models.json`（云端生图协议目录）
+
+顶层键：`schema_version` (`"2.0"`)、`defaults`（含 `protocol`、`auth_mode`、`key_pool_mode`、`model`、`api_base`）、`protocols`（10 项）、`provider_compat_note`。
+
+- **10 种协议模式**：`auto`、`openai_edits`、`openai_generations`、`openai_chat`、`gemini_native`、`dashscope_image`、`bfl_flux`、`fal_queue`、`comfyui`、`pollinations`。每项声明 `id`、`label`、`endpoint_hint`、`default_api_base`、`default_model`、`default_auth_mode`，部分协议附带 `model_aliases`、`compat_notes` 或 `model_routing_hints`（例如阿里云百炼同步多模态、旧版异步文生图与图像翻译的路由划分）。
+- **声明式传输与路由配置（`app/cloud_image_profiles.py`）**：与前端目录解耦，定义不可变的 `ImageWireProfile`（覆盖 10 种协议及硅基流动、火山方舟 / BytePlus Seedream、AiHubMix Doubao、智谱 CogView、QwenCloud 国际版等覆盖配置）与 `DashScopeRouteSpec` 模型族路由表，统一驱动尺寸格式、参考图槽位、异步取消策略与预览拼接规则。
 
 ---
 

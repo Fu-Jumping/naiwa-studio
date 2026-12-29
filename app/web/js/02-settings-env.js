@@ -9,6 +9,9 @@
     try {
       const updated = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify(patch) });
       serverSettings = updated;
+      if (typeof broadcastSyncEvent === "function") {
+        broadcastSyncEvent("settings_changed", { keys: Object.keys(patch || {}) });
+      }
       return true;
     } catch (err) {
       serverSettings = prev;
@@ -59,90 +62,825 @@
     });
   }
 
+  const _endpointPreviewTimers = { image: null, video: null };
+  const _endpointPreviewSeqs = { image: 0, video: 0 };
+  const _endpointPreviewCache = { image: "", video: "" };
+  const _keyManagerMeta = { image: new Map(), video: new Map() };
+
+  function _hashKeyMarker(raw) {
+    const s = String(raw || "");
+    if (!s) return "empty";
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) {
+      h ^= s.charCodeAt(i);
+      h = Math.imul(h, 16777619);
+    }
+    return `len${s.length}_${(h >>> 0).toString(16)}`;
+  }
+
+  function _parseCustomHeadersText(rawText) {
+    const txt = String(rawText || "").trim();
+    if (!txt) return {};
+    if (txt.startsWith("{")) {
+      try {
+        const obj = JSON.parse(txt);
+        if (obj && typeof obj === "object" && !Array.isArray(obj)) {
+          const out = {};
+          for (const [k, v] of Object.entries(obj)) {
+            if (String(k).trim()) out[String(k).trim()] = String(v ?? "").trim();
+          }
+          return out;
+        }
+      } catch (_) {
+        return {};
+      }
+    }
+    const out = {};
+    txt.split(/\r?\n/).forEach((line) => {
+      const idx = line.indexOf(":");
+      if (idx > 0) {
+        const k = line.slice(0, idx).trim();
+        const v = line.slice(idx + 1).trim();
+        if (k) out[k] = v;
+      }
+    });
+    return out;
+  }
+
+  function _formatCustomHeadersForInput(headersObj) {
+    if (!headersObj || typeof headersObj !== "object" || Array.isArray(headersObj)) return "";
+    const entries = Object.entries(headersObj).filter(([k]) => String(k).trim());
+    if (!entries.length) return "";
+    return entries.map(([k, v]) => `${k}: ${v}`).join("\n");
+  }
+
   function _resolvePreviewCloudProto(rawUrl, modelVal, protoSelVal) {
     if (protoSelVal && protoSelVal !== "auto") return protoSelVal;
-    const low = String(rawUrl || "").toLowerCase();
-    const lowM = String(modelVal || "").toLowerCase();
+    const baseClean = String(rawUrl || "").trim().replace(/#$/, "");
+    const lowM = String(modelVal || "").trim().toLowerCase();
+    let parseTarget = baseClean.toLowerCase();
+    if (parseTarget && !parseTarget.includes("://")) {
+      const firstSeg = parseTarget.split("/", 1)[0];
+      if (firstSeg.includes(".") || firstSeg.includes(":") || firstSeg === "localhost") {
+        parseTarget = `https://${parseTarget}`;
+      }
+    }
     let host = "";
     let path = "";
     let port = "";
     try {
-      const u = new URL(rawUrl.replace(/#$/, ""));
+      const u = new URL(parseTarget);
       host = (u.hostname || "").toLowerCase();
       path = (u.pathname || "").toLowerCase();
       port = u.port || "";
     } catch {
       return "openai_edits";
     }
-    if (path.includes("/compatible-mode")) return /edit|image-1|gpt-image/.test(lowM) ? "openai_edits" : "openai_generations";
+    const hasV1Seg = /\/v1(?=\/|$)/.test(path);
+    const hasV1BetaSeg = /\/v1beta(?=\/|$)/.test(path);
+    const isGeminiImageModel = lowM.includes("nano-banana") || (lowM.includes("gemini") && lowM.includes("image"));
+
+    if (path.includes("/compatible-mode")) {
+      return /edit|image-1|gpt-image/.test(lowM) ? "openai_edits" : "openai_generations";
+    }
+    if (host === "openrouter.ai" || host.endsWith(".openrouter.ai") || path.replace(/\/+$/, "").endsWith("/chat/completions")) {
+      return "openai_chat";
+    }
     if (host === "bfl.ai" || host.endsWith(".bfl.ai")) return "bfl_flux";
     if (host === "fal.run" || host.endsWith(".fal.run") || host === "fal.ai" || host.endsWith(".fal.ai")) return "fal_queue";
     if (host === "pollinations.ai" || host.endsWith(".pollinations.ai")) return "pollinations";
     if (port === "8188" || path.replace(/\/+$/, "").endsWith("/prompt")) return "comfyui";
-    if (host === "generativelanguage.googleapis.com") return "gemini_native";
-    if ((host === "dashscope.aliyuncs.com" || host === "dashscope-intl.aliyuncs.com" || host.endsWith(".maas.aliyuncs.com")) && !path.includes("/compatible-mode")) {
+    if (
+      host === "dashscope.aliyuncs.com" ||
+      host === "dashscope-intl.aliyuncs.com" ||
+      host === "maas.qianwenaiapi.com" ||
+      host.endsWith(".maas.aliyuncs.com")
+    ) {
       return "dashscope_image";
     }
-    if (path.replace(/\/+$/, "").endsWith("/chat/completions") || host.includes("openrouter.ai")) return "openai_chat";
-    if (lowM.includes("imagen") || lowM.includes("dall-e-3")) return "openai_generations";
-    if (low.includes("/images/generations")) return "openai_generations";
+    if (host === "siliconflow.cn" || host === "siliconflow.com" || host.endsWith(".siliconflow.cn") || host.endsWith(".siliconflow.com")) {
+      return "openai_generations";
+    }
+    if (host.startsWith("ark.") || host === "volces.com" || host.endsWith(".volces.com") || host === "bytepluses.com" || host.endsWith(".bytepluses.com")) {
+      return "openai_generations";
+    }
+    if (host === "open.bigmodel.cn") return "openai_generations";
+    if (host === "generativelanguage.googleapis.com") {
+      if (path.includes("/openai")) return isGeminiImageModel ? "openai_chat" : "openai_generations";
+      if (lowM.includes("imagen")) return "openai_generations";
+      return "gemini_native";
+    }
+    if (hasV1BetaSeg && !path.includes("/openai")) return "gemini_native";
+    if (path.replace(/\/+$/, "").endsWith("/images/generations")) return "openai_generations";
+    if (path.replace(/\/+$/, "").endsWith("/images/edits")) return "openai_edits";
+    if (
+      lowM.includes("flux-kontext") &&
+      !hasV1Seg &&
+      !host.includes("fal") &&
+      !host.includes("openai") &&
+      !host.includes("siliconflow") &&
+      !host.includes("openrouter") &&
+      !host.includes("aihubmix")
+    ) {
+      return "bfl_flux";
+    }
+    if (isGeminiImageModel) return hasV1Seg ? "openai_chat" : "gemini_native";
+    if (/seedream|kolors|imagen|dall-e-3|cogview|flux-kontext|wanx/.test(lowM)) return "openai_generations";
+    if (/dall-e-2|gpt-image|qwen-image/.test(lowM)) return "openai_edits";
     return "openai_edits";
   }
 
-  function updateCloudEndpointPreview() {
-    const previewEl = $("#cloud-endpoint-preview");
-    const urlInput = $("#cloud-url-input");
-    const modelInput = $("#cloud-model-input");
-    const protoSel = $("#cloud-protocol-select");
-    const exactSw = $("#cloud-exact-url-switch");
-    if (!previewEl || !urlInput) return;
+  function _localJoinEndpointPreview(baseRaw, suffix, { exactUrl = false, protocol = "" } = {}) {
+    const trimmed = String(baseRaw || "").trim();
+    if (!trimmed) return "";
+    const hashExact = trimmed.endsWith("#");
+    const isExact = Boolean(exactUrl) || hashExact;
+    const clean = trimmed.replace(/#+$/, "").replace(/\/+$/, "");
+    if (!clean || isExact) return clean;
+    const suf = suffix ? (suffix.startsWith("/") ? suffix : `/${suffix}`) : "";
+    if (!suf) return clean;
+    try {
+      const u = new URL(clean);
+      let bp = u.pathname.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
+      const lowBase = bp.toLowerCase();
+      const lowSuf = suf.toLowerCase();
+      const protoLow = String(protocol || "").toLowerCase();
+      const isOpenAiTarget = ["/v1/chat/completions", "/v1/images/generations", "/v1/images/edits"].includes(lowSuf) ||
+        ["openai_chat", "openai_generations", "openai_edits"].includes(protoLow);
+      if (u.hostname.toLowerCase() === "generativelanguage.googleapis.com" && /\/v1beta$/.test(lowBase) && !lowBase.includes("/openai") && isOpenAiTarget) {
+        bp = `${bp}/openai`;
+      }
+      const nextLow = bp.toLowerCase();
+      const verMatch = suf.match(/^((?:\/api)?\/v\d+(?:(?:alpha|beta)\d*)?)(\/.*)$/i);
+      if (nextLow.endsWith(lowSuf)) {
+        u.pathname = bp;
+      } else if (verMatch) {
+        const verPrefix = verMatch[1];
+        const restSuf = verMatch[2];
+        const lowVer = verPrefix.toLowerCase();
+        if (nextLow.endsWith(lowVer)) {
+          u.pathname = `${bp}${restSuf}`;
+        } else if ((lowVer === "/v1beta" || lowVer === "/api/v1") && /\/v1$/.test(nextLow)) {
+          u.pathname = `${bp.slice(0, -3)}${suf}`;
+        } else if (lowVer === "/v1" && /\/v\d+(?:(?:alpha|beta)\d*)?(?=\/|$)/i.test(nextLow)) {
+          u.pathname = `${bp}${restSuf}`;
+        } else if (/^\/v\d+(?:(?:alpha|beta)\d*)?$/i.test(lowVer) && /\/v\d+(?:(?:alpha|beta)\d*)?$/i.test(nextLow)) {
+          u.pathname = `${bp}${restSuf}`;
+        } else {
+          u.pathname = `${bp}${suf}`;
+        }
+      } else {
+        u.pathname = `${bp}${suf}`;
+      }
+      u.pathname = u.pathname.replace(/\/{2,}/g, "/");
+      return u.toString().replace(/%7Bprompt%7D/gi, "{prompt}");
+    } catch {
+      return `${clean}${suf}`;
+    }
+  }
+
+  function _updateSchemeWarn(warnElId, rawUrl) {
+    const el = document.getElementById(warnElId);
+    if (!el) return;
+    const trimmed = String(rawUrl || "").trim();
+    if (trimmed && !/^https?:\/\//i.test(trimmed)) {
+      el.textContent = "提醒：接口地址缺少 http:// 或 https:// 协议头，建议补全完整地址（如 https://api.openai.com/v1）";
+      el.hidden = false;
+    } else {
+      el.hidden = true;
+      el.textContent = "";
+    }
+  }
+
+  function _getSettingsVideoModelVal() {
+    const sel = $("#video-model-select");
+    const custom = $("#video-custom-model-input");
+    return sel?.value === "__custom__" ? (custom?.value || "").trim() : (sel?.value || "").trim();
+  }
+
+  function _getEndpointSuffixLocal(mode, { protocol = "auto", provider = "", dialect = "auto", model = "" } = {}) {
+    const safeModel = String(model || "").trim().replace(/^\/+|\/+$/g, "");
+    if (mode === "video") {
+      const dLow = String(dialect || "auto").toLowerCase();
+      if (dLow && dLow !== "auto") {
+        if (dLow === "kling_video") return "/v1/videos/image2video";
+        if (dLow === "gemini_veo") return `/v1beta/models/${safeModel || "veo-2.0-generate-001"}:predictLongRunning`;
+        const dMap = { openai_videos: "/v1/videos", newapi_video: "/v1/video/generations", chat_video: "/v1/chat/completions", duomi_video: "/v1/videos", grsai_video: "/v1/videos", suchuang_video: "/v1/videos" };
+        if (dMap[dLow]) return dMap[dLow];
+      }
+      const pLow = String(provider || "").toLowerCase();
+      if (pLow === "minimax_video" && /^(minimax-hailuo|i2v-01|t2v-01|s2v-01)/i.test(safeModel)) return "/v1/video_generation";
+      const pMap = { dashscope_wan: "/api/v1/services/aigc/video-generation/video-synthesis", minimax_video: "/v2/video_generation", volc_seedance: "/api/v3/contents/generations/tasks", openai_video: "/v1/videos" };
+      return pMap[pLow] || "/v1/videos";
+    }
+    const prLow = String(protocol || "auto").toLowerCase();
+    if (prLow === "gemini_native") return `/v1beta/models/${safeModel || "gemini-2.5-flash-image"}:generateContent`;
+    if (prLow === "bfl_flux") return `/v1/${safeModel || "flux-pro-1.1"}`;
+    if (prLow === "fal_queue") return `/${safeModel || "fal-ai/flux/dev"}`;
+    if (prLow === "dashscope_image") {
+      return /qwen-image|wan2\.6-image|edit/i.test(safeModel)
+        ? "/api/v1/services/aigc/multimodal-generation/generation"
+        : "/api/v1/services/aigc/text2image/image-synthesis";
+    }
+    if (prLow === "pollinations") return "/image/{prompt}";
+    const iMap = { openai_generations: "/v1/images/generations", openai_edits: "/v1/images/edits", openai_chat: "/v1/chat/completions", comfyui: "/prompt" };
+    return iMap[prLow] || "/v1/images/edits";
+  }
+
+  function syncEndpointPreview(mode = "image") {
+    const isVideo = mode === "video";
+    const previewEl = $(isVideo ? "#video-endpoint-preview" : "#cloud-endpoint-preview");
+    const urlInput = $(isVideo ? "#video-url-input" : "#cloud-url-input");
+    const warnId = isVideo ? "video-url-scheme-warn" : "cloud-url-scheme-warn";
+    if (!urlInput) return;
     const raw = (urlInput.value || "").trim();
+    _updateSchemeWarn(warnId, raw);
+    if (!previewEl) return;
     if (!raw) {
+      _endpointPreviewCache[mode] = "";
       previewEl.hidden = true;
       previewEl.textContent = "";
       return;
     }
-    const modelVal = (modelInput?.value || "gpt-image-1").trim() || "gpt-image-1";
+
+    const exactSw = $(isVideo ? "#video-exact-url-switch" : "#cloud-exact-url-switch");
     const isExact = Boolean(exactSw?.checked) || raw.endsWith("#");
-    const clean = raw.replace(/#$/, "").replace(/\/+$/, "");
-    let finalUrl = clean;
-    if (!isExact) {
-      const effProto = _resolvePreviewCloudProto(clean, modelVal, protoSel?.value || "auto");
-      const suffixMap = {
-        openai_edits: "/v1/images/edits",
-        openai_generations: "/v1/images/generations",
-        openai_chat: "/v1/chat/completions",
-        gemini_native: `/v1beta/models/${encodeURIComponent(modelVal.replace(/^models\//, ""))}:generateContent`,
-        dashscope_image: /qwen-image|wan2\.6-image|edit/i.test(modelVal)
-          ? "/api/v1/services/aigc/multimodal-generation/generation"
-          : "/api/v1/services/aigc/text2image/image-synthesis",
-        bfl_flux: `/v1/${modelVal.replace(/^\/+/, "")}`,
-        fal_queue: `/${modelVal.replace(/^\/+/, "")}`,
-        comfyui: "/prompt",
-        pollinations: clean.toLowerCase().includes("gen.pollinations.ai") ? "/image/{prompt}" : "/prompt/{prompt}",
-      };
-      const suf = suffixMap[effProto] || "/v1/images/edits";
+    const modelVal = isVideo
+      ? (_getSettingsVideoModelVal() || "")
+      : (($("#cloud-model-input")?.value || "gpt-image-1").trim() || "gpt-image-1");
+    const providerVal = isVideo ? ($("#video-provider-select")?.value || "dashscope_wan") : "";
+    const dialectVal = isVideo ? ($("#video-dialect-select")?.value || "auto") : "";
+    const rawProto = isVideo ? dialectVal : ($("#cloud-protocol-select")?.value || "auto");
+    const effProto = isVideo ? dialectVal : _resolvePreviewCloudProto(raw, modelVal, rawProto);
+
+    // Suppress static preview for protocols whose final route depends dynamically on runtime workflow (CS-UX-16)
+    if (!isVideo && !isExact && effProto === "comfyui") {
+      _endpointPreviewCache[mode] = raw.replace(/#+$/, "");
+      previewEl.textContent = `实际请求预览：${_endpointPreviewCache[mode]}/prompt（ComfyUI 将按本地工作流动态提交）`;
+      previewEl.hidden = false;
+      return;
+    }
+
+    const suffix = _getEndpointSuffixLocal(mode, { protocol: effProto, provider: providerVal, dialect: dialectVal, model: modelVal });
+    const localUrl = _localJoinEndpointPreview(raw, suffix, { exactUrl: isExact, protocol: effProto });
+    _endpointPreviewCache[mode] = localUrl;
+    const extraNote = (!isVideo && effProto === "pollinations")
+      ? "（实际会附带 width/height/seed/model/nologo 参数）"
+      : "";
+    previewEl.textContent = `实际请求预览：${localUrl}${extraNote}`;
+    previewEl.hidden = false;
+
+    // Debounced authoritative preview from backend POST /api/setup/preview-endpoint (UI-03)
+    clearTimeout(_endpointPreviewTimers[mode]);
+    const mySeq = ++_endpointPreviewSeqs[mode];
+    _endpointPreviewTimers[mode] = setTimeout(async () => {
       try {
-        const u = new URL(clean);
-        let bp = u.pathname.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
-        const verMatch = suf.match(/^((?:\/api)?\/v\d+(?:(?:alpha|beta)\d*)?)(\/.*)$/i);
-        if (bp.toLowerCase().endsWith(suf.toLowerCase())) {
-          u.pathname = bp;
-        } else if (verMatch && bp.toLowerCase().endsWith(verMatch[1].toLowerCase())) {
-          u.pathname = `${bp}${verMatch[2]}`;
-        } else if (verMatch && verMatch[1].toLowerCase() === "/v1" && /\/v\d+(?:(?:alpha|beta)\d*)?$/i.test(bp)) {
-          u.pathname = `${bp}${verMatch[2]}`;
-        } else {
-          u.pathname = `${bp}${suf}`;
-        }
-        u.pathname = u.pathname.replace(/\/{2,}/g, "/");
-        finalUrl = u.toString();
-      } catch {
-        finalUrl = `${clean}${suf}`;
+        const body = isVideo
+          ? { mode: "video", base_url: raw, provider: providerVal, dialect: dialectVal, model: modelVal, exact_url: isExact }
+          : { mode: "image", base_url: raw, protocol: effProto, model: modelVal, exact_url: isExact };
+        const res = await apiJson("/api/setup/preview-endpoint", {
+          method: "POST",
+          body: JSON.stringify(body),
+          timeoutMs: 8000,
+        });
+        if (mySeq !== _endpointPreviewSeqs[mode] || !res?.url) return;
+        const shownUrl = String(res.url).replace(/%7Bprompt%7D/gi, "{prompt}");
+        _endpointPreviewCache[mode] = shownUrl;
+        previewEl.textContent = `实际请求预览：${shownUrl}${extraNote}`;
+        previewEl.hidden = false;
+      } catch (_) {
+        // Keep exact local mirror fallback silently if backend preview endpoint is busy
+      }
+    }, 180);
+  }
+
+  function updateCloudEndpointPreview() {
+    syncEndpointPreview("image");
+  }
+
+  async function copyEndpointPreview(mode = "image") {
+    const isVideo = mode === "video";
+    const url = _endpointPreviewCache[mode] || ($(isVideo ? "#video-url-input" : "#cloud-url-input")?.value || "").trim();
+    if (!url) {
+      showToast("当前没有可复制的接口地址");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(url);
+      showToast("已复制接口地址预览");
+    } catch (_) {
+      showToast("当前环境不支持自动复制，请手动选择复制");
+    }
+  }
+
+  function resetEndpointBaseUrl(mode = "image") {
+    const isVideo = mode === "video";
+    if (isVideo) {
+      const provSel = $("#video-provider-select");
+      const urlInput = $("#video-url-input");
+      const exactSw = $("#video-exact-url-switch");
+      const provider = getVideoProviderMeta(provSel?.value || "") || getDefaultVideoProviderMeta();
+      if (urlInput && provider) urlInput.value = provider.default_api_base || "";
+      if (exactSw) exactSw.checked = false;
+      syncVideoRegionFromUrl();
+      updateVideoDomainWarnBox($("#video-domain-warn"), provider?.id || "", _getSettingsVideoModelVal(), urlInput?.value || "");
+    } else {
+      const protoSel = $("#cloud-protocol-select");
+      const urlInput = $("#cloud-url-input");
+      const exactSw = $("#cloud-exact-url-switch");
+      const pId = protoSel?.value || "auto";
+      const protos = imageModelsCatalog?.protocols || [];
+      const meta = protos.find((p) => p.id === pId);
+      if (urlInput) urlInput.value = meta?.default_api_base || "https://api.openai.com/v1";
+      if (exactSw) exactSw.checked = false;
+    }
+    syncEndpointPreview(mode);
+    invalidateCloudTestResult(mode);
+    showToast("已恢复预设默认地址");
+  }
+
+  function computeCloudConfigSignature(mode = "image") {
+    const isVideo = mode === "video";
+    if (isVideo) {
+      return JSON.stringify({
+        m: "video",
+        provider: $("#video-provider-select")?.value || "",
+        dialect: $("#video-dialect-select")?.value || "auto",
+        base: ($("#video-url-input")?.value || "").trim(),
+        model: _getSettingsVideoModelVal(),
+        auth: $("#video-auth-mode-select")?.value || "auto",
+        pool: $("#video-key-pool-mode-select")?.value || "client_rotate",
+        backup: ($("#video-backup-url-input")?.value || "").trim(),
+        exact: Boolean($("#video-exact-url-switch")?.checked),
+        lan: Boolean($("#video-allow-private-relay-switch")?.checked),
+        headers: ($("#video-custom-headers-input")?.value || "").trim(),
+        key: _hashKeyMarker(($("#video-key-input")?.value || "").trim()),
+      });
+    }
+    return JSON.stringify({
+      m: "image",
+      protocol: $("#cloud-protocol-select")?.value || "auto",
+      base: ($("#cloud-url-input")?.value || "").trim(),
+      model: ($("#cloud-model-input")?.value || "").trim(),
+      auth: $("#cloud-auth-mode-select")?.value || "auto",
+      pool: $("#cloud-key-pool-mode-select")?.value || "client_rotate",
+      backup: ($("#cloud-backup-url-input")?.value || "").trim(),
+      exact: Boolean($("#cloud-exact-url-switch")?.checked),
+      lan: Boolean($("#allow-private-relay-switch")?.checked),
+      headers: ($("#cloud-custom-headers-input")?.value || "").trim(),
+      key: _hashKeyMarker(($("#cloud-key-input")?.value || "").trim()),
+    });
+  }
+
+  function invalidateCloudTestResult(mode = "image") {
+    const isVideo = mode === "video";
+    const resBox = $(isVideo ? "#video-test-result" : "#cloud-test-result");
+    const lastSig = isVideo ? state.lastVideoTestSig : state.lastCloudTestSig;
+    const curSig = computeCloudConfigSignature(mode);
+    if (lastSig && curSig !== lastSig) {
+      if (isVideo) {
+        state.lastVideoTestSig = "";
+        state.lastVideoKeyResults = [];
+      } else {
+        state.lastCloudTestSig = "";
+        state.lastCloudKeyResults = [];
+      }
+      if (resBox && !resBox.hidden) {
+        resBox.className = "cloud-test-result";
+        resBox.textContent = "配置已修改，请重新点击测试连通以核验新设置。";
       }
     }
-    previewEl.textContent = `实际请求预览：${finalUrl}`;
-    previewEl.hidden = false;
+  }
+
+  function isSettingsDirty(scope = "all") {
+    const checkLocal = scope === "all" || scope === "local";
+    const checkCloud = scope === "all" || scope === "cloud";
+    const checkVideo = scope === "all" || scope === "video";
+    if (checkLocal) {
+      if (getSelectedLocalEngineMode() !== (serverSettings.local_backend_mode || "auto")) return true;
+      if ($("#local-qil-path-input") && ($("#local-qil-path-input").value || "").trim() !== (serverSettings.saved_local_qil_path || "")) return true;
+      if ($("#local-sdcpp-path-input") && ($("#local-sdcpp-path-input").value || "").trim() !== (serverSettings.saved_local_sdcpp_path || "")) return true;
+      if ($("#local-sdcpp-models-dir-input") && ($("#local-sdcpp-models-dir-input").value || "").trim() !== (serverSettings.saved_local_sdcpp_models_dir || "")) return true;
+      if ($("#local-sdcpp-vram-select") && ($("#local-sdcpp-vram-select").value || "auto") !== String(serverSettings.local_sdcpp_vram_gb || "auto")) return true;
+    }
+    if (checkCloud) {
+      if ($("#cloud-url-input") && ($("#cloud-url-input").value || "").trim() !== (serverSettings.cloud_api_base || "")) return true;
+      if ($("#cloud-model-input") && ($("#cloud-model-input").value || "").trim() !== (serverSettings.cloud_model || "gpt-image-1")) return true;
+      if ($("#cloud-protocol-select") && ($("#cloud-protocol-select").value || "auto") !== (serverSettings.cloud_protocol || "auto")) return true;
+      if ($("#cloud-auth-mode-select") && ($("#cloud-auth-mode-select").value || "auto") !== (serverSettings.cloud_auth_mode || "auto")) return true;
+      if ($("#cloud-key-pool-mode-select") && ($("#cloud-key-pool-mode-select").value || "client_rotate") !== (serverSettings.cloud_key_pool_mode || "client_rotate")) return true;
+      if ($("#cloud-backup-url-input") && ($("#cloud-backup-url-input").value || "").trim() !== (serverSettings.cloud_backup_base || "")) return true;
+      if ($("#cloud-exact-url-switch") && Boolean($("#cloud-exact-url-switch").checked) !== Boolean(serverSettings.cloud_exact_url)) return true;
+      if ($("#allow-private-relay-switch") && Boolean($("#allow-private-relay-switch").checked) !== Boolean(serverSettings.allow_private_cloud_relay)) return true;
+      if ($("#cloud-key-input") && ($("#cloud-key-input").value || "").trim() !== "") return true;
+      if ($("#cloud-custom-headers-input")) {
+        const curH = JSON.stringify(_parseCustomHeadersText($("#cloud-custom-headers-input").value));
+        const savedH = JSON.stringify(serverSettings.cloud_custom_headers || {});
+        if (curH !== savedH) return true;
+      }
+    }
+    if (checkVideo) {
+      if ($("#video-provider-select") && ($("#video-provider-select").value || "") !== (serverSettings.video_provider || $("#video-provider-select").value || "")) return true;
+      if ($("#video-url-input") && ($("#video-url-input").value || "").trim() !== (serverSettings.video_api_base || (getVideoProviderMeta($("#video-provider-select")?.value || "")?.default_api_base || ""))) return true;
+      const curVm = _getSettingsVideoModelVal();
+      if ($("#video-model-select") && serverSettings.video_model && curVm !== serverSettings.video_model) return true;
+      if ($("#video-dialect-select") && $("#video-provider-select")?.value === "openai_video" && ($("#video-dialect-select").value || "auto") !== (serverSettings.video_dialect || "auto")) return true;
+      if ($("#video-auth-mode-select") && ($("#video-auth-mode-select").value || "auto") !== (serverSettings.video_auth_mode || "auto")) return true;
+      if ($("#video-key-pool-mode-select") && ($("#video-key-pool-mode-select").value || "client_rotate") !== (serverSettings.video_key_pool_mode || "client_rotate")) return true;
+      if ($("#video-backup-url-input") && ($("#video-backup-url-input").value || "").trim() !== (serverSettings.video_backup_base || "")) return true;
+      if ($("#video-exact-url-switch") && Boolean($("#video-exact-url-switch").checked) !== Boolean(serverSettings.video_exact_url)) return true;
+      if ($("#video-key-input") && ($("#video-key-input").value || "").trim() !== "") return true;
+      if ($("#ffmpeg-path-input") && ($("#ffmpeg-path-input").value || "").trim() !== (serverSettings.saved_ffmpeg_path || "")) return true;
+      if ($("#video-custom-headers-input")) {
+        const curH = JSON.stringify(_parseCustomHeadersText($("#video-custom-headers-input").value));
+        const savedH = JSON.stringify(serverSettings.video_custom_headers || {});
+        if (curH !== savedH) return true;
+      }
+    }
+    return false;
+  }
+
+  function confirmDiscardUnsavedSettings() {
+    if (!isSettingsDirty("all")) return true;
+    return window.confirm("设置中有尚未保存的修改，确定放弃修改并关闭吗？");
+  }
+
+  async function fetchCloudModelList(mode = "image") {
+    const isVideo = mode === "video";
+    const btn = $(isVideo ? "#fetch-video-models-btn" : "#fetch-cloud-models-btn");
+    const resBox = $(isVideo ? "#video-test-result" : "#cloud-test-result");
+    const baseVal = ($(isVideo ? "#video-url-input" : "#cloud-url-input")?.value || "").trim();
+    const keyVal = ($(isVideo ? "#video-key-input" : "#cloud-key-input")?.value || "").trim();
+    if (!baseVal) {
+      showToast("请先填写接口地址后再拉取模型列表");
+      $(isVideo ? "#video-url-input" : "#cloud-url-input")?.focus();
+      return;
+    }
+    if (btn) btn.disabled = true;
+    try {
+      const payload = {
+        mode: isVideo ? "video" : "image",
+        api_base: baseVal,
+        api_key: keyVal,
+        protocol: isVideo ? "auto" : ($("#cloud-protocol-select")?.value || "auto"),
+        auth_mode: $(isVideo ? "#video-auth-mode-select" : "#cloud-auth-mode-select")?.value || "auto",
+        key_pool_mode: $(isVideo ? "#video-key-pool-mode-select" : "#cloud-key-pool-mode-select")?.value || "client_rotate",
+        exact_url: Boolean($(isVideo ? "#video-exact-url-switch" : "#cloud-exact-url-switch")?.checked) || baseVal.endsWith("#"),
+        allow_private_cloud_relay: Boolean($(isVideo ? "#video-allow-private-relay-switch" : "#allow-private-relay-switch")?.checked),
+      };
+      const hdrInput = $(isVideo ? "#video-custom-headers-input" : "#cloud-custom-headers-input");
+      if (hdrInput && hdrInput.value.trim()) {
+        payload.custom_headers = _parseCustomHeadersText(hdrInput.value);
+      }
+      const res = await apiJson("/api/setup/list-models", {
+        method: "POST",
+        body: JSON.stringify(payload),
+        timeoutMs: 25000,
+      });
+      if (!res.ok) {
+        const msg = res.message || "拉取模型列表失败";
+        if (resBox) { resBox.hidden = false; resBox.className = "cloud-test-result err"; resBox.textContent = msg; }
+        showToast(msg);
+        return;
+      }
+      if (!res.supported) {
+        const msg = res.message || "当前协议不提供免扣费模型列表接口，请手动填写模型名";
+        if (resBox) { resBox.hidden = false; resBox.className = "cloud-test-result"; resBox.textContent = msg; }
+        showToast(msg);
+        return;
+      }
+      const models = Array.isArray(res.models) ? res.models : [];
+      if (isVideo) state.lastFetchedVideoModels = models;
+      else state.lastFetchedCloudModels = models;
+
+      const dl = $(isVideo ? "#video-models-datalist" : "#cloud-models-datalist");
+      if (dl) {
+        dl.textContent = "";
+        const targetBucket = isVideo ? "video" : "image";
+        const ordered = [
+          ...models.filter((m) => (m.bucket || m.type) === targetBucket),
+          ...models.filter((m) => (m.bucket || m.type) !== targetBucket),
+        ];
+        ordered.forEach((m) => {
+          const mid = typeof m === "string" ? m : String(m?.id || m?.name || "").trim();
+          if (!mid) return;
+          const opt = document.createElement("option");
+          opt.value = mid;
+          dl.appendChild(opt);
+        });
+      }
+      const b = res.model_buckets || {};
+      const bucketNote = `（生图 ${b.image ?? 0} / 视频 ${b.video ?? 0} / 对话 ${b.chat ?? 0}）`;
+      const zeroNote = res.zero_charge_notice ? ` · ${res.zero_charge_notice}` : " · 仅只读查询，不会触发付费生成";
+      const okMsg = `已获取 ${res.model_count ?? models.length} 个模型${bucketNote}${zeroNote}`;
+      if (resBox) { resBox.hidden = false; resBox.className = "cloud-test-result ok"; resBox.textContent = okMsg; }
+      showToast(`已拉取 ${res.model_count ?? models.length} 个模型，点击模型框可下拉选择`);
+    } catch (err) {
+      if (resBox) { resBox.hidden = false; resBox.className = "cloud-test-result err"; resBox.textContent = err.message; }
+      showToast(err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function _maskKeyPreview(rawKey) {
+    const s = String(rawKey || "").trim();
+    if (!s) return "(空)";
+    if (s.length <= 8) return `${s.slice(0, 2)}****`;
+    return `${s.slice(0, 4)}…${s.slice(-4)}`;
+  }
+
+  function _splitRawKeyInput(raw) {
+    return String(raw || "")
+      .split(/[,，;\n\r]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  function renderKeyManagerPanel(mode = "image") {
+    const isVideo = mode === "video";
+    const panel = $(isVideo ? "#video-key-manager-panel" : "#cloud-key-manager-panel");
+    const keyInput = $(isVideo ? "#video-key-input" : "#cloud-key-input");
+    if (!panel || !keyInput) return;
+
+    const metaMap = _keyManagerMeta[mode];
+    const probeResults = isVideo ? (state.lastVideoKeyResults || []) : (state.lastCloudKeyResults || []);
+    const keys = _splitRawKeyInput(keyInput.value);
+
+    // Ensure metadata entries exist for each active token (never saved to localStorage)
+    const seen = new Set();
+    const rows = keys.map((k, idx) => {
+      const id = _hashKeyMarker(k);
+      const isDup = seen.has(k);
+      seen.add(k);
+      if (!metaMap.has(id)) metaMap.set(id, { enabled: true, note: "" });
+      const meta = metaMap.get(id);
+      const probe = probeResults[idx] || null;
+      return { raw: k, id, idx, isDup, enabled: meta.enabled !== false, note: meta.note || "", probe };
+    });
+
+    panel.textContent = "";
+    const head = document.createElement("div");
+    head.className = "key-manager-head";
+    head.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;margin-block-end:8px;";
+    const title = document.createElement("strong");
+    title.textContent = `多密钥管理（当前待保存 ${rows.length} 把）`;
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "mini-action-btn";
+    closeBtn.textContent = "收起";
+    closeBtn.addEventListener("click", () => { panel.hidden = true; });
+    head.append(title, closeBtn);
+    panel.appendChild(head);
+
+    if (rows.length === 0 && probeResults.length > 0) {
+      const hint = document.createElement("div");
+      hint.style.cssText = "font-size:12px;color:var(--text-muted);margin-block-end:6px;";
+      hint.textContent = "以下为已保存密钥池的最近测活结果：";
+      panel.appendChild(hint);
+      probeResults.forEach((pr, idx) => {
+        const line = document.createElement("div");
+        line.style.cssText = "display:flex;align-items:center;gap:8px;padding:4px 0;font-size:12px;";
+        line.innerHTML = `<span class="status-pill ${pr.ok ? "ok" : "warn"}">${pr.ok ? "可用" : "异常"}</span><span>#${idx + 1} ${escHtml(pr.key_masked || pr.masked || "密钥")}</span><span style="color:var(--text-muted)">${escHtml(pr.latency_ms ? `${pr.latency_ms}ms` : "")} ${escHtml(pr.message || pr.error || "")}</span>`;
+        panel.appendChild(line);
+      });
+    } else if (rows.length === 0) {
+      const empty = document.createElement("div");
+      empty.style.cssText = "font-size:12px;color:var(--text-muted);margin-block-end:6px;";
+      empty.textContent = "当前输入框暂无新密钥；可在下方逐把添加，或直接在主密码框粘贴（支持逗号/换行分隔）。";
+      panel.appendChild(empty);
+    }
+
+    const syncBack = (nextList) => {
+      keyInput.value = nextList.join(", ");
+      invalidateCloudTestResult(mode);
+      renderKeyManagerPanel(mode);
+    };
+
+    rows.forEach((r) => {
+      const rowEl = document.createElement("div");
+      rowEl.className = "key-manager-row";
+      rowEl.style.cssText = "display:grid;grid-template-columns:auto 1fr 110px auto auto;gap:6px;align-items:center;margin-block-end:6px;";
+      const enCb = document.createElement("input");
+      enCb.type = "checkbox";
+      enCb.checked = r.enabled;
+      enCb.title = "启用或暂存（取消勾选会移出待保存池）";
+      enCb.addEventListener("change", () => {
+        metaMap.set(r.id, { ...metaMap.get(r.id), enabled: enCb.checked });
+        if (!enCb.checked) showToast(`已标记停用 ${_maskKeyPreview(r.raw)}（保存前可随时恢复）`);
+      });
+
+      const codeSpan = document.createElement("span");
+      codeSpan.style.cssText = "font-size:12px;font-family:monospace;";
+      codeSpan.textContent = `#${r.idx + 1} ${_maskKeyPreview(r.raw)}${r.isDup ? "（重复）" : ""}`;
+
+      const noteIn = document.createElement("input");
+      noteIn.type = "text";
+      noteIn.className = "popover-input";
+      noteIn.placeholder = "备注";
+      noteIn.value = r.note;
+      noteIn.addEventListener("input", () => {
+        metaMap.set(r.id, { ...metaMap.get(r.id), note: noteIn.value });
+      });
+
+      const stBadge = document.createElement("span");
+      stBadge.className = `status-pill${r.probe ? (r.probe.ok ? " ok" : " warn") : ""}`;
+      stBadge.textContent = r.probe ? (r.probe.ok ? `正常${r.probe.latency_ms ? ` ${r.probe.latency_ms}ms` : ""}` : "异常") : "未测";
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "icon-btn icon-btn-sm";
+      delBtn.title = "移除此密钥";
+      delBtn.setAttribute("aria-label", `移除密钥 #${r.idx + 1}`);
+      delBtn.innerHTML = '<i class="ph ph-trash" aria-hidden="true"></i>';
+      delBtn.addEventListener("click", () => {
+        const next = keys.filter((_, i) => i !== r.idx);
+        syncBack(next);
+      });
+
+      rowEl.append(enCb, codeSpan, noteIn, stBadge, delBtn);
+      panel.appendChild(rowEl);
+    });
+
+    const addBar = document.createElement("div");
+    addBar.style.cssText = "display:flex;gap:6px;margin-block-start:8px;";
+    const addIn = document.createElement("input");
+    addIn.type = "password";
+    addIn.className = "popover-input";
+    addIn.placeholder = "粘贴一把新密钥…";
+    addIn.style.flex = "1";
+    const addBtn = document.createElement("button");
+    addBtn.type = "button";
+    addBtn.className = "pill-btn";
+    addBtn.textContent = "添加";
+    addBtn.addEventListener("click", () => {
+      const val = addIn.value.trim();
+      if (!val) return;
+      if (keys.includes(val)) {
+        showToast("这把密钥已在列表中");
+        return;
+      }
+      syncBack([...keys, val]);
+    });
+    addBar.append(addIn, addBtn);
+    panel.appendChild(addBar);
+  }
+
+  async function loadRecoveryJobs({ silent = false } = {}) {
+    const listEl = $("#recovery-jobs-list");
+    const badgeBtn = $("#open-recovery-jobs-btn");
+    try {
+      const res = await apiJson("/api/video/recovery-jobs", { timeoutMs: 15000 });
+      const jobs = Array.isArray(res?.jobs) ? res.jobs : [];
+      if (badgeBtn) {
+        const count = jobs.length;
+        const lbl = badgeBtn.querySelector("span") || badgeBtn;
+        lbl.textContent = count > 0 ? `待恢复视频 (${count})` : "待恢复视频";
+      }
+      if (!listEl) return jobs;
+      listEl.textContent = "";
+      if (!jobs.length) {
+        listEl.innerHTML = '<div class="empty-state">当前没有待恢复的云端视频任务。</div>';
+        return jobs;
+      }
+      jobs.forEach((job) => {
+        const row = document.createElement("div");
+        row.className = "recovery-job-row";
+        row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--border);border-radius:10px;margin-block-end:6px;";
+        const meta = document.createElement("div");
+        meta.style.cssText = "display:flex;flex-direction:column;gap:2px;min-inline-size:0;flex:1;";
+        const tsStr = job.submittedAt ? new Date(job.submittedAt * 1000).toLocaleString() : "时间未知";
+        const tags = [
+          job.hasLocalMp4 ? "已下载到本地" : "",
+          job.expired ? "已过期" : "",
+          job.pausedReason === "shutdown" ? "退出前暂停" : "",
+        ].filter(Boolean).join(" · ");
+        meta.innerHTML = `<strong>${escHtml(job.label || "云端视频")} · ${escHtml(job.model || job.provider || "")}</strong><span style="font-size:12px;color:var(--text-muted)">${escHtml(tsStr)} · ${escHtml(job.resolution || "")}${tags ? ` · ${escHtml(tags)}` : ""}${job.skipReason ? ` · ${escHtml(job.skipReason)}` : ""}</span>`;
+
+        const acts = document.createElement("div");
+        acts.style.cssText = "display:flex;gap:6px;";
+        const retryBtn = document.createElement("button");
+        retryBtn.type = "button";
+        retryBtn.className = "pill-btn pill-btn-accent";
+        retryBtn.textContent = "重试恢复";
+        retryBtn.disabled = Boolean(job.expired) && !job.hasLocalMp4;
+        retryBtn.addEventListener("click", async () => {
+          retryBtn.disabled = true;
+          try {
+            const ret = await apiJson(`/api/video/recovery-jobs/${encodeURIComponent(job.jobId)}/retry`, { method: "POST", body: "{}" });
+            if (ret?.job) {
+              trackVideoJob(ret.job, Date.now());
+              acquireWakeLockIfEnabled();
+              ensureVideoPolling();
+            }
+            showToast(ret?.message || "已重新拉起视频恢复轮询");
+            broadcastSyncEvent("recovery_changed", {});
+            loadRecoveryJobs({ silent: true });
+          } catch (err) {
+            showToast(err.message);
+            retryBtn.disabled = false;
+          }
+        });
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "pill-btn";
+        delBtn.textContent = "放弃";
+        delBtn.addEventListener("click", async () => {
+          if (!window.confirm(`确定放弃并移除待恢复任务“${job.label || job.jobId}”吗？`)) return;
+          try {
+            await apiJson(`/api/video/recovery-jobs/${encodeURIComponent(job.jobId)}`, { method: "DELETE" });
+            showToast("已移除待恢复视频任务");
+            broadcastSyncEvent("recovery_changed", {});
+            loadRecoveryJobs({ silent: true });
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+        acts.append(retryBtn, delBtn);
+        row.append(meta, acts);
+        listEl.appendChild(row);
+      });
+      return jobs;
+    } catch (err) {
+      if (!silent) showToast(`读取待恢复视频失败：${err.message}`);
+      return [];
+    }
+  }
+
+  async function loadTrashItems({ silent = false } = {}) {
+    const listEl = $("#trash-list");
+    if (!listEl) return [];
+    try {
+      const res = await apiJson("/api/trash", { timeoutMs: 15000 });
+      const items = Array.isArray(res?.items) ? res.items : [];
+      listEl.textContent = "";
+      if (!items.length) {
+        listEl.innerHTML = '<div class="empty-state">回收站是空的（删除的作品会在这里保留 7 天）。</div>';
+        return items;
+      }
+      const nowSec = Date.now() / 1000;
+      items.forEach((entry) => {
+        const firstWork = Array.isArray(entry.items) && entry.items[0] ? entry.items[0] : null;
+        const row = document.createElement("div");
+        row.className = "trash-item-row";
+        row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--border);border-radius:10px;margin-block-end:6px;";
+        const meta = document.createElement("div");
+        meta.style.cssText = "display:flex;align-items:center;gap:10px;min-inline-size:0;flex:1;";
+        const thumbUrl = firstWork ? getWorkDisplayUrl(firstWork) : VIDEO_PLACEHOLDER_POSTER;
+        const remainDays = entry.expiresAt ? Math.max(0, Math.ceil((entry.expiresAt - nowSec) / 86400)) : 7;
+        const label = firstWork?.label || entry.sessionTitle || (entry.kind === "run" ? "已删除版本" : "已删除作品");
+        meta.innerHTML = `<img src="${escHtml(thumbUrl)}" alt="" style="width:42px;height:42px;border-radius:8px;object-fit:cover;flex-shrink:0;" /><div style="display:flex;flex-direction:column;gap:2px;min-inline-size:0;"><strong>${escHtml(label)}</strong><span style="font-size:12px;color:var(--text-muted)">来自「${escHtml(entry.sessionTitle || "创作会话")}」 · 约剩 ${remainDays} 天</span></div>`;
+
+        const acts = document.createElement("div");
+        acts.style.cssText = "display:flex;gap:6px;";
+        const restoreBtn = document.createElement("button");
+        restoreBtn.type = "button";
+        restoreBtn.className = "pill-btn pill-btn-accent";
+        restoreBtn.textContent = "恢复";
+        restoreBtn.addEventListener("click", async () => {
+          restoreBtn.disabled = true;
+          try {
+            const ret = await apiJson(`/api/trash/${encodeURIComponent(entry.id)}/restore`, { method: "POST", body: "{}" });
+            if (Array.isArray(ret?.sessions)) {
+              mergeSessionsFromServer(ret.sessions);
+              lastMultiStageSig = "";
+              lastWorksRenderSig = "";
+              renderHistory();
+              syncStudioUI();
+            }
+            broadcastSyncEvent("trash_changed", {});
+            showToast("已恢复到原创作会话");
+            loadTrashItems({ silent: true });
+          } catch (err) {
+            showToast(err.message);
+            restoreBtn.disabled = false;
+          }
+        });
+        const purgeBtn = document.createElement("button");
+        purgeBtn.type = "button";
+        purgeBtn.className = "pill-btn";
+        purgeBtn.textContent = "永久删除";
+        purgeBtn.addEventListener("click", async () => {
+          if (!window.confirm(`确定永久删除“${label}”吗？删除后无法恢复。`)) return;
+          try {
+            await apiJson(`/api/trash/${encodeURIComponent(entry.id)}`, { method: "DELETE" });
+            broadcastSyncEvent("trash_changed", {});
+            showToast("已永久删除");
+            loadTrashItems({ silent: true });
+          } catch (err) {
+            showToast(err.message);
+          }
+        });
+        acts.append(restoreBtn, purgeBtn);
+        row.append(meta, acts);
+        listEl.appendChild(row);
+      });
+      return items;
+    } catch (err) {
+      if (!silent) showToast(`读取回收站失败：${err.message}`);
+      return [];
+    }
   }
 
   function _setSelectValueSafe(sel, val, fallback = "auto") {
@@ -196,6 +934,7 @@
     const allowLan = $("#allow-private-relay-switch");
     const vAllowLan = $("#video-allow-private-relay-switch");
     const clearKeyBtn = $("#clear-cloud-key-btn");
+    const customHeadersIn = $("#cloud-custom-headers-input");
     if (cloudProto) _setSelectValueSafe(cloudProto, serverSettings.cloud_protocol || "auto", "auto");
     if (cloudUrl) cloudUrl.value = serverSettings.cloud_api_base || "";
     if (cloudModel) cloudModel.value = serverSettings.cloud_model || "gpt-image-1";
@@ -205,7 +944,8 @@
     if (cloudExact) cloudExact.checked = Boolean(serverSettings.cloud_exact_url);
     if (allowLan) allowLan.checked = Boolean(serverSettings.allow_private_cloud_relay);
     if (vAllowLan) vAllowLan.checked = Boolean(serverSettings.allow_private_cloud_relay);
-    updateCloudEndpointPreview();
+    if (customHeadersIn) customHeadersIn.value = _formatCustomHeadersForInput(serverSettings.cloud_custom_headers);
+    syncEndpointPreview("image");
     if (cloudKey) {
       cloudKey.value = "";
       cloudKey.placeholder = serverSettings.cloud_api_key_set
@@ -511,12 +1251,33 @@
         resBox.hidden = true;
         resBox.textContent = "";
       }
+      state.lastVideoTestSig = "";
+      state.lastVideoKeyResults = [];
       if (customModelInput) {
         customModelInput.value = "";
         customModelInput.hidden = true;
       }
       const dialectReset = $("#video-dialect-select");
       if (dialectReset) dialectReset.value = "auto";
+      // UI-05: Reset previous provider's auth mode, key pool, backup URL, key input, placeholder, clear button, custom headers
+      const authSel = $("#video-auth-mode-select");
+      if (authSel) authSel.value = "auto";
+      const poolSel = $("#video-key-pool-mode-select");
+      if (poolSel) poolSel.value = "client_rotate";
+      const backupIn = $("#video-backup-url-input");
+      if (backupIn) backupIn.value = "";
+      const vHdrIn = $("#video-custom-headers-input");
+      if (vHdrIn) vHdrIn.value = "";
+      const keyIn = $("#video-key-input");
+      const clearBtn = $("#clear-video-key-btn");
+      const matchesSavedProv = Boolean(serverSettings.video_provider && provider.id === serverSettings.video_provider);
+      if (keyIn) {
+        keyIn.value = "";
+        keyIn.placeholder = (matchesSavedProv && serverSettings.video_api_key_set)
+          ? `已配置密钥（${serverSettings.video_api_key_masked}），留空则保持不变`
+          : "请输入该平台的视频 API Key（切换平台需重新填写）";
+      }
+      if (clearBtn) clearBtn.hidden = !(matchesSavedProv && serverSettings.video_api_key_set);
     }
 
     if (regSel) {
@@ -591,6 +1352,7 @@
       ? (customModelInput?.value || "").trim()
       : (modelSel?.value || "");
     updateVideoDomainWarnBox($("#video-domain-warn"), provider.id, effModel, urlInput?.value || "");
+    syncEndpointPreview("video");
   }
 
   function hydrateVideoSettingsInputs() {
@@ -605,6 +1367,7 @@
     const backupInput = $("#video-backup-url-input");
     const exactSw = $("#video-exact-url-switch");
     const vLanSw = $("#video-allow-private-relay-switch");
+    const vHdrIn = $("#video-custom-headers-input");
     if (!provSel) return;
     if (serverSettings.video_provider) provSel.value = serverSettings.video_provider;
     if (urlInput) urlInput.value = serverSettings.video_api_base || getVideoProviderMeta(provSel.value)?.default_api_base || "";
@@ -615,6 +1378,7 @@
     if (backupInput) backupInput.value = serverSettings.video_backup_base || "";
     if (exactSw) exactSw.checked = Boolean(serverSettings.video_exact_url);
     if (vLanSw) vLanSw.checked = Boolean(serverSettings.allow_private_cloud_relay);
+    if (vHdrIn) vHdrIn.value = _formatCustomHeadersForInput(serverSettings.video_custom_headers);
     if (keyInput) {
       keyInput.value = "";
       keyInput.placeholder = serverSettings.video_api_key_set
@@ -628,6 +1392,7 @@
         ? `自动检测到：${environment.ffmpeg_path}`
         : "留空自动探测本机 FFmpeg";
     }
+    syncEndpointPreview("video");
   }
 
   function isChannelConfigured(channel) {

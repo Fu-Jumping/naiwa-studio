@@ -56,10 +56,12 @@
     const diag = state.lastErrorDiagnostic;
     if (!diag || !diag.message) {
       card.hidden = true;
+      if (typeof _renderToastStack === "function") _renderToastStack();
       return;
     }
     if (diag.sessionId && state.activeSessionId && diag.sessionId !== state.activeSessionId) {
       card.hidden = true;
+      if (typeof _renderToastStack === "function") _renderToastStack();
       return;
     }
     if (badge) badge.textContent = ERROR_CATEGORY_LABELS[diag.category] || "接口异常";
@@ -67,6 +69,18 @@
     const hasTraces = diag.traceIds && typeof diag.traceIds === "object" && Object.keys(diag.traceIds).length > 0;
     if (copyBtn) copyBtn.hidden = !hasTraces;
     card.hidden = false;
+    if (typeof _renderToastStack === "function") _renderToastStack();
+  }
+
+  function _syncCancelButtonState(btn, jobId) {
+    if (!btn) return;
+    const isCancelling = Boolean(jobId && state.cancellingJobIds?.has(jobId));
+    btn.disabled = isCancelling;
+    if (btn.id === "single-cancel-gen-btn") {
+      btn.textContent = isCancelling ? "取消中…" : "取消生成";
+    } else {
+      btn.textContent = isCancelling ? "取消中…" : "取消";
+    }
   }
 
   function syncStudioUI() {
@@ -83,6 +97,17 @@
     const isRunningThisRun = isJobActive && !activeJob.rerollWorkId && activeJob.runId === run.id;
     const isRerollingInRun = isJobActive && !!activeJob.rerollWorkId && (run.items || []).some((it) => it.id === activeJob.rerollWorkId);
 
+    // Explicit finite stage state machine (CS-UX-20)
+    if (isRunningThisRun || isRerollingInRun) {
+      state.stageState = activeJob?.status === "cancelling" ? "cancelled" : "awaiting";
+    } else if (run.items.length > 0) {
+      state.stageState = "ready";
+    } else if (state.lastErrorDiagnostic && (!state.lastErrorDiagnostic.sessionId || state.lastErrorDiagnostic.sessionId === state.activeSessionId)) {
+      state.stageState = "failed";
+    } else {
+      state.stageState = "idle";
+    }
+
     renderConflictBanner();
     renderErrorDiagnosticCard();
 
@@ -93,6 +118,10 @@
     $("#batch-artwork-stage").hidden = !isMultiStage;
 
     if (isMultiStage) {
+      // E2E-05: Always reset hidden single-artwork progress overlay when switching to multi-image stage!
+      const singleOverlay = $("#gen-progress-overlay");
+      if (singleOverlay) singleOverlay.hidden = true;
+      _syncCancelButtonState($("#multi-cancel-gen-btn"), isRunningThisRun || isRerollingInRun ? activeJob?.id : null);
       renderMultiStage(run, isRunningThisRun || isRerollingInRun ? activeJob : null);
     } else {
       lastMultiStageSig = "";
@@ -114,6 +143,8 @@
       const dlBtn = $("#download-stage-btn");
 
       if (emptyPlaceholder) emptyPlaceholder.hidden = !isIdleEmpty;
+      const blankT2vBtn = $("#blank-t2v-btn");
+      if (blankT2vBtn) blankT2vBtn.hidden = !isIdleEmpty;
       artworkFrame.hidden = isIdleEmpty;
       if (actionBar) actionBar.hidden = !item;
 
@@ -129,13 +160,14 @@
           stageImg.removeAttribute("src");
           $("#caption-overlay").hidden = true;
           if (stageVideo) {
+            stageVideo.preload = "metadata";
             if (stageVideo.dataset.currentSrc !== vidUrl) {
               stageVideo.src = vidUrl;
               stageVideo.dataset.currentSrc = vidUrl;
             }
             if (rawPoster) stageVideo.poster = safeAssetUrl(rawPoster);
             else stageVideo.removeAttribute("poster");
-            stageVideo.hidden = false;
+            stageVideo.hidden = !vidUrl;
           }
           if (vidGenBtn) vidGenBtn.hidden = true;
           if (vidDetailBtn) vidDetailBtn.hidden = false;
@@ -217,8 +249,10 @@
         const pct = activeJob.stepTotal > 0 ? Math.max(8, Math.round((activeJob.stepCurrent / activeJob.stepTotal) * 100)) : 12;
         $("#progress-step").textContent = `${activeJob.stageText || "正在生成…"}${formatElapsed(activeStartedAt)}`;
         $("#progress-bar-fill").style.inlineSize = `${pct}%`;
+        _syncCancelButtonState($("#single-cancel-gen-btn"), activeJob.id);
       } else {
         singleOverlay.hidden = true;
+        _syncCancelButtonState($("#single-cancel-gen-btn"), null);
       }
     }
 
@@ -371,8 +405,10 @@
 
     const banner = $("#multi-streaming-banner");
     if (runningJob) {
+      const isVidRun = Boolean(runningJob.jobType === "video" || state.activeVideoJobs?.has(runningJob.id));
+      const runStartedAt = isVidRun ? (videoJobStartedAts.get(runningJob.id) || state.videoJobStartedAt) : state.jobStartedAt;
       banner.hidden = false;
-      $("#multi-streaming-text").textContent = `${runningJob.stageText || "正在生成…"}${formatElapsed(state.jobStartedAt)}`;
+      $("#multi-streaming-text").textContent = `${runningJob.stageText || "正在生成…"}${formatElapsed(runStartedAt)}`;
       const overallPct = Math.min(
         98,
         Math.round(

@@ -233,28 +233,51 @@
     vgenModel: "wan2.6-i2v-flash",
     vgenDurationSec: 5,
     vgenAutoGifTouched: false,
+    vgenSeed: "",
+    vgenWatermark: false,
+    vgenShowAllRefs: false,
+    vgenRefSearch: "",
+    vgenDraftEpoch: 0,
     isSubmittingVideo: false,
     isClippingGif: false,
+    activeClippingWorkIds: new Set(),
+    activeTranscodeCount: 0,
+    cancellingJobIds: new Set(),
     queuedJobIds: [],
     isSubmitting: false,
     jobStartedAt: 0,
+    stageState: "idle",
+    detailVideoStateKey: "",
+    detailVideoStatus: "idle",
     lastConflictContext: null,
     lastErrorDiagnostic: null,
     pendingUploadReturnToStudio: false,
     draftVersionSessionId: null,
+    draftBySessionId: new Map(),
+    lastCloudTestSig: "",
+    lastVideoTestSig: "",
+    lastCloudKeyResults: [],
+    lastVideoKeyResults: [],
+    lastFetchedCloudModels: [],
+    lastFetchedVideoModels: [],
   };
 
   const CAPTION_MAX_USER_SPANS = 24;
   const CAPTION_MAX_PERSISTED_SPANS = 64;
+  const TAB_INSTANCE_ID = `tab_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const SYNC_CHANNEL_NAME = "naiwa-studio-sync";
+  const SYNC_STORAGE_KEY = "nawa-v2-sync-event";
+  const DEFAULT_API_TIMEOUT_MS = 30000;
   let lastMultiStageSig = "";
+  let lastWorksRenderSig = "";
+  let lastTabSyncAt = Date.now();
   let pollTimer = null;
   let pollSeq = 0;
   let pollAbort = null;
   let pollFailCount = 0;
-  let videoPollTimer = null;
-  let videoPollSeq = 0;
-  let videoPollAbort = null;
-  let videoPollFailCount = 0;
+  const videoPollTimers = new Map();
+  const videoPollAborts = new Map();
+  const videoPollEpochs = new Map();
   const videoJobFailCounts = new Map();
   const videoJobStartedAts = new Map();
   const queuedJobRunIds = new Map();
@@ -264,6 +287,8 @@
   let isSavingCustomChar = false;
   let isApplyingCaption = false;
   let isOnboardingRunning = false;
+  let syncBroadcastChannel = null;
+  let isHandlingSyncEvent = false;
   let postCapPreviewTimer = null;
   let postCapPreviewAbort = null;
   let postCapPreviewSeq = 0;
@@ -536,12 +561,16 @@
       .replace(/'/g, "&#39;");
   }
 
-  function safeAssetUrl(url) {
+  function safeAssetUrl(url, fallback = "assets/showcase/rainy_store_naiwa.png") {
     const clean = String(url || "").trim();
     if (/^(assets|data)\/[a-zA-Z0-9_./-]+$/.test(clean) && !clean.includes("..")) {
       return clean;
     }
-    return "assets/showcase/rainy_store_naiwa.png";
+    return fallback;
+  }
+
+  function safeVideoAssetUrl(url) {
+    return safeAssetUrl(url, "");
   }
 
   function formatElapsed(startMs) {
@@ -552,17 +581,86 @@
     return ` · 已耗时 ${mm}:${ss}`;
   }
 
-  async function apiJson(url, options = {}) {
-    const opts = {
-      headers: { "Content-Type": "application/json", ...(options.headers || {}) },
-      ...options,
-    };
-    const resp = await fetch(url, opts);
-    const data = await resp.json().catch(() => ({}));
-    if (!resp.ok) {
-      throw new Error(data.error || `请求失败（HTTP ${resp.status}）`);
+  function _createMergedTimeoutSignal(externalSignal, timeoutMs) {
+    const ms = Number(timeoutMs);
+    if (!Number.isFinite(ms) || ms <= 0) {
+      return { signal: externalSignal || undefined, cleanup: () => {}, didTimeout: () => false };
     }
-    return data;
+    const controller = new AbortController();
+    let timedOut = false;
+    let onExtAbort = null;
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try { controller.abort(new DOMException("timeout", "TimeoutError")); } catch (_) { controller.abort(); }
+    }, ms);
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        clearTimeout(timer);
+        try { controller.abort(externalSignal.reason); } catch (_) { controller.abort(); }
+      } else {
+        onExtAbort = () => {
+          clearTimeout(timer);
+          try { controller.abort(externalSignal.reason); } catch (_) { controller.abort(); }
+        };
+        externalSignal.addEventListener("abort", onExtAbort, { once: true });
+      }
+    }
+    return {
+      signal: controller.signal,
+      didTimeout: () => timedOut,
+      cleanup: () => {
+        clearTimeout(timer);
+        if (externalSignal && onExtAbort) {
+          try { externalSignal.removeEventListener("abort", onExtAbort); } catch (_) {}
+        }
+      },
+    };
+  }
+
+  async function apiJson(url, options = {}) {
+    const { timeoutMs = DEFAULT_API_TIMEOUT_MS, signal: externalSignal, headers, ...restOpts } = options || {};
+    const merged = _createMergedTimeoutSignal(externalSignal, timeoutMs);
+    const opts = {
+      headers: { "Content-Type": "application/json", ...(headers || {}) },
+      ...restOpts,
+      signal: merged.signal,
+    };
+    try {
+      const resp = await fetch(url, opts);
+      const data = await resp.json().catch(() => ({}));
+      if (!resp.ok) {
+        const err = new Error(data.error || `请求失败（HTTP ${resp.status}）`);
+        err.status = resp.status;
+        err.category = data.errorCategory || data.error_category || "";
+        err.traceIds = data.traceIds || data.trace_ids || null;
+        err.data = data;
+        throw err;
+      }
+      return data;
+    } catch (err) {
+      if (merged.didTimeout()) {
+        const timeoutErr = new Error("请求超时，请检查本地服务或网络连接后重试");
+        timeoutErr.category = "timeout";
+        timeoutErr.isTimeout = true;
+        timeoutErr.traceIds = null;
+        throw timeoutErr;
+      }
+      throw err;
+    } finally {
+      merged.cleanup();
+    }
+  }
+
+  function hasAnyLongRunningTask() {
+    if (isJobRunningStatus(state.activeJob)) return true;
+    if (state.queuedJobIds.length > 0) return true;
+    if (state.activeVideoJobs instanceof Map) {
+      for (const vj of state.activeVideoJobs.values()) {
+        if (isJobRunningStatus(vj)) return true;
+      }
+    }
+    if (state.activeTranscodeCount > 0) return true;
+    return false;
   }
 
   async function acquireWakeLockIfEnabled() {
@@ -579,6 +677,148 @@
     if (!wakeLockSentinel) return;
     try { await wakeLockSentinel.release(); } catch (_) {}
     wakeLockSentinel = null;
+  }
+
+  function releaseWakeLockIfIdle() {
+    if (!hasAnyLongRunningTask()) {
+      releaseWakeLock();
+    }
+  }
+
+  function broadcastSyncEvent(type, payload = {}) {
+    const msg = {
+      type: String(type || ""),
+      payload: payload && typeof payload === "object" ? payload : {},
+      sender: TAB_INSTANCE_ID,
+      ts: Date.now(),
+    };
+    try {
+      if (!syncBroadcastChannel && typeof BroadcastChannel !== "undefined") {
+        syncBroadcastChannel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+      }
+      syncBroadcastChannel?.postMessage(msg);
+    } catch (_) {}
+    try {
+      localStorage.setItem(SYNC_STORAGE_KEY, JSON.stringify(msg));
+    } catch (_) {}
+  }
+
+  async function _handleCrossTabSync(msg) {
+    if (!msg || typeof msg !== "object" || msg.sender === TAB_INSTANCE_ID || isHandlingSyncEvent) return;
+    isHandlingSyncEvent = true;
+    try {
+      const t = msg.type;
+      if (t === "scheme_changed" && msg.payload?.scheme) {
+        if (typeof applyScheme === "function") applyScheme(msg.payload.scheme, false, { broadcast: false });
+        return;
+      }
+      if (t === "works_deleted" && Array.isArray(msg.payload?.workIds)) {
+        msg.payload.workIds.forEach((id) => state.deletedWorkIds.add(id));
+      }
+      if (t === "sessions_changed" || t === "works_deleted" || t === "trash_changed") {
+        const resSess = await apiJson("/api/sessions", { timeoutMs: 15000 }).catch(() => null);
+        if (resSess && Array.isArray(resSess.sessions)) {
+          if (typeof pruneDeletedRunAndWorkState === "function") {
+            pruneDeletedRunAndWorkState(msg.payload?.workIds || [], resSess.sessions);
+          }
+          mergeSessionsFromServer(resSess.sessions);
+          if (sessions.length && !sessions.some((s) => s.id === state.activeSessionId)) {
+            state.activeSessionId = sessions[0].id;
+            if (typeof loadSessionIntoState === "function") loadSessionIntoState(sessions[0], { preserveDraft: false });
+          }
+          lastMultiStageSig = "";
+          lastWorksRenderSig = "";
+          if (typeof renderHistory === "function") renderHistory();
+          if (typeof syncStudioUI === "function") syncStudioUI();
+          if ($("#work-detail-dialog")?.open && typeof syncWorkDetailDialog === "function") syncWorkDetailDialog();
+        }
+        if (t === "trash_changed" && typeof loadTrashItems === "function" && !$("#trash-panel")?.hidden) {
+          loadTrashItems();
+        }
+      }
+      if (t === "settings_changed") {
+        const [freshSettings, freshEnv] = await Promise.all([
+          apiJson("/api/settings", { timeoutMs: 15000 }).catch(() => null),
+          apiJson("/api/setup/inspect", { timeoutMs: 15000 }).catch(() => null),
+        ]);
+        if (freshSettings) {
+          serverSettings = freshSettings;
+          if (freshSettings.color_scheme && typeof applyScheme === "function") {
+            applyScheme(freshSettings.color_scheme, false, { broadcast: false });
+          }
+          if (freshSettings.channel && (freshSettings.channel === "local_qwen" || freshSettings.channel === "cloud_ref")) {
+            state.channel = freshSettings.channel;
+          }
+        }
+        if (freshEnv) environment = freshEnv;
+        const dirtyAll = typeof isSettingsDirty === "function" ? isSettingsDirty("all") : false;
+        if (typeof syncEnvironmentUI === "function") {
+          syncEnvironmentUI(dirtyAll ? false : true);
+        }
+      }
+      if (t === "recovery_changed" && typeof loadRecoveryJobs === "function" && !$("#recovery-jobs-panel")?.hidden) {
+        loadRecoveryJobs();
+      }
+    } finally {
+      isHandlingSyncEvent = false;
+    }
+  }
+
+  function initCrossTabSync() {
+    if (typeof BroadcastChannel !== "undefined" && !syncBroadcastChannel) {
+      try {
+        syncBroadcastChannel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+        syncBroadcastChannel.addEventListener("message", (ev) => { _handleCrossTabSync(ev.data); });
+      } catch (_) {}
+    }
+    window.addEventListener("storage", (ev) => {
+      if (ev.key === "nawa-v2-color-scheme" && ev.newValue) {
+        if (typeof applyScheme === "function") applyScheme(ev.newValue, false, { broadcast: false });
+        return;
+      }
+      if (ev.key === SYNC_STORAGE_KEY && ev.newValue) {
+        try { _handleCrossTabSync(JSON.parse(ev.newValue)); } catch (_) {}
+      }
+    });
+    document.addEventListener("visibilitychange", async () => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (now - lastTabSyncAt < 3000) return;
+      lastTabSyncAt = now;
+      if (hasAnyLongRunningTask()) acquireWakeLockIfEnabled();
+      const [resSess, freshSettings] = await Promise.all([
+        apiJson("/api/sessions", { timeoutMs: 15000 }).catch(() => null),
+        apiJson("/api/settings", { timeoutMs: 15000 }).catch(() => null),
+      ]);
+      if (resSess && Array.isArray(resSess.sessions)) {
+        mergeSessionsFromServer(resSess.sessions);
+        if (sessions.length && !sessions.some((s) => s.id === state.activeSessionId)) {
+          state.activeSessionId = sessions[0].id;
+          if (typeof loadSessionIntoState === "function") loadSessionIntoState(sessions[0], { preserveDraft: false });
+        }
+        lastMultiStageSig = "";
+        if (typeof renderHistory === "function") renderHistory();
+        if (typeof syncStudioUI === "function") syncStudioUI();
+      }
+      if (freshSettings) {
+        serverSettings = freshSettings;
+        if (freshSettings.color_scheme && typeof applyScheme === "function") {
+          applyScheme(freshSettings.color_scheme, false, { broadcast: false });
+        }
+        const dirtyAll = typeof isSettingsDirty === "function" ? isSettingsDirty("all") : false;
+        if (!dirtyAll && typeof syncEnvironmentUI === "function") {
+          syncEnvironmentUI(true);
+        }
+      }
+    });
+    window.addEventListener("beforeunload", (ev) => {
+      const hasSubmitting = state.isSubmitting || state.isSubmittingVideo || (state.activeVideoJobs instanceof Map && [...state.activeVideoJobs.values()].some((vj) => vj?.status === "submitting"));
+      if (hasSubmitting || hasAnyLongRunningTask()) {
+        ev.preventDefault();
+        ev.returnValue = "当前仍有生成或处理任务正在进行中，确定离开吗？";
+        return ev.returnValue;
+      }
+    });
   }
 
   function getChar(id) {
@@ -628,9 +868,6 @@
         if (isJobRunningStatus(vj) && vj.runId === runId) return vj;
       }
     }
-    if (isJobRunningStatus(state.activeVideoJob) && state.activeVideoJob.runId === runId) {
-      return state.activeVideoJob;
-    }
     return null;
   }
 
@@ -639,11 +876,14 @@
     let chosen = curRunId ? getActiveVideoJobForRun(curRunId) : null;
     if (!chosen && state.activeVideoJobs instanceof Map) {
       for (const vj of state.activeVideoJobs.values()) {
-        if (isJobRunningStatus(vj)) chosen = vj;
+        if (isJobRunningStatus(vj)) {
+          chosen = vj;
+          break;
+        }
       }
     }
     state.activeVideoJob = chosen || null;
-    state.videoJobStartedAt = chosen ? (videoJobStartedAts.get(chosen.id) || Date.now()) : 0;
+    state.videoJobStartedAt = chosen ? (videoJobStartedAts.get(chosen.id) || 0) : 0;
   }
 
   function isVideoWork(item) {
@@ -653,13 +893,13 @@
   function getWorkVideoUrl(item, preferOrig = false) {
     if (!item) return "";
     const raw = preferOrig ? item.video : (item.captionedVideo || item.video);
-    return raw ? safeAssetUrl(raw) : "";
+    return raw ? safeVideoAssetUrl(raw) : "";
   }
 
   function getWorkGifUrl(item, preferOrig = false) {
     if (!item) return "";
     const raw = preferOrig ? item.gif : (item.captionedGif || item.gif);
-    return raw ? safeAssetUrl(raw) : "";
+    return raw ? safeVideoAssetUrl(raw) : "";
   }
 
   const VIDEO_PLACEHOLDER_POSTER =
@@ -706,13 +946,21 @@
 
   function getVideoProviderMeta(providerId) {
     const providers = videoModelsCatalog?.providers || [];
-    return providers.find((p) => p.id === providerId) || providers[0] || null;
+    const target = String(providerId || "").trim();
+    if (!target) return null;
+    return providers.find((p) => p.id === target) || null;
+  }
+
+  function getDefaultVideoProviderMeta() {
+    const providers = videoModelsCatalog?.providers || [];
+    return providers[0] || null;
   }
 
   function getVideoModelMeta(providerId, modelId) {
     const provider = getVideoProviderMeta(providerId);
+    if (!provider) return null;
     const target = String(modelId || "").trim().toLowerCase();
-    return (provider?.models || []).find((m) => String(m.id || "").trim().toLowerCase() === target) || null;
+    return (provider.models || []).find((m) => String(m.id || "").trim().toLowerCase() === target) || null;
   }
 
   function isDashScopePublicHost(urlStr) {
@@ -745,49 +993,114 @@
     return null;
   }
 
+  const GENERIC_RES_TO_WXH_CANDIDATES = {
+    "480P": ["480x854", "854x480", "480x480"],
+    "720P": ["720x1280", "1280x720", "720x720"],
+    "1080P": ["1080x1920", "1920x1080", "1024x1024"],
+    "2K": ["1920x1080", "1080x1920"],
+    "4K": ["3840x2160", "2160x3840"],
+  };
+
   function estimateVideoCostClient(providerId, modelId, durationSec, resolution, generateAudio = false) {
-    const dur = Math.max(1, Number(durationSec) || 1);
+    const resKey = String(resolution || "").trim();
     const spec = getVideoModelMeta(providerId, modelId);
-    const usdToCny = Number(videoModelsCatalog?.usd_to_cny || 7.2);
+    const pricing = spec?.pricing || {};
+    const currency = String(pricing.currency || "CNY").toUpperCase();
+    const rawUsdRate = Number(videoModelsCatalog?.usd_to_cny);
+    const usdToCny = Number.isFinite(rawUsdRate) && rawUsdRate > 0 ? rawUsdRate : 7.2;
+
+    if (typeof durationSec === "boolean" || durationSec === null || durationSec === undefined || String(durationSec).trim() === "") {
+      return { known: false, currency, estimatedAmount: null, estimatedCny: null, highCostWarning: false, note: "视频时长格式无效，需为大于或等于 1 的整数秒" };
+    }
+    const durF = Number(durationSec);
+    if (!Number.isFinite(durF)) {
+      return { known: false, currency, estimatedAmount: null, estimatedCny: null, highCostWarning: false, note: "视频时长格式无效，需为大于或等于 1 的整数秒" };
+    }
+    const dur = Math.trunc(durF);
+    if (dur <= 0) {
+      return { known: false, currency, estimatedAmount: null, estimatedCny: null, highCostWarning: false, note: "视频时长需大于或等于 1 秒" };
+    }
     if (!spec || !spec.pricing) {
       return { known: false, currency: "CNY", estimatedAmount: null, estimatedCny: null, highCostWarning: dur >= 15, note: "自定义模型暂无法估算单价，请以平台控制台为准" };
     }
-    const resCap = getModelMaxDurationForRes(spec, resolution);
+    if (Array.isArray(spec.allowed_durations) && spec.allowed_durations.length) {
+      const validDurs = spec.allowed_durations.map((d) => Math.trunc(Number(d))).filter((d) => Number.isFinite(d) && d > 0);
+      if (validDurs.length && !validDurs.includes(dur)) {
+        return {
+          known: false,
+          currency,
+          estimatedAmount: null,
+          estimatedCny: null,
+          highCostWarning: false,
+          unsupportedCombo: true,
+          note: `当前模型仅支持 [${validDurs.join(", ")}] 秒`,
+        };
+      }
+    }
+    if (spec.min_duration !== undefined && spec.min_duration !== null && dur < Number(spec.min_duration)) {
+      return { known: false, currency, estimatedAmount: null, estimatedCny: null, highCostWarning: false, unsupportedCombo: true, note: `当前模型最短支持 ${Math.trunc(Number(spec.min_duration))} 秒` };
+    }
+    if (spec.max_duration !== undefined && spec.max_duration !== null && dur > Number(spec.max_duration)) {
+      return { known: false, currency, estimatedAmount: null, estimatedCny: null, highCostWarning: false, unsupportedCombo: true, note: `当前模型最长仅支持 ${Math.trunc(Number(spec.max_duration))} 秒` };
+    }
+    const resCap = getModelMaxDurationForRes(spec, resKey);
     if (resCap !== null && dur > resCap) {
       return {
         known: false,
-        currency: String(spec.pricing.currency || "CNY").toUpperCase(),
+        currency,
         estimatedAmount: null,
         estimatedCny: null,
         highCostWarning: false,
         unsupportedCombo: true,
-        note: `当前清晰度 ${resolution} 最高仅支持 ${resCap} 秒`,
+        note: `${resKey} 分辨率下最长仅支持 ${resCap} 秒`,
       };
     }
-    const pricing = spec.pricing;
-    const currency = String(pricing.currency || "CNY").toUpperCase();
+
     const rates = pricing.rates || {};
-    const resKey = String(resolution || "").trim();
+    const resCandidates = [resKey];
+    const resUp = resKey.toUpperCase();
+    if (GENERIC_RES_TO_WXH_CANDIDATES[resUp]) {
+      for (const alt of GENERIC_RES_TO_WXH_CANDIDATES[resUp]) {
+        if (!resCandidates.includes(alt)) resCandidates.push(alt);
+      }
+    }
+
     let amount = null;
-    if (pricing.unit === "clip") {
-      const key = `${resKey}_${dur}`.toLowerCase();
-      const matched = Object.entries(rates).find(([k]) => k.toLowerCase() === key);
-      if (matched) amount = Number(matched[1]);
-    } else {
-      const suffix = generateAudio ? "_audio" : "_silent";
-      const candidates = [`${resKey}${suffix}`.toLowerCase(), resKey.toLowerCase()];
-      for (const cand of candidates) {
-        const matched = Object.entries(rates).find(([k]) => k.toLowerCase() === cand);
+    if (String(pricing.unit || "sec").toLowerCase() === "clip") {
+      for (const rc of resCandidates) {
+        const key = `${rc}_${dur}`.toLowerCase();
+        const matched = Object.entries(rates).find(([k, v]) => k.toLowerCase() === key && v !== null && v !== undefined);
         if (matched) {
-          amount = Number(matched[1]) * dur;
+          amount = Number(matched[1]);
           break;
         }
       }
+    } else {
+      const suffix = generateAudio ? "_audio" : "_silent";
+      for (const rc of resCandidates) {
+        const candidates = [`${rc}${suffix}`.toLowerCase(), rc.toLowerCase()];
+        for (const cand of candidates) {
+          const matched = Object.entries(rates).find(([k, v]) => k.toLowerCase() === cand && v !== null && v !== undefined);
+          if (matched) {
+            amount = Number(matched[1]) * dur;
+            break;
+          }
+        }
+        if (amount !== null) break;
+      }
     }
-    if (amount === null || !Number.isFinite(amount)) {
+    if (amount === null || !Number.isFinite(amount) || amount < 0) {
       return { known: false, currency, estimatedAmount: null, estimatedCny: null, highCostWarning: dur >= 15, note: pricing.note || "当前清晰度或时长暂无参考单价" };
     }
-    const estimatedCny = Math.round((currency === "USD" ? amount * usdToCny : amount) * 100) / 100;
+    const rawCny = currency === "USD" ? amount * usdToCny : amount;
+    const _roundEven2 = (val) => {
+      const scaled = val * 100;
+      const fl = Math.floor(scaled);
+      const diff = scaled - fl;
+      if (Math.abs(diff - 0.5) < 1e-9) return (fl % 2 === 0 ? fl : fl + 1) / 100;
+      return Math.round(scaled) / 100;
+    };
+    const estimatedCny = _roundEven2(rawCny);
     return {
       known: true,
       currency,
@@ -1084,12 +1397,16 @@
     }
   }
 
-  /** Merge server sessions while preserving each session's currently viewed run ID in memory. */
+  /** Merge server sessions while preserving each session's currently viewed run ID in memory and healing missed terminal states. */
   function mergeSessionsFromServer(freshSessions, focusSessionId = null, focusRunId = null) {
     const prevRunIds = new Map();
+    const prevRunItemCounts = new Map();
     sessions.forEach((s) => {
       const r = (s.runs || [])[s.activeRunIndex || 0];
       if (r?.id) prevRunIds.set(s.id, r.id);
+      (s.runs || []).forEach((run) => {
+        if (run?.id) prevRunItemCounts.set(run.id, (run.items || []).length);
+      });
     });
 
     sessions = (freshSessions || []).map((s) => {
@@ -1108,16 +1425,140 @@
       return s;
     });
 
+    // Self-healing historical backfill (CS-UX-20): if a tracked video job's run now has a new completed video item on server, drop awaiting state.
+    if (state.activeVideoJobs instanceof Map && state.activeVideoJobs.size > 0) {
+      let healed = false;
+      for (const [jid, vj] of [...state.activeVideoJobs.entries()]) {
+        if (!vj?.runId) continue;
+        const targetRun = sessions.flatMap((s) => s.runs || []).find((r) => r.id === vj.runId);
+        if (!targetRun) continue;
+        const prevCount = prevRunItemCounts.get(vj.runId) || 0;
+        const hasNewVideo = (targetRun.items || []).length > prevCount && (targetRun.items || []).some((it) => isVideoWork(it) && (!it.jobId || it.jobId === jid));
+        if (hasNewVideo && vj.status !== "submitting") {
+          state.activeVideoJobs.delete(jid);
+          videoJobFailCounts.delete(jid);
+          videoJobStartedAts.delete(jid);
+          if (typeof stopSingleVideoPoll === "function") stopSingleVideoPoll(jid);
+          healed = true;
+        }
+      }
+      if (healed) {
+        syncLegacyActiveVideoJob();
+        releaseWakeLockIfIdle();
+      }
+    }
+
     // Prune stale selected work IDs against existing works
     const existingIds = new Set(getAllWorks().map((w) => w.id));
     for (const wid of [...state.worksSelectedIds]) {
       if (!existingIds.has(wid)) state.worksSelectedIds.delete(wid);
     }
+    lastWorksRenderSig = "";
+  }
+
+  function pruneDeletedRunAndWorkState(removedWorkIds = [], freshSessions = null) {
+    const rmSet = new Set((removedWorkIds || []).filter(Boolean));
+    rmSet.forEach((id) => state.deletedWorkIds.add(id));
+    const list = Array.isArray(freshSessions) ? freshSessions : sessions;
+    const validRunIds = new Set();
+    const validWorkIds = new Set();
+    list.forEach((s) => {
+      (s.runs || []).forEach((r) => {
+        if (r?.id) validRunIds.add(r.id);
+        (r.items || []).forEach((it) => { if (it?.id) validWorkIds.add(it.id); });
+      });
+    });
+
+    let activeChanged = false;
+    if (state.activeJob) {
+      const deadRun = state.activeJob.runId && !validRunIds.has(state.activeJob.runId);
+      const deadReroll = state.activeJob.rerollWorkId && (rmSet.has(state.activeJob.rerollWorkId) || !validWorkIds.has(state.activeJob.rerollWorkId));
+      if (deadRun || deadReroll) {
+        if (typeof stopPolling === "function") stopPolling();
+        state.activeJob = null;
+        state.jobStartedAt = 0;
+        activeChanged = true;
+      }
+    }
+    if (Array.isArray(state.queuedJobIds) && state.queuedJobIds.length) {
+      state.queuedJobIds = state.queuedJobIds.filter((jid) => {
+        const rid = queuedJobRunIds.get(jid);
+        if (rid && !validRunIds.has(rid)) {
+          queuedJobRunIds.delete(jid);
+          return false;
+        }
+        return true;
+      });
+    }
+    if (state.activeVideoJobs instanceof Map) {
+      for (const [jid, vj] of [...state.activeVideoJobs.entries()]) {
+        if (vj?.runId && !validRunIds.has(vj.runId)) {
+          state.activeVideoJobs.delete(jid);
+          videoJobFailCounts.delete(jid);
+          videoJobStartedAts.delete(jid);
+          state.cancellingJobIds?.delete(jid);
+          if (typeof stopSingleVideoPoll === "function") stopSingleVideoPoll(jid);
+          activeChanged = true;
+        }
+      }
+      syncLegacyActiveVideoJob();
+    }
+    if (state.postCapTargetId && (rmSet.has(state.postCapTargetId) || !validWorkIds.has(state.postCapTargetId))) {
+      state.postCapTargetId = null;
+      state.postCapBatchIds = [];
+      state.postCapSelection = null;
+      if ($("#post-caption-dialog")?.open && typeof closeDialogSmooth === "function") {
+        closeDialogSmooth($("#post-caption-dialog"));
+      }
+    } else if (Array.isArray(state.postCapBatchIds) && state.postCapBatchIds.length) {
+      state.postCapBatchIds = state.postCapBatchIds.filter((id) => !rmSet.has(id) && validWorkIds.has(id));
+    }
+    if (state.activeDetailWorkId && (rmSet.has(state.activeDetailWorkId) || !validWorkIds.has(state.activeDetailWorkId))) {
+      state.activeDetailWorkId = null;
+      if ($("#work-detail-dialog")?.open && typeof closeDialogSmooth === "function") {
+        closeDialogSmooth($("#work-detail-dialog"));
+      }
+    }
+    if (activeChanged) {
+      releaseWakeLockIfIdle();
+      if (state.queuedJobIds.length > 0 && !state.activeJob && typeof startPollingJob === "function") {
+        const nextJobId = state.queuedJobIds.shift();
+        queuedJobRunIds.delete(nextJobId);
+        state.jobStartedAt = Date.now();
+        startPollingJob(nextJobId, { fromQueue: true });
+      }
+    }
+  }
+
+  function _saveSessionDraftSnapshot(sessionId) {
+    if (!sessionId || !state.draftBySessionId) return;
+    const isDraftRun = state.draftVersionSessionId === sessionId;
+    state.draftBySessionId.set(sessionId, {
+      isDraftRun,
+      creationType: state.creationType,
+      sceneDraftText: state.sceneDraftText,
+      stickerDraftText: state.stickerDraftText,
+      sceneRatio: state.sceneRatio,
+      stickerRatio: state.stickerRatio,
+      sceneText: $("#scene-input")?.value ?? "",
+      ratio: state.ratio,
+      scenePresetId: state.scenePresetId,
+      actionPresetId: state.actionPresetId,
+      outfitPresetId: state.outfitPresetId,
+      autoPostCaption: { ...state.autoPostCaption },
+    });
   }
 
   function switchRunInActiveSession(newIdx) {
     const sess = getActiveSession();
     if (!sess || !sess.runs?.length) return;
+    if (state.draftVersionSessionId === sess.id) {
+      const curTxt = String($("#scene-input")?.value || "").trim();
+      if (curTxt) {
+        _saveSessionDraftSnapshot(sess.id);
+        showToast("已暂存未发送的新版本草稿，点右侧「+」可继续编辑");
+      }
+    }
     state.draftVersionSessionId = null;
     const clamped = Math.max(0, Math.min(newIdx, sess.runs.length - 1));
     sess.activeRunIndex = clamped;
@@ -1159,8 +1600,9 @@
         const items = run.items || [];
         const rawKind = run.kind || (items.length > 1 ? "batch" : "single");
         const isBatch = items.length > 1;
-        const effectiveKind = isBatch ? rawKind : "single";
         items.forEach((item) => {
+          const isVid = isVideoWork(item);
+          const effectiveKind = isVid ? "video" : (isBatch ? rawKind : "single");
           const ids = Array.isArray(item.charIds) && item.charIds.length ? item.charIds : [item.charId];
           const charName = ids.map((id) => getChar(id).name).join(" + ");
           const world = getWorld(sess.worldId);

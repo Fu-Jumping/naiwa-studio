@@ -77,6 +77,9 @@
       btn.setAttribute("role", "listitem");
       btn.innerHTML = `<img class="history-thumb" src="${escHtml(cover)}" alt="" /><span class="history-title">${escHtml(sess.title)}</span><span class="history-runs">×${totalImgs}</span>`;
       btn.addEventListener("click", () => {
+        if (state.activeSessionId && state.activeSessionId !== sess.id && typeof _saveSessionDraftSnapshot === "function") {
+          _saveSessionDraftSnapshot(state.activeSessionId);
+        }
         state.activeSessionId = sess.id;
         loadSessionIntoState(sess);
         switchView("studio");
@@ -85,7 +88,7 @@
     });
   }
 
-  function applyComposerParams(src) {
+  function applyComposerParams(src, { resetOtherMode = false } = {}) {
     if (!src) return;
     const validCharIds = (src.charIds || []).filter((id) => characters.some((c) => c.id === id));
     state.selectedCharIds = validCharIds.length ? validCharIds : [characters[0]?.id || "naiwa"];
@@ -101,9 +104,17 @@
     if (state.creationType === "sticker") {
       state.stickerRatio = state.ratio;
       state.stickerDraftText = src.scene || "";
+      if (resetOtherMode) {
+        state.sceneRatio = "3:4";
+        state.sceneDraftText = "";
+      }
     } else {
       state.sceneRatio = state.ratio;
       state.sceneDraftText = src.scene || "";
+      if (resetOtherMode) {
+        state.stickerRatio = "1:1";
+        state.stickerDraftText = "";
+      }
     }
     state.scenePresetId = state.creationType === "sticker" ? "free" : (src.scenePresetId || "free");
     state.actionPresetId = src.actionPresetId || "none";
@@ -115,12 +126,31 @@
     $("#popover-custom-style").value = state.customStyleText;
   }
 
-  function loadSessionIntoState(sess) {
+  function loadSessionIntoState(sess, { preserveDraft = true } = {}) {
     if (!sess) return;
     state.draftVersionSessionId = null;
+    // Clear stale cross-session error card on session change (UI-06)
+    if (state.lastErrorDiagnostic && state.lastErrorDiagnostic.sessionId && state.lastErrorDiagnostic.sessionId !== sess.id) {
+      state.lastErrorDiagnostic = null;
+    } else if (state.lastErrorDiagnostic && !state.lastErrorDiagnostic.sessionId) {
+      state.lastErrorDiagnostic = null;
+    }
     const run = (sess.runs || [])[sess.activeRunIndex || 0];
     const src = run && run.kind !== "video" && run.params ? { ...sess, ...run.params } : sess;
-    applyComposerParams(src);
+    // Reset opposite mode draft & isolate autoPostCaption per session (CS-UX-08)
+    applyComposerParams(src, { resetOtherMode: true });
+    const savedDraft = preserveDraft ? state.draftBySessionId?.get(sess.id) : null;
+    if (savedDraft?.autoPostCaption) {
+      state.autoPostCaption = { ...savedDraft.autoPostCaption };
+    } else {
+      state.autoPostCaption = { style: "none", text: "", subText: "" };
+    }
+    if (savedDraft && savedDraft.isDraftRun && !run?.items?.length) {
+      state.sceneDraftText = savedDraft.sceneDraftText || "";
+      state.stickerDraftText = savedDraft.stickerDraftText || "";
+      state.sceneRatio = savedDraft.sceneRatio || "3:4";
+      state.stickerRatio = savedDraft.stickerRatio || "1:1";
+    }
     state.multiStageView = "grid";
     state.multiFocusIndex = 0;
     lastMultiStageSig = "";
@@ -588,9 +618,9 @@
         return ids.includes(state.worksCharFilter);
       });
     }
-    if (state.worksTypeFilter === "scene") list = list.filter((w) => (w.sess.creationType || "scene") !== "sticker");
-    else if (state.worksTypeFilter === "sticker") list = list.filter((w) => w.sess.creationType === "sticker");
-    else if (state.worksTypeFilter === "single") list = list.filter((w) => w.runKind === "single");
+    if (state.worksTypeFilter === "scene") list = list.filter((w) => !isVideoWork(w.item) && (w.sess.creationType || "scene") !== "sticker");
+    else if (state.worksTypeFilter === "sticker") list = list.filter((w) => !isVideoWork(w.item) && w.sess.creationType === "sticker");
+    else if (state.worksTypeFilter === "single") list = list.filter((w) => !isVideoWork(w.item) && w.runKind === "single");
     else if (state.worksTypeFilter === "multi") list = list.filter((w) => w.runKind === "multi");
     else if (state.worksTypeFilter === "batch") list = list.filter((w) => w.runKind === "batch");
     else if (state.worksTypeFilter === "captioned") list = list.filter((w) => getWorkCaptionActive(w.item));
@@ -627,6 +657,20 @@
     const batchStarLabel = $("#works-batch-star-btn span");
     if (batchStarLabel) batchStarLabel.textContent = allSelStarred ? "取消收藏" : "批量收藏";
     $("#works-batch-star-btn").classList.toggle("starred", allSelStarred);
+
+    // CS-UX-15: Skip full works grid DOM rebuild when nothing visible changed during background polling
+    const worksSig = JSON.stringify({
+      scope: state.worksScope,
+      type: state.worksTypeFilter,
+      char: state.worksCharFilter,
+      sort: state.worksSort,
+      q: state.worksSearch,
+      batch: state.worksBatchMode,
+      sel: [...state.worksSelectedIds].sort(),
+      items: list.map((w) => [w.id, getWorkDisplayUrl(w.item), !!w.item.starred, getWorkCaptionActive(w.item), w.item.gif || "", w.item.captionedVideo || "", w.item.video || ""]),
+    });
+    if (worksSig === lastWorksRenderSig) return;
+    lastWorksRenderSig = worksSig;
 
     const grid = $("#works-grid");
     grid.textContent = "";

@@ -1013,6 +1013,25 @@
     });
   }
 
+  function _getWorkCaptionCoverUrl(item) {
+    if (!item) return "";
+    const raw = String(item.poster || item.image || "").trim();
+    if (raw) return safeAssetUrl(raw, isVideoWork(item) ? VIDEO_PLACEHOLDER_POSTER : "assets/showcase/rainy_store_naiwa.png");
+    if (isVideoWork(item)) return VIDEO_PLACEHOLDER_POSTER;
+    return safeAssetUrl("assets/showcase/rainy_store_naiwa.png");
+  }
+
+  function releaseCaptionDialogMemory() {
+    postCapPreviewData = null;
+    postCapPendingDrop = false;
+    postCapPendingDropMap.clear();
+    const imgEl = $("#post-caption-img");
+    if (imgEl) imgEl.removeAttribute("src");
+    const spWrap = $("#post-caption-sprites");
+    if (spWrap) { spWrap.hidden = true; spWrap.textContent = ""; }
+    clearInlineModalError("caption-inline-error");
+  }
+
   function scheduleCaptionPreview(delayMs = 140) {
     cancelCaptionPreview();
     const w = findWorkById(state.postCapTargetId);
@@ -1022,7 +1041,7 @@
     const imgEl = $("#post-caption-img");
     const ovEl = $("#post-caption-overlay");
     const spriteWrap = $("#post-caption-sprites");
-    const origUrl = safeAssetUrl(w.item.image);
+    const origUrl = _getWorkCaptionCoverUrl(w.item);
 
     if (state.postCapShowOrig || !isCaptionDraftActive(draft)) {
       postCapPreviewData = null;
@@ -1097,6 +1116,12 @@
         if (imgEl) imgEl.src = origUrl;
         state.postCapPreviewBoxes = [];
         renderCaptionHitboxes([]);
+        // UI-09: Surface preview errors clearly instead of silently swallowing them over a fallback demo image
+        if (isVideoWork(w.item) && !String(w.item.poster || w.item.image || "").trim()) {
+          setInlineModalError("caption-inline-error", `该视频暂无封面帧，无法生成实时配字预览（${err.message || "可直接点击应用到视频"}）`);
+        } else {
+          setInlineModalError("caption-inline-error", `实时预览生成失败：${err.message || "请重试"}`);
+        }
         if (ovEl) {
           ovEl.dataset.skipIfRendered = "false";
           applyCaptionOverlay(ovEl, { captionStyle: draft.style, captionText: draft.text, captionConfig: draft });
@@ -1141,7 +1166,38 @@
     const spWrap = $("#post-caption-sprites");
     if (spWrap) { spWrap.hidden = true; spWrap.textContent = ""; }
 
-    $("#post-caption-img").src = safeAssetUrl(w.item.image);
+    const capDlg = $("#post-caption-dialog");
+    if (capDlg && !capDlg.dataset.coreHooksBound) {
+      capDlg.dataset.coreHooksBound = "1";
+      capDlg.addEventListener("close", releaseCaptionDialogMemory);
+      capDlg.addEventListener("cancel", (ev) => {
+        if (isApplyingCaption) {
+          ev.preventDefault();
+          showToast("正在合成配字，请稍候完成后再关闭");
+        }
+      });
+    }
+    clearInlineModalError("caption-inline-error");
+    const coverUrl = _getWorkCaptionCoverUrl(w.item);
+    $("#post-caption-img").src = coverUrl;
+
+    // UI-09: Update apply button label to match target media type
+    const applySpan = $("#apply-post-caption-btn span") || $("#apply-post-caption-btn");
+    const vidBatchCount = state.postCapBatchIds.filter((id) => isVideoWork(findWorkById(id)?.item)).length;
+    if (applySpan) {
+      if (state.postCapBatchIds.length >= 2) {
+        applySpan.textContent = vidBatchCount > 0 ? "批量应用配字" : "批量应用到图片";
+      } else {
+        applySpan.textContent = isVideoWork(w.item) ? "应用到视频" : "应用到图片";
+      }
+    }
+    if (state.postCapBatchIds.length >= 2 && vidBatchCount > 0) {
+      const msg = environment?.ffmpeg_found
+        ? `当前批次包含 ${vidBatchCount} 个视频（需本机 FFmpeg 逐条重编码，耗时较久；若某视频失败将提示具体原因）`
+        : `当前批次包含 ${vidBatchCount} 个视频，但本机尚未安装 FFmpeg，应用视频配字会失败，请先去设置安装 FFmpeg`;
+      setInlineModalError("caption-inline-error", msg);
+    }
+
     const batchWrap = $("#post-caption-batch-wrap");
     const batchSwitch = $("#post-caption-apply-all-switch");
     const batchLabel = $("#post-caption-apply-all-label");
@@ -1339,20 +1395,32 @@
   async function applyCaptionFromDialog(forceClear = false) {
     if (!state.postCapTargetId || isApplyingCaption || !state.postCapDraft) return;
     isApplyingCaption = true;
+    clearInlineModalError("caption-inline-error");
     const applyBtn = $("#apply-post-caption-btn");
     const clearBtn = $("#clear-post-caption-btn");
+    const applySpan = applyBtn?.querySelector("span") || applyBtn;
+    const prevBtnText = applySpan ? applySpan.textContent : "";
     if (applyBtn) applyBtn.disabled = true;
     if (clearBtn) clearBtn.disabled = true;
+    if (applySpan) applySpan.textContent = "正在合成…";
 
     const payload = forceClear
       ? { captionStyle: "none", captionText: "", captionConfig: null }
       : buildPayloadFromDraft(state.postCapDraft);
     const useBatch = state.postCapApplyAll && state.postCapBatchIds.length >= 2;
+    const hasVideoTarget = useBatch
+      ? state.postCapBatchIds.some((id) => isVideoWork(findWorkById(id)?.item))
+      : isVideoWork(findWorkById(state.postCapTargetId)?.item);
+    if (hasVideoTarget) {
+      state.activeTranscodeCount += 1;
+      acquireWakeLockIfEnabled();
+    }
 
     try {
       if (useBatch) {
         const res = await apiJson("/api/works/batch-caption", {
           method: "POST",
+          timeoutMs: hasVideoTarget ? 180000 : 60000,
           body: JSON.stringify({ workIds: state.postCapBatchIds, ...payload }),
         });
         (res.items || []).forEach((updatedItem) => {
@@ -1361,6 +1429,7 @@
         });
         cancelCaptionPreview();
         lastMultiStageSig = "";
+        lastWorksRenderSig = "";
         renderHistory();
         syncStudioUI();
         if ($("#work-detail-dialog").open) syncWorkDetailDialog();
@@ -1369,12 +1438,14 @@
       } else {
         const updated = await apiJson(`/api/works/${encodeURIComponent(state.postCapTargetId)}/caption`, {
           method: "POST",
+          timeoutMs: hasVideoTarget ? 180000 : 60000,
           body: JSON.stringify(payload),
         });
         const w = findWorkById(state.postCapTargetId);
         if (w) Object.assign(w.item, updated);
         cancelCaptionPreview();
         lastMultiStageSig = "";
+        lastWorksRenderSig = "";
         renderHistory();
         syncStudioUI();
         if ($("#work-detail-dialog").open) syncWorkDetailDialog();
@@ -1386,11 +1457,21 @@
         }
       }
     } catch (err) {
+      // CS-UX-13: Show persistent inline modal error with retry action!
+      setInlineModalError("caption-inline-error", err.message, {
+        retryLabel: "重试",
+        onRetry: () => applyCaptionFromDialog(forceClear),
+      });
       showToast(err.message);
     } finally {
       isApplyingCaption = false;
+      if (hasVideoTarget) {
+        state.activeTranscodeCount = Math.max(0, state.activeTranscodeCount - 1);
+        releaseWakeLockIfIdle();
+      }
       if (applyBtn) applyBtn.disabled = false;
       if (clearBtn) clearBtn.disabled = false;
+      if (applySpan && prevBtnText) applySpan.textContent = prevBtnText;
     }
   }
 

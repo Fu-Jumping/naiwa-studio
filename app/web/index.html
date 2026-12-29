@@ -191,6 +191,10 @@
                     <i class="ph ph-sparkle"></i>
                   </div>
                   <div class="empty-stage-title">开始新创作</div>
+                  <button type="button" class="pill-btn empty-stage-t2v-btn" id="blank-t2v-btn" title="无需源图，直接用文字生成视频">
+                    <i class="ph ph-film-strip" aria-hidden="true"></i>
+                    <span>纯文生视频</span>
+                  </button>
                 </div>
 
                 <div class="artwork-frame" id="artwork-frame">
@@ -741,6 +745,10 @@
               </div>
             </div>
             <div class="pane-header-actions">
+              <button type="button" class="pill-btn" id="open-trash-btn" aria-expanded="false" aria-controls="trash-panel" title="查看并恢复 7 天内删除的作品">
+                <i class="ph ph-trash" aria-hidden="true"></i>
+                <span>回收站</span>
+              </button>
               <button type="button" class="pill-btn" id="works-batch-toggle-btn">
                 <i class="ph ph-check-square" aria-hidden="true"></i>
                 <span>批量管理</span>
@@ -798,6 +806,10 @@
                 <span>批量删除</span>
               </button>
             </div>
+          </div>
+
+          <div id="trash-panel" class="utility-list-panel trash-panel" hidden>
+            <div id="trash-list" class="utility-list"></div>
           </div>
 
           <div class="works-grid" id="works-grid"></div>
@@ -999,7 +1011,7 @@
   </div>
 
   <!-- DIALOG 1: Standard Antigravity-Style Settings -->
-  <dialog id="settings-dialog" closedby="any" aria-labelledby="settings-section-title" class="app-dialog settings-dialog">
+  <dialog id="settings-dialog" closedby="none" aria-labelledby="settings-section-title" class="app-dialog settings-dialog">
     <div class="settings-shell">
       <aside class="settings-rail">
         <div class="settings-search-wrap">
@@ -1048,7 +1060,7 @@
             <h2 id="settings-section-title">通用</h2>
             <p id="settings-section-desc" class="settings-subtitle">配置默认界面布局、发送快捷键与应用行为。</p>
           </div>
-          <button type="button" class="icon-btn" data-close-dialog="settings-dialog" aria-label="关闭设置">
+          <button type="button" class="icon-btn icon-btn-bordered" id="close-settings-btn" aria-label="关闭设置">
             <i class="ph ph-x" aria-hidden="true"></i>
           </button>
         </div>
@@ -1334,19 +1346,42 @@
                 </div>
                 <div class="settings-row settings-row-col">
                   <label for="cloud-url-input" class="wb-row-label">接口地址（Base URL，需支持参考图上传）</label>
-                  <input type="url" id="cloud-url-input" class="popover-input" placeholder="https://api.openai.com/v1" />
+                  <div class="input-with-action">
+                    <input type="url" id="cloud-url-input" class="popover-input" placeholder="https://api.openai.com/v1" />
+                    <button type="button" class="icon-btn icon-btn-bordered icon-btn-sm" id="copy-cloud-url-btn" aria-label="复制生图接口地址" title="复制接口地址或预览地址">
+                      <i class="ph ph-copy" aria-hidden="true"></i>
+                    </button>
+                    <button type="button" class="icon-btn icon-btn-bordered icon-btn-sm" id="reset-cloud-url-btn" aria-label="恢复生图默认地址" title="恢复当前协议默认地址">
+                      <i class="ph ph-arrow-counter-clockwise" aria-hidden="true"></i>
+                    </button>
+                  </div>
+                  <span id="cloud-url-scheme-warn" class="url-scheme-warn" hidden role="alert"></span>
                   <span id="cloud-endpoint-preview" class="settings-diag-note" hidden></span>
                 </div>
                 <div class="settings-row settings-row-col">
                   <label for="cloud-model-input" class="wb-row-label">模型名称（如 gpt-image-1）</label>
-                  <input type="text" id="cloud-model-input" class="popover-input" placeholder="gpt-image-1" />
+                  <div class="input-with-action">
+                    <input type="text" id="cloud-model-input" class="popover-input" placeholder="gpt-image-1" list="cloud-models-datalist" />
+                    <button type="button" class="pill-btn" id="fetch-cloud-models-btn" title="只读查询平台模型清单，不发起生图扣费">
+                      <i class="ph ph-arrows-clockwise" aria-hidden="true"></i>
+                      <span>拉取模型列表</span>
+                    </button>
+                  </div>
+                  <datalist id="cloud-models-datalist"></datalist>
                 </div>
                 <div class="settings-row settings-row-col">
                   <div class="settings-key-head">
                     <label for="cloud-key-input" class="wb-row-label">API Key（仅保存在本地设备，绝不上传或明文回传）</label>
-                    <button type="button" class="mini-action-btn" id="clear-cloud-key-btn" hidden>清除已存密钥</button>
+                    <div class="settings-row-actions">
+                      <button type="button" class="mini-action-btn" id="cloud-key-manager-btn" aria-expanded="false" aria-controls="cloud-key-manager-panel">
+                        <i class="ph ph-key" aria-hidden="true"></i>
+                        <span>多密钥管理</span>
+                      </button>
+                      <button type="button" class="mini-action-btn" id="clear-cloud-key-btn" hidden>清除已存密钥</button>
+                    </div>
                   </div>
                   <input type="password" id="cloud-key-input" class="popover-input" placeholder="请输入 API Key（留空保持原有密钥）" />
+                  <div id="cloud-key-manager-panel" class="key-manager-panel" hidden></div>
                 </div>
                 <details class="settings-advanced-details" id="cloud-advanced-details">
                   <summary>高级兼容选项</summary>
@@ -1383,6 +1418,10 @@
                     <label class="vgen-field">
                       <span class="wb-row-label">备用接口地址（可选，主站故障时切换）</span>
                       <input type="url" id="cloud-backup-url-input" class="popover-input" placeholder="https://backup-relay.example.com/v1" />
+                    </label>
+                    <label class="vgen-field">
+                      <span class="wb-row-label">自定义请求头（JSON 对象，如 {"X-Tenant":"demo"}）</span>
+                      <textarea id="cloud-custom-headers-input" class="wb-textarea cloud-import-textarea" rows="2" spellcheck="false" placeholder='{"X-Custom-Header": "value"}'></textarea>
                     </label>
                     <div class="vgen-switch-row">
                       <label class="inline-switch-chip">
@@ -1435,7 +1474,17 @@
                 </div>
                 <div class="settings-row settings-row-col">
                   <label for="video-url-input" class="wb-row-label">接口地址（Base URL）</label>
-                  <input type="url" id="video-url-input" class="popover-input" placeholder="https://dashscope.aliyuncs.com/api/v1" />
+                  <div class="input-with-action">
+                    <input type="url" id="video-url-input" class="popover-input" placeholder="https://dashscope.aliyuncs.com/api/v1" />
+                    <button type="button" class="icon-btn icon-btn-bordered icon-btn-sm" id="copy-video-url-btn" aria-label="复制视频接口地址" title="复制视频接口地址或预览地址">
+                      <i class="ph ph-copy" aria-hidden="true"></i>
+                    </button>
+                    <button type="button" class="icon-btn icon-btn-bordered icon-btn-sm" id="reset-video-url-btn" aria-label="恢复视频默认地址" title="恢复当前平台默认地址">
+                      <i class="ph ph-arrow-counter-clockwise" aria-hidden="true"></i>
+                    </button>
+                  </div>
+                  <span id="video-url-scheme-warn" class="url-scheme-warn" hidden role="alert"></span>
+                  <span id="video-endpoint-preview" class="settings-diag-note" hidden></span>
                 </div>
                 <div id="video-domain-warn" class="cloud-test-result err" hidden role="alert"></div>
                 <div class="settings-row settings-row-col">
@@ -1446,9 +1495,16 @@
                 <div class="settings-row settings-row-col">
                   <div class="settings-key-head">
                     <label for="video-key-input" class="wb-row-label">视频 API Key（仅保存在本机，绝不回传明文）</label>
-                    <button type="button" class="mini-action-btn" id="clear-video-key-btn" hidden>清除已存密钥</button>
+                    <div class="settings-row-actions">
+                      <button type="button" class="mini-action-btn" id="video-key-manager-btn" aria-expanded="false" aria-controls="video-key-manager-panel">
+                        <i class="ph ph-key" aria-hidden="true"></i>
+                        <span>多密钥管理</span>
+                      </button>
+                      <button type="button" class="mini-action-btn" id="clear-video-key-btn" hidden>清除已存密钥</button>
+                    </div>
                   </div>
                   <input type="password" id="video-key-input" class="popover-input" placeholder="请输入视频 API Key（留空保持原有密钥）" />
+                  <div id="video-key-manager-panel" class="key-manager-panel" hidden></div>
                 </div>
                 <details class="settings-advanced-details" id="video-advanced-details">
                   <summary>高级兼容选项</summary>
@@ -1485,6 +1541,10 @@
                     <label class="vgen-field">
                       <span class="wb-row-label">备用视频接口地址（可选）</span>
                       <input type="url" id="video-backup-url-input" class="popover-input" placeholder="https://backup-video.example.com/v1" />
+                    </label>
+                    <label class="vgen-field">
+                      <span class="wb-row-label">自定义请求头（JSON 对象，如 {"X-Tenant":"demo"}）</span>
+                      <textarea id="video-custom-headers-input" class="wb-textarea cloud-import-textarea" rows="2" spellcheck="false" placeholder='{"X-Custom-Header": "value"}'></textarea>
                     </label>
                     <div class="vgen-switch-row">
                       <label class="inline-switch-chip">
@@ -1527,6 +1587,19 @@
                   <button type="button" class="pill-btn" id="test-video-btn">测试视频连通</button>
                   <button type="button" class="pill-btn pill-btn-accent" id="save-video-settings-btn">保存视频配置</button>
                 </div>
+              </div>
+            </div>
+
+            <div class="settings-block" data-search-text="待恢复 视频 任务 断点 续传 重试 清理">
+              <div class="settings-block-head">
+                <div class="settings-block-title">待恢复视频任务</div>
+                <button type="button" class="pill-btn" id="open-recovery-jobs-btn" aria-expanded="false" aria-controls="recovery-jobs-panel">
+                  <i class="ph ph-clock-counter-clockwise" aria-hidden="true"></i>
+                  <span>查看待恢复任务</span>
+                </button>
+              </div>
+              <div id="recovery-jobs-panel" class="utility-list-panel recovery-jobs-panel" hidden>
+                <div id="recovery-jobs-list" class="utility-list"></div>
               </div>
             </div>
           </div>
@@ -1834,6 +1907,15 @@
         </div>
       </div>
     </div>
+    <div id="caption-inline-error" class="dialog-inline-error" hidden role="alert">
+      <i class="ph ph-warning-circle" aria-hidden="true"></i>
+      <span class="dialog-inline-error-msg"></span>
+      <div class="dialog-inline-error-actions">
+        <button type="button" class="icon-btn icon-btn-sm icon-btn-bordered" data-dismiss-inline-error="caption-inline-error" aria-label="关闭错误提示">
+          <i class="ph ph-x" aria-hidden="true"></i>
+        </button>
+      </div>
+    </div>
     <div class="dialog-footer caption-dialog-footer">
       <div class="caption-footer-left">
         <label class="inline-switch-chip" id="post-caption-batch-wrap" hidden>
@@ -1906,6 +1988,15 @@
           <button type="button" class="tool-btn" id="clip-gif-submit-btn">
             <i class="ph ph-scissors" aria-hidden="true"></i>
             <span>截取片段转 GIF</span>
+          </button>
+        </div>
+      </div>
+      <div id="clip-gif-inline-error" class="dialog-inline-error" hidden role="alert">
+        <i class="ph ph-warning-circle" aria-hidden="true"></i>
+        <span class="dialog-inline-error-msg"></span>
+        <div class="dialog-inline-error-actions">
+          <button type="button" class="icon-btn icon-btn-sm icon-btn-bordered" data-dismiss-inline-error="clip-gif-inline-error" aria-label="关闭错误提示">
+            <i class="ph ph-x" aria-hidden="true"></i>
           </button>
         </div>
       </div>
@@ -2194,6 +2285,16 @@
       <div class="vgen-cost-bar" id="vgen-cost-bar" role="status" aria-live="polite">
         <i class="ph ph-warning" id="vgen-cost-icon" aria-hidden="true" hidden></i>
         <span id="vgen-cost-text">预估参考费用计算中…</span>
+      </div>
+    </div>
+    <div id="video-gen-inline-error" class="dialog-inline-error" hidden role="alert">
+      <i class="ph ph-warning-circle" aria-hidden="true"></i>
+      <span class="dialog-inline-error-msg"></span>
+      <div class="dialog-inline-error-actions">
+        <button type="button" class="mini-action-btn" data-inline-error-settings="engine" hidden>去设置</button>
+        <button type="button" class="icon-btn icon-btn-sm icon-btn-bordered" data-dismiss-inline-error="video-gen-inline-error" aria-label="关闭错误提示">
+          <i class="ph ph-x" aria-hidden="true"></i>
+        </button>
       </div>
     </div>
     <div class="dialog-footer detail-footer">

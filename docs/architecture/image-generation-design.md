@@ -23,7 +23,7 @@
 | 通道 ID | 适用人群与硬件 | 底层调用方式 | 核心优势与优化点 |
 | --- | --- | --- | --- |
 | **`local_qwen`**（本地千问模型） | 8 GB+ NVIDIA 独显（驱动 580+）走 `qil.exe`；4–6 GB 旧 N 卡、旧驱动 N 卡及 AMD / Intel Vulkan 显卡走 `sd-cli.exe` | **经典引擎**：`LocalQwenBackend` 调用 `qil.exe edit` + `--keep-engine` 常驻引擎；**低显存兼容引擎**：`LocalSDCppBackend` 调用 MIT 开源 `stable-diffusion.cpp`（`sd-cli.exe`），锁定 `--offload-to-cpu --vae-tiling --attn-type flash,vae=off --cfg-scale 1.0 --sampling-method euler --max-vram <budget>`（快速模式附带 Turbo 8 步 `sigmas` 调度） | 隐私离线、零单张成本，两套引擎 **100% 共用同一套 `Qwen-Image-2.1` 权重**（`int8_convrot` + `w4a8` + `vae_bf16`）与统一参考图预处理 `_prepare_local_reference_inputs`（`<image1>` 保持全分辨率，辅助参考长边按总图数缩略控制：`2 图 640px、3 图 512px、4 图 448px、5 图及以上 384px`；内置风格参考板裁为非匹配比例色板，缩略上限 `384px`/`320px`；横屏或多人同框时裁取中心 3/4 单姿参考图）；支持取消事件秒级终止进程与分段进度反馈，低显存版启动前自动释放本机 8188 端口占用的显存。 |
-| **`cloud_ref`**（云端多图参考） | 轻薄本、Mac 或无独显电脑 | OpenAI 兼容 `POST {base}/images/edits` multipart 多图上传 | 零本地显存门槛、数秒出图；同样自动前置目标比例空白画布确保 `<imageK>` 编号严格对齐；强制校验返回 URL 协议且禁用自动重定向，防止密钥外泄。 |
+| **`cloud_ref`**（云端多协议生图） | 轻薄本、Mac 或无独显电脑 | 由 `presets/image_models.json` 与声明式 `app/cloud_image_profiles.py` 配置表驱动，支持 **10 种协议模式**（`auto`、`openai_edits`、`openai_generations`、`openai_chat`、`gemini_native`、`dashscope_image`、`bfl_flux`、`fal_queue`、`comfyui`、`pollinations`） | 零本地显存门槛、数秒出图；支持硅基流动（`image`/`image2`/`image3` + `batch_size`）、火山方舟 / BytePlus Seedream、智谱 CogView、AiHubMix Doubao、Google Gemini 原生与 `/v1beta` 反代、阿里云百炼 / QwenCloud 四族路由（`multimodal` 同步、`i2i` 异步、`t2i` 异步、`mt_translate`）、远端 ComfyUI 与 Pollinations；提供统一端点实时预览（`/api/setup/preview-endpoint`）、只读模型列表同步（`/api/setup/list-models`）、多密钥轮换冷却池、LRU 参考图缓存与超限自动降档重试。 |
 
 ---
 
@@ -61,17 +61,17 @@
 
 1. **回环地址与跨站写操作防护**：服务仅绑定 `127.0.0.1`，所有接口校验 `Host` 头，所有 `POST`/`PUT`/`DELETE` 写接口校验 `Origin` 与 `Sec-Fetch-Site`，并附加 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。
 2. **媒体访问严格白名单**：`/data/` 静态媒体路由仅放行白名单媒体子目录（`outputs`、`captioned`、`uploads`、`custom_chars`、`tmp`）下的图片与音视频扩展名（`.png`/`.jpg`/`.jpeg`/`.webp`/`.gif`/`.mp4`/`.webm`），彻底封堵读取 `settings.json` 等配置的风险。
-3. **密钥防泄露机制**：API Key 仅保存在本机隔离配置或 `.env`，对外返回自动脱敏，错误响应自动清洗密钥原文；当用户在设置中修改 `cloud_api_base` 而未同时传入新密钥时，自动清空原保存密钥并跳过环境变量回退，防止将旧密钥发送到新地址。
-4. **本地程序路径、模型目录与上传文件校验**：本地 `qil`/`qil.exe`、`sd-cli`/`sd-cli.exe` 路径与自定义模型权重目录均只允许本机固定硬盘上的绝对路径，拒绝符号链接、目录联接与 UNC 网络共享路径；一键下载 `sd-cli` 压缩包解压时执行路径越界（Zip Slip）防护与字节长度校验；用户上传风格参考图严格限制 15 MB、2500 万像素上限、单边 10000 像素上限及 PNG/JPEG/WEBP 格式校验。
+3. **密钥防泄露与联网安全隔离**：API Key 仅保存在本机隔离配置或 `.env`，对外返回自动脱敏，错误响应自动清洗密钥原文；主接口地址跨域名变更时自动清空旧密钥与未手改的旧备用地址，防止新密钥误发给旧中转站。底层 `app/cloud_http.py` 统一执行无状态 Cookie 禁用（防多密钥串户）、全角/IDNA/云元数据与非常规 IP 拦截及单次地址解析锁定、Windows PAC 代理原始指针释放与前缀解析、Cloudflare Access 环境变量源站白名单（`NAIWA_CF_ACCESS_ALLOWED_ORIGINS`）、跨源重定向敏感请求头剥离（含 `Referer`/`Origin` 及常见平台鉴权头），以及 HLS 源站锁定与本地 `m3u8` 指令白名单校验。
+4. **本地程序路径、模型目录、上传文件与防误删校验**：本地 `qil`/`qil.exe`、`sd-cli`/`sd-cli.exe` 路径与自定义模型权重目录均只允许本机固定硬盘上的绝对路径，拒绝符号链接、目录联接与 UNC 网络共享路径；一键下载 `sd-cli` 压缩包解压时执行路径越界（Zip Slip）防护与字节长度校验；用户上传风格参考图严格限制 15 MB、2500 万像素上限、单边 10000 像素上限及 PNG/JPEG/WEBP 格式校验。作品删除采用 **7 天软删除回收站**（`/api/trash` 支持恢复与引用/任务/符号链接三重核验后的永久清理）；桌面窗口关闭时通过 `app/process_registry.py` 与 `desktop.py` 汇总进行中的生图、视频、转码与安装任务，默认弹出“取消”优先的确认提示。
 5. **公开资产零元数据残留**：`assets/` 下所有公开 PNG 在入库前均剥离内部生成提示词元数据，并通过 `tests/test_repo_hygiene.py` 自动化校验。
 
 ---
 
 ## 五、云端视频与动图管线
 
-在静图主链路之外，Naiwa Studio V2 额外提供一套完全解耦、零新增核心 Python 依赖（仍仅需 `Pillow` 与 `requests`）的云端视频与 GIF 创作管线：
+在静图主链路之外，Naiwa Studio V2 额外提供一套完全解耦的云端视频与 GIF 创作管线（与静图共享轻量的 6 项核心运行依赖 `Pillow`、`requests`、`PySocks`、`truststore`、`brotli`、`zstandard`，无重量级推理框架依赖）：
 
 - **能力表与提示词编译**：`presets/video_models.json` 驱动 4 大平台 / 44 款在服模型与 8 种体态安全微动预设；`app/prompt_compiler.py` 的 `compile_video_prompt()` 独立按体态改写动作并避免与静图 `compile_generation_tasks()` 耦合。
-- **四家云端适配器与安全下载（`app/video_backends.py`）**：覆盖阿里云百炼（`dashscope_wan`，支持 `wan2.7-*`/`wan3.0-*`/`happywan*` 统一 `input.media` 与旧版协议分流）、MiniMax（`minimax_video`，按模型自动路由 H3 V2 与 Hailuo V1）、火山方舟 / BytePlus（`volc_seedance`，支持服务端 `DELETE` 取消）以及 OpenAI `/v1/videos` 兼容接口。远程成片下载强制公网 IP/SSRF 校验、禁 HTTPS→HTTP 降级、限重定向跳数、跨域剥离 `Authorization` 头与 300 MB 体积上限。
-- **独立视频后台队列（`VideoJobManager`）与分段流播放**：视频任务在独立工作线程运行，绝不占用本地生图 `gpu_lock`，等待出片期间仍可继续画图；本地 HTTP 服务支持 RFC 9110 `Range` 分段流（`200`/`206`/`416`/`HEAD`），保障前端 `<video>` 流畅拖拽进度条与循环播放。
+- **四家云端适配器与安全下载（`app/video_backends.py`）**：覆盖阿里云百炼（`dashscope_wan`，支持 `wan2.7-*`/`wan3.0-*`/`happywan*` 统一 `input.media` 与旧版协议分流）、MiniMax（`minimax_video`，按模型自动路由 H3 V2 与 Hailuo V1）、火山方舟 / BytePlus（`volc_seedance`，支持服务端 `DELETE` 取消）以及 OpenAI `/v1/videos` 兼容接口。远程成片下载统一复用 `app/cloud_http.py` 与 `app/cloud_media.py`，强制公网 IP/SSRF 校验、禁 HTTPS→HTTP 降级、限重定向跳数、跨域剥离敏感请求头与 300 MB 体积上限。
+- **独立视频后台队列（`VideoJobManager`）、恢复面板与分段流播放**：视频任务在独立工作线程运行，绝不占用本地生图 `gpu_lock`，等待出片期间仍可继续画图；未完成的跨会话/切平台记录通过 `/api/video/recovery-jobs` 提供查询、手动重试与放弃能力；本地 HTTP 服务支持 RFC 9110 `Range` 分段流（`200`/`206`/`416`/`HEAD`），保障前端 `<video>` 流畅拖拽进度条与循环播放。
 - **可选按需 LGPL-2.1+ FFmpeg（`app/video_transcoder.py`）**：不随本仓库或 Windows 便携压缩包分发，用户可在设置里按需一键下载至本机数据目录 `tools/ffmpeg/` 或通过 `NAIWA_FFMPEG_PATH` 指定本机二进制（严格执行绝对路径、防 UNC/网络盘/符号链接/目录联接校验与 Windows `CREATE_NO_WINDOW` 无闪烁调用）。安装后支持自动压制 `MP4 + 循环 GIF`、长视频「截取片段转 GIF」、封面提取以及保留原音轨的视频/GIF 逐帧加字；未安装时仍可正常生成、播放和下载 MP4。

@@ -75,9 +75,9 @@
 - **画风 × 场景 × 动作 × 装扮自由混搭**：18 套原创画风，每套自带 2–3 个专属场景（共 45 个）；另有 11 种纯动作/表情与 16 种独立装扮/道具（7 项穿戴 + 9 项道具）可跨画风与纯白表情包自由叠加，也支持自由文字画风和上传参考图；不选场景也不写描述时，会先按所选道具或动作挑本画风里最搭的场景（如拿钓竿配水边），挑不到就用该画风的招牌场景，作品详情里会写明用了哪个。
 - **多种出图方式**：单次 1 / 2 / 4 张对比、多角色套图、2–4 人同框，还能两步自创「奶xx」新角色入库。
 - **配字与生图分开**：10 套梗图模板，最多 5 条文字自由拖放，支持中文竖排、划词改字号/颜色/字体与批量配字；也支持给 MP4 视频与循环 GIF 加字并保留原音轨，文字由本地渲染，不会糊成乱码，并始终保留无字原图。
-- **本地作品库**：作品与收藏全部保存在本机，可筛选、批量管理、一键打包 ZIP。
-- **两条生图路线**：本地 `Qwen-Image-2.1` 完全离线免费（8 GB+ N 卡用经典引擎，4–6 GB 旧 N 卡及 AMD / Intel 显卡用低显存兼容引擎，共用同一套约 13.3 GB 权重）；没有独显也可接入兼容 OpenAI `/images/edits` 的云端接口。详见 [生图引擎配置](#-生图引擎配置界面体检--一键安装--env-均可)。
-- **云端视频与动图创作**：支持将任意静图作品一键「转视频」或纯文字创作视频，内置 **4 大平台 / 44 款 2026 年主流在服模型**（阿里云百炼通义万相 16 款、MiniMax 海螺视频 14 款、火山方舟 Seedance 12 款、OpenAI `/v1/videos` 兼容接口 2 款）与 **8 种体态安全微动预设**，覆盖图生视频（`I2V`）、首尾帧（`FL2V`）、多图参考（`R2V`）和文生视频（`T2V`）。**时长全由用户自定**（1–45 秒按所选模型原生范围开放）：短片（默认 `≤ 8` 秒）自动生成 `MP4 + 循环 GIF` 双格式，长片先出带音轨 `MP4` 并在作品详情内提供「截取片段转 GIF」工具；视频任务走独立后台通道，等待出片期间仍可继续画图，核心运行依赖仍只保留 `Pillow` 与 `requests`。
+- **本地作品库与防误删**：作品与收藏全部保存在本机，可筛选、批量管理、一键打包 ZIP；删除作品先进入 **7 天软删除回收站**，可随时恢复或二次核验后彻底删除，减少误删付费图片或视频的风险。
+- **两条生图路线**：本地 `Qwen-Image-2.1` 完全离线免费（8 GB+ N 卡用经典引擎，4–6 GB 旧 N 卡及 AMD / Intel 显卡用低显存兼容引擎，共用同一套约 13.3 GB 权重）；没有独显也可接入 **10 种云端协议模式**（OpenAI `/images/edits` 与 `/images/generations`、硅基流动、火山方舟 / BytePlus Seedream、智谱 CogView、OpenRouter / 聊天包装出图、Google Gemini 原生与 `/v1beta` 反代、阿里云百炼 / QwenCloud 国际版万相与千问图像、BFL Flux、Fal.ai、远端 ComfyUI 与 Pollinations），并支持统一端点实时预览、只读模型列表同步、多密钥轮换与粘贴导入。详见 [生图引擎配置](#-生图引擎配置界面体检--一键安装--env-均可)。
+- **云端视频与动图创作**：支持将任意静图作品一键「转视频」或纯文字创作视频，内置 **4 大平台 / 44 款 2026 年主流在服模型**（阿里云百炼通义万相 16 款、MiniMax 海螺视频 14 款、火山方舟 Seedance 12 款、OpenAI `/v1/videos` 兼容接口 2 款）与 **8 种体态安全微动预设**，覆盖图生视频（`I2V`）、首尾帧（`FL2V`）、多图参考（`R2V`）和文生视频（`T2V`）。**时长全由用户自定**（1–45 秒按所选模型原生范围开放）：短片（默认 `≤ 8` 秒）自动生成 `MP4 + 循环 GIF` 双格式，长片先出带音轨 `MP4` 并在作品详情内提供「截取片段转 GIF」工具；视频任务走独立后台通道，等待出片期间仍可继续画图，并提供**待恢复视频任务面板**（支持查看、重试或放弃未完成的跨会话/切平台记录）与桌面关闭任务退出确认保护；运行依赖保持轻量（`Pillow`、`requests` 及代理/证书/解压组件 `PySocks`、`truststore`、`brotli`、`zstandard`，无重量级 AI 框架）。
 - **出问题好排查**：内置自动脱敏的本地运行日志，设置里可一键导出诊断包；有新版本时右下角轻提示，可随时关闭。
 
 ---
@@ -117,7 +117,7 @@
 基于轻量桌面外壳 `pywebview`（直接复用 Windows 自带 Edge WebView2 内核），拥有完整的原生无边框圆角标题栏、Windows 10/11 原生贴靠分屏（拖拽至屏幕边缘半屏/四分屏、顶边最大化与 `Win + 方向键`）、双屏分屏高清渲染（`PerMonitorV2`，跨 1080P / 2K / 4K 屏幕拖拽文字依然锐利不发虚）、右上角真窗口控制按钮，关闭窗口自动回收后台服务：
 
 ```bash
-# 1. 安装桌面版依赖（含 Pillow、requests、pywebview、PyInstaller）
+# 1. 安装桌面版依赖（含 Pillow、requests、PySocks、truststore、brotli、zstandard、pywebview、PyInstaller）
 pip install -r requirements-desktop.txt
 
 # 2. 启动独立桌面软件窗口（或直接双击根目录 启动NaiwaStudio.bat；支持 --port 指定端口、--debug 开启调试工具）
@@ -138,10 +138,10 @@ python build_desktop.py
 - `dist/NaiwaStudio-v<版本>-Windows-Portable.zip`（附同名 `.sha256` 校验码文件）：可直接发给朋友解压即用的绿色便携包，下载后可核对校验码确认文件完整。
 - **作品持久化说明**：独立 `.exe` 默认将作品、收藏与设置保存在 `%LOCALAPPDATA%\NaiwaStudio\studio_data`（升级替换程序不丢图）；若希望以 U 盘绿色模式保存在程序旁边，在 `NaiwaStudio.exe` 同级新建一个空文件 `portable.flag` 即可。
 
-### 方式三：极简浏览器网页模式（跨平台 / 仅需 2 个轻量依赖）
+### 方式三：极简浏览器网页模式（跨平台 / 仅需 6 个轻量依赖）
 
 ```bash
-# 仅安装核心依赖（Pillow, requests）
+# 安装核心运行依赖（Pillow, requests, PySocks, truststore, brotli, zstandard）
 pip install -r requirements.txt
 
 # 启动本地服务并自动打开默认浏览器（默认 8765 端口）
@@ -165,20 +165,21 @@ python start.py --no-browser --port 8765
   - 在 **「本地引擎设置 → 运行引擎」** 中可选 **「自动推荐 / 经典引擎 / 低显存兼容」**，顶层仍保持简洁的三通道入口。
   - **经典引擎（`qil.exe`）**：自动运行 `qil doctor` 逐项核对 7 个运行组件与模型权重、检测 NVIDIA 显卡显存/驱动版本（需 580+）与硬盘剩余空间；支持一键将运行环境与权重安装到非 C 盘目录。
   - **低显存兼容引擎（`sd-cli.exe`）**：自动识别 AMD / Intel Vulkan 显卡、4–6 GB 或旧驱动 N 卡以及系统内存容量，支持手动指定或自动复用经典引擎的模型目录、手动调节显存上限（自动估算 / 3.5 / 4 / 5 / 6 / 8 GB），并提供纯 Python 断点续传一键安装（约 13.3 GB，支持 `hf-mirror` 国内镜像，不占 C 盘，免装 Python/CUDA/ComfyUI）。
-- **云端接口**：内置 **「测试云端连通」** 按钮，零费用验证接口地址、模型可用性与 API Key 有效性。
-- **云端视频接口与可选 FFmpeg**：在 **「设置 → 生图引擎 → 视频接口配置」** 可选择阿里云百炼、MiniMax、火山方舟或 OpenAI 兼容视频接口与具体模型，内置零费用测试视频连通按钮（使用 `happywan`、`happywan-prime` 或 `wan3.0-video` 时按提示填入百炼工作空间专属域名）；同时支持按需一键安装精简版 LGPL-2.1+ FFmpeg（用于转 GIF、长片截片段与视频加字，未安装时仍可正常生成并播放 MP4）。
-- **`.env` 预设**：也可将 [`.env.example`](.env.example) 复制为 `.env` 进行预设：
+- **云端接口**：内置 **10 种协议模式**（自动识别、OpenAI 多图编辑与通用文生图、硅基流动、火山方舟 / BytePlus Seedream、智谱 CogView、OpenRouter / 聊天包装出图、Google Gemini 原生与 `/v1beta` 反代、阿里云百炼 / QwenCloud 国际版新旧图像接口、BFL Flux、Fal.ai、远端 ComfyUI、Pollinations），支持粘贴导入（cURL / `.env` / JSON）、统一端点实时预览（含复制与恢复默认）、只读拉取模型列表、多密钥轮换池以及零费用 **「测试云端连通」** 按钮（校验接口地址、模型可用性与 API Key 有效性；`Pollinations` 等免密配置可直接测试）。
+- **云端视频接口与可选 FFmpeg**：在 **「设置 → 生图引擎 → 视频接口配置」** 可选择阿里云百炼、MiniMax、火山方舟或 OpenAI 兼容视频接口与具体模型，内置统一端点预览、零费用测试视频连通按钮（使用 `happywan`、`happywan-prime` 或 `wan3.0-video` 时按提示填入百炼工作空间专属域名）以及待恢复视频任务管理入口；同时支持按需一键安装精简版 LGPL-2.1+ FFmpeg（用于转 GIF、长片截片段与视频加字，未安装时仍可正常生成并播放 MP4）。
+- **`.env` 预设**：也可将 [`.env.example`](.env.example) 复制为 `.env` 进行预设（完整可选变量含 `NAIWA_SDCPP_BACKEND`、`NAIWA_CF_ACCESS_*` 与 `NAIWA_DISABLE_UPDATE_CHECK`）：
 
 ```env
 # 路线一：本地 Qwen-Image-2.1 经典引擎（推荐 8 GB+ NVIDIA 显卡，驱动 580+）
 NAIWA_QIL_PATH=C:\path\to\qil.exe
-# 可选：低显存兼容引擎 sd-cli.exe 与共用模型权重目录（4-6 GB 旧 N 卡 / AMD / Intel）
+# 可选：低显存兼容引擎 sd-cli.exe、共用模型权重目录与计算后端（4-6 GB 旧 N 卡 / AMD / Intel）
 NAIWA_SDCPP_PATH=C:\path\to\sdcpp\sd-cli.exe
 NAIWA_SDCPP_MODELS_DIR=D:\qwen-image-local\models
+NAIWA_SDCPP_BACKEND=
 # 可选：用于环境体检探测本机 ComfyUI 是否在线
 NAIWA_LOCAL_ENDPOINT=http://127.0.0.1:8188
 
-# 路线二：云端多图参考接口（兼容 OpenAI /images/edits，无显卡电脑首选）
+# 路线二：云端多协议生图接口（支持 10 种协议、多密钥池与多种鉴权方式）
 NAIWA_CLOUD_API_BASE=https://api.openai.com/v1
 NAIWA_CLOUD_API_KEY=你的密钥（仅保存在本机，严禁提交到仓库）
 NAIWA_CLOUD_MODEL=gpt-image-1
@@ -191,9 +192,10 @@ NAIWA_VIDEO_MODEL=
 # 可选：本机 FFmpeg 可执行文件绝对路径（留空自动探测）
 NAIWA_FFMPEG_PATH=
 
-# 可选运行参数：自定义作品数据目录 / 启动脚本默认监听端口
+# 可选运行参数：自定义作品数据目录 / 启动脚本默认监听端口 / 关闭更新检查
 NAIWA_DATA_DIR=D:\NaiwaStudio\studio_data
 NAIWA_PORT=8765
+NAIWA_DISABLE_UPDATE_CHECK=
 ```
 
 两条路线的技术架构、8 GB 显存多图加速策略与空白画布前置机制详解，请参阅 [生图技术架构与多参考引擎设计](docs/architecture/image-generation-design.md)；V2 预设字段与配字接口规格请参阅 [预设数据结构与五层编译规范](docs/specs/preset-and-prompt-spec.md)。
@@ -204,41 +206,48 @@ NAIWA_PORT=8765
 
 ```text
 nawa/
-├── desktop.py                   # 原生无边框桌面窗口入口（pywebview + 真窗口控制桥接）
+├── desktop.py                   # 原生无边框桌面窗口入口（pywebview + 真窗口控制与退出确认桥接）
 ├── build_desktop.py             # Windows 独立 .exe 与绿色便携压缩包一键打包脚本
 ├── start.py                     # 浏览器/后台服务启动入口（含零依赖 .env 加载）
 ├── 启动NaiwaStudio.bat          # Windows 双击启动脚本（自动优先独立窗口，支持 --browser）
-├── requirements.txt             # 核心极简依赖（Pillow, requests）
+├── requirements.txt             # 核心轻量依赖（Pillow, requests, PySocks, truststore, brotli, zstandard）
 ├── requirements-desktop.txt     # 桌面窗口与打包依赖（含 pywebview, PyInstaller）
 ├── .env.example                 # 引擎配置模板（不含任何敏感信息）
-├── presets/                     # V2 预设配置（schema_version: 2.0）
+├── presets/                     # V2 预设配置（schema_version: 2.0，共 8 个 JSON）
 │   ├── variants.json            # 8 位标准角色与解剖护栏
 │   ├── styles.json              # 18 套原创四槽位艺术风格
 │   ├── scenes.json              # 随风格联动的 45 个风格专属纯环境场景预设（另含 free 共 46 项）
 │   ├── actions.json             # 11 项独立纯动作与表情预设（另含 none 共 12 项）
 │   ├── outfits.json             # 16 项独立装扮与道具预设（7 穿戴 + 9 道具，另含 none 共 17 项）
 │   ├── params.json              # 创作类型（场景画作/纯白表情包）、8 档比例、1/2/4 数量、画质、配字与通道配置
+│   ├── image_models.json        # 10 种云端生图协议模式、默认参数与厂商路由提示
 │   └── video_models.json        # 4 家云端视频平台、44 款在服视频模型能力表与 8 种微动预设
 ├── app/                         # V2 后端与零构建桌面级前端
 │   ├── naiwa_desktop.manifest   # Windows PerMonitorV2 分屏高清与长路径应用清单
 │   ├── win_native_frame.py      # Windows 原生无边框 Aero Snap 贴靠与跨屏 DPI 钩子
 │   ├── runtime_paths.py         # 源码 / 独立 EXE 路径与持久化数据目录分离器
-│   ├── server.py                # 本地 HTTP 服务、一键安装、流式生图、独立视频后台队列与 HTTP Range 分段流播放
+│   ├── server.py                # 本地 HTTP 服务、一键安装、模型列表/端点预览、回收站、视频恢复队列与 Range 流播放
 │   ├── prompt_compiler.py       # 五层自由编译器、防冲突四槽让位与空白画布路由
-│   ├── backends.py              # 本地千问（qil.exe 经典 + sd-cli.exe 低显存兼容）/ 云端多图 / 演示引擎
+│   ├── cloud_http.py            # 安全联网基础栈（代理/PAC/系统证书/SSRF 防护/敏感头剥离/统一端点预览）
+│   ├── cloud_image_profiles.py  # 声明式云端生图协议配置表、百炼路由表、参考图缓存与密钥冷却池
+│   ├── cloud_import.py          # cURL / .env / JSON 导入解析与安全清洗
+│   ├── cloud_media.py           # 远程媒体安全下载（防跨源泄漏与重定向降级）
+│   ├── cloud_parsers.py         # 多协议响应解析与容错提取
+│   ├── process_registry.py      # 后台子进程与转码任务登记表（支撑取消与桌面退出确认）
+│   ├── backends.py              # 本地千问（qil.exe 经典 + sd-cli.exe 低显存兼容）/ 云端多协议生图 / 演示引擎
 │   ├── video_backends.py        # 云端视频四家适配器、安全下载、费用估算与连通测试
-│   ├── video_transcoder.py      # 可选 FFmpeg 检测、MP4/GIF 转码、片段截动图与视频加字
+│   ├── video_transcoder.py      # 可选 FFmpeg 检测、MP4/GIF 转码、HLS 安全拉取与视频加字
 │   ├── captioner.py             # 本地 Pillow 10 套模板、多条文字层与纯内存预览后期配字引擎
 │   ├── logging_setup.py         # 滚动本地日志、密钥脱敏过滤与线程异常记录
 │   ├── update_check.py          # GitHub 新版本检查（6 小时缓存、可关闭）
-│   ├── setup_manager.py         # 多品牌显卡与内存识别、qil/sd.cpp 体检、云端测通与断点续传安装器
-│   ├── storage.py               # 原子持久化存储、安全传图校验与 ZIP 打包
+│   ├── setup_manager.py         # 多品牌显卡与内存识别、qil/sd.cpp 体检、只读模型列表、云端测通与断点续传安装器
+│   ├── storage.py               # 原子持久化存储、7 天软删除回收站、安全传图校验与 ZIP 打包
 │   ├── presets_loader.py        # 预设加载与索引器
 │   └── web/                     # 零编译原生前端（index.html + js/ 11 模块 + css/ 9 模块 + 离线图标库）
 ├── assets/                      # 受版本控制的 8 角色三视图、18 风格板、应用图标、实拍样图与界面截图
 ├── docs/                        # 中文架构设计、预设规范与快速上手指南
 ├── tools/visual_regression/     # 24 例固定种子提示词快照用例与真实出图对照脚本（不随 CI 运行）
-├── tests/                       # 自动化校验（仓规边界、编译器、快照 fixtures/、日志诊断、更新检查、桌面打包、浏览器全流程）
+├── tests/                       # 自动化校验（仓规边界、编译器、快照 fixtures/、云端多协议/视频回归、日志诊断、更新检查、桌面打包、浏览器全流程）
 ├── .agents/skills/nawa-collab/  # 项目协作规范 Skill
 ├── CHANGELOG.md
 ├── CODE_OF_CONDUCT.md
@@ -272,7 +281,7 @@ python tools/visual_regression/run.py --limit 1
 ## 📄 开源协议与非商业声明
 
 - 本项目代码、原创配置与原创风格参考板以 [GNU AGPL-3.0](LICENSE) 开源。
-- 第三方内置/随包组件（`Phosphor Icons` 图标库，以及打包时可选附带的 `qil.exe` 与 `stable-diffusion.cpp` / `ggml`）均遵循 **MIT License**；Windows 独立便携包内同时附带运行所需的 Python 依赖（如 `requests` Apache-2.0、`pywebview` BSD-3-Clause、`Pillow` MIT-CMU、`PyInstaller` GPLv2+ 引导程序豁免条款等），完整版本与版权声明见 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)。
+- 第三方内置/随包组件（`Phosphor Icons` 图标库，以及打包时可选附带的 `qil.exe` 与 `stable-diffusion.cpp` / `ggml`）均遵循 **MIT License**；Windows 独立便携包内同时附带运行所需的 Python 依赖（如 `requests` Apache-2.0、`pywebview` BSD-3-Clause、`Pillow` MIT-CMU、`PySocks` BSD-3-Clause、`truststore` MIT、`brotli` MIT、`zstandard` BSD-3-Clause、`PyInstaller` GPLv2+ 引导程序豁免条款等），完整版本与版权声明见 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)。
 - 用户按需下载的 `Qwen-Image-2.1` 模型权重不随仓库分发，其使用遵循 **Alibaba Qwen Research License（非商业研究授权）**。
 - 用户按需下载的可选 **FFmpeg**（`BtbN/FFmpeg-Builds` 精简 LGPL 构建版）遵循 **GNU LGPL-2.1+**，不随本仓库或 Windows 便携包分发；用户自行配置的云端视频接口（阿里云百炼、MiniMax、火山方舟、OpenAI 兼容接口）属于第三方服务，受各平台各自使用条款约束。
 - **非商业二次创作声明**：本项目仅用于开源技术研究与个人非商业娱乐表情包创作，请勿用于商标抢注、未经授权的商业授权或商业盈利运营。

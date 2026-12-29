@@ -50,6 +50,12 @@
   border-color: transparent;
 }
 
+.progress-cancel-btn:disabled,
+.mini-action-btn:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
+
 .streaming-banner {
   inline-size: 100%;
   display: flex;

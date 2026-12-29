@@ -75,9 +75,9 @@ No prompt witchcraft · Zero background lock-in · Armless Naidan never sprouts 
 - **Mix styles, scenes, actions & outfits**: 18 original styles, each with 2–3 exclusive scenes (45 total), plus 11 independent action/expression presets and 16 outfit/prop presets (7 wearables + 9 props) usable across both Scene Art and Pure-White Stickers; free-text styles and uploaded reference images also work in Scene Art. When neither a scene nor a description is given, the app picks the style scene that best fits the chosen prop or action (e.g. a fishing rod gets a waterside scene), otherwise the style's signature scene, and the work details show which one was used.
 - **Flexible generation modes**: 1 / 2 / 4 variations per run, multi-character sets, 2–4 character group shots, and a 2-step wizard for creating your own `Nai-XX` character.
 - **Captions kept separate from generation**: 10 meme templates, up to 5 draggable text layers, vertical Chinese text, inline size/color/font styling and batch captioning—rendered locally so text never turns into gibberish, with clean originals always kept. Also burns crisp captions onto MP4 videos and looping GIFs while preserving original audio.
-- **Local works library**: Works and favorites stay on your machine; filter, batch-manage and export ZIP packs.
-- **Two generation routes**: Fully offline, free local `Qwen-Image-2.1` (Classic `qil.exe` for 8 GB+ NVIDIA; Low-VRAM `sd-cli.exe` for 4–6 GB NVIDIA, AMD and Intel GPUs, sharing the same ~13.3 GB weights), or any OpenAI-compatible `/images/edits` cloud API for laptops without a GPU. See [Engine Configuration](#-engine-configuration-guided-setup-one-click-install-or-env).
-- **Cloud Video & Meme GIF Generation**: Turn any still work into a video or create directly from text across **4 providers / 44 active 2026 models** (Alibaba Cloud Model Studio Wan 16, MiniMax Hailuo Video 14, Volcengine Ark / BytePlus Seedance 12, OpenAI `/v1/videos` compatible 2) plus **8 anatomy-safe motion presets**, covering `I2V`, `FL2V`, `R2V`, and `T2V`. **User-controlled duration (1–45s)** follows each model's native range: short clips (`≤ 8s` default) auto-output **MP4 + looping GIF**, while longer videos deliver MP4 first with an in-app **Clip to GIF** tool. Video jobs run on an independent background worker that never blocks image generation, with zero new core Python dependencies (`Pillow` + `requests` only).
+- **Local works library & Trash safety**: Works and favorites stay on your machine; filter, batch-manage and export ZIP packs. Deleting works moves them into a **7-day soft-delete Trash** with restore and verified permanent purge to prevent accidental loss of paid images or videos.
+- **Two generation routes**: Fully offline, free local `Qwen-Image-2.1` (Classic `qil.exe` for 8 GB+ NVIDIA; Low-VRAM `sd-cli.exe` for 4–6 GB NVIDIA, AMD and Intel GPUs, sharing the same ~13.3 GB weights), or **10 cloud image protocol modes** (OpenAI `/images/edits` & `/images/generations`, SiliconFlow, Volcengine Ark / BytePlus Seedream, Zhipu CogView, OpenRouter / chat-completions image wrappers, Google Gemini native & `/v1beta` reverse proxies, Alibaba Cloud DashScope / QwenCloud International, BFL Flux, Fal.ai, remote ComfyUI, and Pollinations) with unified real-time endpoint preview, read-only model list fetching, multi-key pool rotation, and paste-import. See [Engine Configuration](#-engine-configuration-guided-setup-one-click-install-or-env).
+- **Cloud Video & Meme GIF Generation**: Turn any still work into a video or create directly from text across **4 providers / 44 active 2026 models** (Alibaba Cloud Model Studio Wan 16, MiniMax Hailuo Video 14, Volcengine Ark / BytePlus Seedance 12, OpenAI `/v1/videos` compatible 2) plus **8 anatomy-safe motion presets**, covering `I2V`, `FL2V`, `R2V`, and `T2V`. **User-controlled duration (1–45s)** follows each model's native range: short clips (`≤ 8s` default) auto-output **MP4 + looping GIF**, while longer videos deliver MP4 first with an in-app **Clip to GIF** tool. Video jobs run on an independent background worker that never blocks image generation, alongside a **pending recovery jobs panel** (list, retry, or dismiss interrupted/cross-provider records) and **desktop quit confirmation** while tasks are active; core runtime dependencies stay lightweight (`Pillow`, `requests`, `PySocks`, `truststore`, `brotli`, `zstandard`—no heavy ML frameworks).
 - **Easy troubleshooting**: Redacted local logs, one-click diagnostics export in Settings, and an optional new-version prompt.
 
 ---
@@ -118,7 +118,7 @@ python build_desktop.py
 
 This embeds the Windows `PerMonitorV2` DPI manifest, automatically bundles MIT-licensed `qil.exe` (~5.2 MB) and `sd-cli.exe` (~33 MB Vulkan) into `dist/NaiwaStudio/` when found locally (with `LICENSE` and `THIRD_PARTY_LICENSES.txt` covering `qwen-image-local`, `stable-diffusion.cpp`, and `ggml`; pass `--no-bundle-qil`, `--no-bundle-sdcpp`, `--qil-path`, `--sdcpp-path`, or `--fetch-thirdparty` to customize or fetch pinned upstream binaries), and outputs `dist/NaiwaStudio/NaiwaStudio.exe`, `dist/NaiwaStudio-v<version>-Windows-Portable.zip`, and its `.sha256` checksum sidecar (git-ignored). Optional LGPL-2.1-or-later FFmpeg (for GIF conversion, segment clipping, and video captioning) is NOT bundled in the portable ZIP and can be installed on demand inside Settings. On a brand-new Windows PC, users simply unzip, launch `NaiwaStudio.exe`, and click **Settings → Generation Engine → One-Click Install**—8 GB+ NVIDIA GPUs (driver 580+) install the isolated `qil` runtime and weights, while 4–6 GB NVIDIA / AMD / Intel Vulkan GPUs download the shared ~13.3 GB weights directly for `sd-cli.exe` (resumable, with `hf-mirror` China mirror & Turbo 8-step options, no Python/CUDA/ComfyUI needed). In `.exe` mode, user creations and settings persist safely in `%LOCALAPPDATA%\NaiwaStudio\studio_data` across upgrades (or place an empty `portable.flag` next to `NaiwaStudio.exe` to keep `studio_data/` beside the executable).
 
-### Option 3: Minimal Browser Mode (Cross-Platform, 2 Dependencies Only)
+### Option 3: Minimal Browser Mode (Cross-Platform, 6 Lightweight Dependencies)
 
 ```bash
 pip install -r requirements.txt
@@ -136,20 +136,21 @@ Useful flags:
 
 ## ⚙️ Engine Configuration (Guided Setup, One-Click Install, or `.env`)
 
-Configure directly in the **Setup Wizard** or **Settings → Generation Engine**—featuring a local runner selector (**Auto / Classic `qil` / Low-VRAM `sd.cpp`**), multi-vendor GPU & RAM detection, live 7-item `qil doctor` diagnostics, shared model-folder reuse, tunable `--max-vram` limits (`auto` / `3.5` / `4` / `5` / `6` / `8` GB), native desktop file/folder pickers, pure-Python resumable downloads (~13.3 GB, `hf-mirror` China mirror, non-C drive), and a zero-charge **Test Cloud Connection** button—or copy [`.env.example`](.env.example) to `.env`:
+Configure directly in the **Setup Wizard** or **Settings → Generation Engine**—featuring a local runner selector (**Auto / Classic `qil` / Low-VRAM `sd.cpp`**), multi-vendor GPU & RAM detection, live 7-item `qil doctor` diagnostics, shared model-folder reuse, tunable `--max-vram` limits (`auto` / `3.5` / `4` / `5` / `6` / `8` GB), native desktop file/folder pickers, pure-Python resumable downloads (~13.3 GB, `hf-mirror` China mirror, non-C drive), **10 cloud image protocol modes** (OpenAI Edits/Generations/Chat, SiliconFlow, Volcengine Ark / BytePlus Seedream, Zhipu CogView, Google Gemini native & `/v1beta` reverse proxy, Alibaba Cloud DashScope / QwenCloud International, BFL Flux, Fal.ai, remote ComfyUI, Pollinations) with paste-import (cURL / `.env` / JSON), unified real-time endpoint preview (with copy & reset buttons), read-only model list sync, multi-key pool rotation, and a zero-charge **Test Cloud Connection** button—or copy [`.env.example`](.env.example) to `.env` (which also documents `NAIWA_SDCPP_BACKEND`, `NAIWA_CF_ACCESS_*`, and `NAIWA_DISABLE_UPDATE_CHECK`):
 
-- **Cloud Video API & Optional FFmpeg**: Under **Settings → Generation Engine → Video API**, pick from Alibaba Cloud Model Studio Wan, MiniMax Hailuo Video, Volcengine Ark / BytePlus Seedance, or an OpenAI-compatible `/v1/videos` endpoint, run the zero-charge connectivity test (`happywan` / `happywan-prime` / `wan3.0-video` require your DashScope workspace endpoint URL), and optionally install the slim LGPL-2.1-or-later FFmpeg build on demand for MP4-to-GIF conversion, segment clipping, and video caption burning (MP4 generation and playback still work without FFmpeg).
+- **Cloud Video API & Optional FFmpeg**: Under **Settings → Generation Engine → Video API**, pick from Alibaba Cloud Model Studio Wan, MiniMax Hailuo Video, Volcengine Ark / BytePlus Seedance, or an OpenAI-compatible `/v1/videos` endpoint, check the live endpoint preview, run the zero-charge connectivity test (`happywan` / `happywan-prime` / `wan3.0-video` require your DashScope workspace endpoint URL), manage interrupted records via the **pending recovery jobs panel**, and optionally install the slim LGPL-2.1-or-later FFmpeg build on demand for MP4-to-GIF conversion, segment clipping, and video caption burning (MP4 generation and playback still work without FFmpeg).
 
 ```env
 # Option 1: Local Qwen-Image-2.1 Classic Engine (8 GB+ NVIDIA GPUs, driver 580+)
 NAIWA_QIL_PATH=C:\path\to\qil.exe
-# Optional: Low-VRAM Compatible Engine (4-6 GB NVIDIA / AMD / Intel Vulkan) & shared weights dir
+# Optional: Low-VRAM Compatible Engine (4-6 GB NVIDIA / AMD / Intel Vulkan), shared weights dir & backend override
 NAIWA_SDCPP_PATH=C:\path\to\sdcpp\sd-cli.exe
 NAIWA_SDCPP_MODELS_DIR=D:\qwen-image-local\models
+NAIWA_SDCPP_BACKEND=
 # Optional: used by hardware inspection to probe local ComfyUI availability
 NAIWA_LOCAL_ENDPOINT=http://127.0.0.1:8188
 
-# Option 2: Cloud Multi-Reference API (OpenAI-compatible /images/edits)
+# Option 2: Cloud Multi-Protocol Image API (10 protocols, flexible auth & key-pool rotation)
 NAIWA_CLOUD_API_BASE=https://api.openai.com/v1
 NAIWA_CLOUD_API_KEY=your_local_api_key
 NAIWA_CLOUD_MODEL=gpt-image-1
@@ -162,9 +163,10 @@ NAIWA_VIDEO_MODEL=
 # Optional: local FFmpeg executable path (auto-detected if left empty)
 NAIWA_FFMPEG_PATH=
 
-# Optional runtime overrides: persistent user data dir & launcher port
+# Optional runtime overrides: persistent user data dir, launcher port & update-check toggle
 NAIWA_DATA_DIR=D:\NaiwaStudio\studio_data
 NAIWA_PORT=8765
+NAIWA_DISABLE_UPDATE_CHECK=
 ```
 
 See [docs/architecture/image-generation-design.md](docs/architecture/image-generation-design.md) and [docs/specs/preset-and-prompt-spec.md](docs/specs/preset-and-prompt-spec.md) for architecture and preset schema details.
@@ -175,19 +177,19 @@ See [docs/architecture/image-generation-design.md](docs/architecture/image-gener
 
 ```text
 nawa/
-├── desktop.py                   # Native frameless desktop launcher (pywebview + window bridge)
+├── desktop.py                   # Native frameless desktop launcher (pywebview + window & quit-confirm bridge)
 ├── build_desktop.py             # Turnkey Windows .exe & portable ZIP builder
 ├── start.py                     # Browser/headless launcher (zero-dependency .env loader)
 ├── 启动NaiwaStudio.bat          # Windows launcher script (auto desktop window, supports --browser)
-├── requirements.txt             # Minimal core dependencies (Pillow, requests)
+├── requirements.txt             # Lightweight core dependencies (Pillow, requests, PySocks, truststore, brotli, zstandard)
 ├── requirements-desktop.txt     # Desktop & packaging dependencies (pywebview, PyInstaller)
 ├── .env.example                 # Engine configuration template (no secrets)
-├── presets/                     # V2 presets (variants / styles / scenes / actions / outfits / params / video_models)
-├── app/                         # Backend services (incl. logging_setup.py, update_check.py, video_backends.py, video_transcoder.py, independent video worker & Range streaming), compiler, engines, captioner & modular zero-build web UI (web/js/, web/css/)
+├── presets/                     # V2 presets (8 JSON files: variants / styles / scenes / actions / outfits / params / image_models / video_models)
+├── app/                         # Backend services (incl. cloud_http.py, cloud_image_profiles.py, cloud_import.py, cloud_media.py, cloud_parsers.py, process_registry.py, logging_setup.py, update_check.py, video_backends.py, video_transcoder.py, 7-day Trash, recovery jobs & Range streaming), compiler, engines, captioner & modular zero-build web UI (web/js/, web/css/)
 ├── assets/                      # Tracked character sheets, style boards, icon, showcase & screenshots
 ├── docs/                        # Architecture, preset spec & quickstart docs (Chinese)
 ├── tools/visual_regression/     # 24 fixed-seed prompt snapshot cases & real-image comparison runner
-├── tests/                       # Automated tests (hygiene, compiler, snapshot fixtures/, logging, update check, backend, caption, desktop, E2E)
+├── tests/                       # Automated tests (hygiene, compiler, snapshot fixtures/, cloud image/video stages, auto-scene, logging, update check, backend, caption, desktop, E2E)
 ├── .agents/skills/nawa-collab/  # Repository collaboration skill
 ├── CHANGELOG.md
 ├── CODE_OF_CONDUCT.md
@@ -219,7 +221,7 @@ python tools/visual_regression/run.py --limit 1
 ## 📄 License & Non-Commercial Notice
 
 - Code, presets, and original style boards are released under the [GNU AGPL-3.0 License](LICENSE).
-- Vendored/optionally bundled third-party components (`Phosphor Icons`, `qil.exe`, and `stable-diffusion.cpp` / `ggml`) are licensed under the **MIT License**. Windows portable builds also redistribute Python runtime dependencies (`requests` Apache-2.0, `pywebview` BSD-3-Clause, `Pillow` MIT-CMU, `PyInstaller` GPLv2-or-later w/ bootloader exception, etc.)—see [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) for full versions, notices, and license texts.
+- Vendored/optionally bundled third-party components (`Phosphor Icons`, `qil.exe`, and `stable-diffusion.cpp` / `ggml`) are licensed under the **MIT License**. Windows portable builds also redistribute Python runtime dependencies (`requests` Apache-2.0, `pywebview` BSD-3-Clause, `Pillow` MIT-CMU, `PySocks` BSD-3-Clause, `truststore` MIT, `brotli` MIT, `zstandard` BSD-3-Clause, `PyInstaller` GPLv2-or-later w/ bootloader exception, etc.)—see [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt) for full versions, notices, and license texts.
 - User-downloaded `Qwen-Image-2.1` model weights are not distributed with this repository and are governed by the **Alibaba Qwen Research License (non-commercial)**.
 - Optional user-downloaded **FFmpeg** (`BtbN/FFmpeg-Builds` LGPL build) is licensed under **GNU LGPL-2.1-or-later** and is NOT distributed with this repository or Windows portable builds. User-configured cloud video APIs (Alibaba Cloud Model Studio Wan, MiniMax Video, Volcengine Ark / BytePlus Seedance, and OpenAI-compatible endpoints) are third-party services governed by each provider's respective terms of service.
 - **Non-Commercial Fan Creation Notice**: Intended strictly for open-source technical learning and personal, non-commercial meme entertainment. Do not use generated assets for trademark registration or unauthorized commercial exploitation.

@@ -1373,3 +1373,150 @@ dialog.app-dialog[open] {
   gap: 10px;
 }
 
+/* Stage 4 UI Extensions: Import Textarea, Scheme Warn, Key Manager, Recovery/Trash, Inline Errors, Blank T2V */
+.cloud-import-textarea {
+  inline-size: 100%;
+  min-block-size: 64px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface);
+  color: var(--text);
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  line-height: 1.45;
+  resize: vertical;
+}
+
+.cloud-import-textarea:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
+  border-color: var(--border-focus);
+}
+
+.url-scheme-warn {
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--danger);
+}
+
+.url-scheme-warn[hidden] {
+  display: none;
+}
+
+.cloud-test-result.warn {
+  border-color: rgba(242, 207, 91, 0.45);
+  color: var(--accent);
+  background: rgba(242, 207, 91, 0.1);
+}
+
+.empty-stage-t2v-btn {
+  margin-block-start: 10px;
+}
+
+.key-manager-panel,
+.utility-list-panel {
+  border-radius: 12px;
+  border: 1px solid var(--border-strong);
+  background: var(--canvas-bg);
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.key-manager-panel[hidden],
+.utility-list-panel[hidden] {
+  display: none;
+}
+
+.trash-panel {
+  margin-block-end: 12px;
+}
+
+.utility-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.key-manager-row,
+.utility-list-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-size: 12.5px;
+}
+
+.key-manager-meta,
+.utility-list-meta {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-inline-size: 0;
+  flex: 1 1 200px;
+  overflow-wrap: anywhere;
+}
+
+.key-manager-actions,
+.utility-list-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.dialog-inline-error {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 12px;
+  margin: 0 18px 8px;
+  border-radius: 10px;
+  border: 1px solid rgba(248, 113, 113, 0.42);
+  background: rgba(248, 113, 113, 0.1);
+  color: var(--danger);
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.dialog-inline-error[hidden] {
+  display: none;
+}
+
+.dialog-inline-error-msg {
+  flex: 1 1 auto;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+}
+
+.dialog-inline-error-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+#work-detail-dialog .dialog-body .dialog-inline-error {
+  margin: 0;
+}
+
+.dialog-inline-error .ph-warning-circle {
+  flex: 0 0 auto;
+  font-size: 16px;
+}
+
+.icon-btn-bordered:focus-visible,
+.pill-btn:focus-visible,
+.mini-action-btn:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+}
+
+

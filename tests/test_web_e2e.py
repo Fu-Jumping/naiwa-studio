@@ -235,9 +235,12 @@ class TestWebE2E(unittest.TestCase):
 
                 # Switching filter to something with no matching selected work MUST prune hidden selection to 0!
                 page.locator("#works-search-input").fill("绝对搜不到的关键词xyz999")
-                page.wait_for_timeout(150)
-                self.assertIn("已选 0 张", page.locator("#works-selected-count").inner_text())
+                page.wait_for_function(
+                    "() => document.querySelector('#works-selected-count')?.textContent?.includes('已选 0 张')",
+                    timeout=5000,
+                )
                 page.locator("#works-search-input").fill("")
+                page.wait_for_function("() => document.querySelectorAll('#works-grid .work-card').length >= 1", timeout=5000)
                 page.locator("#works-batch-toggle-btn").click()
 
                 # 5. Works detail prev/next navigation + nested dialog top-layer toast parenting
@@ -357,6 +360,7 @@ class TestWebE2E(unittest.TestCase):
                     timeout=10000,
                 )
                 # Clear stored key first so client-side empty-key check fires with zero HTTP 400, then restore mock cloud config
+                page.once("dialog", lambda d: d.accept())
                 page.locator("#clear-cloud-key-btn").click()
                 page.wait_for_function("() => document.querySelector('#clear-cloud-key-btn')?.hidden === true", timeout=5000)
                 page.locator("#cloud-url-input").fill("https://api.openai.com/v1")
@@ -848,8 +852,10 @@ class TestWebE2E(unittest.TestCase):
                         page.locator("#cloud-url-input").input_value(),
                         "https://unsaved-cloud.example.com/v1",
                     )
+                    # CS-UX-21: unsaved #cloud-url-input triggers confirmation dialog before closing Settings
+                    page.once("dialog", lambda d: d.accept())
                     page.keyboard.press("Escape")
-                    page.wait_for_timeout(200)
+                    page.wait_for_function("() => !document.querySelector('#settings-dialog')?.open", timeout=5000)
 
                     # 2. Open "转视频" modal: B3 cross-provider mismatch, B4 r2v ref tag, dynamic duration & cost warning
                     page.locator("#open-video-gen-stage-btn").click()
@@ -892,6 +898,27 @@ class TestWebE2E(unittest.TestCase):
                         "() => { const v = document.querySelector('#stage-video'); return v && !v.hidden && (v.getAttribute('src') || '').endsWith('.mp4'); }",
                         timeout=30000,
                     )
+                    # E2E-01: progress overlay & cancel button must disappear and stay hidden after completion
+                    page.wait_for_function(
+                        """() => {
+                          const ov = document.querySelector('#gen-progress-overlay');
+                          const btn = document.querySelector('#single-cancel-gen-btn');
+                          return Boolean(ov && ov.hidden && getComputedStyle(ov).display === 'none'
+                            && (!btn || btn.offsetParent === null || getComputedStyle(btn).display === 'none'));
+                        }""",
+                        timeout=8000,
+                    )
+                    page.wait_for_timeout(600)
+                    ov_after = page.evaluate(
+                        """() => {
+                          const ov = document.querySelector('#gen-progress-overlay');
+                          return { hidden: Boolean(ov?.hidden), display: ov ? getComputedStyle(ov).display : '' };
+                        }"""
+                    )
+                    self.assertTrue(
+                        ov_after["hidden"] and ov_after["display"] == "none",
+                        f"Progress overlay stuck visible after video completion: {ov_after}",
+                    )
                     dl_name = page.locator("#download-stage-btn").get_attribute("download") or ""
                     self.assertTrue(dl_name.endswith(".mp4"), f"Expected .mp4 download name, got {dl_name}")
 
@@ -901,10 +928,12 @@ class TestWebE2E(unittest.TestCase):
                     self.assertTrue(page.evaluate("() => Boolean(document.querySelector('#stage-video')?.paused)"))
                     page.locator("#works-type-filter").select_option("video")
                     page.wait_for_function("() => document.querySelectorAll('#works-grid .work-card').length >= 1", timeout=5000)
-                    # D7: Works search matches videoModel
+                    # D7: Works search matches videoModel (allow 150ms debounce to settle)
                     page.locator("#works-search-input").fill("wan2.6-i2v-flash")
+                    page.wait_for_timeout(300)
                     page.wait_for_function("() => document.querySelectorAll('#works-grid .work-card').length >= 1", timeout=5000)
                     page.locator("#works-search-input").fill("")
+                    page.wait_for_timeout(300)
                     page.wait_for_function("() => document.querySelectorAll('#works-grid .work-card').length >= 1", timeout=5000)
                     page.locator("#works-grid .work-card-media").first.click()
                     page.wait_for_function("() => document.querySelector('#work-detail-dialog')?.open === true", timeout=5000)
@@ -921,6 +950,198 @@ class TestWebE2E(unittest.TestCase):
                         timeout=20000,
                     )
                     page.keyboard.press("Escape")
+                finally:
+                    if ctx is not None:
+                        ctx.close()
+                    browser.close()
+        finally:
+            vmock.shutdown()
+            vmock.server_close()
+            vthread.join(timeout=2.0)
+
+        self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
+        self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
+        self.assertEqual(failed_reqs, [], f"HTTP >=400 requests: {failed_reqs}")
+
+    def test_cloud_protocol_preview_and_active_video_recovery(self) -> None:
+        """Cover UI-02 (protocol switch), UI-03 (no double-path preview), E2E-04 (cancel video), and reload recovery."""
+        import urllib.parse
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class _RunningVideoMockHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def _send_json(self, code: int, obj: dict) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path == "/api/v1/tasks/naiwa-connectivity-probe":
+                    self._send_json(404, {"code": "TaskNotFound", "message": "not found"})
+                    return
+                if parsed.path.startswith("/api/v1/tasks/"):
+                    self._send_json(200, {"output": {"task_status": "RUNNING"}})
+                    return
+                self._send_json(404, {"message": "not found"})
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                if length > 0:
+                    self.rfile.read(length)
+                self._send_json(200, {"output": {"task_id": "ds-recover-1", "task_status": "PENDING"}})
+
+        vmock = ThreadingHTTPServer(("127.0.0.1", 0), _RunningVideoMockHandler)
+        vbase = f"http://127.0.0.1:{vmock.server_address[1]}/api/v1"
+        vthread = threading.Thread(target=vmock.serve_forever, daemon=True)
+        vthread.start()
+
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        failed_reqs: list[str] = []
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True)
+                ctx = None
+                try:
+                    ctx = browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="dark")
+                    page = ctx.new_page()
+                    page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+                    page.on("pageerror", lambda e: page_errors.append(str(e)))
+                    page.on("response", lambda r: failed_reqs.append(f"{r.status} {r.url}") if r.status >= 400 else None)
+
+                    page.goto(self.url, wait_until="networkidle")
+                    page.locator("#open-engine-btn").click()
+                    page.wait_for_function("() => document.querySelector('#settings-dialog')?.open === true", timeout=5000)
+
+                    # UI-02: switching cloud image protocols must not throw ReferenceError and should populate defaults
+                    # Clear the local mock URL first so intentional preservation of custom relay URLs does not mask auto-fill.
+                    page.locator("#cloud-url-input").fill("")
+                    for proto, expected_host in (
+                        ("openai_chat", "openrouter.ai"),
+                        ("gemini_native", "generativelanguage.googleapis.com"),
+                        ("dashscope_image", "dashscope.aliyuncs.com"),
+                        ("pollinations", "pollinations.ai"),
+                        ("comfyui", "127.0.0.1:8188"),
+                        ("auto", "api.openai.com"),
+                    ):
+                        page.locator("#cloud-protocol-select").select_option(proto)
+                        page.wait_for_timeout(80)
+                        cur_url = page.locator("#cloud-url-input").input_value()
+                        self.assertIn(expected_host, cur_url, f"Protocol {proto} did not fill expected default host: {cur_url}")
+
+                    # UI-03: endpoint preview must never double-append paths or percent-encode {prompt}
+                    page.locator("#cloud-protocol-select").select_option("auto")
+                    page.locator("#cloud-url-input").fill("https://relay.example.com/v1/images/generations")
+                    page.locator("#cloud-url-input").dispatch_event("input")
+                    page.locator("#cloud-model-input").fill("flux-dev")
+                    page.locator("#cloud-model-input").dispatch_event("input")
+                    page.wait_for_function(
+                        "() => { const el = document.querySelector('#cloud-endpoint-preview'); return el && !el.hidden && el.textContent.trim().length > 0; }",
+                        timeout=5000,
+                    )
+                    preview_gen = page.locator("#cloud-endpoint-preview").inner_text()
+                    self.assertIn("https://relay.example.com/v1/images/generations", preview_gen)
+                    self.assertNotIn("/images/generations/v1/", preview_gen)
+                    self.assertNotIn("/images/generations/images/", preview_gen)
+                    self.assertNotIn("/v1/images/edits", preview_gen)
+
+                    page.locator("#cloud-protocol-select").select_option("pollinations")
+                    page.locator("#cloud-url-input").fill("https://gen.pollinations.ai")
+                    page.locator("#cloud-url-input").dispatch_event("input")
+                    page.locator("#cloud-model-input").fill("flux")
+                    page.locator("#cloud-model-input").dispatch_event("input")
+                    page.wait_for_function(
+                        "() => (document.querySelector('#cloud-endpoint-preview')?.textContent || '').includes('pollinations.ai')",
+                        timeout=5000,
+                    )
+                    preview_poll = page.locator("#cloud-endpoint-preview").inner_text()
+                    self.assertNotIn("%7Bprompt%7D", preview_poll)
+
+                    page.locator("#cloud-protocol-select").select_option("auto")
+                    page.locator("#cloud-url-input").fill("https://relay.example.com")
+                    page.locator("#cloud-url-input").dispatch_event("input")
+                    page.locator("#cloud-model-input").fill("gemini-2.5-flash-image")
+                    page.locator("#cloud-model-input").dispatch_event("input")
+                    page.wait_for_function(
+                        "() => (document.querySelector('#cloud-endpoint-preview')?.textContent || '').includes(':generateContent')",
+                        timeout=5000,
+                    )
+                    self.assertNotIn("/v1/images/edits", page.locator("#cloud-endpoint-preview").inner_text())
+
+                    # Configure local mock video backend (no ffmpeg needed for active job recovery + cancel)
+                    page.locator("#video-provider-select").select_option("dashscope_wan")
+                    page.locator("#video-model-select").select_option("wan2.6-i2v-flash")
+                    page.locator("#video-url-input").fill(vbase)
+                    page.locator("#video-key-input").fill("sk-e2e-recover-123456")
+                    page.locator("#test-video-btn").click()
+                    page.wait_for_function(
+                        "() => document.querySelector('#video-test-result')?.classList.contains('ok')",
+                        timeout=8000,
+                    )
+                    page.locator("#save-video-settings-btn").click()
+                    page.wait_for_function(
+                        "() => document.querySelector('#setting-video-badge')?.textContent?.trim() === '已配置'",
+                        timeout=5000,
+                    )
+                    # Unsaved cloud preview edits may trigger CS-UX-21 discard confirmation on Escape
+                    def _accept_once(d: object) -> None:
+                        d.accept()  # type: ignore[attr-defined]
+
+                    page.on("dialog", _accept_once)
+                    try:
+                        page.keyboard.press("Escape")
+                        page.wait_for_function("() => !document.querySelector('#settings-dialog')?.open", timeout=5000)
+                    finally:
+                        page.remove_listener("dialog", _accept_once)
+
+                    # Start a mock RUNNING video task and verify reload restores active job + overlay
+                    page.locator("#history-list [data-session-id='s_rainy']").click()
+                    page.locator("#open-video-gen-stage-btn").click()
+                    page.wait_for_function("() => document.querySelector('#video-gen-dialog')?.open === true", timeout=5000)
+                    page.locator("#vgen-submit-btn").click()
+                    page.wait_for_function(
+                        """() => fetch('/api/bootstrap').then(r => r.json()).then(b => (b.activeVideoJobs || []).length >= 1)""",
+                        timeout=10000,
+                    )
+                    page.wait_for_function(
+                        "() => { const ov = document.querySelector('#gen-progress-overlay'); return Boolean(ov && !ov.hidden); }",
+                        timeout=10000,
+                    )
+
+                    page.reload(wait_until="networkidle")
+                    page.wait_for_function(
+                        """() => fetch('/api/bootstrap').then(r => r.json()).then(b => (b.activeVideoJobs || []).length >= 1)""",
+                        timeout=10000,
+                    )
+                    page.locator("#history-list [data-session-id='s_rainy']").click()
+                    page.wait_for_function(
+                        """() => {
+                          const ov = document.querySelector('#gen-progress-overlay');
+                          const btn = document.querySelector('#single-cancel-gen-btn');
+                          return Boolean(ov && !ov.hidden && btn && !btn.hidden);
+                        }""",
+                        timeout=10000,
+                    )
+
+                    # E2E-04: cancel the recovered active video task and confirm overlay & cancel button clear cleanly
+                    page.locator("#single-cancel-gen-btn").click()
+                    page.wait_for_function(
+                        """() => fetch('/api/bootstrap').then(r => r.json()).then(b => (b.activeVideoJobs || []).length === 0)""",
+                        timeout=10000,
+                    )
+                    page.wait_for_function(
+                        """() => {
+                          const ov = document.querySelector('#gen-progress-overlay');
+                          return Boolean(ov && ov.hidden && getComputedStyle(ov).display === 'none');
+                        }""",
+                        timeout=10000,
+                    )
                 finally:
                     if ctx is not None:
                         ctx.close()

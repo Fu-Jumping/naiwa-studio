@@ -52,16 +52,20 @@
     }
   }
 
-  function applyScheme(scheme, save = false) {
+  function applyScheme(scheme, save = false, { broadcast = true } = {}) {
     const prev = getCurrentScheme();
+    const valid = scheme === "light" || scheme === "dark" || scheme === "light dark" ? scheme : "light dark";
     const meta = document.querySelector('meta[name="color-scheme"]');
-    if (meta) meta.content = scheme;
+    if (meta) meta.content = valid;
     try {
-      if (scheme === "light dark") localStorage.removeItem("nawa-v2-color-scheme");
-      else localStorage.setItem("nawa-v2-color-scheme", scheme);
+      if (valid === "light dark") localStorage.removeItem("nawa-v2-color-scheme");
+      else localStorage.setItem("nawa-v2-color-scheme", valid);
     } catch (_) {}
-    $$("#setting-scheme-seg .mini-seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.scheme === scheme));
-    if (save) persistSettingPatch({ color_scheme: scheme }, () => applyScheme(prev, false));
+    $$("#setting-scheme-seg .mini-seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.scheme === valid));
+    if (broadcast && typeof broadcastSyncEvent === "function") {
+      broadcastSyncEvent("scheme_changed", { scheme: valid });
+    }
+    if (save) persistSettingPatch({ color_scheme: valid }, () => applyScheme(prev, false, { broadcast: false }));
   }
 
   function switchSettingsTab(tabId) {

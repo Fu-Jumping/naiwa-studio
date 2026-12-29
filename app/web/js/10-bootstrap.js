@@ -48,14 +48,30 @@
       renderScenePresetsAndRatios();
       populateCloudProtocolSelect();
       populateVideoSettingsSelects();
-      applyScheme(getCurrentScheme(), false);
+      applyScheme(getCurrentScheme(), false, { broadcast: false });
       setStudioLayout(serverSettings.layout || "chat", false);
       syncEnvironmentUI(true);
       renderAssetsView();
+      initCrossTabSync();
 
-      const hasActiveJobs = Array.isArray(boot.activeJobs) && boot.activeJobs.length > 0;
-      if (sessions.length > 0 && (hasActiveJobs || isBlankSession(sessions[0]))) {
-        // Resume the running job's view, or reuse an untouched blank creation instead of piling up new ones
+      const activeImgJobs = Array.isArray(boot.activeJobs) ? boot.activeJobs : [];
+      const activeVidJobs = Array.isArray(boot.activeVideoJobs) ? boot.activeVideoJobs : [];
+      const hasActiveJobs = activeImgJobs.length > 0;
+      const hasActiveVideoJobs = activeVidJobs.length > 0;
+      const firstActiveAny = activeImgJobs[0] || activeVidJobs[0] || null;
+      const targetActiveSess = firstActiveAny?.sessionId
+        ? sessions.find((s) => s.id === firstActiveAny.sessionId)
+        : null;
+
+      // Remember and restore active session with running image OR video job (CS-UX-04)
+      if (targetActiveSess) {
+        const targetRunIdx = firstActiveAny.runId
+          ? (targetActiveSess.runs || []).findIndex((r) => r.id === firstActiveAny.runId)
+          : -1;
+        if (targetRunIdx >= 0) targetActiveSess.activeRunIndex = targetRunIdx;
+        state.activeSessionId = targetActiveSess.id;
+        loadSessionIntoState(targetActiveSess);
+      } else if (sessions.length > 0 && (hasActiveJobs || hasActiveVideoJobs || isBlankSession(sessions[0]))) {
         state.activeSessionId = sessions[0].id;
         loadSessionIntoState(sessions[0]);
       } else {
@@ -75,22 +91,28 @@
         }
       }
       if (hasActiveJobs) {
-        const firstJob = boot.activeJobs[0];
+        const firstJob = activeImgJobs[0];
         state.activeJob = firstJob;
         state.jobStartedAt = Number(firstJob.createdAt) > 0 ? Math.round(Number(firstJob.createdAt) * 1000) : Date.now();
-        for (const extraJob of boot.activeJobs.slice(1)) {
+        for (const extraJob of activeImgJobs.slice(1)) {
           if (extraJob?.id) {
             state.queuedJobIds.push(extraJob.id);
             if (extraJob.runId) queuedJobRunIds.set(extraJob.id, extraJob.runId);
           }
         }
+        acquireWakeLockIfEnabled();
         syncStudioUI();
         startPollingJob(firstJob.id);
       }
-      if (Array.isArray(boot.activeVideoJobs) && boot.activeVideoJobs.length > 0) {
-        boot.activeVideoJobs.forEach((vj) => trackVideoJob(vj));
+      if (hasActiveVideoJobs) {
+        activeVidJobs.forEach((vj) => trackVideoJob(vj));
+        acquireWakeLockIfEnabled();
         syncStudioUI();
         ensureVideoPolling();
+      }
+      // Refresh recovery badge silently if button exists
+      if (typeof loadRecoveryJobs === "function" && $("#open-recovery-jobs-btn")) {
+        loadRecoveryJobs({ silent: true });
       }
       setTimeout(checkForUpdates, 3000);
     } catch (err) {

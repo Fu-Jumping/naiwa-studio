@@ -159,8 +159,16 @@ _ORIG_EXCEPTHOOK: Any = None
 _EXCEPTHOOK_INSTALLED = False
 
 
+_HEADER_AND_JSON_KEY_NAMES_LOWER: frozenset[str] = frozenset(
+    k.lower() for k in (*_KV_HEADER_KEYS, *_JSON_SENSITIVE_KEYS, *_QUERY_SENSITIVE_KEYS)
+)
+
+
 def _add_secret_encodings(variants: set[str], value: str) -> None:
     if len(value) < 4:
+        return
+    low = value.lower()
+    if len(value) <= 6 and any(low in name for name in _HEADER_AND_JSON_KEY_NAMES_LOWER):
         return
     variants.add(value)
     quoted = urllib.parse.quote(value, safe="")
@@ -216,9 +224,8 @@ def redact_text(text: str, extra_secrets: tuple[str, ...] | list[str] | set[str]
     if extra_secrets:
         for es in extra_secrets:
             combined.update(expand_secret_variants(es))
-    for sec in sorted(combined, key=len, reverse=True):
-        if sec in out:
-            out = out.replace(sec, "***")
+    # Redact structured tokens, headers, JSON fields and query params first so short registered secrets
+    # can never corrupt a header/key name (e.g. "fal-k" mangling "x-fal-key" into "x-***ey").
     out = _PROXY_URL_CREDS_RE.sub(r"\1***:***@", out)
     out = _JWT_RE.sub("***", out)
     out = _SK_RE.sub("***", out)
@@ -233,6 +240,9 @@ def redact_text(text: str, extra_secrets: tuple[str, ...] | list[str] | set[str]
     out = _AUTH_RAW_HDR_RE.sub(r"\1***", out)
     out = _COOKIE_HDR_RE.sub(r"\1***", out)
     out = _AUTH_HDR_KV_RE.sub(r"\1***", out)
+    for sec in sorted(combined, key=len, reverse=True):
+        if sec in out:
+            out = out.replace(sec, "***")
     return out
 
 

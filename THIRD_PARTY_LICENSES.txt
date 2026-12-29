@@ -124,6 +124,23 @@ under the GNU Affero General Public License v3.0 (GNU AGPL-3.0). See `LICENSE`.
      License: BSD 3-Clause License
      Copyright (c) 2013-2026, Kim Davies and contributors.
 
+   - PySocks 1.7.1 (https://github.com/Anorov/PySocks)
+     License: BSD 3-Clause License
+     Copyright (c) 2006 Dan Haim. All rights reserved.
+
+   - truststore 0.10.5 (https://github.com/sethmlarson/truststore)
+     License: MIT License
+     Copyright (c) 2022 Seth Michael Larson
+
+   - brotli 1.2.1 (https://github.com/google/brotli)
+     License: MIT License
+     Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors.
+
+   - zstandard 0.26.0 (https://github.com/indygreg/python-zstandard)
+     License: BSD 3-Clause License
+     Copyright (c) 2016, Gregory Szorc
+     All rights reserved.
+
    - pywebview 6.2.1 (https://github.com/r0x0r/pywebview)
      License: BSD 3-Clause License
      Copyright (c) 2014-2017, Roman Sirokov
@@ -198,6 +215,8 @@ under the GNU Affero General Public License v3.0 (GNU AGPL-3.0). See `LICENSE`.
      when enabling MP4-to-GIF conversion, long-video segment clipping, or video caption burning.
      Not distributed with this repository or Windows portable `.zip` releases; users may also point
      Naiwa Studio to any existing local `ffmpeg` binary via `NAIWA_FFMPEG_PATH` or Settings.
-   - Optional cloud video generation APIs (Alibaba Cloud Model Studio Wan, MiniMax Video,
-     Volcengine Ark / BytePlus Seedance, and OpenAI-compatible `/v1/videos` endpoints):
+   - Optional cloud image and video generation APIs (OpenAI-compatible, SiliconFlow, Volcengine Ark /
+     BytePlus Seedream, Zhipu CogView, Google Gemini, OpenRouter, BFL Flux, Fal.ai, remote ComfyUI,
+     Pollinations, Alibaba Cloud Model Studio Wan / QwenCloud, MiniMax Video, and OpenAI-compatible
+     `/v1/videos` endpoints):
      user-configured third-party cloud services governed by each provider's respective terms of service.

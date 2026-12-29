@@ -571,10 +571,29 @@ def _build_diagnostics_zip(
     return buf.getvalue()
 
 
-def _scrub_obj_secrets(obj: Any, secrets: str | list[str]) -> Any:
+_DATA_URI_MEDIA_PREFIXES = ("data:image/", "data:video/", "data:audio/")
+_NON_B64_SENTINEL_RE = re.compile(r"[\s&?:]")
+
+
+def _scrub_walk(obj: Any, expanded: list[str], redact_fn: Callable[..., str]) -> Any:
+    if isinstance(obj, str):
+        # Skip heavy regex redaction on pure binary media data URIs (prevents GIL stalls on caption previews)
+        if len(obj) > 128 and obj.startswith(_DATA_URI_MEDIA_PREFIXES) and ";base64," in obj[:80]:
+            _, _, tail = obj.partition(";base64,")
+            if len(tail) > 64 and _NON_B64_SENTINEL_RE.search(tail) is None:
+                return obj
+        return redact_fn(obj, extra_secrets=expanded)
+    if isinstance(obj, list):
+        return [_scrub_walk(x, expanded, redact_fn) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _scrub_walk(v, expanded, redact_fn) for k, v in obj.items()}
+    return obj
+
+
+def _scrub_obj_secrets(obj: Any, secrets: str | list[str] | tuple[str, ...] | set[str] | None) -> Any:
     from app.logging_setup import expand_secret_variants, redact_text
 
-    raw_list = [secrets] if isinstance(secrets, str) else list(secrets)
+    raw_list = [] if not secrets else ([secrets] if isinstance(secrets, str) else list(secrets))
     expanded: list[str] = []
     seen: set[str] = set()
     for s in raw_list:
@@ -582,13 +601,7 @@ def _scrub_obj_secrets(obj: Any, secrets: str | list[str]) -> Any:
             if v not in seen:
                 seen.add(v)
                 expanded.append(v)
-    if isinstance(obj, str):
-        return redact_text(obj, extra_secrets=expanded)
-    if isinstance(obj, list):
-        return [_scrub_obj_secrets(x, expanded) for x in obj]
-    if isinstance(obj, dict):
-        return {k: _scrub_obj_secrets(v, expanded) for k, v in obj.items()}
-    return obj
+    return _scrub_walk(obj, expanded, redact_text)
 
 
 class JobManager:
@@ -4406,6 +4419,14 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             dialect = ""
             protocol = str(body.get("protocol") or body.get("cloud_protocol") or "auto").strip()
         model = str(body.get("model") or "").strip()
+        if req_mode == "image" and (not protocol or protocol.lower() == "auto"):
+            try:
+                from app.cloud_http import resolve_cloud_image_protocol as _resolve_img_proto
+
+                _probe_base = base_url[:-1] if base_url.endswith("#") else base_url
+                protocol = _resolve_img_proto(_probe_base, model, "auto")
+            except Exception:
+                protocol = "auto"
         task_mode = str(body.get("task_mode") or "i2v").strip().lower() or "i2v"
         suffix = _resolve_endpoint_preview_suffix(
             req_mode,
@@ -4429,6 +4450,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             {
                 "url": preview_url,
                 "mode": req_mode,
+                "protocol": protocol,
                 "endpointSuffix": suffix,
                 "exactUrl": exact_url,
             },

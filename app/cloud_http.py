@@ -1589,6 +1589,12 @@ def resolve_cloud_image_protocol(api_base: str, model: str = "", protocol: str =
     # 2. OpenRouter and explicit /chat/completions MUST precede model-name heuristics (e.g. flux-kontext)
     if host_low == "openrouter.ai" or host_low.endswith(".openrouter.ai") or path_low.rstrip("/").endswith("/chat/completions"):
         return "openai_chat"
+    # 2b. Explicit /images/generations endpoint suffix MUST resolve to openai_generations
+    if path_low.rstrip("/").endswith("/images/generations"):
+        return "openai_generations"
+    # 2c. Explicit /images/edits endpoint suffix MUST resolve to openai_edits
+    if path_low.rstrip("/").endswith("/images/edits"):
+        return "openai_edits"
     # 3. Regional / global BFL Flux
     if host_low == "bfl.ai" or host_low.endswith(".bfl.ai"):
         return "bfl_flux"

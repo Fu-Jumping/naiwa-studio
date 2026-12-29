@@ -1,9 +1,11 @@
 "use strict";
 
   // =========================================================================
-  // Toast (Top-Layer Nested-Dialog Stack Safe!) & Dialog Helpers
+  // Toast (Top-Layer Stacked Queue Safe & Error-Card Aware!) & Dialog Helpers
   // =========================================================================
-  let toastTimer = null;
+  const TOAST_MAX_STACK = 3;
+  const toastItems = [];
+  let toastUidSeq = 1;
   const openDialogStack = [];
 
   function getTopmostOpenDialog() {
@@ -24,39 +26,218 @@
     restoreToastHost();
   }
 
-  function showToast(msg, actionLabel, onAction) {
+  function _dismissToastById(id) {
+    const idx = toastItems.findIndex((t) => t.id === id);
+    if (idx < 0) return;
+    const item = toastItems[idx];
+    clearTimeout(item.timer);
+    toastItems.splice(idx, 1);
+    _renderToastStack();
+  }
+
+  function _renderToastStack() {
     const toast = $("#app-toast");
     if (!toast) return;
-    // Reparent toast inside ACTUAL topmost open modal <dialog> (open-order stack, not DOM order!)
     const topDlg = getTopmostOpenDialog();
     const host = topDlg || $("#toast-region");
     if (host && toast.parentElement !== host) {
       host.appendChild(toast);
     }
+    // Tag toast when #studio-error-card is visible in the main window (CSS docks toast bottom-right to avoid overlap)
+    const errCard = $("#studio-error-card");
+    const shouldAvoid = !topDlg && errCard && !errCard.hidden;
+    toast.dataset.avoidErrorCard = shouldAvoid ? "true" : "false";
+    toast.style.marginBlockStart = "";
 
-    $("#toast-message").textContent = msg;
+    if (toastItems.length === 0) {
+      toast.querySelector(".toast-stack-extras")?.remove();
+      try { if (toast.matches(":popover-open")) toast.hidePopover?.(); } catch (_) {}
+      return;
+    }
+
+    const primary = toastItems[0];
+    $("#toast-message").textContent = primary.msg;
     const actBtn = $("#toast-action-btn");
-    if (actionLabel && onAction) {
-      actBtn.textContent = actionLabel;
+    if (primary.actionLabel && primary.onAction) {
+      actBtn.textContent = primary.actionLabel;
       actBtn.hidden = false;
       actBtn.onclick = () => {
-        toast.hidePopover?.();
-        onAction();
+        const fn = primary.onAction;
+        _dismissToastById(primary.id);
+        fn();
       };
     } else {
       actBtn.hidden = true;
       actBtn.onclick = null;
     }
+
+    // Wire primary close button cleanly to dequeue head instead of wiping entire stack
+    const headClose = toast.querySelector('button[popovertargetaction="hide"]');
+    if (headClose && !headClose.dataset.stackBound) {
+      headClose.dataset.stackBound = "1";
+      headClose.addEventListener("click", (ev) => {
+        ev.preventDefault();
+        if (toastItems.length > 0) _dismissToastById(toastItems[0].id);
+      });
+    }
+
+    let extras = toast.querySelector(".toast-stack-extras");
+    if (toastItems.length > 1) {
+      if (!extras) {
+        extras = document.createElement("div");
+        extras.className = "toast-stack-extras";
+        extras.style.cssText = "display:flex;flex-direction:column;gap:6px;margin-block-start:6px;inline-size:100%;grid-column:1 / -1;border-block-start:1px solid var(--border);padding-block-start:6px;";
+        toast.appendChild(extras);
+      }
+      extras.textContent = "";
+      toastItems.slice(1).forEach((item) => {
+        const row = document.createElement("div");
+        row.className = "toast-stack-item";
+        row.style.cssText = "display:flex;align-items:center;gap:8px;font-size:12.5px;min-inline-size:0;";
+        const dot = document.createElement("span");
+        dot.className = "toast-dot";
+        dot.setAttribute("aria-hidden", "true");
+        const msgSpan = document.createElement("span");
+        msgSpan.className = "toast-message";
+        msgSpan.style.flex = "1";
+        msgSpan.textContent = item.msg;
+        row.append(dot, msgSpan);
+        if (item.actionLabel && item.onAction) {
+          const btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "toast-action-btn";
+          btn.textContent = item.actionLabel;
+          btn.addEventListener("click", () => {
+            const fn = item.onAction;
+            _dismissToastById(item.id);
+            fn();
+          });
+          row.appendChild(btn);
+        }
+        const rm = document.createElement("button");
+        rm.type = "button";
+        rm.className = "icon-btn icon-btn-sm";
+        rm.setAttribute("aria-label", "关闭提示");
+        rm.innerHTML = '<i class="ph ph-x" aria-hidden="true"></i>';
+        rm.addEventListener("click", () => _dismissToastById(item.id));
+        row.appendChild(rm);
+        extras.appendChild(row);
+      });
+      toast.style.flexWrap = "wrap";
+    } else if (extras) {
+      extras.remove();
+      toast.style.flexWrap = "";
+    }
+
     try {
-      if (toast.matches(":popover-open")) toast.hidePopover?.();
-      toast.showPopover?.();
+      if (!toast.matches(":popover-open")) toast.showPopover?.();
     } catch (_) {}
-    if (typeof document.ariaNotify === "function") document.ariaNotify(msg);
-    else $("#sr-live").textContent = msg;
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      if (!toast.contains(document.activeElement)) toast.hidePopover?.();
-    }, 4400);
+  }
+
+  function showToast(msg, actionLabel, onAction, options = {}) {
+    const cleanMsg = String(msg || "").trim();
+    if (!cleanMsg) return;
+    // Skip duplicate plain toast when the same text is already shown on visible #studio-error-card (CS-EDGE-08)
+    const errCard = $("#studio-error-card");
+    const errMsgEl = $("#studio-error-msg");
+    if (
+      !actionLabel &&
+      !options.forceToast &&
+      !getTopmostOpenDialog() &&
+      errCard &&
+      !errCard.hidden &&
+      errMsgEl &&
+      String(errMsgEl.textContent || "").trim() === cleanMsg
+    ) {
+      return;
+    }
+
+    // De-duplicate exact active message by refreshing its timer
+    const existing = toastItems.find((t) => t.msg === cleanMsg && t.actionLabel === (actionLabel || ""));
+    if (existing) {
+      clearTimeout(existing.timer);
+      existing.duration = actionLabel ? 8000 : (options.durationMs || 4400);
+      existing.timer = setTimeout(() => _dismissToastById(existing.id), existing.duration);
+      _renderToastStack();
+      return;
+    }
+
+    const item = {
+      id: toastUidSeq++,
+      msg: cleanMsg,
+      actionLabel: actionLabel || "",
+      onAction: typeof onAction === "function" ? onAction : null,
+      duration: actionLabel ? 8000 : (options.durationMs || 4400),
+      timer: null,
+    };
+
+    if (toastItems.length >= TOAST_MAX_STACK) {
+      // Never evict an action toast in favor of a plain info toast (CS-UX-13)
+      const plainIdx = toastItems.findIndex((t) => !t.actionLabel);
+      const evictIdx = plainIdx >= 0 ? plainIdx : (item.actionLabel ? 0 : -1);
+      if (evictIdx >= 0) {
+        clearTimeout(toastItems[evictIdx].timer);
+        toastItems.splice(evictIdx, 1);
+      } else {
+        clearTimeout(toastItems[0].timer);
+        toastItems.shift();
+      }
+    }
+
+    toastItems.push(item);
+    item.timer = setTimeout(() => {
+      const toast = $("#app-toast");
+      if (toast && toast.contains(document.activeElement)) {
+        item.timer = setTimeout(() => _dismissToastById(item.id), 2500);
+        return;
+      }
+      _dismissToastById(item.id);
+    }, item.duration);
+
+    _renderToastStack();
+    if (typeof document.ariaNotify === "function") document.ariaNotify(cleanMsg);
+    else if ($("#sr-live")) $("#sr-live").textContent = cleanMsg;
+  }
+
+  function setInlineModalError(elId, message, { actionLabel = "", onAction = null, retryLabel = "", onRetry = null } = {}) {
+    const el = document.getElementById(elId);
+    if (!el) return;
+    el.textContent = "";
+    const msgSpan = document.createElement("span");
+    msgSpan.style.flex = "1";
+    msgSpan.textContent = String(message || "");
+    el.appendChild(msgSpan);
+    if (retryLabel && typeof onRetry === "function") {
+      const rBtn = document.createElement("button");
+      rBtn.type = "button";
+      rBtn.className = "mini-action-btn";
+      rBtn.textContent = retryLabel;
+      rBtn.addEventListener("click", onRetry);
+      el.appendChild(rBtn);
+    }
+    if (actionLabel && typeof onAction === "function") {
+      const aBtn = document.createElement("button");
+      aBtn.type = "button";
+      aBtn.className = "mini-action-btn";
+      aBtn.textContent = actionLabel;
+      aBtn.addEventListener("click", onAction);
+      el.appendChild(aBtn);
+    }
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "icon-btn icon-btn-sm";
+    closeBtn.setAttribute("aria-label", "关闭错误提示");
+    closeBtn.innerHTML = '<i class="ph ph-x" aria-hidden="true"></i>';
+    closeBtn.addEventListener("click", () => clearInlineModalError(elId));
+    el.appendChild(closeBtn);
+    el.hidden = false;
+  }
+
+  function clearInlineModalError(elId) {
+    const el = document.getElementById(elId);
+    if (!el) return;
+    el.hidden = true;
+    el.textContent = "";
   }
 
   function restoreToastHost() {
@@ -67,7 +248,7 @@
     if (toast.parentElement !== host) {
       const wasOpen = toast.matches(":popover-open");
       host.appendChild(toast);
-      if (wasOpen) {
+      if (wasOpen && toastItems.length > 0) {
         try { toast.showPopover?.(); } catch (_) {}
       }
     }

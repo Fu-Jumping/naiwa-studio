@@ -1388,3 +1388,49 @@ input.cap-hue-range::-moz-range-thumb {
   align-items: center;
   gap: 6px;
 }
+
+/* CS-EDGE-08: Dock Toast at bottom-right so it never covers #studio-error-card at top-center */
+.toast-region {
+  position: fixed;
+  inset: auto 20px 68px auto;
+  z-index: 90;
+  display: flex;
+  flex-direction: column-reverse;
+  align-items: flex-end;
+  gap: 8px;
+  pointer-events: none;
+  max-inline-size: min(420px, calc(100dvw - 32px));
+}
+
+body:has(#update-banner:not([hidden])) .toast-region {
+  inset-block-end: 84px;
+}
+
+.toast-card {
+  inset: auto 20px 68px auto;
+  translate: 0 0;
+  pointer-events: auto;
+}
+
+body:has(#update-banner:not([hidden])) .toast-card {
+  inset-block-end: 84px;
+}
+
+.toast-region > .toast-card.is-stacked {
+  position: static;
+  inset: auto;
+  translate: none;
+}
+
+@media (max-width: 720px) {
+  .toast-region {
+    inset: auto 12px 64px 12px;
+    align-items: stretch;
+    max-inline-size: calc(100dvw - 24px);
+  }
+
+  .toast-card {
+    inset: auto 12px 64px 12px;
+    max-inline-size: calc(100dvw - 24px);
+  }
+}
