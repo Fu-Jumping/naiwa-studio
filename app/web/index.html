@@ -1800,7 +1800,7 @@
               </div>
               <div class="caption-slider-row">
                 <label for="post-caption-scale" class="caption-slider-label">字号</label>
-                <input type="range" id="post-caption-scale" class="caption-range" min="50" max="220" step="5" value="100" />
+                <input type="range" id="post-caption-scale" class="caption-range" min="50" max="200" step="5" value="100" />
                 <output id="post-caption-scale-val" class="caption-slider-val" for="post-caption-scale">100%</output>
               </div>
               <div class="caption-slider-row" id="post-caption-stroke-row">
@@ -2236,6 +2236,10 @@
           <div class="vgen-frame-card" id="vgen-first-frame-wrap">
             <img id="vgen-first-frame-img" src="" alt="首帧参考" />
             <span class="vgen-frame-tag" id="vgen-first-frame-tag">首帧</span>
+            <label class="inline-switch-chip" id="vgen-use-orig-image-wrap" hidden>
+              <input type="checkbox" switch role="switch" id="vgen-use-orig-image-check" class="toggle-switch toggle-switch-sm" checked />
+              <span>使用无字原图（推荐）</span>
+            </label>
           </div>
           <div class="vgen-frame-card" id="vgen-last-frame-wrap" hidden>
             <img id="vgen-last-frame-img" src="" alt="尾帧参考" hidden />

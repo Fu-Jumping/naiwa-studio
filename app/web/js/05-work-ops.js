@@ -18,8 +18,46 @@
     }
   }
 
+  let isExportingWorksZip = false;
+
+  function _isWorkRerolling(workId) {
+    if (!workId) return false;
+    if (typeof getActiveRerollJobForWork === "function" && getActiveRerollJobForWork(workId)) return true;
+    if (isJobRunningStatus(state.activeJob) && state.activeJob.rerollWorkId === workId) return true;
+    if (state.activeImageJobs instanceof Map) {
+      for (const j of state.activeImageJobs.values()) {
+        if (isJobRunningStatus(j) && j.rerollWorkId === workId) return true;
+      }
+    }
+    return false;
+  }
+
+  function _openTrashPanelSafe() {
+    if (typeof openTrashPanel === "function") {
+      openTrashPanel();
+      return;
+    }
+    switchView("works");
+    const panel = $("#trash-panel");
+    const btn = $("#open-trash-btn");
+    if (panel) {
+      panel.hidden = false;
+      if (btn) btn.setAttribute("aria-expanded", "true");
+      if (typeof loadTrashItems === "function") loadTrashItems();
+    }
+  }
+
   async function deleteWorkItem(workId) {
     try {
+      const hasRefVideoJob = (() => {
+        if (!(state.activeVideoJobs instanceof Map)) return false;
+        for (const vj of state.activeVideoJobs.values()) {
+          if (!isJobRunningStatus(vj)) continue;
+          const refs = Array.isArray(vj.referencedWorkIds) ? vj.referencedWorkIds : [];
+          if (vj.sourceWorkId === workId || refs.includes(workId)) return true;
+        }
+        return false;
+      })();
       const prevSessTitle = getActiveSession()?.title;
       const res = await apiJson(`/api/works/${encodeURIComponent(workId)}`, { method: "DELETE" });
       state.deletedWorkIds.add(workId);
@@ -39,15 +77,17 @@
       lastWorksRenderSig = "";
       renderHistory();
       syncStudioUI();
+      if (typeof refreshTrashPanelIfOpen === "function") refreshTrashPanelIfOpen();
       broadcastSyncEvent("works_deleted", { workIds: [workId] });
+      broadcastSyncEvent("trash_changed", { workIds: [workId] });
       if (res.deleted) {
-        const trashBtn = $("#open-trash-btn");
-        if (trashBtn && typeof loadTrashItems === "function") {
-          showToast("已移入回收站（7 天内可恢复）", "查看回收站", () => {
-            trashBtn.click();
-          });
+        const msg = hasRefVideoJob
+          ? "已删源图（移入回收站），关联的已提交视频任务将继续完成"
+          : "已移入回收站（7 天内可恢复）";
+        if (typeof openTrashPanel === "function" || ($("#open-trash-btn") && typeof loadTrashItems === "function")) {
+          showToast(msg, "查看回收站", _openTrashPanelSafe);
         } else {
-          showToast("已删除该作品");
+          showToast(hasRefVideoJob ? msg : "已删除该作品");
         }
       } else {
         showToast("作品已不存在");
@@ -64,6 +104,11 @@
       showToast("没有可导出的作品");
       return;
     }
+    if (isExportingWorksZip) return;
+    isExportingWorksZip = true;
+    const exportBtns = [$("#works-batch-export-btn"), $("#batch-download-all-btn")].filter(Boolean);
+    const prevStates = exportBtns.map((b) => ({ btn: b, disabled: b.disabled }));
+    exportBtns.forEach((b) => { b.disabled = true; });
     try {
       const resp = await fetch("/api/works/export-zip", {
         method: "POST",
@@ -74,6 +119,14 @@
         const errData = await resp.json().catch(() => ({}));
         throw new Error(errData.error || "打包下载失败");
       }
+      const rawExported = resp.headers.get("X-Export-Count");
+      const rawSkipped = resp.headers.get("X-Skipped-Count");
+      const exportedCount = rawExported !== null && rawExported !== "" && Number.isFinite(Number(rawExported))
+        ? Number(rawExported)
+        : workIds.length;
+      const skippedCount = rawSkipped !== null && rawSkipped !== "" && Number.isFinite(Number(rawSkipped))
+        ? Number(rawSkipped)
+        : 0;
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
@@ -83,9 +136,22 @@
       a.click();
       a.remove();
       setTimeout(() => URL.revokeObjectURL(url), 30000);
-      showToast(`已打包下载 ${workIds.length} 张作品（ZIP）`);
+      if (skippedCount > 0) {
+        showToast(`已导出 ${exportedCount} 张，另有 ${skippedCount} 张因原文件缺失已跳过`);
+      } else {
+        showToast(`已打包下载 ${exportedCount} 张作品（ZIP）`);
+      }
     } catch (err) {
       showToast(err.message);
+    } finally {
+      isExportingWorksZip = false;
+      prevStates.forEach(({ btn, disabled }) => {
+        if (btn === $("#batch-download-all-btn")) {
+          btn.disabled = (getActiveRun()?.items?.length || 0) === 0;
+        } else {
+          btn.disabled = disabled;
+        }
+      });
     }
   }
 
@@ -125,6 +191,9 @@
   function reuseWorkInStudio(workId) {
     const w = findWorkById(workId);
     if (!w) return;
+    if (state.activeSessionId && state.activeSessionId !== w.sess.id && typeof _saveSessionDraftSnapshot === "function") {
+      _saveSessionDraftSnapshot(state.activeSessionId);
+    }
     state.activeSessionId = w.sess.id;
     w.sess.activeRunIndex = w.runIdx;
     loadSessionIntoState(w.sess);
@@ -194,6 +263,8 @@
   }
 
   function openWorkDetail(workId, contextIds = null) {
+    const stageVid = $("#stage-video");
+    if (stageVid && !stageVid.paused) stageVid.pause();
     state.activeDetailWorkId = workId;
     state.detailShowOrig = false;
     state.detailMediaMode = "mp4";
@@ -220,6 +291,7 @@
     const isVid = isVideoWork(w.item);
     const hasCapMedia = isVid ? Boolean(w.item.captionedVideo) : Boolean(w.item.captionedImage);
     const hasCap = getWorkCaptionActive(w.item);
+    if (!hasCapMedia) state.detailShowOrig = false;
     const showOrig = state.detailShowOrig && hasCapMedia;
     const imgEl = $("#work-detail-img");
     const vidEl = $("#work-detail-video");
@@ -267,6 +339,15 @@
               vidEl.dataset.currentSrc = "";
               _setDetailVideoStatus("error", "未找到有效的视频文件路径");
             }
+          } else if (!vidUrl) {
+            _setDetailVideoStatus("error", "未找到有效的视频文件路径");
+          } else if (vidEl.error || vidEl.networkState === 3) {
+            _setDetailVideoStatus("error", "视频暂无法加载或文件已移动", () => {
+              _setDetailVideoStatus("loading", "正在重新加载…");
+              vidEl.load();
+            });
+          } else if (vidEl.readyState === 0) {
+            _setDetailVideoStatus("loading", "正在加载视频…");
           }
           if (rawPoster) vidEl.poster = safeAssetUrl(rawPoster);
           else vidEl.removeAttribute("poster");
@@ -376,8 +457,18 @@
       if (dlLabel) dlLabel.textContent = dlInfo.label;
     }
 
+    const isRerollingThisWork = _isWorkRerolling(w.id);
+    const detailCapBtn = $("#work-detail-caption-btn");
     $("#work-detail-star-btn").classList.toggle("starred", !!w.item.starred);
-    $("#work-detail-caption-btn").classList.toggle("has-caption", hasCap);
+    if (detailCapBtn) {
+      detailCapBtn.classList.toggle("has-caption", hasCap);
+      detailCapBtn.disabled = isRerollingThisWork;
+      detailCapBtn.title = isRerollingThisWork ? "该作品正在重抽中，完成后可操作" : "";
+    }
+    if (vidBtn) {
+      vidBtn.disabled = isRerollingThisWork;
+      vidBtn.title = isRerollingThisWork ? "该作品正在重抽中，完成后可操作" : "生成动态视频或 GIF";
+    }
     if (origToggle) {
       origToggle.hidden = !hasCapMedia;
       origToggle.setAttribute("aria-pressed", String(showOrig));
@@ -423,18 +514,38 @@
     `;
   }
 
-  async function clipWorkToGif() {
-    const w = findWorkById(state.activeDetailWorkId);
+  async function clipWorkToGif(explicitWorkId = null) {
+    const targetId = typeof explicitWorkId === "string" && explicitWorkId ? explicitWorkId : state.activeDetailWorkId;
+    let w = findWorkById(targetId);
     if (!w || !isVideoWork(w.item)) return;
     if (state.activeClippingWorkIds.has(w.id)) return;
+    const workId = w.id;
     clearInlineModalError("clip-gif-inline-error");
+    const btn = $("#clip-gif-submit-btn");
+    if (!environment?.ffmpeg_found) {
+      if (btn && state.activeDetailWorkId === workId) btn.disabled = true;
+      try {
+        const freshEnv = await apiJson("/api/setup/inspect", { timeoutMs: 10000 });
+        if (freshEnv) {
+          environment = freshEnv;
+          if (typeof syncEnvironmentUI === "function") syncEnvironmentUI(false);
+        }
+      } catch (_) {}
+      if (btn && state.activeDetailWorkId === workId && !state.activeClippingWorkIds.has(workId)) {
+        btn.disabled = false;
+      }
+      w = findWorkById(workId);
+      if (!w || !isVideoWork(w.item)) return;
+    }
     if (!environment?.ffmpeg_found) {
       const goSetup = () => {
         closeDialogSmooth($("#work-detail-dialog"));
         if (typeof openSettingsAt === "function") openSettingsAt("engine");
         else $("#open-engine-btn")?.click();
       };
-      setInlineModalError("clip-gif-inline-error", "尚未安装本地 FFmpeg，请先前往设置一键安装", { actionLabel: "去设置", onAction: goSetup });
+      if (state.activeDetailWorkId === workId && $("#work-detail-dialog")?.open) {
+        setInlineModalError("clip-gif-inline-error", "尚未安装本地 FFmpeg，请先前往设置一键安装", { actionLabel: "去设置", onAction: goSetup });
+      }
       showToast("尚未安装本地 FFmpeg，请先前往设置一键安装", "去设置", goSetup);
       return;
     }
@@ -479,12 +590,10 @@
       showToast("当前正在对比原视频；截取动图将基于已配字版本生成");
     }
 
-    const workId = w.id;
     state.activeClippingWorkIds.add(workId);
     state.isClippingGif = state.activeClippingWorkIds.size > 0;
     state.activeTranscodeCount += 1;
     acquireWakeLockIfEnabled();
-    const btn = $("#clip-gif-submit-btn");
     if (btn) {
       btn.disabled = true;
       const span = btn.querySelector("span") || btn;
@@ -496,19 +605,38 @@
         timeoutMs: 120000,
         body: JSON.stringify({ workId, startSec, endSec, width, fps }),
       });
-      if (res.item) Object.assign(w.item, res.item);
-      else if (w.item.captionedVideo) w.item.captionedGif = res.gif;
-      else w.item.gif = res.gif;
-      state.detailShowOrig = false;
-      state.detailMediaMode = "gif";
+      const latest = findWorkById(workId);
+      if (latest) {
+        if (res.item) Object.assign(latest.item, res.item);
+        else if (latest.item.captionedVideo) latest.item.captionedGif = res.gif;
+        else latest.item.gif = res.gif;
+      }
       lastMultiStageSig = "";
       lastWorksRenderSig = "";
-      if (state.activeDetailWorkId === workId) syncWorkDetailDialog();
+      const stillViewing = state.activeDetailWorkId === workId && Boolean($("#work-detail-dialog")?.open);
+      if (stillViewing && latest) {
+        state.detailShowOrig = false;
+        state.detailMediaMode = "gif";
+        syncWorkDetailDialog();
+      }
       if (state.view === "works") renderWorksView();
       const kb = Math.max(1, Math.round((Number(res.bytesSize) || 0) / 1024));
       showToast(`已截取生成 GIF 动图（约 ${kb} KB）`);
     } catch (err) {
-      setInlineModalError("clip-gif-inline-error", err.message, { retryLabel: "重试", onRetry: () => clipWorkToGif() });
+      if (state.deletedWorkIds.has(workId) && (err?.status === 409 || err?.status === 404)) {
+        return;
+      }
+      const stillViewing = state.activeDetailWorkId === workId && Boolean($("#work-detail-dialog")?.open);
+      if (stillViewing) {
+        setInlineModalError("clip-gif-inline-error", err.message, {
+          retryLabel: "重试",
+          onRetry: () => {
+            if (state.activeDetailWorkId === workId && $("#work-detail-dialog")?.open) {
+              clipWorkToGif(workId);
+            }
+          },
+        });
+      }
       showToast(err.message);
     } finally {
       state.activeClippingWorkIds.delete(workId);
@@ -533,6 +661,7 @@
     state.detailShowOrig = false;
     state.detailMediaMode = "mp4";
     lastClipPrefillWorkId = null;
+    clearInlineModalError("clip-gif-inline-error");
     syncWorkDetailDialog();
   }
 
