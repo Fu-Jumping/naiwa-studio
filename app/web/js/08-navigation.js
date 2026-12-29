@@ -5,6 +5,9 @@
   // =========================================================================
   function switchView(viewId) {
     state.view = viewId;
+    if (viewId !== "assets") {
+      state.pendingUploadReturnToStudio = false;
+    }
     if (viewId !== "studio") {
       const stageVid = $("#stage-video");
       if (stageVid && !stageVid.paused) stageVid.pause();
@@ -35,6 +38,7 @@
   }
 
   function setStudioLayout(layout, save = true) {
+    if (save && typeof ensureBootReady === "function" && !ensureBootReady()) return;
     const prev = state.layout;
     state.layout = layout;
     $("#view-studio").dataset.layout = layout;
@@ -53,6 +57,7 @@
   }
 
   function applyScheme(scheme, save = false, { broadcast = true } = {}) {
+    if (save && typeof ensureBootReady === "function" && !ensureBootReady()) return;
     const prev = getCurrentScheme();
     const valid = scheme === "light" || scheme === "dark" || scheme === "light dark" ? scheme : "light dark";
     const meta = document.querySelector('meta[name="color-scheme"]');
