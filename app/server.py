@@ -31,6 +31,7 @@ from email.policy import default as email_default_policy
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Callable
 
 from app import APP_VERSION
@@ -64,12 +65,22 @@ from app.setup_manager import (
     normalize_sdcpp_path_input,
     test_cloud_connection,
 )
-from app.storage import StudioStorage, WorkStateConflictError, _same_cloud_credential_scope
+from app.storage import (
+    StudioStorage,
+    WorkStateConflictError,
+    _extract_url_query_secrets,
+    _is_masked_secret_placeholder,
+    _restore_masked_url_query_secrets,
+    _same_cloud_credential_scope,
+    _sanitize_custom_headers_setting,
+)
 from app.update_check import check_latest_release
 from app.video_backends import (
+    OpenAIVideoAdapter,
     VALID_VIDEO_DIALECTS,
     VALID_VIDEO_MODES,
     VideoGenRequest,
+    VideoGenResult,
     _AppShutdownPause,
     create_video_backend,
     find_video_model_spec,
@@ -218,9 +229,9 @@ _VIDEO_DIALECT_SUFFIXES: dict[str, str] = {
     "openai_videos": "/v1/videos",
     "newapi_video": "/v1/video/generations",
     "chat_video": "/v1/chat/completions",
-    "duomi_video": "/v1/videos",
-    "grsai_video": "/v1/videos",
-    "suchuang_video": "/v1/videos",
+    "duomi_video": "/api/video/generate",
+    "grsai_video": "/v1/video/generations",
+    "suchuang_video": "/api/video/submit",
 }
 
 
@@ -360,13 +371,31 @@ def _resolve_endpoint_preview_suffix(
     model: str = "",
     task_mode: str = "i2v",
     endpoint_suffix: str = "",
+    base_url: str = "",
+    auth_mode: str = "",
+    has_refs: bool = True,
+    video_catalog: dict[str, Any] | None = None,
 ) -> str:
     explicit = endpoint_suffix.strip()
     if explicit:
         return explicit if explicit.startswith("/") else f"/{explicit}"
     safe_model = model.strip().strip("/")
+    clean_base = base_url.strip()
+    if clean_base.endswith("#") and clean_base != "#":
+        clean_base = clean_base[:-1]
     if mode == "video":
+        p_low = provider.strip().lower()
         d_low = dialect.strip().lower()
+        if (not d_low or d_low == "auto") and p_low in ("", "openai_video"):
+            d_low = OpenAIVideoAdapter._effective_dialect(
+                SimpleNamespace(
+                    dialect="auto",
+                    default_model=safe_model,
+                    api_base=clean_base,
+                    auth_mode=auth_mode.strip().lower(),
+                ),
+                safe_model,
+            )
         if d_low and d_low != "auto":
             if d_low == "kling_video":
                 return "/v1/videos/text2video" if task_mode == "t2v" else "/v1/videos/image2video"
@@ -374,7 +403,16 @@ def _resolve_endpoint_preview_suffix(
                 return f"/v1beta/models/{safe_model or 'veo-2.0-generate-001'}:predictLongRunning"
             if d_low in _VIDEO_DIALECT_SUFFIXES:
                 return _VIDEO_DIALECT_SUFFIXES[d_low]
-        p_low = provider.strip().lower()
+        if p_low == "dashscope_wan":
+            low_m = safe_model.lower()
+            spec = find_video_model_spec(video_catalog, "dashscope_wan", safe_model) if video_catalog else None
+            is_unified = bool(
+                (spec and str(spec.get("api_schema") or "").strip().lower() == "unified_media")
+                or low_m.startswith(("wan2.7-", "wan3.0-", "happywan"))
+            )
+            if (not is_unified) and ("kf2v" in low_m):
+                return "/api/v1/services/aigc/image2video/video-synthesis"
+            return "/api/v1/services/aigc/video-generation/video-synthesis"
         if p_low == "minimax_video" and safe_model.lower().startswith(("minimax-hailuo", "i2v-01", "t2v-01", "s2v-01")):
             return "/v1/video_generation"
         return _VIDEO_PROVIDER_SUFFIXES.get(p_low, "/v1/videos")
@@ -385,7 +423,90 @@ def _resolve_endpoint_preview_suffix(
         return f"/v1/{safe_model or 'flux-pro-1.1'}"
     if pr_low == "fal_queue":
         return f"/{safe_model or 'fal-ai/flux/dev'}"
+    if pr_low == "dashscope_image":
+        from app.cloud_image_profiles import resolve_dashscope_route
+
+        return resolve_dashscope_route(safe_model, has_refs=has_refs).endpoint_suffix
+    if pr_low == "pollinations":
+        host_low = (urllib.parse.urlsplit(clean_base).hostname or "").strip().lower()
+        return "/image" if "gen.pollinations.ai" in host_low else "/prompt"
     return _IMAGE_ENDPOINT_SUFFIXES.get(pr_low, "/v1/images/generations")
+
+
+def _enrich_import_for_video_and_exact(raw_text: str, parsed: dict[str, Any]) -> dict[str, Any]:
+    """Preserve trailing '#' exact_url and infer video_provider/video_dialect using raw input cues."""
+    out = dict(parsed)
+    api_base = str(out.get("api_base") or "").strip()
+    model = str(out.get("model") or "").strip()
+    auth_mode = str(out.get("auth_mode") or "auto").strip()
+    if api_base and not out.get("exact_url"):
+        if re.search(r"https?://[^\s'\"<>#]+#(?=$|[\s'\"<>])", raw_text):
+            out["exact_url"] = True
+    raw_low = raw_text.lower()
+    try:
+        sp = urllib.parse.urlsplit(api_base)
+        host_low = (sp.hostname or "").strip().rstrip(".").lower()
+        path_low = (sp.path or "").lower()
+    except ValueError:
+        host_low, path_low = "", ""
+    model_low = model.lower()
+    v_prov = ""
+    v_dialect = "auto"
+    if "/api/video/generate" in raw_low or "duomiapi" in host_low:
+        v_prov, v_dialect = "openai_video", "duomi_video"
+    elif "/api/video/submit" in raw_low or "wuyinkeji" in host_low or "suchuang" in host_low:
+        v_prov, v_dialect = "openai_video", "suchuang_video"
+    elif "grsai" in host_low:
+        v_prov, v_dialect = "openai_video", "grsai_video"
+    elif "/video/generations" in raw_low or "/video/generations" in path_low:
+        v_prov, v_dialect = "openai_video", "newapi_video"
+    elif (
+        "/videos/text2video" in raw_low
+        or "/videos/image2video" in raw_low
+        or ("kling" in model_low and ("klingai" in host_low or auth_mode == "kling_jwt"))
+    ):
+        v_prov, v_dialect = "openai_video", "kling_video"
+    elif (
+        ":predictlongrunning" in raw_low
+        or ("veo" in model_low and ("googleapis.com" in host_low or auth_mode == "x_goog_api_key"))
+    ):
+        v_prov, v_dialect = "openai_video", "gemini_veo"
+    elif (
+        host_low in ("dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com")
+        or host_low.endswith(".maas.aliyuncs.com")
+        or "/video-generation/video-synthesis" in raw_low
+        or "/image2video/video-synthesis" in raw_low
+    ):
+        v_prov, v_dialect = "dashscope_wan", "auto"
+    elif (
+        "minimaxi" in host_low
+        or "minimax" in host_low
+        or "/v1/video_generation" in raw_low
+        or "/v2/video_generation" in raw_low
+    ):
+        v_prov, v_dialect = "minimax_video", "auto"
+    elif (
+        host_low == "volces.com"
+        or host_low.endswith(".volces.com")
+        or host_low == "bytepluses.com"
+        or host_low.endswith(".bytepluses.com")
+        or "/contents/generations/tasks" in raw_low
+    ):
+        v_prov, v_dialect = "volc_seedance", "auto"
+    elif "/v1/videos" in raw_low or "/v1/videos" in path_low or re.search(r"/videos(?:/|$|\?|#)", raw_low):
+        v_prov, v_dialect = "openai_video", "openai_videos"
+    elif "/chat/completions" in raw_low or "/chat/completions" in path_low:
+        v_prov, v_dialect = "openai_video", "chat_video"
+    else:
+        eff_d = OpenAIVideoAdapter._effective_dialect(
+            SimpleNamespace(dialect="auto", default_model=model, api_base=api_base, auth_mode=auth_mode),
+            model,
+        )
+        if eff_d != "openai_videos":
+            v_prov, v_dialect = "openai_video", eff_d
+    out["video_provider"] = v_prov
+    out["video_dialect"] = v_dialect
+    return out
 
 
 def _parse_hard_delete_flag(query: str) -> bool:
@@ -516,7 +637,7 @@ def _build_diagnostics_zip(
 ) -> bytes:
     """Assemble a redacted ZIP archive of logs, environment snapshot, settings, and system metadata."""
     internal_settings = storage.get_internal_settings()
-    for skey in ("cloud_api_key", "video_api_key"):
+    for skey in ("cloud_api_key", "video_api_key", "video_backup_api_key"):
         raw_secret = str(internal_settings.get(skey) or "").strip()
         if raw_secret:
             register_secret(raw_secret)
@@ -572,16 +693,142 @@ def _build_diagnostics_zip(
 
 
 _DATA_URI_MEDIA_PREFIXES = ("data:image/", "data:video/", "data:audio/")
-_NON_B64_SENTINEL_RE = re.compile(r"[\s&?:]")
+_STRICT_B64_RE = re.compile(r"[A-Za-z0-9+/]+={0,2}")
+_GOOGLE_KEY_EMBEDDED_RE = re.compile(r"AIzaSy[A-Za-z0-9_\-]{18,}")
+_SCRUB_LARGE_THRESHOLD = 256 * 1024
+_SCRUB_MAX_WINDOW_TOTAL = 512 * 1024
+
+
+def _snapshot_all_secrets(expanded: list[str]) -> list[str]:
+    from app import logging_setup as _ls
+
+    with _ls._LOCK:
+        reg = list(_ls._SECRETS)
+    merged: list[str] = []
+    seen: set[str] = set()
+    for s in (*expanded, *reg):
+        if s and s not in seen:
+            seen.add(s)
+            merged.append(s)
+    merged.sort(key=len, reverse=True)
+    return merged
+
+
+def _redact_large_string(obj: str, expanded: list[str], redact_fn: Callable[..., str]) -> str:
+    """Fast-path redaction for >256KB strings without stalling the GIL on multi-megabyte regex scans."""
+    from app import logging_setup as _ls
+
+    out = obj
+    all_secs = _snapshot_all_secrets(expanded)
+    for sec in all_secs:
+        if sec in out:
+            out = out.replace(sec, "***")
+    if "sk-" in out or "AIza" in out or "FK-" in out or "r8_" in out:
+        out = _ls._SK_RE.sub("***", out)
+        if "AIzaSy" in out:
+            out = _GOOGLE_KEY_EMBEDDED_RE.sub("***", out)
+    if "eyJ" in out:
+        out = _ls._JWT_RE.sub("***", out)
+    if "://" in out:
+        out = _ls._PROXY_URL_CREDS_RE.sub(r"\1***:***@", out)
+    low = out.lower()
+    if "/proxy" in low:
+        out = _ls._PROXY_PATH_KEY_RE.sub(r"\1***", out)
+        low = out.lower()
+    if '\\"' in out:
+        out = _ls._ESCAPED_JSON_APIKEY_RE.sub(r"\1***\3", out)
+        low = out.lower()
+    if '"' in out:
+        out = _ls._JSON_APIKEY_RE.sub(r"\1***\3", out)
+        low = out.lower()
+    if "'" in out:
+        out = _ls._PYDICT_APIKEY_RE.sub(r"\1***\3", out)
+        low = out.lower()
+    if "?" in out or "&" in out or "%3f" in low or "%26" in low or "\\u00" in low:
+        out = _ls._QUERY_KEY_RE.sub(r"\1***", out)
+        low = out.lower()
+
+    hdr_keywords = tuple(
+        dict.fromkeys(
+            (
+                *(k.lower() for k in _ls._SENSITIVE_HEADER_KEYS),
+                "authorization",
+                "cookie",
+                "bearer",
+                "appcode",
+                "auth-token",
+                "session-token",
+            )
+        )
+    )
+    spans: list[tuple[int, int]] = []
+    n = len(low)
+    for kw in hdr_keywords:
+        if kw not in low:
+            continue
+        pos = 0
+        while True:
+            idx = low.find(kw, pos)
+            if idx < 0:
+                break
+            spans.append((max(0, idx - 32), min(n, idx + len(kw) + 512)))
+            pos = idx + len(kw)
+            if len(spans) > 256:
+                break
+    if not spans:
+        return out
+    spans.sort()
+    merged_spans: list[list[int]] = []
+    for st, ed in spans:
+        if merged_spans and st <= merged_spans[-1][1]:
+            if ed > merged_spans[-1][1]:
+                merged_spans[-1][1] = ed
+        else:
+            merged_spans.append([st, ed])
+    total_span = sum(ed - st for st, ed in merged_spans)
+    if total_span > _SCRUB_MAX_WINDOW_TOTAL:
+        head_len = min(n, _SCRUB_LARGE_THRESHOLD)
+        tail_start = max(head_len, n - _SCRUB_LARGE_THRESHOLD)
+        if tail_start > head_len:
+            return (
+                redact_fn(out[:head_len], extra_secrets=expanded)
+                + out[head_len:tail_start]
+                + redact_fn(out[tail_start:], extra_secrets=expanded)
+            )
+        return redact_fn(out[:_SCRUB_MAX_WINDOW_TOTAL], extra_secrets=expanded) + out[_SCRUB_MAX_WINDOW_TOTAL:]
+    parts: list[str] = []
+    cursor = 0
+    for st, ed in merged_spans:
+        if st > cursor:
+            parts.append(out[cursor:st])
+        parts.append(redact_fn(out[st:ed], extra_secrets=expanded))
+        cursor = ed
+    if cursor < n:
+        parts.append(out[cursor:])
+    return "".join(parts)
 
 
 def _scrub_walk(obj: Any, expanded: list[str], redact_fn: Callable[..., str]) -> Any:
     if isinstance(obj, str):
-        # Skip heavy regex redaction on pure binary media data URIs (prevents GIL stalls on caption previews)
+        # Skip heavy regex redaction only on strict standard Base64 media URIs with zero secret hits
         if len(obj) > 128 and obj.startswith(_DATA_URI_MEDIA_PREFIXES) and ";base64," in obj[:80]:
             _, _, tail = obj.partition(";base64,")
-            if len(tail) > 64 and _NON_B64_SENTINEL_RE.search(tail) is None:
-                return obj
+            if len(tail) > 64 and _STRICT_B64_RE.fullmatch(tail) is not None:
+                all_secs = _snapshot_all_secrets(expanded)
+                has_secret_hit = any(sec and sec in tail for sec in all_secs)
+                has_token_hit = False
+                if not has_secret_hit and "AIzaSy" in tail:
+                    has_token_hit = _GOOGLE_KEY_EMBEDDED_RE.search(tail) is not None
+                if not has_secret_hit and not has_token_hit:
+                    return obj
+                if len(obj) > _SCRUB_LARGE_THRESHOLD:
+                    return _redact_large_string(obj, expanded, redact_fn)
+                cleaned = redact_fn(obj, extra_secrets=expanded)
+                if "AIzaSy" in cleaned:
+                    cleaned = _GOOGLE_KEY_EMBEDDED_RE.sub("***", cleaned)
+                return cleaned
+        if len(obj) > _SCRUB_LARGE_THRESHOLD:
+            return _redact_large_string(obj, expanded, redact_fn)
         return redact_fn(obj, extra_secrets=expanded)
     if isinstance(obj, list):
         return [_scrub_walk(x, expanded, redact_fn) for x in obj]
@@ -1696,12 +1943,32 @@ class VideoJobManager:
 
         self._pool.shutdown(wait=False, cancel_futures=True)
 
+    def _resolve_valid_local_mp4(self, raw_name: Any) -> Path | None:
+        name = str(raw_name or "").strip()
+        if not name or "/" in name or "\\" in name or ".." in name or "\x00" in name:
+            return None
+        try:
+            outputs_resolved = self.storage.outputs_dir.resolve()
+            data_resolved = self.storage.data_dir.resolve()
+            cand = (outputs_resolved / name).resolve()
+            if not cand.is_relative_to(data_resolved) or not cand.is_relative_to(outputs_resolved):
+                return None
+            if cand.is_symlink() or not cand.is_file():
+                return None
+            if cand.stat().st_size <= 0:
+                return None
+            return cand
+        except OSError:
+            return None
+
     def _evaluate_recovery_eligibility(
         self,
         rec: dict[str, Any],
         settings: dict[str, Any],
         now: float,
     ) -> tuple[bool, str, bool]:
+        if self._resolve_valid_local_mp4(rec.get("local_mp4_path")) is not None:
+            return True, "", False
         submitted_at = _parse_finite_timestamp(rec.get("submitted_at"))
         if submitted_at is None:
             return False, "任务提交时间记录已损坏", True
@@ -1862,7 +2129,7 @@ class VideoJobManager:
                     "runId": rec.get("run_id"),
                     "submittedAt": submitted_at,
                     "pausedReason": str(rec.get("paused_reason") or ""),
-                    "hasLocalMp4": bool(rec.get("local_mp4_path")),
+                    "hasLocalMp4": self._resolve_valid_local_mp4(rec.get("local_mp4_path")) is not None,
                     "expired": expired,
                     "liveStatus": live_status,
                     "recoverable": recoverable,
@@ -2232,29 +2499,31 @@ class VideoJobManager:
     ) -> None:
         """Pause a video job cleanly on app shutdown, keeping paid MP4, recovery record & run_id intact (CS-VID-02)."""
         self._cleanup_media_files(poster_path, gif_path)
+        should_cancel = False
         with self._lock:
+            cancel_ev = self._cancels.get(job_id)
             if job.get("status") in ("cancelled", "completed", "failed"):
                 return
-            job["status"] = "interrupted"
-            job["submitting"] = False
-            job["stageText"] = "服务关闭前已暂停，已保留恢复记录（及已下载视频），下次启动可继续处理"
-            job.pop("_spec", None)
-            remote_tid = str(job.get("remoteTaskId") or "")
-        if remote_tid:
-            try:
-                records = self.storage.list_cloud_video_jobs()
-                existing = next(
-                    (r for r in records if isinstance(r, dict) and str(r.get("job_id") or "") == job_id),
-                    None,
-                )
-                if existing is not None:
-                    updated_rec = copy.deepcopy(existing)
-                    updated_rec["paused_reason"] = "shutdown"
-                    if mp4_path is not None and mp4_path.is_file() and mp4_path.stat().st_size > 0:
-                        updated_rec["local_mp4_path"] = mp4_path.name
-                    self.storage.save_cloud_video_job(updated_rec)
-            except Exception as exc:
-                _log.warning("failed to update paused recovery record for %s: %s", job_id, exc)
+            if bool(job.get("cancelRequested")) or (cancel_ev is not None and cancel_ev.is_set()):
+                should_cancel = True
+            else:
+                job["status"] = "interrupted"
+                job["submitting"] = False
+                job["stageText"] = "服务关闭前已暂停，已保留恢复记录（及已下载视频），下次启动可继续处理"
+                job.pop("_spec", None)
+                remote_tid = str(job.get("remoteTaskId") or "")
+                if remote_tid:
+                    try:
+                        patch: dict[str, Any] = {"paused_reason": "shutdown"}
+                        if mp4_path is not None and mp4_path.is_file() and mp4_path.stat().st_size > 0:
+                            patch["local_mp4_path"] = mp4_path.name
+                        self.storage.update_cloud_video_job(job_id, patch)
+                    except Exception as exc:
+                        _log.warning("failed to update paused recovery record for %s: %s", job_id, exc)
+        if should_cancel:
+            if mp4_path is not None:
+                mp4_path.unlink(missing_ok=True)
+            self._finalize_cancelled(job)
 
     def _handle_job_exception(self, job_id: str, exc: Exception) -> None:
         _log.exception("video job failed id=%s err=%s", job_id, exc)
@@ -2771,7 +3040,21 @@ class VideoJobManager:
             if isinstance(task_meta, dict) and "key_index" in task_meta and not isinstance(task_meta.get("key_index"), bool):
                 rec["key_index"] = task_meta["key_index"]
             try:
-                self.storage.save_cloud_video_job(rec)
+                cancelled_after = False
+                with self._lock:
+                    if cancel_ev.is_set() or bool(job.get("cancelRequested")):
+                        job["warnings"].append(f"取消前请求已送达远端（任务编号：{tid}），已不再自动恢复。")
+                        _log.warning("video job %s cancelled before persisting task_id=%s", job_id, tid)
+                        return
+                    self.storage.save_cloud_video_job(rec)
+                    if cancel_ev.is_set() or bool(job.get("cancelRequested")):
+                        cancelled_after = True
+                        job["warnings"].append(f"取消前请求已送达远端（任务编号：{tid}），已不再自动恢复。")
+                if cancelled_after:
+                    try:
+                        self.storage.remove_cloud_video_job(job_id)
+                    except Exception as rm_exc:
+                        _log.warning("failed to remove cancelled recovery record for %s: %s", job_id, rm_exc)
             except Exception as save_exc:
                 # Never abort polling an already-billed task just because local persistence failed (CS-VID-07)
                 _log.exception("failed to persist recovery record for video job %s tid=%s: %s", job_id, tid, save_exc)
@@ -2832,37 +3115,6 @@ class VideoJobManager:
                 return
             job["status"] = "running"
 
-        settings = self.storage.get_internal_settings()
-        eff_settings = dict(settings)
-        eff_settings["video_provider"] = str(rec.get("provider") or "")
-        eff_settings["video_model"] = str(rec.get("model") or "")
-        if rec.get("api_base"):
-            eff_settings["video_api_base"] = str(rec["api_base"])
-        if "exact_url" in rec:
-            eff_settings["video_exact_url"] = bool(rec["exact_url"])
-        if rec.get("dialect"):
-            eff_settings["video_dialect"] = str(rec["dialect"])
-        if rec.get("auth_mode"):
-            eff_settings["video_auth_mode"] = str(rec["auth_mode"])
-        if rec.get("key_pool_mode"):
-            eff_settings["video_key_pool_mode"] = str(rec["key_pool_mode"])
-        adapter = create_video_backend(
-            eff_settings,
-            catalog=self.presets.video_models,
-            tmp_dir=self.storage.tmp_dir,
-            data_dir=self.storage.data_dir,
-        )
-        task_meta = copy.deepcopy(rec["task_meta"]) if isinstance(rec.get("task_meta"), dict) else {}
-        if "key_index" not in task_meta and "key_index" in rec and not isinstance(rec.get("key_index"), bool):
-            task_meta["key_index"] = rec["key_index"]
-        if task_meta and hasattr(adapter, "import_task_meta"):
-            adapter.import_task_meta(str(rec["task_id"]), task_meta)
-
-        ts = int(time.time())
-        stem = uuid.uuid4().hex[:8]
-        mp4_name = f"vid_{ts}_{stem}.mp4"
-        mp4_path = self.storage.outputs_dir / mp4_name
-
         def on_progress(cur: int, tot: int, text: str) -> None:
             with self._lock:
                 if job.get("status") != "running":
@@ -2873,35 +3125,86 @@ class VideoJobManager:
 
         submitted_at = _parse_finite_timestamp(rec.get("submitted_at")) or time.time()
         duration_sec = _parse_persisted_duration(rec.get("duration_sec"), default=5) or 5
+        ts = int(time.time())
+        stem = uuid.uuid4().hex[:8]
+        mp4_name = f"vid_{ts}_{stem}.mp4"
+        mp4_path = self.storage.outputs_dir / mp4_name
 
-        try:
-            res = adapter.resume_from_task_id(
-                str(rec["task_id"]),
-                str(rec["model"]),
-                mp4_path,
+        local_mp4 = self._resolve_valid_local_mp4(rec.get("local_mp4_path"))
+        adapter: Any = None
+        if local_mp4 is not None:
+            on_progress(85, 100, "检测到关机前已下载的本地视频，正在跳过重下并完成收尾…")
+            mp4_name = local_mp4.name
+            mp4_path = local_mp4
+            res = VideoGenResult(
+                mp4_path=local_mp4,
+                provider=str(rec.get("provider") or ""),
+                model=str(rec.get("model") or ""),
+                task_id=str(rec["task_id"]),
                 duration_sec=duration_sec,
                 resolution=str(rec.get("resolution") or "720P"),
                 has_audio=bool(rec.get("has_audio")),
-                started_at=submitted_at,
-                progress_cb=on_progress,
-                cancel_event=cancel_ev,
-                shutdown_event=self._shutdown,
-                allow_one_overdue_poll=True,
+                elapsed_sec=max(0.0, time.time() - submitted_at),
+                bytes_size=local_mp4.stat().st_size,
+                source_url="",
+                is_hls=False,
+                warnings=["已直接复用关机前下载到本地的视频文件，跳过重复下载。"],
             )
-        except _AppShutdownPause:
-            if cancel_ev.is_set() or job.get("cancelRequested"):
+        else:
+            settings = self.storage.get_internal_settings()
+            eff_settings = dict(settings)
+            eff_settings["video_provider"] = str(rec.get("provider") or "")
+            eff_settings["video_model"] = str(rec.get("model") or "")
+            if rec.get("api_base"):
+                eff_settings["video_api_base"] = str(rec["api_base"])
+            if "exact_url" in rec:
+                eff_settings["video_exact_url"] = bool(rec["exact_url"])
+            if rec.get("dialect"):
+                eff_settings["video_dialect"] = str(rec["dialect"])
+            if rec.get("auth_mode"):
+                eff_settings["video_auth_mode"] = str(rec["auth_mode"])
+            if rec.get("key_pool_mode"):
+                eff_settings["video_key_pool_mode"] = str(rec["key_pool_mode"])
+            adapter = create_video_backend(
+                eff_settings,
+                catalog=self.presets.video_models,
+                tmp_dir=self.storage.tmp_dir,
+                data_dir=self.storage.data_dir,
+            )
+            task_meta = copy.deepcopy(rec["task_meta"]) if isinstance(rec.get("task_meta"), dict) else {}
+            if "key_index" not in task_meta and "key_index" in rec and not isinstance(rec.get("key_index"), bool):
+                task_meta["key_index"] = rec["key_index"]
+            if task_meta and hasattr(adapter, "import_task_meta"):
+                adapter.import_task_meta(str(rec["task_id"]), task_meta)
+
+            try:
+                res = adapter.resume_from_task_id(
+                    str(rec["task_id"]),
+                    str(rec["model"]),
+                    mp4_path,
+                    duration_sec=duration_sec,
+                    resolution=str(rec.get("resolution") or "720P"),
+                    has_audio=bool(rec.get("has_audio")),
+                    started_at=submitted_at,
+                    progress_cb=on_progress,
+                    cancel_event=cancel_ev,
+                    shutdown_event=self._shutdown,
+                    allow_one_overdue_poll=True,
+                )
+            except _AppShutdownPause:
+                if cancel_ev.is_set() or job.get("cancelRequested"):
+                    mp4_path.unlink(missing_ok=True)
+                    self._finalize_cancelled(job)
+                    return
+                self._pause_for_shutdown(job_id, job, mp4_path)
+                return
+            except InterruptedError:
                 mp4_path.unlink(missing_ok=True)
                 self._finalize_cancelled(job)
                 return
-            self._pause_for_shutdown(job_id, job, mp4_path)
-            return
-        except InterruptedError:
-            mp4_path.unlink(missing_ok=True)
-            self._finalize_cancelled(job)
-            return
-        except Exception:
-            mp4_path.unlink(missing_ok=True)
-            raise
+            except Exception:
+                mp4_path.unlink(missing_ok=True)
+                raise
 
         if cancel_ev.is_set() or job.get("cancelRequested"):
             mp4_path.unlink(missing_ok=True)
@@ -2940,7 +3243,7 @@ class NaiwaServer(ThreadingHTTPServer):
         self.storage = StudioStorage(self.repo_root, self.presets, data_dir=data_dir)
         setup_logging(self.storage.data_dir)
         initial_settings = self.storage.get_internal_settings()
-        for skey in ("cloud_api_key", "video_api_key"):
+        for skey in ("cloud_api_key", "video_api_key", "video_backup_api_key"):
             initial_secret = str(initial_settings.get(skey) or "").strip()
             if initial_secret:
                 register_secret(initial_secret)
@@ -3081,10 +3384,21 @@ class NaiwaServer(ThreadingHTTPServer):
                 {"id": oid, "kind": info["kind"], "label": info["label"]}
                 for oid, info in self._media_ops.items()
             ]
+        with self._preview_lock:
+            live_previews = 0
+            for p in list(self._preview_procs):
+                poll_fn = getattr(p, "poll", None)
+                if callable(poll_fn):
+                    try:
+                        if poll_fn() is not None:
+                            continue
+                    except Exception:
+                        continue
+                live_previews += 1
         img_count = int(img_summary["count"])
         vid_count = int(vid_summary["count"])
         vid_sub = int(vid_summary["submitting"])
-        media_count = len(media_items)
+        media_count = len(media_items) + live_previews
         setup_count = 1 if setup_running else 0
         total_count = img_count + vid_count + media_count + setup_count
         details: list[str] = []
@@ -3110,6 +3424,7 @@ class NaiwaServer(ThreadingHTTPServer):
             "videoSubmittingCount": vid_sub,
             "transcode": media_count,
             "mediaCount": media_count,
+            "previewCount": live_previews,
             "setup": setup_count,
             "setupRunning": setup_running,
             "details": details,
@@ -4149,7 +4464,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("请粘贴需要导入的配置文本（支持 cURL / Cherry Studio / ChatBox / NextChat / .env）")
         if len(raw_text) > 32768:
             raise ValueError("导入文本过长（上限 32 KB）")
-        parsed = parse_cloud_import_text(raw_text)
+        parsed = _enrich_import_for_video_and_exact(raw_text, parse_cloud_import_text(raw_text))
         raw_json = json.dumps(parsed, ensure_ascii=False).encode("utf-8")
         self._send_bytes(
             HTTPStatus.OK,
@@ -4196,6 +4511,10 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
         if not req_base:
             raise ValueError("请先填写云端接口地址（Base URL）")
+        if req_base.endswith("#") and req_base != "#":
+            req_exact = True
+            req_base = req_base[:-1].rstrip("/")
+        req_base = _restore_masked_url_query_secrets(req_base, saved_base)
         if req_proto not in VALID_CLOUD_PROTOCOLS:
             raise ValueError(f"不支持的云端生图协议：{req_proto}")
         if req_auth not in VALID_AUTH_MODES:
@@ -4211,7 +4530,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         raw_key = body.get("cloud_api_key")
         req_key = raw_key.strip() if isinstance(raw_key, str) else ""
         key_opt = is_cloud_key_optional(req_base, req_model, req_proto, req_auth)
-        if not req_key or req_key.startswith("****"):
+        if not req_key or _is_masked_secret_placeholder(req_key):
             if key_opt and not _same_cloud_credential_scope(saved_base, req_base):
                 req_key = ""
             elif _same_cloud_credential_scope(saved_base, req_base):
@@ -4230,8 +4549,19 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         extra_kw: dict[str, Any] = {}
         if _callable_accepts_kwarg(test_cloud_connection, "check_all_keys") and isinstance(body.get("check_all_keys"), bool):
             extra_kw["check_all_keys"] = body["check_all_keys"]
-        if _callable_accepts_kwarg(test_cloud_connection, "custom_headers") and isinstance(body.get("custom_headers"), dict):
-            extra_kw["custom_headers"] = body["custom_headers"]
+        if "custom_headers" in body and body["custom_headers"] is not None:
+            if not isinstance(body["custom_headers"], dict):
+                raise ValueError("自定义请求头必须是键值对对象")
+            if _callable_accepts_kwarg(test_cloud_connection, "custom_headers"):
+                extra_kw["custom_headers"] = _sanitize_custom_headers_setting(body["custom_headers"], strict=True)
+        elif (
+            _callable_accepts_kwarg(test_cloud_connection, "custom_headers")
+            and _same_cloud_credential_scope(saved_base, req_base)
+            and isinstance(internal.get("cloud_custom_headers"), dict)
+            and internal["cloud_custom_headers"]
+        ):
+            extra_kw["custom_headers"] = dict(internal["cloud_custom_headers"])
+        scrub_secrets = list(dict.fromkeys([*([req_key] if req_key else []), *_extract_url_query_secrets(req_base)])) or None
         try:
             res_cloud = test_cloud_connection(
                 req_base,
@@ -4245,17 +4575,17 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 **extra_kw,
             )
         except ValueError as exc:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, extra_secrets=[req_key] if req_key else None)
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, extra_secrets=scrub_secrets)
             return
         except Exception:
             _log.exception("test_cloud_connection failed")
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 {"error": "测试云端生图接口时遇到意外错误，请检查地址与网络后重试；如持续出现可导出诊断包查看详情。"},
-                extra_secrets=[req_key] if req_key else None,
+                extra_secrets=scrub_secrets,
             )
             return
-        self._send_json(HTTPStatus.OK, res_cloud, extra_secrets=[req_key] if req_key else None)
+        self._send_json(HTTPStatus.OK, res_cloud, extra_secrets=scrub_secrets)
 
     def _post_setup_list_models(self, path: str, body: dict[str, Any]) -> None:
         list_fn = getattr(_setup_manager, "list_cloud_models", None)
@@ -4327,6 +4657,10 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
         if not req_base:
             raise ValueError("请先填写云端接口地址（Base URL）")
+        if req_base.endswith("#") and req_base != "#":
+            req_exact = True
+            req_base = req_base[:-1].rstrip("/")
+        req_base = _restore_masked_url_query_secrets(req_base, saved_base)
         if not is_video and req_proto not in VALID_CLOUD_PROTOCOLS:
             raise ValueError(f"不支持的云端生图协议：{req_proto}")
         if req_auth not in VALID_AUTH_MODES:
@@ -4337,7 +4671,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         raw_key = body.get("api_key") if "api_key" in body else body.get("video_api_key" if is_video else "cloud_api_key")
         req_key = raw_key.strip() if isinstance(raw_key, str) else ""
         key_opt = is_video_key_optional(req_auth) if is_video else is_cloud_key_optional(req_base, "", req_proto, req_auth)
-        if not req_key or req_key.startswith("****"):
+        if not req_key or _is_masked_secret_placeholder(req_key):
             if key_opt and not _same_cloud_credential_scope(saved_base, req_base):
                 req_key = ""
             elif _same_cloud_credential_scope(saved_base, req_base):
@@ -4360,22 +4694,34 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             "exact_url": req_exact,
             "allow_private_lan": req_allow_lan,
         }
-        if isinstance(body.get("custom_headers"), dict) and _callable_accepts_kwarg(list_fn, "custom_headers"):
-            call_kw["custom_headers"] = body["custom_headers"]
+        hdr_key = "video_custom_headers" if is_video else "cloud_custom_headers"
+        if "custom_headers" in body and body["custom_headers"] is not None:
+            if not isinstance(body["custom_headers"], dict):
+                raise ValueError("自定义请求头必须是键值对对象")
+            if _callable_accepts_kwarg(list_fn, "custom_headers"):
+                call_kw["custom_headers"] = _sanitize_custom_headers_setting(body["custom_headers"], strict=True)
+        elif (
+            _callable_accepts_kwarg(list_fn, "custom_headers")
+            and _same_cloud_credential_scope(saved_base, req_base)
+            and isinstance(internal.get(hdr_key), dict)
+            and internal[hdr_key]
+        ):
+            call_kw["custom_headers"] = dict(internal[hdr_key])
+        scrub_secrets = list(dict.fromkeys([*([req_key] if req_key else []), *_extract_url_query_secrets(req_base)])) or None
         try:
             res_models = list_fn(req_base, req_key, **call_kw)
         except ValueError as exc:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, extra_secrets=[req_key] if req_key else None)
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, extra_secrets=scrub_secrets)
             return
         except Exception:
             _log.exception("list_cloud_models failed")
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 {"error": "拉取模型列表时遇到意外错误，请检查地址与网络后重试；如持续出现可导出诊断包查看详情。"},
-                extra_secrets=[req_key] if req_key else None,
+                extra_secrets=scrub_secrets,
             )
             return
-        self._send_json(HTTPStatus.OK, res_models, extra_secrets=[req_key] if req_key else None)
+        self._send_json(HTTPStatus.OK, res_models, extra_secrets=scrub_secrets)
 
     def _post_setup_preview_endpoint(self, path: str, body: dict[str, Any]) -> None:
         for skey in (
@@ -4390,12 +4736,14 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             "video_provider",
             "dialect",
             "video_dialect",
+            "auth_mode",
+            "video_auth_mode",
             "model",
             "task_mode",
         ):
             if skey in body and body[skey] is not None and not isinstance(body[skey], str):
                 raise ValueError(f"参数格式错误：{skey} 必须是字符串")
-        for bkey in ("exact_url", "cloud_exact_url", "video_exact_url"):
+        for bkey in ("exact_url", "cloud_exact_url", "video_exact_url", "has_refs"):
             if bkey in body and body[bkey] is not None and not isinstance(body[bkey], bool):
                 raise ValueError(f"参数格式错误：{bkey} 必须是布尔开关")
         req_mode = (str(body.get("mode") or "image").strip().lower() or "image")
@@ -4408,25 +4756,41 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         ).strip()
         if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in base_url):
             raise ValueError("接口地址包含非法控制字符")
+        has_sharp = base_url.endswith("#") and base_url != "#"
+        probe_base = base_url[:-1] if has_sharp else base_url
         if req_mode == "video":
             exact_url = bool(body["exact_url"]) if isinstance(body.get("exact_url"), bool) else bool(body.get("video_exact_url"))
             provider = str(body.get("provider") or body.get("video_provider") or "").strip()
             dialect = str(body.get("dialect") or body.get("video_dialect") or "auto").strip()
+            auth_mode = str(body.get("auth_mode") or body.get("video_auth_mode") or "").strip()
             protocol = dialect
         else:
             exact_url = bool(body["exact_url"]) if isinstance(body.get("exact_url"), bool) else bool(body.get("cloud_exact_url"))
             provider = ""
             dialect = ""
+            auth_mode = str(body.get("auth_mode") or "").strip()
             protocol = str(body.get("protocol") or body.get("cloud_protocol") or "auto").strip()
+        if has_sharp:
+            exact_url = True
         model = str(body.get("model") or "").strip()
+        has_refs = bool(body["has_refs"]) if isinstance(body.get("has_refs"), bool) else True
         if req_mode == "image" and (not protocol or protocol.lower() == "auto"):
             try:
                 from app.cloud_http import resolve_cloud_image_protocol as _resolve_img_proto
 
-                _probe_base = base_url[:-1] if base_url.endswith("#") else base_url
-                protocol = _resolve_img_proto(_probe_base, model, "auto")
+                protocol = _resolve_img_proto(probe_base, model, "auto")
             except Exception:
                 protocol = "auto"
+        elif req_mode == "video" and (not dialect or dialect.lower() == "auto") and provider.lower() in ("", "openai_video"):
+            protocol = OpenAIVideoAdapter._effective_dialect(
+                SimpleNamespace(
+                    dialect="auto",
+                    default_model=model,
+                    api_base=probe_base,
+                    auth_mode=auth_mode.lower(),
+                ),
+                model,
+            )
         task_mode = str(body.get("task_mode") or "i2v").strip().lower() or "i2v"
         suffix = _resolve_endpoint_preview_suffix(
             req_mode,
@@ -4436,6 +4800,10 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             model=model,
             task_mode=task_mode,
             endpoint_suffix=str(body.get("endpoint_suffix") or ""),
+            base_url=probe_base,
+            auth_mode=auth_mode,
+            has_refs=has_refs,
+            video_catalog=self.server.presets.video_models,
         )
         preview_url = preview_endpoint_url(
             base_url,
@@ -4468,7 +4836,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         ):
             if skey in body and body[skey] is not None and not isinstance(body[skey], str):
                 raise ValueError("参数格式错误：视频接口配置项必须是字符串")
-        for bkey in ("video_exact_url", "allow_private_cloud_relay"):
+        for bkey in ("video_exact_url", "allow_private_cloud_relay", "check_all_keys"):
             if bkey in body and body[bkey] is not None and not isinstance(body[bkey], bool):
                 raise ValueError(f"参数格式错误：{bkey} 必须是布尔开关")
         internal = self.server.storage.get_internal_settings()
@@ -4516,6 +4884,10 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         }
         if not req_base:
             raise ValueError("请先填写视频接口地址（Base URL）")
+        if req_base.endswith("#") and req_base != "#":
+            req_exact = True
+            req_base = req_base[:-1].rstrip("/")
+        req_base = _restore_masked_url_query_secrets(req_base, saved_base)
         if valid_vprovs and req_provider not in valid_vprovs:
             raise ValueError(f"不支持的视频平台：{req_provider}")
         if req_dialect not in VALID_VIDEO_DIALECTS:
@@ -4527,7 +4899,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
         raw_key = body.get("video_api_key")
         req_key = raw_key.strip() if isinstance(raw_key, str) else ""
-        if not req_key or req_key.startswith("****"):
+        if not req_key or _is_masked_secret_placeholder(req_key):
             if is_video_key_optional(req_auth) and not _same_cloud_credential_scope(saved_base, req_base):
                 req_key = ""
             elif _same_cloud_credential_scope(saved_base, req_base):
@@ -4543,33 +4915,49 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             req_key = san_v["key"]
             if len(req_key) > 4096:
                 raise ValueError("视频 API Key 长度超出安全上限（4096 字符）")
+        v_headers: dict[str, str] = {}
+        raw_vhdr = body["video_custom_headers"] if "video_custom_headers" in body else body.get("custom_headers")
+        if raw_vhdr is not None:
+            if not isinstance(raw_vhdr, dict):
+                raise ValueError("自定义请求头必须是键值对对象")
+            v_headers = _sanitize_custom_headers_setting(raw_vhdr, strict=True)
+        elif (
+            _same_cloud_credential_scope(saved_base, req_base)
+            and isinstance(internal.get("video_custom_headers"), dict)
+            and internal["video_custom_headers"]
+        ):
+            v_headers = dict(internal["video_custom_headers"])
+        scrub_secrets = list(dict.fromkeys([*([req_key] if req_key else []), *_extract_url_query_secrets(req_base)])) or None
         try:
-            res_video = test_video_connection(
-                {
-                    "video_provider": req_provider,
-                    "video_api_base": req_base,
-                    "video_api_key": req_key,
-                    "video_model": req_model,
-                    "video_dialect": req_dialect,
-                    "video_auth_mode": req_auth,
-                    "video_key_pool_mode": req_pool,
-                    "video_exact_url": req_exact,
-                    "allow_private_cloud_relay": req_allow_lan,
-                },
-                catalog=self.server.presets.video_models,
-            )
+            v_cfg: dict[str, Any] = {
+                "video_provider": req_provider,
+                "video_api_base": req_base,
+                "video_api_key": req_key,
+                "video_model": req_model,
+                "video_dialect": req_dialect,
+                "video_auth_mode": req_auth,
+                "video_key_pool_mode": req_pool,
+                "video_exact_url": req_exact,
+                "allow_private_cloud_relay": req_allow_lan,
+            }
+            if v_headers:
+                v_cfg["video_custom_headers"] = v_headers
+            v_test_kw: dict[str, Any] = {"catalog": self.server.presets.video_models}
+            if _callable_accepts_kwarg(test_video_connection, "check_all_keys"):
+                v_test_kw["check_all_keys"] = bool(body.get("check_all_keys"))
+            res_video = test_video_connection(v_cfg, **v_test_kw)
         except ValueError as exc:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, extra_secrets=[req_key] if req_key else None)
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, extra_secrets=scrub_secrets)
             return
         except Exception:
             _log.exception("test_video_connection failed")
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 {"error": "测试云端视频接口时遇到意外错误，请检查地址与网络后重试；如持续出现可导出诊断包查看详情。"},
-                extra_secrets=[req_key] if req_key else None,
+                extra_secrets=scrub_secrets,
             )
             return
-        self._send_json(HTTPStatus.OK, res_video, extra_secrets=[req_key] if req_key else None)
+        self._send_json(HTTPStatus.OK, res_video, extra_secrets=scrub_secrets)
 
     def _post_setup_install_ffmpeg(self, path: str, body: dict[str, Any]) -> None:
         install_dir = str(body.get("installDir") or "").strip() or None

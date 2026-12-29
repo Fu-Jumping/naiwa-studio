@@ -105,5 +105,5 @@
       "default_auth_mode": "none"
     }
   ],
-  "provider_compat_note": "当前原生支持以上 10 项协议模式（含阿里云百炼 / QwenCloud 国际版原生、智谱 CogView 通用文生图、Gemini / nano-banana 等别名）。MiniMax 原生生图、魔搭 ModelScope、PPIO、DMXAPI、AiHubMix、TokenHub 等专用方言尚未内置原生适配器，填写时请确认中转站是否提供 OpenAI / Gemini 兼容端点。"
+  "provider_compat_note": "当前原生支持以上 10 项协议模式（含阿里云百炼 / QwenCloud 国际版原生、智谱 CogView 通用文生图、AiHubMix Doubao Seedream、Gemini / nano-banana 等别名）。其余专用方言（MiniMax 原生生图、魔搭 ModelScope、PPIO、DMXAPI、TokenHub 等）尚未内置原生适配器，填写时请确认中转站是否提供 OpenAI / Gemini 兼容端点。"
 }

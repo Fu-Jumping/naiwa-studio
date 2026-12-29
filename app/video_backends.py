@@ -19,6 +19,7 @@ import os
 import re
 import threading
 import time
+import unicodedata
 import urllib.parse
 import uuid
 from dataclasses import dataclass, field
@@ -37,6 +38,7 @@ from app.backends import (
     _resolve_safe_public_ips,
     _safe_http_request,
     _safe_http_stream,
+    same_credential_domain,
 )
 from app.logging_setup import redact_text, register_secret
 from app.runtime_paths import get_resource_root
@@ -629,8 +631,8 @@ def estimate_video_cost(
         }
     try:
         dur_f = float(duration_sec)
-        if not math.isfinite(dur_f):
-            raise ValueError("non-finite")
+        if not math.isfinite(dur_f) or not dur_f.is_integer():
+            raise ValueError("non-integer")
         raw_dur = int(dur_f)
     except (TypeError, ValueError, OverflowError):
         return {
@@ -1177,6 +1179,7 @@ class BaseCloudVideoAdapter:
             self.exact_url = True
             raw_base = raw_base[:-1]
         self.api_base, self.exact_url = self._normalize_base_url(raw_base, exact_url=self.exact_url)
+        self._primary_base = self.api_base
 
         raw_backup = self._raw_backup_base.strip()
         self.backup_exact_url = bool(self.settings.get("video_backup_exact_url"))
@@ -1189,6 +1192,7 @@ class BaseCloudVideoAdapter:
         )
 
         self.api_key = str(self.settings.get("video_api_key") or "").strip()
+        self.backup_api_key = str(self.settings.get("video_backup_api_key") or "").strip()
         self.default_model = str(self.settings.get("video_model") or "").strip()
         self.allow_private_lan = bool(self.settings.get("allow_private_cloud_relay"))
         self._active_key_override: str = ""
@@ -1199,11 +1203,12 @@ class BaseCloudVideoAdapter:
         self.auth_mode = str(self.settings.get("video_auth_mode") or "auto").strip().lower()
         self.key_pool_mode = str(self.settings.get("video_key_pool_mode") or "client_rotate").strip().lower()
         self.dialect = str(self.settings.get("video_dialect") or "auto").strip().lower()
-        if self.api_key:
-            register_secret(self.api_key)
-            for kpart in cloud_http.split_key_pool(self.api_key, self.key_pool_mode):
-                if len(kpart) >= 4:
-                    register_secret(kpart)
+        for secret_val in (self.api_key, self.backup_api_key):
+            if secret_val:
+                register_secret(secret_val)
+                for kpart in cloud_http.split_key_pool(secret_val, self.key_pool_mode):
+                    if len(kpart) >= 4:
+                        register_secret(kpart)
 
     def _normalize_base_url(self, raw_base: str, *, exact_url: bool = False) -> tuple[str, bool]:
         if not raw_base:
@@ -1248,6 +1253,16 @@ class BaseCloudVideoAdapter:
         meta["route_descriptor"] = desc_dict
         return meta
 
+    def _keys_for_active_base(self) -> str:
+        if (
+            self.backup_base
+            and self.api_base == self.backup_base
+            and self.api_base != self._primary_base
+            and self.backup_api_key
+        ):
+            return self.backup_api_key
+        return self.api_key
+
     def import_task_meta(self, task_id: str, meta: dict[str, Any]) -> None:
         if not isinstance(meta, dict):
             return
@@ -1257,25 +1272,44 @@ class BaseCloudVideoAdapter:
             for k, v in nested.items():
                 merged.setdefault(k, v)
         self._task_meta_store[task_id] = merged
+        raw_base = str(merged.get("api_base") or "").strip()
+        if raw_base:
+            norm_base, norm_exact = self._normalize_base_url(
+                raw_base,
+                exact_url=bool(merged["exact_url"]) if "exact_url" in merged else self.exact_url,
+            )
+            self.api_base = norm_base
+            if "exact_url" in merged:
+                self.exact_url = bool(merged["exact_url"]) or norm_exact
+        elif "exact_url" in merged:
+            self.exact_url = bool(merged["exact_url"])
+        raw_auth = str(merged.get("auth_mode") or "").strip().lower()
+        if raw_auth:
+            self.auth_mode = raw_auth
+        raw_dialect = str(merged.get("dialect") or "").strip().lower()
+        if raw_dialect:
+            self.dialect = raw_dialect
         if "key_index" in merged and not isinstance(merged.get("key_index"), bool):
             try:
                 kidx = int(merged["key_index"])
-                keys = cloud_http.split_key_pool(self.api_key, self.key_pool_mode)
+                keys = cloud_http.split_key_pool(self._keys_for_active_base(), self.key_pool_mode)
                 if 0 <= kidx < len(keys):
                     self._preferred_key_index = kidx
                     self._active_key_index = kidx
+                    self._active_key_override = keys[kidx]
             except (TypeError, ValueError):
                 pass
 
     def _active_api_key(self) -> str:
         if self._active_key_override:
             return self._active_key_override
-        keys = cloud_http.split_key_pool(self.api_key, self.key_pool_mode)
+        key_src = self._keys_for_active_base()
+        keys = cloud_http.split_key_pool(key_src, self.key_pool_mode)
         if keys:
             if self._preferred_key_index is not None and 0 <= self._preferred_key_index < len(keys):
                 return keys[self._preferred_key_index]
             return keys[0]
-        return self.api_key
+        return key_src
 
     def _auth_headers(self) -> dict[str, str]:
         hdrs, _ = self._auth_headers_and_params(default_mode="bearer")
@@ -1293,8 +1327,15 @@ class BaseCloudVideoAdapter:
     def _allow_loopback(self) -> bool:
         return bool(self.api_base) and _is_loopback_host(self.api_base)
 
+    @staticmethod
+    def _has_illegal_control_chars(value: str) -> bool:
+        return any(
+            ch in ("\r", "\n", "\t", "\x00") or unicodedata.category(ch)[0] == "C"
+            for ch in (value or "")
+        )
+
     def _validate_single_base(self, base_url: str, *, label: str = "视频接口地址") -> None:
-        if "\x00" in base_url or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in base_url):
+        if self._has_illegal_control_chars(base_url):
             raise RuntimeError(f"{label}包含非法控制字符。")
         try:
             parsed = urllib.parse.urlparse(base_url)
@@ -1328,9 +1369,9 @@ class BaseCloudVideoAdapter:
             raise RuntimeError(reason or f"{label}未通过安全校验。")
 
     def _validate_base_and_key(self) -> None:
-        if re.search(r"[\x00-\x1f\x7f]", self._raw_api_base or ""):
+        if self._has_illegal_control_chars(self._raw_api_base or ""):
             raise RuntimeError("视频接口地址包含非法控制字符，已拦截。")
-        if re.search(r"[\x00-\x1f\x7f]", self._raw_backup_base or ""):
+        if self._has_illegal_control_chars(self._raw_backup_base or ""):
             raise RuntimeError("备用视频接口地址包含非法控制字符，已拦截。")
         if not self.api_base or (not self.api_key and not cloud_http.is_video_key_optional(self.auth_mode)):
             raise RuntimeError("尚未填写视频接口地址或访问密钥，请先在「设置 → 视频接口」中配置。")
@@ -1782,13 +1823,12 @@ class BaseCloudVideoAdapter:
                 "duration_sec": int(req.duration_sec),
                 "resolution": str(req.resolution),
             },
-            extra_secrets=(self._active_api_key(),),
+            extra_secrets=(self._active_api_key(), self.api_key, self.backup_api_key),
         )
         # Multi-base & key-pool failover ONLY during unbilled submit stage; lock winning (base, exact, key, index) once task_id returns
         base_entries: list[tuple[str, bool]] = [(self.api_base, self.exact_url)]
         if self.backup_base and self.backup_base != self.api_base:
             base_entries.append((self.backup_base, self.backup_exact_url))
-        keys = cloud_http.split_key_pool(self.api_key, self.key_pool_mode) or [self.api_key]
         orig_base = self.api_base
         orig_exact = self.exact_url
         orig_key_override = self._active_key_override
@@ -1798,12 +1838,26 @@ class BaseCloudVideoAdapter:
         locked = False
         locked_base = orig_base
         locked_exact = orig_exact
-        locked_key = orig_key_override or (keys[0] if keys else self.api_key)
+        first_keys = cloud_http.split_key_pool(self.api_key, self.key_pool_mode) or [self.api_key]
+        locked_key = orig_key_override or (first_keys[0] if first_keys else self.api_key)
         locked_key_idx = orig_key_index
         import inspect as _ins
 
         try:
             for b_idx, (cur_base, cur_exact) in enumerate(base_entries):
+                if b_idx == 0:
+                    raw_key_for_base = self.api_key
+                elif self.backup_api_key:
+                    raw_key_for_base = self.backup_api_key
+                elif same_credential_domain(orig_base, cur_base) or (self.auth_mode == "none" and not self.api_key):
+                    raw_key_for_base = self.api_key
+                else:
+                    raise CloudAPIError(
+                        "备用视频接口地址与主地址不属于同一域名且未配置备用密钥（video_backup_api_key），为防止主密钥泄露已拒绝切换，请填写备用密钥或使用同域备用站。",
+                        category="config",
+                        retryable=False,
+                    ) from last_sub_exc
+                keys = cloud_http.split_key_pool(raw_key_for_base, self.key_pool_mode) or [raw_key_for_base]
                 self.api_base = cur_base
                 self.exact_url = cur_exact
                 for k_idx, cur_key in enumerate(keys):
@@ -1836,20 +1890,30 @@ class BaseCloudVideoAdapter:
                         last_sub_exc = exc
                         if exc.billed_or_submitted or exc.category == "deprecated":
                             raise
+                        status_code = int(exc.status_code or 0)
+                        # 5xx / WAF-504 / 408 / timeout may already have been accepted & billed upstream;
+                        # mark unknown and strictly forbid resending POST to avoid double charging.
+                        if status_code >= 500 or status_code == 408 or exc.category == "timeout":
+                            exc.billed_or_submitted = True
+                            exc.retryable = False
+                            raise
                         can_rotate_key = (
                             exc.category in ("auth", "billing", "rate_limit")
                             or (
-                                exc.status_code in (401, 402, 403, 429)
+                                status_code in (401, 402, 403, 429)
                                 and exc.category not in ("region", "permission", "safety", "payload", "timeout")
                             )
                         )
                         if k_idx + 1 < len(keys) and can_rotate_key:
                             continue
                         can_switch_base = (
-                            exc.category in ("auth", "billing", "rate_limit")
-                            or (exc.category == "network" and exc.retryable)
+                            (
+                                exc.category in ("auth", "billing", "rate_limit")
+                                and status_code in (0, 200, 401, 402, 403, 404, 429)
+                            )
+                            or (exc.category == "network" and exc.retryable and status_code == 0)
                             or (
-                                exc.status_code in (401, 402, 403, 404, 429, 500, 502, 503, 504, 520, 521, 522, 523, 524)
+                                status_code in (401, 402, 403, 404, 429)
                                 and exc.category not in ("safety", "payload", "timeout")
                             )
                         )
@@ -1915,7 +1979,7 @@ class BaseCloudVideoAdapter:
                 "task_id": task_id,
                 "key_index": locked_key_idx,
             },
-            extra_secrets=(self._active_api_key(),),
+            extra_secrets=(self._active_api_key(), self.api_key, self.backup_api_key),
         )
         return self.resume_from_task_id(
             task_id,
@@ -4045,13 +4109,20 @@ class OpenAIVideoAdapter(BaseCloudVideoAdapter):
             return hdrs
         parsed_vu = urllib.parse.urlparse(resolved_url)
         host = (parsed_vu.hostname or "").strip().rstrip(".").lower()
-        # Only attach x-goog-api-key to official Gemini API host, NEVER arbitrary *.googleapis.com/GCS buckets (VID-10)
+        parsed_base = urllib.parse.urlparse(self.api_base)
+        base_host = (parsed_base.hostname or "").strip().rstrip(".").lower()
+        # Only attach x-goog-api-key when BOTH api_base and download URL are official Gemini API host
+        # and auth_mode != "none", preventing third-party relay keys from leaking to Google (VID-10).
         if (
             self._effective_dialect(eff_model) == "gemini_veo"
+            and self.auth_mode != "none"
+            and parsed_base.scheme.lower() == "https"
+            and base_host == "generativelanguage.googleapis.com"
             and parsed_vu.scheme.lower() == "https"
             and host == "generativelanguage.googleapis.com"
         ):
-            return {"x-goog-api-key": self._active_api_key()}
+            active_key = self._active_api_key()
+            return {"x-goog-api-key": active_key} if active_key else {}
         return {}
 
     def test_connection(self) -> dict[str, Any]:
@@ -4144,10 +4215,68 @@ def create_video_backend(
     return adapter_cls(settings, catalog=catalog, tmp_dir=tmp_dir, data_dir=data_dir)
 
 
-def test_video_connection(settings: dict[str, Any], *, catalog: dict[str, Any] | None = None) -> dict[str, Any]:
+def _mask_key_for_receipt(raw: str) -> str:
+    s = str(raw or "").strip()
+    if not s:
+        return ""
+    if len(s) <= 8:
+        return f"{s[:2]}****" if len(s) >= 2 else "****"
+    return f"{s[:4]}…{s[-4:]}"
+
+
+def test_video_connection(
+    settings: dict[str, Any],
+    *,
+    catalog: dict[str, Any] | None = None,
+    check_all_keys: bool = False,
+) -> dict[str, Any]:
     try:
-        adapter = create_video_backend(settings, catalog=catalog)
-        return adapter.test_connection()
+        cfg = dict(settings or {})
+        raw_pool = str(cfg.get("video_api_key") or "")
+        pool_mode = str(cfg.get("video_key_pool_mode") or "client_rotate").strip().lower()
+        keys = cloud_http.split_key_pool(raw_pool, pool_mode) if raw_pool else []
+        if check_all_keys and len(keys) >= 2:
+            max_probe = 20
+            to_probe = keys[:max_probe]
+            key_results: list[dict[str, Any]] = []
+            ok_count = 0
+            for idx, single_key in enumerate(to_probe):
+                one_cfg = dict(cfg)
+                one_cfg["video_api_key"] = single_key
+                one_res = create_video_backend(one_cfg, catalog=catalog).test_connection()
+                one_ok = bool(one_res.get("ok"))
+                if one_ok:
+                    ok_count += 1
+                key_results.append(
+                    {
+                        "index": idx,
+                        "key_masked": _mask_key_for_receipt(single_key),
+                        "ok": one_ok,
+                        "message": str(one_res.get("message") or ""),
+                    }
+                )
+            cap_note = f"（密钥共 {len(keys)} 把，已检测前 {max_probe} 把）" if len(keys) > max_probe else ""
+            summary_msg = f"逐把测活完成：{ok_count}/{len(to_probe)} 把可用{cap_note}"
+            first_ok = next((r for r in key_results if r["ok"]), None)
+            return {
+                "ok": ok_count > 0,
+                "provider": str(cfg.get("video_provider") or ""),
+                "model": str(cfg.get("video_model") or ""),
+                "message": summary_msg if first_ok else f"{summary_msg}；首个错误：{key_results[0]['message']}",
+                "key_results": key_results,
+            }
+        adapter = create_video_backend(cfg, catalog=catalog)
+        res = adapter.test_connection()
+        if keys and "key_results" not in res:
+            res["key_results"] = [
+                {
+                    "index": 0,
+                    "key_masked": _mask_key_for_receipt(keys[0]),
+                    "ok": bool(res.get("ok")),
+                    "message": str(res.get("message") or ""),
+                }
+            ]
+        return res
     except Exception as exc:
         provider_id = str((settings or {}).get("video_provider") or "")
         api_key = str((settings or {}).get("video_api_key") or "")

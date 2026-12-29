@@ -64,6 +64,8 @@ _PROTECTED_CUSTOM_BODY_KEYS = frozenset({
     "prompt",
     "image",
     "images",
+    "image_url",
+    "callback_url",
     "messages",
     "contents",
     "input",
@@ -255,6 +257,16 @@ def _same_cloud_credential_scope(old_base: str, new_base: str) -> bool:
         if _is_dashscope_intl_family_host(oh) and _is_dashscope_intl_family_host(nh):
             return True
     return False
+
+
+def _safe_finite_float(raw: Any, default: float = 0.0) -> float:
+    if isinstance(raw, bool) or raw is None:
+        return default
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return default
+    return val if math.isfinite(val) else default
 
 
 def _is_masked_secret_placeholder(val: str) -> bool:
@@ -610,6 +622,7 @@ class StudioStorage:
         self._sessions = self._load_or_init_sessions()
         self._cloud_video_jobs = self._load_cloud_video_jobs()
         self._trash = self._load_or_init_trash()
+        self._reconcile_trash_with_sessions()
         self.prune_expired_trash()
         self._prune_stale_tmp_files()
         self._prune_stale_upload_files()
@@ -831,6 +844,91 @@ class StudioStorage:
                 continue
         return removed
 
+    def _atomic_write_pair_locked(
+        self,
+        first_path: Path,
+        first_payload: Any,
+        second_path: Path,
+        second_payload: Any,
+    ) -> None:
+        """Write two JSON files with upfront read-only check & byte-level rollback on second-write failure."""
+        for p in (first_path, second_path):
+            if p in self._readonly_files:
+                raise OSError(
+                    f"文件 {p.name} 启动读取失败，已开启只读保护拒绝覆盖，请先检查文件权限或磁盘状态。"
+                )
+        first_existed = first_path.is_file()
+        first_backup: bytes | None = first_path.read_bytes() if first_existed else None
+        self._atomic_write_json(first_path, first_payload)
+        try:
+            self._atomic_write_json(second_path, second_payload)
+        except Exception:
+            try:
+                if first_existed and first_backup is not None:
+                    tmp_path: Path | None = None
+                    try:
+                        with tempfile.NamedTemporaryFile(
+                            mode="wb",
+                            dir=str(first_path.parent),
+                            prefix=f".{first_path.name}.rollback.",
+                            suffix=".tmp",
+                            delete=False,
+                        ) as fh:
+                            tmp_path = Path(fh.name)
+                            fh.write(first_backup)
+                            fh.flush()
+                            os.fsync(fh.fileno())
+                        os.replace(tmp_path, first_path)
+                        tmp_path = None
+                    finally:
+                        if tmp_path is not None:
+                            tmp_path.unlink(missing_ok=True)
+                else:
+                    first_path.unlink(missing_ok=True)
+            except OSError as rb_exc:
+                _log.warning("Failed to roll back %s after pair write error: %s", first_path.name, rb_exc)
+            raise
+
+    def _reconcile_trash_with_sessions(self) -> None:
+        """Drop duplicate trash entries whose exact work items already exist in sessions (after crash recovery)."""
+        if self._readonly_files or self._corrupt_files:
+            return
+        with self._lock:
+            if not self._trash:
+                return
+            live_items_by_id: dict[str, list[dict[str, Any]]] = {}
+            for sess in self._sessions:
+                if not isinstance(sess, dict):
+                    continue
+                for run in sess.get("runs") or []:
+                    if not isinstance(run, dict):
+                        continue
+                    for it in run.get("items") or []:
+                        if isinstance(it, dict) and it.get("id"):
+                            live_items_by_id.setdefault(str(it["id"]), []).append(it)
+            kept: list[dict[str, Any]] = []
+            dropped = 0
+            for entry in self._trash:
+                if str(entry.get("kind") or "work") != "work":
+                    kept.append(entry)
+                    continue
+                items = [it for it in (entry.get("items") or []) if isinstance(it, dict)]
+                if items and all(
+                    str(it.get("id") or "") in live_items_by_id
+                    and any(live_it == it for live_it in live_items_by_id[str(it.get("id") or "")])
+                    for it in items
+                ):
+                    dropped += 1
+                    continue
+                kept.append(entry)
+            if dropped:
+                _log.warning("Reconciled %d duplicate trash entry/entries already present in sessions.json", dropped)
+                try:
+                    self._atomic_write_json(self._trash_file, kept)
+                    self._trash = kept
+                except OSError as exc:
+                    _log.warning("Failed to persist reconciled trash.json: %s", exc)
+
     def _atomic_write_json(self, path: Path, payload: Any) -> None:
         if path in self._readonly_files:
             raise OSError(
@@ -920,6 +1018,7 @@ class StudioStorage:
             "video_backup_base",
             "video_model",
             "video_api_key",
+            "video_backup_api_key",
             "ffmpeg_path",
         ):
             if isinstance(raw.get(sk), str):
@@ -970,6 +1069,7 @@ class StudioStorage:
             )
         except ValueError:
             out["video_backup_base"] = ""
+            out["video_backup_api_key"] = ""
         if not out.get("video_model"):
             out["video_model"] = base.get("video_model", DEFAULT_VIDEO_MODEL)
         for hk in ("cloud_custom_headers", "video_custom_headers"):
@@ -1050,6 +1150,7 @@ class StudioStorage:
             "video_exact_url": False,
             "video_backup_exact_url": False,
             "video_api_key": "",
+            "video_backup_api_key": "",
             "video_custom_headers": {},
             "video_custom_body": {},
             "ffmpeg_path": "",
@@ -1063,6 +1164,9 @@ class StudioStorage:
             loaded = self._sanitize_settings_dict(saved, defaults)
             for ukey in ("cloud_api_base", "cloud_backup_base", "video_api_base", "video_backup_base"):
                 _register_url_query_secrets(str(loaded.get(ukey) or ""))
+            for skey in ("cloud_api_key", "video_api_key", "video_backup_api_key"):
+                if loaded.get(skey):
+                    register_secret(str(loaded[skey]))
             return loaded
         return defaults
 
@@ -1448,6 +1552,8 @@ class StudioStorage:
                 eff["local_sdcpp_path"] = os.environ.get("NAIWA_SDCPP_PATH", "").strip()
             if not eff.get("local_sdcpp_models_dir"):
                 eff["local_sdcpp_models_dir"] = os.environ.get("NAIWA_SDCPP_MODELS_DIR", "").strip()
+            if not eff.get("local_sdcpp_backend"):
+                eff["local_sdcpp_backend"] = os.environ.get("NAIWA_SDCPP_BACKEND", "").strip()
             env_video_base = os.environ.get("NAIWA_VIDEO_API_BASE", "").strip()
             env_video_provider = os.environ.get("NAIWA_VIDEO_PROVIDER", "").strip() or DEFAULT_VIDEO_PROVIDER
             expected_env_video_base = env_video_base or str(
@@ -1477,6 +1583,9 @@ class StudioStorage:
             pub["video_api_key_masked"] = mask_secret(raw_vkey)
             pub["video_api_key_set"] = bool(raw_vkey.strip())
             pub["video_api_key_from_env"] = bool(raw_vkey.strip() and not str(self._settings.get("video_api_key") or "").strip())
+            raw_vbkey = str(pub.pop("video_backup_api_key", "") or "")
+            pub["video_backup_api_key_masked"] = mask_secret(raw_vbkey)
+            pub["video_backup_api_key_set"] = bool(raw_vbkey.strip())
             # Also expose raw persisted paths separately from env fallback
             pub["saved_local_qil_path"] = str(self._settings.get("local_qil_path") or "")
             pub["saved_local_sdcpp_path"] = str(self._settings.get("local_sdcpp_path") or "")
@@ -1509,15 +1618,18 @@ class StudioStorage:
             "video_exact_url", "video_backup_exact_url",
             "video_custom_headers", "video_custom_body",
             "video_api_key", "clear_video_api_key",
+            "video_backup_api_key", "clear_video_backup_api_key",
             "ffmpeg_path", "onboarding_done", "update_check_enabled",
         }
         with self._lock:
             # Validate EVERYTHING on an isolated copy before committing to memory or disk
             cand = dict(self._settings)
             new_key = patch.get("cloud_api_key")
-            has_fresh_key = isinstance(new_key, str) and bool(new_key.strip()) and not new_key.strip().startswith("****")
+            has_fresh_key = isinstance(new_key, str) and bool(new_key.strip()) and not _is_masked_secret_placeholder(new_key)
             new_vkey = patch.get("video_api_key")
-            has_fresh_vkey = isinstance(new_vkey, str) and bool(new_vkey.strip()) and not new_vkey.strip().startswith("****")
+            has_fresh_vkey = isinstance(new_vkey, str) and bool(new_vkey.strip()) and not _is_masked_secret_placeholder(new_vkey)
+            new_vbkey = patch.get("video_backup_api_key")
+            has_fresh_vbkey = isinstance(new_vbkey, str) and bool(new_vbkey.strip()) and not _is_masked_secret_placeholder(new_vbkey)
 
             if "allow_private_cloud_relay" in patch:
                 if not isinstance(patch["allow_private_cloud_relay"], bool):
@@ -1532,6 +1644,8 @@ class StudioStorage:
             video_scope_changed = False
             prev_cloud_backup = str(self._settings.get("cloud_backup_base") or "")
             prev_video_backup = str(self._settings.get("video_backup_base") or "")
+            prev_cloud_headers = copy.deepcopy(self._settings.get("cloud_custom_headers") or {})
+            prev_video_headers = copy.deepcopy(self._settings.get("video_custom_headers") or {})
 
             if "cloud_api_base" in patch:
                 if not isinstance(patch["cloud_api_base"], str):
@@ -1626,6 +1740,8 @@ class StudioStorage:
                     if "video_backup_base" not in patch:
                         cand["video_backup_base"] = ""
                         cand["video_backup_exact_url"] = False
+                        if not has_fresh_vbkey:
+                            cand["video_backup_api_key"] = ""
                     if "video_custom_headers" not in patch:
                         cand["video_custom_headers"] = {}
                 cand["video_api_base"] = validated_vbase
@@ -1653,6 +1769,8 @@ class StudioStorage:
                 ):
                     cand["video_backup_base"] = ""
                     cand["video_backup_exact_url"] = False
+                    if not has_fresh_vbkey:
+                        cand["video_backup_api_key"] = ""
                 else:
                     if has_sharp_vb_bk:
                         forced_video_backup_exact = True
@@ -1662,6 +1780,12 @@ class StudioStorage:
                         and patch.get("video_backup_exact_url") is not True
                     ):
                         cand["video_backup_exact_url"] = False
+                    if (
+                        validated_vb_bk != prev_video_backup
+                        and not _same_cloud_credential_scope(prev_video_backup, validated_vb_bk)
+                        and not has_fresh_vbkey
+                    ):
+                        cand["video_backup_api_key"] = ""
                     cand["video_backup_base"] = validated_vb_bk
 
             # Turning OFF allow_private_cloud_relay must immediately validate all saved URLs
@@ -1685,6 +1809,11 @@ class StudioStorage:
                 if has_fresh_vkey:
                     raise ValueError("不能同时清空并设置新的视频 API Key")
                 cand["video_api_key"] = ""
+
+            if patch.get("clear_video_backup_api_key") is True:
+                if has_fresh_vbkey:
+                    raise ValueError("不能同时清空并设置新的备用视频 API Key")
+                cand["video_backup_api_key"] = ""
 
             if "ffmpeg_path" in patch:
                 if not isinstance(patch["ffmpeg_path"], str):
@@ -1753,6 +1882,7 @@ class StudioStorage:
                     "local_endpoint",
                     "clear_cloud_api_key",
                     "clear_video_api_key",
+                    "clear_video_backup_api_key",
                     "allow_private_cloud_relay",
                 ):
                     continue
@@ -1761,7 +1891,7 @@ class StudioStorage:
                         raise ValueError("API Key 必须是字符串")
                     from app.cloud_import import sanitize_api_key
 
-                    if v.strip().startswith("****"):
+                    if _is_masked_secret_placeholder(v):
                         continue
                     # Empty string preserves existing key unless clear_cloud_api_key=True was explicitly sent
                     if not v.strip():
@@ -1775,7 +1905,7 @@ class StudioStorage:
                         raise ValueError("视频 API Key 必须是字符串")
                     from app.cloud_import import sanitize_api_key
 
-                    if v.strip().startswith("****"):
+                    if _is_masked_secret_placeholder(v):
                         continue
                     if not v.strip():
                         continue
@@ -1783,6 +1913,19 @@ class StudioStorage:
                     if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in cleaned_vk):
                         raise ValueError("视频 API Key 包含非法或非英文字符，请检查是否误粘了中文提示")
                     cand["video_api_key"] = cleaned_vk
+                elif k == "video_backup_api_key":
+                    if not isinstance(v, str):
+                        raise ValueError("备用视频 API Key 必须是字符串")
+                    from app.cloud_import import sanitize_api_key
+
+                    if _is_masked_secret_placeholder(v):
+                        continue
+                    if not v.strip():
+                        continue
+                    cleaned_vbk = sanitize_api_key(v)["key"]
+                    if any(ord(ch) < 0x20 or ord(ch) > 0x7E for ch in cleaned_vbk):
+                        raise ValueError("备用视频 API Key 包含非法或非英文字符，请检查是否误粘了中文提示")
+                    cand["video_backup_api_key"] = cleaned_vbk
                 elif k == "cloud_protocol":
                     if not isinstance(v, str) or v.strip() not in VALID_CLOUD_PROTOCOLS:
                         raise ValueError("无效的云端生图接口协议")
@@ -1853,7 +1996,13 @@ class StudioStorage:
                         raise ValueError("模型名称不能为空且不超过 120 字")
                     cand[k] = v.strip()
                 elif k in ("cloud_custom_headers", "video_custom_headers"):
-                    cand[k] = _sanitize_custom_headers_setting(v, strict=True)
+                    cleaned_hdrs = _sanitize_custom_headers_setting(v, strict=True)
+                    if k == "cloud_custom_headers" and cloud_scope_changed and prev_cloud_headers and cleaned_hdrs == prev_cloud_headers:
+                        cand[k] = {}
+                    elif k == "video_custom_headers" and video_scope_changed and prev_video_headers and cleaned_hdrs == prev_video_headers:
+                        cand[k] = {}
+                    else:
+                        cand[k] = cleaned_hdrs
                 elif k in ("cloud_custom_body", "video_custom_body"):
                     cand[k] = _sanitize_custom_body_setting(v, strict=True)
                 elif k in BOOL_SETTING_KEYS:
@@ -1881,6 +2030,8 @@ class StudioStorage:
                 register_secret(str(cand["cloud_api_key"]))
             if cand.get("video_api_key"):
                 register_secret(str(cand["video_api_key"]))
+            if cand.get("video_backup_api_key"):
+                register_secret(str(cand["video_backup_api_key"]))
             for ukey in ("cloud_api_base", "cloud_backup_base", "video_api_base", "video_backup_base"):
                 _register_url_query_secrets(str(cand.get(ukey) or ""))
             return self.get_public_settings()
@@ -1936,6 +2087,10 @@ class StudioStorage:
         if bad:
             _log.warning("Quarantining %d malformed record(s) from cloud_video_jobs.json", len(bad))
             self._quarantine_video_job_records(bad)
+            try:
+                self._atomic_write_json(self._cloud_video_jobs_file, valid)
+            except OSError as exc:
+                _log.warning("Failed to rewrite cleaned cloud_video_jobs.json: %s", exc)
         return valid
 
     def list_cloud_video_jobs(self) -> list[dict[str, Any]]:
@@ -3041,7 +3196,7 @@ class StudioStorage:
         with self._lock:
             entries = sorted(
                 self._trash,
-                key=lambda x: float(x.get("deletedAt") or 0.0),
+                key=lambda x: _safe_finite_float(x.get("deletedAt"), 0.0),
                 reverse=True,
             )
             return copy.deepcopy(entries)
@@ -3129,14 +3284,35 @@ class StudioStorage:
                     sess["runs"].append(run)
                     sess["activeRunIndex"] = len(sess["runs"]) - 1
                     rid = str(run["id"])
-                existing_item_ids = {str(it.get("id")) for it in run["items"]}
+                existing_by_id = {str(it.get("id")): it for it in run["items"]}
                 for it in items:
-                    if str(it.get("id")) not in existing_item_ids:
+                    orig_id = str(it.get("id") or "")
+                    if orig_id and orig_id in existing_by_id:
+                        if existing_by_id[orig_id] == it:
+                            continue
+                        prefix = "wv" if (it.get("mediaType") == "video" or it.get("video")) else "w"
+                        new_id = f"{prefix}_{uuid.uuid4().hex[:10]}"
+                        while new_id in existing_by_id:
+                            new_id = f"{prefix}_{uuid.uuid4().hex[:10]}"
+                        it["id"] = new_id
+                        existing_by_id[new_id] = it
+                        run["items"].append(it)
+                        restored_count += 1
+                    else:
+                        if not orig_id:
+                            prefix = "wv" if (it.get("mediaType") == "video" or it.get("video")) else "w"
+                            orig_id = f"{prefix}_{uuid.uuid4().hex[:10]}"
+                            it["id"] = orig_id
+                        existing_by_id[orig_id] = it
                         run["items"].append(it)
                         restored_count += 1
 
-            self._atomic_write_json(self._sessions_file, cand_sessions)
-            self._atomic_write_json(self._trash_file, cand_trash)
+            self._atomic_write_pair_locked(
+                self._sessions_file,
+                cand_sessions,
+                self._trash_file,
+                cand_trash,
+            )
             self._sessions = cand_sessions
             self._trash = cand_trash
             return {
@@ -3177,12 +3353,12 @@ class StudioStorage:
             expired_urls: list[str] = []
             purged = 0
             for entry in self._trash:
+                del_ts = _safe_finite_float(entry.get("deletedAt"), 0.0)
                 exp_raw = entry.get("expiresAt")
-                try:
-                    exp_ts = float(exp_raw) if exp_raw is not None else (float(entry.get("deletedAt") or 0.0) + TRASH_RETENTION_SEC)
-                except (TypeError, ValueError):
-                    exp_ts = 0.0
-                if math.isfinite(exp_ts) and exp_ts <= cur_now and purged < _MAX_TRASH_PURGE_BATCH:
+                exp_ts = _safe_finite_float(exp_raw, float("nan")) if exp_raw is not None else (del_ts + TRASH_RETENTION_SEC)
+                if not math.isfinite(exp_ts):
+                    exp_ts = del_ts + TRASH_RETENTION_SEC
+                if exp_ts <= cur_now and purged < _MAX_TRASH_PURGE_BATCH:
                     purged += 1
                     expired_urls.extend(entry.get("mediaUrls") or [])
                     expired_urls.extend(self._collect_item_media_urls(entry.get("items") or []))
@@ -3271,8 +3447,12 @@ class StudioStorage:
                     self._safe_unlink_data_urls_locked(stale_urls)
                 else:
                     cand_trash = [*self._trash, *new_trash_entries]
-                    self._atomic_write_json(self._trash_file, cand_trash)
-                    self._atomic_write_json(self._sessions_file, cand_sessions)
+                    self._atomic_write_pair_locked(
+                        self._trash_file,
+                        cand_trash,
+                        self._sessions_file,
+                        cand_sessions,
+                    )
                     self._trash = cand_trash
                     self._sessions = cand_sessions
         return removed, removed_run_ids
@@ -3333,8 +3513,12 @@ class StudioStorage:
                     "mediaUrls": list(dict.fromkeys(stale_urls)),
                 }
                 cand_trash = [*self._trash, trash_entry]
-                self._atomic_write_json(self._trash_file, cand_trash)
-                self._atomic_write_json(self._sessions_file, cand_sessions)
+                self._atomic_write_pair_locked(
+                    self._trash_file,
+                    cand_trash,
+                    self._sessions_file,
+                    cand_sessions,
+                )
                 self._trash = cand_trash
                 self._sessions = cand_sessions
             return "deleted"

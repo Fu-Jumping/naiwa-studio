@@ -1457,6 +1457,281 @@ class TestSetupConfiguration(unittest.TestCase):
             psrv.server_close()
             pth.join(timeout=2.0)
 
+    def test_bfl_probe_word_boundary_no_false_positives(self) -> None:
+        for bad_body in (
+            {"error": "invalid parameter"},
+            {"detail": "provide a valid endpoint"},
+            {"message": "bad provider"},
+            {"detail": "width must be integer"},
+        ):
+            ok, cat, _msg = setup_manager._evaluate_bfl_fal_probe_response("bfl_flux", 422, bad_body)
+            self.assertFalse(ok, f"Should reject {bad_body}")
+            self.assertEqual(cat, "payload")
+        for good_body in (
+            {"detail": "missing id"},
+            {"detail": "invalid task_id format"},
+            {"error": "request_id required"},
+        ):
+            ok, _cat, _msg = setup_manager._evaluate_bfl_fal_probe_response("bfl_flux", 422, good_body)
+            self.assertTrue(ok, f"Should accept {good_body}")
+
+    def test_zip_rejects_windows_trailing_space_dot_and_reserved_names(self) -> None:
+        import zipfile
+
+        for bad_pair in (
+            {"sd-cli.exe": b"a", "sd-cli.exe ": b"b"},
+            {"sd-cli.exe": b"a", "foo.dll": b"b", "foo.dll.": b"c"},
+            {"sd-cli.exe": b"a", "CON": b"b"},
+            {"sd-cli.exe": b"a", "COM1.txt": b"b"},
+            {"sd-cli.exe": b"a", "nul.dll": b"b"},
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                zp = Path(tmp) / "bad.zip"
+                with zipfile.ZipFile(zp, "w") as zf:
+                    for name, data in bad_pair.items():
+                        zf.writestr(name, data)
+                with self.assertRaises(ValueError, msg=f"sdcpp should reject {bad_pair.keys()}"):
+                    setup_manager._extract_sdcpp_zip_safe(zp, Path(tmp) / "out")
+
+        for bad_ff in (
+            {"ffmpeg.exe": b"a", "ffmpeg.exe ": b"b"},
+            {"ffmpeg.exe": b"a", "foo.dll": b"b", "foo.dll.": b"c"},
+            {"ffmpeg.exe": b"a", "PRN.dll": b"b"},
+        ):
+            with tempfile.TemporaryDirectory() as tmp:
+                zp = Path(tmp) / "bad_ff.zip"
+                with zipfile.ZipFile(zp, "w") as zf:
+                    for name, data in bad_ff.items():
+                        zf.writestr(name, data)
+                with self.assertRaises(ValueError, msg=f"ffmpeg should reject {bad_ff.keys()}"):
+                    setup_manager._extract_ffmpeg_zip_safe(zp, Path(tmp) / "out")
+
+    def test_probe_query_key_replace_empty_model_cap20_and_models_html_fallback(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        import threading
+        import urllib.parse
+
+        seen_paths: list[str] = []
+
+        class _H(BaseHTTPRequestHandler):
+            def log_message(self, format, *args):
+                return
+
+            def do_GET(self):
+                seen_paths.append(self.path)
+                sp = urllib.parse.urlsplit(self.path)
+                if sp.path == "/v1/models":
+                    self.send_response(404)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"error":"not found"}')
+                    return
+                if sp.path == "/models":
+                    if self.headers.get("X-Case") == "html":
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/html")
+                        self.end_headers()
+                        self.wfile.write(b"<!doctype html><html><body>Login</body></html>")
+                        return
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.end_headers()
+                    self.wfile.write(b'{"data":[{"id":"gpt-image-1"}]}')
+                    return
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"data":[{"id":"gpt-image-1"}]}')
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _H)
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            # 1. Replace existing ?key= rather than duplicating
+            setup_manager.test_cloud_connection(
+                f"{base}/v1/ok?key=oldKey1234",
+                "newKey5678",
+                auth_mode="query_key",
+                exact_url=True,
+            )
+            last_q = urllib.parse.parse_qs(urllib.parse.urlsplit(seen_paths[-1]).query)
+            self.assertEqual(last_q.get("key"), ["newKey5678"])
+
+            # 2. /v1/models 404 -> /models 200 HTML reports HTML error instead of 404
+            html_fb = setup_manager.list_cloud_models(
+                f"{base}/v1",
+                "sk-html-test",
+                custom_headers={"X-Case": "html"},
+            )
+            self.assertFalse(html_fb["ok"])
+            self.assertEqual(html_fb["status_code"], 200)
+            self.assertIn("HTML", html_fb["message"])
+
+            # 3. list_cloud_models clean_model="" must not show empty quotes “”
+            lm = setup_manager.list_cloud_models(f"{base}/v1", "sk-lm-test")
+            self.assertTrue(lm["ok"])
+            self.assertNotIn("“”", lm["message"])
+
+            # 4. check_all_keys=True with 25 keys notes cap of 20
+            keys_25 = ",".join(f"sk-cap-{i:02d}-abcd" for i in range(25))
+            cap_res = setup_manager.test_cloud_connection(
+                f"{base}/v1",
+                keys_25,
+                check_all_keys=True,
+            )
+            self.assertEqual(cap_res["key_count"], 25)
+            self.assertIn("25", cap_res["message"])
+            self.assertIn("20", cap_res["message"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2.0)
+
+    def test_storage_trash_atomic_rollback_corrupt_ts_and_dup_id(self) -> None:
+        from app.presets_loader import load_presets
+        from app.storage import StudioStorage
+
+        presets = load_presets(Path(__file__).resolve().parent.parent)
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            st = StudioStorage(Path(__file__).resolve().parent.parent, presets, data_dir=data_dir)
+            sess = st.list_sessions()[0]
+            sid = sess["id"]
+            rid = sess["runs"][1]["id"]
+            wid = sess["runs"][1]["items"][0]["id"]
+            orig_item = dict(sess["runs"][1]["items"][0])
+
+            # 1. delete_works rollback when second write (sessions.json) fails
+            real_write = st._atomic_write_json
+
+            def _fail_sessions(path, payload):
+                if path == st._sessions_file:
+                    raise OSError("disk full")
+                return real_write(path, payload)
+
+            with mock.patch.object(st, "_atomic_write_json", side_effect=_fail_sessions):
+                with self.assertRaises(OSError):
+                    st.delete_works([wid])
+            self.assertEqual(st.list_trash_items(), [])
+            self.assertEqual(json.loads(st._trash_file.read_text(encoding="utf-8")) if st._trash_file.is_file() else [], [])
+
+            # 2. Normal soft delete, then restore rollback when trash.json fails
+            removed, _ = st.delete_works([wid])
+            self.assertEqual(removed, 1)
+            tr_id = st.list_trash_items()[0]["id"]
+
+            def _fail_trash(path, payload):
+                if path == st._trash_file:
+                    raise OSError("readonly trash")
+                return real_write(path, payload)
+
+            with mock.patch.object(st, "_atomic_write_json", side_effect=_fail_trash):
+                with self.assertRaises(OSError):
+                    st.restore_trash_item(tr_id)
+            disk_sessions = json.loads(st._sessions_file.read_text(encoding="utf-8"))
+            disk_ids = [it["id"] for s in disk_sessions for r in s["runs"] for it in r["items"]]
+            self.assertNotIn(wid, disk_ids)
+
+            # 3. Same-ID different-content restore preserves BOTH versions with a new ID
+            new_ver = dict(orig_item, label="新版覆盖测试")
+            st.append_item_to_run(sid, rid, new_ver)
+            restored = st.restore_trash_item(tr_id)
+            self.assertEqual(restored["restoredCount"], 1)
+            cur_items = [it for s in st.list_sessions() if s["id"] == sid for r in s["runs"] if r["id"] == rid for it in r["items"]]
+            labels = {it["label"] for it in cur_items}
+            self.assertIn("新版覆盖测试", labels)
+            self.assertIn(orig_item["label"], labels)
+            self.assertEqual(len({it["id"] for it in cur_items}), len(cur_items))
+
+            # 4. Corrupt deletedAt / NaN expiresAt never crash and expire cleanly
+            corrupt_trash = [
+                {"id": "tr_bad_ts", "kind": "work", "deletedAt": "notanumber", "expiresAt": float("nan"), "items": []}
+            ]
+            # Write raw NaN via text to simulate corrupted file
+            st._trash = corrupt_trash
+            listed = st.list_trash_items()
+            self.assertEqual(len(listed), 1)
+            with mock.patch.object(st, "_atomic_write_json", wraps=real_write):
+                purged = st.prune_expired_trash()
+            self.assertEqual(purged, 1)
+
+            # 5. Startup dedup reconciliation removes exact duplicate trash item already in sessions.json
+            dup_trash = [
+                {
+                    "id": "tr_dup_exact",
+                    "kind": "work",
+                    "deletedAt": time.time(),
+                    "expiresAt": time.time() + 3600,
+                    "sessionId": sid,
+                    "runId": rid,
+                    "items": [new_ver],
+                    "mediaUrls": [],
+                }
+            ]
+            st._trash_file.write_text(json.dumps(dup_trash, ensure_ascii=False), encoding="utf-8")
+            st2 = StudioStorage(Path(__file__).resolve().parent.parent, presets, data_dir=data_dir)
+            self.assertEqual(st2.list_trash_items(), [])
+
+    def test_storage_video_backup_key_quarantine_headers_and_body_guard(self) -> None:
+        from app.logging_setup import redact_text
+        from app.presets_loader import load_presets
+        from app.storage import StudioStorage
+
+        presets = load_presets(Path(__file__).resolve().parent.parent)
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp)
+            st = StudioStorage(Path(__file__).resolve().parent.parent, presets, data_dir=data_dir)
+
+            # 1. video_backup_api_key save/mask/redact/clear/domain-switch clear
+            pub = st.update_settings({
+                "cloud_api_base": "https://a.example.com/v1",
+                "cloud_custom_headers": {"X-Tenant": "tenant-a"},
+                "video_api_base": "https://va.example.com/api/v1",
+                "video_custom_headers": {"X-Tenant": "vtenant-a"},
+                "video_backup_base": "https://vb.example.com/api/v1",
+                "video_backup_api_key": "sk-vbackup-secret-123456",
+            })
+            self.assertTrue(pub["video_backup_api_key_set"])
+            self.assertEqual(pub["video_backup_api_key_masked"], "****3456")
+            self.assertNotIn("video_backup_api_key", pub)
+            self.assertNotIn("sk-vbackup-secret-123456", redact_text("leak sk-vbackup-secret-123456"))
+
+            # Switching primary domain while echoing unchanged headers clears stale tenant headers + backup key
+            sw = st.update_settings({
+                "cloud_api_base": "https://other-c.example.com/v1",
+                "cloud_custom_headers": {"X-Tenant": "tenant-a"},
+                "video_api_base": "https://other-v.example.com/api/v1",
+                "video_custom_headers": {"X-Tenant": "vtenant-a"},
+            })
+            self.assertEqual(sw["cloud_custom_headers"], {})
+            self.assertEqual(sw["video_custom_headers"], {})
+            self.assertFalse(sw["video_backup_api_key_set"])
+            self.assertEqual(sw["video_backup_base"], "")
+
+            # Re-set and explicitly clear video_backup_api_key
+            st.update_settings({"video_backup_base": "https://vb2.example.com/api/v1", "video_backup_api_key": "sk-vbackup-222222"})
+            clr = st.update_settings({"clear_video_backup_api_key": True})
+            self.assertFalse(clr["video_backup_api_key_set"])
+
+            # 2. _PROTECTED_CUSTOM_BODY_KEYS rejects image_url & callback_url
+            for bad_key in ("image_url", "callback_url"):
+                with self.assertRaises(ValueError):
+                    st.update_settings({"cloud_custom_body": {bad_key: "https://evil.example.com"}})
+
+            # 3. Malformed cloud_video_jobs.json quarantined ONCE (not re-appended on restart)
+            jobs_file = data_dir / "cloud_video_jobs.json"
+            q_file = data_dir / "cloud_video_jobs_quarantine.json"
+            jobs_file.write_text('[{"bad":"no-job-id"}]', encoding="utf-8")
+            StudioStorage(Path(__file__).resolve().parent.parent, presets, data_dir=data_dir)
+            StudioStorage(Path(__file__).resolve().parent.parent, presets, data_dir=data_dir)
+            q_data = json.loads(q_file.read_text(encoding="utf-8"))
+            self.assertEqual(len(q_data), 1)
+
+            # 4. NAIWA_SDCPP_BACKEND reflected in get_internal_settings()
+            with mock.patch.dict(os.environ, {"NAIWA_SDCPP_BACKEND": "Vulkan0"}, clear=False):
+                self.assertEqual(st.get_internal_settings()["local_sdcpp_backend"], "Vulkan0")
+
 
 if __name__ == "__main__":
     unittest.main()

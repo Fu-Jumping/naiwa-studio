@@ -499,6 +499,14 @@ def is_gemini_image_model(model: str) -> bool:
     return ("nano-banana" in low) or ("gemini" in low and "image" in low)
 
 
+def is_ark_or_seedream_generations(api_base: str, model: str) -> bool:
+    """Single source of truth for whether `openai_generations` uses Ark/Seedream `image` ref semantics."""
+    model_low = (model or "").strip().lower()
+    if is_aihubmix_host(api_base):
+        return "seedream" in model_low
+    return is_volc_ark_host(api_base) or ("seedream" in model_low)
+
+
 def resolve_image_wire_profile(protocol: str, api_base: str = "", model: str = "") -> ImageWireProfile:
     """Resolve the most specific immutable wire profile for `(protocol, api_base, model)`."""
     proto = (protocol or "openai_edits").strip().lower()
@@ -508,7 +516,7 @@ def resolve_image_wire_profile(protocol: str, api_base: str = "", model: str = "
             return IMAGE_WIRE_PROFILES["siliconflow"]
         if is_aihubmix_host(api_base) and "seedream" in model_low:
             return IMAGE_WIRE_PROFILES["aihubmix_doubao"]
-        if is_volc_ark_host(api_base) or ("seedream" in model_low and not is_aihubmix_host(api_base)):
+        if is_ark_or_seedream_generations(api_base, model):
             return IMAGE_WIRE_PROFILES["volc_ark"]
         if is_zhipu_host(api_base):
             return IMAGE_WIRE_PROFILES["zhipu"]
@@ -601,9 +609,7 @@ def resolve_image_request_supports_refs(
     if proto in ("openai_edits", "openai_chat", "gemini_native"):
         return True
     if proto == "openai_generations":
-        return is_siliconflow_host(api_base) or is_volc_ark_host(api_base) or (
-            is_aihubmix_host(api_base) and "seedream" in model_low
-        )
+        return is_siliconflow_host(api_base) or is_ark_or_seedream_generations(api_base, model)
     if proto == "dashscope_image":
         route = resolve_dashscope_route(model, has_refs=True)
         return route.max_refs > 0
@@ -992,9 +998,10 @@ def _encode_ref_bytes(
                 rgba = im.convert("RGBA")
                 white_bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
                 flattened = Image.alpha_composite(white_bg, rgba).convert("RGB")
-                # Guard white text/outlines on transparent canvas from collapsing to pure blank white
-                alpha_stat = ImageStat.Stat(rgba.getchannel("A"))
-                if alpha_stat.mean[0] > 0.5 and _is_near_blank_white(flattened):
+                # Guard white text/outlines on transparent canvas (including very thin low-coverage text)
+                # from collapsing to pure blank white when flattened.
+                _a_lo, a_hi = rgba.getchannel("A").getextrema()
+                if int(a_hi) > 0 and _is_near_blank_white(flattened):
                     keep_png_alpha = True
                     im = rgba
                     matte_gray = True
@@ -1007,11 +1014,13 @@ def _encode_ref_bytes(
         final_w, final_h = im.size
 
         buf = io.BytesIO()
+        out_preserved_alpha = keep_png_alpha
         if keep_png_alpha:
             if matte_gray and not allow_alpha:
                 # Subtle neutral matte so callers strictly requiring opaque PNG still see white subjects
                 gray_bg = Image.new("RGBA", im.size, (240, 240, 240, 255))
                 Image.alpha_composite(gray_bg, im.convert("RGBA")).convert("RGB").save(buf, "PNG", optimize=True)
+                out_preserved_alpha = False
             else:
                 im.convert("RGBA").save(buf, "PNG", optimize=True)
             out_bytes = buf.getvalue()
@@ -1052,7 +1061,7 @@ def _encode_ref_bytes(
             width=final_w,
             height=final_h,
             kept_original=False,
-            preserved_alpha=keep_png_alpha,
+            preserved_alpha=out_preserved_alpha,
             padded_min_edge=padded,
             stripped_mpo=is_mpo,
         )
@@ -1421,37 +1430,78 @@ def convert_comfyui_ui_to_api(
                         sec_dict = (info.get("input") or {}).get(sec) or {}
                         if isinstance(sec_dict, dict):
                             ordered_keys.extend(str(x) for x in sec_dict.keys())
+            control_modes = ("randomize", "fixed", "increment", "decrement")
+            widget_meta_names = {
+                str(inp.get("name")).strip()
+                for inp in (nd.get("inputs") or [])
+                if isinstance(inp, dict) and inp.get("widget") and str(inp.get("name") or "").strip()
+            }
+
+            def _skip_seed_control_if_present(idx: int) -> int:
+                if idx < len(wvals) and wvals[idx] in control_modes:
+                    return idx + 1
+                return idx
+
+            def _consume_linked_widget_slot(key_name: str, idx: int) -> int:
+                # ComfyUI UI workflows often retain the widget value and trailing control_after_generate
+                # token in `widgets_values` even after `seed` / `noise_seed` is converted to a linked input.
+                if idx >= len(wvals):
+                    return idx
+                if key_name in ("seed", "noise_seed"):
+                    if wvals[idx] in control_modes:
+                        return idx + 1
+                    if idx + 1 < len(wvals) and wvals[idx + 1] in control_modes:
+                        return idx + 2
+                    if key_name in widget_meta_names:
+                        return idx + 1
+                    return idx
+                if key_name in widget_meta_names:
+                    return idx + 1
+                return idx
+
             if ordered_keys:
                 w_idx = 0
                 for key_name in ordered_keys:
                     if w_idx >= len(wvals):
                         break
                     if key_name in linked_names:
+                        w_idx = _consume_linked_widget_slot(key_name, w_idx)
                         continue
                     val = wvals[w_idx]
                     w_idx += 1
                     # Skip ComfyUI UI control_after_generate widget placeholder following seed
-                    if val in ("randomize", "fixed", "increment", "decrement") and key_name in ("control_after_generate",):
+                    if val in control_modes and key_name in ("control_after_generate",):
                         continue
                     inputs_out[key_name] = val
-                    if key_name in ("seed", "noise_seed") and w_idx < len(wvals) and wvals[w_idx] in (
-                        "randomize",
-                        "fixed",
-                        "increment",
-                        "decrement",
-                    ):
+                    if key_name in ("seed", "noise_seed") and w_idx < len(wvals) and wvals[w_idx] in control_modes:
                         if wvals[w_idx] == "randomize":
                             inputs_out[key_name] = int(seed if seed is not None else random.randint(1, 2**31 - 1))
                         w_idx += 1
             else:
-                # Fallback: map widget values to unlinked inputs carrying `widget` metadata
-                widget_inputs = [
-                    str(inp.get("name"))
+                # Fallback without `object_info`: walk widget inputs in order, skipping linked slots
+                # and trailing `randomize`/`fixed`/`increment`/`decrement` placeholders after seed widgets.
+                all_widget_keys = [
+                    str(inp.get("name")).strip()
                     for inp in (nd.get("inputs") or [])
-                    if isinstance(inp, dict) and inp.get("widget") and str(inp.get("name")) not in linked_names
+                    if isinstance(inp, dict) and inp.get("widget") and str(inp.get("name") or "").strip()
                 ]
-                for key_name, val in zip(widget_inputs, wvals):
+                w_idx = 0
+                for key_name in all_widget_keys:
+                    if w_idx >= len(wvals):
+                        break
+                    if key_name in linked_names:
+                        w_idx = _consume_linked_widget_slot(key_name, w_idx)
+                        continue
+                    val = wvals[w_idx]
+                    w_idx += 1
+                    if val in control_modes and key_name in ("control_after_generate",):
+                        continue
                     inputs_out[key_name] = val
+                    if key_name in ("seed", "noise_seed"):
+                        if w_idx < len(wvals) and wvals[w_idx] in control_modes:
+                            if wvals[w_idx] == "randomize":
+                                inputs_out[key_name] = int(seed if seed is not None else random.randint(1, 2**31 - 1))
+                            w_idx = _skip_seed_control_if_present(w_idx)
         api_prompt[nid] = {"class_type": ntype, "inputs": inputs_out}
     return api_prompt
 

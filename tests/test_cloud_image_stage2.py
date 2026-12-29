@@ -1000,6 +1000,323 @@ class TestCloudImageStage2(unittest.TestCase):
             b_imm.generate_image(task, self.tmp_dir / "imm.png")
         self.assertEqual(b_imm.exact_url, orig_exact)
 
+    def test_audit_fixes_p0_p1_p2_p3(self) -> None:
+        from app.backends import _same_credential_domain, same_credential_domain
+
+        # P0-2: same_credential_domain blocks scheme downgrade, port mismatch, hosting & multi-label public suffixes
+        self.assertIs(_same_credential_domain, same_credential_domain)
+        self.assertFalse(same_credential_domain("https://api.example.com/v1", "http://api.example.com/v1"))
+        self.assertFalse(same_credential_domain("http://api.example.com/v1", "https://api.example.com/v1"))
+        self.assertFalse(same_credential_domain("https://api.example.com:8443/v1", "https://api.example.com/v1"))
+        for bad_a, bad_b in (
+            ("https://a.workers.dev/v1", "https://b.workers.dev/v1"),
+            ("https://a.pages.dev/v1", "https://b.pages.dev/v1"),
+            ("https://a.vercel.app/v1", "https://b.vercel.app/v1"),
+            ("https://a.netlify.app/v1", "https://b.netlify.app/v1"),
+            ("https://a.github.io/v1", "https://b.github.io/v1"),
+            ("https://a.aliyuncs.com/v1", "https://b.aliyuncs.com/v1"),
+            ("https://a.amazonaws.com/v1", "https://b.amazonaws.com/v1"),
+            ("https://a.azurewebsites.net/v1", "https://b.azurewebsites.net/v1"),
+            ("https://a.cloudfront.net/v1", "https://b.cloudfront.net/v1"),
+            ("https://a.co.uk/v1", "https://b.co.uk/v1"),
+            ("https://a.org.uk/v1", "https://b.org.uk/v1"),
+            ("https://a.co.kr/v1", "https://b.co.kr/v1"),
+            ("https://a.com.cn/v1", "https://b.com.cn/v1"),
+            ("https://a.net.cn/v1", "https://b.net.cn/v1"),
+            ("https://a.org.cn/v1", "https://b.org.cn/v1"),
+            ("https://a.gov.cn/v1", "https://b.gov.cn/v1"),
+            ("https://a.edu.cn/v1", "https://b.edu.cn/v1"),
+            ("https://a.co.jp/v1", "https://b.co.jp/v1"),
+            ("https://a.com.au/v1", "https://b.com.au/v1"),
+        ):
+            self.assertFalse(same_credential_domain(bad_a, bad_b), f"Must isolate {bad_a} vs {bad_b}")
+        self.assertTrue(same_credential_domain("https://relay.example.com/a/v1", "https://relay.example.com/b/v1"))
+        self.assertTrue(same_credential_domain("https://a.example.com/v1", "https://b.example.com/v1"))
+        self.assertTrue(same_credential_domain("https://a.foo.co.uk/v1", "https://b.foo.co.uk/v1"))
+        self.assertTrue(same_credential_domain("https://api.example.com:443/v1", "https://api.example.com/v1"))
+
+        # P1-4: custom relay + seedream ref support unified across wire profile, supports_refs & _run_openai_generations
+        relay_base = "https://my-relay.example.com/v1"
+        sd_model = "doubao-seedream-3-0-t2i"
+        self.assertEqual(cip.resolve_image_wire_profile("openai_generations", relay_base, sd_model).protocol_id, "openai_generations")
+        self.assertTrue(cip.resolve_image_wire_profile("openai_generations", relay_base, sd_model).supports_refs_default)
+        self.assertTrue(cip.resolve_image_request_supports_refs("openai_generations", relay_base, sd_model, has_refs=True))
+        r1 = _make_png(self.tmp_dir / "audit_r1.png", size=(1200, 1200), noise=True)
+        task = self._task([r1])
+        task.canvas_size = (768, 1344)
+        ok_b64 = base64.b64encode(_make_png(self.tmp_dir / "audit_ok.png", size=(64, 64)).read_bytes()).decode("ascii")
+        ok_json = json.dumps({"data": [{"b64_json": ok_b64}]}).encode("utf-8")
+
+        b_sd = CloudRefBackend({
+            "cloud_api_base": f"{self.mock.base}/v1",
+            "cloud_api_key": "sk-sd",
+            "cloud_model": sd_model,
+            "cloud_protocol": "openai_generations",
+        })
+        sd_captured: dict[str, Any] = {}
+
+        def _cap_sd(method: str, url: str, **kw: Any) -> Any:
+            sd_captured.update(kw.get("json") or {})
+            return type("R", (), {"status_code": 200, "headers": {"Content-Type": "application/json"}, "content": ok_json, "text": ok_json.decode()})()
+
+        with patch.object(b_sd, "_safe_send", side_effect=_cap_sd):
+            res_sd = b_sd.generate_image(task, self.tmp_dir / "sd_out.png")
+        self.assertIn("image", sd_captured)
+        self.assertFalse(any("不支持附带参考图" in w for w in (res_sd.warnings or [])))
+
+        # P1-5: DashScope wan2.6-image custom_body bool parsing, ratio-preserving 1K/2K/4K & zero top-level leak
+        b_wan = CloudRefBackend({
+            "cloud_api_base": f"{self.mock.base}/api/v1",
+            "cloud_api_key": "sk-wan",
+            "cloud_model": "wan2.6-image",
+            "cloud_protocol": "dashscope_image",
+            "cloud_custom_body": {
+                "enable_interleave": "false",
+                "image_resolution": "4K",
+                "source_lang": "en",
+                "target_lang": "zh",
+            },
+        })
+        wan_body: dict[str, Any] = {}
+        wan_warns: list[str] = []
+
+        def _cap_wan(method: str, url: str, **kw: Any) -> Any:
+            wan_body.update(kw.get("json") or {})
+            return type("R", (), {"status_code": 200, "headers": {"Content-Type": "application/json"}, "content": ok_json, "text": ok_json.decode()})()
+
+        with patch.object(b_wan, "_safe_send", side_effect=_cap_wan):
+            b_wan._run_dashscope_image(
+                f"{self.mock.base}/api/v1", "sk-wan", task, "draw", "768*1344", [r1],
+                allow_loopback=True, cancel_event=None, progress_cb=None, warnings_out=wan_warns,
+            )
+        self.assertIs(wan_body["parameters"]["enable_interleave"], False)
+        pw_s, ph_s = wan_body["parameters"]["size"].split("*")
+        self.assertLess(int(pw_s), int(ph_s), f"Expected portrait size for 768x1344, got {wan_body['parameters']['size']}")
+        for leaked_k in ("enable_interleave", "image_resolution", "imageResolution", "source_lang", "target_lang"):
+            self.assertNotIn(leaked_k, wan_body)
+        # Invalid bool string ignored with warning
+        b_wan_bad = CloudRefBackend({
+            "cloud_api_base": f"{self.mock.base}/api/v1",
+            "cloud_api_key": "sk-wan",
+            "cloud_model": "wan2.6-image",
+            "cloud_protocol": "dashscope_image",
+            "cloud_custom_body": {"enable_interleave": "maybe", "image_resolution": "1K"},
+        })
+        bad_warns: list[str] = []
+        wan_body.clear()
+        with patch.object(b_wan_bad, "_safe_send", side_effect=_cap_wan):
+            b_wan_bad._run_dashscope_image(
+                f"{self.mock.base}/api/v1", "sk-wan", task, "draw", "768*1344", [r1],
+                allow_loopback=True, cancel_event=None, progress_cb=None, warnings_out=bad_warns,
+            )
+        self.assertNotIn("enable_interleave", wan_body["parameters"])
+        self.assertTrue(any("enable_interleave" in w for w in bad_warns))
+        self.assertEqual(wan_body["parameters"]["size"], "592*1024")
+
+        # P1-6: ComfyUI UI->API conversion handles missing object_info AND linked seed + randomize placeholder
+        ksampler_ui = {
+            "nodes": [
+                {
+                    "id": 3,
+                    "type": "KSampler",
+                    "mode": 0,
+                    "inputs": [
+                        {"name": "model", "link": 1},
+                        {"name": "positive", "link": 2},
+                        {"name": "negative", "link": 3},
+                        {"name": "latent_image", "link": 4},
+                        {"name": "seed", "widget": {"name": "seed"}, "link": None},
+                        {"name": "steps", "widget": {"name": "steps"}, "link": None},
+                        {"name": "cfg", "widget": {"name": "cfg"}, "link": None},
+                        {"name": "sampler_name", "widget": {"name": "sampler_name"}, "link": None},
+                        {"name": "scheduler", "widget": {"name": "scheduler"}, "link": None},
+                        {"name": "denoise", "widget": {"name": "denoise"}, "link": None},
+                    ],
+                    "widgets_values": [12345, "randomize", 20, 7.0, "euler", "normal", 1.0],
+                },
+                {"id": 9, "type": "Dummy", "mode": 0, "inputs": [], "widgets_values": []},
+            ],
+            "links": [[1, 9, 0, 3, 0, "MODEL"], [2, 9, 0, 3, 1, "CONDITIONING"], [3, 9, 0, 3, 2, "CONDITIONING"], [4, 9, 0, 3, 3, "LATENT"]],
+        }
+        api_no_oi = cip.convert_comfyui_ui_to_api(ksampler_ui, object_info=None, seed=99)
+        self.assertEqual(api_no_oi["3"]["inputs"]["seed"], 99)
+        self.assertEqual(api_no_oi["3"]["inputs"]["steps"], 20)
+        self.assertEqual(api_no_oi["3"]["inputs"]["cfg"], 7.0)
+        self.assertEqual(api_no_oi["3"]["inputs"]["sampler_name"], "euler")
+
+        ksampler_linked_seed = json.loads(json.dumps(ksampler_ui))
+        ksampler_linked_seed["nodes"][0]["inputs"][4]["link"] = 5
+        ksampler_linked_seed["links"].append([5, 9, 0, 3, 4, "INT"])
+        oi_ks = {
+            "KSampler": {
+                "input_order": {
+                    "required": ["model", "positive", "negative", "latent_image", "seed", "steps", "cfg", "sampler_name", "scheduler", "denoise"]
+                }
+            }
+        }
+        api_linked = cip.convert_comfyui_ui_to_api(ksampler_linked_seed, object_info=oi_ks, seed=99)
+        self.assertEqual(api_linked["3"]["inputs"]["seed"], ["9", 0])
+        self.assertEqual(api_linked["3"]["inputs"]["steps"], 20)
+        self.assertEqual(api_linked["3"]["inputs"]["cfg"], 7.0)
+        self.assertEqual(api_linked["3"]["inputs"]["sampler_name"], "euler")
+
+        # P2: _run_comfyui fetches /object_info/KSampler for UI workflows, aborts on /upload/image 500,
+        # forwards ?key= on exact_url=True POST /prompt, and cancel_remote_task() sends a single active key
+        b_cfy = CloudRefBackend({
+            "cloud_api_base": f"{self.mock.base}/prompt",
+            "cloud_exact_url": True,
+            "cloud_auth_mode": "query_key",
+            "cloud_api_key": "ck1,ck2",
+            "cloud_model": "my-ckpt.safetensors",
+            "cloud_protocol": "comfyui",
+            "comfyui_workflow": {
+                "nodes": [
+                    {"id": 1, "type": "LoadImage", "mode": 0, "inputs": [], "widgets_values": ["OLD_PLACEHOLDER.png"]},
+                    *ksampler_ui["nodes"],
+                ],
+                "links": ksampler_ui["links"],
+            },
+        })
+        oi_fetched: list[str] = []
+
+        def _fake_oi_get(method: str, url: str, **kw: Any) -> Any:
+            oi_fetched.append(urllib.parse.urlsplit(url).path)
+            raw = json.dumps(oi_ks).encode("utf-8") if url.endswith("KSampler") or "/KSampler?" in url else b"{}"
+            return type("Res", (), {"response": type("R", (), {"status_code": 200, "headers": {"Content-Type": "application/json"}, "content": raw, "text": raw.decode(), "_naiwa_decoded": True})()})()
+
+        def _fail_upload_500(method: str, url: str, **kw: Any) -> Any:
+            if "/upload/image" in url:
+                return type("R", (), {"status_code": 500, "headers": {"Content-Type": "text/plain"}, "content": b"disk full", "text": "disk full"})()
+            raise AssertionError("Must NOT POST /prompt after /upload/image returned HTTP 500!")
+
+        with patch("app.backends.cloud_http.request_with_policy", side_effect=_fake_oi_get), \
+             patch.object(b_cfy, "_safe_send", side_effect=_fail_upload_500):
+            with self.assertRaises(CloudAPIError) as up_ctx:
+                b_cfy._run_comfyui(
+                    f"{self.mock.base}/prompt", "ck1", task, "draw", 7,
+                    allow_loopback=True, cancel_event=None, progress_cb=None, img_paths=[r1], exact_url=True,
+                )
+        self.assertEqual(up_ctx.exception.status_code, 500)
+        self.assertIn("/object_info/KSampler", oi_fetched)
+
+        b_cfy_noimg = CloudRefBackend({
+            "cloud_api_base": f"{self.mock.base}/prompt",
+            "cloud_exact_url": True,
+            "cloud_auth_mode": "query_key",
+            "cloud_api_key": "ck1,ck2",
+            "cloud_model": "my-ckpt.safetensors",
+            "cloud_protocol": "comfyui",
+        })
+        seen_prompt_params: list[Any] = []
+
+        def _cap_prompt(method: str, url: str, **kw: Any) -> Any:
+            seen_prompt_params.append((url, kw.get("params"), kw.get("headers")))
+            raw = b"{}"
+            return type("R", (), {"status_code": 200, "headers": {"Content-Type": "application/json"}, "content": raw, "text": "{}"})()
+
+        with patch.object(b_cfy_noimg, "_safe_send", side_effect=_cap_prompt):
+            b_cfy_noimg._run_comfyui(
+                f"{self.mock.base}/prompt", "ck1", task, "draw", 7,
+                allow_loopback=True, cancel_event=None, progress_cb=None, img_paths=[], exact_url=True,
+            )
+        self.assertEqual(seen_prompt_params[0][1], {"key": "ck1"})
+
+        cancel_hdrs: list[tuple[str, dict[str, str]]] = []
+        b_cancel_pool = CloudRefBackend({
+            "cloud_api_base": self.mock.base,
+            "cloud_protocol": "comfyui",
+            "cloud_auth_mode": "bearer",
+            "cloud_api_key": "ck1,ck2",
+        })
+        b_cancel_pool._active_remote_task = {
+            "protocol": "comfyui",
+            "task_id": "pid-pool",
+            "base": self.mock.base,
+            "allow_loopback": True,
+            "cancelled": False,
+        }
+        with patch.object(b_cancel_pool, "_safe_send", side_effect=lambda m, u, **kw: (cancel_hdrs.append((u, kw.get("headers") or {})), type("R", (), {"status_code": 200})())[1]), \
+             patch("app.backends.cloud_http.request_with_policy", return_value=type("Res", (), {"response": type("R", (), {"status_code": 200, "headers": {"Content-Type": "application/json"}, "content": b"{}", "text": "{}"})()})()):
+            b_cancel_pool.cancel_remote_task()
+        self.assertEqual(cancel_hdrs[0][1].get("Authorization"), "Bearer ck1")
+
+        # P2: _run_openai_edits HTTP 400 "Image too large" does NOT downgrade image[] -> image
+        r2 = _make_png(self.tmp_dir / "audit_r2.png", size=(128, 128))
+        edit_calls: list[list[tuple[str, Any]]] = []
+
+        def _fake_400_big(method: str, url: str, **kw: Any) -> Any:
+            edit_calls.append(kw.get("files") or [])
+            raw = b'{"error":{"message":"Image too large to process"}}'
+            return type("R", (), {"status_code": 400, "headers": {"Content-Type": "application/json"}, "content": raw, "text": raw.decode()})()
+
+        b_ed = CloudRefBackend({"cloud_api_base": f"{self.mock.base}/v1", "cloud_api_key": "sk-ed", "cloud_model": "gpt-image-1"})
+        with patch.object(b_ed, "_safe_send", side_effect=_fake_400_big):
+            with self.assertRaises(CloudAPIError):
+                b_ed._run_openai_edits(f"{self.mock.base}/v1", "sk-ed", task, "edit", "1024x1024", "turbo", [r1, r2], allow_loopback=True, cancel_event=None)
+        self.assertEqual(len(edit_calls), 1)
+
+        # P2: cancel during ReadTimeout / RequestException writes status="cancelled" in audit log
+        for exc_cls in (requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError):
+            aud_dir = self.tmp_dir / f"aud_cancel_{exc_cls.__name__}"
+            ev = threading.Event()
+            b_can = CloudRefBackend({"cloud_api_base": f"{self.mock.base}/v1", "cloud_api_key": "sk-c", "cloud_model": "gpt-image-1"}, data_dir=aud_dir)
+
+            def _raise_cancelled(method: str, url: str, _ev=ev, _cls=exc_cls, **kw: Any) -> Any:
+                _ev.set()
+                raise _cls("cancelled mid-flight")
+
+            with patch.object(b_can, "_safe_send", side_effect=_raise_cancelled):
+                with self.assertRaises(InterruptedError):
+                    b_can.generate_image(task, self.tmp_dir / "can.png", cancel_event=ev)
+            rows = [json.loads(ln) for ln in (aud_dir / "logs" / "cloud_audit.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+            self.assertEqual(rows[-1]["status"], "cancelled")
+
+        # P2: low-coverage thin white text on transparent 2000x2000 PNG gets neutral matte & preserved_alpha=False
+        thin_im = Image.new("RGBA", (2000, 2000), (0, 0, 0, 0))
+        for x in range(100, 140):
+            for y in range(100, 140):
+                thin_im.putpixel((x, y), (255, 255, 255, 255))
+        t_buf = io.BytesIO()
+        thin_im.save(t_buf, "PNG")
+        thin_res = cip.RefImagePrepCache().prepare(t_buf.getvalue(), max_edge=1024, allow_alpha=False)
+        self.assertFalse(thin_res.preserved_alpha)
+        self.assertEqual(thin_res.mime, "image/png")
+        with Image.open(io.BytesIO(thin_res.data)) as out_im:
+            ext = out_im.convert("RGB").getextrema()
+            self.assertTrue(any(lo < 250 for lo, _ in ext))
+            self.assertTrue(any(hi >= 254 for _, hi in ext))
+
+        # P3: primary 413 recompress followed by failover to backup base re-prepares full-res refs
+        big_src = _make_png(self.tmp_dir / "audit_big.png", size=(1600, 1600), noise=True)
+        task_big = self._task([big_src])
+        seen_sizes: list[tuple[int, int]] = []
+
+        def _fail_413_then_401_then_ok(method: str, url: str, **kw: Any) -> Any:
+            files = kw.get("files") or []
+            if files:
+                fh = files[0][1][1]
+                pos = fh.tell()
+                data_b = fh.read()
+                fh.seek(pos)
+                with Image.open(io.BytesIO(data_b)) as im:
+                    seen_sizes.append(im.size)
+            if len(seen_sizes) == 1:
+                return type("R", (), {"status_code": 413, "headers": {"Content-Type": "application/json"}, "content": b'{"error":{"message":"payload too large"}}', "text": '{"error":{"message":"payload too large"}}'})()
+            if len(seen_sizes) == 2:
+                return type("R", (), {"status_code": 401, "headers": {"Content-Type": "application/json"}, "content": b'{"error":{"message":"bad key"}}', "text": '{"error":{"message":"bad key"}}'})()
+            return type("R", (), {"status_code": 200, "headers": {"Content-Type": "application/json"}, "content": ok_json, "text": ok_json.decode()})()
+
+        b_re = CloudRefBackend({
+            "cloud_api_base": f"{self.mock.base}/v1",
+            "cloud_backup_base": f"{self.mock.base}/bk/v1",
+            "cloud_api_key": "sk-re",
+            "cloud_model": "gpt-image-1",
+        })
+        with patch.object(b_re, "_safe_send", side_effect=_fail_413_then_401_then_ok):
+            b_re.generate_image(task_big, self.tmp_dir / "reprep.png")
+        self.assertEqual(len(seen_sizes), 3)
+        self.assertGreater(max(seen_sizes[2]), max(seen_sizes[1]))
+
 
 if __name__ == "__main__":
     unittest.main()

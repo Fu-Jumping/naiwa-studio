@@ -852,8 +852,33 @@ class TestCloudVideoStage3(unittest.TestCase):
         for bad_op in ("operations/../../admin/secret?leak=1", "https://evil.example/op", "operations/a\\b"):
             with self.assertRaises(CloudAPIError):
                 veo_ad.poll_task(bad_op, "veo-3.0-generate-001")
+        # P0-3 + VID-10: relay api_base MUST NOT leak x-goog-api-key to official Google Gemini host
         self.assertEqual(veo_ad.get_download_headers("https://storage.googleapis.com/bucket/video.mp4"), {})
-        self.assertIn("x-goog-api-key", veo_ad.get_download_headers("https://generativelanguage.googleapis.com/v1beta/files/x"))
+        self.assertEqual(veo_ad.get_download_headers("https://generativelanguage.googleapis.com/v1beta/files/x"), {})
+        veo_official = OpenAIVideoAdapter(
+            {
+                "video_api_base": "https://generativelanguage.googleapis.com/v1beta",
+                "video_api_key": "vk-off",
+                "video_dialect": "gemini_veo",
+            }
+        )
+        self.assertEqual(
+            veo_official.get_download_headers("https://generativelanguage.googleapis.com/v1beta/files/x").get("x-goog-api-key"),
+            "vk-off",
+        )
+        self.assertEqual(veo_official.get_download_headers("https://storage.googleapis.com/bucket/video.mp4"), {})
+        veo_official_noauth = OpenAIVideoAdapter(
+            {
+                "video_api_base": "https://generativelanguage.googleapis.com/v1beta",
+                "video_api_key": "vk-off",
+                "video_auth_mode": "none",
+                "video_dialect": "gemini_veo",
+            }
+        )
+        self.assertNotIn(
+            "x-goog-api-key",
+            veo_official_noauth.get_download_headers("https://generativelanguage.googleapis.com/v1beta/files/x"),
+        )
 
         # VID-11 + VID-09: exact_url preserves reverse-proxy subpath & query; test_connection probes /v1/models and rejects unverified Kling 404
         ad_ex = OpenAIVideoAdapter(

@@ -1389,31 +1389,24 @@ input.cap-hue-range::-moz-range-thumb {
   gap: 6px;
 }
 
-/* CS-EDGE-08: Dock Toast at bottom-right away from top #studio-error-card and prompt bar */
+/* Dock Toast at top-right below titlebar, clear of #studio-error-card, #composer-form and #update-banner */
 .toast-region {
   position: fixed;
-  inset: auto 16px 16px auto;
+  inset: calc(var(--titlebar-h, 46px) + 6px) 16px auto auto;
   z-index: 90;
   display: flex;
-  flex-direction: column-reverse;
+  flex-direction: column;
   align-items: flex-end;
   gap: 8px;
   pointer-events: none;
-  max-inline-size: min(400px, calc(100dvw - 32px));
-}
-
-body:has(#update-banner:not([hidden])) .toast-region {
-  inset-block-end: 64px;
+  max-inline-size: min(380px, calc(100dvw - 32px));
 }
 
 .toast-card {
-  inset: auto 16px 16px auto;
+  inset: calc(var(--titlebar-h, 46px) + 6px) 16px auto auto;
   translate: 0 0;
   pointer-events: auto;
-}
-
-body:has(#update-banner:not([hidden])) .toast-card {
-  inset-block-end: 64px;
+  max-inline-size: min(380px, calc(100dvw - 32px));
 }
 
 .toast-region > .toast-card.is-stacked {
@@ -1422,15 +1415,41 @@ body:has(#update-banner:not([hidden])) .toast-card {
   translate: none;
 }
 
+/* Keep visible #studio-error-card clear below the top-right Toast lane when both appear together */
+.studio-error-card {
+  transition: margin-block-start 160ms ease-out;
+}
+
+body:not(:has(dialog[open])):has(#app-toast:is(:popover-open, .\:popover-open)) .studio-error-card:not([hidden]) {
+  margin-block-start: 56px;
+}
+
+.settings-save-bar {
+  flex-wrap: wrap;
+}
+
+.inline-switch-chip.key-check-all-chip {
+  margin-inline-end: auto;
+  border-color: var(--border-strong);
+  background: var(--surface);
+  min-block-size: 32px;
+  padding: 4px 10px;
+}
+
+.inline-switch-chip.key-check-all-chip:hover {
+  border-color: var(--amber, var(--border-strong));
+  background: var(--composer-pill-hover);
+}
+
 @media (max-width: 720px) {
   .toast-region {
-    inset: auto 12px 64px 12px;
+    inset: calc(var(--titlebar-h, 46px) + 6px) 12px auto 12px;
     align-items: stretch;
     max-inline-size: calc(100dvw - 24px);
   }
 
   .toast-card {
-    inset: auto 12px 64px 12px;
+    inset: calc(var(--titlebar-h, 46px) + 6px) 12px auto 12px;
     max-inline-size: calc(100dvw - 24px);
   }
 }

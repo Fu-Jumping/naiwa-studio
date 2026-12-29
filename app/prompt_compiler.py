@@ -1902,7 +1902,7 @@ def compile_cloud_instruction(
             prefix = "请根据以下纯文字描述全新创作一张完整插画："
         return f"{prefix}{cleaned}"
 
-    if protocol == "dashscope_image" or not dropped_blank_canvas:
+    if not dropped_blank_canvas:
         return text
 
     cleaned = text

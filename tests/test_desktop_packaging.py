@@ -1053,6 +1053,71 @@ class TestDesktopPackaging(unittest.TestCase):
             ):
                 self.assertIn(required_mod, hidden_pairs, f"Missing --hidden-import {required_mod}: {hidden_pairs}")
 
+    def test_concurrent_handle_closing_and_close_single_flight(self) -> None:
+        import threading
+        from app.process_registry import get_global_process_registry
+
+        registry = get_global_process_registry()
+        self.addCleanup(registry.reset_for_testing)
+
+        class _LocalFakeWindow:
+            def __init__(self) -> None:
+                self.destroyed = False
+
+            def destroy(self) -> None:
+                self.destroyed = True
+
+        class _LocalFakeServer:
+            def __init__(self, summary: dict) -> None:
+                self._summary = summary
+                self.shutdown_calls = 0
+
+            def get_active_tasks_summary(self) -> dict:
+                return dict(self._summary)
+
+            def shutdown_workers(self, timeout: float = 3.0) -> None:
+                self.shutdown_calls += 1
+
+        for choice in (False, True):
+            with self.subTest(choice=choice):
+                registry.reset_for_testing()
+                dialog_calls: list[str] = []
+                dialog_entered = threading.Event()
+                release_dialog = threading.Event()
+
+                def _confirm(_summary: dict) -> bool:
+                    dialog_calls.append(threading.current_thread().name)
+                    dialog_entered.set()
+                    release_dialog.wait(timeout=3.0)
+                    return choice
+
+                srv = _LocalFakeServer({"video": 1})
+                with tempfile.TemporaryDirectory() as tmp:
+                    api = desktop.DesktopWindowAPI(
+                        data_dir=Path(tmp),
+                        server=srv,
+                        confirm_quit_cb=_confirm,
+                        persist_grace_sec=0.0,
+                    )
+                    win = _LocalFakeWindow()
+                    api.attach(win)
+                    results: dict[str, bool] = {}
+
+                    t1 = threading.Thread(target=lambda: results.__setitem__("closing", api.handle_closing()), name="closing-event")
+                    t2 = threading.Thread(target=lambda: results.__setitem__("close", api.close()), name="api-close")
+                    t1.start()
+                    self.assertTrue(dialog_entered.wait(timeout=3.0))
+                    t2.start()
+                    release_dialog.set()
+                    t1.join(timeout=3.0)
+                    t2.join(timeout=3.0)
+
+                    self.assertEqual(len(dialog_calls), 1, f"Expected 1 dialog, got {dialog_calls}")
+                    self.assertEqual(results["closing"], choice)
+                    self.assertEqual(results["close"], choice)
+                    self.assertEqual(win.destroyed, choice)
+                    self.assertEqual(srv.shutdown_calls, 1 if choice else 0)
+
 
 if __name__ == "__main__":
     unittest.main()

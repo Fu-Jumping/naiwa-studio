@@ -1128,6 +1128,21 @@ def _clean_upstream_snippet(raw_text: str, *, max_len: int = 120) -> str:
     return collapsed[:max_len]
 
 
+_BFL_ID_WORD_RE = re.compile(r"\b(?:task|request|job)?_?id\b", re.IGNORECASE)
+_WIN_RESERVED_DEVICE_NAMES: frozenset[str] = frozenset(
+    {"con", "prn", "aux", "nul"}
+    | {f"com{i}" for i in range(1, 10)}
+    | {f"lpt{i}" for i in range(1, 10)}
+)
+
+
+def _is_unsafe_win_filename(name: str) -> bool:
+    if not name or name.endswith((" ", ".")):
+        return True
+    stem = name.split(".", 1)[0].rstrip(" .").casefold()
+    return stem in _WIN_RESERVED_DEVICE_NAMES
+
+
 def _evaluate_bfl_fal_probe_response(eff_proto: str, code: int, parsed_body: dict[str, Any]) -> tuple[bool, str, str]:
     """Return `(ok, error_category, message_zh)` eliminating false positives on generic 400/404/422 JSON."""
     label_zh = _PROTOCOL_LABELS_ZH.get(eff_proto, "云端接口")
@@ -1151,7 +1166,7 @@ def _evaluate_bfl_fal_probe_response(eff_proto: str, code: int, parsed_body: dic
                 return True, "", f"{label_zh} 连通成功，密钥鉴权已通过。"
             return False, "payload", f"{label_zh} 地址返回 404（未找到任务查询接口），请检查 Base URL 是否正确"
         if code in (400, 422):
-            if any(ph in combined for ph in ("task", "uuid", "invalid id", "request id", "get_result", "id")):
+            if any(ph in combined for ph in ("task", "uuid", "invalid id", "request id", "get_result")) or _BFL_ID_WORD_RE.search(combined):
                 if "not found" not in combined and "route" not in combined:
                     return True, "", f"{label_zh} 连通成功，密钥鉴权已通过。"
             return False, "payload", f"{label_zh} 返回异常参数错误（HTTP {code}），请确认接口地址是否指向官方兼容端点"
@@ -1359,7 +1374,24 @@ def _single_key_cloud_probe(
     if (key_optional or has_query_key) and not probe_key and raw_auth in ("", "auto"):
         req_auth_mode = "none"
     # Never duplicate ?key= when clean_base already carries a query key
-    if has_query_key and req_auth_mode == "query_key" and not probe_key:
+    if has_query_key and req_auth_mode == "query_key":
+        if probe_key:
+            p_sp = urllib.parse.urlsplit(probe_url)
+            p_pairs = urllib.parse.parse_qsl(p_sp.query, keep_blank_values=True)
+            new_pairs: list[tuple[str, str]] = []
+            replaced = False
+            for pk, pv in p_pairs:
+                if pk.lower() == "key":
+                    if not replaced:
+                        new_pairs.append((pk, probe_key))
+                        replaced = True
+                else:
+                    new_pairs.append((pk, pv))
+            if not replaced:
+                new_pairs.append(("key", probe_key))
+            probe_url = urllib.parse.urlunsplit(
+                (p_sp.scheme, p_sp.netloc, p_sp.path, urllib.parse.urlencode(new_pairs), p_sp.fragment)
+            )
         req_auth_mode = "none"
 
     base_extra: dict[str, str] = {"Accept": "application/json"}
@@ -1605,16 +1637,21 @@ def _single_key_cloud_probe(
         model_count = len(model_ids)
         model_buckets = _classify_model_buckets(model_ids)
         norm_clean_model = clean_model.removeprefix("models/")
-        model_found = norm_clean_model in model_ids or clean_model in model_ids or f"models/{norm_clean_model}" in model_ids
+        model_found = bool(clean_model) and (
+            norm_clean_model in model_ids or clean_model in model_ids or f"models/{norm_clean_model}" in model_ids
+        )
         bucket_note = ""
         if model_count > 0:
             bucket_note = f"（生图 {len(model_buckets['image'])} / 视频 {len(model_buckets['video'])} / 对话 {len(model_buckets['chat'])}）"
         if eff_proto == "comfyui":
             msg = f"ComfyUI 服务连通成功（{latency_ms} ms）"
-        elif model_found:
+        elif clean_model and model_found:
             msg = f"云端连通成功（{latency_ms} ms），密钥有效且已确认支持模型“{clean_model}”{bucket_note}"
         elif model_count > 0:
-            msg = f"云端连通成功（{latency_ms} ms，密钥有效，共返回 {model_count} 个模型{bucket_note}；列表未列出“{clean_model}”，部分中转站仍可直接调用）"
+            if clean_model:
+                msg = f"云端连通成功（{latency_ms} ms，密钥有效，共返回 {model_count} 个模型{bucket_note}；列表未列出“{clean_model}”，部分中转站仍可直接调用）"
+            else:
+                msg = f"云端连通成功（{latency_ms} ms，密钥有效，共返回 {model_count} 个模型{bucket_note}）"
         else:
             msg = f"云端连通成功（{latency_ms} ms），密钥验证通过"
         return {
@@ -1662,7 +1699,28 @@ def _single_key_cloud_probe(
                                 "protocol_label": label_zh,
                                 "message": _scrub(lim_err2),
                             }
-                        body2 = json.loads(txt2) if txt2 else None
+                        try:
+                            body2 = json.loads(txt2) if txt2 else None
+                        except ValueError:
+                            ct2 = str((resp2.headers or {}).get("Content-Type") or "").lower()
+                            if "text/html" in ct2 or _HTML_SNIPPET_RE.search(txt2 or ""):
+                                return {
+                                    "ok": False,
+                                    "status_code": 200,
+                                    "latency_ms": int((time.time() - t0) * 1000),
+                                    "model_found": False,
+                                    "models": [],
+                                    "model_count": 0,
+                                    "model_buckets": {"image": [], "video": [], "chat": []},
+                                    "skipped_count": 0,
+                                    "truncated": False,
+                                    "error_category": "payload",
+                                    "protocol": eff_proto,
+                                    "protocol_label": label_zh,
+                                    "trace_ids": cloud_http.extract_trace_ids(dict(resp2.headers or {}), None),
+                                    "message": "回落访问 /models 返回了网页（HTML）而非 JSON 模型列表，请检查 Base URL 是否正确（通常应以 /v1 结尾）。",
+                                }
+                            body2 = None
                         emb2 = cloud_http.detect_embedded_error(200, dict(resp2.headers or {}), txt2 or "", body2)
                         if body2 is not None and not emb2:
                             m_ids2, sk2 = _extract_model_ids_strict(body2)
@@ -1951,13 +2009,19 @@ def test_cloud_connection(
 
     out = dict(primary_res)
     out.pop("models", None)
-    out["key_count"] = len(key_pool) if key_pool else (1 if (clean_key or has_query_key) else 0)
+    total_keys = len(key_pool) if key_pool else (1 if (clean_key or has_query_key) else 0)
+    out["key_count"] = total_keys
     out["key_results"] = key_results
     if len(keys_to_probe) > 1:
-        out["ok"] = ok_count > 0
-        out["message"] = f"共检测 {len(keys_to_probe)} 把密钥，其中 {ok_count} 把可用。" + (
+        cap_note = (
+            f"（共填写 {total_keys} 把，受安全上限限制仅检测前 {len(keys_to_probe)} 把）"
+            if (check_all_keys and total_keys > len(keys_to_probe))
+            else ""
+        )
+        out["message"] = f"共检测 {len(keys_to_probe)} 把密钥，其中 {ok_count} 把可用。{cap_note}" + (
             f"（{primary_res.get('message', '')}）" if ok_count > 0 else f"（首条错误：{primary_res.get('message', '')}）"
         )
+        out["ok"] = ok_count > 0
     elif len(key_pool) > 1 and not check_all_keys:
         out["message"] = f"{out.get('message', '')}（共填写 {len(key_pool)} 把密钥，本次仅检测第 1 把；可开启逐把检测排查其余密钥）"
     return out
@@ -2051,7 +2115,7 @@ def _sha256_file(path: Path) -> str:
 
 
 def _norm_zip_entry_key(name: str) -> str:
-    return unicodedata.normalize("NFC", name).casefold()
+    return unicodedata.normalize("NFC", name).rstrip(" .").casefold()
 
 
 def _extract_sdcpp_zip_safe(
@@ -2099,7 +2163,7 @@ def _extract_sdcpp_zip_safe(
                     if (info.file_size / float(info.compress_size)) > _MAX_SDCPP_ZIP_RATIO:
                         raise ValueError(f"压缩包压缩比异常（疑似炸弹文件）：{info.filename}")
                 flat_name = Path(member_name).name
-                if not flat_name or "\x00" in flat_name or flat_name in (".", ".."):
+                if not flat_name or "\x00" in flat_name or flat_name in (".", "..") or _is_unsafe_win_filename(flat_name):
                     raise ValueError(f"压缩包包含非法文件名：{info.filename}")
                 norm_key = _norm_zip_entry_key(flat_name)
                 if norm_key in seen_names:
@@ -2210,7 +2274,7 @@ def _extract_ffmpeg_zip_safe(
                         raise ValueError(f"FFmpeg 压缩包压缩比异常：{info.filename}")
 
                 flat_name = Path(member_name).name
-                if not flat_name or "\x00" in flat_name or flat_name in (".", ".."):
+                if not flat_name or "\x00" in flat_name or flat_name in (".", "..") or _is_unsafe_win_filename(flat_name):
                     raise ValueError(f"FFmpeg 压缩包包含非法文件名：{info.filename}")
                 norm_key = _norm_zip_entry_key(flat_name)
                 is_license = norm_key in _ALLOWED_LICENSE_NAMES

@@ -1834,10 +1834,19 @@ class TestPromptCompiler(unittest.TestCase):
             self.assertIn("暖黄圆润卡通奶蛙，浅米白肚皮", noref)
             self.assertIn("纯文字描述", noref)
 
-        # IMG-12 backward compatibility: default supports_refs=True preserves dashscope_image passthrough
+        # P3: dashscope_image + dropped_blank_canvas=True + supports_refs=True also strips `<image1>`
+        # consistently with backends._compile_cloud_prompt_safe.
         sample_task = compile_generation_tasks(cases[0], self.presets)[0]
+        ds_dropped = compile_cloud_instruction(
+            sample_task,
+            protocol="dashscope_image",
+            dropped_blank_canvas=True,
+        )
+        self.assertNotIn("<image", ds_dropped)
+        self.assertNotIn("目标画幅", ds_dropped)
+        # supports_refs=True with dropped_blank_canvas=False keeps instruction untouched
         self.assertEqual(
-            compile_cloud_instruction(sample_task, protocol="dashscope_image", dropped_blank_canvas=True),
+            compile_cloud_instruction(sample_task, protocol="dashscope_image", dropped_blank_canvas=False),
             sample_task.instruction,
         )
         # supports_refs=False still rewrites even when protocol="dashscope_image" and dropped_blank_canvas=False

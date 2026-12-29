@@ -9,7 +9,7 @@
 ### 方式 A：直接使用独立桌面窗口（推荐 Windows 用户）
 
 1. 确认电脑已安装 **Python 3.12+**（在终端运行 `python --version` 查看）。
-2. 在项目根目录安装桌面版依赖（`Pillow`、`requests`、`pywebview` 与 `PyInstaller`）：
+2. 在项目根目录安装桌面版依赖（`Pillow`、`requests`、`PySocks`、`truststore`、`brotli`、`zstandard`、`pywebview` 与 `PyInstaller`）：
    ```bash
    pip install -r requirements-desktop.txt
    ```
@@ -65,7 +65,7 @@ python build_desktop.py
 ### 2. 云端接口（无独显轻薄本 / Mac 首选）
 - **特点**：不吃本地显卡、出图快，内置 **10 种协议模式**（默认「自动识别」，覆盖 OpenAI 多图编辑与通用文生图、硅基流动、火山方舟 / BytePlus Seedream、智谱 CogView、OpenRouter / 聊天包装出图、Google Gemini 原生与 `/v1beta` 反代、阿里云百炼 / QwenCloud 国际版新旧模型、BFL Flux、Fal.ai、远端 ComfyUI 与 Pollinations）。
 - **配置方法**：
-  - 在 **「设置 → 生图引擎」** 选中 **「云端接口」**，可手工填写接口基础地址、模型名与访问密钥（支持多密钥轮换池），或直接粘贴 cURL / `.env` / JSON 一键导入。界面提供**统一端点实时预览**（含复制与恢复默认按钮）和**只读拉取模型列表**功能；先点 **「测试云端连通」**（零生图费验证地址与密钥有效；`Pollinations` 免密配置可跳过密钥）再点 **「保存引擎配置」** 即可。也可参考 `.env.example` 在 `.env` 中预设（含 `NAIWA_SDCPP_BACKEND`、`NAIWA_CF_ACCESS_*`、`NAIWA_DISABLE_UPDATE_CHECK` 等可选项）。
+  - 在 **「设置 → 生图引擎」** 选中 **「云端接口」**，可手工填写接口基础地址、模型名与访问密钥（支持多密钥轮换池），或直接粘贴 cURL / `.env` / JSON 一键导入。界面提供**统一端点实时预览**（含复制与恢复默认按钮）和**只读拉取模型列表**功能；先点 **「测试云端连通」**（零生图费验证地址与密钥有效；`Pollinations` 免密配置可跳过密钥）再点 **「保存引擎配置」** 即可。也可参考 `.env.example` 在 `.env` 中预设（含 `NAIWA_SDCPP_BACKEND`、`NAIWA_DISABLE_UPDATE_CHECK`，以及仅用于下载生成结果媒体文件、且必须同时配置 `NAIWA_CF_ACCESS_ALLOWED_ORIGINS` 允许名单才会发送的 `NAIWA_CF_ACCESS_CLIENT_ID`、`NAIWA_CF_ACCESS_CLIENT_SECRET`、`NAIWA_CF_ACCESS_ALLOWED_ORIGINS`；允许名单留空不会向任何域名发送）。
   - 你的密钥仅保存在本机配置里，绝不会对外回显或进入代码仓库；若修改接口地址域名，系统会自动清空旧密钥与未手动改写的旧备用地址，防止密钥外泄。
 
 ---

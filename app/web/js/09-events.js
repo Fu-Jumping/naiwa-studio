@@ -321,16 +321,20 @@
       return window.confirm("有尚未保存的接口设置修改，确定放弃修改并关闭吗？");
     };
 
-    const hydrateCustomHeadersInputs = () => {
-      const cEl = $("#cloud-custom-headers-input");
-      if (cEl) {
-        const obj = serverSettings.cloud_custom_headers;
-        cEl.value = obj && typeof obj === "object" && Object.keys(obj).length ? JSON.stringify(obj, null, 2) : "";
+    const hydrateCustomHeadersInputs = (scope = "all") => {
+      if (scope === "all" || scope === "image") {
+        const cEl = $("#cloud-custom-headers-input");
+        if (cEl) {
+          const obj = serverSettings.cloud_custom_headers;
+          cEl.value = obj && typeof obj === "object" && Object.keys(obj).length ? JSON.stringify(obj, null, 2) : "";
+        }
       }
-      const vEl = $("#video-custom-headers-input");
-      if (vEl) {
-        const obj = serverSettings.video_custom_headers;
-        vEl.value = obj && typeof obj === "object" && Object.keys(obj).length ? JSON.stringify(obj, null, 2) : "";
+      if (scope === "all" || scope === "video") {
+        const vEl = $("#video-custom-headers-input");
+        if (vEl) {
+          const obj = serverSettings.video_custom_headers;
+          vEl.value = obj && typeof obj === "object" && Object.keys(obj).length ? JSON.stringify(obj, null, 2) : "";
+        }
       }
     };
     const updateMaxBtnIcon = (isMax) => {
@@ -603,7 +607,7 @@
           btn.dataset.cancelling = "";
           const activeId = state.activeJob?.id || "";
           const stillCancelling = Boolean(
-            (activeId && typeof cancellingJobIds !== "undefined" && cancellingJobIds.has(activeId))
+            (activeId && state.cancellingJobIds && state.cancellingJobIds.has(activeId))
             || state.activeJob?.status === "cancelling"
           );
           if (stillCancelling) {
@@ -835,15 +839,23 @@
         }
         showToast("已删除该版本");
       } catch (err) {
-        showToast(err.message);
+        const requestedCancel = Boolean(hadActiveImgJob || runVidJobs.length || legacyVidJob);
+        showToast(
+          requestedCancel
+            ? `删除失败（但已向服务端发起任务取消，当前仍保留跟踪）：${err.message}`
+            : err.message
+        );
       } finally {
-        if (deletedActiveJob) {
-          if (state.queuedJobIds.length > 0 && !state.activeJob) {
-            const nextJobId = state.queuedJobIds.shift();
-            queuedJobRunIds.delete(nextJobId);
-            state.jobStartedAt = Date.now();
-            startPollingJob(nextJobId, { fromQueue: true });
-          } else if (typeof releaseWakeLockIfIdle === "function") {
+        let promotedQueue = false;
+        if (deletedActiveJob && state.queuedJobIds.length > 0 && !state.activeJob) {
+          const nextJobId = state.queuedJobIds.shift();
+          queuedJobRunIds.delete(nextJobId);
+          state.jobStartedAt = Date.now();
+          startPollingJob(nextJobId, { fromQueue: true });
+          promotedQueue = true;
+        }
+        if (!promotedQueue && (deletedActiveJob || runVidJobs.length > 0 || legacyVidJob)) {
+          if (typeof releaseWakeLockIfIdle === "function") {
             releaseWakeLockIfIdle();
           } else {
             releaseWakeLock();
@@ -1698,7 +1710,7 @@
       if (e.key !== "Escape") return;
       const dlg = $("#settings-dialog");
       if (!dlg?.open) return;
-      if (document.querySelector(".popover-panel:not([hidden])")) return;
+      if (document.querySelector("[popover]:popover-open:not(#app-toast)") || document.querySelector(".popover-panel:not([hidden])")) return;
       const openDialogs = [...document.querySelectorAll("dialog[open]")];
       if (openDialogs.length && openDialogs[openDialogs.length - 1] !== dlg) return;
       e.preventDefault();
@@ -1715,6 +1727,7 @@
     });
     $("#settings-dialog")?.addEventListener("close", () => {
       abortAllInstallPolls();
+      if (typeof clearKeyManagerMeta === "function") clearKeyManagerMeta("all");
     });
     $$("[data-dismiss-inline-error]").forEach((btn) => {
       btn.addEventListener("click", () => hideInlineError(btn.dataset.dismissInlineError));
@@ -1821,6 +1834,7 @@
         lastTestedCloudSig = "";
         state.lastCloudTestSig = "";
         state.lastCloudKeyResults = [];
+        if (typeof clearKeyManagerMeta === "function") clearKeyManagerMeta("image");
         if (typeof invalidateCloudTestResult === "function") invalidateCloudTestResult("image");
         if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
         const resBox = $("#cloud-test-result");
@@ -1898,6 +1912,11 @@
             $("#cloud-key-input").value = "";
             extraWarnings.push("已切换域名且导入文本不含密钥，请重新填写 API Key");
           }
+          if (typeof clearKeyManagerMeta === "function") clearKeyManagerMeta("image");
+          const cKeyIn = $("#cloud-key-input");
+          if (cKeyIn) cKeyIn.placeholder = "请输入 API Key（已切换域名）";
+          const cClr = $("#clear-cloud-key-btn");
+          if (cClr) cClr.hidden = true;
           if ($("#cloud-backup-url-input")) $("#cloud-backup-url-input").value = "";
           cloudBackupTouched = false;
           if ($("#cloud-key-pool-mode-select")) $("#cloud-key-pool-mode-select").value = "client_rotate";
@@ -1910,6 +1929,7 @@
           }
         }
         if (parsed.api_key && $("#cloud-key-input")) {
+          if (typeof clearKeyManagerMeta === "function") clearKeyManagerMeta("image");
           $("#cloud-key-input").value = parsed.api_key;
           filled.push("密钥");
         }
@@ -1990,7 +2010,11 @@
       triggerEndpointPreview("image");
       markCloudTestDirty("image");
     });
-    $("#cloud-key-input")?.addEventListener("input", () => markCloudTestDirty("image"));
+    $("#cloud-key-input")?.addEventListener("input", () => {
+      markCloudTestDirty("image");
+      const kmPanel = $("#cloud-key-manager-panel");
+      if (kmPanel && !kmPanel.hidden && typeof renderKeyManagerPanel === "function") renderKeyManagerPanel("image");
+    });
     $("#cloud-auth-mode-select")?.addEventListener("change", () => markCloudTestDirty("image"));
     $("#cloud-key-pool-mode-select")?.addEventListener("change", () => markCloudTestDirty("image"));
     $("#cloud-backup-url-input")?.addEventListener("input", () => {
@@ -2232,8 +2256,9 @@
           syncCloudReadinessInEnv();
         }
         cloudBackupTouched = false;
+        if (typeof clearKeyManagerMeta === "function") clearKeyManagerMeta("image");
         syncEnvironmentUI({ hydrateLocal: localChanged, hydrateCloud: true, hydrateVideo: false });
-        hydrateCustomHeadersInputs();
+        hydrateCustomHeadersInputs("image");
         triggerEndpointPreview("image");
         const cResBox = $("#cloud-test-result");
         if (cResBox && !cResBox.hidden && cResBox.classList.contains("ok")) {
@@ -2365,6 +2390,7 @@
           cloud_key_pool_mode: poolVal,
           cloud_exact_url: exactVal,
           allow_private_cloud_relay: allowLanVal,
+          check_all_keys: Boolean($("#cloud-check-all-keys-switch")?.checked),
           cloud_custom_headers: headersParsed.value,
         };
         const res = await apiJson("/api/setup/test-cloud", { method: "POST", body: JSON.stringify(payload) });
@@ -2665,7 +2691,11 @@
       triggerEndpointPreview("video");
       markCloudTestDirty("video");
     });
-    $("#video-key-input")?.addEventListener("input", () => markCloudTestDirty("video"));
+    $("#video-key-input")?.addEventListener("input", () => {
+      markCloudTestDirty("video");
+      const vkmPanel = $("#video-key-manager-panel");
+      if (vkmPanel && !vkmPanel.hidden && typeof renderKeyManagerPanel === "function") renderKeyManagerPanel("video");
+    });
     $("#video-auth-mode-select")?.addEventListener("change", () => markCloudTestDirty("video"));
     $("#video-key-pool-mode-select")?.addEventListener("change", () => markCloudTestDirty("video"));
     $("#video-backup-url-input")?.addEventListener("input", () => {
@@ -2713,25 +2743,32 @@
           syncVideoRegionFromUrl();
           filled.push("接口地址");
         }
-        // UI-05: Auto-infer & switch video provider and dialect from imported config/URL
+        // UI-05: Auto-infer & switch video provider and dialect using BOTH raw input text and parsed fields
+        const lowRaw = raw.toLowerCase();
+        const lowB = String(parsed.api_base || "").toLowerCase();
+        const lowCombined = `${lowB}\n${lowRaw}`;
+        const rawHasExactHash = !/^(?:cherrystudio|chatbox):\/\//i.test(raw)
+          && !lowRaw.includes("settings=")
+          && /https?:\/\/[^\s"'`,;<>]+#(?=\s|["'`,;<>]|$)/i.test(raw);
         const provSel = $("#video-provider-select");
+        let provSwitched = false;
         if (provSel) {
           let inferredProv = String(parsed.video_provider || parsed.provider || "").trim().toLowerCase();
           let inferredDialect = String(parsed.video_dialect || parsed.dialect || "").trim().toLowerCase();
-          if (!inferredProv && parsed.api_base) {
-            const lowB = String(parsed.api_base).toLowerCase();
-            if (lowB.includes("dashscope") || lowB.includes("maas.aliyuncs.com") || lowB.includes("qianwenaiapi.com")) {
+          if (!inferredProv && (parsed.api_base || raw)) {
+            if (lowCombined.includes("dashscope") || lowCombined.includes("maas.aliyuncs.com") || lowCombined.includes("qianwenaiapi.com")) {
               inferredProv = "dashscope_wan";
-            } else if (lowB.includes("minimaxi.com") || lowB.includes("minimax.io") || lowB.includes("minimax.chat")) {
+            } else if (lowCombined.includes("minimaxi.com") || lowCombined.includes("minimax.io") || lowCombined.includes("minimax.chat")) {
               inferredProv = "minimax_video";
-            } else if (lowB.includes("ark.cn-") || lowB.includes("ark.ap-") || lowB.includes("volces.com") || lowB.includes("bytepluses.com")) {
+            } else if (lowCombined.includes("ark.cn-") || lowCombined.includes("ark.ap-") || lowCombined.includes("volces.com") || lowCombined.includes("bytepluses.com")) {
               inferredProv = "volc_seedance";
             } else if (
-              lowB.includes("openai.com")
-              || lowB.includes("generativelanguage.googleapis.com")
-              || lowB.includes("klingai.com")
-              || lowB.includes("/v1/videos")
-              || lowB.includes("/video/generations")
+              lowCombined.includes("openai.com")
+              || lowCombined.includes("generativelanguage.googleapis.com")
+              || lowCombined.includes("klingai.com")
+              || lowCombined.includes("/v1/videos")
+              || lowCombined.includes("/video/generations")
+              || lowCombined.includes("predictlongrunning")
             ) {
               inferredProv = "openai_video";
             }
@@ -2739,41 +2776,55 @@
           if (inferredProv && Array.from(provSel.options || []).some((o) => o.value === inferredProv)) {
             if (provSel.value !== inferredProv) {
               provSel.value = inferredProv;
-              syncVideoSettingsProviderControls({ keepBase: true, keepModel: true });
+              provSwitched = true;
+              // Never carry old provider's model (e.g. wan2.6-i2v-flash) into the newly inferred provider
+              syncVideoSettingsProviderControls({ keepBase: true, keepModel: false });
+              const cIn = $("#video-custom-model-input");
+              if (cIn) {
+                cIn.value = "";
+                cIn.hidden = true;
+              }
               filled.push("视频平台");
             }
           }
-          if (!inferredDialect && parsed.api_base) {
-            const lowB = String(parsed.api_base).toLowerCase();
-            if (lowB.includes("generativelanguage.googleapis.com") || lowB.includes("predictlongrunning")) {
+          if (!inferredDialect && (parsed.api_base || raw)) {
+            if (lowCombined.includes("generativelanguage.googleapis.com") || lowCombined.includes("predictlongrunning")) {
               inferredDialect = "gemini_veo";
-            } else if (lowB.includes("klingai.com") || lowB.includes("image2video") || lowB.includes("text2video")) {
+            } else if (lowCombined.includes("klingai.com") || lowCombined.includes("image2video") || lowCombined.includes("text2video")) {
               inferredDialect = "kling_video";
-            } else if (lowB.includes("/video/generations")) {
+            } else if (lowCombined.includes("/video/generations")) {
               inferredDialect = "newapi_video";
             }
           }
           const dSel = $("#video-dialect-select");
-          if (dSel && inferredDialect && Array.from(dSel.options || []).some((o) => o.value === inferredDialect)) {
-            dSel.value = inferredDialect;
-            filled.push("兼容方言");
+          if (dSel) {
+            if (inferredDialect && Array.from(dSel.options || []).some((o) => o.value === inferredDialect)) {
+              dSel.value = inferredDialect;
+              filled.push("兼容方言");
+            } else if (provSwitched || vidSwitchedDomain) {
+              dSel.value = "auto";
+            }
           }
         }
-        if (vidSwitchedDomain) {
+        if (provSwitched || vidSwitchedDomain) {
+          if (typeof clearKeyManagerMeta === "function") clearKeyManagerMeta("video");
+          state.lastVideoKeyResults = [];
           if (!parsed.api_key && $("#video-key-input")) {
             $("#video-key-input").value = "";
-            extraVidWarnings.push("已切换域名且导入文本不含密钥，请重新填写视频 API Key");
+            extraVidWarnings.push("已切换平台或域名且导入文本不含密钥，请重新填写视频 API Key");
           }
+          const vKeyIn = $("#video-key-input");
+          if (vKeyIn) vKeyIn.placeholder = "请输入该平台的视频 API Key（切换平台需重新填写）";
+          const vClearBtn = $("#clear-video-key-btn");
+          if (vClearBtn) vClearBtn.hidden = true;
           if ($("#video-backup-url-input")) $("#video-backup-url-input").value = "";
           videoBackupTouched = false;
           if ($("#video-key-pool-mode-select")) $("#video-key-pool-mode-select").value = "client_rotate";
           if ($("#video-custom-headers-input")) $("#video-custom-headers-input").value = "";
-          if (typeof parsed.exact_url !== "boolean" && $("#video-exact-url-switch")) {
-            $("#video-exact-url-switch").checked = Boolean(parsed.api_base && parsed.api_base.endsWith("#"));
-          }
           if (!parsed.auth_mode && $("#video-auth-mode-select")) $("#video-auth-mode-select").value = "auto";
         }
         if (parsed.api_key && $("#video-key-input")) {
+          if (typeof clearKeyManagerMeta === "function") clearKeyManagerMeta("video");
           $("#video-key-input").value = parsed.api_key;
           filled.push("密钥");
         }
@@ -2783,7 +2834,10 @@
           const matched = Array.from(mSel.options || []).some((o) => o.value === parsed.model);
           if (matched) {
             mSel.value = parsed.model;
-            if (cIn) cIn.hidden = true;
+            if (cIn) {
+              cIn.value = "";
+              cIn.hidden = true;
+            }
           } else {
             mSel.value = "__custom__";
             if (cIn) {
@@ -2796,8 +2850,12 @@
         if (parsed.auth_mode && $("#video-auth-mode-select")) {
           _setSelectValueSafe($("#video-auth-mode-select"), parsed.auth_mode, "auto");
         }
-        if (typeof parsed.exact_url === "boolean" && $("#video-exact-url-switch")) {
-          $("#video-exact-url-switch").checked = parsed.exact_url;
+        if ($("#video-exact-url-switch")) {
+          if (rawHasExactHash || parsed.exact_url === true || (parsed.api_base && parsed.api_base.endsWith("#"))) {
+            $("#video-exact-url-switch").checked = true;
+          } else if (typeof parsed.exact_url === "boolean" || provSwitched || vidSwitchedDomain) {
+            $("#video-exact-url-switch").checked = Boolean(parsed.exact_url);
+          }
         }
         lastTestedVideoSig = "";
         if (typeof invalidateCloudTestResult === "function") invalidateCloudTestResult("video");
@@ -2852,6 +2910,7 @@
         lastTestedVideoSig = "";
         state.lastVideoTestSig = "";
         state.lastVideoKeyResults = [];
+        if (typeof clearKeyManagerMeta === "function") clearKeyManagerMeta("video");
         if (typeof invalidateCloudTestResult === "function") invalidateCloudTestResult("video");
         if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
         const resBox = $("#video-test-result");
@@ -2928,8 +2987,9 @@
           syncVideoReadinessInEnv();
         }
         videoBackupTouched = false;
+        if (typeof clearKeyManagerMeta === "function") clearKeyManagerMeta("video");
         syncEnvironmentUI({ hydrateLocal: false, hydrateCloud: false, hydrateVideo: true });
-        hydrateCustomHeadersInputs();
+        hydrateCustomHeadersInputs("video");
         triggerEndpointPreview("video");
         const vResBox = $("#video-test-result");
         if (vResBox && !vResBox.hidden && vResBox.classList.contains("ok")) {
@@ -3017,6 +3077,7 @@
             video_key_pool_mode: poolVal,
             video_exact_url: exactVal,
             allow_private_cloud_relay: allowLanVal,
+            check_all_keys: Boolean($("#video-check-all-keys-switch")?.checked),
             video_api_base: baseVal,
             video_model: modelVal,
             video_api_key: keyVal,

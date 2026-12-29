@@ -741,6 +741,8 @@
           apiJson("/api/settings", { timeoutMs: 15000 }).catch(() => null),
           apiJson("/api/setup/inspect", { timeoutMs: 15000 }).catch(() => null),
         ]);
+        // Evaluate dirty state against the OLD baseline before overwriting serverSettings
+        const dirtyAll = typeof isSettingsDirty === "function" ? isSettingsDirty("all") : false;
         if (freshSettings) {
           serverSettings = freshSettings;
           if (freshSettings.color_scheme && typeof applyScheme === "function") {
@@ -751,9 +753,8 @@
           }
         }
         if (freshEnv) environment = freshEnv;
-        const dirtyAll = typeof isSettingsDirty === "function" ? isSettingsDirty("all") : false;
         if (typeof syncEnvironmentUI === "function") {
-          syncEnvironmentUI(dirtyAll ? false : true);
+          syncEnvironmentUI(!dirtyAll);
         }
       }
       if (t === "recovery_changed" && typeof loadRecoveryJobs === "function" && !$("#recovery-jobs-panel")?.hidden) {
@@ -801,13 +802,17 @@
         if (typeof syncStudioUI === "function") syncStudioUI();
       }
       if (freshSettings) {
+        // Evaluate dirty state against the OLD baseline before overwriting serverSettings
+        const dirtyAll = typeof isSettingsDirty === "function" ? isSettingsDirty("all") : false;
         serverSettings = freshSettings;
         if (freshSettings.color_scheme && typeof applyScheme === "function") {
           applyScheme(freshSettings.color_scheme, false, { broadcast: false });
         }
-        const dirtyAll = typeof isSettingsDirty === "function" ? isSettingsDirty("all") : false;
-        if (!dirtyAll && typeof syncEnvironmentUI === "function") {
-          syncEnvironmentUI(true);
+        if (freshSettings.channel && (freshSettings.channel === "local_qwen" || freshSettings.channel === "cloud_ref")) {
+          state.channel = freshSettings.channel;
+        }
+        if (typeof syncEnvironmentUI === "function") {
+          syncEnvironmentUI(!dirtyAll);
         }
       }
     });

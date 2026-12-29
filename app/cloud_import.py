@@ -32,7 +32,7 @@ _URL_IN_TEXT_RE = re.compile(
     r"https?://[^\s'\"<>`\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+",
     re.IGNORECASE,
 )
-_SENSITIVE_QUERY_KEYS = frozenset({"key", "api_key", "apikey", "access_token", "token"})
+_SENSITIVE_QUERY_KEYS = frozenset({"key", "api_key", "apikey", "api-key", "access_token", "token"})
 _ASCII_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-|:,./+]{6,}$")
 _GEMINI_MODEL_PATH_RE = re.compile(
     r"/models/([A-Za-z0-9._-]+):(?:stream)?(?:generatecontent|predict|embedcontent)",
@@ -268,7 +268,7 @@ def sanitize_base_url(raw: str, *, exact_url: bool = False) -> dict[str, Any]:
     """Fix capitalized schemes, strip web admin paths, collapse `//` and deduplicate `/v1/v1`."""
     raw_str = str(raw or "")
     if _CTRL_CHAR_RE.search(raw_str):
-        return {"url": raw_str, "exact_url": False, "warnings": ["接口地址包含非法换行或控制字符。"]}
+        return {"url": "", "exact_url": False, "warnings": ["接口地址包含非法换行或控制字符。"]}
     orig = raw_str.strip()
     norm, is_exact = normalize_cloud_url(orig, exact_url=exact_url, strip_admin_suffix=True)
     warnings: list[str] = []
@@ -306,8 +306,7 @@ def _infer_protocol_and_auth(url: str, model: str, auth_hint: str = "") -> tuple
             return proto, "bearer"
         return "dashscope_image", "bearer"
     if (
-        host_low.startswith("ark.")
-        or host_low == "volces.com"
+        host_low == "volces.com"
         or host_low.endswith(".volces.com")
         or host_low == "bytepluses.com"
         or host_low.endswith(".bytepluses.com")
@@ -438,8 +437,11 @@ def _extract_model_from_body_str(body_str: str, existing_model: str, existing_ke
             if isinstance(body_obj, dict):
                 if body_obj.get("model") and isinstance(body_obj["model"], str):
                     model = body_obj["model"].strip()
-                if not api_key and isinstance(body_obj.get("apiKey"), str) and body_obj["apiKey"].strip():
-                    api_key = body_obj["apiKey"].strip()
+                if not api_key:
+                    for jk in ("apiKey", "api_key", "apikey"):
+                        if isinstance(body_obj.get(jk), str) and body_obj[jk].strip():
+                            api_key = body_obj[jk].strip()
+                            break
         except (ValueError, RecursionError):
             pass
         return model, api_key
@@ -861,7 +863,7 @@ def parse_cloud_import_text(raw_text: str) -> dict[str, Any]:
     raw_key = ""
     fallback_candidates: list[str] = []
     for ln in cleaned_lines:
-        km = re.search(r"(?:api[\s_-]*key|密钥|令牌|token|secret)\s*[:：]\s*([^\s，。；]+)", ln, flags=re.IGNORECASE)
+        km = re.search(r"(?:api[\s_-]*key|密钥|令牌|token|secret)\s*[:：]\s*([^\s，。；（）()【】\[\]]+)", ln, flags=re.IGNORECASE)
         if km and km.group(1).strip():
             raw_key = km.group(1).strip()
             break

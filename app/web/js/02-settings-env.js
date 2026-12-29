@@ -65,7 +65,23 @@
   const _endpointPreviewTimers = { image: null, video: null };
   const _endpointPreviewSeqs = { image: 0, video: 0 };
   const _endpointPreviewCache = { image: "", video: "" };
-  const _keyManagerMeta = { image: new Map(), video: new Map() };
+  const _keyManagerMeta = { image: [], video: [] };
+  let _keySlotUidSeq = 1;
+
+  function clearKeyManagerMeta(mode = "all") {
+    const modes = mode === "all" ? ["image", "video"] : [mode];
+    modes.forEach((m) => {
+      if (Array.isArray(_keyManagerMeta[m])) _keyManagerMeta[m].length = 0;
+      const isVid = m === "video";
+      const panel = $(isVid ? "#video-key-manager-panel" : "#cloud-key-manager-panel");
+      const trigBtn = $(isVid ? "#video-key-manager-btn" : "#cloud-key-manager-btn");
+      if (panel) {
+        panel.textContent = "";
+        panel.hidden = true;
+      }
+      if (trigBtn) trigBtn.setAttribute("aria-expanded", "false");
+    });
+  }
 
   function _hashKeyMarker(raw) {
     const s = String(raw || "");
@@ -515,7 +531,9 @@
       if ($("#video-provider-select") && ($("#video-provider-select").value || "") !== (serverSettings.video_provider || $("#video-provider-select").value || "")) return true;
       if ($("#video-url-input") && ($("#video-url-input").value || "").trim() !== (serverSettings.video_api_base || (getVideoProviderMeta($("#video-provider-select")?.value || "")?.default_api_base || ""))) return true;
       const curVm = _getSettingsVideoModelVal();
-      if ($("#video-model-select") && serverSettings.video_model && curVm !== serverSettings.video_model) return true;
+      const savedProvMeta = getVideoProviderMeta(serverSettings.video_provider || $("#video-provider-select")?.value || "");
+      const baselineVm = serverSettings.video_model || savedProvMeta?.default_model || "";
+      if ($("#video-model-select") && curVm !== baselineVm) return true;
       if ($("#video-dialect-select") && $("#video-provider-select")?.value === "openai_video" && ($("#video-dialect-select").value || "auto") !== (serverSettings.video_dialect || "auto")) return true;
       if ($("#video-auth-mode-select") && ($("#video-auth-mode-select").value || "auto") !== (serverSettings.video_auth_mode || "auto")) return true;
       if ($("#video-key-pool-mode-select") && ($("#video-key-pool-mode-select").value || "client_rotate") !== (serverSettings.video_key_pool_mode || "client_rotate")) return true;
@@ -635,38 +653,51 @@
     const keyInput = $(isVideo ? "#video-key-input" : "#cloud-key-input");
     if (!panel || !keyInput) return;
 
-    const metaMap = _keyManagerMeta[mode];
+    const slots = _keyManagerMeta[mode];
     const probeResults = isVideo ? (state.lastVideoKeyResults || []) : (state.lastCloudKeyResults || []);
     const activeKeys = _splitRawKeyInput(keyInput.value);
-    const activeSet = new Set(activeKeys);
 
-    // Register active tokens into metaMap preserving original order so unchecking a row never shifts sibling rows.
-    activeKeys.forEach((k) => {
-      const id = _hashKeyMarker(k);
-      if (!metaMap.has(id)) metaMap.set(id, { enabled: true, note: "", raw: k });
-      else metaMap.get(id).raw = k;
-    });
-    const allDisplayKeys = [];
-    metaMap.forEach((meta) => {
-      if (meta && meta.raw && (activeSet.has(meta.raw) || meta.enabled === false)) {
-        allDisplayKeys.push(meta.raw);
+    // Reconcile slot list in place against activeKeys so duplicates keep exact row order
+    // and unchecked rows stay at their original position until removed, saved, or closed.
+    const remaining = activeKeys.map((raw, i) => ({ raw, i, used: false }));
+    const nextSlots = [];
+    slots.forEach((slot) => {
+      if (!slot || typeof slot.raw !== "string") return;
+      if (slot.enabled === false) {
+        nextSlots.push(slot);
+        return;
+      }
+      const match = remaining.find((item) => !item.used && item.raw === slot.raw);
+      if (match) {
+        match.used = true;
+        nextSlots.push(slot);
       }
     });
-    // Include any duplicate active tokens at the end so duplicate detection still surfaces them
-    const seenOnce = new Set();
-    activeKeys.forEach((k) => {
-      if (seenOnce.has(k)) allDisplayKeys.push(k);
-      else seenOnce.add(k);
+    remaining.forEach((item) => {
+      if (!item.used) {
+        nextSlots.push({ uid: _keySlotUidSeq++, raw: item.raw, enabled: true, note: "" });
+      }
     });
+    slots.length = 0;
+    nextSlots.forEach((s) => slots.push(s));
 
     const seen = new Set();
-    const rows = allDisplayKeys.map((k, idx) => {
-      const id = _hashKeyMarker(k);
-      const isDup = seen.has(k);
-      seen.add(k);
-      const meta = metaMap.get(id) || { enabled: true, note: "", raw: k };
-      const probe = probeResults[idx] || null;
-      return { raw: k, id, idx, isDup, enabled: activeSet.has(k) && meta.enabled !== false, note: meta.note || "", probe };
+    let activeCursor = 0;
+    const rows = slots.map((slot, idx) => {
+      const isDup = seen.has(slot.raw);
+      seen.add(slot.raw);
+      const activeIdx = slot.enabled !== false ? activeCursor++ : -1;
+      const probe = activeIdx >= 0 ? (probeResults[activeIdx] || null) : null;
+      return {
+        raw: slot.raw,
+        uid: slot.uid,
+        idx,
+        activeIdx,
+        isDup,
+        enabled: slot.enabled !== false,
+        note: slot.note || "",
+        probe,
+      };
     });
 
     panel.textContent = "";
@@ -674,7 +705,10 @@
     head.className = "key-manager-head";
     head.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;margin-block-end:8px;";
     const title = document.createElement("strong");
-    title.textContent = `多密钥管理（当前待保存 ${rows.length} 把）`;
+    const enabledCount = activeCursor;
+    title.textContent = enabledCount === rows.length
+      ? `多密钥管理（当前待保存 ${rows.length} 把）`
+      : `多密钥管理（已启用 ${enabledCount} / 共 ${rows.length} 把）`;
     const closeBtn = document.createElement("button");
     closeBtn.type = "button";
     closeBtn.className = "mini-action-btn";
@@ -705,7 +739,8 @@
       panel.appendChild(empty);
     }
 
-    const syncBack = (nextList) => {
+    const syncBackFromSlots = () => {
+      const nextList = slots.filter((s) => s.enabled !== false).map((s) => s.raw);
       keyInput.value = nextList.join(", ");
       invalidateCloudTestResult(mode);
       renderKeyManagerPanel(mode);
@@ -719,19 +754,14 @@
       enCb.type = "checkbox";
       enCb.checked = r.enabled;
       enCb.title = "启用或暂存（取消勾选会移出待保存池）";
+      enCb.setAttribute("aria-label", `启用密钥 #${r.idx + 1}`);
       enCb.addEventListener("change", () => {
         const nextEnabled = enCb.checked;
-        metaMap.set(r.id, { ...metaMap.get(r.id), enabled: nextEnabled, raw: r.raw });
-        const curList = _splitRawKeyInput(keyInput.value);
-        let nextList;
-        if (nextEnabled) {
-          nextList = curList.includes(r.raw) ? curList : [...curList, r.raw];
-        } else {
-          nextList = curList.filter((k) => k !== r.raw);
-        }
+        if (slots[r.idx]) slots[r.idx].enabled = nextEnabled;
+        const nextList = slots.filter((s) => s.enabled !== false).map((s) => s.raw);
         keyInput.value = nextList.join(", ");
         invalidateCloudTestResult(mode);
-        if (!nextEnabled) showToast(`已停用 ${_maskKeyPreview(r.raw)}（保存时不会下发，可随时勾选恢复）`);
+        if (!nextEnabled) showToast(`已停用 #${r.idx + 1} ${_maskKeyPreview(r.raw)}（保存时不会下发，可随时勾选恢复原位）`);
         renderKeyManagerPanel(mode);
       });
 
@@ -745,12 +775,19 @@
       noteIn.placeholder = "备注";
       noteIn.value = r.note;
       noteIn.addEventListener("input", () => {
-        metaMap.set(r.id, { ...metaMap.get(r.id), note: noteIn.value });
+        if (slots[r.idx]) slots[r.idx].note = noteIn.value;
       });
 
       const stBadge = document.createElement("span");
       stBadge.className = `status-pill${r.probe ? (r.probe.ok ? " ok" : " warn") : ""}`;
-      stBadge.textContent = r.probe ? (r.probe.ok ? `正常${r.probe.latency_ms ? ` ${r.probe.latency_ms}ms` : ""}` : "异常") : "未测";
+      if (!r.enabled) {
+        stBadge.textContent = "已停用";
+      } else if (r.probe) {
+        stBadge.textContent = r.probe.ok ? `正常${r.probe.latency_ms ? ` ${r.probe.latency_ms}ms` : ""}` : "异常";
+        if (r.probe.message || r.probe.error) stBadge.title = r.probe.message || r.probe.error;
+      } else {
+        stBadge.textContent = "未测";
+      }
 
       const delBtn = document.createElement("button");
       delBtn.type = "button";
@@ -759,8 +796,8 @@
       delBtn.setAttribute("aria-label", `移除密钥 #${r.idx + 1}`);
       delBtn.innerHTML = '<i class="ph ph-trash" aria-hidden="true"></i>';
       delBtn.addEventListener("click", () => {
-        const next = keys.filter((_, i) => i !== r.idx);
-        syncBack(next);
+        slots.splice(r.idx, 1);
+        syncBackFromSlots();
       });
 
       rowEl.append(enCb, codeSpan, noteIn, stBadge, delBtn);
@@ -779,13 +816,23 @@
     addBtn.className = "pill-btn";
     addBtn.textContent = "添加";
     addBtn.addEventListener("click", () => {
-      const val = addIn.value.trim();
-      if (!val) return;
-      if (keys.includes(val)) {
+      const tokens = _splitRawKeyInput(addIn.value);
+      if (!tokens.length) return;
+      const existingRaw = new Set(slots.map((s) => s.raw));
+      let added = 0;
+      tokens.forEach((tok) => {
+        if (!existingRaw.has(tok)) {
+          slots.push({ uid: _keySlotUidSeq++, raw: tok, enabled: true, note: "" });
+          existingRaw.add(tok);
+          added += 1;
+        }
+      });
+      if (!added) {
         showToast("这把密钥已在列表中");
         return;
       }
-      syncBack([...keys, val]);
+      addIn.value = "";
+      syncBackFromSlots();
     });
     addBar.append(addIn, addBtn);
     panel.appendChild(addBar);
@@ -833,8 +880,9 @@
           retryBtn.disabled = true;
           try {
             const ret = await apiJson(`/api/video/recovery-jobs/${encodeURIComponent(job.jobId)}/retry`, { method: "POST", body: "{}" });
-            if (ret?.job) {
-              trackVideoJob(ret.job, Date.now());
+            const jobObj = ret?.job || (ret?.id ? ret : null);
+            if (jobObj) {
+              trackVideoJob(jobObj, Date.now());
               acquireWakeLockIfEnabled();
               ensureVideoPolling();
             }
@@ -1318,6 +1366,7 @@
       }
       state.lastVideoTestSig = "";
       state.lastVideoKeyResults = [];
+      clearKeyManagerMeta("video");
       if (customModelInput) {
         customModelInput.value = "";
         customModelInput.hidden = true;
@@ -1338,6 +1387,23 @@
       const matchesSavedProv = Boolean(serverSettings.video_provider && provider.id === serverSettings.video_provider);
       if (keyIn) {
         keyIn.value = "";
+        keyIn.placeholder = (matchesSavedProv && serverSettings.video_api_key_set)
+          ? `已配置密钥（${serverSettings.video_api_key_masked}），留空则保持不变`
+          : "请输入该平台的视频 API Key（切换平台需重新填写）";
+      }
+      if (clearBtn) clearBtn.hidden = !(matchesSavedProv && serverSettings.video_api_key_set);
+    } else if (!keepModel) {
+      state.lastVideoTestSig = "";
+      state.lastVideoKeyResults = [];
+      clearKeyManagerMeta("video");
+      if (customModelInput) {
+        customModelInput.value = "";
+        customModelInput.hidden = true;
+      }
+      const keyIn = $("#video-key-input");
+      const clearBtn = $("#clear-video-key-btn");
+      const matchesSavedProv = Boolean(serverSettings.video_provider && provider.id === serverSettings.video_provider);
+      if (keyIn) {
         keyIn.placeholder = (matchesSavedProv && serverSettings.video_api_key_set)
           ? `已配置密钥（${serverSettings.video_api_key_masked}），留空则保持不变`
           : "请输入该平台的视频 API Key（切换平台需重新填写）";

@@ -60,7 +60,10 @@ SENSITIVE_HEADERS_LOWER: frozenset[str] = frozenset(
         "x-fal-key",
         "x-key",
         "x-token",
+        "auth-token",
         "x-auth-token",
+        "session-token",
+        "x-session-token",
         "x-access-token",
         "x-dashscope-api-key",
         "x-secret",
@@ -88,6 +91,7 @@ _SENSITIVE_HEADER_SUFFIXES: tuple[str, ...] = (
     "api_key",
     "-api-secret",
     "-auth-token",
+    "-session-token",
     "-access-token",
     "-secret-key",
 )
@@ -314,9 +318,10 @@ def decode_bytes_with_charset(raw: bytes, content_type: str = "") -> str:
             norm_cs = alias_map.get(raw_cs, raw_cs)
             try:
                 codec_info = codecs.lookup(norm_cs)
-                if getattr(codec_info, "_is_text_encoding", True):
-                    # Without BOM, generic `utf-16` defaults safely to LE/BE probes
-                    candidates = ("utf-16-le", "utf-16-be") if codec_info.name == "utf-16" else (codec_info.name,)
+                canon_name = codec_info.name.lower()
+                if canon_name in _SAFE_HTTP_CHARSETS or norm_cs.lower() in _SAFE_HTTP_CHARSETS:
+                    # Without BOM, probe UTF-16 endianness using null-byte parity before falling back
+                    candidates = _utf16_endian_candidates(data) if canon_name == "utf-16" else (codec_info.name,)
                     for enc in candidates:
                         try:
                             return data.decode(enc, errors="strict").replace("\x00", "")
@@ -348,6 +353,52 @@ def decode_bytes_with_charset(raw: bytes, content_type: str = "") -> str:
         except UnicodeDecodeError:
             continue
     return data.decode("latin-1", errors="replace").replace("\x00", "")
+
+
+_SAFE_HTTP_CHARSETS: frozenset[str] = frozenset(
+    {
+        "utf-8",
+        "utf-16",
+        "utf-16-le",
+        "utf-16-be",
+        "utf-32",
+        "utf-32-le",
+        "utf-32-be",
+        "gb18030",
+        "gbk",
+        "gb2312",
+        "big5",
+        "big5hkscs",
+        "shift_jis",
+        "cp932",
+        "euc-jp",
+        "euc-kr",
+        "cp949",
+        "latin-1",
+        "iso8859-1",
+        "iso8859-2",
+        "iso8859-15",
+        "cp1250",
+        "cp1251",
+        "cp1252",
+        "cp1254",
+        "cp1256",
+        "koi8-r",
+        "ascii",
+    }
+)
+
+
+def _utf16_endian_candidates(data: bytes) -> tuple[str, str]:
+    """Pick LE vs BE first using null-byte parity heuristic for BOM-less UTF-16 payloads."""
+    if len(data) >= 2 and len(data) % 2 == 0:
+        even_nulls = data[0::2].count(0)
+        odd_nulls = data[1::2].count(0)
+        if even_nulls > odd_nulls:
+            return ("utf-16-be", "utf-16-le")
+        if odd_nulls > even_nulls:
+            return ("utf-16-le", "utf-16-be")
+    return ("utf-16-le", "utf-16-be")
 
 
 def _normalize_hostname(host: str) -> str:
@@ -424,6 +475,18 @@ def _is_blocked_metadata_host(norm_host: str) -> bool:
     return False
 
 
+_PROXY_HOSTPORT_RE = re.compile(
+    r"^(?P<hp>(?:\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(?::\d{1,5})?)(?P<tail>[/?#].*)?$"
+)
+
+
+def _hostport_is_strong(hp: str) -> bool:
+    if hp.startswith("["):
+        return True
+    host_only = hp.split(":", 1)[0].lower()
+    return (":" in hp) or ("." in host_only) or (host_only == "localhost")
+
+
 def _normalize_proxy_scheme(raw_proxy: str) -> str:
     val = (raw_proxy or "").strip()
     if not val or any(ch in val for ch in ("\r", "\n", "\t", " ", ";")):
@@ -443,30 +506,38 @@ def _normalize_proxy_scheme(raw_proxy: str) -> str:
     elif scheme == "socks4":
         scheme = "socks4a"
 
-    # Isolate path BEFORE searching for `@` so paths like `/a@b` are never mis-split as userinfo!
-    # Also scan authority carefully when userinfo itself contains `/` (e.g. `u:p/w@host:port`)
+    userinfo = ""
+    hostport = ""
+    path_q = ""
     if "@" in rest:
-        # Find the first `/` only AFTER checking if `@` exists inside authority:
-        # Wait: if authority has userinfo with `/`, rsplit('@', 1) only gets fooled if path has `@` AND no userinfo.
-        # Disambiguate: check whether the part before first `/` looks like `host:port` (no `@`, valid port or IP).
-        slash_idx = rest.find("/")
-        if slash_idx == -1:
-            userinfo, after_at = rest.rsplit("@", 1)
-            hostport, path_q = after_at, ""
+        # If `rest` itself starts with a valid `host[:port]` followed by path/query/fragment,
+        # every `@` belongs to the path (e.g. `http://proxy:8080/foo@bar`).
+        m_direct = _PROXY_HOSTPORT_RE.match(rest)
+        if m_direct:
+            hostport = m_direct.group("hp")
+            path_q = m_direct.group("tail") or ""
         else:
-            before_slash = rest[:slash_idx]
-            if "@" in before_slash:
-                userinfo, after_at = rest.rsplit("@", 1)
-                if "/" in after_at:
-                    hostport, tail = after_at.split("/", 1)
-                    path_q = "/" + tail
-                else:
-                    hostport, path_q = after_at, ""
-            else:
-                # No `@` before the first `/`, so any `@` belongs to the URL path!
-                userinfo = ""
-                hostport = before_slash
-                path_q = rest[slash_idx:]
+            # Otherwise userinfo precedes `@`; allow `/` and `@` inside password while rejecting `@` in path.
+            first_match: tuple[str, str, str] | None = None
+            strong_match: tuple[str, str, str] | None = None
+            pos = rest.find("@")
+            while pos != -1:
+                cand_user = rest[:pos]
+                cand_after = rest[pos + 1 :]
+                m_hp = _PROXY_HOSTPORT_RE.match(cand_after)
+                if m_hp:
+                    hp = m_hp.group("hp")
+                    tail = m_hp.group("tail") or ""
+                    if first_match is None:
+                        first_match = (cand_user, hp, tail)
+                    if strong_match is None and _hostport_is_strong(hp):
+                        strong_match = (cand_user, hp, tail)
+                        break
+                pos = rest.find("@", pos + 1)
+            chosen = strong_match or first_match
+            if chosen is None:
+                return ""
+            userinfo, hostport, path_q = chosen
         if userinfo:
             if ":" in userinfo:
                 user, pwd = userinfo.split(":", 1)
@@ -562,11 +633,11 @@ def _parse_windows_proxy_string(server_str: str) -> dict[str, str]:
                 addr = f"socks5h://{addr}"
             elif kind == "SOCKS4" and "://" not in addr:
                 addr = f"socks4a://{addr}"
+            elif kind == "HTTPS" and "://" not in addr:
+                addr = f"https://{addr}"
             norm = _normalize_proxy_scheme(addr)
             if not norm:
                 continue
-            if kind == "HTTPS" and norm.startswith("https://") and not addr.lower().startswith("https://"):
-                norm = "http://" + norm[len("https://") :]
             proxies.setdefault("http", norm)
             proxies.setdefault("https", norm)
             return proxies
@@ -726,7 +797,7 @@ def _host_matches_bypass(host: str, bypass_entries: list[str]) -> bool:
                 matched = True
         elif rule_host.startswith("*."):
             bare = rule_host[2:]
-            if low_host == bare or low_host.endswith(f".{bare}"):
+            if low_host.endswith(f".{bare}"):
                 matched = True
         elif "*" in rule_host:
             if fnmatch.fnmatch(low_host, rule_host):
@@ -1579,51 +1650,61 @@ def resolve_cloud_image_protocol(api_base: str, model: str = "", protocol: str =
     has_v1beta_seg = bool(re.search(r"/v1beta(?=/|$)", path_low))
     is_gemini_image_model = ("nano-banana" in model_low) or ("gemini" in model_low and "image" in model_low)
 
-    # 1. OpenAI compatible-mode endpoints MUST stay on OpenAI edits/generations (e.g. DashScope /compatible-mode/v1)
+    path_trim = path_low.rstrip("/")
+
+    # 1. Official dedicated provider hosts take precedence over generic path suffixes
+    #    (non-compatible-mode DashScope stays native; compatible-mode routes below).
+    if host_low == "bfl.ai" or host_low.endswith(".bfl.ai"):
+        return "bfl_flux"
+    if host_low == "fal.run" or host_low.endswith(".fal.run") or host_low == "fal.ai" or host_low.endswith(".fal.ai"):
+        return "fal_queue"
+    if host_low == "pollinations.ai" or host_low.endswith(".pollinations.ai"):
+        return "pollinations"
+    if host_low == "openrouter.ai" or host_low.endswith(".openrouter.ai"):
+        return "openai_chat"
+    if (
+        (
+            host_low in ("dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "maas.qianwenaiapi.com")
+            or host_low.endswith(".maas.aliyuncs.com")
+        )
+        and "/compatible-mode" not in path_low
+    ):
+        return "dashscope_image"
+
+    # 2. OpenAI compatible-mode endpoints: honor explicit path suffixes first, then model heuristics
     if "/compatible-mode" in path_low:
+        if path_trim.endswith("/chat/completions"):
+            return "openai_chat"
+        if path_trim.endswith("/images/generations"):
+            return "openai_generations"
+        if path_trim.endswith("/images/edits"):
+            return "openai_edits"
         return (
             "openai_edits"
             if ("edit" in model_low or "image-1" in model_low or "gpt-image" in model_low)
             else "openai_generations"
         )
-    # 2. OpenRouter and explicit /chat/completions MUST precede model-name heuristics (e.g. flux-kontext)
-    if host_low == "openrouter.ai" or host_low.endswith(".openrouter.ai") or path_low.rstrip("/").endswith("/chat/completions"):
+
+    # 3. Explicit endpoint suffixes on general relays
+    if path_trim.endswith("/chat/completions"):
         return "openai_chat"
-    # 2b. Explicit /images/generations endpoint suffix MUST resolve to openai_generations
-    if path_low.rstrip("/").endswith("/images/generations"):
+    if path_trim.endswith("/images/generations"):
         return "openai_generations"
-    # 2c. Explicit /images/edits endpoint suffix MUST resolve to openai_edits
-    if path_low.rstrip("/").endswith("/images/edits"):
+    if path_trim.endswith("/images/edits"):
         return "openai_edits"
-    # 3. Regional / global BFL Flux
-    if host_low == "bfl.ai" or host_low.endswith(".bfl.ai"):
-        return "bfl_flux"
-    # 4. Fal Queue
-    if host_low == "fal.run" or host_low.endswith(".fal.run") or host_low == "fal.ai" or host_low.endswith(".fal.ai"):
-        return "fal_queue"
-    # 5. Pollinations
-    if host_low == "pollinations.ai" or host_low.endswith(".pollinations.ai"):
-        return "pollinations"
-    # 6. ComfyUI (:8188 or /prompt path)
-    if port == 8188 or path_low.rstrip("/").endswith("/prompt"):
+    # 4. ComfyUI (:8188 or /prompt path)
+    if port == 8188 or path_trim.endswith("/prompt"):
         return "comfyui"
-    # 7. DashScope & QwenCloud native (non-compatible-mode)
-    if (
-        host_low in ("dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "maas.qianwenaiapi.com")
-        or host_low.endswith(".maas.aliyuncs.com")
-    ):
-        return "dashscope_image"
-    # 8. SiliconFlow -> OpenAI generations
+    # 5. SiliconFlow -> OpenAI generations
     if (
         host_low in ("siliconflow.cn", "siliconflow.com")
         or host_low.endswith(".siliconflow.cn")
         or host_low.endswith(".siliconflow.com")
     ):
         return "openai_generations"
-    # 9. Volcengine Ark / BytePlus -> OpenAI generations
+    # 6. Volcengine Ark / BytePlus -> OpenAI generations (strict domain boundary; no bare `ark.*`)
     if (
-        host_low.startswith("ark.")
-        or host_low == "volces.com"
+        host_low == "volces.com"
         or host_low.endswith(".volces.com")
         or host_low == "bytepluses.com"
         or host_low.endswith(".bytepluses.com")
@@ -1797,9 +1878,9 @@ def apply_tunnel_headers(
             out.setdefault("CF-Access-Client-Secret", exp_sec)
         return out
 
-    if allow_cf_access_env or allowed_origins:
+    if allow_cf_access_env or allowed_origins is not None:
         origin_ok = False
-        if allowed_origins:
+        if allowed_origins is not None:
             cur_origin = normalized_origin_key(url)
             allowed_norm = {
                 (item if isinstance(item, tuple) else normalized_origin_key(str(item)))
@@ -1818,7 +1899,7 @@ def apply_tunnel_headers(
                 }
                 origin_ok = cur_origin in allowed_norm
             else:
-                origin_ok = True
+                origin_ok = False
         if origin_ok:
             env_id = (os.environ.get("NAIWA_CF_ACCESS_CLIENT_ID") or "").strip()
             env_sec = (os.environ.get("NAIWA_CF_ACCESS_CLIENT_SECRET") or "").strip()
@@ -2451,38 +2532,85 @@ def _decompress_gzip_or_deflate(raw_iter: Any, encoding: str, max_bytes: int) ->
     wbits = (16 + zlib.MAX_WBITS) if is_gzip else zlib.MAX_WBITS
     label = "Gzip" if is_gzip else "Deflate"
 
+    raw_retry_cap = min(max_bytes, 2 * 1024 * 1024)
     raw_chunks: list[bytes] | None = [] if not is_gzip else None
+    raw_buffered = 0
     decomp = zlib.decompressobj(wbits)
     out_chunks: list[bytes] = []
     total = 0
     saw_data = False
+    saw_member_eof = False
+    fed_since_reset = False
     try:
         for chunk in raw_iter:
             if not chunk:
                 continue
             saw_data = True
             if raw_chunks is not None:
-                raw_chunks.append(chunk)
+                if raw_buffered + len(chunk) <= raw_retry_cap:
+                    raw_chunks.append(chunk)
+                    raw_buffered += len(chunk)
+                else:
+                    # Avoid holding a full second copy of multi-MB bad deflate streams in memory
+                    raw_chunks = None
             pending = chunk
             while pending:
                 rem = max_bytes - total
+                fed_since_reset = True
                 piece = decomp.decompress(pending, rem + 1)
                 total += len(piece)
                 if total > max_bytes:
                     raise RuntimeError(f"响应 {label} 解压后体积超出安全上限（{limit_mb} MB）。")
                 if piece:
                     out_chunks.append(piece)
-                pending = decomp.unconsumed_tail
+                if is_gzip and decomp.eof:
+                    saw_member_eof = True
+                    leftover = decomp.unused_data
+                    decomp = zlib.decompressobj(wbits)
+                    fed_since_reset = False
+                    pending = leftover
+                else:
+                    pending = decomp.unconsumed_tail
         if not saw_data:
             return b""
-        rem = max_bytes - total
-        tail = decomp.flush(rem + 1)
-        total += len(tail)
-        if total > max_bytes:
-            raise RuntimeError(f"响应 {label} 解压后体积超出安全上限（{limit_mb} MB）。")
-        if tail:
-            out_chunks.append(tail)
-        if not decomp.eof:
+        if not is_gzip or fed_since_reset:
+            rem = max_bytes - total
+            tail = decomp.flush(rem + 1)
+            total += len(tail)
+            if total > max_bytes:
+                raise RuntimeError(f"响应 {label} 解压后体积超出安全上限（{limit_mb} MB）。")
+            if tail:
+                out_chunks.append(tail)
+            if is_gzip and decomp.eof:
+                saw_member_eof = True
+                leftover = decomp.unused_data
+                fed_since_reset = False
+                while leftover:
+                    decomp = zlib.decompressobj(wbits)
+                    fed_since_reset = True
+                    rem = max_bytes - total
+                    piece = decomp.decompress(leftover, rem + 1)
+                    total += len(piece)
+                    if total > max_bytes:
+                        raise RuntimeError(f"响应 {label} 解压后体积超出安全上限（{limit_mb} MB）。")
+                    if piece:
+                        out_chunks.append(piece)
+                    if not decomp.eof:
+                        tail2 = decomp.flush(max_bytes - total + 1)
+                        total += len(tail2)
+                        if total > max_bytes:
+                            raise RuntimeError(f"响应 {label} 解压后体积超出安全上限（{limit_mb} MB）。")
+                        if tail2:
+                            out_chunks.append(tail2)
+                    if not decomp.eof:
+                        raise RuntimeError(f"响应 {label} 解压数据不完整或已损坏。")
+                    saw_member_eof = True
+                    leftover = decomp.unused_data
+                    fed_since_reset = False
+        if is_gzip:
+            if fed_since_reset or not saw_member_eof:
+                raise RuntimeError(f"响应 {label} 解压数据不完整或已损坏。")
+        elif not decomp.eof:
             raise RuntimeError(f"响应 {label} 解压数据不完整或已损坏。")
         return b"".join(out_chunks)
     except RuntimeError:
@@ -2578,16 +2706,147 @@ def _decompress_brotli(raw_iter: Any, max_bytes: int) -> bytes:
         raise RuntimeError(f"响应 Brotli 解压失败：{exc}") from exc
 
 
-class _ChunkIterReader(io.RawIOBase):
-    """Adapts a chunk iterator into a readable stream for `zstandard.stream_reader`."""
+class _ZstdFrameTracker:
+    """O(1)-memory RFC 8878 Zstd frame boundary validator for streaming decompression."""
 
-    def __init__(self, chunk_iter: Any, *, capture_cap: int = 8 * 1024 * 1024) -> None:
+    _STATE_MAGIC = 0
+    _STATE_SKIP_LEN = 1
+    _STATE_SKIP_BODY = 2
+    _STATE_FHD = 3
+    _STATE_HDR_REST = 4
+    _STATE_BLOCK_HDR = 5
+    _STATE_BLOCK_BODY = 6
+    _STATE_CHECKSUM = 7
+
+    def __init__(self) -> None:
+        self._state = self._STATE_MAGIC
+        self._buf = bytearray()
+        self._need = 4
+        self._skip_rem = 0
+        self._has_checksum = False
+        self._last_block = False
+        self.frames_completed = 0
+        self.invalid = False
+
+    def feed(self, data: bytes | bytearray | memoryview) -> None:
+        if self.invalid or not data:
+            return
+        mv = memoryview(data)
+        pos = 0
+        n = len(mv)
+        while pos < n and not self.invalid:
+            if self._state in (self._STATE_SKIP_BODY, self._STATE_BLOCK_BODY):
+                take = min(self._skip_rem, n - pos)
+                self._skip_rem -= take
+                pos += take
+                if self._skip_rem == 0:
+                    if self._state == self._STATE_SKIP_BODY:
+                        self.frames_completed += 1
+                        self._state = self._STATE_MAGIC
+                        self._need = 4
+                    elif self._last_block:
+                        if self._has_checksum:
+                            self._state = self._STATE_CHECKSUM
+                            self._need = 4
+                        else:
+                            self.frames_completed += 1
+                            self._state = self._STATE_MAGIC
+                            self._need = 4
+                    else:
+                        self._state = self._STATE_BLOCK_HDR
+                        self._need = 3
+                continue
+
+            take = min(self._need - len(self._buf), n - pos)
+            self._buf.extend(mv[pos : pos + take])
+            pos += take
+            if len(self._buf) < self._need:
+                return
+
+            raw = bytes(self._buf)
+            self._buf.clear()
+            if self._state == self._STATE_MAGIC:
+                magic = int.from_bytes(raw, "little")
+                if magic == 0xFD2FB528:
+                    self._state = self._STATE_FHD
+                    self._need = 1
+                elif 0x184D2A50 <= magic <= 0x184D2A5F:
+                    self._state = self._STATE_SKIP_LEN
+                    self._need = 4
+                else:
+                    self.invalid = True
+            elif self._state == self._STATE_SKIP_LEN:
+                skip_len = int.from_bytes(raw, "little")
+                if skip_len == 0:
+                    self.frames_completed += 1
+                    self._state = self._STATE_MAGIC
+                    self._need = 4
+                else:
+                    self._skip_rem = skip_len
+                    self._state = self._STATE_SKIP_BODY
+            elif self._state == self._STATE_FHD:
+                fhd = raw[0]
+                if (fhd >> 3) & 0x01:
+                    self.invalid = True
+                    continue
+                fcs_flag = (fhd >> 6) & 0x03
+                single_seg = (fhd >> 5) & 0x01
+                self._has_checksum = bool((fhd >> 2) & 0x01)
+                dict_id_flag = fhd & 0x03
+                win_len = 0 if single_seg else 1
+                dict_len = (0, 1, 2, 4)[dict_id_flag]
+                fcs_len = (1 if single_seg else 0, 2, 4, 8)[fcs_flag]
+                hdr_rest = win_len + dict_len + fcs_len
+                if hdr_rest == 0:
+                    self._state = self._STATE_BLOCK_HDR
+                    self._need = 3
+                else:
+                    self._state = self._STATE_HDR_REST
+                    self._need = hdr_rest
+            elif self._state == self._STATE_HDR_REST:
+                self._state = self._STATE_BLOCK_HDR
+                self._need = 3
+            elif self._state == self._STATE_BLOCK_HDR:
+                bh = raw[0] | (raw[1] << 8) | (raw[2] << 16)
+                self._last_block = bool(bh & 0x01)
+                block_type = (bh >> 1) & 0x03
+                block_size = bh >> 3
+                if block_type == 3:
+                    self.invalid = True
+                    continue
+                payload_len = 1 if block_type == 1 else block_size
+                if payload_len == 0:
+                    if self._last_block:
+                        if self._has_checksum:
+                            self._state = self._STATE_CHECKSUM
+                            self._need = 4
+                        else:
+                            self.frames_completed += 1
+                            self._state = self._STATE_MAGIC
+                            self._need = 4
+                    else:
+                        self._state = self._STATE_BLOCK_HDR
+                        self._need = 3
+                else:
+                    self._skip_rem = payload_len
+                    self._state = self._STATE_BLOCK_BODY
+            elif self._state == self._STATE_CHECKSUM:
+                self.frames_completed += 1
+                self._state = self._STATE_MAGIC
+                self._need = 4
+
+    def is_clean_eof(self) -> bool:
+        return (not self.invalid) and self.frames_completed > 0 and self._state == self._STATE_MAGIC and not self._buf
+
+
+class _ChunkIterReader(io.RawIOBase):
+    """Adapts a chunk iterator into a readable stream with O(1)-memory Zstd frame validation."""
+
+    def __init__(self, chunk_iter: Any) -> None:
         self._iter = iter(chunk_iter)
         self._buf = b""
         self.saw_data = False
-        self._capture_cap = capture_cap
-        self.captured = bytearray()
-        self.capture_overflow = False
+        self.tracker = _ZstdFrameTracker()
 
     def readable(self) -> bool:
         return True
@@ -2604,21 +2863,26 @@ class _ChunkIterReader(io.RawIOBase):
                 except StopIteration:
                     return 0
             self.saw_data = True
-            if not self.capture_overflow:
-                if len(self.captured) + len(nxt) <= self._capture_cap:
-                    self.captured.extend(nxt)
-                else:
-                    self.capture_overflow = True
-                    self.captured.clear()
             self._buf = nxt
         n = min(len(b), len(self._buf))
-        b[:n] = self._buf[:n]
+        chunk = self._buf[:n]
+        b[:n] = chunk
         self._buf = self._buf[n:]
+        self.tracker.feed(chunk)
         return n
+
+    def has_unread_data(self) -> bool:
+        if self._buf:
+            return True
+        for nxt in self._iter:
+            if nxt:
+                self.saw_data = True
+                return True
+        return False
 
 
 def _decompress_zstd(raw_iter: Any, max_bytes: int) -> bytes:
-    """Strictly bounded streaming Zstd decompression rejecting bombs, corrupt headers & truncated frames."""
+    """Strictly bounded streaming Zstd decompression rejecting bombs, corrupt headers & truncated frames of any size."""
     try:
         import zstandard  # type: ignore[import-not-found]
     except ImportError as exc:
@@ -2641,15 +2905,9 @@ def _decompress_zstd(raw_iter: Any, max_bytes: int) -> bytes:
                 out_chunks.append(piece)
         if not src.saw_data:
             return b""
-        # Verify frame completeness (`eof=True`) because python-zstandard stream_reader returns b"" silently on truncated/corrupt headers
-        if not src.capture_overflow and src.captured:
-            rem_bytes = bytes(src.captured)
-            while rem_bytes:
-                do = dctx.decompressobj(write_size=16384)
-                do.decompress(rem_bytes)
-                if not do.eof:
-                    raise RuntimeError("响应 Zstd 解压数据不完整或已损坏。")
-                rem_bytes = do.unused_data
+        # Streaming RFC 8878 frame verification detects truncated/corrupt frames even above 8 MB with O(1) memory
+        if src.has_unread_data() or not src.tracker.is_clean_eof():
+            raise RuntimeError("响应 Zstd 解压数据不完整或已损坏。")
         return b"".join(out_chunks)
     except RuntimeError:
         raise
@@ -2937,6 +3195,8 @@ def _classify_error_category(
             "insufficient_balance",
             "credit balance",
             "requires more credits",
+            "exceeded your current quota",
+            "current quota",
             "quota exceeded",
             "out of quota",
             "account overdue",

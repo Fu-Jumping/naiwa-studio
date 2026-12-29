@@ -481,6 +481,11 @@ def sniff_magic_bytes(data: bytes) -> str:
             end = min(ext_size, len(head)) if ext_size >= 24 else len(head)
             brand = head[16:20].lower()
             compat_start = 24
+        elif box_size == 0:
+            # ISO BMFF: box_size == 0 means the ftyp box extends to the end of the file/buffer
+            brand = head[8:12].lower()
+            end = len(head)
+            compat_start = 16
         else:
             brand = head[8:12].lower()
             end = min(box_size, len(head)) if box_size >= 16 else 16
@@ -492,7 +497,8 @@ def sniff_magic_bytes(data: bytes) -> str:
             return "heic"
         return "mp4"
 
-    sample = data[:2048]
+    sample_cap = 65536 if data[:256].lstrip(b"\xef\xbb\xbf \t\r\n").startswith((b"<!--", b"<?xml")) else 2048
+    sample = data[:sample_cap]
     stripped = _strip_leading_markup_comments(sample)
     low = stripped.lower()
     if stripped.startswith(b"#EXTM3U"):
@@ -506,7 +512,7 @@ def sniff_magic_bytes(data: bytes) -> str:
             after_low = after_decl.lower()
             if after_low.startswith((b"<svg", b"<!doctype svg")) or b"<svg" in after_low:
                 return "svg"
-        if b"<svg" in data[:4096].lower():
+        if b"<svg" in sample.lower():
             return "svg"
         return "xml"
     if low.startswith((b"<!doctype html", b"<html")):
@@ -664,7 +670,7 @@ _SSE_KEEPALIVE_ONLY_RE = re.compile(
     r":\s*(?:keep-?alive|openrouter\s+processing|ping)\s*",
     re.IGNORECASE,
 )
-_SSE_TOP_LEVEL_RESET_KEYS: frozenset[str] = frozenset({"choices", "candidates", "output", "object", "error"})
+_SSE_TOP_LEVEL_RESET_KEYS: frozenset[str] = frozenset({"choices", "candidates", "output", "object", "error", "data"})
 
 
 def _is_sse_keepalive_payload(s: str) -> bool:
@@ -747,14 +753,17 @@ def parse_sse_stream(
 ) -> dict[str, Any]:
     """Parse SSE / NDJSON / Gemini JSON-array streams in O(N) time with keepalive & draft/thought isolation."""
     if isinstance(raw_text_or_lines, bytes):
+        if max_total_bytes > 0 and len(raw_text_or_lines) > max_total_bytes:
+            raise ValueError(f"SSE 流体积超过安全上限（{max_total_bytes // (1024 * 1024)} MB）。")
         text = _decode_bytes(raw_text_or_lines, content_type=content_type)
     elif isinstance(raw_text_or_lines, list):
         text = "\n".join(raw_text_or_lines)
     else:
         text = raw_text_or_lines or ""
 
-    if max_total_bytes > 0 and len(text) > max_total_bytes:
-        raise ValueError(f"SSE 流体积超过安全上限（{max_total_bytes // (1024 * 1024)} MB）。")
+    if max_total_bytes > 0:
+        if len(text) > max_total_bytes or (len(text) * 4 > max_total_bytes and len(text.encode("utf-8")) > max_total_bytes):
+            raise ValueError(f"SSE 流体积超过安全上限（{max_total_bytes // (1024 * 1024)} MB）。")
 
     text = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     result: dict[str, Any] = {
@@ -846,7 +855,11 @@ def parse_sse_stream(
 
     def _append_pending(chunk: str) -> None:
         nonlocal pending_bytes, in_unclosed_json, brace_depth, in_str, esc
-        chunk_len = len(chunk) + (1 if pending_data else 0)
+        chunk_len = (
+            len(chunk.encode("utf-8"))
+            if (max_event_bytes > 0 and pending_bytes + len(chunk) * 4 > max_event_bytes)
+            else len(chunk)
+        ) + (1 if pending_data else 0)
         if max_event_bytes > 0 and pending_bytes + chunk_len > max_event_bytes:
             raise ValueError(f"单条 SSE 事件体积超过安全上限（{max_event_bytes // (1024 * 1024)} MB）。")
         first_chunk = not pending_data
@@ -1095,6 +1108,18 @@ def _ingest_sse_json(
             parts = (cand.get("content") or {}).get("parts") if isinstance(cand.get("content"), dict) else None
             if isinstance(parts, list):
                 _extract_gemini_parts(parts, result["final_images"], result["thought_images"], content_chunks)
+
+    # OpenAI Images/Media top-level `data[]` inside SSE frame
+    data_list = obj.get("data")
+    if isinstance(data_list, list):
+        for entry in data_list:
+            if not isinstance(entry, dict):
+                continue
+            b64_val = entry.get("b64_json") or entry.get("base64_json")
+            if b64_val:
+                result["final_images"].append({"b64": str(b64_val), "mime": "image/png"})
+            elif entry.get("url"):
+                result["final_images"].append(_make_url_or_data_uri(entry["url"], "sse.data.url"))
 
     # Anthropic Messages SSE image block
     if obj.get("type") == "image" and isinstance(obj.get("source"), dict):
@@ -1415,7 +1440,7 @@ def _walk_json_media(
             elif len(s_val) > 100:
                 child_target.append({"b64": s_val, "source": "image_b64"})
             continue
-        if k_low in _SINGLE_URL_KEYS:
+        if k_low in _SINGLE_URL_KEYS and not (isinstance(v, list) and k_low in _ARRAY_MEDIA_KEYS):
             if isinstance(v, str) and v.strip():
                 u = _clean_extracted_url(v)
                 tgt = _pick_target_for_url(u)
@@ -1477,13 +1502,16 @@ def extract_media_candidates(
             if "encrypted" in err_l or "password" in err_l:
                 raise RuntimeError("压缩包已加密，需要密码无法解压。") from exc
             raise
-        except (zipfile.BadZipFile, OSError, Image.UnidentifiedImageError, Image.DecompressionBombError, ValueError) as exc:
+        except Image.DecompressionBombError as exc:
+            raise RuntimeError(f"压缩包内图片触发解压炸弹安全上限：{exc}") from exc
+        except (zipfile.BadZipFile, OSError, Image.UnidentifiedImageError, ValueError) as exc:
             msg = str(exc)
+            msg_low = msg.lower()
             warnings.append(f"压缩包解压失败：{msg}")
             if any(
                 kw in msg
                 for kw in ("上限", "炸弹", "符号链接", "重名", "冲突", "规范化", "非法文件名", "非法路径", "加密", "密码")
-            ):
+            ) or "decompression bomb" in msg_low or "exceeds limit" in msg_low:
                 raise RuntimeError(msg) from exc
         else:
             return {
@@ -1613,14 +1641,33 @@ def extract_media_candidates(
         # P1: Strong-typed OpenAI / Responses / Gemini / OpenRouter / MiniMax / AiHubMix fields
         if isinstance(raw_payload.get("data"), list):
             for entry in raw_payload["data"]:
-                if isinstance(entry, dict):
-                    b64_val = entry.get("b64_json") or entry.get("base64_json")
-                    if b64_val:
-                        _add_primary({"b64": str(b64_val), "source": "data.b64_json" if entry.get("b64_json") else "data.base64_json"})
-                    elif entry.get("url"):
-                        u = _clean_extracted_url(str(entry["url"]))
-                        item = {"data_uri": u} if u.startswith("data:") else {"url": u}
-                        item["source"] = "data.url"
+                if not isinstance(entry, dict):
+                    continue
+                b64_val = entry.get("b64_json") or entry.get("base64_json")
+                entry_type = str(entry.get("type") or entry.get("mime_type") or entry.get("mimeType") or "").strip().lower()
+                if b64_val:
+                    b64_s = str(b64_val).strip()
+                    if media_kind == "video":
+                        # Filter pure image b64_json in video mode; only accept explicit video data URIs
+                        if b64_s.lower().startswith("data:video/"):
+                            _add_primary({"data_uri": b64_s, "source": "data.b64_json" if entry.get("b64_json") else "data.base64_json"})
+                    else:
+                        _add_primary({"b64": b64_s, "source": "data.b64_json" if entry.get("b64_json") else "data.base64_json"})
+                        continue
+                if entry.get("url"):
+                    u = _clean_extracted_url(str(entry["url"]))
+                    item = {"data_uri": u} if u.startswith("data:") else {"url": u}
+                    item["source"] = "data.url"
+                    is_img_entry = (
+                        u.lower().startswith("data:image/")
+                        or entry_type.startswith("image")
+                        or entry_type in ("poster", "thumbnail", "thumb", "cover", "preview")
+                        or (_url_looks_image(u) and not _url_looks_video(u))
+                    )
+                    if media_kind == "video" and is_img_entry:
+                        if _filter_and_classify_item(item, blacklist, api_base=api_base):
+                            auxiliary.append(item)
+                    else:
                         _add_primary(item)
         elif isinstance(raw_payload.get("data"), dict) and media_kind != "video":
             img_b64_node = raw_payload["data"].get("image_base64")
@@ -1821,12 +1868,11 @@ def inspect_image_quality(
             rgba = frame.convert("RGBA")
             bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
             rgb = Image.alpha_composite(bg, rgba).convert("RGB")
-        elif frame.mode in ("I;16", "I;16L", "I;16B", "I;16N"):
-            rgb = frame.point(lambda v: v * (1.0 / 256.0)).convert("L").convert("RGB")
-        elif frame.mode == "I":
-            _lo, hi = frame.getextrema()
+        elif frame.mode in ("I;16", "I;16L", "I;16B", "I;16N", "I"):
+            im_i = frame.convert("I") if frame.mode != "I" else frame
+            _lo, hi = im_i.getextrema()
             scale = (1.0 / 256.0) if hi > 255 else 1.0
-            rgb = frame.point(lambda v: v * scale).convert("L").convert("RGB")
+            rgb = im_i.point(lambda v: v * scale).convert("L").convert("RGB")
         else:
             rgb = frame.convert("RGB")
         stat = ImageStat.Stat(rgb)

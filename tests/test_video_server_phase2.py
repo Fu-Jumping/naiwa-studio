@@ -1396,6 +1396,177 @@ class TestVideoServerPhase2(unittest.TestCase):
             any(r.get("task_id") == "tid-inflight-01" and r.get("key_index") == 1 for r in self.server.storage.list_cloud_video_jobs())
         )
 
+    def test_pause_for_shutdown_and_submit_never_resurrect_cancelled_job(self) -> None:
+        sid = self.server.storage.list_sessions()[0]["id"]
+        _, rid, _, _ = self.server.storage.begin_run_in_session(sid, {"kind": "video", "charIds": ["naiwa"]})
+        jid = "vjob_race_pause_01"
+        cancel_ev = threading.Event()
+        job = {
+            "id": jid,
+            "jobType": "video",
+            "status": "running",
+            "provider": "dashscope_wan",
+            "model": "wan2.6-i2v-flash",
+            "mode": "t2v",
+            "sessionId": sid,
+            "runId": rid,
+            "sourceWorkId": None,
+            "items": [],
+            "warnings": [],
+            "traceIds": {},
+            "remoteTaskId": "tid_race_01",
+            "submitting": False,
+            "cancelRequested": False,
+        }
+        self.server.storage.save_cloud_video_job({
+            "job_id": jid,
+            "task_id": "tid_race_01",
+            "provider": "dashscope_wan",
+            "model": "wan2.6-i2v-flash",
+            "api_base": f"{self.mock.base}/api/v1",
+            "submitted_at": time.time(),
+        })
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs[jid] = job
+            self.server.video_jobs._cancels[jid] = cancel_ev
+
+        # Cancel BEFORE pause -> pause MUST NOT resurrect the record or overwrite status to interrupted
+        self.assertTrue(self.server.video_jobs.cancel_job(jid))
+        self.server.video_jobs._pause_for_shutdown(jid, job)
+        self.assertEqual(job["status"], "cancelled")
+        self.assertFalse(any(r.get("job_id") == jid for r in self.server.storage.list_cloud_video_jobs()))
+
+        # Race in on_task_submitted: cancel happens while save_cloud_video_job executes -> post-check removes record
+        jid2 = "vjob_race_submit_02"
+        cancel_ev2 = threading.Event()
+        orig_save = self.server.storage.save_cloud_video_job
+
+        def _save_then_cancel(rec: dict[str, Any]) -> None:
+            orig_save(rec)
+            if rec.get("job_id") == jid2:
+                cancel_ev2.set()
+
+        from app.video_backends import VideoGenRequest
+
+        class _RaceSubmitAdapter:
+            api_base = f"{self.mock.base}/api/v1"
+            exact_url = False
+            dialect = "auto"
+            auth_mode = "auto"
+            key_pool_mode = "client_rotate"
+
+            def export_task_meta(self, tid: str) -> dict[str, Any]:
+                return {}
+
+            def generate_video(self, req, out_mp4, **kw):
+                kw["on_task_submitted"]("tid_race_02")
+                raise InterruptedError("cancelled")
+
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs[jid2] = {
+                "id": jid2,
+                "jobType": "video",
+                "status": "queued",
+                "provider": "dashscope_wan",
+                "model": "wan2.6-i2v-flash",
+                "mode": "t2v",
+                "sessionId": sid,
+                "runId": rid,
+                "sourceWorkId": None,
+                "items": [],
+                "warnings": [],
+                "traceIds": {},
+                "remoteTaskId": "",
+                "submitting": False,
+                "cancelRequested": False,
+                "_spec": {
+                    "adapter": _RaceSubmitAdapter(),
+                    "req": VideoGenRequest(prompt="test", mode="t2v", duration_sec=5, resolution="720P"),
+                    "charIds": ["naiwa"],
+                    "label": "竞态测试",
+                    "sourceImgUrl": "",
+                    "autoGif": False,
+                },
+            }
+            self.server.video_jobs._cancels[jid2] = cancel_ev2
+        with patch.object(self.server.storage, "save_cloud_video_job", side_effect=_save_then_cancel):
+            self.server.video_jobs._execute_job(jid2)
+        self.assertFalse(any(r.get("job_id") == jid2 for r in self.server.storage.list_cloud_video_jobs()))
+        self.assertEqual(self.server.video_jobs._jobs[jid2]["status"], "cancelled")
+
+    def test_recovery_reuses_valid_local_mp4_and_rejects_escape(self) -> None:
+        sid = self.server.storage.list_sessions()[0]["id"]
+        _, rid, _, _ = self.server.storage.begin_run_in_session(sid, {"kind": "video", "charIds": ["naiwa"]})
+        local_name = "vid_saved_local_test.mp4"
+        local_file = self.server.storage.outputs_dir / local_name
+        local_file.write_bytes(self.mp4_bytes)
+
+        # Escape / empty / missing files MUST report hasLocalMp4=False
+        for bad_name, expected in (("../outside.mp4", False), ("missing_nope.mp4", False)):
+            self.server.storage.save_cloud_video_job({
+                "job_id": f"vjob_bad_{abs(hash(bad_name))}",
+                "task_id": f"tid_bad_{abs(hash(bad_name))}",
+                "provider": "dashscope_wan",
+                "model": "wan2.6-i2v-flash",
+                "api_base": f"{self.mock.base}/api/v1",
+                "submitted_at": time.time(),
+                "local_mp4_path": bad_name,
+            })
+        jobs_list = self.server.video_jobs.get_recovery_jobs()
+        for row in jobs_list:
+            if row["jobId"].startswith("vjob_bad_"):
+                self.assertFalse(row["hasLocalMp4"])
+
+        # Valid local MP4 skips create_video_backend and finalizes even when submitted_at is >24h old
+        jid = "vjob_local_mp4_ok"
+        self.server.storage.save_cloud_video_job({
+            "job_id": jid,
+            "task_id": "tid_local_mp4_ok",
+            "provider": "dashscope_wan",
+            "model": "wan2.6-i2v-flash",
+            "api_base": f"{self.mock.base}/api/v1",
+            "mode": "t2v",
+            "duration_sec": 2,
+            "resolution": "720P",
+            "session_id": sid,
+            "run_id": rid,
+            "char_ids": ["naiwa"],
+            "label": "本地复用测试",
+            "submitted_at": time.time() - 90000,
+            "local_mp4_path": local_name,
+        })
+        rec_rows = self.server.video_jobs.get_recovery_jobs()
+        target_row = next(r for r in rec_rows if r["jobId"] == jid)
+        self.assertTrue(target_row["hasLocalMp4"])
+        self.assertTrue(target_row["recoverable"])
+        self.assertFalse(target_row["expired"])
+
+        rec_full = next(r for r in self.server.storage.list_cloud_video_jobs() if r["job_id"] == jid)
+        cancel_ev = threading.Event()
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs[jid] = {
+                "id": jid,
+                "jobType": "video",
+                "status": "queued",
+                "provider": "dashscope_wan",
+                "model": "wan2.6-i2v-flash",
+                "mode": "t2v",
+                "sessionId": sid,
+                "runId": rid,
+                "sourceWorkId": None,
+                "items": [],
+                "warnings": [],
+                "traceIds": {},
+                "remoteTaskId": "tid_local_mp4_ok",
+                "submitting": False,
+                "cancelRequested": False,
+            }
+            self.server.video_jobs._cancels[jid] = cancel_ev
+        with patch("app.server.create_video_backend", side_effect=AssertionError("must not recreate backend when local MP4 exists")):
+            self.server.video_jobs._resume_persisted_job(jid, rec_full)
+        self.assertEqual(self.server.video_jobs._jobs[jid]["status"], "completed")
+        self.assertTrue(self.server.video_jobs._jobs[jid]["items"][0]["video"].endswith(local_name))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1155,6 +1155,386 @@ class TestWebE2E(unittest.TestCase):
         self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
         self.assertEqual(failed_reqs, [], f"HTTP >=400 requests: {failed_reqs}")
 
+    def test_fe_e2e_audit_regressions(self) -> None:
+        """Cover all 8 fixes from audit-fe-e2e: multi-key manager, cross-tab sync, video import, recovery retry, popover Escape, toast geometry, and P3 checks."""
+        import urllib.parse
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class _MultiKeyCloudHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def do_GET(self) -> None:
+                auth = self.headers.get("Authorization") or ""
+                if "sk-bad-" in auth:
+                    raw = json.dumps({"error": {"message": "invalid key"}}).encode("utf-8")
+                    self.send_response(401)
+                else:
+                    raw = json.dumps({"data": [{"id": "gpt-image-1"}]}).encode("utf-8")
+                    self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        kmock = ThreadingHTTPServer(("127.0.0.1", 0), _MultiKeyCloudHandler)
+        kbase = f"http://127.0.0.1:{kmock.server_address[1]}/v1"
+        kthread = threading.Thread(target=kmock.serve_forever, daemon=True)
+        kthread.start()
+
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        try:
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True)
+                ctx = None
+                try:
+                    ctx = browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="dark")
+                    tab1 = ctx.new_page()
+                    tab2 = ctx.new_page()
+                    for pg in (tab1, tab2):
+                        pg.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+                        pg.on("pageerror", lambda e: page_errors.append(str(e)))
+
+                    tab1.goto(self.url, wait_until="networkidle")
+                    tab2.goto(self.url, wait_until="networkidle")
+
+                    # Seed saved DashScope video provider + key for video import tests
+                    self.server.storage.update_settings(
+                        {
+                            "video_provider": "dashscope_wan",
+                            "video_api_base": "https://dashscope.aliyuncs.com/api/v1",
+                            "video_model": "wan2.6-i2v-flash",
+                            "video_api_key": "sk-old-dashscope-key",
+                        }
+                    )
+                    tab1.reload(wait_until="networkidle")
+                    tab2.reload(wait_until="networkidle")
+
+                    # --- Fix 1 & Fix 3: Multi-key manager (duplicates, uncheck/recheck order, delete, add, check_all_keys, clear meta) ---
+                    tab1.locator("#open-engine-btn").click()
+                    tab1.wait_for_function("() => document.querySelector('#settings-dialog')?.open === true", timeout=5000)
+                    tab1.locator("#cloud-key-manager-btn").click()
+                    tab1.locator("#cloud-url-input").fill(kbase)
+                    tab1.locator("#cloud-key-input").fill("sk-dup-aaaa1111, sk-dup-aaaa1111, sk-other-bbbb2222")
+                    tab1.locator("#cloud-key-input").dispatch_event("input")
+
+                    rows = tab1.locator("#cloud-key-manager-panel .key-manager-row")
+                    self.assertEqual(rows.count(), 3)
+                    self.assertIn("重复", rows.nth(1).inner_text())
+
+                    # Uncheck row #1 -> only row #1 disabled, duplicate row #2 remains active in #cloud-key-input
+                    rows.nth(0).locator("input[type='checkbox']").uncheck()
+                    self.assertEqual(tab1.locator("#cloud-key-input").input_value(), "sk-dup-aaaa1111, sk-other-bbbb2222")
+                    self.assertIn("已停用", rows.nth(0).inner_text())
+                    # Recheck row #1 -> restores exact original position
+                    rows.nth(0).locator("input[type='checkbox']").check()
+                    self.assertEqual(
+                        tab1.locator("#cloud-key-input").input_value(),
+                        "sk-dup-aaaa1111, sk-dup-aaaa1111, sk-other-bbbb2222",
+                    )
+                    # Delete row #1 -> no pageerror, only 1 duplicate removed
+                    rows.nth(0).locator("button[aria-label^='移除密钥']").click()
+                    self.assertEqual(tab1.locator("#cloud-key-input").input_value(), "sk-dup-aaaa1111, sk-other-bbbb2222")
+                    self.assertEqual(page_errors, [])
+                    # Add a key via panel add input -> no pageerror
+                    tab1.locator("#cloud-key-manager-panel input[type='password']").fill("sk-good-33333333")
+                    tab1.locator("#cloud-key-manager-panel button", has_text="添加").click()
+                    self.assertEqual(
+                        tab1.locator("#cloud-key-input").input_value(),
+                        "sk-dup-aaaa1111, sk-other-bbbb2222, sk-good-33333333",
+                    )
+                    self.assertEqual(page_errors, [])
+
+                    # Probe all keys via #cloud-check-all-keys-switch
+                    tab1.locator("#cloud-key-input").fill("sk-bad-99999999, sk-good-22222222")
+                    tab1.locator("#cloud-key-input").dispatch_event("input")
+                    tab1.locator("#cloud-check-all-keys-switch").check()
+                    captured_cloud_req: list[dict] = []
+                    def _cap_cloud(route):
+                        try:
+                            captured_cloud_req.append(json.loads(route.request.post_data or "{}"))
+                        except Exception:
+                            pass
+                        route.continue_()
+                    tab1.route("**/api/setup/test-cloud", _cap_cloud)
+                    tab1.locator("#test-cloud-btn").click()
+                    tab1.wait_for_function(
+                        "() => (document.querySelector('#cloud-test-result')?.textContent || '').includes('共检测 2 把密钥')",
+                        timeout=8000,
+                    )
+                    tab1.unroute("**/api/setup/test-cloud", _cap_cloud)
+                    self.assertTrue(captured_cloud_req and captured_cloud_req[-1].get("check_all_keys") is True)
+                    self.assertIn("异常", tab1.locator("#cloud-key-manager-panel .key-manager-row").nth(0).inner_text())
+                    self.assertIn("正常", tab1.locator("#cloud-key-manager-panel .key-manager-row").nth(1).inner_text())
+                    # Uncheck #1 before saving -> save -> close/reopen -> no lingering plaintext meta
+                    tab1.locator("#cloud-key-manager-panel .key-manager-row").nth(0).locator("input[type='checkbox']").uncheck()
+                    tab1.locator("#save-engine-settings-btn").click()
+                    tab1.wait_for_function(
+                        "() => document.querySelector('#cloud-key-input')?.value === ''",
+                        timeout=5000,
+                    )
+                    tab1.locator("#close-settings-btn").click()
+                    tab1.wait_for_function("() => !document.querySelector('#settings-dialog')?.open", timeout=5000)
+                    tab1.locator("#open-engine-btn").click()
+                    tab1.wait_for_function("() => document.querySelector('#settings-dialog')?.open === true", timeout=5000)
+                    tab1.locator("#cloud-key-manager-btn").click()
+                    self.assertEqual(tab1.locator("#cloud-key-manager-panel .key-manager-row").count(), 0)
+
+                    # Verify video #video-check-all-keys-switch sends check_all_keys: true
+                    tab1.locator("#video-check-all-keys-switch").check()
+                    captured_vid_req: list[dict] = []
+                    def _cap_vid(route):
+                        try:
+                            captured_vid_req.append(json.loads(route.request.post_data or "{}"))
+                        except Exception:
+                            pass
+                        route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": True, "message": "mock ok"}))
+                    tab1.route("**/api/setup/test-video", _cap_vid)
+                    tab1.locator("#test-video-btn").click()
+                    tab1.wait_for_function(
+                        "() => (document.querySelector('#video-test-result')?.textContent || '').includes('mock ok')",
+                        timeout=5000,
+                    )
+                    tab1.unroute("**/api/setup/test-video", _cap_vid)
+                    self.assertTrue(captured_vid_req and captured_vid_req[-1].get("check_all_keys") is True)
+
+                    # --- Fix 2: Cross-tab BroadcastChannel + visibilitychange hydrate clean tab without losing updates ---
+                    tab1.locator("#cloud-advanced-details > summary").click()
+                    tab1.locator("#video-advanced-details > summary").click()
+                    tab2.locator("#open-engine-btn").click()
+                    tab2.wait_for_function("() => document.querySelector('#settings-dialog')?.open === true", timeout=5000)
+                    tab2.locator("#cloud-advanced-details > summary").click()
+                    tab2.locator("#video-advanced-details > summary").click()
+                    tab1.locator("#cloud-custom-headers-input").fill('{"X-Tenant":"demo-a"}')
+                    tab1.locator("#video-custom-headers-input").fill('{"X-Video-Tenant":"vid-a"}')
+                    tab1.locator("#save-engine-settings-btn").click()
+                    tab2.wait_for_function(
+                        "() => (document.querySelector('#cloud-custom-headers-input')?.value || '').includes('demo-a')",
+                        timeout=8000,
+                    )
+                    # Saving engine settings must NOT have wiped unsaved video custom headers in tab1
+                    self.assertIn("vid-a", tab1.locator("#video-custom-headers-input").input_value())
+                    tab1.locator("#save-video-settings-btn").click()
+                    tab2.wait_for_function(
+                        "() => (document.querySelector('#video-custom-headers-input')?.value || '').includes('vid-a')",
+                        timeout=8000,
+                    )
+                    # Direct server update (no BroadcastChannel) + visibilitychange after throttle window
+                    self.server.storage.update_settings({"cloud_custom_headers": {"X-Tenant": "demo-b"}})
+                    tab2.wait_for_timeout(3150)
+                    tab2.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+                    tab2.wait_for_function(
+                        "() => (document.querySelector('#cloud-custom-headers-input')?.value || '').includes('demo-b')",
+                        timeout=8000,
+                    )
+                    # Dirty tab2 must NOT get clobbered by cross-tab update
+                    tab2.locator("#cloud-model-input").fill("unsaved-model-local")
+                    self.server.storage.update_settings({"cloud_custom_headers": {"X-Tenant": "demo-c"}})
+                    tab2.wait_for_timeout(3150)
+                    tab2.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+                    tab2.wait_for_timeout(400)
+                    self.assertEqual(tab2.locator("#cloud-model-input").input_value(), "unsaved-model-local")
+
+                    # --- Fix 4: Video paste import (no stale model/key/dialect, keeps exact_url & /video/generations) ---
+                    tab1.locator("#toggle-video-import-btn").click()
+                    tab1.locator("#video-import-textarea").fill("https://api.minimaxi.com/v1")
+                    tab1.locator("#apply-video-import-btn").click()
+                    tab1.wait_for_function(
+                        "() => document.querySelector('#video-provider-select')?.value === 'minimax_video'",
+                        timeout=5000,
+                    )
+                    self.assertTrue(tab1.locator("#video-custom-model-input").is_hidden())
+                    self.assertNotIn("wan2.6-i2v-flash", tab1.locator("#video-custom-model-input").input_value())
+                    self.assertTrue(tab1.locator("#clear-video-key-btn").is_hidden())
+                    self.assertIn("切换平台", tab1.locator("#video-key-input").get_attribute("placeholder") or "")
+
+                    # Switch to openai_video + kling_video, then import /video/generations relay
+                    tab1.locator("#video-provider-select").select_option("openai_video")
+                    tab1.locator("#video-dialect-select").select_option("kling_video")
+                    tab1.locator("#toggle-video-import-btn").click()
+                    tab1.locator("#video-import-textarea").fill("https://relay.example.com/v1/video/generations")
+                    tab1.locator("#apply-video-import-btn").click()
+                    tab1.wait_for_function(
+                        "() => document.querySelector('#video-dialect-select')?.value === 'newapi_video'",
+                        timeout=5000,
+                    )
+                    tab1.wait_for_function(
+                        "() => (document.querySelector('#video-endpoint-preview')?.textContent || '').includes('/video/generations')",
+                        timeout=5000,
+                    )
+                    self.assertNotIn("image2video", tab1.locator("#video-endpoint-preview").inner_text())
+
+                    # Trailing '#' keeps exact_url checked even if parse-import strips '#'
+                    tab1.locator("#toggle-video-import-btn").click()
+                    tab1.locator("#video-import-textarea").fill("https://dashscope.aliyuncs.com/api/v1#")
+                    tab1.locator("#apply-video-import-btn").click()
+                    tab1.wait_for_function(
+                        "() => document.querySelector('#video-exact-url-switch')?.checked === true",
+                        timeout=5000,
+                    )
+
+                    # --- Fix 5: Pending video recovery retry starts polling bare 202 job object ---
+                    recovery_polls: list[str] = []
+                    tab1.route(
+                        "**/api/video/recovery-jobs",
+                        lambda r: r.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps(
+                                {
+                                    "jobs": [
+                                        {
+                                            "jobId": "rec_live_002",
+                                            "label": "恢复测试视频",
+                                            "model": "wan2.6-i2v-flash",
+                                            "provider": "dashscope_wan",
+                                            "resolution": "720p",
+                                            "submittedAt": 1700000000,
+                                        }
+                                    ]
+                                }
+                            ),
+                        ),
+                    )
+                    tab1.route(
+                        "**/api/video/recovery-jobs/rec_live_002/retry",
+                        lambda r: r.fulfill(
+                            status=202,
+                            content_type="application/json",
+                            body=json.dumps(
+                                {
+                                    "id": "rec_live_002",
+                                    "sessionId": "s_rainy",
+                                    "runId": "r_1",
+                                    "status": "running",
+                                    "label": "恢复测试视频",
+                                }
+                            ),
+                        ),
+                    )
+                    def _poll_rec(route):
+                        recovery_polls.append(route.request.url)
+                        route.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps({"id": "rec_live_002", "status": "running"}),
+                        )
+                    tab1.route("**/api/jobs/rec_live_002", _poll_rec)
+                    tab1.locator("#open-recovery-jobs-btn").click()
+                    tab1.locator("#recovery-jobs-list button", has_text="重试恢复").click()
+                    tab1.wait_for_timeout(1200)
+                    self.assertTrue(any("rec_live_002" in u for u in recovery_polls), f"Expected poll for rec_live_002, got {recovery_polls}")
+
+                    # --- Fix 6: Escape with open popover='auto' inside #settings-dialog does NOT close settings ---
+                    tab1.evaluate("() => document.querySelector('#channel-popover')?.showPopover()")
+                    self.assertTrue(tab1.evaluate("() => document.querySelector('#channel-popover')?.matches(':popover-open')"))
+                    tab1.keyboard.press("Escape")
+                    tab1.wait_for_timeout(150)
+                    self.assertFalse(tab1.evaluate("() => document.querySelector('#channel-popover')?.matches(':popover-open')"))
+                    self.assertTrue(tab1.evaluate("() => document.querySelector('#settings-dialog')?.open"))
+                    def _accept_once(d: object) -> None:
+                        d.accept()  # type: ignore[attr-defined]
+                    tab1.on("dialog", _accept_once)
+                    try:
+                        tab1.keyboard.press("Escape")
+                        tab1.wait_for_function("() => !document.querySelector('#settings-dialog')?.open", timeout=5000)
+                    finally:
+                        tab1.remove_listener("dialog", _accept_once)
+
+                    # --- Fix 8: isSettingsDirty("video") detects non-default model even when serverSettings.video_model is empty ---
+                    def _blank_video_model(route):
+                        resp = route.fetch()
+                        data = resp.json()
+                        data["video_model"] = ""
+                        route.fulfill(response=resp, body=json.dumps(data))
+
+                    def _blank_video_model_boot(route):
+                        resp = route.fetch()
+                        data = resp.json()
+                        if isinstance(data.get("settings"), dict):
+                            data["settings"]["video_model"] = ""
+                        route.fulfill(response=resp, body=json.dumps(data))
+
+                    tab1.route("**/api/settings", _blank_video_model)
+                    tab1.route("**/api/bootstrap", _blank_video_model_boot)
+                    tab1.reload(wait_until="networkidle")
+                    tab1.unroute("**/api/settings", _blank_video_model)
+                    tab1.unroute("**/api/bootstrap", _blank_video_model_boot)
+                    tab1.locator("#open-engine-btn").click()
+                    tab1.wait_for_function("() => document.querySelector('#settings-dialog')?.open === true", timeout=5000)
+                    tab1.locator("#video-model-select").select_option("__custom__")
+                    tab1.locator("#video-custom-model-input").fill("custom-non-default-model")
+                    tab1.locator("#video-custom-model-input").dispatch_event("input")
+                    # Close button should trigger unsaved confirm dialog because video model changed while serverSettings.video_model was ""
+                    confirm_msgs: list[str] = []
+                    def _record_dismiss(d: object) -> None:
+                        confirm_msgs.append(getattr(d, "message", ""))
+                        d.accept()  # type: ignore[attr-defined]
+                    tab1.on("dialog", _record_dismiss)
+                    try:
+                        tab1.locator("#close-settings-btn").click()
+                        tab1.wait_for_function("() => !document.querySelector('#settings-dialog')?.open", timeout=5000)
+                    finally:
+                        tab1.remove_listener("dialog", _record_dismiss)
+                    self.assertTrue(any("尚未保存" in m for m in confirm_msgs), f"Expected unsaved confirm when video_model was empty, got {confirm_msgs}")
+
+                    # --- Fix 7: Toast position at 1440x900 & 860x720 has ZERO overlap with #update-banner, submit button, or #studio-error-card ---
+                    def _rects_overlap(a: dict, b: dict) -> bool:
+                        return not (a["right"] <= b["left"] or a["left"] >= b["right"] or a["bottom"] <= b["top"] or a["top"] >= b["bottom"])
+
+                    for w, h in ((1440, 900), (860, 720)):
+                        tab1.set_viewport_size({"width": w, "height": h})
+                        tab1.wait_for_timeout(150)
+                        rects = tab1.evaluate(
+                            """() => {
+                              const ub = document.querySelector('#update-banner');
+                              if (ub) ub.hidden = false;
+                              const ec = document.querySelector('#studio-error-card');
+                              const em = document.querySelector('#studio-error-msg');
+                              if (ec) ec.hidden = false;
+                              if (em) em.textContent = '模拟错误卡片用于检查不遮挡';
+                              const t = document.querySelector('#app-toast');
+                              const tm = document.querySelector('#toast-message');
+                              if (tm) tm.textContent = '右上角提示消息检查';
+                              if (t && !t.matches(':popover-open')) t.showPopover();
+                              return true;
+                            }"""
+                        )
+                        tab1.wait_for_timeout(280)
+                        rects = tab1.evaluate(
+                            """() => {
+                              const grab = (sel) => {
+                                const el = document.querySelector(sel);
+                                if (!el) return null;
+                                const r = el.getBoundingClientRect();
+                                return { left: r.left, top: r.top, right: r.right, bottom: r.bottom, width: r.width, height: r.height };
+                              };
+                              return {
+                                toast: grab('#app-toast'),
+                                banner: grab('#update-banner'),
+                                submit: grab('#composer-form button[type="submit"]'),
+                                errCard: grab('#studio-error-card'),
+                              };
+                            }"""
+                        )
+                        self.assertIsNotNone(rects["toast"])
+                        self.assertGreater(rects["toast"]["height"], 0)
+                        self.assertFalse(_rects_overlap(rects["toast"], rects["banner"]), f"{w}x{h} toast overlaps update-banner: {rects}")
+                        self.assertFalse(_rects_overlap(rects["toast"], rects["submit"]), f"{w}x{h} toast overlaps submit button: {rects}")
+                        self.assertFalse(_rects_overlap(rects["toast"], rects["errCard"]), f"{w}x{h} toast overlaps studio-error-card: {rects}")
+                finally:
+                    if ctx is not None:
+                        ctx.close()
+                    browser.close()
+        finally:
+            kmock.shutdown()
+            kmock.server_close()
+            kthread.join(timeout=2.0)
+
+        self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
+        self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -505,12 +505,51 @@ class TestLoggingAndDiagnostics(unittest.TestCase):
                 reg.reset_for_testing()
                 self.assertFalse(reg.is_sealed())
                 self.assertEqual(reg.active_count(), 0)
+
+                # 6. active_count() closes stdio pipes when pruning exited processes
+                done_proc = subprocess.Popen(
+                    [sys.executable, "-c", "print('bye')"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                done_proc.wait(timeout=5.0)
+                self.assertTrue(reg.register(done_proc, kind="setup", job_id="done"))
+                self.assertEqual(reg.active_count(), 0)
+                self.assertTrue(done_proc.stdout is None or done_proc.stdout.closed)
+                self.assertTrue(done_proc.stderr is None or done_proc.stderr.closed)
             finally:
                 for p in (parent, job_a_proc, job_b_proc, late_proc):
                     if p is not None:
                         _force_kill_pid_best_effort(p.pid)
                 if grand_pid:
                     _force_kill_pid_best_effort(grand_pid)
+
+    def test_redact_text_delimiter_secrets_and_short_keywords(self) -> None:
+        cases = [
+            ("err token=sk-12345678.SUPERSECRET end", "sk-12345678.SUPERSECRET", "SUPERSECRET"),
+            ("err FK-123456/SECRET_PARTB", "FK-123456/SECRET_PARTB", "SECRET_PARTB"),
+            ("x-api-key: partA&SECRET_PARTB\n", "partA&SECRET_PARTB", "SECRET_PARTB"),
+            ("Authorization: Bearer partA;SECRET_PARTB", "partA;SECRET_PARTB", "SECRET_PARTB"),
+            ("?key=partA)SECRET_PARTB", "partA)SECRET_PARTB", "SECRET_PARTB"),
+            ("?key=partA]SECRET_PARTB", "partA]SECRET_PARTB", "SECRET_PARTB"),
+        ]
+        for text, secret, tail in cases:
+            red = redact_text(text, extra_secrets=(secret,))
+            self.assertNotIn(tail, red, f"Tail leaked for {secret!r}: {red!r}")
+            self.assertNotIn(secret, red, f"Full secret leaked for {secret!r}: {red!r}")
+
+        # Short keywords passed via extra_secrets must redact in value contexts without mangling header/JSON keys
+        for kw in ("secret", "token", "pass", "passwd"):
+            self.assertEqual(redact_text(f"err={kw}", extra_secrets=(kw,)), "err=***")
+            self.assertEqual(redact_text(f"msg: {kw}", extra_secrets=(kw,)), "msg: ***")
+            self.assertEqual(redact_text(f'{{"msg": "{kw}"}}', extra_secrets=(kw,)), '{"msg": "***"}')
+            if kw != "pass":
+                self.assertIn(f'"{kw}": "***"', redact_text(f'{{"{kw}": "realVal99"}}', extra_secrets=(kw,)))
+            else:
+                self.assertIn('"pass":', redact_text('{"pass": "pass"}', extra_secrets=("pass",)))
+        fal_red = redact_text("x-fal-key: realFalSecret", extra_secrets=("fal-k",))
+        self.assertIn("x-fal-key: ***", fal_red)
+        self.assertNotIn("x-***ey", fal_red)
 
 
 if __name__ == "__main__":

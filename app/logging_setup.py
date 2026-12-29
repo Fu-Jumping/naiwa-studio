@@ -26,7 +26,10 @@ _SENSITIVE_HEADER_KEYS: tuple[str, ...] = (
     "apikey",
     "xi-api-key",
     "x-fal-key",
+    "auth-token",
     "x-auth-token",
+    "session-token",
+    "x-session-token",
     "x-access-token",
     "x-dashscope-api-key",
     "x-key",
@@ -164,11 +167,15 @@ _HEADER_AND_JSON_KEY_NAMES_LOWER: frozenset[str] = frozenset(
 )
 
 
-def _add_secret_encodings(variants: set[str], value: str) -> None:
+def _add_secret_encodings(variants: set[str], value: str, *, include_short_keywords: bool = False) -> None:
     if len(value) < 4:
         return
     low = value.lower()
-    if len(value) <= 6 and any(low in name for name in _HEADER_AND_JSON_KEY_NAMES_LOWER):
+    if (
+        not include_short_keywords
+        and len(value) <= 6
+        and any(low in name for name in _HEADER_AND_JSON_KEY_NAMES_LOWER)
+    ):
         return
     variants.add(value)
     quoted = urllib.parse.quote(value, safe="")
@@ -181,7 +188,7 @@ def _add_secret_encodings(variants: set[str], value: str) -> None:
         variants.add(json.dumps(quoted, ensure_ascii=True)[1:-1])
 
 
-def expand_secret_variants(value: str | None) -> set[str]:
+def expand_secret_variants(value: str | None, *, include_short_keywords: bool = False) -> set[str]:
     """Expand composite keys (comma pools, Kling AK|SK / AK:SK, URL & JSON-escaped forms) into redactable variants."""
     variants: set[str] = set()
     if not value:
@@ -190,19 +197,19 @@ def expand_secret_variants(value: str | None) -> set[str]:
     if len(clean) < 4:
         return variants
 
-    _add_secret_encodings(variants, clean)
+    _add_secret_encodings(variants, clean, include_short_keywords=include_short_keywords)
     for sep in (",", "|", ":"):
         if sep in clean:
             for part in clean.split(sep):
                 p = part.strip()
                 if len(p) >= 4:
-                    _add_secret_encodings(variants, p)
+                    _add_secret_encodings(variants, p, include_short_keywords=include_short_keywords)
     return variants
 
 
 def register_secret_variants(value: str | None) -> None:
     """Register a secret plus its split pool / AK|SK / URL-encoded variants for redaction."""
-    vars_set = expand_secret_variants(value)
+    vars_set = expand_secret_variants(value, include_short_keywords=True)
     if not vars_set:
         return
     with _LOCK:
@@ -214,6 +221,20 @@ def register_secret(value: str | None) -> None:
     register_secret_variants(value)
 
 
+def _is_key_name_substring(secret_val: str) -> bool:
+    low = secret_val.lower()
+    return any(low in name for name in _HEADER_AND_JSON_KEY_NAMES_LOWER)
+
+
+def _mask_context_short_secret(text: str, secret_val: str) -> str:
+    """Mask short/key-like secrets only in value contexts without mangling HTTP header or JSON key names."""
+    esc = re.escape(secret_val)
+    pat = re.compile(
+        rf"(?<![A-Za-z0-9_-])(?P<val>{esc})(?![A-Za-z0-9_-])(?![ \t]*(?:[:=]|(?:\\[\"']|[\"'])[ \t]*:))"
+    )
+    return pat.sub("***", text)
+
+
 def redact_text(text: str, extra_secrets: tuple[str, ...] | list[str] | set[str] | None = None) -> str:
     """Mask registered & ephemeral secrets (with split variants), token patterns, proxy creds, JWT & headers."""
     if not text:
@@ -223,9 +244,26 @@ def redact_text(text: str, extra_secrets: tuple[str, ...] | list[str] | set[str]
         combined = set(_SECRETS)
     if extra_secrets:
         for es in extra_secrets:
-            combined.update(expand_secret_variants(es))
-    # Redact structured tokens, headers, JSON fields and query params first so short registered secrets
-    # can never corrupt a header/key name (e.g. "fal-k" mangling "x-fal-key" into "x-***ey").
+            combined.update(expand_secret_variants(es, include_short_keywords=True))
+
+    pre_secrets: list[str] = []
+    post_plain_secrets: list[str] = []
+    post_ctx_secrets: list[str] = []
+    for sec in combined:
+        if _is_key_name_substring(sec):
+            post_ctx_secrets.append(sec)
+        elif len(sec) >= 8:
+            pre_secrets.append(sec)
+        else:
+            post_plain_secrets.append(sec)
+
+    # 1. Replace full registered/ephemeral secrets (len >= 8, non-key-name substrings) BEFORE structured regexes
+    #    so delimiters like `.`, `/`, `&`, `;`, `)`, `]` cannot get truncated leaving trailing plaintext behind.
+    for sec in sorted(pre_secrets, key=len, reverse=True):
+        if sec in out:
+            out = out.replace(sec, "***")
+
+    # 2. Apply structured token, header, JSON field, query param and proxy-cred patterns.
     out = _PROXY_URL_CREDS_RE.sub(r"\1***:***@", out)
     out = _JWT_RE.sub("***", out)
     out = _SK_RE.sub("***", out)
@@ -240,9 +278,14 @@ def redact_text(text: str, extra_secrets: tuple[str, ...] | list[str] | set[str]
     out = _AUTH_RAW_HDR_RE.sub(r"\1***", out)
     out = _COOKIE_HDR_RE.sub(r"\1***", out)
     out = _AUTH_HDR_KV_RE.sub(r"\1***", out)
-    for sec in sorted(combined, key=len, reverse=True):
+
+    # 3. Replace remaining short secrets without corrupting HTTP header names or JSON key names.
+    for sec in sorted(post_plain_secrets, key=len, reverse=True):
         if sec in out:
             out = out.replace(sec, "***")
+    for sec in sorted(post_ctx_secrets, key=len, reverse=True):
+        if sec in out:
+            out = _mask_context_short_secret(out, sec)
     return out
 
 

@@ -606,12 +606,16 @@ class TestVideoTranscoder(unittest.TestCase):
             alive = False
             if os.name == "nt":
                 chk = subprocess.run(
-                    ["tasklist", "/FI", f"PID eq {gc_pid}", "/NH"],
+                    ["tasklist", "/FI", f"PID eq {gc_pid}", "/FO", "CSV", "/NH"],
                     capture_output=True,
                     text=True,
                     check=False,
                 )
-                alive = str(gc_pid) in (chk.stdout or "")
+                alive = any(
+                    len(parts) >= 2 and parts[1].strip('"') == str(gc_pid)
+                    for ln in (chk.stdout or "").splitlines()
+                    if (parts := ln.split(","))
+                )
             else:
                 try:
                     os.kill(gc_pid, 0)
@@ -731,6 +735,109 @@ class TestVideoTranscoder(unittest.TestCase):
         self.assertEqual(_normalize_pad_color("#1234ef"), "0x1234EF")
         with self.assertLogs("naiwa.video_transcoder", level="WARNING"):
             self.assertEqual(_normalize_pad_color("not-a-color"), "0xFFFFFF")
+
+    def test_hls_non_m3u8_subplaylist_blocked_and_dup_uri_and_json_magic_key(self) -> None:
+        from unittest.mock import MagicMock, patch
+        from app.video_transcoder import _replace_hls_attr_uri, _validate_local_m3u8_safety, download_hls_to_local_dir
+
+        # Duplicate URI= attributes dropped by _replace_hls_attr_uri
+        dup_rewritten = _replace_hls_attr_uri(
+            '#EXT-X-KEY:METHOD=AES-128,URI="https://good.example/k.key",URI="file:///etc/passwd"',
+            "key_1.key",
+        )
+        self.assertIn('URI="key_1.key"', dup_rewritten)
+        self.assertNotIn("/etc/passwd", dup_rewritten)
+        self.assertEqual(dup_rewritten.count("URI="), 1)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "iso"
+            root.mkdir()
+            (Path(tmp) / "outside_secret.ts").write_bytes(b"SECRET_TS")
+
+            # Non-.m3u8 sub-playlists (.m3u / .txt) escaping via ../ must be blocked
+            (root / "sub.m3u").write_text("#EXTM3U\n../outside_secret.ts\n", encoding="utf-8")
+            (root / "sub2.txt").write_text("#EXTM3U\n../outside_secret.ts\n", encoding="utf-8")
+            (root / "ok_sub.m3u8").write_text("#EXTM3U\nseg_0.ts\n", encoding="utf-8")
+
+            cases = [
+                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nsub.m3u\n",
+                "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nsub2.txt\n",
+                '#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI="sub.m3u"\n',
+                '#EXTM3U\n#EXT-X-I-FRAME-STREAM-INF:BANDWIDTH=100,URI="sub2.txt"\n',
+                "#EXTM3U\nsub2.txt\n",
+            ]
+            for idx, body in enumerate(cases):
+                p = root / f"bypass_{idx}.m3u8"
+                p.write_text(body, encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"Should reject non-.m3u8 subplaylist #{idx}"):
+                    _validate_local_m3u8_safety(p)
+
+            valid_master = root / "valid_master.m3u8"
+            valid_master.write_text("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1000\nok_sub.m3u8\n", encoding="utf-8")
+            self.assertFalse(_validate_local_m3u8_safety(valid_master))
+
+            # Duplicate URI= inside remote media playlist rejected by download_hls_to_local_dir
+            dup_m3u8 = root / "dup_key.m3u8"
+            dup_m3u8.write_text(
+                '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="https://cdn.example/a.key",URI="https://evil.example/b.key"\n'
+                "https://cdn.example/seg.ts\n#EXT-X-ENDLIST\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                download_hls_to_local_dir(dup_m3u8, "https://cdn.example/dup_key.m3u8", root / "dl_dup")
+
+            # Encrypted HLS key starting with `{` or `[` must NOT be rejected as JSON
+            key_json_magic = b"{" + b"\xaa" * 15
+            key_arr_magic = b"[" + b"\xbb" * 15
+            key_list_m3u8 = root / "aes_brace.m3u8"
+            key_list_m3u8.write_text(
+                '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="https://cdn.example/k1.key"\n'
+                "https://cdn.example/s1.ts\n"
+                '#EXT-X-KEY:METHOD=AES-128,URI="https://cdn.example/k2.key"\n'
+                "https://cdn.example/s2.ts\n#EXT-X-ENDLIST\n",
+                encoding="utf-8",
+            )
+            fake_payloads = {
+                "https://cdn.example/k1.key": ("application/octet-stream", key_json_magic),
+                "https://cdn.example/k2.key": ("application/octet-stream", key_arr_magic),
+                "https://cdn.example/s1.ts": ("video/mp2t", b"\x47" * 188),
+                "https://cdn.example/s2.ts": ("video/mp2t", b"\x47" * 188),
+            }
+
+            class _FakeRespCtx:
+                def __init__(self, ctype: str, data: bytes) -> None:
+                    self._ctype = ctype
+                    self._data = data
+
+                def __enter__(self) -> MagicMock:
+                    r = MagicMock(
+                        status_code=200,
+                        headers={"Content-Type": self._ctype, "Content-Length": str(len(self._data))},
+                    )
+                    r.iter_content.return_value = iter([self._data])
+                    return r
+
+                def __exit__(self, *a: object) -> bool:
+                    return False
+
+            def _fake_stream(_method: str, url: str, **_kw: object) -> _FakeRespCtx:
+                ctype, data = fake_payloads[url]
+                return _FakeRespCtx(ctype, data)
+
+            with (
+                patch("app.cloud_media.safe_http_stream", side_effect=_fake_stream),
+                patch("app.cloud_media.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            ):
+                dl_dir = root / "dl_aes"
+                local_m3u8, has_crypto = download_hls_to_local_dir(
+                    key_list_m3u8,
+                    "https://cdn.example/aes_brace.m3u8",
+                    dl_dir,
+                )
+            self.assertTrue(has_crypto)
+            self.assertTrue(local_m3u8.is_file())
+            self.assertEqual((dl_dir / "key_1.key").read_bytes(), key_json_magic)
+            self.assertEqual((dl_dir / "key_2.key").read_bytes(), key_arr_magic)
 
 
 if __name__ == "__main__":

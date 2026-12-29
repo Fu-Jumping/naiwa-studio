@@ -911,7 +911,6 @@ class TestCloudUniversalCompat44(unittest.TestCase):
 
         # #23 Same-host /v1 completion preserves stored API key; #24 non-`sk-` echoed secret scrubbed in response + logs + audit; mid-`****` key accepted
         srv_data = self.tmp_dir / "srv23"
-        setup_logging(srv_data)
         srv = create_server(host="127.0.0.1", port=0, repo_root=REPO_ROOT, data_dir=srv_data)
         th = threading.Thread(target=srv.serve_forever, daemon=True)
         th.start()
@@ -1732,6 +1731,164 @@ class TestCloudUniversalCompat44(unittest.TestCase):
         utf16_raw = '{"error":{"message":"UTF16 鉴权失败"}}'.encode("utf-16")
         self.assertIn("余额不足，请充值", cloud_parsers._decode_bytes(gbk_raw, "application/json; charset=gbk"))
         self.assertIn("UTF16 鉴权失败", cloud_parsers._decode_bytes(utf16_raw, "application/json; charset=utf-16"))
+
+    def test_audit_core_sec_media_and_parser_regressions(self) -> None:
+        import io as _io
+        import zipfile as _zipfile
+        from unittest.mock import MagicMock, patch
+
+        def _ctx(status: int, headers: dict[str, str], chunks: list[bytes]):
+            class _Ctx:
+                def __enter__(self_inner):
+                    r = MagicMock(status_code=status, headers=headers)
+                    r.iter_content.return_value = iter(chunks)
+                    return r
+
+                def __exit__(self_inner, *a):
+                    return False
+
+            return _Ctx()
+
+        # P2: byte_budget refunded when .part is discarded on ignored Range (200 OK retry)
+        body_92 = b"\x00\x00\x00\x18ftypisom" + b"\x01" * 80
+        self.assertEqual(len(body_92), 92)
+        attempt = {"n": 0}
+
+        def _open_partial_then_full(*_a, **_kw):
+            attempt["n"] += 1
+            if attempt["n"] == 1:
+                class _BreakCtx:
+                    def __enter__(self_inner):
+                        r = MagicMock(status_code=200, headers={"Content-Type": "video/mp4", "Content-Length": "92"})
+
+                        def _gen():
+                            yield body_92[:46]
+                            raise ConnectionError("drop")
+
+                        r.iter_content.return_value = _gen()
+                        return r
+
+                    def __exit__(self_inner, *a):
+                        return False
+
+                return _BreakCtx()
+            return _ctx(200, {"Content-Type": "video/mp4", "Content-Length": "92"}, [body_92])
+
+        budget = [102]
+        dl_ok = cloud_media.download_media_safely(
+            "https://cdn.example/retry.mp4",
+            self.tmp_dir / "retry.mp4",
+            media_kind="video",
+            byte_budget=budget,
+            ip_resolver=lambda *a, **k: ["93.184.216.34"],
+            stream_opener=_open_partial_then_full,
+        )
+        self.assertEqual(dl_ok["bytes_size"], 92)
+        self.assertEqual(budget[0], 10)
+
+        # P2: resultimage list extracted + video data[] demotes poster image and filters pure image b64_json
+        res_img_list = cloud_parsers.extract_media_candidates(
+            json.dumps({"resultimage": ["https://cdn.example.com/ri.png"]}).encode("utf-8"),
+            "application/json",
+            media_kind="image",
+        )
+        self.assertEqual([it["url"] for it in res_img_list["items"]], ["https://cdn.example.com/ri.png"])
+
+        vid_data = cloud_parsers.extract_media_candidates(
+            json.dumps(
+                {
+                    "data": [
+                        {"b64_json": base64.b64encode(self.png_bytes).decode("ascii")},
+                        {"url": "https://cdn.example.com/poster.png"},
+                        {"url": "https://cdn.example.com/video.mp4"},
+                    ]
+                }
+            ).encode("utf-8"),
+            "application/json",
+            media_kind="video",
+        )
+        self.assertEqual([it["url"] for it in vid_data["items"]], ["https://cdn.example.com/video.mp4"])
+        self.assertEqual([it["url"] for it in vid_data["auxiliary"]], ["https://cdn.example.com/poster.png"])
+
+        # P2: 16-bit grayscale low-value PNG (10..250) NOT misclassified as black_frame + I;16B/L/N safe
+        im16 = Image.new("I;16", (16, 16), 120)
+        im16.putpixel((0, 0), 10)
+        im16.putpixel((1, 1), 250)
+        buf16 = _io.BytesIO()
+        im16.save(buf16, format="PNG")
+        q16 = cloud_parsers.inspect_image_quality(buf16.getvalue())
+        self.assertTrue(q16["ok"], q16)
+        out16 = self.tmp_dir / "low16.png"
+        cloud_media.decode_and_save_image_atomic(buf16.getvalue(), out16)
+        with Image.open(out16) as saved16:
+            self.assertGreater(saved16.convert("L").getpixel((8, 8)), 100)
+
+        # P2: broken `{` SSE event followed by top-level `"data"` event
+        b64_small = base64.b64encode(self.png_bytes).decode("ascii")
+        sse_broken = (
+            'data: {"choices": [{"delta":\n\n'
+            f'data: {{"data": [{{"b64_json": "{b64_small}"}}]}}\n\n'
+            "data: [DONE]\n\n"
+        )
+        ext_sse = cloud_parsers.extract_media_candidates(sse_broken.encode("utf-8"), "text/event-stream")
+        self.assertEqual(len(ext_sse["items"]), 1)
+
+        # P2: AVIF box_size==0 + mif1/avif & SVG after 2100B comment
+        avif_box0 = b"\x00\x00\x00\x00ftypmif1\x00\x00\x00\x00mif1avif"
+        self.assertEqual(cloud_parsers.sniff_magic_bytes(avif_box0), "avif")
+        svg_long_comment = b"<!--" + b"x" * 2100 + b'--><svg xmlns="http://www.w3.org/2000/svg"></svg>'
+        self.assertEqual(cloud_parsers.sniff_magic_bytes(svg_long_comment), "svg")
+
+        # P2: English Image.DecompressionBombError in ZIP raises RuntimeError instead of falling back to text
+        zbuf = _io.BytesIO()
+        with _zipfile.ZipFile(zbuf, "w") as zf:
+            zf.writestr("a.png", self.png_bytes)
+        with patch("app.cloud_parsers._extract_zip_media", side_effect=Image.DecompressionBombError("Image size (200M) exceeds limit")):
+            with self.assertRaisesRegex(RuntimeError, "解压炸弹"):
+                cloud_parsers.extract_media_candidates(zbuf.getvalue(), "application/zip")
+
+        # P2: parse_sse_stream max_total_bytes counts UTF-8 bytes on str
+        cn_sse = "data: " + ("汉" * 100) + "\n\n"
+        with self.assertRaises(ValueError):
+            cloud_parsers.parse_sse_stream(cn_sse, max_total_bytes=150)
+
+        # P3: keep_auth_hosts supports [::1]:8080 and api_base="" + allow_private_lan=True allows same-LAN 302
+        seen_hdrs: list[dict[str, str]] = []
+
+        def _lan_redirect_opener(_method: str, url: str, headers=None, **_kw):
+            seen_hdrs.append(dict(headers or {}))
+            if url == "http://[::1]:8080/start":
+                return _ctx(302, {"Location": "http://[::1]:8080/end"}, [])
+            return _ctx(200, {"Content-Type": "image/png"}, [self.png_bytes])
+
+        def _lan_302_opener(_method: str, url: str, headers=None, **_kw):
+            if url == "http://192.168.1.5/start":
+                return _ctx(302, {"Location": "http://192.168.1.5/end"}, [])
+            return _ctx(200, {"Content-Type": "image/png"}, [self.png_bytes])
+
+        cloud_media.download_media_safely(
+            "http://[::1]:8080/start",
+            self.tmp_dir / "ipv6_auth.png",
+            media_kind="image",
+            api_base="http://origin.example.com",
+            allow_loopback=True,
+            headers={"Authorization": "Bearer ipv6-secret"},
+            keep_auth_hosts=("[::1]:8080",),
+            ip_resolver=lambda *a, **k: ["::1"],
+            stream_opener=_lan_redirect_opener,
+        )
+        self.assertEqual(seen_hdrs[0].get("Authorization"), "Bearer ipv6-secret")
+
+        dl_lan = cloud_media.download_media_safely(
+            "http://192.168.1.5/start",
+            self.tmp_dir / "lan302.png",
+            media_kind="image",
+            api_base="",
+            allow_private_lan=True,
+            ip_resolver=lambda *a, **k: ["192.168.1.5"],
+            stream_opener=_lan_302_opener,
+        )
+        self.assertEqual(dl_lan["final_url"], "http://192.168.1.5/end")
 
 
 if __name__ == "__main__":

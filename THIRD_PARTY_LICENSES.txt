@@ -126,7 +126,7 @@ under the GNU Affero General Public License v3.0 (GNU AGPL-3.0). See `LICENSE`.
 
    - PySocks 1.7.1 (https://github.com/Anorov/PySocks)
      License: BSD 3-Clause License
-     Copyright (c) 2006 Dan Haim. All rights reserved.
+     Copyright 2006 Dan-Haim. All rights reserved.
 
    - truststore 0.10.5 (https://github.com/sethmlarson/truststore)
      License: MIT License

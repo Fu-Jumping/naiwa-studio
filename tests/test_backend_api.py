@@ -2117,6 +2117,193 @@ class TestBackendAPI(unittest.TestCase):
             self.assertEqual(r500_tv.status_code, 500)
             self.assertNotIn("raw English exception", r500_tv.json()["error"])
 
+    def test_scrub_walk_strict_b64_and_large_string_speed(self) -> None:
+        from app.server import _scrub_obj_secrets
+
+        sec_sk = "sk-REAL_TEST_SECRET_9876543210abcdef"
+        sec_ai = "AIzaSyREALTESTSECRET9876543210abcdef"
+        bypass_a = "data:image/png;base64," + ("A" * 72) + f'",token="{sec_sk}"'
+        bypass_b = "data:image/png;base64," + ("A" * 72) + sec_ai
+        bypass_c = "data:image/png;base64," + ("A" * 72) + f";api_key={sec_sk}"
+        pure_b64 = "data:image/png;base64," + ("A" * 160) + "=="
+
+        res_a = _scrub_obj_secrets({"v": bypass_a}, [sec_sk])["v"]
+        res_b = _scrub_obj_secrets({"v": bypass_b}, [])["v"]
+        res_c = _scrub_obj_secrets({"v": bypass_c}, [sec_sk])["v"]
+        res_pure = _scrub_obj_secrets({"v": pure_b64}, [sec_sk, sec_ai])["v"]
+        self.assertNotIn(sec_sk, res_a)
+        self.assertNotIn(sec_ai, res_b)
+        self.assertNotIn(sec_sk, res_c)
+        self.assertEqual(res_pure, pure_b64)
+
+        huge_plain = "A" * (5 * 1024 * 1024)
+        huge_uri_space = "data:image/png;base64," + ("A" * (5 * 1024 * 1024)) + " "
+        t0 = time.perf_counter()
+        self.assertEqual(_scrub_obj_secrets({"v": huge_plain}, [sec_sk])["v"], huge_plain)
+        dt_plain = (time.perf_counter() - t0) * 1000.0
+        t1 = time.perf_counter()
+        self.assertEqual(_scrub_obj_secrets({"v": huge_uri_space}, [sec_sk])["v"], huge_uri_space)
+        dt_uri = (time.perf_counter() - t1) * 1000.0
+        self.assertLess(dt_plain, 500.0)
+        self.assertLess(dt_uri, 500.0)
+
+        mid_sec = "A" * (2 * 1024 * 1024) + f" Authorization: Bearer {sec_sk} " + "A" * (2 * 1024 * 1024)
+        t2 = time.perf_counter()
+        res_mid = _scrub_obj_secrets({"v": mid_sec}, [])["v"]
+        dt_mid = (time.perf_counter() - t2) * 1000.0
+        self.assertNotIn(sec_sk, res_mid)
+        self.assertLess(dt_mid, 500.0)
+
+    def test_preview_endpoint_ssot_and_parse_import_video_enrichment(self) -> None:
+        cases = [
+            ({"mode": "video", "base_url": "https://api.duomiapi.com", "provider": "openai_video", "dialect": "duomi_video"}, "/api/video/generate"),
+            ({"mode": "video", "base_url": "https://api.wuyinkeji.com", "provider": "openai_video", "dialect": "suchuang_video"}, "/api/video/submit"),
+            ({"mode": "video", "base_url": "https://api.grsai.com", "provider": "openai_video", "dialect": "grsai_video"}, "/v1/video/generations"),
+            ({"mode": "video", "base_url": "https://api.duomiapi.com", "provider": "openai_video", "dialect": "auto"}, "/api/video/generate"),
+            ({"mode": "video", "base_url": "https://api.wuyinkeji.com", "provider": "openai_video", "dialect": "auto"}, "/api/video/submit"),
+            ({"mode": "video", "base_url": "https://api.klingai.com", "provider": "openai_video", "dialect": "auto", "model": "kling-v2"}, "/v1/videos/image2video"),
+            ({"mode": "video", "base_url": "https://dashscope.aliyuncs.com/api/v1", "provider": "dashscope_wan", "model": "wanx2.1-kf2v-plus"}, "/api/v1/services/aigc/image2video/video-synthesis"),
+            ({"mode": "image", "base_url": "https://image.pollinations.ai", "protocol": "pollinations"}, "/prompt"),
+            ({"mode": "image", "base_url": "https://gen.pollinations.ai", "protocol": "pollinations"}, "/image"),
+            ({"mode": "image", "base_url": "https://dashscope.aliyuncs.com/api/v1", "protocol": "dashscope_image", "model": "wanx2.1-t2i-turbo"}, "/api/v1/services/aigc/text2image/image-synthesis"),
+            ({"mode": "image", "base_url": "https://dashscope.aliyuncs.com/api/v1", "protocol": "dashscope_image", "model": "wan2.5-i2i-preview", "has_refs": True}, "/api/v1/services/aigc/image2image/image-synthesis"),
+        ]
+        for payload, exp_suffix in cases:
+            with self.subTest(payload=payload):
+                r = requests.post(f"{self.base}/api/setup/preview-endpoint", json=payload, timeout=5)
+                self.assertEqual(r.status_code, 200, r.text)
+                body = r.json()
+                self.assertEqual(body["endpointSuffix"], exp_suffix)
+                self.assertTrue(body["url"].endswith(exp_suffix), body)
+
+        r_sharp = requests.post(
+            f"{self.base}/api/setup/preview-endpoint",
+            json={"mode": "video", "base_url": "https://relay.example.com/custom/vid#", "exact_url": False},
+            timeout=5,
+        )
+        self.assertEqual(r_sharp.status_code, 200)
+        self.assertTrue(r_sharp.json()["exactUrl"])
+        self.assertEqual(r_sharp.json()["url"], "https://relay.example.com/custom/vid")
+
+        pi_vid = requests.post(
+            f"{self.base}/api/setup/parse-import",
+            json={"text": "https://relay.example.com/v1/video/generations\nsk-abc123456"},
+            timeout=5,
+        )
+        self.assertEqual(pi_vid.status_code, 200)
+        self.assertEqual(pi_vid.json()["video_provider"], "openai_video")
+        self.assertEqual(pi_vid.json()["video_dialect"], "newapi_video")
+
+        pi_sharp = requests.post(
+            f"{self.base}/api/setup/parse-import",
+            json={"text": "https://dashscope.aliyuncs.com/api/v1#\nsk-ds123456"},
+            timeout=5,
+        )
+        self.assertEqual(pi_sharp.status_code, 200)
+        self.assertTrue(pi_sharp.json()["exact_url"])
+
+    def test_setup_probe_restores_masked_query_key_placeholder_and_headers(self) -> None:
+        from unittest import mock
+
+        requests.put(
+            f"{self.base}/api/settings",
+            json={
+                "cloud_api_base": "https://generativelanguage.googleapis.com/v1beta?key=AIzaRealQueryKey1234567890",
+                "cloud_api_key": "sk-saved-cloud-999999",
+                "cloud_custom_headers": {"X-Tenant": "cloud-t1"},
+                "video_api_base": "https://relay-vid.example.com/api/v1?key=vkRealQueryKey1234567890",
+                "video_api_key": "sk-saved-video-888888",
+                "video_custom_headers": {"X-Tenant": "vid-t1"},
+            },
+            timeout=5,
+        ).raise_for_status()
+
+        # Non-dict custom_headers rejected with 400
+        bad_hdr = requests.post(
+            f"{self.base}/api/setup/test-cloud",
+            json={"cloud_api_base": "https://generativelanguage.googleapis.com/v1beta", "custom_headers": ["bad"]},
+            timeout=5,
+        )
+        self.assertEqual(bad_hdr.status_code, 400)
+
+        # Cross-origin masked ?key=**** rejected with 400
+        cross_q = requests.post(
+            f"{self.base}/api/setup/list-models",
+            json={"mode": "image", "cloud_api_base": "https://evil.example.com/v1beta?key=****7890"},
+            timeout=5,
+        )
+        self.assertEqual(cross_q.status_code, 400)
+
+        # Same-origin masked ?key=**** + "***" api_key + saved headers restored
+        with mock.patch("app.server.test_cloud_connection", return_value={"ok": True}) as m_tc:
+            r_tc = requests.post(
+                f"{self.base}/api/setup/test-cloud",
+                json={
+                    "cloud_api_base": "https://generativelanguage.googleapis.com/v1beta?key=****7890",
+                    "cloud_api_key": "***",
+                },
+                timeout=5,
+            )
+            self.assertEqual(r_tc.status_code, 200)
+            self.assertIn("AIzaRealQueryKey1234567890", m_tc.call_args.args[0])
+            self.assertEqual(m_tc.call_args.args[1], "sk-saved-cloud-999999")
+            self.assertEqual(m_tc.call_args.kwargs.get("custom_headers"), {"X-Tenant": "cloud-t1"})
+
+        with mock.patch("app.setup_manager.list_cloud_models", return_value={"ok": True, "models": []}) as m_lm:
+            r_lm = requests.post(
+                f"{self.base}/api/setup/list-models",
+                json={
+                    "mode": "image",
+                    "api_base": "https://generativelanguage.googleapis.com/v1beta?key=****7890",
+                    "api_key": "***",
+                },
+                timeout=5,
+            )
+            self.assertEqual(r_lm.status_code, 200)
+            self.assertIn("AIzaRealQueryKey1234567890", m_lm.call_args.args[0])
+            self.assertEqual(m_lm.call_args.args[1], "sk-saved-cloud-999999")
+            self.assertEqual(m_lm.call_args.kwargs.get("custom_headers"), {"X-Tenant": "cloud-t1"})
+
+        with mock.patch("app.server.test_video_connection", return_value={"ok": True}) as m_tv:
+            r_tv = requests.post(
+                f"{self.base}/api/setup/test-video",
+                json={
+                    "video_api_base": "https://relay-vid.example.com/api/v1?key=****7890",
+                    "video_api_key": "***",
+                },
+                timeout=5,
+            )
+            self.assertEqual(r_tv.status_code, 200)
+            tv_cfg = m_tv.call_args.args[0]
+            self.assertIn("vkRealQueryKey1234567890", tv_cfg["video_api_base"])
+            self.assertEqual(tv_cfg["video_api_key"], "sk-saved-video-888888")
+            self.assertEqual(tv_cfg.get("video_custom_headers"), {"X-Tenant": "vid-t1"})
+
+    def test_active_tasks_summary_counts_preview_procs(self) -> None:
+        class _FakeProc:
+            def __init__(self, alive: bool) -> None:
+                self._alive = alive
+
+            def poll(self):
+                return None if self._alive else 0
+
+        alive_p = _FakeProc(True)
+        dead_p = _FakeProc(False)
+        with self.server._preview_lock:
+            self.server._preview_procs.add(alive_p)
+            self.server._preview_procs.add(dead_p)
+        try:
+            r = requests.get(f"{self.base}/api/runtime/active-tasks", timeout=5)
+            self.assertEqual(r.status_code, 200)
+            data = r.json()
+            self.assertTrue(data["hasActive"])
+            self.assertEqual(data["previewCount"], 1)
+            self.assertGreaterEqual(data["transcode"], 1)
+        finally:
+            with self.server._preview_lock:
+                self.server._preview_procs.discard(alive_p)
+                self.server._preview_procs.discard(dead_p)
+
 
 if __name__ == "__main__":
     unittest.main()

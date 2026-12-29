@@ -572,17 +572,19 @@ def _parse_hls_attr_uri(line: str) -> str:
 
 
 def _replace_hls_attr_uri(line: str, local_name: str) -> str:
-    """Rewrite only the exact `URI=` attribute on an `#EXT-X-*` directive."""
+    """Rewrite the `URI=` attribute on an `#EXT-X-*` directive and drop duplicate `URI=` attributes."""
     tag_raw = line.split(":", 1)[0].strip() if ":" in line else line.strip()
     _, attrs = _parse_hls_attributes(line)
     new_attrs: list[tuple[str, str, str, str]] = []
     replaced = False
     for k_raw, k_up, v_raw, unquoted in attrs:
-        if k_up == "URI" and not replaced:
-            new_attrs.append((k_raw, k_up, f'"{local_name}"', local_name))
-            replaced = True
-        else:
-            new_attrs.append((k_raw, k_up, v_raw, unquoted))
+        if k_up == "URI":
+            if not replaced:
+                new_attrs.append((k_raw, k_up, f'"{local_name}"', local_name))
+                replaced = True
+            # Drop duplicate URI= attributes so secondary malicious targets cannot survive
+            continue
+        new_attrs.append((k_raw, k_up, v_raw, unquoted))
     return _format_hls_tag(tag_raw, new_attrs)
 
 
@@ -653,10 +655,26 @@ def _validate_local_hls_uri(uri_candidate: str, m3u8_dir: Path, parent_resolved:
     return resolved_target
 
 
+_HLS_PLAYLIST_REF_TAGS: frozenset[str] = frozenset(
+    {"#EXT-X-STREAM-INF", "#EXT-X-MEDIA", "#EXT-X-I-FRAME-STREAM-INF", "#EXT-X-RENDITION-REPORT"}
+)
+
+
+def _file_starts_with_extm3u(path: Path) -> bool:
+    try:
+        with path.open("rb") as fh:
+            head = fh.read(64)
+    except OSError:
+        return False
+    return head.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"#EXTM3U")
+
+
 def _validate_local_m3u8_safety(m3u8_path: Path, _visited: set[Path] | None = None, _root_dir: Path | None = None) -> bool:
     """Ensure local `.m3u8` only references plain relative filenames inside its root directory.
 
     Validates all `#EXT-X-*` attributes named `URI` as well as all non-comment URI lines.
+    Strictly blocks non-`.m3u8` sub-playlists (e.g. `.m3u`/`.txt`) and recursively validates
+    any referenced sub-playlist or file starting with `#EXTM3U`.
     Returns True when the playlist uses encryption (needs `crypto` in whitelist).
     """
     m3u8_resolved = m3u8_path.resolve()
@@ -668,11 +686,14 @@ def _validate_local_m3u8_safety(m3u8_path: Path, _visited: set[Path] | None = No
 
     text = m3u8_path.read_text(encoding="utf-8", errors="replace")
     uses_crypto = False
+    expect_variant_uri = False
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
             continue
         if line.startswith("#"):
+            if line.upper().startswith("#EXT-X-STREAM-INF"):
+                expect_variant_uri = True
             if ":" not in line:
                 continue
             try:
@@ -687,18 +708,39 @@ def _validate_local_m3u8_safety(m3u8_path: Path, _visited: set[Path] | None = No
                         break
                 if method != "NONE":
                     uses_crypto = True
+            is_playlist_ref_tag = tag_up in _HLS_PLAYLIST_REF_TAGS
             for _, k_up, _, unquoted in attrs:
                 if k_up == "URI" and unquoted:
                     resolved = _validate_local_hls_uri(unquoted, m3u8_path.parent, parent_resolved)
-                    if resolved.suffix.lower() == ".m3u8" and resolved.is_file():
+                    is_m3u8_ext = resolved.suffix.lower() == ".m3u8"
+                    looks_like_playlist = (
+                        tag_up not in _HLS_CRYPTO_TAGS
+                        and tag_up != "#EXT-X-MAP"
+                        and resolved.is_file()
+                        and _file_starts_with_extm3u(resolved)
+                    )
+                    if is_playlist_ref_tag or looks_like_playlist:
+                        if resolved.is_file() and (is_m3u8_ext or looks_like_playlist):
+                            if _validate_local_m3u8_safety(resolved, visited, parent_resolved):
+                                uses_crypto = True
+                        if not is_m3u8_ext:
+                            raise ValueError("本地 HLS 子播放列表仅允许 .m3u8 扩展名，已拦截。")
+                    elif is_m3u8_ext and resolved.is_file():
                         if _validate_local_m3u8_safety(resolved, visited, parent_resolved):
                             uses_crypto = True
             continue
 
         resolved = _validate_local_hls_uri(line, m3u8_path.parent, parent_resolved)
-        if resolved.suffix.lower() == ".m3u8" and resolved.is_file():
-            if _validate_local_m3u8_safety(resolved, visited, parent_resolved):
-                uses_crypto = True
+        is_m3u8_ext = resolved.suffix.lower() == ".m3u8"
+        is_variant_ref = expect_variant_uri
+        expect_variant_uri = False
+        looks_like_playlist = resolved.is_file() and _file_starts_with_extm3u(resolved)
+        if is_variant_ref or is_m3u8_ext or looks_like_playlist:
+            if resolved.is_file() and (is_m3u8_ext or looks_like_playlist):
+                if _validate_local_m3u8_safety(resolved, visited, parent_resolved):
+                    uses_crypto = True
+            if not is_m3u8_ext:
+                raise ValueError("本地 HLS 子播放列表仅允许 .m3u8 扩展名，已拦截。")
     return uses_crypto
 
 
@@ -745,7 +787,13 @@ def download_hls_to_local_dir(
             raise ValueError("出于安全考虑，已拦截 HLS 从 HTTPS 降级至 HTTP 的不安全跳转。")
         return checked
 
-    def _fetch_bytes_capped(target_url: str, out_name: str, *, strict_magic: bool = False) -> Path:
+    def _fetch_bytes_capped(
+        target_url: str,
+        out_name: str,
+        *,
+        strict_magic: bool = False,
+        skip_text_magic_check: bool = False,
+    ) -> Path:
         nonlocal bytes_used, total_requests
         total_requests += 1
         if total_requests > max_total_requests:
@@ -766,6 +814,7 @@ def download_hls_to_local_dir(
             max_bytes=remain,
             cancel_event=cancel_event,
             strict_magic=strict_magic,
+            skip_text_magic_check=skip_text_magic_check,
         )
         bytes_used += int(info.get("bytes_size") or 0)
         return out_path
@@ -817,6 +866,8 @@ def download_hls_to_local_dir(
                             continue
                         raw_uri = _get_hls_attr(line, "URI")
                         if raw_uri:
+                            if sum(1 for _, k_up, _, _ in attrs if k_up == "URI") > 1:
+                                raise ValueError("HLS 播放列表密钥指令包含重复 URI 属性，已拦截。")
                             has_crypto = True
                             abs_uri = _resolve_hls_ref(raw_uri)
                             if abs_uri not in cached_uris:
@@ -824,7 +875,7 @@ def download_hls_to_local_dir(
                                 if key_count > max_keys:
                                     raise RuntimeError(f"HLS 加密密钥数量超过上限（{max_keys} 个），已中止下载。")
                                 local_name = f"key_{key_count}.key"
-                                _fetch_bytes_capped(abs_uri, local_name, strict_magic=False)
+                                _fetch_bytes_capped(abs_uri, local_name, strict_magic=False, skip_text_magic_check=True)
                                 cached_uris[abs_uri] = local_name
                             line = _replace_hls_attr_uri(line, cached_uris[abs_uri])
                         rewritten_lines.append(line)
@@ -832,6 +883,8 @@ def download_hls_to_local_dir(
                     if tag_up == "#EXT-X-MAP":
                         raw_uri = _get_hls_attr(line, "URI")
                         if raw_uri:
+                            if sum(1 for _, k_up, _, _ in attrs if k_up == "URI") > 1:
+                                raise ValueError("HLS 播放列表初始化片段指令包含重复 URI 属性，已拦截。")
                             abs_uri = _resolve_hls_ref(raw_uri)
                             if abs_uri not in cached_uris:
                                 map_count += 1

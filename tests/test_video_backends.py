@@ -1176,6 +1176,29 @@ class TestVideoAdapters(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             ad_http_bak._validate_base_and_key()
 
+        # VID-06 + P0 double-charge guard: 5xx/WAF-504/408/ReadTimeout NEVER resend POST to backup_base;
+        # only strictly unbilled 401/402/403/404/429 (non-timeout/safety/payload) and pre-connect failures switch.
+        ad_bak_503 = DashScopeWanAdapter(
+            {
+                "video_api_base": f"{self.mock.base}/primary",
+                "video_backup_base": f"{self.mock.base}/backup",
+                "video_api_key": "k1,k2",
+                "video_model": "wan2.6-t2v",
+            }
+        )
+        hit_503: list[str] = []
+
+        def _bak_submit_503(req: VideoGenRequest, model: str, **kw: Any) -> str:
+            hit_503.append(ad_bak_503.api_base)
+            raise CloudAPIError("service unavailable", category="relay", status_code=503, retryable=True)
+
+        with patch.object(ad_bak_503, "submit_task", side_effect=_bak_submit_503):
+            with self.assertRaises(CloudAPIError) as ctx_503:
+                ad_bak_503.generate_video(VideoGenRequest(prompt="t", mode="t2v"), self.tmp_dir / "bak503.mp4")
+        self.assertEqual(len(hit_503), 1)
+        self.assertTrue(ctx_503.exception.billed_or_submitted)
+        self.assertFalse(ctx_503.exception.retryable)
+
         ad_bak = DashScopeWanAdapter(
             {
                 "video_api_base": f"{self.mock.base}/primary",
@@ -1187,14 +1210,14 @@ class TestVideoAdapters(unittest.TestCase):
         ad_bak.poll_interval_min = 0.01
         hit_bases: list[str] = []
 
-        def _bak_submit_503(req: VideoGenRequest, model: str, **kw: Any) -> str:
+        def _bak_submit_429(req: VideoGenRequest, model: str, **kw: Any) -> str:
             hit_bases.append(ad_bak.api_base)
             if ad_bak.api_base.endswith("/primary"):
-                raise CloudAPIError("service unavailable", category="relay", status_code=503, retryable=True)
+                raise CloudAPIError("rate limited", category="rate_limit", status_code=429, retryable=True)
             return "bak-tid-1"
 
         with (
-            patch.object(ad_bak, "submit_task", side_effect=_bak_submit_503),
+            patch.object(ad_bak, "submit_task", side_effect=_bak_submit_429),
             patch.object(ad_bak, "poll_task", return_value=VideoPollResult_stub),
         ):
             ad_bak.generate_video(VideoGenRequest(prompt="t", mode="t2v"), self.tmp_dir / "bak.mp4")
@@ -1423,6 +1446,182 @@ class TestVideoAdapters(unittest.TestCase):
                 ds_aud.resume_from_task_id("tid-aud-1", "wan2.6-i2v-flash", self.tmp_dir / "aud.mp4", duration_sec=5, resolution="720P")
         audit_lines = (audit_dir / "logs" / "cloud_audit.jsonl").read_text(encoding="utf-8").splitlines()
         self.assertTrue(any(json.loads(ln).get("kind") == "video_succeeded" and json.loads(ln).get("task_id") == "tid-aud-1" for ln in audit_lines))
+
+    def test_audit_fixes_p0_p2_p3(self) -> None:
+        from app.video_backends import CloudAPIError, VideoPollResult
+
+        # P0-1: 500/502/504(WAF HTML)/520/408 MUST NOT resend POST submit to backup_base or rotate keys
+        for code, cat in ((500, "relay"), (502, "network"), (504, "network"), (520, "network"), (408, "timeout")):
+            ad_no_fb = DashScopeWanAdapter(
+                {
+                    "video_api_base": f"{self.mock.base}/primary",
+                    "video_backup_base": f"{self.mock.base}/backup",
+                    "video_api_key": "k1,k2",
+                    "video_model": "wan2.6-t2v",
+                }
+            )
+            calls: list[tuple[str, str]] = []
+
+            def _fail_unknown(req: VideoGenRequest, model: str, _c=code, _cat=cat, _ad=ad_no_fb, _calls=calls, **kw: Any) -> str:
+                _calls.append((_ad.api_base, _ad._active_api_key()))
+                raise CloudAPIError(f"err {_c}", category=_cat, status_code=_c, retryable=True)
+
+            with patch.object(ad_no_fb, "submit_task", side_effect=_fail_unknown):
+                with self.assertRaises(CloudAPIError) as exc_ctx:
+                    ad_no_fb.generate_video(VideoGenRequest(prompt="t", mode="t2v"), self.tmp_dir / f"nofb_{code}.mp4")
+            self.assertEqual(len(calls), 1, f"HTTP {code} must not retry or failover POST submit")
+            self.assertTrue(exc_ctx.exception.billed_or_submitted)
+            self.assertFalse(exc_ctx.exception.retryable)
+
+        # P0-1: pre-connect ConnectTimeout DOES safely switch to backup_base
+        ad_conn = DashScopeWanAdapter(
+            {
+                "video_api_base": f"{self.mock.base}/primary",
+                "video_backup_base": f"{self.mock.base}/backup",
+                "video_api_key": "k1",
+                "video_model": "wan2.6-t2v",
+            }
+        )
+        ad_conn.poll_interval_min = 0.01
+        conn_hits: list[str] = []
+
+        def _conn_then_ok(req: VideoGenRequest, model: str, **kw: Any) -> str:
+            conn_hits.append(ad_conn.api_base)
+            if len(conn_hits) == 1:
+                raise requests.exceptions.ConnectTimeout("connect timed out")
+            return "conn-bak-1"
+
+        stub_ok = VideoPollResult(status="succeeded", video_url=f"{self.mock.base}/media/ok.mp4")
+        with (
+            patch.object(ad_conn, "submit_task", side_effect=_conn_then_ok),
+            patch.object(ad_conn, "poll_task", return_value=stub_ok),
+        ):
+            ad_conn.generate_video(VideoGenRequest(prompt="t", mode="t2v"), self.tmp_dir / "conn_bak.mp4")
+        self.assertEqual(len(conn_hits), 2)
+        self.assertTrue(conn_hits[1].endswith("/backup"))
+
+        # P0-3: cross-domain video_backup_base without video_backup_api_key MUST NOT leak primary key
+        ad_xdom = DashScopeWanAdapter(
+            {
+                "video_api_base": "https://primary.example.com/api/v1",
+                "video_backup_base": "https://evil-third-party.example.org/api/v1",
+                "video_api_key": "sk-secret-video",
+                "video_model": "wan2.6-t2v",
+            }
+        )
+        xdom_seen: list[tuple[str, str]] = []
+
+        def _fail_401_xdom(req: VideoGenRequest, model: str, **kw: Any) -> str:
+            xdom_seen.append((ad_xdom.api_base, ad_xdom._active_api_key()))
+            raise CloudAPIError("bad key", category="auth", status_code=401)
+
+        with patch.object(ad_xdom, "submit_task", side_effect=_fail_401_xdom):
+            with self.assertRaises(CloudAPIError) as xdom_ctx:
+                ad_xdom.generate_video(VideoGenRequest(prompt="t", mode="t2v"), self.tmp_dir / "xdom.mp4")
+        self.assertEqual(len(xdom_seen), 1)
+        self.assertIn("video_backup_api_key", str(xdom_ctx.exception))
+
+        # P0-3: with explicit video_backup_api_key, switch succeeds using backup key (never primary key)
+        ad_bkey = DashScopeWanAdapter(
+            {
+                "video_api_base": "https://primary.example.com/api/v1",
+                "video_backup_base": "https://backup-vendor.example.org/api/v1",
+                "video_api_key": "sk-primary-only",
+                "video_backup_api_key": "sk-backup-1,sk-backup-2",
+                "video_model": "wan2.6-t2v",
+            }
+        )
+        ad_bkey.poll_interval_min = 0.01
+        bkey_seen: list[tuple[str, str]] = []
+
+        def _bkey_submit(req: VideoGenRequest, model: str, **kw: Any) -> str:
+            bkey_seen.append((ad_bkey.api_base, ad_bkey._active_api_key()))
+            if len(bkey_seen) == 1:
+                raise CloudAPIError("bad key", category="auth", status_code=401)
+            if len(bkey_seen) == 2:
+                raise CloudAPIError("rate limit", category="rate_limit", status_code=429)
+            return "bkey-tid"
+
+        fake_mp4 = self.tmp_dir / "bkey_ok.mp4"
+        fake_mp4.write_bytes(FAKE_MP4)
+        with (
+            patch.object(ad_bkey, "submit_task", side_effect=_bkey_submit),
+            patch.object(ad_bkey, "poll_task", return_value=stub_ok),
+            patch(
+                "app.video_backends.download_video_with_meta",
+                return_value={"path": str(fake_mp4), "bytes_size": len(FAKE_MP4), "final_url": stub_ok.video_url, "is_hls": False},
+            ),
+        ):
+            ad_bkey.generate_video(VideoGenRequest(prompt="t", mode="t2v"), fake_mp4)
+        self.assertEqual(
+            bkey_seen,
+            [
+                ("https://primary.example.com/api/v1", "sk-primary-only"),
+                ("https://backup-vendor.example.org/api/v1", "sk-backup-1"),
+                ("https://backup-vendor.example.org/api/v1", "sk-backup-2"),
+            ],
+        )
+
+        # P2: Unicode control / format chars and CR/LF/TAB rejected
+        for bad_url in (
+            "https://api.example.com/v1\u0085",
+            "https://api.example.com/\u200bv1",
+            "https://api.example.com/\u202ev1",
+            "https://api.example.com/v1\n",
+            "https://api.example.com/v1\r",
+            "https://api.example.com/v1\t",
+        ):
+            ad_ctrl = DashScopeWanAdapter({"video_api_base": bad_url, "video_api_key": "k"})
+            with self.assertRaises(RuntimeError, msg=f"Should reject {bad_url!r}"):
+                ad_ctrl._validate_base_and_key()
+
+        # P2: import_task_meta restores api_base, exact_url, auth_mode, dialect, key_index (and backup key pool)
+        ad_imp = OpenAIVideoAdapter(
+            {
+                "video_api_base": "https://primary.example.com/v1",
+                "video_backup_base": "https://backup.example.org/custom/submit",
+                "video_api_key": "pk-0,pk-1",
+                "video_backup_api_key": "bk-0,bk-1",
+                "video_auth_mode": "bearer",
+                "video_dialect": "openai_videos",
+            }
+        )
+        ad_imp.import_task_meta(
+            "tid-imp",
+            {
+                "api_base": "https://backup.example.org/custom/submit",
+                "exact_url": True,
+                "auth_mode": "query_key",
+                "dialect": "newapi_video",
+                "key_index": 1,
+            },
+        )
+        self.assertEqual(ad_imp.api_base, "https://backup.example.org/custom/submit")
+        self.assertTrue(ad_imp.exact_url)
+        self.assertEqual(ad_imp.auth_mode, "query_key")
+        self.assertEqual(ad_imp.dialect, "newapi_video")
+        self.assertEqual(ad_imp._active_key_index, 1)
+        self.assertEqual(ad_imp._active_api_key(), "bk-1")
+
+        # Omitting optional keys preserves existing adapter settings
+        ad_imp2 = OpenAIVideoAdapter(
+            {
+                "video_api_base": "https://keep.example.com/v1",
+                "video_api_key": "keep-k",
+                "video_auth_mode": "x_api_key",
+                "video_dialect": "kling_video",
+            }
+        )
+        ad_imp2.import_task_meta("tid-min", {"resumable": True})
+        self.assertEqual(ad_imp2.api_base, "https://keep.example.com/v1")
+        self.assertEqual(ad_imp2.auth_mode, "x_api_key")
+        self.assertEqual(ad_imp2.dialect, "kling_video")
+
+        # P3: estimate_video_cost rejects non-integer duration_sec instead of silently truncating 5.9 -> 5
+        cat = load_video_models_catalog()
+        est_frac = estimate_video_cost(cat, "dashscope_wan", "wan2.6-i2v-flash", 5.9, "720P")  # type: ignore[arg-type]
+        self.assertFalse(est_frac["known"])
+        self.assertIn("整数秒", est_frac["note"])
 
 
 if __name__ == "__main__":

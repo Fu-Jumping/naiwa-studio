@@ -425,6 +425,9 @@ class DesktopWindowAPI:
         self._persist_grace_sec = max(0.0, float(persist_grace_sec))
         self._close_lock = threading.Lock()
         self._close_confirmed = False
+        self._close_in_flight = False
+        self._close_done_event = threading.Event()
+        self._close_flight_result: list[bool] = [False]
         self._shutdown_done = False
 
     def attach(self, window: Any) -> None:
@@ -467,12 +470,33 @@ class DesktopWindowAPI:
         with self._close_lock:
             if self._close_confirmed:
                 return True
-        if not self._confirm_quit_if_needed():
-            return False
-        with self._close_lock:
-            self._close_confirmed = True
-        self._run_graceful_shutdown_once()
-        return True
+            if self._close_in_flight:
+                wait_ev = self._close_done_event
+                wait_res = self._close_flight_result
+                is_owner = False
+            else:
+                self._close_in_flight = True
+                wait_ev = threading.Event()
+                wait_res = [False]
+                self._close_done_event = wait_ev
+                self._close_flight_result = wait_res
+                is_owner = True
+        if not is_owner:
+            wait_ev.wait()
+            return bool(wait_res[0])
+        allowed = False
+        try:
+            allowed = self._confirm_quit_if_needed()
+            if allowed:
+                with self._close_lock:
+                    self._close_confirmed = True
+                self._run_graceful_shutdown_once()
+            wait_res[0] = allowed
+            return allowed
+        finally:
+            with self._close_lock:
+                self._close_in_flight = False
+                wait_ev.set()
 
     def handle_closing(self) -> bool:
         """pywebview `window.events.closing` hook; returning literal False cancels window close."""

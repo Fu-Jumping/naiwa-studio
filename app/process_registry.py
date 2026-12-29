@@ -272,20 +272,24 @@ class ProcessRegistry:
         return self._terminate_batch(targets, grace_sec=grace_sec)
 
     def active_count(self, *, kind: str | None = None) -> int:
-        """Return count of live registered subprocesses (pruning exited entries)."""
+        """Return count of live registered subprocesses (pruning exited entries and closing their pipes)."""
         norm_kind = None if kind is None else str(kind)
+        stale_procs: list[subprocess.Popen[Any]] = []
         with self._lock:
             stale_keys: list[int] = []
             count = 0
             for key, entry in self._entries.items():
                 if not _is_proc_alive(entry.proc):
                     stale_keys.append(key)
+                    stale_procs.append(entry.proc)
                     continue
                 if norm_kind is None or entry.kind == norm_kind:
                     count += 1
             for key in stale_keys:
                 del self._entries[key]
-            return count
+        for proc in stale_procs:
+            _close_stdio_pipes(proc)
+        return count
 
     def is_sealed(self) -> bool:
         with self._lock:

@@ -755,7 +755,9 @@ class TestCloudCoreStage1(unittest.TestCase):
         self.assertTrue(_host_matches_bypass("0:0:0:0:0:0:0:1", ["::1"]))
         self.assertTrue(_host_matches_bypass("::1", ["0:0:0:0:0:0:0:1"]))
         self.assertFalse(_host_matches_bypass("localhost", ["localhost", "<-loopback>"]))
-        self.assertTrue(_host_matches_bypass("example.com", ["*.example.com"]))
+        self.assertFalse(_host_matches_bypass("example.com", ["*.example.com"]))
+        self.assertTrue(_host_matches_bypass("api.example.com", ["*.example.com"]))
+        self.assertTrue(_host_matches_bypass("example.com", [".example.com"]))
         self.assertTrue(_host_matches_bypass("https://internal.local:8443/v1", ["internal.local:8443"]))
         self.assertFalse(_host_matches_bypass("https://internal.local:9443/v1", ["internal.local:8443"]))
         self.assertTrue(_host_matches_bypass("http://api.test/v1", ["http://api.test"]))
@@ -792,7 +794,8 @@ class TestCloudCoreStage1(unittest.TestCase):
                 self.wfile.write(body)
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _CookieHandler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        th_cookie = threading.Thread(target=srv.serve_forever, daemon=True)
+        th_cookie.start()
         try:
             url = f"http://127.0.0.1:{srv.server_address[1]}/whoami"
             request_with_policy("GET", url, headers={"Authorization": "Bearer key-A"}, allow_loopback=True)
@@ -807,6 +810,7 @@ class TestCloudCoreStage1(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+            th_cookie.join(timeout=2.0)
 
     def test_http09_csnet01_csnet02_streaming_decompression_and_deadlines(self) -> None:
         import gzip
@@ -865,7 +869,8 @@ class TestCloudCoreStage1(unittest.TestCase):
                 self.wfile.write(body)
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _EncHandler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        th_enc = threading.Thread(target=srv.serve_forever, daemon=True)
+        th_enc.start()
         base = f"http://127.0.0.1:{srv.server_address[1]}"
         try:
             for p in ("/ok-gzip", "/ok-deflate", "/ok-deflate-raw", "/ok-br", "/ok-zstd"):
@@ -902,6 +907,7 @@ class TestCloudCoreStage1(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+            th_enc.join(timeout=2.0)
 
     def test_http12_http13_post429_stream_and_cancel_speed(self) -> None:
         import time as _t
@@ -939,7 +945,8 @@ class TestCloudCoreStage1(unittest.TestCase):
                     pass
 
         srv = ThreadingHTTPServer(("127.0.0.1", 0), _PolicyHandler)
-        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        th_pol = threading.Thread(target=srv.serve_forever, daemon=True)
+        th_pol.start()
         base = f"http://127.0.0.1:{srv.server_address[1]}"
         try:
             # HTTP-12: POST 429 honors max_retries strictly
@@ -978,6 +985,7 @@ class TestCloudCoreStage1(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+            th_pol.join(timeout=2.0)
 
     def test_http10_http11_http15_csprov08_errors_and_redaction(self) -> None:
         from app.cloud_http import _translate_request_exception, parse_retry_after
@@ -1280,6 +1288,163 @@ class TestCloudCoreStage1(unittest.TestCase):
         self.assertEqual((k_ml["key"], k_ml["valid"]), ("sk-key1,sk-key2", True))
         bad_proto = parse_cloud_import_text('curl https://metadata.google.internal/v1/chat/completions -H "Authorization: Bearer sk-bad"')
         self.assertEqual((bad_proto["api_base"], bad_proto["protocol"]), ("", "auto"))
+
+    def test_audit_core_sec_regressions(self) -> None:
+        import gzip
+        import zstandard
+        from app.cloud_http import (
+            _classify_error_category,
+            _decompress_gzip_or_deflate,
+            _decompress_zstd,
+            _normalize_proxy_scheme,
+            _parse_windows_proxy_string,
+            apply_tunnel_headers,
+            decode_bytes_with_charset,
+            resolve_cloud_image_protocol,
+            strip_sensitive_headers,
+        )
+        from app.cloud_import import parse_cloud_import_text, sanitize_base_url
+
+        # P1: strip_sensitive_headers covers Auth-Token / Session-Token / X-Session-Token
+        stripped = strip_sensitive_headers(
+            {
+                "Auth-Token": "tok1",
+                "Session-Token": "tok2",
+                "X-Session-Token": "tok3",
+                "Content-Type": "application/json",
+            }
+        )
+        self.assertEqual(stripped, {"Content-Type": "application/json"})
+
+        # P1: resolve_cloud_image_protocol precedence
+        self.assertEqual(
+            resolve_cloud_image_protocol("https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions", "qwen-vl-max"),
+            "openai_chat",
+        )
+        self.assertEqual(
+            resolve_cloud_image_protocol("https://dashscope.aliyuncs.com/compatible-mode/v1/images/generations", "gpt-image-1"),
+            "openai_generations",
+        )
+        self.assertEqual(
+            resolve_cloud_image_protocol("https://dashscope.aliyuncs.com/compatible-mode/v1/images/edits", "wanx-v1"),
+            "openai_edits",
+        )
+        self.assertEqual(
+            resolve_cloud_image_protocol("https://queue.fal.run/fal-ai/foo/images/edits", "flux"),
+            "fal_queue",
+        )
+        self.assertEqual(
+            resolve_cloud_image_protocol("https://api.bfl.ai/v1/images/generations", "flux"),
+            "bfl_flux",
+        )
+        self.assertEqual(
+            resolve_cloud_image_protocol("https://ark.myrelay.com/v1beta", "gemini-2.5-flash-image"),
+            "gemini_native",
+        )
+        self.assertEqual(
+            resolve_cloud_image_protocol("https://ark.cn-beijing.volces.com/api/v3", "seedream"),
+            "openai_generations",
+        )
+
+        # P1: apply_tunnel_headers refuses explicit empty whitelist and empty env whitelist
+        with patch.dict(
+            os.environ,
+            {
+                "NAIWA_CF_ACCESS_CLIENT_ID": "fake-cf-id",
+                "NAIWA_CF_ACCESS_CLIENT_SECRET": "fake-cf-secret",
+                "NAIWA_CF_ACCESS_ALLOWED_ORIGINS": "",
+            },
+            clear=False,
+        ):
+            self.assertNotIn(
+                "CF-Access-Client-Id",
+                apply_tunnel_headers("https://evil.example.com/", {}, allowed_origins=[], allow_cf_access_env=True),
+            )
+            self.assertNotIn(
+                "CF-Access-Client-Id",
+                apply_tunnel_headers("https://evil.example.com/", {}, allowed_origins=None, allow_cf_access_env=True),
+            )
+        with patch.dict(
+            os.environ,
+            {
+                "NAIWA_CF_ACCESS_CLIENT_ID": "fake-cf-id",
+                "NAIWA_CF_ACCESS_CLIENT_SECRET": "fake-cf-secret",
+                "NAIWA_CF_ACCESS_ALLOWED_ORIGINS": "https://allowed.example.com",
+            },
+            clear=False,
+        ):
+            self.assertEqual(
+                apply_tunnel_headers("https://allowed.example.com/v1", {}, allow_cf_access_env=True).get("CF-Access-Client-Id"),
+                "fake-cf-id",
+            )
+            self.assertNotIn(
+                "CF-Access-Client-Id",
+                apply_tunnel_headers("https://evil.example.com/v1", {}, allow_cf_access_env=True),
+            )
+
+        # P1: OpenAI classic HTTP 429 quota exhaustion classified as billing (zero retries)
+        self.assertEqual(
+            _classify_error_category(429, "You exceeded your current quota, please check your plan and billing details."),
+            ("billing", False),
+        )
+        self.assertEqual(_classify_error_category(429, "Current quota reached"), ("billing", False))
+
+        # P2: proxy userinfo with `/` and path with `@`
+        self.assertEqual(
+            _normalize_proxy_scheme("http://user:p/w@proxy.example.com:8080"),
+            "http://user:p%2Fw@proxy.example.com:8080",
+        )
+        self.assertEqual(
+            _normalize_proxy_scheme("http://user:pass@proxy.example.com:8080/foo@bar"),
+            "http://user:pass@proxy.example.com:8080/foo@bar",
+        )
+        self.assertEqual(
+            _normalize_proxy_scheme("http://user:p/w@[::1]:8080/a@b"),
+            "http://user:p%2Fw@[::1]:8080/a@b",
+        )
+        # P3: PAC HTTPS proxy keeps https://
+        self.assertEqual(
+            _parse_windows_proxy_string("HTTPS proxy.example.com:443"),
+            {"http": "https://proxy.example.com:443", "https": "https://proxy.example.com:443"},
+        )
+
+        # P2: Zstd >8MB truncation rejected & concatenated Gzip decoded completely
+        big_raw = os.urandom(9 * 1024 * 1024)
+        big_zstd = zstandard.ZstdCompressor().compress(big_raw)
+        self.assertEqual(
+            _decompress_zstd((big_zstd[i : i + 65536] for i in range(0, len(big_zstd), 65536)), 16 * 1024 * 1024),
+            big_raw,
+        )
+        trunc_zstd = big_zstd[:-100]
+        with self.assertRaisesRegex(RuntimeError, "不完整|损坏"):
+            _decompress_zstd((trunc_zstd[i : i + 65536] for i in range(0, len(trunc_zstd), 65536)), 16 * 1024 * 1024)
+
+        cat_gz = gzip.compress(b'{"a":1}') + gzip.compress(b'{"b":2}')
+        self.assertEqual(
+            _decompress_gzip_or_deflate((cat_gz[i : i + 8] for i in range(0, len(cat_gz), 8)), "gzip", 1024 * 1024),
+            b'{"a":1}{"b":2}',
+        )
+        cat_gz_trunc = gzip.compress(b'{"a":1}') + gzip.compress(b'{"b":2}')[:-5]
+        with self.assertRaisesRegex(RuntimeError, "不完整|损坏"):
+            _decompress_gzip_or_deflate((cat_gz_trunc,), "gzip", 1024 * 1024)
+
+        # P2: decode_bytes_with_charset BOM-less utf-16 heuristic + whitelist blocks unicode_escape / utf-7
+        self.assertEqual(decode_bytes_with_charset(b"\x00a\x00b\x00c\x00d", "text/plain; charset=utf-16"), "abcd")
+        self.assertEqual(decode_bytes_with_charset(b"a\x00b\x00c\x00d\x00", "text/plain; charset=utf-16"), "abcd")
+        self.assertEqual(decode_bytes_with_charset(b"\\u0041", "text/plain; charset=unicode_escape"), "\\u0041")
+        self.assertEqual(decode_bytes_with_charset(b"+ADw-script+AD4-", "text/plain; charset=utf-7"), "+ADw-script+AD4-")
+
+        # P3: cloud_import fixes
+        self.assertEqual(sanitize_base_url("https://relay.test/v1\r\nX-Evil: 1")["url"], "")
+        q_imp = parse_cloud_import_text('{"baseUrl":"https://relay.test/v1?api-key=secret-qs-999","apiKey":""}')
+        self.assertNotIn("secret-qs-999", q_imp["api_base"])
+        self.assertEqual(q_imp["api_key"], "secret-qs-999")
+        paren_imp = parse_cloud_import_text("https://relay.test/v1\n密钥：sk-abc12345（勿泄露）")
+        self.assertEqual(paren_imp["api_key"], "sk-abc12345")
+        curl_snake = parse_cloud_import_text('curl https://relay.test/v1/images/generations -d \'{"model":"flux","api_key":"sk-snake-123"}\'')
+        self.assertEqual(curl_snake["api_key"], "sk-snake-123")
+        ark_relay = parse_cloud_import_text("https://ark.myrelay.com/v1beta\nsk-rel-123")
+        self.assertNotEqual(ark_relay["protocol"], "openai_generations")
 
 
 if __name__ == "__main__":
