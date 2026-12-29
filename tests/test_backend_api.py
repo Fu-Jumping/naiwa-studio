@@ -1962,8 +1962,8 @@ class TestBackendAPI(unittest.TestCase):
         self.assertEqual(s_before["creationType"], "sticker")
         self.assertTrue(img2.exists() and json2.exists())
 
-        # 2. Deleting run 2 restores session top-level params from run 1 AND deletes sidecar .json
-        res_del = requests.delete(f"{self.base}/api/sessions/{sid}/runs/{r2_id}", timeout=5)
+        # 2. Deleting run 2 with ?hard=1 restores session top-level params from run 1 AND deletes sidecar .json
+        res_del = requests.delete(f"{self.base}/api/sessions/{sid}/runs/{r2_id}?hard=1", timeout=5)
         self.assertEqual(res_del.status_code, 200)
         s_after = self.server.storage.get_session(sid)
         assert s_after is not None
@@ -1974,6 +1974,148 @@ class TestBackendAPI(unittest.TestCase):
         self.assertFalse(json2.exists())
         # Ensure root metadata files remain untouched
         self.assertTrue((self.data_dir / "sessions.json").exists())
+
+    def test_stage3_trash_tmp_cache_list_models_preview_errors_and_srv11(self) -> None:
+        from unittest import mock
+
+        # 1. CS-VID-10: Soft delete -> /api/trash -> restore -> purge
+        sess = requests.post(
+            f"{self.base}/api/sessions",
+            json={"title": "回收站测试", "charIds": ["naiwa"], "scene": "测试"},
+            timeout=5,
+        ).json()
+        sid = sess["id"]
+        _, rid, _, _ = self.server.storage.begin_run_in_session(
+            sid, {"kind": "single", "charIds": ["naiwa"], "scene": "待删"}, keep_versions=True
+        )
+        t_img = self.server.storage.outputs_dir / "gen_trash_test.png"
+        t_img.write_bytes(b"\x89PNG\r\n\x1a\n")
+        self.server.storage.append_item_to_run(
+            sid, rid, {"id": "w_trash_1", "charId": "naiwa", "label": "大奶蛙", "image": "data/outputs/gen_trash_test.png"}
+        )
+        r_soft = requests.delete(f"{self.base}/api/works/w_trash_1", timeout=5)
+        self.assertEqual(r_soft.status_code, 200)
+        self.assertTrue(t_img.exists())
+        trash_list = requests.get(f"{self.base}/api/trash", timeout=5).json()
+        self.assertTrue(trash_list["supported"])
+        trash_item = next(x for x in trash_list["items"] if x.get("kind") == "work")
+        r_res = requests.post(f"{self.base}/api/trash/{trash_item['id']}/restore", timeout=5)
+        self.assertEqual(r_res.status_code, 200)
+        self.assertTrue(r_res.json()["restored"])
+        self.assertIsNotNone(self.server.storage.find_work("w_trash_1"))
+        # Delete again then permanently purge via DELETE /api/trash/<id>
+        self.assertEqual(requests.delete(f"{self.base}/api/works/w_trash_1", timeout=5).status_code, 200)
+        trash_item2 = next(x for x in requests.get(f"{self.base}/api/trash", timeout=5).json()["items"] if x.get("kind") == "work")
+        r_purge = requests.delete(f"{self.base}/api/trash/{trash_item2['id']}", timeout=5)
+        self.assertEqual(r_purge.status_code, 200)
+        self.assertFalse(t_img.exists())
+        self.assertEqual(requests.delete(f"{self.base}/api/trash/nonexistent", timeout=5).status_code, 404)
+
+        # 2. CS-VID-13: data/tmp/* gets Cache-Control: no-store while outputs/* stays private, max-age=3600
+        tmp_png = self.server.storage.tmp_dir / "cc_prev_cache_check.png"
+        tmp_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+        r_tmp = requests.get(f"{self.base}/data/tmp/cc_prev_cache_check.png", timeout=5)
+        self.assertEqual(r_tmp.status_code, 200)
+        self.assertEqual(r_tmp.headers.get("Cache-Control"), "no-store")
+        out_png = self.server.storage.outputs_dir / "cache_out_check.png"
+        out_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+        r_out = requests.get(f"{self.base}/data/outputs/cache_out_check.png", timeout=5)
+        self.assertEqual(r_out.status_code, 200)
+        self.assertEqual(r_out.headers.get("Cache-Control"), "private, max-age=3600")
+
+        # 3. CS-PROV-11: /api/setup/preview-endpoint (image & video) and /api/setup/list-models
+        p_img = requests.post(
+            f"{self.base}/api/setup/preview-endpoint",
+            json={"mode": "image", "base_url": "https://relay.example.com/v1", "protocol": "openai_edits"},
+            timeout=5,
+        )
+        self.assertEqual(p_img.status_code, 200)
+        self.assertEqual(p_img.json()["url"], "https://relay.example.com/v1/images/edits")
+        p_vid = requests.post(
+            f"{self.base}/api/setup/preview-endpoint",
+            json={"mode": "video", "base_url": "https://ark.cn-beijing.volces.com/api/v3", "provider": "volc_seedance"},
+            timeout=5,
+        )
+        self.assertEqual(p_vid.status_code, 200)
+        self.assertEqual(p_vid.json()["url"], "https://ark.cn-beijing.volces.com/api/v3/contents/generations/tasks")
+        p_exact = requests.post(
+            f"{self.base}/api/setup/preview-endpoint",
+            json={"mode": "video", "base_url": "https://relay.example.com/custom/vid#", "exact_url": False},
+            timeout=5,
+        )
+        self.assertEqual(p_exact.status_code, 200)
+        self.assertEqual(p_exact.json()["url"], "https://relay.example.com/custom/vid")
+
+        requests.put(
+            f"{self.base}/api/settings",
+            json={"cloud_api_base": "https://relay.example.com/v1", "cloud_api_key": "sk-list-secret-123456"},
+            timeout=5,
+        ).raise_for_status()
+        # Cross-origin without new key rejected
+        lm_cross = requests.post(
+            f"{self.base}/api/setup/list-models",
+            json={"mode": "image", "cloud_api_base": "https://evil.example.com/v1"},
+            timeout=5,
+        )
+        self.assertEqual(lm_cross.status_code, 400)
+        with mock.patch(
+            "app.setup_manager.list_cloud_models",
+            return_value={"ok": True, "models": ["gpt-image-1"], "model_buckets": {"image": ["gpt-image-1"], "video": [], "chat": []}},
+        ) as m_list:
+            lm_ok = requests.post(
+                f"{self.base}/api/setup/list-models",
+                json={"mode": "image", "cloud_api_base": "https://relay.example.com/v1"},
+                timeout=5,
+            )
+            self.assertEqual(lm_ok.status_code, 200)
+            self.assertEqual(lm_ok.headers.get("Cache-Control"), "no-store")
+            self.assertEqual(lm_ok.json()["models"], ["gpt-image-1"])
+            self.assertEqual(m_list.call_args.args[1], "sk-list-secret-123456")
+
+        # 4. SRV-11: non-string cloud_key_pool_mode -> 400; Range +0-5 -> 416; diagnostics zip truncates >5MB log
+        bad_pool = requests.post(
+            f"{self.base}/api/setup/test-cloud",
+            json={"cloud_api_base": "https://relay.example.com/v1", "cloud_key_pool_mode": 123},
+            timeout=5,
+        )
+        self.assertEqual(bad_pool.status_code, 400)
+        r_rng = requests.get(f"{self.base}/data/outputs/cache_out_check.png", headers={"Range": "bytes=+0-5"}, timeout=5)
+        self.assertEqual(r_rng.status_code, 416)
+        audit_path = self.server.storage.data_dir / "logs" / "cloud_audit.jsonl"
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        audit_path.write_bytes((b"A" * (6 * 1024 * 1024)) + b"TAIL_MARKER\n")
+        z_diag = requests.post(f"{self.base}/api/diagnostics/export", timeout=10)
+        self.assertEqual(z_diag.status_code, 200)
+        with zipfile.ZipFile(io.BytesIO(z_diag.content)) as zf:
+            audit_txt = zf.read("logs/cloud_audit.jsonl").decode("utf-8")
+            self.assertIn("TAIL_MARKER", audit_txt)
+            self.assertLess(len(audit_txt), 5_500_000)
+
+        # 5. FE-CONTRACT-07: unhandled exceptions return sanitized Chinese messages (no raw traceback/HTML/secret)
+        with mock.patch.object(self.server.storage, "list_sessions", side_effect=RuntimeError("<html>Traceback secret_internal_path C:\\foo</html>")):
+            r500_get = requests.get(f"{self.base}/api/sessions", timeout=5)
+            self.assertEqual(r500_get.status_code, 500)
+            msg_get = r500_get.json()["error"]
+            self.assertNotIn("Traceback", msg_get)
+            self.assertNotIn("<html>", msg_get)
+            self.assertNotIn("secret_internal_path", msg_get)
+            self.assertIn("导出诊断包", msg_get)
+        with mock.patch("app.server.test_cloud_connection", side_effect=RuntimeError("ConnectionError: raw English urllib3 failure")):
+            r500_tc = requests.post(
+                f"{self.base}/api/setup/test-cloud",
+                json={"cloud_api_base": "https://relay.example.com/v1"},
+                timeout=5,
+            )
+            self.assertEqual(r500_tc.status_code, 500)
+            self.assertNotIn("urllib3", r500_tc.json()["error"])
+        with mock.patch("app.server.test_video_connection", side_effect=RuntimeError("raw English exception")):
+            r500_tv = requests.post(
+                f"{self.base}/api/setup/test-video",
+                json={"video_api_base": "https://relay.example.com/api/v1", "video_api_key": "sk-vid-123"},
+                timeout=5,
+            )
+            self.assertEqual(r500_tv.status_code, 500)
+            self.assertNotIn("raw English exception", r500_tv.json()["error"])
 
 
 if __name__ == "__main__":

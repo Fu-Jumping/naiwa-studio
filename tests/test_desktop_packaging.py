@@ -713,6 +713,346 @@ class TestDesktopPackaging(unittest.TestCase):
         if os.name == "nt":
             self.assertTrue(any("*.exe" in ft for ft in kw["file_types"]))
 
+    def test_quit_confirmation_blocks_and_allows_close_and_closing_event(self) -> None:
+        from app.process_registry import get_global_process_registry
+
+        registry = get_global_process_registry()
+        self.addCleanup(registry.reset_for_testing)
+
+        class _FakeProc:
+            def __init__(self, alive: bool = True) -> None:
+                self._alive = alive
+
+            def poll(self):
+                return None if self._alive else 0
+
+        class _FakeServerSummary:
+            def __init__(self, summary: dict) -> None:
+                self._summary = summary
+                self.shutdown_calls = 0
+
+            def get_active_tasks_summary(self) -> dict:
+                return dict(self._summary)
+
+            def shutdown_workers(self, timeout: float = 3.0) -> None:
+                self.shutdown_calls += 1
+
+        # 1. Server-level summary + module-level _confirm_quit_cb monkeypatch: cancel blocks both close() and handle_closing()
+        registry.reset_for_testing()
+        srv = _FakeServerSummary({"video": 2, "videoSubmitting": 1, "image": 1, "transcode": 0, "setup": 1})
+        prompts: list[dict] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            api = desktop.DesktopWindowAPI(data_dir=Path(tmp), server=srv, persist_grace_sec=0.0)
+            win = _FakeWindow()
+            api.attach(win)
+
+            tasks = api.get_active_tasks()
+            self.assertTrue(tasks["hasActive"])
+            self.assertEqual(tasks["total"], 4)
+            self.assertEqual(tasks["video"], 2)
+            self.assertEqual(tasks["videoSubmitting"], 1)
+            self.assertIn("当前有 4 项生成/处理任务正在进行中，直接退出可能中断保存", tasks["message"])
+
+            with mock.patch.object(desktop, "_confirm_quit_cb", side_effect=lambda s: prompts.append(s) or False):
+                self.assertFalse(api.close())
+                self.assertFalse(win.destroyed)
+                self.assertIs(api.handle_closing(), False)
+            self.assertEqual(len(prompts), 2)
+            self.assertEqual(srv.shutdown_calls, 0)
+            self.assertFalse(registry.is_sealed())
+
+            # Callback exception fails safe
+            with mock.patch.object(desktop, "_confirm_quit_cb", side_effect=RuntimeError("dialog boom")):
+                self.assertFalse(api.close())
+                self.assertFalse(win.destroyed)
+            self.assertEqual(srv.shutdown_calls, 0)
+            self.assertFalse(registry.is_sealed())
+
+            # Allow close via callback: destroys window, shuts down, seals registry, and suppresses duplicate closing prompt
+            prompts.clear()
+            with mock.patch.object(desktop, "_confirm_quit_cb", side_effect=lambda s: prompts.append(s) or True):
+                self.assertTrue(api.close())
+                self.assertTrue(win.destroyed)
+                # Simulate WinForms destroy_window -> on_closing firing right after close()
+                self.assertIs(api.handle_closing(), True)
+            self.assertEqual(len(prompts), 1)
+            self.assertEqual(srv.shutdown_calls, 1)
+            self.assertTrue(registry.is_sealed())
+
+        # 2. Direct handle_closing() (Alt+F4 path) with instance-injected confirm_quit_cb
+        registry.reset_for_testing()
+        srv2 = _FakeServerSummary({"video": 1, "videoSubmitting": 0})
+        seen_direct: list[dict] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            api2 = desktop.DesktopWindowAPI(
+                data_dir=Path(tmp),
+                server=srv2,
+                confirm_quit_cb=lambda s: seen_direct.append(s) or True,
+                persist_grace_sec=0.0,
+            )
+            api2.attach(_FakeWindow())
+            self.assertIs(api2.handle_closing(), True)
+            self.assertEqual(len(seen_direct), 1)
+            self.assertEqual(srv2.shutdown_calls, 1)
+            self.assertTrue(registry.is_sealed())
+
+        # 3. Fallback sources: video_jobs.get_active_tasks_summary / jobs.list_active_jobs / setup_runner / _preview_procs / storage
+        class _FallbackServer:
+            def __init__(self) -> None:
+                self.video_jobs = mock.Mock()
+                self.video_jobs.get_active_tasks_summary.return_value = {"video": 1, "video_submitting": 1}
+                self.jobs = mock.Mock()
+                self.jobs.get_active_tasks_summary = None
+                self.jobs.list_active_jobs.return_value = [{"id": "img-1", "status": "running"}]
+                self.setup_runner = mock.Mock()
+                self.setup_runner.get_status.return_value = {"running": True}
+                self._preview_lock = mock.MagicMock()
+                self._preview_lock.__enter__ = lambda _s: None
+                self._preview_lock.__exit__ = lambda *_a: False
+                self._preview_procs = {_FakeProc(alive=True), _FakeProc(alive=False)}
+                self.storage = mock.Mock()
+                self.storage.get_active_tasks_summary.return_value = {"transcode": 1}
+
+        registry.reset_for_testing()
+        fb_tasks = desktop._query_active_tasks_summary(_FallbackServer())
+        self.assertTrue(fb_tasks["hasActive"])
+        self.assertEqual(fb_tasks["video"], 1)
+        self.assertEqual(fb_tasks["videoSubmitting"], 1)
+        self.assertEqual(fb_tasks["image"], 1)
+        self.assertEqual(fb_tasks["transcode"], 1)
+        self.assertEqual(fb_tasks["setup"], 1)
+        self.assertEqual(fb_tasks["total"], 4)
+
+        # 4. Fallback via video_jobs.list_active_jobs distinguishes unpersisted submitting job
+        class _ListOnlyVideoServer:
+            def __init__(self) -> None:
+                self.video_jobs = mock.Mock()
+                self.video_jobs.get_active_tasks_summary = None
+                self.video_jobs.list_active_jobs.return_value = [
+                    {"id": "v1", "status": "running", "remoteTaskId": ""},
+                    {"id": "v2", "status": "running", "remoteTaskId": "task-999"},
+                ]
+                self.jobs = None
+                self.setup_runner = None
+                self.storage = None
+
+        lv_tasks = desktop._query_active_tasks_summary(_ListOnlyVideoServer())
+        self.assertEqual(lv_tasks["video"], 2)
+        self.assertEqual(lv_tasks["videoSubmitting"], 1)
+
+        # 5. Idle server skips confirmation callback and exits cleanly
+        registry.reset_for_testing()
+        idle_srv = _FakeServerSummary({"total": 0})
+        idle_prompts: list[dict] = []
+        with tempfile.TemporaryDirectory() as tmp:
+            idle_api = desktop.DesktopWindowAPI(
+                data_dir=Path(tmp),
+                server=idle_srv,
+                confirm_quit_cb=lambda s: idle_prompts.append(s) or False,
+                persist_grace_sec=0.0,
+            )
+            idle_win = _FakeWindow()
+            idle_api.attach(idle_win)
+            self.assertTrue(idle_api.close())
+            self.assertTrue(idle_win.destroyed)
+            self.assertEqual(idle_prompts, [])
+            self.assertEqual(idle_srv.shutdown_calls, 1)
+            self.assertTrue(registry.is_sealed())
+
+    def test_graceful_shutdown_waits_for_inflight_post_then_seals_registry(self) -> None:
+        import threading
+        import time
+        import types
+        from app.process_registry import get_global_process_registry
+
+        registry = get_global_process_registry()
+        self.addCleanup(registry.reset_for_testing)
+
+        # 1. In-flight POST persists remoteTaskId inside grace window before shutdown_workers() runs
+        registry.reset_for_testing()
+        state = {"remote_id": "", "shutdown_saw_remote_id": None}
+
+        class _InflightServer:
+            def get_active_tasks_summary(self) -> dict:
+                return {
+                    "video": 1,
+                    "videoSubmitting": 0 if state["remote_id"] else 1,
+                }
+
+            def shutdown_workers(self, timeout: float = 3.0) -> None:
+                state["shutdown_saw_remote_id"] = state["remote_id"]
+
+        def _finish_post_soon() -> None:
+            time.sleep(0.12)
+            state["remote_id"] = "remote_task_abc"
+
+        worker = threading.Thread(target=_finish_post_soon, daemon=True)
+        worker.start()
+        with tempfile.TemporaryDirectory() as tmp:
+            api = desktop.DesktopWindowAPI(
+                data_dir=Path(tmp),
+                server=_InflightServer(),
+                confirm_quit_cb=lambda _s: True,
+                persist_grace_sec=1.0,
+            )
+            win = _FakeWindow()
+            api.attach(win)
+            self.assertTrue(api.close())
+            worker.join(timeout=1.0)
+        self.assertEqual(state["shutdown_saw_remote_id"], "remote_task_abc")
+        self.assertTrue(registry.is_sealed())
+
+        # Sealed registry must reject subsequent subprocess registrations and terminate them
+        fake_sub = mock.Mock()
+        fake_sub.pid = 999999
+        fake_sub.poll.return_value = 0
+        fake_sub.stdin = None
+        fake_sub.stdout = None
+        fake_sub.stderr = None
+        self.assertFalse(registry.register(fake_sub, kind="setup", job_id="late"))
+
+        # 2. Bounded grace wait when videoSubmitting never clears
+        registry.reset_for_testing()
+        stuck_calls: list[float] = []
+
+        class _StuckServer:
+            def get_active_tasks_summary(self) -> dict:
+                return {"video": 1, "videoSubmitting": 1}
+
+            def shutdown_workers(self, timeout: float = 3.0) -> None:
+                stuck_calls.append(time.monotonic())
+
+        t0 = time.monotonic()
+        desktop._graceful_shutdown_server(_StuckServer(), timeout=1.0, persist_grace_sec=0.12)
+        self.assertEqual(len(stuck_calls), 1)
+        self.assertGreaterEqual(stuck_calls[0] - t0, 0.1)
+        self.assertTrue(registry.is_sealed())
+
+        # 3. desktop.main() wires window.events.closing and seals registry even when webview.start() raises
+        registry.reset_for_testing()
+
+        class _FakeEvent:
+            def __init__(self) -> None:
+                self.handlers: list = []
+
+            def __iadd__(self, fn):
+                self.handlers.append(fn)
+                return self
+
+        class _FakeEvents:
+            def __init__(self) -> None:
+                self.closing = _FakeEvent()
+                self.before_show = _FakeEvent()
+                self.shown = _FakeEvent()
+
+        class _HookedWindow(_FakeWindow):
+            def __init__(self) -> None:
+                super().__init__()
+                self.events = _FakeEvents()
+
+        created_windows: list[_HookedWindow] = []
+        fake_webview = types.ModuleType("webview")
+        fake_webview.settings = {}
+
+        def _fake_create_window(**_kw):
+            w = _HookedWindow()
+            created_windows.append(w)
+            return w
+
+        def _fake_start(**_kw):
+            raise RuntimeError("ui crash")
+
+        fake_webview.create_window = _fake_create_window
+        fake_webview.start = _fake_start
+
+        class _AliveServer:
+            server_address = ("127.0.0.1", 18788)
+
+            def __init__(self) -> None:
+                self._stop = threading.Event()
+                self.shutdown_workers_calls = 0
+
+            def serve_forever(self) -> None:
+                self._stop.wait(timeout=2.0)
+
+            def shutdown(self) -> None:
+                self._stop.set()
+
+            def shutdown_workers(self, timeout: float = 3.0) -> None:
+                self.shutdown_workers_calls += 1
+
+            def server_close(self) -> None:
+                self._stop.set()
+
+        live_srv = _AliveServer()
+        with tempfile.TemporaryDirectory() as tmp:
+            app_root = Path(tmp) / "app"
+            dd = Path(tmp) / "data"
+            app_root.mkdir()
+            with (
+                mock.patch.dict(sys.modules, {"webview": fake_webview}),
+                mock.patch.object(desktop, "get_resource_root", return_value=app_root),
+                mock.patch.object(desktop, "get_app_dir", return_value=app_root),
+                mock.patch.object(desktop, "get_default_data_dir", return_value=dd),
+                mock.patch.object(desktop, "get_dotenv_candidates", return_value=[]),
+                mock.patch.object(desktop, "_create_desktop_server", return_value=live_srv),
+                mock.patch.object(desktop, "_report_fatal_error"),
+            ):
+                rc = desktop.main([])
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(created_windows), 1)
+        self.assertEqual(len(created_windows[0].events.closing.handlers), 1)
+        self.assertEqual(live_srv.shutdown_workers_calls, 1)
+        self.assertTrue(registry.is_sealed())
+
+    def test_build_desktop_pyinstaller_includes_new_modules(self) -> None:
+        import importlib
+        import build_desktop
+
+        # Both new modules must be cleanly importable
+        for mod_name in ("app.process_registry", "app.cloud_image_profiles"):
+            self.assertIsNotNone(importlib.import_module(mod_name))
+
+        captured_cmds: list[list[str]] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_dist = Path(tmp) / "dist_app"
+            fake_dist.mkdir()
+            (fake_dist / "NaiwaStudio.exe").write_bytes(b"MZ-MOCK")
+            fake_ico = Path(tmp) / "icon.ico"
+            fake_ico.write_bytes(b"ICO")
+            fake_assets = Path(tmp) / "runtime_assets"
+            fake_assets.mkdir()
+
+            def _fake_run(cmd, cwd=None, check=False):
+                captured_cmds.append(list(cmd))
+
+            with (
+                mock.patch.object(build_desktop, "DIST_APP_DIR", fake_dist),
+                mock.patch.object(build_desktop, "ensure_app_icon", return_value=fake_ico),
+                mock.patch.object(build_desktop, "_stage_runtime_assets", return_value=fake_assets),
+                mock.patch.object(build_desktop, "_bundle_qil_if_available", return_value=False),
+                mock.patch.object(build_desktop, "_bundle_sdcpp_if_available", return_value=False),
+                mock.patch.object(build_desktop, "_write_license_notices"),
+                mock.patch.object(build_desktop.subprocess, "run", side_effect=_fake_run),
+            ):
+                exe = build_desktop.build_exe(no_bundle_qil=True, no_bundle_sdcpp=True)
+
+            self.assertEqual(exe, fake_dist / "NaiwaStudio.exe")
+            self.assertEqual(len(captured_cmds), 1)
+            cmd = captured_cmds[0]
+            hidden_pairs = [cmd[i + 1] for i, tok in enumerate(cmd) if tok == "--hidden-import" and i + 1 < len(cmd)]
+            for required_mod in (
+                "start",
+                "app.process_registry",
+                "app.cloud_image_profiles",
+                "socks",
+                "truststore",
+                "brotli",
+                "zstandard",
+            ):
+                self.assertIn(required_mod, hidden_pairs, f"Missing --hidden-import {required_mod}: {hidden_pairs}")
+
 
 if __name__ == "__main__":
     unittest.main()

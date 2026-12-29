@@ -2108,7 +2108,8 @@ class CloudRefBackend:
             exact_url=bool(settings.get("cloud_exact_url")),
         )
         self.backup_base, self.backup_exact_url = cloud_http.normalize_cloud_url(
-            str(settings.get("cloud_backup_base") or "")
+            str(settings.get("cloud_backup_base") or ""),
+            exact_url=bool(settings.get("cloud_backup_exact_url")),
         )
         self.api_key = str(settings.get("cloud_api_key") or "").strip()
         self.backup_api_key = str(settings.get("cloud_backup_api_key") or "").strip()

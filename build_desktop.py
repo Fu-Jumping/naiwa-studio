@@ -73,6 +73,15 @@ _SDCPP_DLL_PREFIXES = (
     "webm",
 )
 _RUNTIME_SHOWCASE_REF_RE = re.compile(r"assets/showcase/[A-Za-z0-9_.-]+")
+_REQUIRED_HIDDEN_IMPORTS = (
+    "start",
+    "app.process_registry",
+    "app.cloud_image_profiles",
+    "socks",
+    "truststore",
+    "brotli",
+    "zstandard",
+)
 
 
 def _is_valid_existing_icon(src_png: Path, dst_ico: Path) -> bool:
@@ -307,16 +316,7 @@ def build_exe(
         "clr_loader",
         "--collect-all",
         "pythonnet",
-        "--hidden-import",
-        "start",
-        "--hidden-import",
-        "socks",
-        "--hidden-import",
-        "truststore",
-        "--hidden-import",
-        "brotli",
-        "--hidden-import",
-        "zstandard",
+        *[item for mod in _REQUIRED_HIDDEN_IMPORTS for item in ("--hidden-import", mod)],
         "--exclude-module",
         "tkinter",
         "--exclude-module",

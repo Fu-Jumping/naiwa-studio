@@ -428,11 +428,11 @@ class TestVideoServerPhase2(unittest.TestCase):
                 )
                 self.assertEqual(clip_fail.status_code, 400)
 
-            # 5. Deleting video work cleans up MP4/poster/GIF files
+            # 5. Deleting video work with ?hard=1 permanently cleans up MP4/poster/GIF files
             vid_file = self.server.storage.resolve_media_url(item_short["video"])
             gif_file = self.server.storage.resolve_media_url(item_short["gif"])
             poster_file = self.server.storage.resolve_media_url(item_short["poster"])
-            del_resp = requests.delete(f"{self.base}/api/works/{item_short['id']}", timeout=5)
+            del_resp = requests.delete(f"{self.base}/api/works/{item_short['id']}?hard=1", timeout=5)
             self.assertEqual(del_resp.status_code, 200)
             self.assertFalse(vid_file.exists())
             self.assertFalse(gif_file.exists())
@@ -819,6 +819,582 @@ class TestVideoServerPhase2(unittest.TestCase):
             pub_saved = requests.get(f"{self.base}/api/settings", timeout=5).json()
             self.assertTrue(pub_saved["video_api_key_set"])
             self.assertFalse(pub_saved["video_api_key_from_env"])
+
+    def test_stage3_srv01_04_07_08_09_10_and_cs_vid_edge_fixes(self) -> None:
+        from app.backends import CloudAPIError
+        from app.video_backends import VideoGenResult, _AppShutdownPause
+
+        # Configure primary + backup video endpoints
+        requests.put(
+            f"{self.base}/api/settings",
+            json={
+                "video_provider": "dashscope_wan",
+                "video_api_base": f"{self.mock.base}/api/v1",
+                "video_backup_base": "https://backup.example.com/api/v1",
+                "video_api_key": "sk-s3-video-key",
+                "video_model": "wan2.6-i2v-flash",
+            },
+            timeout=5,
+        ).raise_for_status()
+
+        # Prepare image & video works
+        src_img = self.server.storage.outputs_dir / "s3_src.png"
+        Image.new("RGB", (64, 64), (100, 150, 200)).save(src_img, "PNG")
+        ref_img2 = self.server.storage.outputs_dir / "s3_ref2.png"
+        Image.new("RGB", (64, 64), (200, 120, 90)).save(ref_img2, "PNG")
+        mp4_fake = self.server.storage.outputs_dir / "s3_bad_frame.mp4"
+        mp4_fake.write_bytes(self.mp4_bytes)
+        with self.server.storage._lock:
+            sid = self.server.storage._sessions[0]["id"]
+            rid = self.server.storage._sessions[0]["runs"][0]["id"]
+            self.server.storage._sessions[0]["runs"][0]["items"].extend(
+                [
+                    {"id": "w_s3_img1", "charId": "naiwa", "label": "图1", "image": "data/outputs/s3_src.png"},
+                    {"id": "w_s3_img2", "charId": "naiwa", "label": "图2", "image": "data/outputs/s3_ref2.png"},
+                ]
+            )
+
+        # 1. SRV-09 & CS-VID-06: strict validation (refWorkIds string, mp4 frame, bad ratio/res, deleted ref, includeCharSheet cap)
+        self.assertEqual(
+            requests.post(
+                f"{self.base}/api/video/generate",
+                json={"mode": "r2v", "model": "wan2.6-r2v", "refWorkIds": "w_s3_img1"},
+                timeout=5,
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            requests.post(
+                f"{self.base}/api/video/generate",
+                json={"mode": "r2v", "model": "wan2.6-r2v", "refUrls": "data/outputs/s3_src.png"},
+                timeout=5,
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            requests.post(
+                f"{self.base}/api/video/generate",
+                json={"mode": "i2v", "model": "wan2.6-i2v-flash", "firstFrameUrl": "data/outputs/s3_bad_frame.mp4"},
+                timeout=5,
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            requests.post(
+                f"{self.base}/api/video/generate",
+                json={"mode": "i2v", "model": "wan2.6-i2v-flash", "sourceWorkId": "w_s3_img1", "ratio": "999:1"},
+                timeout=5,
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            requests.post(
+                f"{self.base}/api/video/generate",
+                json={"mode": "i2v", "model": "wan2.6-i2v-flash", "sourceWorkId": "w_s3_img1", "resolution": "9999K"},
+                timeout=5,
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            requests.post(
+                f"{self.base}/api/video/generate",
+                json={"mode": "r2v", "model": "wan2.6-r2v", "refWorkIds": ["w_does_not_exist"]},
+                timeout=5,
+            ).status_code,
+            400,
+        )
+        # includeCharSheet respects max_ref_images (wan2.6-r2v default cap <= 4)
+        extra_paths: list[str] = []
+        for idx in range(4):
+            ep = self.server.storage.outputs_dir / f"s3_cap_{idx}.png"
+            Image.new("RGB", (32, 32), (idx * 50, 100, 150)).save(ep, "PNG")
+            extra_paths.append(f"data/outputs/s3_cap_{idx}.png")
+        captured_reqs: list[Any] = []
+
+        def _capture_gen(self_a, req, out_mp4, **kw):
+            captured_reqs.append(req)
+            out_mp4.write_bytes(self.mp4_bytes)
+            return VideoGenResult(
+                mp4_path=out_mp4,
+                duration_sec=5,
+                resolution="720P",
+                has_audio=False,
+                provider="dashscope_wan",
+                model=req.model,
+                task_id="tid-cap-1",
+                elapsed_sec=0.1,
+                bytes_size=len(self.mp4_bytes),
+            )
+
+        with patch("app.video_backends.DashScopeWanAdapter.generate_video", _capture_gen):
+            r_cap = requests.post(
+                f"{self.base}/api/video/generate",
+                json={
+                    "mode": "r2v",
+                    "model": "wan2.6-r2v",
+                    "refUrls": extra_paths,
+                    "charIds": ["naiwa", "naifen"],
+                    "includeCharSheet": True,
+                },
+                timeout=5,
+            )
+            self.assertEqual(r_cap.status_code, 202, r_cap.text)
+            j_cap = self._wait_job(r_cap.json()["id"])
+            self.assertEqual(j_cap["status"], "completed")
+            # wan2.6-r2v max_ref_images=5: 4 refUrls + 2 charIds with includeCharSheet trims to 5 (never 6)
+            self.assertEqual(len(captured_reqs[0].ref_images), 5)
+
+        # 2. SRV-07: cancel_jobs_for_works matches lastFrameWorkId and refWorkIds
+        fl_gate = threading.Event()
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs["v_ref_test"] = {
+                "id": "v_ref_test",
+                "status": "queued",
+                "sessionId": sid,
+                "runId": rid,
+                "sourceWorkId": "w_s3_img1",
+                "_referencedWorkIds": ["w_s3_img1", "w_s3_img2"],
+                "items": [],
+            }
+            self.server.video_jobs._cancels["v_ref_test"] = fl_gate
+        self.server.video_jobs.cancel_jobs_for_works(["w_s3_img2"])
+        self.assertTrue(fl_gate.is_set())
+        self.assertEqual(self.server.video_jobs._jobs["v_ref_test"]["status"], "cancelled")
+
+        # 3. SRV-08: cancel + non-InterruptedError RuntimeError stays cancelled; late on_progress ignored
+        j_id_race = "v_race_08"
+        ev_race = threading.Event()
+        ev_race.set()
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs[j_id_race] = {
+                "id": j_id_race,
+                "status": "running",
+                "sessionId": sid,
+                "runId": rid,
+                "stageText": "运行中",
+                "items": [],
+                "warnings": [],
+                "traceIds": {},
+                "remoteTaskId": "tid-race",
+            }
+            self.server.video_jobs._cancels[j_id_race] = ev_race
+        self.server.video_jobs._handle_job_exception(j_id_race, RuntimeError("aborted socket"))
+        self.assertEqual(self.server.video_jobs._jobs[j_id_race]["status"], "cancelled")
+
+        # 4. SRV-01: timeout/network error keeps run_id; orphan rescue unpacks 4-tuple from begin_run_in_session
+        j_id_to = "v_timeout_01"
+        t_sid, t_rid, _, _ = self.server.storage.begin_run_in_session(sid, {"kind": "video", "charIds": ["naiwa"]})
+        self.server.storage.save_cloud_video_job(
+            {
+                "job_id": j_id_to,
+                "task_id": "tid-to-01",
+                "provider": "dashscope_wan",
+                "model": "wan2.6-i2v-flash",
+                "api_base": f"{self.mock.base}/api/v1",
+                "session_id": t_sid,
+                "run_id": t_rid,
+                "submitted_at": time.time(),
+            }
+        )
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs[j_id_to] = {
+                "id": j_id_to,
+                "status": "running",
+                "sessionId": t_sid,
+                "runId": t_rid,
+                "items": [],
+                "warnings": [],
+                "traceIds": {},
+                "remoteTaskId": "tid-to-01",
+            }
+            self.server.video_jobs._cancels[j_id_to] = threading.Event()
+        self.server.video_jobs._handle_job_exception(
+            j_id_to, CloudAPIError("请求超时", category="timeout", retryable=True)
+        )
+        self.assertIsNotNone(self.server.storage.get_run_index(t_sid, t_rid))
+        # Now rescue orphan video whose original session/run was deleted
+        rescue_job = {
+            "id": "v_rescue_01",
+            "status": "running",
+            "sessionId": "s_gone",
+            "runId": "r_gone",
+            "sourceWorkId": None,
+            "items": [],
+            "warnings": [],
+            "traceIds": {},
+            "remoteTaskId": "tid-rescue-01",
+        }
+        rescue_mp4 = self.server.storage.outputs_dir / "vid_rescue_01.mp4"
+        rescue_mp4.write_bytes(self.mp4_bytes)
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs["v_rescue_01"] = rescue_job
+        res_fake = VideoGenResult(
+            mp4_path=rescue_mp4,
+            duration_sec=2,
+            resolution="720P",
+            has_audio=False,
+            provider="dashscope_wan",
+            model="wan2.6-i2v-flash",
+            task_id="tid-rescue-01",
+            elapsed_sec=0.1,
+            bytes_size=len(self.mp4_bytes),
+        )
+        self.server.video_jobs._finalize_downloaded_video(
+            "v_rescue_01",
+            rescue_job,
+            threading.Event(),
+            res_fake,
+            rescue_mp4,
+            rescue_mp4.name,
+            int(time.time()),
+            "resc01",
+            {"charIds": ["naiwa"], "label": "恢复视频", "ffmpegPath": None, "autoGif": False, "mode": "i2v"},
+            lambda c, t, m: None,
+        )
+        self.assertEqual(rescue_job["status"], "completed")
+        self.assertEqual(len(rescue_job["items"]), 1)
+        self.assertIsNotNone(self.server.storage.find_work(rescue_job["items"][0]["id"]))
+        self.assertTrue(any("自动恢复的云端视频" in w for w in rescue_job["warnings"]))
+
+        # 5. SRV-10: HLS download uses adapter._allow_loopback() and passes model= to get_download_headers
+        hls_calls: dict[str, Any] = {}
+
+        class _FakeAdapter:
+            def _allow_loopback(self) -> bool:
+                return False
+
+            def get_download_headers(self, url: str, model: str = "") -> dict[str, str]:
+                hls_calls["model"] = model
+                return {"X-Test": "1"}
+
+        def _fake_dl_hls(m3u8_file, src_url, hls_dir, **kw):
+            hls_calls["allow_loopback"] = kw.get("allow_loopback")
+            return m3u8_file, False
+
+        hls_job = {
+            "id": "v_hls_10",
+            "model": "wan2.6-i2v-flash",
+            "status": "running",
+            "sessionId": sid,
+            "runId": rid,
+            "sourceWorkId": None,
+            "items": [],
+            "warnings": [],
+            "traceIds": {},
+        }
+        hls_mp4 = self.server.storage.outputs_dir / "vid_hls_10.mp4"
+        hls_mp4.write_bytes(self.mp4_bytes)
+        hls_res = VideoGenResult(
+            mp4_path=hls_mp4,
+            duration_sec=2,
+            resolution="720P",
+            has_audio=False,
+            provider="dashscope_wan",
+            model="wan2.6-i2v-flash",
+            task_id="tid-hls-10",
+            elapsed_sec=0.1,
+            bytes_size=len(self.mp4_bytes),
+            is_hls=True,
+            source_url="http://127.0.0.1:9999/master.m3u8",
+        )
+        with (
+            patch("app.server.find_ffmpeg_executable", return_value=Path("fake-ffmpeg")),
+            patch("app.video_transcoder.download_hls_to_local_dir", side_effect=_fake_dl_hls),
+            patch("app.server.remux_hls_to_mp4", return_value=hls_mp4),
+            patch("app.server.probe_video_info", return_value={"duration_sec": 2.0, "has_audio": False}),
+            patch("app.server.ensure_webview_playable_mp4", return_value=(False, [])),
+            patch("app.server.extract_poster_png", return_value=hls_mp4),
+        ):
+            self.server.video_jobs._finalize_downloaded_video(
+                "v_hls_10",
+                hls_job,
+                threading.Event(),
+                hls_res,
+                hls_mp4,
+                hls_mp4.name,
+                int(time.time()),
+                "hls10",
+                {"charIds": ["naiwa"], "label": "HLS", "autoGif": False, "_adapter": _FakeAdapter()},
+                lambda c, t, m: None,
+            )
+        self.assertIs(hls_calls.get("allow_loopback"), False)
+        self.assertEqual(hls_calls.get("model"), "wan2.6-i2v-flash")
+
+        # 6. CS-VID-02: shutdown during FFmpeg probe keeps MP4, recovery record & run_id intact
+        p_sid, p_rid, _, _ = self.server.storage.begin_run_in_session(sid, {"kind": "video", "charIds": ["naiwa"]})
+        shut_mp4 = self.server.storage.outputs_dir / "vid_shut_02.mp4"
+        shut_mp4.write_bytes(self.mp4_bytes)
+        self.server.storage.save_cloud_video_job(
+            {
+                "job_id": "v_shut_02",
+                "task_id": "tid-shut-02",
+                "provider": "dashscope_wan",
+                "model": "wan2.6-i2v-flash",
+                "api_base": f"{self.mock.base}/api/v1",
+                "session_id": p_sid,
+                "run_id": p_rid,
+                "submitted_at": time.time(),
+            }
+        )
+        shut_job = {
+            "id": "v_shut_02",
+            "status": "running",
+            "sessionId": p_sid,
+            "runId": p_rid,
+            "sourceWorkId": None,
+            "items": [],
+            "warnings": [],
+            "traceIds": {},
+            "remoteTaskId": "tid-shut-02",
+        }
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs["v_shut_02"] = shut_job
+            self.server.video_jobs._cancels["v_shut_02"] = threading.Event()
+        self.server.video_jobs._shutdown.set()
+        try:
+            with (
+                patch("app.server.find_ffmpeg_executable", return_value=Path("fake-ffmpeg")),
+                patch("app.server.probe_video_info", side_effect=RuntimeError("rc=1")),
+            ):
+                self.server.video_jobs._finalize_downloaded_video(
+                    "v_shut_02",
+                    shut_job,
+                    threading.Event(),
+                    VideoGenResult(
+                        mp4_path=shut_mp4,
+                        duration_sec=2,
+                        resolution="720P",
+                        has_audio=False,
+                        provider="dashscope_wan",
+                        model="wan2.6-i2v-flash",
+                        task_id="tid-shut-02",
+                        elapsed_sec=0.1,
+                        bytes_size=len(self.mp4_bytes),
+                    ),
+                    shut_mp4,
+                    shut_mp4.name,
+                    int(time.time()),
+                    "shut02",
+                    {"charIds": ["naiwa"], "label": "关机测试", "autoGif": False},
+                    lambda c, t, m: None,
+                )
+        finally:
+            self.server.video_jobs._shutdown.clear()
+        self.assertEqual(shut_job["status"], "interrupted")
+        self.assertTrue(shut_mp4.exists())
+        self.assertIsNotNone(self.server.storage.get_run_index(p_sid, p_rid))
+        rec_after_shut = next(r for r in self.server.storage.list_cloud_video_jobs() if r["job_id"] == "v_shut_02")
+        self.assertEqual(rec_after_shut.get("paused_reason"), "shutdown")
+        self.assertEqual(rec_after_shut.get("local_mp4_path"), shut_mp4.name)
+
+        # 7. SRV-04 & CS-EDGE-04 & CS-VID-07 & CS-VID-09: recovery loader hardening, backup_base, auth_mode=none, NaN, dedup, REST endpoints
+        self.server.storage.save_cloud_video_job(
+            {
+                "job_id": "v_nan_ts",
+                "task_id": "tid-nan",
+                "provider": "dashscope_wan",
+                "model": "wan2.6-i2v-flash",
+                "api_base": f"{self.mock.base}/api/v1",
+                "submitted_at": "NaN",
+            }
+        )
+        self.server.storage.save_cloud_video_job(
+            {
+                "job_id": "v_bad_dur",
+                "task_id": "tid-baddur",
+                "provider": "dashscope_wan",
+                "model": "wan2.6-i2v-flash",
+                "api_base": f"{self.mock.base}/api/v1",
+                "duration_sec": "five",
+                "submitted_at": time.time(),
+            }
+        )
+        self.server.storage.save_cloud_video_job(
+            {
+                "job_id": "v_backup_ok",
+                "task_id": "tid-backup-04",
+                "provider": "dashscope_wan",
+                "model": "wan2.6-i2v-flash",
+                "api_base": "https://backup.example.com/api/v1",
+                "submitted_at": time.time(),
+            }
+        )
+        with patch.object(self.server.video_jobs, "_run_recovered_job_guarded", return_value=None):
+            self.server.video_jobs._recover_persisted_jobs()
+        remaining_ids = {r["job_id"] for r in self.server.storage.list_cloud_video_jobs()}
+        self.assertNotIn("v_nan_ts", remaining_ids)
+        self.assertNotIn("v_bad_dur", remaining_ids)
+        self.assertIn("v_backup_ok", remaining_ids)
+        self.assertIn("v_backup_ok", self.server.video_jobs._jobs)
+
+        # auth_mode="none" keyless recovery eligibility
+        ok_keyless, reason_kl, _ = self.server.video_jobs._evaluate_recovery_eligibility(
+            {
+                "job_id": "v_kl",
+                "task_id": "tid-kl",
+                "provider": "dashscope_wan",
+                "model": "wan2.6-i2v-flash",
+                "api_base": f"{self.mock.base}/api/v1",
+                "auth_mode": "none",
+                "submitted_at": time.time(),
+            },
+            {
+                "video_provider": "dashscope_wan",
+                "video_api_base": f"{self.mock.base}/api/v1",
+                "video_api_key": "",
+                "video_auth_mode": "none",
+            },
+            time.time(),
+        )
+        self.assertTrue(ok_keyless, reason_kl)
+
+        # GET /api/video/recovery-jobs & DELETE /api/video/recovery-jobs/<id> & GET /api/runtime/active-tasks
+        rec_list = requests.get(f"{self.base}/api/video/recovery-jobs", timeout=5)
+        self.assertEqual(rec_list.status_code, 200)
+        self.assertTrue(any(j["jobId"] == "v_backup_ok" for j in rec_list.json()["jobs"]))
+        self.assertEqual(requests.delete(f"{self.base}/api/video/recovery-jobs/v_shut_02", timeout=5).status_code, 200)
+        self.assertEqual(requests.delete(f"{self.base}/api/video/recovery-jobs/v_shut_02", timeout=5).status_code, 404)
+        rt = requests.get(f"{self.base}/api/runtime/active-tasks", timeout=5)
+        self.assertEqual(rt.status_code, 200)
+        for key in ("hasActive", "total", "video", "videoSubmitting", "image", "transcode", "setup"):
+            self.assertIn(key, rt.json())
+
+        # CS-VID-07: _send_json sanitizes NaN to valid strict RFC 8259 JSON
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs["v_nan_resp"] = {
+                "id": "v_nan_resp",
+                "status": "completed",
+                "createdAt": float("nan"),
+                "items": [],
+            }
+        raw_resp = requests.get(f"{self.base}/api/jobs/v_nan_resp", timeout=5)
+        self.assertEqual(raw_resp.status_code, 200)
+        self.assertNotIn("NaN", raw_resp.text)
+        parsed_strict = json.loads(raw_resp.text, parse_constant=lambda x: (_ for _ in ()).throw(ValueError(x)))
+        self.assertIsNone(parsed_strict["createdAt"])
+
+        # 8. CS-EDGE-02: cancel atomically deletes recovery record immediately & beats shutdown pause
+        self.server.storage.save_cloud_video_job(
+            {
+                "job_id": "v_cancel_edge",
+                "task_id": "tid-ce-02",
+                "provider": "dashscope_wan",
+                "model": "wan2.6-i2v-flash",
+                "api_base": f"{self.mock.base}/api/v1",
+                "submitted_at": time.time(),
+            }
+        )
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs["v_cancel_edge"] = {
+                "id": "v_cancel_edge",
+                "status": "running",
+                "sessionId": sid,
+                "runId": rid,
+                "items": [],
+                "remoteTaskId": "tid-ce-02",
+            }
+            self.server.video_jobs._cancels["v_cancel_edge"] = threading.Event()
+        self.assertTrue(self.server.video_jobs.cancel_job("v_cancel_edge"))
+        self.assertFalse(
+            any(r["job_id"] == "v_cancel_edge" for r in self.server.storage.list_cloud_video_jobs())
+        )
+
+        # 9. MEDIA-04: clip-gif forwards cancel_event, proc_register, job_id
+        if self.ffmpeg_exe is not None:
+            with self.server.storage._lock:
+                self.server.storage._sessions[0]["runs"][0]["items"].append(
+                    {
+                        "id": "wv_media04",
+                        "mediaType": "video",
+                        "charId": "naiwa",
+                        "label": "裁剪测试",
+                        "video": "data/outputs/s3_bad_frame.mp4",
+                        "image": "",
+                        "poster": "",
+                        "gif": "",
+                        "captionedVideo": "",
+                        "captionedGif": "",
+                    }
+                )
+            clip_kw: dict[str, Any] = {}
+
+            def _fake_clip(*args, **kw):
+                clip_kw.update(kw)
+                Path(args[1]).write_bytes(b"GIF89a")
+                return Path(args[1])
+
+            with patch("app.server.clip_mp4_to_gif", side_effect=_fake_clip):
+                r_clip = requests.post(
+                    f"{self.base}/api/video/clip-gif",
+                    json={"workId": "wv_media04", "startSec": 0.0, "endSec": 1.0},
+                    timeout=5,
+                )
+            self.assertEqual(r_clip.status_code, 200)
+            self.assertIsNotNone(clip_kw.get("cancel_event"))
+            self.assertTrue(callable(clip_kw.get("proc_register")))
+            self.assertTrue(str(clip_kw.get("job_id") or "").startswith("mjob_"))
+
+        # 10. CS-VID-01: VideoJobManager.shutdown() waits for in-flight submitting POST to save remoteTaskId
+        submit_started = threading.Event()
+        allow_submit_finish = threading.Event()
+
+        class _SlowSubmitAdapter:
+            api_base = f"{self.mock.base}/api/v1"
+            exact_url = False
+            dialect = "auto"
+            auth_mode = "auto"
+            key_pool_mode = "client_rotate"
+
+            def export_task_meta(self, tid: str) -> dict[str, Any]:
+                return {"key_index": 1}
+
+            def generate_video(self, req, out_mp4, **kw):
+                submit_started.set()
+                allow_submit_finish.wait(timeout=3.0)
+                kw["on_task_submitted"]("tid-inflight-01")
+                raise _AppShutdownPause("shutdown")
+
+        from app.video_backends import VideoGenRequest
+
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs["v_inflight_01"] = {
+                "id": "v_inflight_01",
+                "jobType": "video",
+                "status": "queued",
+                "provider": "dashscope_wan",
+                "model": "wan2.6-i2v-flash",
+                "mode": "t2v",
+                "sessionId": sid,
+                "runId": rid,
+                "sourceWorkId": None,
+                "items": [],
+                "warnings": [],
+                "traceIds": {},
+                "remoteTaskId": "",
+                "submitting": False,
+                "cancelRequested": False,
+                "_spec": {
+                    "adapter": _SlowSubmitAdapter(),
+                    "req": VideoGenRequest(prompt="bounce", mode="t2v", duration_sec=5, resolution="720P"),
+                    "charIds": ["naiwa"],
+                    "label": "在途提交",
+                    "sourceImgUrl": "",
+                    "autoGif": False,
+                },
+            }
+            self.server.video_jobs._cancels["v_inflight_01"] = threading.Event()
+        self.server.video_jobs._pool.submit(self.server.video_jobs._run_job_guarded, "v_inflight_01")
+        self.assertTrue(submit_started.wait(timeout=3.0))
+
+        def _release_post() -> None:
+            time.sleep(0.15)
+            allow_submit_finish.set()
+
+        threading.Thread(target=_release_post, daemon=True).start()
+        self.server.video_jobs.shutdown(timeout=3.0)
+        self.assertTrue(
+            any(r.get("task_id") == "tid-inflight-01" and r.get("key_index") == 1 for r in self.server.storage.list_cloud_video_jobs())
+        )
 
 
 if __name__ == "__main__":

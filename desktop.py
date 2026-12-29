@@ -11,14 +11,370 @@ import threading
 import time
 import webbrowser
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from app import win_native_frame
+from app.process_registry import get_global_process_registry
 from app.runtime_paths import get_app_dir, get_default_data_dir, get_dotenv_candidates, get_resource_root, is_frozen
 from app.server import NaiwaServer, create_server
 from start import load_dotenv, resolve_port
 
 PREFERRED_DESKTOP_PORT = 18765
+INFLIGHT_PERSIST_GRACE_SEC = 3.0
+_CONFIRM_QUIT_DIALOG_TITLE = "确认退出 Naiwa Studio"
+_confirm_quit_cb: Callable[[dict[str, Any]], bool] | None = None
+
+
+def _parse_count(value: Any) -> int:
+    if isinstance(value, bool):
+        return 1 if value else 0
+    if isinstance(value, (int, float)):
+        return max(0, int(value))
+    try:
+        return max(0, int(str(value).strip()))
+    except (TypeError, ValueError):
+        return 0
+
+
+def _first_count(mapping: dict[str, Any], *keys: str) -> tuple[bool, int]:
+    for key in keys:
+        if key in mapping and mapping[key] is not None:
+            return True, _parse_count(mapping[key])
+    return False, 0
+
+
+def _count_live_procs(procs: Any) -> int:
+    if not procs:
+        return 0
+    count = 0
+    for proc in list(procs):
+        if proc is None:
+            continue
+        poll_fn = getattr(proc, "poll", None)
+        if callable(poll_fn):
+            try:
+                if poll_fn() is None:
+                    count += 1
+            except Exception:
+                pass
+        else:
+            count += 1
+    return count
+
+
+def _count_video_from_jobs(jobs: Any) -> tuple[int, int]:
+    if not isinstance(jobs, (list, tuple)):
+        return 0, 0
+    total = 0
+    submitting = 0
+    for job in jobs:
+        if not isinstance(job, dict):
+            continue
+        status = str(job.get("status") or "").strip().lower()
+        if status not in ("", "queued", "running", "submitting"):
+            continue
+        total += 1
+        remote_id = str(job.get("remoteTaskId") or job.get("remote_task_id") or "").strip()
+        if status in ("running", "submitting") and not remote_id:
+            submitting += 1
+    return total, submitting
+
+
+def _build_active_tasks_summary(
+    *,
+    video: int = 0,
+    video_submitting: int = 0,
+    image: int = 0,
+    transcode: int = 0,
+    setup: int = 0,
+    explicit_total: int | None = None,
+    explicit_has_active: bool | None = None,
+) -> dict[str, Any]:
+    video = max(0, video)
+    video_submitting = max(0, min(video_submitting, max(video, video_submitting)))
+    if video_submitting > video:
+        video = video_submitting
+    image = max(0, image)
+    transcode = max(0, transcode)
+    setup = max(0, setup)
+
+    component_sum = video + image + transcode + setup
+    total = max(component_sum, max(0, explicit_total) if explicit_total is not None else 0)
+    has_active = bool(explicit_has_active) if explicit_has_active is not None else (total > 0)
+    if has_active and total == 0:
+        total = 1
+
+    details: list[str] = []
+    if video > 0:
+        if video_submitting > 0:
+            details.append(f"视频 {video} 项（含 {video_submitting} 项正在提交扣费）")
+        else:
+            details.append(f"视频 {video} 项")
+    if image > 0:
+        details.append(f"生图 {image} 项")
+    if transcode > 0:
+        details.append(f"转码 {transcode} 项")
+    if setup > 0:
+        details.append(f"安装 {setup} 项")
+
+    if has_active:
+        message = f"当前有 {total} 项生成/处理任务正在进行中，直接退出可能中断保存"
+        if details:
+            message += f"（{'；'.join(details)}）"
+        message += "。确定仍要退出吗？"
+    else:
+        message = ""
+
+    return {
+        "hasActive": has_active,
+        "total": total,
+        "video": video,
+        "videoSubmitting": video_submitting,
+        "image": image,
+        "transcode": transcode,
+        "setup": setup,
+        "details": details,
+        "message": message,
+    }
+
+
+def _extract_summary_counts(raw: dict[str, Any]) -> dict[str, Any]:
+    has_video, video = _first_count(raw, "video", "videoCount", "video_count", "videoJobs", "video_jobs")
+    has_sub, video_sub = _first_count(
+        raw,
+        "videoSubmitting",
+        "video_submitting",
+        "submittingVideo",
+        "submitting_video",
+        "submitting",
+    )
+    _, image = _first_count(raw, "image", "imageCount", "image_count", "imageJobs", "image_jobs")
+    _, transcode = _first_count(
+        raw,
+        "transcode",
+        "transcodeCount",
+        "transcode_count",
+        "transcodeJobs",
+        "transcode_jobs",
+        "previewProcs",
+        "preview_procs",
+    )
+    _, setup = _first_count(raw, "setup", "setupCount", "setup_count", "setupRunning", "setup_running")
+    has_total, total = _first_count(raw, "total", "totalActive", "total_active", "activeCount", "active_count", "count")
+
+    has_active_raw: bool | None = None
+    for key in ("hasActive", "has_active", "hasActiveTasks", "has_active_tasks"):
+        if key in raw and raw[key] is not None:
+            has_active_raw = bool(raw[key])
+            break
+
+    return {
+        "video": video if has_video else 0,
+        "video_submitting": video_sub if has_sub else 0,
+        "image": image,
+        "transcode": transcode,
+        "setup": setup,
+        "explicit_total": total if has_total else None,
+        "explicit_has_active": has_active_raw,
+    }
+
+
+def _query_active_tasks_summary(server: Any) -> dict[str, Any]:
+    """Inspect active image/video/transcode/setup tasks from server with safe compatibility fallbacks."""
+    if server is None:
+        return _build_active_tasks_summary()
+
+    srv_summary_fn = getattr(server, "get_active_tasks_summary", None)
+    if callable(srv_summary_fn):
+        try:
+            raw = srv_summary_fn()
+            if isinstance(raw, dict):
+                return _build_active_tasks_summary(**_extract_summary_counts(raw))
+        except Exception as exc:
+            logging.getLogger("naiwa.desktop").warning("查询服务端活跃任务汇总失败，改为分项读取：%s", exc)
+
+    video = 0
+    video_sub = 0
+    image = 0
+    transcode = 0
+    setup = 0
+    extra_total = 0
+
+    # Video jobs
+    video_jobs = getattr(server, "video_jobs", None)
+    vj_summary_fn = getattr(video_jobs, "get_active_tasks_summary", None)
+    vj_handled = False
+    if callable(vj_summary_fn):
+        try:
+            vraw = vj_summary_fn()
+            if isinstance(vraw, dict):
+                counts = _extract_summary_counts(vraw)
+                video = counts["video"]
+                video_sub = counts["video_submitting"]
+                if video == 0 and counts["explicit_total"]:
+                    video = counts["explicit_total"]
+                elif video == 0 and counts["explicit_has_active"]:
+                    video = 1
+                vj_handled = True
+        except Exception:
+            pass
+    if not vj_handled:
+        vj_list_fn = getattr(video_jobs, "list_active_jobs", None)
+        if callable(vj_list_fn):
+            try:
+                video, video_sub = _count_video_from_jobs(vj_list_fn())
+            except Exception:
+                pass
+
+    # Image jobs
+    jobs = getattr(server, "jobs", None)
+    j_summary_fn = getattr(jobs, "get_active_tasks_summary", None)
+    j_handled = False
+    if callable(j_summary_fn):
+        try:
+            jraw = j_summary_fn()
+            if isinstance(jraw, dict):
+                counts = _extract_summary_counts(jraw)
+                image = counts["image"]
+                if image == 0 and counts["explicit_total"]:
+                    image = counts["explicit_total"]
+                elif image == 0 and counts["explicit_has_active"]:
+                    image = 1
+                j_handled = True
+        except Exception:
+            pass
+    if not j_handled:
+        j_list_fn = getattr(jobs, "list_active_jobs", None)
+        if callable(j_list_fn):
+            try:
+                listed = j_list_fn()
+                if isinstance(listed, (list, tuple)):
+                    image = len(listed)
+            except Exception:
+                pass
+
+    # Transcode / preview subprocesses
+    preview_lock = getattr(server, "_preview_lock", None)
+    preview_procs = getattr(server, "_preview_procs", None)
+    if preview_procs is not None:
+        try:
+            if preview_lock is not None:
+                with preview_lock:
+                    snapshot = list(preview_procs)
+            else:
+                snapshot = list(preview_procs)
+            transcode = _count_live_procs(snapshot)
+        except Exception:
+            pass
+    try:
+        reg_transcode = get_global_process_registry().active_count(kind="transcode")
+        transcode = max(transcode, reg_transcode)
+    except Exception:
+        pass
+
+    # Setup / installer runner
+    setup_runner = getattr(server, "setup_runner", None)
+    get_status_fn = getattr(setup_runner, "get_status", None)
+    if callable(get_status_fn):
+        try:
+            st = get_status_fn()
+            if isinstance(st, dict) and st.get("running"):
+                setup = 1
+        except Exception:
+            pass
+
+    # Storage active state compatibility fallback
+    storage = getattr(server, "storage", None)
+    st_summary_fn = getattr(storage, "get_active_tasks_summary", None)
+    if callable(st_summary_fn):
+        try:
+            sraw = st_summary_fn()
+            if isinstance(sraw, dict):
+                scounts = _extract_summary_counts(sraw)
+                video = max(video, scounts["video"])
+                video_sub = max(video_sub, scounts["video_submitting"])
+                image = max(image, scounts["image"])
+                transcode = max(transcode, scounts["transcode"])
+                setup = max(setup, scounts["setup"])
+                if scounts["explicit_total"] is not None:
+                    extra_total = max(extra_total, scounts["explicit_total"])
+        except Exception:
+            pass
+    else:
+        st_active_fn = getattr(storage, "list_active_tasks", None)
+        if callable(st_active_fn):
+            try:
+                listed = st_active_fn()
+                if isinstance(listed, (list, tuple)) and listed:
+                    extra_total = max(extra_total, len(listed))
+            except Exception:
+                pass
+
+    return _build_active_tasks_summary(
+        video=video,
+        video_submitting=video_sub,
+        image=image,
+        transcode=transcode,
+        setup=setup,
+        explicit_total=extra_total if extra_total > 0 else None,
+    )
+
+
+def _default_confirm_quit_dialog(summary: dict[str, Any], window: Any = None) -> bool:
+    """Show native quit confirmation dialog defaulting to 'No/Cancel' so Enter won't drop paid tasks."""
+    message = str(summary.get("message") or "").strip()
+    if not message:
+        total = _parse_count(summary.get("total") or 1) or 1
+        message = f"当前有 {total} 项生成/处理任务正在进行中，直接退出可能中断保存。确定仍要退出吗？"
+
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            # MB_YESNO (0x04) | MB_ICONWARNING (0x30) | MB_DEFBUTTON2 (0x100) | MB_SETFOREGROUND (0x10000) | MB_TOPMOST (0x40000)
+            flags = 0x00000004 | 0x00000030 | 0x00000100 | 0x00010000 | 0x00040000
+            result = ctypes.windll.user32.MessageBoxW(None, message, _CONFIRM_QUIT_DIALOG_TITLE, flags)
+            return result == 6  # IDYES
+        except Exception as exc:
+            logging.getLogger("naiwa.desktop").warning("系统退出确认弹窗调用失败：%s", exc)
+
+    dialog_fn = getattr(window, "create_confirmation_dialog", None)
+    if callable(dialog_fn):
+        try:
+            return bool(dialog_fn(_CONFIRM_QUIT_DIALOG_TITLE, message))
+        except Exception as exc:
+            logging.getLogger("naiwa.desktop").warning("桌面窗口退出确认弹窗调用失败：%s", exc)
+
+    logging.getLogger("naiwa.desktop").warning("当前环境无可用原生确认弹窗，已阻止直接退出以保护进行中的任务：%s", message)
+    return False
+
+
+def _graceful_shutdown_server(
+    server: Any,
+    *,
+    timeout: float = 3.0,
+    persist_grace_sec: float = INFLIGHT_PERSIST_GRACE_SEC,
+) -> None:
+    """Allow in-flight video submit POSTs a brief persistence window, stop workers, then seal & kill subprocesses."""
+    try:
+        if server is not None:
+            deadline = time.monotonic() + max(0.0, float(persist_grace_sec))
+            while time.monotonic() < deadline:
+                summary = _query_active_tasks_summary(server)
+                if _parse_count(summary.get("videoSubmitting")) <= 0:
+                    break
+                time.sleep(0.05)
+
+            shutdown_workers_fn = getattr(server, "shutdown_workers", None)
+            if callable(shutdown_workers_fn):
+                shutdown_workers_fn(timeout=max(0.2, float(timeout)))
+    except Exception as exc:
+        logging.getLogger("naiwa.desktop").warning("优雅停机等待过程中出现异常：%s", exc)
+    finally:
+        try:
+            get_global_process_registry().seal_and_terminate_all(grace_sec=1.0)
+        except Exception as exc:
+            logging.getLogger("naiwa.desktop").warning("封口并清理后台子进程失败：%s", exc)
 
 
 def _report_fatal_error(message: str, *, title: str = "Naiwa Studio 启动失败", data_dir: Path | None = None) -> None:
@@ -53,13 +409,74 @@ def _report_fatal_error(message: str, *, title: str = "Naiwa Studio 启动失败
 class DesktopWindowAPI:
     """JS-to-Python bridge exposed as `window.pywebview.api` for native Aero Snap & window controls."""
 
-    def __init__(self, data_dir: Path) -> None:
+    def __init__(
+        self,
+        data_dir: Path,
+        server: Any = None,
+        *,
+        confirm_quit_cb: Callable[[dict[str, Any]], bool] | None = None,
+        persist_grace_sec: float = INFLIGHT_PERSIST_GRACE_SEC,
+    ) -> None:
         self._window: Any = None
+        self._server: Any = server
         self._data_dir = data_dir.resolve()
         self._maximized = False
+        self._confirm_quit_cb = confirm_quit_cb
+        self._persist_grace_sec = max(0.0, float(persist_grace_sec))
+        self._close_lock = threading.Lock()
+        self._close_confirmed = False
+        self._shutdown_done = False
 
     def attach(self, window: Any) -> None:
         self._window = window
+
+    def attach_server(self, server: Any) -> None:
+        self._server = server
+
+    def get_active_tasks(self) -> dict[str, Any]:
+        """Expose current active task counts & warning summary for frontend/tests."""
+        return _query_active_tasks_summary(self._server)
+
+    def _confirm_quit_if_needed(self) -> bool:
+        summary = self.get_active_tasks()
+        if not summary.get("hasActive"):
+            return True
+        callback = self._confirm_quit_cb if self._confirm_quit_cb is not None else _confirm_quit_cb
+        if callable(callback):
+            try:
+                return bool(callback(summary))
+            except Exception as exc:
+                logging.getLogger("naiwa.desktop").warning("退出确认回调执行异常，已阻止退出：%s", exc)
+                return False
+        return _default_confirm_quit_dialog(summary, window=self._window)
+
+    def _run_graceful_shutdown_once(self, *, timeout: float = 3.0) -> None:
+        if self._server is None:
+            return
+        with self._close_lock:
+            if self._shutdown_done:
+                return
+            self._shutdown_done = True
+        _graceful_shutdown_server(
+            self._server,
+            timeout=timeout,
+            persist_grace_sec=self._persist_grace_sec,
+        )
+
+    def _authorize_close(self) -> bool:
+        with self._close_lock:
+            if self._close_confirmed:
+                return True
+        if not self._confirm_quit_if_needed():
+            return False
+        with self._close_lock:
+            self._close_confirmed = True
+        self._run_graceful_shutdown_once()
+        return True
+
+    def handle_closing(self) -> bool:
+        """pywebview `window.events.closing` hook; returning literal False cancels window close."""
+        return True if self._authorize_close() else False
 
     def _query_native_maximized(self) -> bool:
         """Query live Win32 IsZoomed / WinForms state so Aero Snap & Win+Arrow stays 100% in sync."""
@@ -115,6 +532,8 @@ class DesktopWindowAPI:
 
     def close(self) -> bool:
         if self._window is None:
+            return False
+        if not self._authorize_close():
             return False
         self._window.destroy()
         return True
@@ -319,7 +738,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = True
 
-    api = DesktopWindowAPI(data_dir=data_dir)
+    api = DesktopWindowAPI(data_dir=data_dir, server=server)
     window = webview.create_window(
         title="Naiwa Studio · 奶蛙创作工作台",
         url=url,
@@ -336,6 +755,9 @@ def main(argv: list[str] | None = None) -> int:
         background_color="#121417",
     )
     api.attach(window)
+    events = getattr(window, "events", None)
+    if events is not None and hasattr(events, "closing"):
+        events.closing += api.handle_closing
 
     if use_win_native_snap:
         window.events.before_show += lambda: win_native_frame.install_native_frameless_snap(window)
@@ -358,10 +780,7 @@ def main(argv: list[str] | None = None) -> int:
         _report_fatal_error(f"桌面窗口运行出错：{exc}", title="Naiwa Studio 运行异常", data_dir=data_dir)
         exit_code = 1
     finally:
-        try:
-            server.shutdown_workers(timeout=3.0)
-        except Exception:
-            pass
+        api._run_graceful_shutdown_once(timeout=3.0)
         if server_started.is_set() and server_thread.is_alive():
             def _shutdown_loop() -> None:
                 try:

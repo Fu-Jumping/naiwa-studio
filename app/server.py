@@ -5,7 +5,9 @@ from __future__ import annotations
 import base64
 import binascii
 import concurrent.futures
+import contextlib
 import copy
+import inspect
 import io
 import json
 import logging
@@ -14,6 +16,8 @@ import mimetypes
 import os
 import platform
 import queue
+import re
+import shutil
 import socket
 import subprocess
 import sys
@@ -39,11 +43,14 @@ from app.backends import (
     check_sdcpp_vram_preflight,
 )
 from app.captioner import is_caption_active, normalize_caption_config
+from app.cloud_http import is_cloud_key_optional, is_video_key_optional, preview_endpoint_url
 from app.cloud_import import parse_cloud_import_text
 from app.logging_setup import redact_text, register_secret, scrub_home_dir, setup_logging, shutdown_logging
 from app.presets_loader import PresetBundle, load_presets
+from app.process_registry import get_global_process_registry, terminate_process_tree
 from app.prompt_compiler import CompileRequest, compile_generation_tasks, compile_video_prompt, enhance_scene_prompt
 from app.runtime_paths import is_frozen
+from app import setup_manager as _setup_manager
 from app.setup_manager import (
     VALID_LOCAL_BACKEND_MODES,
     VALID_SDCPP_VRAM_OPTIONS,
@@ -60,8 +67,10 @@ from app.setup_manager import (
 from app.storage import StudioStorage, WorkStateConflictError, _same_cloud_credential_scope
 from app.update_check import check_latest_release
 from app.video_backends import (
+    VALID_VIDEO_DIALECTS,
     VALID_VIDEO_MODES,
     VideoGenRequest,
+    _AppShutdownPause,
     create_video_backend,
     find_video_model_spec,
     test_video_connection,
@@ -179,6 +188,212 @@ EXPLICIT_MIME_MAP: dict[str, str] = {
     ".ico": "image/x-icon",
 }
 _FILE_STREAM_CHUNK_BYTES = 65536
+_DIAG_MAX_LOG_BYTES = 5 * 1024 * 1024
+_STATIC_IMAGE_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp"})
+_VALID_VIDEO_RATIOS: frozenset[str] = frozenset(
+    {"adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "21:9"}
+)
+_STRICT_DIGITS_RE = re.compile(r"^[0-9]+$")
+_CUSTOM_RESOLUTION_RE = re.compile(
+    r"^(?:(?:360|480|512|540|720|768|960|1080|1440|2160)[pP]|[124][kK]|(\d{3,4})[xX](\d{3,4}))$"
+)
+_CJK_RE = re.compile(r"[\u4e00-\u9fff]")
+_RAW_HTML_OR_TB_RE = re.compile(r"(?:<!doctype|<html|<head|<body|traceback \(most recent call last\))", re.IGNORECASE)
+_IMAGE_ENDPOINT_SUFFIXES: dict[str, str] = {
+    "auto": "/v1/images/generations",
+    "openai_generations": "/v1/images/generations",
+    "openai_edits": "/v1/images/edits",
+    "openai_chat": "/v1/chat/completions",
+    "dashscope_image": "/api/v1/services/aigc/multimodal-generation/generation",
+    "comfyui": "/prompt",
+    "pollinations": "/image",
+}
+_VIDEO_PROVIDER_SUFFIXES: dict[str, str] = {
+    "dashscope_wan": "/api/v1/services/aigc/video-generation/video-synthesis",
+    "minimax_video": "/v2/video_generation",
+    "volc_seedance": "/api/v3/contents/generations/tasks",
+    "openai_video": "/v1/videos",
+}
+_VIDEO_DIALECT_SUFFIXES: dict[str, str] = {
+    "openai_videos": "/v1/videos",
+    "newapi_video": "/v1/video/generations",
+    "chat_video": "/v1/chat/completions",
+    "duomi_video": "/v1/videos",
+    "grsai_video": "/v1/videos",
+    "suchuang_video": "/v1/videos",
+}
+
+
+def _friendly_server_error(action: str = "处理请求") -> str:
+    return f"{action}时遇到意外问题，请稍后重试；如持续出现，可在「设置 → 导出诊断包」中导出日志反馈。"
+
+
+def _format_user_facing_exception(exc: Exception, fallback: str) -> str:
+    raw = str(exc or "").strip()
+    if not raw or _RAW_HTML_OR_TB_RE.search(raw):
+        return fallback
+    if isinstance(exc, (CloudAPIError, ValueError, RuntimeError)) and _CJK_RE.search(raw):
+        return raw[:400]
+    return fallback
+
+
+def _replace_non_finite_floats(obj: Any, _found: list[bool] | None = None) -> Any:
+    if isinstance(obj, float):
+        if not math.isfinite(obj):
+            if _found is not None:
+                _found.append(True)
+            return None
+        return obj
+    if isinstance(obj, list):
+        return [_replace_non_finite_floats(x, _found) for x in obj]
+    if isinstance(obj, dict):
+        return {k: _replace_non_finite_floats(v, _found) for k, v in obj.items()}
+    return obj
+
+
+def _is_static_image_path(path: Path) -> bool:
+    return path.suffix.lower() in _STATIC_IMAGE_EXTS
+
+
+def _parse_finite_timestamp(raw: Any) -> float | None:
+    if isinstance(raw, bool) or raw is None:
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return None
+        try:
+            val = float(s)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(val) or val <= 0.0:
+        return None
+    return val
+
+
+def _parse_persisted_duration(raw: Any, default: int = 5) -> int | None:
+    if raw is None or raw == "":
+        return default
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, (int, float)):
+        val = float(raw)
+    elif isinstance(raw, str):
+        s = raw.strip()
+        if not s:
+            return default
+        try:
+            val = float(s)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(val) or val <= 0.0 or val > 300.0:
+        return None
+    return int(round(val))
+
+
+def _validate_video_ratio(ratio: str, model_spec: dict[str, Any] | None) -> str:
+    clean = ratio.strip()
+    if clean not in _VALID_VIDEO_RATIOS:
+        raise ValueError(f"不支持的视频画面比例：{clean}（可选：{', '.join(sorted(_VALID_VIDEO_RATIOS))}）")
+    spec_ratios = (model_spec or {}).get("supported_ratios")
+    if isinstance(spec_ratios, list) and spec_ratios:
+        allowed = {str(r).strip() for r in spec_ratios if str(r).strip()}
+        if allowed and clean not in allowed:
+            raise ValueError(f"当前模型不支持画面比例 {clean}（可选：{', '.join(sorted(allowed))}）")
+    return clean
+
+
+def _validate_video_resolution(resolution: str, model_spec: dict[str, Any] | None, model: str) -> str:
+    clean = resolution.strip()
+    if not clean:
+        raise ValueError("视频分辨率不能为空")
+    spec_resols = (model_spec or {}).get("resolutions")
+    if isinstance(spec_resols, list) and spec_resols:
+        by_low = {str(r).strip().lower(): str(r).strip() for r in spec_resols if str(r).strip()}
+        hit = by_low.get(clean.lower())
+        if hit is None:
+            raise ValueError(f"模型 {model} 不支持分辨率 {clean}（可选：{', '.join(by_low.values())}）")
+        return hit
+    m = _CUSTOM_RESOLUTION_RE.match(clean)
+    if not m:
+        raise ValueError(f"不支持的视频分辨率格式：{clean}（示例：480P、720P、1080P、1280x720）")
+    if m.group(1) and m.group(2):
+        w, h = int(m.group(1)), int(m.group(2))
+        if not (128 <= w <= 4096 and 128 <= h <= 4096):
+            raise ValueError(f"自定义视频分辨率宽高超出合理范围（128–4096）：{clean}")
+    return clean
+
+
+def _read_file_tail_utf8(path: Path, max_bytes: int = _DIAG_MAX_LOG_BYTES) -> str:
+    size = path.stat().st_size
+    if size <= max_bytes:
+        return path.read_text(encoding="utf-8", errors="replace")
+    with open(path, "rb") as fh:
+        fh.seek(max(0, size - max_bytes))
+        chunk = fh.read(max_bytes)
+    prefix = f"...[日志文件较大（共 {size} 字节），已仅截取末尾 {max_bytes} 字节]...\n"
+    return prefix + chunk.decode("utf-8", errors="replace")
+
+
+def _callable_accepts_kwarg(fn: Callable[..., Any], kwarg_name: str) -> bool:
+    try:
+        sig = inspect.signature(fn)
+    except (TypeError, ValueError):
+        return False
+    if kwarg_name in sig.parameters:
+        return True
+    return any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+
+
+def _resolve_endpoint_preview_suffix(
+    mode: str,
+    *,
+    protocol: str = "",
+    provider: str = "",
+    dialect: str = "",
+    model: str = "",
+    task_mode: str = "i2v",
+    endpoint_suffix: str = "",
+) -> str:
+    explicit = endpoint_suffix.strip()
+    if explicit:
+        return explicit if explicit.startswith("/") else f"/{explicit}"
+    safe_model = model.strip().strip("/")
+    if mode == "video":
+        d_low = dialect.strip().lower()
+        if d_low and d_low != "auto":
+            if d_low == "kling_video":
+                return "/v1/videos/text2video" if task_mode == "t2v" else "/v1/videos/image2video"
+            if d_low == "gemini_veo":
+                return f"/v1beta/models/{safe_model or 'veo-2.0-generate-001'}:predictLongRunning"
+            if d_low in _VIDEO_DIALECT_SUFFIXES:
+                return _VIDEO_DIALECT_SUFFIXES[d_low]
+        p_low = provider.strip().lower()
+        if p_low == "minimax_video" and safe_model.lower().startswith(("minimax-hailuo", "i2v-01", "t2v-01", "s2v-01")):
+            return "/v1/video_generation"
+        return _VIDEO_PROVIDER_SUFFIXES.get(p_low, "/v1/videos")
+    pr_low = protocol.strip().lower()
+    if pr_low == "gemini_native":
+        return f"/v1beta/models/{safe_model or 'gemini-2.5-flash-image'}:generateContent"
+    if pr_low == "bfl_flux":
+        return f"/v1/{safe_model or 'flux-pro-1.1'}"
+    if pr_low == "fal_queue":
+        return f"/{safe_model or 'fal-ai/flux/dev'}"
+    return _IMAGE_ENDPOINT_SUFFIXES.get(pr_low, "/v1/images/generations")
+
+
+def _parse_hard_delete_flag(query: str) -> bool:
+    params = urllib.parse.parse_qs(query or "")
+    vals = params.get("hard") or []
+    if not vals:
+        return False
+    return vals[0].strip().lower() in ("1", "true", "yes")
 
 
 def _parse_str_list(raw: Any, field_name: str, allow_empty: bool = False) -> list[str]:
@@ -310,7 +525,7 @@ def _build_diagnostics_zip(
         return scrub_home_dir(redact_text(raw))
 
     def _clean_json(payload: Any) -> bytes:
-        text = json.dumps(_mask_sensitive_fields(payload), ensure_ascii=False, indent=2)
+        text = json.dumps(_mask_sensitive_fields(payload), ensure_ascii=False, indent=2, allow_nan=False)
         return _clean_text(text).encode("utf-8")
 
     env_info = inspect_environment(repo_root, internal_settings, data_dir=storage.data_dir)
@@ -332,21 +547,21 @@ def _build_diagnostics_zip(
             for log_file in sorted(logs_dir.glob("naiwa.log*")):
                 if log_file.is_file():
                     try:
-                        content = log_file.read_text(encoding="utf-8", errors="replace")
+                        content = _read_file_tail_utf8(log_file)
                         zf.writestr(f"logs/{log_file.name}", _clean_text(content).encode("utf-8"))
                     except OSError:
                         pass
             audit_file = logs_dir / "cloud_audit.jsonl"
             if audit_file.is_file():
                 try:
-                    content = audit_file.read_text(encoding="utf-8", errors="replace")
+                    content = _read_file_tail_utf8(audit_file)
                     zf.writestr("logs/cloud_audit.jsonl", _clean_text(content).encode("utf-8"))
                 except OSError:
                     pass
         desktop_log = storage.data_dir / "desktop_error.log"
         if desktop_log.is_file():
             try:
-                content = desktop_log.read_text(encoding="utf-8", errors="replace")
+                content = _read_file_tail_utf8(desktop_log)
                 zf.writestr("desktop_error.log", _clean_text(content).encode("utf-8"))
             except OSError:
                 pass
@@ -397,6 +612,7 @@ class JobManager:
         self._submit_lock = threading.RLock()
         self._proc_lock = threading.Lock()
         self._active_procs: set[subprocess.Popen[Any]] = set()
+        self._deleting_chars: dict[str, int] = {}
         self._shutdown = threading.Event()
         self._worker = threading.Thread(target=self._run_loop, name="naiwa-gen-worker", daemon=True)
         self._worker.start()
@@ -406,16 +622,7 @@ class JobManager:
 
     @staticmethod
     def _terminate_proc(proc: Any) -> None:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                try:
-                    proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    pass
+        terminate_process_tree(proc, grace_sec=1.5)
 
     def _prune_terminal_jobs_locked(self) -> None:
         terminal = [
@@ -460,6 +667,9 @@ class JobManager:
                 raise ValueError("单次最多选择 8 位角色")
             if gen_mode == "group" and len(char_ids) > 4:
                 raise ValueError("多人同框最多同时选择 4 位角色")
+            with self._lock:
+                if any(cid in self._deleting_chars for cid in char_ids):
+                    raise ValueError("所选角色正在删除中，请稍后再试")
 
             raw_creation_type = payload.get("creationType")
             creation_type = "scene" if raw_creation_type is None else _parse_optional_str(raw_creation_type, "creationType", "scene").strip() or "scene"
@@ -753,6 +963,10 @@ class JobManager:
         active.sort(key=lambda item: float(item.get("createdAt") or 0.0))
         return active
 
+    def get_active_tasks_summary(self) -> dict[str, Any]:
+        active = self.list_active_jobs()
+        return {"count": len(active), "jobs": active}
+
     def cancel_job(self, job_id: str) -> bool:
         discard_target: tuple[str | None, str | None] | None = None
         with self._lock:
@@ -804,12 +1018,12 @@ class JobManager:
         for jid in to_cancel:
             self.cancel_job(jid)
 
-    def wait_for_jobs_for_char(self, cid: str, timeout: float = 3.0) -> bool:
-        """Cancel queued/running jobs referencing `cid` and wait up to `timeout` for active ones to exit."""
-        deadline = time.monotonic() + max(0.0, timeout)
+    def begin_delete_char(self, cid: str) -> list[str]:
+        """Mark `cid` as deleting, cancel matching jobs, and return their IDs without holding `_submit_lock`."""
         with self._submit_lock:
             matching_ids: list[str] = []
             with self._lock:
+                self._deleting_chars[cid] = self._deleting_chars.get(cid, 0) + 1
                 for jid, job in self._jobs.items():
                     if job.get("status") not in ("queued", "running"):
                         continue
@@ -818,13 +1032,25 @@ class JobManager:
                     cid_match = cid in (job.get("_charIds") or [])
                     if unit_match or cid_match:
                         matching_ids.append(jid)
-            for jid in matching_ids:
-                self.cancel_job(jid)
+        for jid in matching_ids:
+            self.cancel_job(jid)
+        return matching_ids
+
+    def end_delete_char(self, cid: str) -> None:
+        with self._lock:
+            rem = self._deleting_chars.get(cid, 0) - 1
+            if rem <= 0:
+                self._deleting_chars.pop(cid, None)
+            else:
+                self._deleting_chars[cid] = rem
+
+    def wait_for_jobs_by_ids(self, job_ids: list[str], timeout: float = 3.0) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout)
         while True:
             with self._lock:
                 still_active = any(
                     (self._jobs.get(jid) or {}).get("status") in ("queued", "running")
-                    for jid in matching_ids
+                    for jid in job_ids
                 )
             if not still_active:
                 return True
@@ -832,19 +1058,39 @@ class JobManager:
                 return False
             time.sleep(0.04)
 
+    def wait_for_jobs_for_char(self, cid: str, timeout: float = 3.0) -> bool:
+        """Cancel queued/running jobs referencing `cid` and wait up to `timeout` for active ones to exit."""
+        matching_ids = self.begin_delete_char(cid)
+        try:
+            return self.wait_for_jobs_by_ids(matching_ids, timeout=timeout)
+        finally:
+            self.end_delete_char(cid)
+
     def shutdown(self, timeout: float = 3.0) -> None:
+        deadline = time.monotonic() + max(0.2, timeout)
         self._shutdown.set()
         self.cancel_all_pending()
+        grace = max(0.2, min(1.5, deadline - time.monotonic()))
+        get_global_process_registry().seal_and_terminate_all(
+            kind="image_local",
+            grace_sec=grace,
+            seal=False,
+        )
         with self._proc_lock:
             procs = list(self._active_procs)
-        for proc in procs:
-            try:
-                self._terminate_proc(proc)
-            except OSError:
-                pass
+        if procs:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(len(procs), 8), thread_name_prefix="naiwa-img-kill"
+            ) as killer:
+                futs = [killer.submit(terminate_process_tree, p, grace_sec=grace) for p in procs]
+                for fut in futs:
+                    try:
+                        fut.result(timeout=max(0.2, deadline - time.monotonic() + 0.5))
+                    except Exception:
+                        pass
         self._queue.put(None)
         if self._worker.is_alive():
-            self._worker.join(timeout=timeout)
+            self._worker.join(timeout=max(0.2, deadline - time.monotonic()))
         self._cloud_pool.shutdown(wait=False, cancel_futures=True)
 
     def _make_backend(self, channel: str) -> Any:
@@ -869,20 +1115,32 @@ class JobManager:
             discard_target = None
             err_cat = getattr(exc, "category", None)
             err_traces = getattr(exc, "trace_ids", None) or {}
+            cancel_job_obj: dict[str, Any] | None = None
             with self._lock:
                 j = self._jobs.get(job_id)
-                if j and j["status"] not in ("cancelled", "completed"):
+                cancel_ev = self._cancels.get(job_id)
+                if not j:
+                    return
+                if j["status"] in ("cancelled", "completed", "failed"):
+                    return
+                if cancel_ev is not None and cancel_ev.is_set():
+                    cancel_job_obj = j
+                else:
+                    msg = _format_user_facing_exception(exc, "生图时遇到意外错误，请稍后重试或导出诊断包查看详情。")
                     j["status"] = "failed"
-                    j["error"] = str(exc)
+                    j["error"] = msg
                     j["errorCategory"] = err_cat
                     j["traceIds"] = dict(err_traces)
-                    j["stageText"] = f"生成失败：{exc}"
+                    j["stageText"] = f"生成失败：{msg}"
                     j["finishedAt"] = time.time()
                     j.pop("_units", None)
                     if not j["items"] and not j["rerollWorkId"]:
                         discard_target = (j["sessionId"], j["runId"])
                         j["runId"] = None
                         j["activeRunIndex"] = None
+            if cancel_job_obj is not None:
+                self._finalize_cancelled(cancel_job_obj)
+                return
             if discard_target:
                 self.storage.discard_empty_run(*discard_target)
 
@@ -900,6 +1158,8 @@ class JobManager:
     def _finalize_cancelled(self, job: dict[str, Any]) -> None:
         discard_target = None
         with self._lock:
+            if job.get("status") in ("completed", "failed", "cancelled"):
+                return
             done_n = len(job["items"])
             tot_n = job["totalCount"]
             job["status"] = "cancelled"
@@ -960,6 +1220,8 @@ class JobManager:
 
             def on_progress(cur: int, tot: int, text: str, i: int = idx) -> None:
                 with self._lock:
+                    if job.get("status") != "running":
+                        return
                     job["stepCurrent"] = cur
                     job["stepTotal"] = max(1, tot)
                     job["stageText"] = f"第 {i + 1}/{len(units)} 张 · {text}"
@@ -973,20 +1235,26 @@ class JobManager:
                         return
 
                     last_proc: list[Any] = [None]
+                    registry = get_global_process_registry()
 
                     def _proc_register(proc: Any | None) -> None:
+                        old_proc: Any | None = None
+                        should_kill = False
                         with self._proc_lock:
                             if last_proc[0] is not None:
-                                self._active_procs.discard(last_proc[0])
+                                old_proc = last_proc[0]
+                                self._active_procs.discard(old_proc)
                                 last_proc[0] = None
                             if proc is not None:
                                 self._active_procs.add(proc)
                                 last_proc[0] = proc
-                                if self._shutdown.is_set() or cancel_ev.is_set():
-                                    try:
-                                        self._terminate_proc(proc)
-                                    except OSError:
-                                        pass
+                                should_kill = self._shutdown.is_set() or cancel_ev.is_set()
+                        if old_proc is not None:
+                            registry.unregister(old_proc)
+                        if proc is not None:
+                            reg_ok = registry.register(proc, kind="image_local", job_id=job_id)
+                            if (not reg_ok) or should_kill:
+                                terminate_process_tree(proc, grace_sec=0.5)
 
                     try:
                         res = backend.generate_image(
@@ -1128,23 +1396,25 @@ class JobManager:
             )
 
         with self._lock:
+            if job.get("status") in ("cancelled", "completed", "failed"):
+                return
             if cancel_ev.is_set():
-                job["status"] = "cancelled"
-                job["stageText"] = "已取消生成"
+                should_fin_cancel = True
+            else:
+                should_fin_cancel = False
+                job["status"] = "completed"
+                warns_list = list(job.get("warnings") or [])
+                has_caption_warn = any("配字" in str(w) for w in warns_list)
+                if has_caption_warn:
+                    job["stageText"] = f"全部 {len(units)} 张已生成完毕（部分自动配字未完成，已保留无字原图）"
+                elif warns_list:
+                    job["stageText"] = f"全部 {len(units)} 张已生成完毕（含提示信息，请查看详情）"
+                else:
+                    job["stageText"] = f"全部 {len(units)} 张已生成完毕"
                 job["finishedAt"] = time.time()
                 job.pop("_units", None)
-                return
-            job["status"] = "completed"
-            warns_list = list(job.get("warnings") or [])
-            has_caption_warn = any("配字" in str(w) for w in warns_list)
-            if has_caption_warn:
-                job["stageText"] = f"全部 {len(units)} 张已生成完毕（部分自动配字未完成，已保留无字原图）"
-            elif warns_list:
-                job["stageText"] = f"全部 {len(units)} 张已生成完毕（含提示信息，请查看详情）"
-            else:
-                job["stageText"] = f"全部 {len(units)} 张已生成完毕"
-            job["finishedAt"] = time.time()
-            job.pop("_units", None)
+        if should_fin_cancel:
+            self._finalize_cancelled(job)
 
 
 class VideoJobManager:
@@ -1159,23 +1429,28 @@ class VideoJobManager:
         self._lock = threading.RLock()
         self._submit_lock = threading.RLock()
         self._active_procs: dict[str, subprocess.Popen[Any]] = {}
+        self._deleting_chars: dict[str, int] = {}
+        self._recovery_skip_reasons: dict[str, str] = {}
         self._shutdown = threading.Event()
         self._pool = concurrent.futures.ThreadPoolExecutor(max_workers=4, thread_name_prefix="naiwa-video-pool")
         self._recover_persisted_jobs()
 
     def _register_active_proc(self, job_id: str, proc: subprocess.Popen[Any] | None) -> None:
+        registry = get_global_process_registry()
+        old_proc: subprocess.Popen[Any] | None = None
+        should_kill = False
         with self._lock:
-            if proc is None:
-                self._active_procs.pop(job_id, None)
-                return
-            self._active_procs[job_id] = proc
-            cancel_ev = self._cancels.get(job_id)
-            should_kill = self._shutdown.is_set() or (cancel_ev is not None and cancel_ev.is_set())
-        if should_kill:
-            try:
-                JobManager._terminate_proc(proc)
-            except OSError:
-                pass
+            old_proc = self._active_procs.pop(job_id, None)
+            if proc is not None:
+                self._active_procs[job_id] = proc
+                cancel_ev = self._cancels.get(job_id)
+                should_kill = self._shutdown.is_set() or (cancel_ev is not None and cancel_ev.is_set())
+        if old_proc is not None and old_proc is not proc:
+            registry.unregister(old_proc)
+        if proc is not None:
+            reg_ok = registry.register(proc, kind="video_ffmpeg", job_id=job_id)
+            if (not reg_ok) or should_kill:
+                terminate_process_tree(proc, grace_sec=0.5)
 
     def _prune_terminal_jobs_locked(self) -> None:
         terminal = [
@@ -1218,6 +1493,22 @@ class VideoJobManager:
         active.sort(key=lambda item: float(item.get("createdAt") or 0.0))
         return active
 
+    def get_active_tasks_summary(self) -> dict[str, Any]:
+        with self._lock:
+            active_raw = [j for j in self._jobs.values() if j.get("status") in ("queued", "running")]
+            submitting = sum(1 for j in active_raw if j.get("submitting") and not j.get("remoteTaskId"))
+            polling = sum(1 for j in active_raw if j.get("remoteTaskId"))
+            pubs = [self._public_job_locked(j) for j in active_raw]
+        for pub in pubs:
+            self._attach_live_run_index(pub)
+        pubs.sort(key=lambda item: float(item.get("createdAt") or 0.0))
+        return {
+            "count": len(pubs),
+            "submitting": submitting,
+            "polling": polling,
+            "jobs": pubs,
+        }
+
     def cancel_job(self, job_id: str) -> bool:
         discard_target: tuple[str | None, str | None] | None = None
         proc_to_kill: subprocess.Popen[Any] | None = None
@@ -1229,6 +1520,7 @@ class VideoJobManager:
             if job["status"] in ("completed", "failed", "cancelled"):
                 return False
             ev.set()
+            job["cancelRequested"] = True
             proc_to_kill = self._active_procs.get(job_id)
             if job["status"] == "queued":
                 job["status"] = "cancelled"
@@ -1239,11 +1531,15 @@ class VideoJobManager:
                     discard_target = (job["sessionId"], job["runId"])
                     job["runId"] = None
                     job["activeRunIndex"] = None
+            self._recovery_skip_reasons.pop(job_id, None)
+        # Atomically remove recovery record so explicit cancel ALWAYS beats shutdown pause (CS-EDGE-02)
+        try:
+            self.storage.remove_cloud_video_job(job_id)
+        except Exception as exc:
+            _log.warning("failed to remove recovery record for cancelled video job %s: %s", job_id, exc)
         if proc_to_kill is not None:
-            try:
-                JobManager._terminate_proc(proc_to_kill)
-            except OSError:
-                pass
+            terminate_process_tree(proc_to_kill, grace_sec=0.5)
+        get_global_process_registry().terminate_by_job(job_id, grace_sec=0.5)
         if discard_target:
             self.storage.discard_empty_run(*discard_target)
         return True
@@ -1258,11 +1554,18 @@ class VideoJobManager:
             self.cancel_job(jid)
 
     def cancel_jobs_for_works(self, work_ids: list[str]) -> None:
-        id_set = set(work_ids)
+        id_set = {str(w).strip() for w in work_ids if str(w).strip()}
+        if not id_set:
+            return
         targets: list[str] = []
         with self._lock:
             for jid, j in self._jobs.items():
-                if j["status"] in ("queued", "running") and j.get("sourceWorkId") in id_set:
+                if j["status"] not in ("queued", "running"):
+                    continue
+                ref_ids = {str(x) for x in (j.get("_referencedWorkIds") or ()) if x}
+                if j.get("sourceWorkId"):
+                    ref_ids.add(str(j["sourceWorkId"]))
+                if ref_ids & id_set:
                     targets.append(jid)
         for jid in targets:
             self.cancel_job(jid)
@@ -1276,12 +1579,11 @@ class VideoJobManager:
         for jid in targets:
             self.cancel_job(jid)
 
-    def wait_for_jobs_for_char(self, cid: str, timeout: float = 3.0) -> bool:
-        """Cancel queued/running video jobs referencing `cid` and wait up to `timeout` for them to exit."""
-        deadline = time.monotonic() + max(0.0, timeout)
+    def begin_delete_char(self, cid: str) -> list[str]:
         with self._submit_lock:
             matching_ids: list[str] = []
             with self._lock:
+                self._deleting_chars[cid] = self._deleting_chars.get(cid, 0) + 1
                 for jid, job in self._jobs.items():
                     if job.get("status") not in ("queued", "running"):
                         continue
@@ -1289,13 +1591,25 @@ class VideoJobManager:
                     spec_cids = spec.get("charIds") or job.get("_charIds") or []
                     if cid in spec_cids:
                         matching_ids.append(jid)
-            for jid in matching_ids:
-                self.cancel_job(jid)
+        for jid in matching_ids:
+            self.cancel_job(jid)
+        return matching_ids
+
+    def end_delete_char(self, cid: str) -> None:
+        with self._lock:
+            rem = self._deleting_chars.get(cid, 0) - 1
+            if rem <= 0:
+                self._deleting_chars.pop(cid, None)
+            else:
+                self._deleting_chars[cid] = rem
+
+    def wait_for_jobs_by_ids(self, job_ids: list[str], timeout: float = 3.0) -> bool:
+        deadline = time.monotonic() + max(0.0, timeout)
         while True:
             with self._lock:
                 still_active = any(
                     (self._jobs.get(jid) or {}).get("status") in ("queued", "running")
-                    for jid in matching_ids
+                    for jid in job_ids
                 )
             if not still_active:
                 return True
@@ -1303,40 +1617,149 @@ class VideoJobManager:
                 return False
             time.sleep(0.04)
 
-    def shutdown(self, timeout: float = 3.0) -> None:
-        """Gracefully stop local video workers WITHOUT cancelling remote submitted jobs or erasing recovery records."""
+    def wait_for_jobs_for_char(self, cid: str, timeout: float = 3.0) -> bool:
+        """Cancel queued/running video jobs referencing `cid` and wait up to `timeout` for them to exit."""
+        matching_ids = self.begin_delete_char(cid)
+        try:
+            return self.wait_for_jobs_by_ids(matching_ids, timeout=timeout)
+        finally:
+            self.end_delete_char(cid)
+
+    def shutdown(self, timeout: float = 5.0) -> None:
+        """Gracefully stop local video workers, waiting for in-flight submit POSTs so billed `task_id` is saved."""
+        deadline = time.monotonic() + max(0.5, timeout)
         self._shutdown.set()
-        unsubmitted_ids: list[str] = []
+        queued_unsubmitted_ids: list[str] = []
+        inflight_submit_events: list[tuple[str, threading.Event]] = []
         with self._lock:
             for jid, job in self._jobs.items():
-                if job.get("status") in ("queued", "running") and not job.get("remoteTaskId"):
-                    unsubmitted_ids.append(jid)
-            procs = list(self._active_procs.values())
-        for jid in unsubmitted_ids:
+                status = job.get("status")
+                if status == "queued" and not job.get("remoteTaskId"):
+                    queued_unsubmitted_ids.append(jid)
+                elif status == "running" and job.get("submitting") and not job.get("remoteTaskId"):
+                    sub_ev = job.get("_submitDone")
+                    if isinstance(sub_ev, threading.Event):
+                        inflight_submit_events.append((jid, sub_ev))
+        for jid in queued_unsubmitted_ids:
             self.cancel_job(jid)
-        def _terminate_procs_parallel(procs_list: list[Any], total_wait: float = 1.5) -> None:
-            if not procs_list:
-                return
-            t_end = time.monotonic() + max(0.2, total_wait)
-            for p in procs_list:
-                try:
-                    if p.poll() is None:
-                        p.terminate()
-                except OSError:
-                    pass
-            while time.monotonic() < t_end:
-                if all(p.poll() is not None for p in procs_list):
-                    return
-                time.sleep(0.05)
-            for p in procs_list:
-                try:
-                    if p.poll() is None:
-                        p.kill()
-                except OSError:
-                    pass
 
-        _terminate_procs_parallel(procs, total_wait=min(timeout, 2.0))
+        if inflight_submit_events:
+            submit_wait_cap = min(max(0.5, deadline - time.monotonic()), 5.0)
+            submit_deadline = time.monotonic() + submit_wait_cap
+            for jid, sub_ev in inflight_submit_events:
+                rem = submit_deadline - time.monotonic()
+                if rem <= 0:
+                    _log.warning("video job %s still submitting at shutdown timeout", jid)
+                    continue
+                if not sub_ev.wait(timeout=rem):
+                    _log.warning("video job %s did not return task_id before shutdown window elapsed", jid)
+
+        grace = max(0.2, min(1.5, deadline - time.monotonic()))
+        get_global_process_registry().seal_and_terminate_all(
+            kind="video_ffmpeg",
+            grace_sec=grace,
+            seal=False,
+        )
+        with self._lock:
+            procs = list(self._active_procs.values())
+        if procs:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(len(procs), 8), thread_name_prefix="naiwa-vid-kill"
+            ) as killer:
+                futs = [killer.submit(terminate_process_tree, p, grace_sec=grace) for p in procs]
+                for fut in futs:
+                    try:
+                        fut.result(timeout=max(0.2, deadline - time.monotonic() + 0.5))
+                    except Exception:
+                        pass
+
+        worker_wait_end = min(deadline, time.monotonic() + 0.8)
+        while time.monotonic() < worker_wait_end:
+            with self._lock:
+                still_busy = any(j.get("status") == "running" and not j.get("submitting") for j in self._jobs.values())
+            if not still_busy:
+                break
+            time.sleep(0.04)
+
         self._pool.shutdown(wait=False, cancel_futures=True)
+
+    def _evaluate_recovery_eligibility(
+        self,
+        rec: dict[str, Any],
+        settings: dict[str, Any],
+        now: float,
+    ) -> tuple[bool, str, bool]:
+        submitted_at = _parse_finite_timestamp(rec.get("submitted_at"))
+        if submitted_at is None:
+            return False, "任务提交时间记录已损坏", True
+        if (now - submitted_at) > 86400:
+            return False, "任务已超过 24 小时有效期", True
+        cur_provider = str(settings.get("video_provider") or "").strip()
+        cur_base = str(settings.get("video_api_base") or "").strip().rstrip("/")
+        cur_backup_base = str(settings.get("video_backup_base") or "").strip().rstrip("/")
+        cur_key = str(settings.get("video_api_key") or "").strip()
+        provider = str(rec.get("provider") or "").strip()
+        rec_base = str(rec.get("api_base") or "").strip().rstrip("/")
+        rec_auth = str(rec.get("auth_mode") or settings.get("video_auth_mode") or "auto").strip()
+        if cur_provider and cur_provider != provider:
+            return False, f"当前视频平台（{cur_provider}）与任务原平台（{provider}）不同", False
+        if rec_base:
+            matches_primary = bool(cur_base) and _same_cloud_credential_scope(rec_base, cur_base)
+            matches_backup = bool(cur_backup_base) and _same_cloud_credential_scope(rec_base, cur_backup_base)
+            if not (matches_primary or matches_backup):
+                return False, "当前视频接口地址与任务提交时的主/备用地址不一致，切回原地址后可恢复", False
+        elif not cur_base:
+            return False, "尚未配置视频接口地址", False
+        if not cur_key and not is_video_key_optional(rec_auth):
+            return False, "缺少对应的视频 API Key", False
+        return True, "", False
+
+    def _schedule_recovery_record(self, rec: dict[str, Any], submitted_at: float, duration_sec: int) -> dict[str, Any]:
+        jid = str(rec["job_id"]).strip()
+        tid = str(rec["task_id"]).strip()
+        provider = str(rec["provider"]).strip()
+        model = str(rec["model"]).strip()
+        cancel_ev = threading.Event()
+        job = {
+            "id": jid,
+            "jobType": "video",
+            "status": "queued",
+            "provider": provider,
+            "model": model,
+            "mode": str(rec.get("mode") or "i2v"),
+            "durationSec": duration_sec,
+            "resolution": str(rec.get("resolution") or "720P"),
+            "sessionId": rec.get("session_id"),
+            "runId": rec.get("run_id"),
+            "activeRunIndex": None,
+            "sourceWorkId": rec.get("source_work_id"),
+            "totalCount": 1,
+            "completedCount": 0,
+            "currentIndex": 1,
+            "stepCurrent": 12,
+            "stepTotal": 100,
+            "stageText": "正在恢复重启前未完成的云端视频任务…",
+            "items": [],
+            "conflictsResolved": [],
+            "warnings": [],
+            "error": None,
+            "errorCategory": None,
+            "traceIds": {"body_task_id": tid},
+            "remoteTaskId": tid,
+            "submitting": False,
+            "cancelRequested": False,
+            "createdAt": submitted_at,
+            "finishedAt": None,
+            "_charIds": list(rec.get("char_ids") or []),
+            "_referencedWorkIds": [str(rec["source_work_id"])] if rec.get("source_work_id") else [],
+        }
+        with self._lock:
+            self._jobs[jid] = job
+            self._cancels[jid] = cancel_ev
+            self._recovery_skip_reasons.pop(jid, None)
+            snapshot = self._public_job_locked(job)
+        self._pool.submit(self._run_recovered_job_guarded, jid, copy.deepcopy(rec))
+        return snapshot
 
     def _recover_persisted_jobs(self) -> None:
         try:
@@ -1347,68 +1770,137 @@ class VideoJobManager:
             return
         now = time.time()
         settings = self.storage.get_internal_settings()
-        cur_provider = str(settings.get("video_provider") or "").strip()
-        cur_base = str(settings.get("video_api_base") or "").strip()
-        cur_key = str(settings.get("video_api_key") or "").strip()
+        seen_dedup: set[tuple[str, str, str]] = set()
         for rec in records:
             try:
+                if not isinstance(rec, dict):
+                    continue
                 jid = str(rec.get("job_id") or "").strip()
                 tid = str(rec.get("task_id") or "").strip()
                 provider = str(rec.get("provider") or "").strip()
                 model = str(rec.get("model") or "").strip()
-                submitted_at = float(rec.get("submitted_at") or 0.0)
-                if not jid or not tid or not provider or not model:
+                rec_base = str(rec.get("api_base") or "").strip().rstrip("/")
+                submitted_at = _parse_finite_timestamp(rec.get("submitted_at"))
+                duration_sec = _parse_persisted_duration(rec.get("duration_sec"), default=5)
+                if not jid or not tid or not provider or not model or submitted_at is None or duration_sec is None:
+                    _log.warning("drop corrupt persisted video recovery record jid=%s", jid or "<empty>")
                     if jid:
                         self.storage.remove_cloud_video_job(jid)
                     continue
-                if submitted_at <= 0 or (now - submitted_at) > 86400:
+                dedup_key = (provider, rec_base.lower(), tid)
+                if dedup_key in seen_dedup:
+                    _log.warning("drop duplicate persisted video recovery record jid=%s task_id=%s", jid, tid)
                     self.storage.remove_cloud_video_job(jid)
+                    continue
+                seen_dedup.add(dedup_key)
+                if (now - submitted_at) > 86400:
+                    self.storage.remove_cloud_video_job(jid)
+                    self._recovery_skip_reasons.pop(jid, None)
                     if rec.get("session_id") and rec.get("run_id"):
                         self.storage.discard_empty_run(str(rec["session_id"]), str(rec["run_id"]))
                     continue
-                rec_base = str(rec.get("api_base") or "").strip().rstrip("/")
-                if rec_base and cur_base and not _same_cloud_credential_scope(rec_base, cur_base):
-                    _log.warning("skip recovering video job %s: api_base changed", jid)
+                ok, reason, _ = self._evaluate_recovery_eligibility(rec, settings, now)
+                if not ok:
+                    with self._lock:
+                        self._recovery_skip_reasons[jid] = reason
+                    _log.warning("skip recovering video job %s: %s", jid, reason)
                     continue
-                if not cur_base or not cur_key or (cur_provider and cur_provider != provider):
-                    continue
-                cancel_ev = threading.Event()
-                job = {
-                    "id": jid,
-                    "jobType": "video",
-                    "status": "queued",
-                    "provider": provider,
-                    "model": model,
-                    "mode": str(rec.get("mode") or "i2v"),
-                    "durationSec": int(rec.get("duration_sec") or 5),
-                    "resolution": str(rec.get("resolution") or "720P"),
-                    "sessionId": rec.get("session_id"),
-                    "runId": rec.get("run_id"),
-                    "activeRunIndex": None,
-                    "sourceWorkId": rec.get("source_work_id"),
-                    "totalCount": 1,
-                    "completedCount": 0,
-                    "currentIndex": 1,
-                    "stepCurrent": 12,
-                    "stepTotal": 100,
-                    "stageText": "正在恢复重启前未完成的云端视频任务…",
-                    "items": [],
-                    "conflictsResolved": [],
-                    "warnings": [],
-                    "error": None,
-                    "errorCategory": None,
-                    "traceIds": {"body_task_id": tid},
-                    "remoteTaskId": tid,
-                    "createdAt": submitted_at,
-                    "finishedAt": None,
-                    "_charIds": list(rec.get("char_ids") or []),
-                }
-                with self._lock:
-                    self._jobs[jid] = job
-                    self._cancels[jid] = cancel_ev
-                self._pool.submit(self._run_recovered_job_guarded, jid, copy.deepcopy(rec))
+                self._schedule_recovery_record(rec, submitted_at, duration_sec)
             except Exception as exc:
                 _log.warning("failed to schedule recovered video job: %s", exc)
+
+    def get_recovery_jobs(self) -> list[dict[str, Any]]:
+        try:
+            records = self.storage.list_cloud_video_jobs()
+        except Exception:
+            return []
+        now = time.time()
+        settings = self.storage.get_internal_settings()
+        out: list[dict[str, Any]] = []
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            jid = str(rec.get("job_id") or "").strip()
+            if not jid:
+                continue
+            submitted_at = _parse_finite_timestamp(rec.get("submitted_at"))
+            duration_sec = _parse_persisted_duration(rec.get("duration_sec"), default=5)
+            with self._lock:
+                live = self._jobs.get(jid)
+                live_status = str(live.get("status")) if live else "pending"
+                saved_reason = self._recovery_skip_reasons.get(jid, "")
+            if submitted_at is None or duration_sec is None:
+                recoverable, reason, expired = False, "恢复记录已损坏（时间或时长字段无效）", True
+            else:
+                recoverable, reason, expired = self._evaluate_recovery_eligibility(rec, settings, now)
+                if not reason and saved_reason and live_status == "pending":
+                    reason = saved_reason
+            out.append(
+                {
+                    "jobId": jid,
+                    "taskId": str(rec.get("task_id") or ""),
+                    "provider": str(rec.get("provider") or ""),
+                    "model": str(rec.get("model") or ""),
+                    "mode": str(rec.get("mode") or "i2v"),
+                    "durationSec": duration_sec if duration_sec is not None else 0,
+                    "resolution": str(rec.get("resolution") or "720P"),
+                    "label": str(rec.get("label") or "云端视频"),
+                    "sessionId": rec.get("session_id"),
+                    "runId": rec.get("run_id"),
+                    "submittedAt": submitted_at,
+                    "pausedReason": str(rec.get("paused_reason") or ""),
+                    "hasLocalMp4": bool(rec.get("local_mp4_path")),
+                    "expired": expired,
+                    "liveStatus": live_status,
+                    "recoverable": recoverable,
+                    "skipReason": reason,
+                }
+            )
+        return out
+
+    def retry_recovery_job(self, job_id: str) -> tuple[int, dict[str, Any]]:
+        if self._shutdown.is_set():
+            raise ValueError("服务正在关闭，无法重试恢复任务")
+        records = self.storage.list_cloud_video_jobs()
+        rec = next((r for r in records if isinstance(r, dict) and str(r.get("job_id") or "").strip() == job_id), None)
+        if rec is None:
+            return HTTPStatus.NOT_FOUND, {"error": "未找到该待恢复视频任务"}
+        with self._lock:
+            live = self._jobs.get(job_id)
+            if live and live.get("status") in ("queued", "running"):
+                return HTTPStatus.OK, self._attach_live_run_index(self._public_job_locked(live))
+        submitted_at = _parse_finite_timestamp(rec.get("submitted_at"))
+        duration_sec = _parse_persisted_duration(rec.get("duration_sec"), default=5)
+        if submitted_at is None or duration_sec is None:
+            self.storage.remove_cloud_video_job(job_id)
+            raise ValueError("该恢复记录已损坏，已自动清理")
+        now = time.time()
+        settings = self.storage.get_internal_settings()
+        ok, reason, expired = self._evaluate_recovery_eligibility(rec, settings, now)
+        if expired:
+            self.storage.remove_cloud_video_job(job_id)
+            if rec.get("session_id") and rec.get("run_id"):
+                self.storage.discard_empty_run(str(rec["session_id"]), str(rec["run_id"]))
+            raise ValueError(reason)
+        if not ok:
+            with self._lock:
+                self._recovery_skip_reasons[job_id] = reason
+            raise ValueError(reason)
+        snap = self._schedule_recovery_record(rec, submitted_at, duration_sec)
+        return HTTPStatus.ACCEPTED, snap
+
+    def discard_recovery_job(self, job_id: str) -> bool:
+        records = self.storage.list_cloud_video_jobs()
+        rec = next((r for r in records if isinstance(r, dict) and str(r.get("job_id") or "").strip() == job_id), None)
+        cancelled_live = self.cancel_job(job_id)
+        if rec is None and not cancelled_live:
+            return False
+        self.storage.remove_cloud_video_job(job_id)
+        with self._lock:
+            self._recovery_skip_reasons.pop(job_id, None)
+        if rec is not None and rec.get("session_id") and rec.get("run_id"):
+            self.storage.discard_empty_run(str(rec["session_id"]), str(rec["run_id"]))
+        return True
 
     def submit_video_generation(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._submit_lock:
@@ -1422,18 +1914,22 @@ class VideoJobManager:
             saved_provider = str(settings.get("video_provider") or "").strip()
             saved_base = str(settings.get("video_api_base") or "").strip().rstrip("/")
             raw_provider = payload.get("provider")
-            if raw_provider is not None and str(raw_provider).strip():
-                provider = str(raw_provider).strip()
+            if raw_provider is not None and not isinstance(raw_provider, str):
+                raise ValueError("provider 必须是字符串")
+            if raw_provider is not None and raw_provider.strip():
+                provider = raw_provider.strip()
                 if saved_provider and provider != saved_provider:
                     raise ValueError("当前所选视频平台与设置中已保存的平台不一致，请先在「设置 → 视频接口配置」切换平台并保存对应密钥")
             else:
                 provider = saved_provider or str(vdefaults.get("provider") or "dashscope_wan").strip()
             provider_meta = self.presets.get_video_provider(provider, strict=True)
-            model = str(payload.get("model") or settings.get("video_model") or provider_meta.get("default_model") or "").strip()
+            raw_model = _parse_optional_str(payload.get("model"), "model", "")
+            model = (raw_model.strip() or str(settings.get("video_model") or provider_meta.get("default_model") or "")).strip()
             if not model or len(model) > 120:
                 raise ValueError("视频模型名称不能为空且不超过 120 字")
 
-            mode = str(payload.get("mode") or vdefaults.get("mode") or "i2v").strip().lower()
+            raw_mode = _parse_optional_str(payload.get("mode"), "mode", str(vdefaults.get("mode") or "i2v"))
+            mode = (raw_mode.strip() or "i2v").lower()
             if mode not in VALID_VIDEO_MODES:
                 raise ValueError(f"不支持的视频生成模式：{mode}")
 
@@ -1454,8 +1950,11 @@ class VideoJobManager:
             default_res = str(
                 (model_spec or {}).get("default_resolution") or vdefaults.get("resolution") or "720P"
             )
-            resolution = str(payload.get("resolution") or default_res).strip()
-            ratio = str(payload.get("ratio") or vdefaults.get("ratio") or "adaptive").strip() or "adaptive"
+            raw_resolution = _parse_optional_str(payload.get("resolution"), "resolution", default_res)
+            resolution = _validate_video_resolution(raw_resolution.strip() or default_res, model_spec, model)
+            default_ratio = str(vdefaults.get("ratio") or "adaptive")
+            raw_ratio = _parse_optional_str(payload.get("ratio"), "ratio", default_ratio)
+            ratio = _validate_video_ratio(raw_ratio.strip() or default_ratio, model_spec)
             generate_audio = bool(_parse_optional_bool(payload.get("generateAudio"), "generateAudio", False))
 
             gif_auto_max = int(vdefaults.get("gif_auto_max_sec") or 8)
@@ -1468,17 +1967,19 @@ class VideoJobManager:
             raw_max_mb = payload.get("gifMaxMb", 0)
             gif_max_mb = max(0.0, _parse_finite_float(raw_max_mb, "GIF 文件大小上限", default=0.0, allow_none=True))
 
-            source_work_id = str(payload.get("sourceWorkId") or "").strip() or None
-            session_id = str(payload.get("sessionId") or "").strip() or None
+            source_work_id = _parse_optional_str(payload.get("sourceWorkId"), "sourceWorkId", "").strip() or None
+            session_id = _parse_optional_str(payload.get("sessionId"), "sessionId", "").strip() or None
             source_img_url = ""
             first_frame_path: Path | None = None
             label = "云端视频"
             char_ids: list[str] = []
+            referenced_work_ids: set[str] = set()
 
             if source_work_id:
                 found = self.storage.find_work(source_work_id)
                 if not found:
                     raise ValueError("来源作品不存在或已被删除")
+                referenced_work_ids.add(source_work_id)
                 src_sess, _, src_item = found
                 if not session_id:
                     session_id = src_sess["id"]
@@ -1489,53 +1990,87 @@ class VideoJobManager:
                     first_frame_path = self.storage.resolve_media_url(source_img_url)
                     if first_frame_path is None:
                         raise ValueError("来源作品图片文件不存在或不可读取")
+                    if not _is_static_image_path(first_frame_path):
+                        raise ValueError("首帧必须是静态图片格式（PNG / JPG / JPEG / WebP），不支持视频或动图文件")
 
-            if payload.get("charIds"):
+            if payload.get("charIds") is not None:
                 char_ids = _parse_str_list(payload.get("charIds"), "charIds")
             if not char_ids:
                 char_ids = [self.presets.defaults["char_id"]]
+            with self._lock:
+                if any(cid in self._deleting_chars for cid in char_ids):
+                    raise ValueError("所选角色正在删除中，请稍后再试")
 
-            if first_frame_path is None and payload.get("firstFrameUrl"):
-                f_url = str(payload.get("firstFrameUrl") or "").strip()
-                resolved_f = self.storage.resolve_media_url(f_url)
+            raw_first_url = _parse_optional_str(payload.get("firstFrameUrl"), "firstFrameUrl", "").strip()
+            if first_frame_path is None and raw_first_url:
+                resolved_f = self.storage.resolve_media_url(raw_first_url)
                 if resolved_f is None:
                     raise ValueError("首帧图片地址无效或文件不存在")
+                if not _is_static_image_path(resolved_f):
+                    raise ValueError("首帧必须是静态图片格式（PNG / JPG / JPEG / WebP），不支持视频或动图文件")
                 first_frame_path = resolved_f
-                source_img_url = f_url.lstrip("/")
+                source_img_url = raw_first_url.lstrip("/")
 
             last_frame_path: Path | None = None
-            last_work_id = str(payload.get("lastFrameWorkId") or "").strip()
+            last_work_id = _parse_optional_str(payload.get("lastFrameWorkId"), "lastFrameWorkId", "").strip()
+            raw_last_url = _parse_optional_str(payload.get("lastFrameUrl"), "lastFrameUrl", "").strip()
             if last_work_id:
                 lf_found = self.storage.find_work(last_work_id)
                 if not lf_found:
                     raise ValueError("尾帧来源作品不存在")
+                referenced_work_ids.add(last_work_id)
                 lf_url = str(lf_found[2].get("captionedImage") or lf_found[2].get("image") or "")
                 last_frame_path = self.storage.resolve_media_url(lf_url)
                 if last_frame_path is None:
                     raise ValueError("尾帧作品图片文件不存在")
-            elif payload.get("lastFrameUrl"):
-                lf_url = str(payload.get("lastFrameUrl") or "").strip()
-                last_frame_path = self.storage.resolve_media_url(lf_url)
+                if not _is_static_image_path(last_frame_path):
+                    raise ValueError("尾帧必须是静态图片格式（PNG / JPG / JPEG / WebP），不支持视频或动图文件")
+            elif raw_last_url:
+                last_frame_path = self.storage.resolve_media_url(raw_last_url)
                 if last_frame_path is None:
                     raise ValueError("尾帧图片地址无效或文件不存在")
+                if not _is_static_image_path(last_frame_path):
+                    raise ValueError("尾帧必须是静态图片格式（PNG / JPG / JPEG / WebP），不支持视频或动图文件")
+
+            raw_ref_wids = payload.get("refWorkIds")
+            ref_work_ids = (
+                _parse_str_list(raw_ref_wids, "refWorkIds", allow_empty=True)
+                if raw_ref_wids is not None
+                else []
+            )
+            raw_ref_urls = payload.get("refUrls")
+            ref_urls = (
+                _parse_str_list(raw_ref_urls, "refUrls", allow_empty=True)
+                if raw_ref_urls is not None
+                else []
+            )
+            include_sheet = bool(_parse_optional_bool(payload.get("includeCharSheet"), "includeCharSheet", False))
 
             ref_images: list[Path] = []
+            max_refs = max(1, int((model_spec or {}).get("max_ref_images") or 4))
             if mode == "r2v":
-                for rwid in (payload.get("refWorkIds") or []):
-                    rf = self.storage.find_work(str(rwid).strip())
+                for rwid in ref_work_ids:
+                    rf = self.storage.find_work(rwid)
                     if not rf:
-                        continue
+                        raise ValueError(f"参考图作品不存在或已被删除：{rwid}")
+                    referenced_work_ids.add(rwid)
                     rurl = str(rf[2].get("captionedImage") or rf[2].get("image") or "")
                     rp = self.storage.resolve_media_url(rurl)
-                    if rp is not None:
-                        ref_images.append(rp)
-                for rurl in (payload.get("refUrls") or []):
-                    rp = self.storage.resolve_media_url(str(rurl).strip())
-                    if rp is not None:
-                        ref_images.append(rp)
-                if bool(_parse_optional_bool(payload.get("includeCharSheet"), "includeCharSheet", False)):
-                    max_refs = max(1, int((model_spec or {}).get("max_ref_images") or 4))
-                    for cid in char_ids[:max_refs]:
+                    if rp is None:
+                        raise ValueError(f"参考图作品图片文件不存在：{rwid}")
+                    if not _is_static_image_path(rp):
+                        raise ValueError(f"参考图作品必须是静态图片格式（PNG / JPG / JPEG / WebP）：{rwid}")
+                    ref_images.append(rp)
+                for rurl in ref_urls:
+                    rp = self.storage.resolve_media_url(rurl)
+                    if rp is None:
+                        raise ValueError(f"参考图地址无效或文件不存在：{rurl}")
+                    if not _is_static_image_path(rp):
+                        raise ValueError(f"参考图必须是静态图片格式（PNG / JPG / JPEG / WebP）：{rurl}")
+                    ref_images.append(rp)
+                if include_sheet:
+                    remaining_slots = max(0, max_refs - len(ref_images))
+                    for cid in char_ids[:remaining_slots]:
                         ch = self.presets.get_variant(cid, custom_chars, strict=False)
                         sp = str(ch.get("sheet_path") or "").strip()
                         if sp:
@@ -1543,12 +2078,16 @@ class VideoJobManager:
                             if rp is None and sp.startswith("assets/"):
                                 cand_p = self.presets.resolve_path(sp)
                                 rp = cand_p if cand_p.is_file() else None
-                            if rp is not None:
+                            if rp is not None and _is_static_image_path(rp):
                                 ref_images.append(rp)
                 if not ref_images and source_img_url:
                     sp = self.storage.resolve_media_url(source_img_url)
                     if sp is not None:
+                        if not _is_static_image_path(sp):
+                            raise ValueError("参考图必须是静态图片格式（PNG / JPG / JPEG / WebP），不支持视频或动图文件")
                         ref_images.append(sp)
+                if len(ref_images) > max_refs:
+                    raise ValueError(f"模型 {model} 最多支持 {max_refs} 张参考图片，当前已选择 {len(ref_images)} 张")
 
             motion_preset_id = _parse_optional_str(
                 payload.get("motionPresetId"),
@@ -1636,8 +2175,11 @@ class VideoJobManager:
                 "errorCategory": None,
                 "traceIds": {},
                 "remoteTaskId": "",
+                "submitting": False,
+                "cancelRequested": False,
                 "createdAt": time.time(),
                 "finishedAt": None,
+                "_referencedWorkIds": sorted(referenced_work_ids),
                 "_spec": {
                     "adapter": adapter,
                     "req": video_req,
@@ -1660,28 +2202,97 @@ class VideoJobManager:
             self._pool.submit(self._run_job_guarded, job_id)
             return snapshot
 
+    @staticmethod
+    def _cleanup_media_files(*paths: Path | None) -> None:
+        for p in paths:
+            if p is not None:
+                p.unlink(missing_ok=True)
+
+    def _pause_for_shutdown(
+        self,
+        job_id: str,
+        job: dict[str, Any],
+        mp4_path: Path | None = None,
+        *,
+        poster_path: Path | None = None,
+        gif_path: Path | None = None,
+    ) -> None:
+        """Pause a video job cleanly on app shutdown, keeping paid MP4, recovery record & run_id intact (CS-VID-02)."""
+        self._cleanup_media_files(poster_path, gif_path)
+        with self._lock:
+            if job.get("status") in ("cancelled", "completed", "failed"):
+                return
+            job["status"] = "interrupted"
+            job["submitting"] = False
+            job["stageText"] = "服务关闭前已暂停，已保留恢复记录（及已下载视频），下次启动可继续处理"
+            job.pop("_spec", None)
+            remote_tid = str(job.get("remoteTaskId") or "")
+        if remote_tid:
+            try:
+                records = self.storage.list_cloud_video_jobs()
+                existing = next(
+                    (r for r in records if isinstance(r, dict) and str(r.get("job_id") or "") == job_id),
+                    None,
+                )
+                if existing is not None:
+                    updated_rec = copy.deepcopy(existing)
+                    updated_rec["paused_reason"] = "shutdown"
+                    if mp4_path is not None and mp4_path.is_file() and mp4_path.stat().st_size > 0:
+                        updated_rec["local_mp4_path"] = mp4_path.name
+                    self.storage.save_cloud_video_job(updated_rec)
+            except Exception as exc:
+                _log.warning("failed to update paused recovery record for %s: %s", job_id, exc)
+
     def _handle_job_exception(self, job_id: str, exc: Exception) -> None:
         _log.exception("video job failed id=%s err=%s", job_id, exc)
         discard_target = None
         err_cat = getattr(exc, "category", None)
         err_traces = getattr(exc, "trace_ids", None) or {}
+        keep_for_recovery = err_cat in ("timeout", "network") or bool(getattr(exc, "retryable", False))
+        cancel_job_obj: dict[str, Any] | None = None
+        pause_job_obj: dict[str, Any] | None = None
         with self._lock:
             j = self._jobs.get(job_id)
-            if j and j["status"] not in ("cancelled", "completed"):
+            cancel_ev = self._cancels.get(job_id)
+            if not j:
+                return
+            j["submitting"] = False
+            sub_ev = j.get("_submitDone")
+            if isinstance(sub_ev, threading.Event):
+                sub_ev.set()
+            if j["status"] in ("cancelled", "completed", "failed"):
+                return
+            # Priority 1: Explicit cancel ALWAYS beats shutdown pause & generic failures (SRV-08 / CS-EDGE-02)
+            if (cancel_ev is not None and cancel_ev.is_set()) or j.get("cancelRequested"):
+                cancel_job_obj = j
+            # Priority 2: Shutdown pause NEVER deletes recovery record or run_id (CS-VID-02)
+            elif self._shutdown.is_set() and (j.get("remoteTaskId") or keep_for_recovery):
+                pause_job_obj = j
+            else:
+                tid = str(j.get("remoteTaskId") or err_traces.get("body_task_id") or "").strip()
+                msg = _format_user_facing_exception(exc, "视频生成时遇到意外错误，请稍后重试或导出诊断包查看详情。")
+                if tid and tid not in msg:
+                    msg = f"{msg}（远端任务编号：{tid}）"
                 j["status"] = "failed"
-                j["error"] = str(exc)
+                j["error"] = msg
                 j["errorCategory"] = err_cat
                 if err_traces:
                     j.setdefault("traceIds", {}).update(dict(err_traces))
-                j["stageText"] = f"视频生成失败：{exc}"
+                j["stageText"] = f"视频生成失败：{msg}"
                 j["finishedAt"] = time.time()
                 j.pop("_spec", None)
-                if not j["items"]:
+                # Keep BOTH cloud_video_jobs.json AND run_id intact when awaiting restart recovery (SRV-01)
+                if not j["items"] and not keep_for_recovery:
                     discard_target = (j["sessionId"], j["runId"])
                     j["runId"] = None
                     j["activeRunIndex"] = None
-        # Keep cloud_video_jobs.json intact on timeout / transient network errors so restart can recover!
-        if err_cat not in ("timeout", "network") and not getattr(exc, "retryable", False):
+        if cancel_job_obj is not None:
+            self._finalize_cancelled(cancel_job_obj)
+            return
+        if pause_job_obj is not None:
+            self._pause_for_shutdown(job_id, pause_job_obj)
+            return
+        if not keep_for_recovery:
             self.storage.remove_cloud_video_job(job_id)
         if discard_target:
             self.storage.discard_empty_run(*discard_target)
@@ -1702,6 +2313,12 @@ class VideoJobManager:
         discard_target = None
         jid = str(job.get("id") or "")
         with self._lock:
+            job["submitting"] = False
+            sub_ev = job.get("_submitDone")
+            if isinstance(sub_ev, threading.Event):
+                sub_ev.set()
+            if job.get("status") in ("completed", "failed", "cancelled"):
+                return
             job["status"] = "cancelled"
             job["stageText"] = "已取消视频任务"
             job["finishedAt"] = time.time()
@@ -1710,6 +2327,7 @@ class VideoJobManager:
                 discard_target = (job["sessionId"], job["runId"])
                 job["runId"] = None
                 job["activeRunIndex"] = None
+            self._recovery_skip_reasons.pop(jid, None)
         if jid:
             self.storage.remove_cloud_video_job(jid)
         if discard_target:
@@ -1741,6 +2359,9 @@ class VideoJobManager:
 
         if getattr(res, "is_hls", False):
             if ffmpeg_exe is None:
+                if self._shutdown.is_set() and not cancel_ev.is_set():
+                    self._pause_for_shutdown(job_id, job, mp4_path)
+                    return
                 mp4_path.unlink(missing_ok=True)
                 raise RuntimeError("云端返回了 HLS 切片流（.m3u8），需要本地 FFmpeg 合并为 MP4，请在设置中一键安装 FFmpeg 后重试。")
             on_progress(90, 100, "正在安全下载并合并云端 HLS 视频流…")
@@ -1753,12 +2374,21 @@ class VideoJobManager:
                 if src_url and ("://" in src_url):
                     cur_settings = self.storage.get_internal_settings()
                     allow_lan = bool(cur_settings.get("allow_private_cloud_relay"))
-                    parsed_src = urllib.parse.urlsplit(src_url)
-                    allow_lb = (parsed_src.hostname or "").lower() in ("127.0.0.1", "localhost", "::1")
-                    dl_hdrs: dict[str, str] = {}
                     adapter_ref = spec.get("_adapter")
+                    # SRV-10: derive allow_loopback from configured adapter origin, NEVER from remote src_url
+                    allow_lb = (
+                        bool(adapter_ref._allow_loopback())
+                        if (adapter_ref is not None and hasattr(adapter_ref, "_allow_loopback"))
+                        else False
+                    )
+                    dl_hdrs: dict[str, str] = {}
                     if adapter_ref is not None and hasattr(adapter_ref, "get_download_headers"):
-                        dl_hdrs = adapter_ref.get_download_headers(src_url)
+                        hdr_fn = adapter_ref.get_download_headers
+                        model_name = str(job.get("model") or getattr(res, "model", "") or "")
+                        if _callable_accepts_kwarg(hdr_fn, "model"):
+                            dl_hdrs = hdr_fn(src_url, model=model_name)
+                        else:
+                            dl_hdrs = hdr_fn(src_url)
                     local_m3u8, _uses_crypto = download_hls_to_local_dir(
                         mp4_path,
                         src_url,
@@ -1774,12 +2404,23 @@ class VideoJobManager:
                     ffmpeg_path=ffmpeg_exe,
                     cancel_event=cancel_ev,
                     proc_register=proc_reg,
+                    job_id=job_id,
                 )
             except InterruptedError:
-                mp4_path.unlink(missing_ok=True)
-                self._finalize_cancelled(job)
+                if cancel_ev.is_set():
+                    mp4_path.unlink(missing_ok=True)
+                    self._finalize_cancelled(job)
+                    return
+                self._pause_for_shutdown(job_id, job, mp4_path)
                 return
             except Exception as exc:
+                if cancel_ev.is_set():
+                    mp4_path.unlink(missing_ok=True)
+                    self._finalize_cancelled(job)
+                    return
+                if self._shutdown.is_set():
+                    self._pause_for_shutdown(job_id, job, mp4_path)
+                    return
                 mp4_path.unlink(missing_ok=True)
                 raise RuntimeError(f"合并云端 HLS 视频流失败：{exc}") from exc
             finally:
@@ -1792,12 +2433,23 @@ class VideoJobManager:
                     ffmpeg_path=ffmpeg_exe,
                     cancel_event=cancel_ev,
                     proc_register=proc_reg,
+                    job_id=job_id,
                 )
             except InterruptedError:
-                mp4_path.unlink(missing_ok=True)
-                self._finalize_cancelled(job)
+                if cancel_ev.is_set():
+                    mp4_path.unlink(missing_ok=True)
+                    self._finalize_cancelled(job)
+                    return
+                self._pause_for_shutdown(job_id, job, mp4_path)
                 return
             except Exception as exc:
+                if cancel_ev.is_set():
+                    mp4_path.unlink(missing_ok=True)
+                    self._finalize_cancelled(job)
+                    return
+                if self._shutdown.is_set():
+                    self._pause_for_shutdown(job_id, job, mp4_path)
+                    return
                 mp4_path.unlink(missing_ok=True)
                 raise RuntimeError(f"云端视频文件已损坏或无法解码（已拒绝入库）：{exc}") from exc
 
@@ -1807,6 +2459,7 @@ class VideoJobManager:
                     ffmpeg_path=ffmpeg_exe,
                     cancel_event=cancel_ev,
                     proc_register=proc_reg,
+                    job_id=job_id,
                 )
                 if transcode_warns:
                     warnings.extend(transcode_warns)
@@ -1816,12 +2469,23 @@ class VideoJobManager:
                         ffmpeg_path=ffmpeg_exe,
                         cancel_event=cancel_ev,
                         proc_register=proc_reg,
+                        job_id=job_id,
                     )
             except InterruptedError:
-                mp4_path.unlink(missing_ok=True)
-                self._finalize_cancelled(job)
+                if cancel_ev.is_set():
+                    mp4_path.unlink(missing_ok=True)
+                    self._finalize_cancelled(job)
+                    return
+                self._pause_for_shutdown(job_id, job, mp4_path)
                 return
             except Exception as exc:
+                if cancel_ev.is_set():
+                    mp4_path.unlink(missing_ok=True)
+                    self._finalize_cancelled(job)
+                    return
+                if self._shutdown.is_set():
+                    self._pause_for_shutdown(job_id, job, mp4_path)
+                    return
                 warnings.append(f"浏览器兼容性检查未完成（已保留原视频）：{exc}"[:160])
 
             if info.get("duration_sec"):
@@ -1838,15 +2502,24 @@ class VideoJobManager:
                     timestamp_sec=0.0,
                     cancel_event=cancel_ev,
                     proc_register=proc_reg,
+                    job_id=job_id,
                 )
                 poster_url = f"data/outputs/{p_name}"
             except InterruptedError:
-                mp4_path.unlink(missing_ok=True)
-                if poster_path is not None:
-                    poster_path.unlink(missing_ok=True)
-                self._finalize_cancelled(job)
+                if cancel_ev.is_set():
+                    self._cleanup_media_files(mp4_path, poster_path)
+                    self._finalize_cancelled(job)
+                    return
+                self._pause_for_shutdown(job_id, job, mp4_path, poster_path=poster_path)
                 return
             except Exception as exc:
+                if cancel_ev.is_set():
+                    self._cleanup_media_files(mp4_path, poster_path)
+                    self._finalize_cancelled(job)
+                    return
+                if self._shutdown.is_set():
+                    self._pause_for_shutdown(job_id, job, mp4_path, poster_path=poster_path)
+                    return
                 if poster_path is not None:
                     poster_path.unlink(missing_ok=True)
                     poster_path = None
@@ -1866,17 +2539,24 @@ class VideoJobManager:
                         max_mb=float(spec.get("gifMaxMb") or 0.0),
                         cancel_event=cancel_ev,
                         proc_register=proc_reg,
+                        job_id=job_id,
                     )
                     gif_url = f"data/outputs/{g_name}"
                 except InterruptedError:
-                    mp4_path.unlink(missing_ok=True)
-                    if poster_path is not None:
-                        poster_path.unlink(missing_ok=True)
-                    if gif_path is not None:
-                        gif_path.unlink(missing_ok=True)
-                    self._finalize_cancelled(job)
+                    if cancel_ev.is_set():
+                        self._cleanup_media_files(mp4_path, poster_path, gif_path)
+                        self._finalize_cancelled(job)
+                        return
+                    self._pause_for_shutdown(job_id, job, mp4_path, poster_path=poster_path, gif_path=gif_path)
                     return
                 except Exception as exc:
+                    if cancel_ev.is_set():
+                        self._cleanup_media_files(mp4_path, poster_path, gif_path)
+                        self._finalize_cancelled(job)
+                        return
+                    if self._shutdown.is_set():
+                        self._pause_for_shutdown(job_id, job, mp4_path, poster_path=poster_path, gif_path=gif_path)
+                        return
                     if gif_path is not None:
                         gif_path.unlink(missing_ok=True)
                         gif_path = None
@@ -1913,49 +2593,66 @@ class VideoJobManager:
             "captionConfig": None,
         }
         if cancel_ev.is_set():
-            mp4_path.unlink(missing_ok=True)
-            if poster_path is not None:
-                poster_path.unlink(missing_ok=True)
-            if gif_path is not None:
-                gif_path.unlink(missing_ok=True)
+            self._cleanup_media_files(mp4_path, poster_path, gif_path)
             self._finalize_cancelled(job)
+            return
+        if self._shutdown.is_set():
+            self._pause_for_shutdown(job_id, job, mp4_path, poster_path=poster_path, gif_path=gif_path)
             return
 
         try:
             appended = self.storage.append_item_to_run(job["sessionId"], job["runId"], item_obj)
-        except OSError:
-            mp4_path.unlink(missing_ok=True)
-            if poster_path is not None:
-                poster_path.unlink(missing_ok=True)
-            if gif_path is not None:
-                gif_path.unlink(missing_ok=True)
+        except Exception:
+            if not self._shutdown.is_set():
+                self._cleanup_media_files(mp4_path, poster_path, gif_path)
+            else:
+                self._pause_for_shutdown(job_id, job, mp4_path, poster_path=poster_path, gif_path=gif_path)
+                return
             raise
         if not appended:
             if cancel_ev.is_set():
-                mp4_path.unlink(missing_ok=True)
-                if poster_path is not None:
-                    poster_path.unlink(missing_ok=True)
-                if gif_path is not None:
-                    gif_path.unlink(missing_ok=True)
+                self._cleanup_media_files(mp4_path, poster_path, gif_path)
                 self._finalize_cancelled(job)
                 return
-            # NEVER delete an already-billed video just because original session/run was deleted!
+            # NEVER delete an already-billed video just because original session/run was deleted (SRV-01)
+            rec_sid = ""
+            rec_rid = ""
             try:
                 rec_sess = self.storage.create_session({"charIds": char_ids, "title": "自动恢复的云端视频"})
-                rec_run = self.storage.begin_run_in_session(rec_sess["id"], {"kind": "video", "charIds": char_ids})
-                if rec_run and self.storage.append_item_to_run(rec_sess["id"], rec_run["id"], item_obj):
+                rec_sid, rec_rid, _, _ = self.storage.begin_run_in_session(
+                    rec_sess["id"], {"kind": "video", "charIds": char_ids}
+                )
+                if rec_sid and rec_rid and self.storage.append_item_to_run(rec_sid, rec_rid, item_obj):
                     with self._lock:
-                        job["sessionId"] = rec_sess["id"]
-                        job["runId"] = rec_run["id"]
+                        job["sessionId"] = rec_sid
+                        job["runId"] = rec_rid
                     warnings.append("原会话或版本已删除，已自动新建「自动恢复的云端视频」保存已生成的付费视频。")
                 else:
-                    raise RuntimeError("无法创建恢复会话保存视频")
+                    raise RuntimeError("无法写入自动恢复会话")
             except Exception as rec_exc:
                 _log.exception("failed to rescue orphan video %s: %s", mp4_name, rec_exc)
-                warnings.append(f"原会话已删除且自动建档失败，视频文件已保留于 {mp4_name}，请勿删除。")
+                if rec_sid and rec_rid:
+                    try:
+                        self.storage.discard_empty_run(rec_sid, rec_rid)
+                    except Exception:
+                        pass
+                err_msg = (
+                    f"原会话已删除且自动建档失败，已付费视频已保留于 {mp4_name}"
+                    f"（远端任务编号：{res.task_id}），请勿删除该文件。"
+                )
+                with self._lock:
+                    job["warnings"].append(err_msg)
+                    job["status"] = "failed"
+                    job["error"] = err_msg
+                    job["stageText"] = err_msg
+                    job["finishedAt"] = time.time()
+                    job.pop("_spec", None)
+                return
 
         self.storage.remove_cloud_video_job(job_id)
         with self._lock:
+            if job.get("status") in ("cancelled", "failed"):
+                return
             job["items"].append(item_obj)
             job["completedCount"] = 1
             job["stepCurrent"] = 100
@@ -1971,17 +2668,34 @@ class VideoJobManager:
         _log.info("video job done id=%s elapsed=%.1fs bytes=%d", job_id, res.elapsed_sec, res.bytes_size)
 
     def _execute_job(self, job_id: str) -> None:
+        submit_done = threading.Event()
         with self._lock:
             job = self._jobs.get(job_id)
             cancel_ev = self._cancels.get(job_id)
-            if not job or not cancel_ev or cancel_ev.is_set():
+            if not job or not cancel_ev or cancel_ev.is_set() or job.get("cancelRequested"):
                 if job and job["status"] != "cancelled":
-                    self._finalize_cancelled(job)
-                return
-            job["status"] = "running"
-            job["status"] = "running"
-            job["currentIndex"] = 1
-            spec = dict(job.get("_spec") or {})
+                    should_cancel = True
+                else:
+                    return
+                should_abort_shutdown = False
+                spec = {}
+            elif self._shutdown.is_set():
+                should_cancel = True
+                should_abort_shutdown = True
+                spec = {}
+            else:
+                should_cancel = False
+                should_abort_shutdown = False
+                job["status"] = "running"
+                job["submitting"] = True
+                job["_submitDone"] = submit_done
+                job["currentIndex"] = 1
+                spec = dict(job.get("_spec") or {})
+
+        if should_cancel or should_abort_shutdown:
+            assert job is not None
+            self._finalize_cancelled(job)
+            return
 
         adapter = spec["adapter"]
         req: VideoGenRequest = spec["req"]
@@ -1993,48 +2707,69 @@ class VideoJobManager:
 
         def on_progress(cur: int, tot: int, text: str) -> None:
             with self._lock:
+                if job.get("status") != "running":
+                    return
                 job["stepCurrent"] = cur
                 job["stepTotal"] = max(1, tot)
                 job["stageText"] = text
 
         def on_task_submitted(tid: str) -> None:
+            task_meta = adapter.export_task_meta(tid) if hasattr(adapter, "export_task_meta") else {}
+            cancelled_now = False
             with self._lock:
                 job["remoteTaskId"] = tid
+                job["submitting"] = False
                 job.setdefault("traceIds", {})["body_task_id"] = tid
-            task_meta = adapter.export_task_meta(tid) if hasattr(adapter, "export_task_meta") else {}
-            self.storage.save_cloud_video_job(
-                {
-                    "job_id": job_id,
-                    "task_id": tid,
-                    "provider": str(job.get("provider") or ""),
-                    "model": str(job.get("model") or ""),
-                    "api_base": str(getattr(adapter, "api_base", "") or ""),
-                    "exact_url": bool(getattr(adapter, "exact_url", False)),
-                    "dialect": str(getattr(adapter, "dialect", "auto") or "auto"),
-                    "auth_mode": str(getattr(adapter, "auth_mode", "auto") or "auto"),
-                    "key_pool_mode": str(getattr(adapter, "key_pool_mode", "client_rotate") or "client_rotate"),
-                    "task_meta": task_meta,
-                    "mode": req.mode,
-                    "session_id": job.get("sessionId"),
-                    "run_id": job.get("runId"),
-                    "source_work_id": job.get("sourceWorkId"),
-                    "char_ids": list(spec.get("charIds") or []),
-                    "label": str(spec.get("label") or "云端视频"),
-                    "source_img_url": str(spec.get("sourceImgUrl") or ""),
-                    "duration_sec": int(req.duration_sec),
-                    "resolution": str(req.resolution),
-                    "has_audio": bool(req.generate_audio),
-                    "auto_gif": bool(spec.get("autoGif")),
-                    "gif_fps": int(spec.get("gifFps") or 12),
-                    "gif_width": int(spec.get("gifWidth") or 480),
-                    "gif_max_mb": float(spec.get("gifMaxMb") or 0.0),
-                    "ffmpeg_path": spec.get("ffmpegPath"),
-                    "submitted_at": time.time(),
-                }
-            )
+                cancelled_now = cancel_ev.is_set() or bool(job.get("cancelRequested"))
+                if cancelled_now:
+                    job["warnings"].append(f"取消前请求已送达远端（任务编号：{tid}），已不再自动恢复。")
+            if cancelled_now:
+                _log.warning("video job %s returned task_id=%s after cancel; not persisting recovery record", job_id, tid)
+                submit_done.set()
+                return
+            rec: dict[str, Any] = {
+                "job_id": job_id,
+                "task_id": tid,
+                "provider": str(job.get("provider") or ""),
+                "model": str(job.get("model") or ""),
+                "api_base": str(getattr(adapter, "api_base", "") or ""),
+                "exact_url": bool(getattr(adapter, "exact_url", False)),
+                "dialect": str(getattr(adapter, "dialect", "auto") or "auto"),
+                "auth_mode": str(getattr(adapter, "auth_mode", "auto") or "auto"),
+                "key_pool_mode": str(getattr(adapter, "key_pool_mode", "client_rotate") or "client_rotate"),
+                "task_meta": task_meta,
+                "mode": req.mode,
+                "session_id": job.get("sessionId"),
+                "run_id": job.get("runId"),
+                "source_work_id": job.get("sourceWorkId"),
+                "char_ids": list(spec.get("charIds") or []),
+                "label": str(spec.get("label") or "云端视频"),
+                "source_img_url": str(spec.get("sourceImgUrl") or ""),
+                "duration_sec": int(req.duration_sec),
+                "resolution": str(req.resolution),
+                "has_audio": bool(req.generate_audio),
+                "auto_gif": bool(spec.get("autoGif")),
+                "gif_fps": int(spec.get("gifFps") or 12),
+                "gif_width": int(spec.get("gifWidth") or 480),
+                "gif_max_mb": float(spec.get("gifMaxMb") or 0.0),
+                "ffmpeg_path": spec.get("ffmpegPath"),
+                "submitted_at": time.time(),
+            }
+            if isinstance(task_meta, dict) and "key_index" in task_meta and not isinstance(task_meta.get("key_index"), bool):
+                rec["key_index"] = task_meta["key_index"]
+            try:
+                self.storage.save_cloud_video_job(rec)
+            except Exception as save_exc:
+                # Never abort polling an already-billed task just because local persistence failed (CS-VID-07)
+                _log.exception("failed to persist recovery record for video job %s tid=%s: %s", job_id, tid, save_exc)
+                with self._lock:
+                    job["warnings"].append(
+                        f"远端视频任务已提交（任务编号：{tid}），但本地恢复记录保存失败，请勿关闭软件直至下载完成。"
+                    )
+            finally:
+                submit_done.set()
 
         spec["_adapter"] = adapter
-        from app.video_backends import _AppShutdownPause
 
         try:
             res = adapter.generate_video(
@@ -2046,7 +2781,11 @@ class VideoJobManager:
                 on_task_submitted=on_task_submitted,
             )
         except _AppShutdownPause:
-            mp4_path.unlink(missing_ok=True)
+            if cancel_ev.is_set() or job.get("cancelRequested"):
+                mp4_path.unlink(missing_ok=True)
+                self._finalize_cancelled(job)
+                return
+            self._pause_for_shutdown(job_id, job, mp4_path)
             return
         except InterruptedError:
             mp4_path.unlink(missing_ok=True)
@@ -2055,13 +2794,17 @@ class VideoJobManager:
         except Exception:
             mp4_path.unlink(missing_ok=True)
             raise
+        finally:
+            with self._lock:
+                job["submitting"] = False
+            submit_done.set()
 
-        if self._shutdown.is_set():
-            mp4_path.unlink(missing_ok=True)
-            return
-        if cancel_ev.is_set():
+        if cancel_ev.is_set() or job.get("cancelRequested"):
             mp4_path.unlink(missing_ok=True)
             self._finalize_cancelled(job)
+            return
+        if self._shutdown.is_set():
+            self._pause_for_shutdown(job_id, job, mp4_path)
             return
 
         self._finalize_downloaded_video(job_id, job, cancel_ev, res, mp4_path, mp4_name, ts, stem, spec, on_progress)
@@ -2070,7 +2813,7 @@ class VideoJobManager:
         with self._lock:
             job = self._jobs.get(job_id)
             cancel_ev = self._cancels.get(job_id)
-            if not job or not cancel_ev or cancel_ev.is_set():
+            if not job or not cancel_ev or cancel_ev.is_set() or job.get("cancelRequested"):
                 if job and job["status"] != "cancelled":
                     self._finalize_cancelled(job)
                 return
@@ -2096,8 +2839,12 @@ class VideoJobManager:
             tmp_dir=self.storage.tmp_dir,
             data_dir=self.storage.data_dir,
         )
-        if isinstance(rec.get("task_meta"), dict) and hasattr(adapter, "import_task_meta"):
-            adapter.import_task_meta(str(rec["task_id"]), rec["task_meta"])
+        task_meta = copy.deepcopy(rec["task_meta"]) if isinstance(rec.get("task_meta"), dict) else {}
+        if "key_index" not in task_meta and "key_index" in rec and not isinstance(rec.get("key_index"), bool):
+            task_meta["key_index"] = rec["key_index"]
+        if task_meta and hasattr(adapter, "import_task_meta"):
+            adapter.import_task_meta(str(rec["task_id"]), task_meta)
+
         ts = int(time.time())
         stem = uuid.uuid4().hex[:8]
         mp4_name = f"vid_{ts}_{stem}.mp4"
@@ -2105,28 +2852,35 @@ class VideoJobManager:
 
         def on_progress(cur: int, tot: int, text: str) -> None:
             with self._lock:
+                if job.get("status") != "running":
+                    return
                 job["stepCurrent"] = cur
                 job["stepTotal"] = max(1, tot)
                 job["stageText"] = text
 
-        from app.video_backends import _AppShutdownPause
+        submitted_at = _parse_finite_timestamp(rec.get("submitted_at")) or time.time()
+        duration_sec = _parse_persisted_duration(rec.get("duration_sec"), default=5) or 5
 
         try:
             res = adapter.resume_from_task_id(
                 str(rec["task_id"]),
                 str(rec["model"]),
                 mp4_path,
-                duration_sec=int(rec.get("duration_sec") or 5),
+                duration_sec=duration_sec,
                 resolution=str(rec.get("resolution") or "720P"),
                 has_audio=bool(rec.get("has_audio")),
-                started_at=float(rec.get("submitted_at") or time.time()),
+                started_at=submitted_at,
                 progress_cb=on_progress,
                 cancel_event=cancel_ev,
                 shutdown_event=self._shutdown,
                 allow_one_overdue_poll=True,
             )
         except _AppShutdownPause:
-            mp4_path.unlink(missing_ok=True)
+            if cancel_ev.is_set() or job.get("cancelRequested"):
+                mp4_path.unlink(missing_ok=True)
+                self._finalize_cancelled(job)
+                return
+            self._pause_for_shutdown(job_id, job, mp4_path)
             return
         except InterruptedError:
             mp4_path.unlink(missing_ok=True)
@@ -2136,12 +2890,12 @@ class VideoJobManager:
             mp4_path.unlink(missing_ok=True)
             raise
 
-        if self._shutdown.is_set():
-            mp4_path.unlink(missing_ok=True)
-            return
-        if cancel_ev.is_set():
+        if cancel_ev.is_set() or job.get("cancelRequested"):
             mp4_path.unlink(missing_ok=True)
             self._finalize_cancelled(job)
+            return
+        if self._shutdown.is_set():
+            self._pause_for_shutdown(job_id, job, mp4_path)
             return
 
         spec = {
@@ -2182,6 +2936,8 @@ class NaiwaServer(ThreadingHTTPServer):
         self._shutdown_event = threading.Event()
         self._preview_lock = threading.Lock()
         self._preview_procs: set[Any] = set()
+        self._media_ops_lock = threading.Lock()
+        self._media_ops: dict[str, dict[str, Any]] = {}
         # Bind socket BEFORE spawning background worker thread so port-in-use OSError leaves zero orphan threads
         try:
             super().__init__(server_address, NaiwaRequestHandler)
@@ -2206,36 +2962,178 @@ class NaiwaServer(ThreadingHTTPServer):
 
     def _make_preview_proc_register(self) -> Callable[[Any | None], None]:
         last: list[Any] = [None]
+        registry = get_global_process_registry()
 
         def _reg(proc: Any | None) -> None:
+            old_proc: Any | None = None
+            should_kill = False
             with self._preview_lock:
                 if last[0] is not None:
-                    self._preview_procs.discard(last[0])
+                    old_proc = last[0]
+                    self._preview_procs.discard(old_proc)
                     last[0] = None
                 if proc is not None:
                     self._preview_procs.add(proc)
                     last[0] = proc
-                    if self._shutdown_event.is_set():
-                        try:
-                            JobManager._terminate_proc(proc)
-                        except OSError:
-                            pass
+                    should_kill = self._shutdown_event.is_set()
+            if old_proc is not None:
+                registry.unregister(old_proc)
+            if proc is not None:
+                reg_ok = registry.register(proc, kind="preview_local", job_id="preview")
+                if (not reg_ok) or should_kill:
+                    terminate_process_tree(proc, grace_sec=0.5)
 
         return _reg
 
-    def shutdown_workers(self, timeout: float = 3.0) -> None:
-        deadline = time.monotonic() + max(0.2, timeout)
+    @contextlib.contextmanager
+    def _track_media_op(
+        self,
+        kind: str,
+        *,
+        label: str = "媒体处理",
+        work_ids: list[str] | None = None,
+    ) -> Any:
+        op_id = f"mjob_{uuid.uuid4().hex[:10]}"
+        cancel_ev = threading.Event()
+        if self._shutdown_event.is_set():
+            cancel_ev.set()
+        registry = get_global_process_registry()
+        proc_lock = threading.Lock()
+        last_proc: list[Any] = [None]
+
+        def _proc_reg(proc: Any | None) -> None:
+            old_p: Any | None = None
+            should_kill = False
+            with proc_lock:
+                if last_proc[0] is not None:
+                    old_p = last_proc[0]
+                    last_proc[0] = None
+                if proc is not None:
+                    last_proc[0] = proc
+                    should_kill = self._shutdown_event.is_set() or cancel_ev.is_set()
+            if old_p is not None:
+                registry.unregister(old_p)
+            if proc is not None:
+                reg_ok = registry.register(proc, kind="transcode", job_id=op_id)
+                if (not reg_ok) or should_kill:
+                    terminate_process_tree(proc, grace_sec=0.5)
+
+        with self._media_ops_lock:
+            self._media_ops[op_id] = {
+                "id": op_id,
+                "kind": kind,
+                "label": label,
+                "workIds": [str(w) for w in (work_ids or []) if w],
+                "cancelEvent": cancel_ev,
+                "startedAt": time.time(),
+            }
+        try:
+            yield op_id, cancel_ev, _proc_reg
+        finally:
+            _proc_reg(None)
+            with self._media_ops_lock:
+                self._media_ops.pop(op_id, None)
+
+    def cancel_media_op(self, op_id: str) -> bool:
+        with self._media_ops_lock:
+            info = self._media_ops.get(op_id)
+            if info is None:
+                return False
+            info["cancelEvent"].set()
+        get_global_process_registry().terminate_by_job(op_id, grace_sec=0.5)
+        return True
+
+    def cancel_media_ops_for_works(self, work_ids: list[str]) -> None:
+        id_set = {str(w).strip() for w in work_ids if str(w).strip()}
+        if not id_set:
+            return
+        targets: list[str] = []
+        with self._media_ops_lock:
+            for oid, info in self._media_ops.items():
+                if set(info.get("workIds") or ()) & id_set:
+                    info["cancelEvent"].set()
+                    targets.append(oid)
+        registry = get_global_process_registry()
+        for oid in targets:
+            registry.terminate_by_job(oid, grace_sec=0.5)
+
+    def get_active_tasks_summary(self) -> dict[str, Any]:
+        """Unified active-task snapshot aligned with `desktop.py` quit confirmation & `/api/runtime/active-tasks`."""
+        img_summary = self.jobs.get_active_tasks_summary()
+        vid_summary = self.video_jobs.get_active_tasks_summary()
+        setup_st = self.setup_runner.get_status()
+        setup_running = bool(setup_st.get("running")) or str(setup_st.get("state") or "") in ("running", "installing")
+        with self._media_ops_lock:
+            media_items = [
+                {"id": oid, "kind": info["kind"], "label": info["label"]}
+                for oid, info in self._media_ops.items()
+            ]
+        img_count = int(img_summary["count"])
+        vid_count = int(vid_summary["count"])
+        vid_sub = int(vid_summary["submitting"])
+        media_count = len(media_items)
+        setup_count = 1 if setup_running else 0
+        total_count = img_count + vid_count + media_count + setup_count
+        details: list[str] = []
+        if vid_count:
+            details.append(f"云端视频 {vid_count} 项" + (f"（含提交中 {vid_sub} 项）" if vid_sub else ""))
+        if img_count:
+            details.append(f"生图 {img_count} 项")
+        if media_count:
+            details.append(f"转码/配字 {media_count} 项")
+        if setup_running:
+            details.append("环境安装 1 项")
+        message = f"当前有 {total_count} 项生成/处理任务正在进行中（{'、'.join(details)}），直接退出可能中断保存。" if total_count else ""
+        return {
+            "hasActive": total_count > 0,
+            "hasActiveTasks": total_count > 0,
+            "total": total_count,
+            "totalCount": total_count,
+            "image": img_count,
+            "imageCount": img_count,
+            "video": vid_count,
+            "videoCount": vid_count,
+            "videoSubmitting": vid_sub,
+            "videoSubmittingCount": vid_sub,
+            "transcode": media_count,
+            "mediaCount": media_count,
+            "setup": setup_count,
+            "setupRunning": setup_running,
+            "details": details,
+            "message": message,
+            "activeImageJobs": img_summary["jobs"],
+            "activeVideoJobs": vid_summary["jobs"],
+            "activeMediaOps": media_items,
+            "setupStatus": setup_st,
+        }
+
+    def shutdown_workers(self, timeout: float = 5.0, *, seal_registry: bool = False) -> None:
+        deadline = time.monotonic() + max(0.5, timeout)
         self._shutdown_event.set()
+        with self._media_ops_lock:
+            for info in self._media_ops.values():
+                info["cancelEvent"].set()
+        grace = max(0.2, min(1.5, deadline - time.monotonic()))
+        registry = get_global_process_registry()
+        registry.seal_and_terminate_all(kind="preview_local", grace_sec=grace, seal=False)
+        registry.seal_and_terminate_all(kind="transcode", grace_sec=grace, seal=False)
         with self._preview_lock:
             preview_procs = list(self._preview_procs)
-        for proc in preview_procs:
-            try:
-                JobManager._terminate_proc(proc)
-            except OSError:
-                pass
+        if preview_procs:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(len(preview_procs), 8), thread_name_prefix="naiwa-prev-kill"
+            ) as killer:
+                futs = [killer.submit(terminate_process_tree, p, grace_sec=grace) for p in preview_procs]
+                for fut in futs:
+                    try:
+                        fut.result(timeout=max(0.2, deadline - time.monotonic() + 0.5))
+                    except Exception:
+                        pass
+        self.video_jobs.shutdown(timeout=max(0.5, deadline - time.monotonic()))
         self.jobs.shutdown(timeout=max(0.2, deadline - time.monotonic()))
-        self.video_jobs.shutdown(timeout=max(0.2, deadline - time.monotonic()))
         self.setup_runner.shutdown(timeout=max(0.2, deadline - time.monotonic()))
+        if seal_registry:
+            registry.seal_and_terminate_all(grace_sec=max(0.2, deadline - time.monotonic()), seal=True)
 
     def server_bind(self) -> None:
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -2298,7 +3196,14 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 if sc:
                     secrets.append(sc)
         cleaned = _scrub_obj_secrets(payload, secrets)
-        raw = json.dumps(cleaned, ensure_ascii=False).encode("utf-8")
+        try:
+            raw = json.dumps(cleaned, ensure_ascii=False, allow_nan=False).encode("utf-8")
+        except ValueError:
+            found_nan: list[bool] = []
+            sanitized = _replace_non_finite_floats(cleaned, found_nan)
+            if found_nan:
+                _log.warning("sanitized non-finite float in JSON response for %s", getattr(self, "path", ""))
+            raw = json.dumps(sanitized, ensure_ascii=False, allow_nan=False).encode("utf-8")
         self.send_response(status)
         self._send_security_headers()
         self.send_header("Content-Type", "application/json; charset=utf-8")
@@ -2392,7 +3297,9 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         ext = target.suffix.lower()
         ctype = EXPLICIT_MIME_MAP.get(ext) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
         file_size = target.stat().st_size
-        if is_private:
+        if is_private and clean.startswith("tmp/"):
+            cache = "no-store"
+        elif is_private:
             cache = "private, max-age=3600"
         elif base_dir == self.server.web_root and not clean.startswith("vendor/"):
             cache = "no-cache"
@@ -2410,18 +3317,27 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 end = file_size - 1
                 try:
                     if start_s == "" and end_s != "":
-                        suffix = int(end_s)
-                        if suffix <= 0 or file_size == 0:
+                        if not _STRICT_DIGITS_RE.match(end_s):
                             valid_range = False
                         else:
-                            start = max(0, file_size - suffix)
-                            end = file_size - 1
+                            suffix = int(end_s)
+                            if suffix <= 0 or file_size == 0:
+                                valid_range = False
+                            else:
+                                start = max(0, file_size - suffix)
+                                end = file_size - 1
                     elif start_s != "" and end_s == "":
-                        start = int(start_s)
-                        end = file_size - 1
+                        if not _STRICT_DIGITS_RE.match(start_s):
+                            valid_range = False
+                        else:
+                            start = int(start_s)
+                            end = file_size - 1
                     elif start_s != "" and end_s != "":
-                        start = int(start_s)
-                        end = min(int(end_s), file_size - 1)
+                        if not (_STRICT_DIGITS_RE.match(start_s) and _STRICT_DIGITS_RE.match(end_s)):
+                            valid_range = False
+                        else:
+                            start = int(start_s)
+                            end = min(int(end_s), file_size - 1)
                     else:
                         valid_range = False
                 except ValueError:
@@ -2592,6 +3508,30 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.OK, check_latest_release(APP_VERSION), head_only=head_only)
                 return
 
+            if path == "/api/runtime/active-tasks":
+                self._send_json(HTTPStatus.OK, self.server.get_active_tasks_summary(), head_only=head_only)
+                return
+
+            if path == "/api/video/recovery-jobs":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {"jobs": self.server.video_jobs.get_recovery_jobs()},
+                    head_only=head_only,
+                )
+                return
+
+            if path == "/api/trash":
+                list_fn = getattr(self.server.storage, "list_trash_items", None)
+                if callable(list_fn):
+                    self._send_json(
+                        HTTPStatus.OK,
+                        {"items": list_fn(), "supported": True},
+                        head_only=head_only,
+                    )
+                else:
+                    self._send_json(HTTPStatus.OK, {"items": [], "supported": False}, head_only=head_only)
+                return
+
             if path == "/api/sessions":
                 self._send_json(HTTPStatus.OK, {"sessions": self.server.storage.list_sessions()}, head_only=head_only)
                 return
@@ -2622,9 +3562,9 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 self._serve_file(self.server.storage.data_dir, rel_media, head_only=head_only, is_private=True)
                 return
             self._serve_file(self.server.web_root, path, head_only=head_only)
-        except Exception as exc:
+        except Exception:
             _log.exception("Unhandled %s error on %s", "HEAD" if head_only else "GET", self.path)
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)}, head_only=head_only)
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": _friendly_server_error("读取数据")}, head_only=head_only)
 
     def do_GET(self) -> None:  # noqa: N802
         self._handle_get_or_head(head_only=False)
@@ -2648,6 +3588,8 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         "/api/setup/test-engine": "_post_setup_test_engine",
         "/api/setup/test-cloud": "_post_setup_test_cloud",
         "/api/setup/test-video": "_post_setup_test_video",
+        "/api/setup/list-models": "_post_setup_list_models",
+        "/api/setup/preview-endpoint": "_post_setup_preview_endpoint",
         "/api/setup/parse-import": "_post_setup_parse_import",
         "/api/setup/install-local": "_post_setup_install_local",
         "/api/setup/install-ffmpeg": "_post_setup_install_ffmpeg",
@@ -2656,6 +3598,8 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
     _POST_PATTERN_ROUTES: tuple[tuple[Callable[[str], bool], str], ...] = (
         (lambda p: p.startswith("/api/jobs/") and p.endswith("/cancel"), "_post_job_cancel"),
+        (lambda p: p.startswith("/api/video/recovery-jobs/") and p.endswith("/retry"), "_post_video_recovery_retry"),
+        (lambda p: p.startswith("/api/trash/") and p.endswith("/restore"), "_post_trash_restore"),
         (lambda p: p.startswith("/api/works/") and p.endswith("/star"), "_post_work_star"),
         (lambda p: p.startswith("/api/works/") and p.endswith("/caption-preview"), "_post_work_caption_preview"),
         (lambda p: p.startswith("/api/works/") and p.endswith("/caption"), "_post_work_caption"),
@@ -2762,16 +3706,24 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             "width": width,
         }
         try:
-            clip_mp4_to_gif(
-                src_mp4,
-                dst_gif,
-                start_sec=start_sec,
-                end_sec=end_sec,
-                ffmpeg_path=ffmpeg_exe,
-                fps=fps,
-                width=width,
-                max_mb=max_mb,
-            )
+            with self.server._track_media_op("clip_gif", label="截取 GIF", work_ids=[work_id]) as (
+                op_id,
+                cancel_ev,
+                proc_reg,
+            ):
+                clip_mp4_to_gif(
+                    src_mp4,
+                    dst_gif,
+                    start_sec=start_sec,
+                    end_sec=end_sec,
+                    ffmpeg_path=ffmpeg_exe,
+                    fps=fps,
+                    width=width,
+                    max_mb=max_mb,
+                    cancel_event=cancel_ev,
+                    proc_register=proc_reg,
+                    job_id=op_id,
+                )
             gif_url = f"data/outputs/{gif_name}"
             target_field = "captionedGif" if used_captioned else "gif"
             updated = self.server.storage.update_work_media_fields(
@@ -2779,6 +3731,10 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 {target_field: gif_url, "gifClipWindow": clip_meta},
                 expected_fields=expected_fields,
             )
+        except InterruptedError:
+            dst_gif.unlink(missing_ok=True)
+            self._send_json(HTTPStatus.CONFLICT, {"error": "截取 GIF 已取消"})
+            return
         except WorkStateConflictError as exc:
             dst_gif.unlink(missing_ok=True)
             self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
@@ -2799,8 +3755,38 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         job_id = self._decode_segment(path[len("/api/jobs/") : -len("/cancel")])
         ok = False
         if job_id:
-            ok = self.server.jobs.cancel_job(job_id) or self.server.video_jobs.cancel_job(job_id)
+            ok = (
+                self.server.jobs.cancel_job(job_id)
+                or self.server.video_jobs.cancel_job(job_id)
+                or self.server.cancel_media_op(job_id)
+            )
         self._send_json(HTTPStatus.OK, {"cancelled": ok})
+
+    def _post_video_recovery_retry(self, path: str, body: dict[str, Any]) -> None:
+        job_id = self._decode_segment(path[len("/api/video/recovery-jobs/") : -len("/retry")])
+        if not job_id:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的恢复任务编号"})
+            return
+        status, payload = self.server.video_jobs.retry_recovery_job(job_id)
+        self._send_json(status, payload)
+
+    def _post_trash_restore(self, path: str, body: dict[str, Any]) -> None:
+        item_id = self._decode_segment(path[len("/api/trash/") : -len("/restore")])
+        if not item_id:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的回收站条目编号"})
+            return
+        restore_fn = getattr(self.server.storage, "restore_trash_item", None)
+        if not callable(restore_fn):
+            self._send_json(HTTPStatus.NOT_IMPLEMENTED, {"error": "当前版本暂未启用回收站恢复功能"})
+            return
+        res = restore_fn(item_id)
+        if not res:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到该回收站条目或已过期"})
+            return
+        self._send_json(
+            HTTPStatus.OK,
+            {"restored": True, "item": res, "sessions": self.server.storage.list_sessions()},
+        )
 
     def _post_enhance_prompt(self, path: str, body: dict[str, Any]) -> None:
         scene_text = str(body.get("scene") or "")[:1000]
@@ -2826,9 +3812,17 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
     def _post_works_batch_delete(self, path: str, body: dict[str, Any]) -> None:
         ids = _parse_str_list(body.get("workIds"), "workIds", allow_empty=True)
+        self.server.cancel_media_ops_for_works(ids)
         self.server.jobs.cancel_jobs_for_works(ids)
         self.server.video_jobs.cancel_jobs_for_works(ids)
-        count, removed_runs = self.server.storage.delete_works(ids)
+        is_hard = _parse_hard_delete_flag(urllib.parse.urlparse(self.path).query) or bool(
+            _parse_optional_bool(body.get("hard"), "hard", False)
+        )
+        del_fn = self.server.storage.delete_works
+        if _callable_accepts_kwarg(del_fn, "hard"):
+            count, removed_runs = del_fn(ids, hard=is_hard)
+        else:
+            count, removed_runs = del_fn(ids)
         for rid in removed_runs:
             self.server.jobs.cancel_jobs_for_run(rid)
             self.server.video_jobs.cancel_jobs_for_run(rid)
@@ -2838,12 +3832,30 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         ids = _parse_str_list(body.get("workIds"), "workIds")
         cap_style = _parse_optional_str(body.get("captionStyle"), "captionStyle", "none") or "none"
         cap_text = _parse_optional_str(body.get("captionText"), "captionText", "")
-        items = self.server.storage.batch_apply_work_caption(
-            ids,
-            style=cap_style,
-            text=cap_text,
-            caption_config=body.get("captionConfig"),
-        )
+        batch_fn = self.server.storage.batch_apply_work_caption
+        try:
+            with self.server._track_media_op("batch_caption", label="批量配字", work_ids=ids) as (
+                op_id,
+                cancel_ev,
+                proc_reg,
+            ):
+                extra_kw: dict[str, Any] = {}
+                if _callable_accepts_kwarg(batch_fn, "cancel_event"):
+                    extra_kw["cancel_event"] = cancel_ev
+                if _callable_accepts_kwarg(batch_fn, "proc_register"):
+                    extra_kw["proc_register"] = proc_reg
+                if _callable_accepts_kwarg(batch_fn, "job_id"):
+                    extra_kw["job_id"] = op_id
+                items = batch_fn(
+                    ids,
+                    style=cap_style,
+                    text=cap_text,
+                    caption_config=body.get("captionConfig"),
+                    **extra_kw,
+                )
+        except InterruptedError:
+            self._send_json(HTTPStatus.CONFLICT, {"error": "批量配字已取消"})
+            return
         self._send_json(HTTPStatus.OK, {"updated": len(items), "items": items})
 
     def _post_works_export_zip(self, path: str, body: dict[str, Any]) -> None:
@@ -2909,12 +3921,30 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             return
         cap_style = _parse_optional_str(body.get("captionStyle"), "captionStyle", "none") or "none"
         cap_text = _parse_optional_str(body.get("captionText"), "captionText", "")
-        item = self.server.storage.apply_work_caption(
-            work_id,
-            style=cap_style,
-            text=cap_text,
-            caption_config=body.get("captionConfig"),
-        )
+        cap_fn = self.server.storage.apply_work_caption
+        try:
+            with self.server._track_media_op("caption", label="视频/图片配字", work_ids=[work_id]) as (
+                op_id,
+                cancel_ev,
+                proc_reg,
+            ):
+                extra_kw: dict[str, Any] = {}
+                if _callable_accepts_kwarg(cap_fn, "cancel_event"):
+                    extra_kw["cancel_event"] = cancel_ev
+                if _callable_accepts_kwarg(cap_fn, "proc_register"):
+                    extra_kw["proc_register"] = proc_reg
+                if _callable_accepts_kwarg(cap_fn, "job_id"):
+                    extra_kw["job_id"] = op_id
+                item = cap_fn(
+                    work_id,
+                    style=cap_style,
+                    text=cap_text,
+                    caption_config=body.get("captionConfig"),
+                    **extra_kw,
+                )
+        except InterruptedError:
+            self._send_json(HTTPStatus.CONFLICT, {"error": "配字处理已取消"})
+            return
         if not item:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到该作品"})
             return
@@ -3116,10 +4146,10 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         )
 
     def _post_setup_test_cloud(self, path: str, body: dict[str, Any]) -> None:
-        for skey in ("cloud_api_base", "cloud_model", "cloud_api_key", "cloud_protocol", "cloud_auth_mode"):
+        for skey in ("cloud_api_base", "cloud_model", "cloud_api_key", "cloud_protocol", "cloud_auth_mode", "cloud_key_pool_mode"):
             if skey in body and body[skey] is not None and not isinstance(body[skey], str):
                 raise ValueError("参数格式错误：云端接口配置项必须是字符串")
-        for bkey in ("cloud_exact_url", "allow_private_cloud_relay"):
+        for bkey in ("cloud_exact_url", "allow_private_cloud_relay", "check_all_keys"):
             if bkey in body and body[bkey] is not None and not isinstance(body[bkey], bool):
                 raise ValueError(f"参数格式错误：{bkey} 必须是布尔开关")
         internal = self.server.storage.get_internal_settings()
@@ -3148,7 +4178,6 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             if isinstance(body.get("allow_private_cloud_relay"), bool)
             else bool(internal.get("allow_private_cloud_relay"))
         )
-        from app.cloud_http import is_cloud_key_optional
         from app.cloud_import import sanitize_api_key
         from app.storage import VALID_AUTH_MODES, VALID_CLOUD_PROTOCOLS, VALID_KEY_POOL_MODES
 
@@ -3185,6 +4214,11 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             req_key = san["key"]
             if len(req_key) > 4096:
                 raise ValueError("云端 API Key 长度超出安全上限（4096 字符）")
+        extra_kw: dict[str, Any] = {}
+        if _callable_accepts_kwarg(test_cloud_connection, "check_all_keys") and isinstance(body.get("check_all_keys"), bool):
+            extra_kw["check_all_keys"] = body["check_all_keys"]
+        if _callable_accepts_kwarg(test_cloud_connection, "custom_headers") and isinstance(body.get("custom_headers"), dict):
+            extra_kw["custom_headers"] = body["custom_headers"]
         try:
             res_cloud = test_cloud_connection(
                 req_base,
@@ -3195,14 +4229,210 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 key_pool_mode=req_pool,
                 exact_url=req_exact,
                 allow_private_lan=req_allow_lan,
+                **extra_kw,
             )
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, extra_secrets=[req_key] if req_key else None)
             return
-        except Exception as exc:
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"测试云端连通失败：{exc}"}, extra_secrets=[req_key] if req_key else None)
+        except Exception:
+            _log.exception("test_cloud_connection failed")
+            self._send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"error": "测试云端生图接口时遇到意外错误，请检查地址与网络后重试；如持续出现可导出诊断包查看详情。"},
+                extra_secrets=[req_key] if req_key else None,
+            )
             return
         self._send_json(HTTPStatus.OK, res_cloud, extra_secrets=[req_key] if req_key else None)
+
+    def _post_setup_list_models(self, path: str, body: dict[str, Any]) -> None:
+        list_fn = getattr(_setup_manager, "list_cloud_models", None)
+        if not callable(list_fn):
+            self._send_json(HTTPStatus.NOT_IMPLEMENTED, {"error": "当前版本暂未启用模型列表同步接口"})
+            return
+        for skey in (
+            "mode",
+            "api_base",
+            "api_key",
+            "cloud_api_base",
+            "cloud_api_key",
+            "cloud_protocol",
+            "cloud_auth_mode",
+            "cloud_key_pool_mode",
+            "video_api_base",
+            "video_api_key",
+            "video_auth_mode",
+            "video_key_pool_mode",
+            "protocol",
+            "auth_mode",
+            "key_pool_mode",
+        ):
+            if skey in body and body[skey] is not None and not isinstance(body[skey], str):
+                raise ValueError("参数格式错误：接口配置项必须是字符串")
+        for bkey in ("exact_url", "cloud_exact_url", "video_exact_url", "allow_private_cloud_relay"):
+            if bkey in body and body[bkey] is not None and not isinstance(body[bkey], bool):
+                raise ValueError(f"参数格式错误：{bkey} 必须是布尔开关")
+        req_mode = (str(body.get("mode") or "image").strip().lower() or "image")
+        if req_mode not in ("image", "video"):
+            raise ValueError("mode 仅支持 image 或 video")
+
+        internal = self.server.storage.get_internal_settings()
+        is_video = req_mode == "video"
+        saved_base = str(internal.get("video_api_base" if is_video else "cloud_api_base") or "").strip().rstrip("/")
+        raw_base = body.get("api_base") if "api_base" in body else body.get("video_api_base" if is_video else "cloud_api_base")
+        req_base = raw_base.strip().rstrip("/") if isinstance(raw_base, str) else saved_base
+        req_proto = (
+            str(body.get("protocol") or body.get("cloud_protocol") or ("" if is_video else internal.get("cloud_protocol")) or "auto").strip()
+            if not is_video
+            else "auto"
+        )
+        req_auth = str(
+            body.get("auth_mode")
+            or body.get("video_auth_mode" if is_video else "cloud_auth_mode")
+            or internal.get("video_auth_mode" if is_video else "cloud_auth_mode")
+            or "auto"
+        ).strip()
+        req_pool = str(
+            body.get("key_pool_mode")
+            or body.get("video_key_pool_mode" if is_video else "cloud_key_pool_mode")
+            or internal.get("video_key_pool_mode" if is_video else "cloud_key_pool_mode")
+            or "client_rotate"
+        ).strip()
+        exact_key = "video_exact_url" if is_video else "cloud_exact_url"
+        if isinstance(body.get("exact_url"), bool):
+            req_exact = body["exact_url"]
+        elif isinstance(body.get(exact_key), bool):
+            req_exact = body[exact_key]
+        else:
+            req_exact = bool(internal.get(exact_key))
+        req_allow_lan = (
+            bool(body["allow_private_cloud_relay"])
+            if isinstance(body.get("allow_private_cloud_relay"), bool)
+            else bool(internal.get("allow_private_cloud_relay"))
+        )
+        from app.cloud_import import sanitize_api_key
+        from app.storage import VALID_AUTH_MODES, VALID_CLOUD_PROTOCOLS, VALID_KEY_POOL_MODES
+
+        if not req_base:
+            raise ValueError("请先填写云端接口地址（Base URL）")
+        if not is_video and req_proto not in VALID_CLOUD_PROTOCOLS:
+            raise ValueError(f"不支持的云端生图协议：{req_proto}")
+        if req_auth not in VALID_AUTH_MODES:
+            raise ValueError(f"不支持的鉴权方式：{req_auth}")
+        if req_pool not in VALID_KEY_POOL_MODES:
+            raise ValueError(f"不支持的多密钥模式：{req_pool}")
+
+        raw_key = body.get("api_key") if "api_key" in body else body.get("video_api_key" if is_video else "cloud_api_key")
+        req_key = raw_key.strip() if isinstance(raw_key, str) else ""
+        key_opt = is_video_key_optional(req_auth) if is_video else is_cloud_key_optional(req_base, "", req_proto, req_auth)
+        if not req_key or req_key.startswith("****"):
+            if key_opt and not _same_cloud_credential_scope(saved_base, req_base):
+                req_key = ""
+            elif _same_cloud_credential_scope(saved_base, req_base):
+                req_key = str(internal.get("video_api_key" if is_video else "cloud_api_key") or "").strip()
+            elif key_opt:
+                req_key = ""
+            else:
+                raise ValueError("接口地址已变更，请先输入新地址对应的 API Key 再拉取模型列表")
+        if req_key:
+            san = sanitize_api_key(req_key)
+            if not san["valid"]:
+                raise ValueError("API Key 包含非法或非英文字符，请核对后重试")
+            req_key = san["key"]
+            if len(req_key) > 4096:
+                raise ValueError("API Key 长度超出安全上限（4096 字符）")
+        call_kw: dict[str, Any] = {
+            "protocol": req_proto,
+            "auth_mode": req_auth,
+            "key_pool_mode": req_pool,
+            "exact_url": req_exact,
+            "allow_private_lan": req_allow_lan,
+        }
+        if isinstance(body.get("custom_headers"), dict) and _callable_accepts_kwarg(list_fn, "custom_headers"):
+            call_kw["custom_headers"] = body["custom_headers"]
+        try:
+            res_models = list_fn(req_base, req_key, **call_kw)
+        except ValueError as exc:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, extra_secrets=[req_key] if req_key else None)
+            return
+        except Exception:
+            _log.exception("list_cloud_models failed")
+            self._send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"error": "拉取模型列表时遇到意外错误，请检查地址与网络后重试；如持续出现可导出诊断包查看详情。"},
+                extra_secrets=[req_key] if req_key else None,
+            )
+            return
+        self._send_json(HTTPStatus.OK, res_models, extra_secrets=[req_key] if req_key else None)
+
+    def _post_setup_preview_endpoint(self, path: str, body: dict[str, Any]) -> None:
+        for skey in (
+            "mode",
+            "base_url",
+            "cloud_api_base",
+            "video_api_base",
+            "endpoint_suffix",
+            "protocol",
+            "cloud_protocol",
+            "provider",
+            "video_provider",
+            "dialect",
+            "video_dialect",
+            "model",
+            "task_mode",
+        ):
+            if skey in body and body[skey] is not None and not isinstance(body[skey], str):
+                raise ValueError(f"参数格式错误：{skey} 必须是字符串")
+        for bkey in ("exact_url", "cloud_exact_url", "video_exact_url"):
+            if bkey in body and body[bkey] is not None and not isinstance(body[bkey], bool):
+                raise ValueError(f"参数格式错误：{bkey} 必须是布尔开关")
+        req_mode = (str(body.get("mode") or "image").strip().lower() or "image")
+        if req_mode not in ("image", "video"):
+            raise ValueError("mode 仅支持 image 或 video")
+        base_url = str(
+            body.get("base_url")
+            or body.get("video_api_base" if req_mode == "video" else "cloud_api_base")
+            or ""
+        ).strip()
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in base_url):
+            raise ValueError("接口地址包含非法控制字符")
+        if req_mode == "video":
+            exact_url = bool(body["exact_url"]) if isinstance(body.get("exact_url"), bool) else bool(body.get("video_exact_url"))
+            provider = str(body.get("provider") or body.get("video_provider") or "").strip()
+            dialect = str(body.get("dialect") or body.get("video_dialect") or "auto").strip()
+            protocol = dialect
+        else:
+            exact_url = bool(body["exact_url"]) if isinstance(body.get("exact_url"), bool) else bool(body.get("cloud_exact_url"))
+            provider = ""
+            dialect = ""
+            protocol = str(body.get("protocol") or body.get("cloud_protocol") or "auto").strip()
+        model = str(body.get("model") or "").strip()
+        task_mode = str(body.get("task_mode") or "i2v").strip().lower() or "i2v"
+        suffix = _resolve_endpoint_preview_suffix(
+            req_mode,
+            protocol=protocol,
+            provider=provider,
+            dialect=dialect,
+            model=model,
+            task_mode=task_mode,
+            endpoint_suffix=str(body.get("endpoint_suffix") or ""),
+        )
+        preview_url = preview_endpoint_url(
+            base_url,
+            suffix,
+            exact_url=exact_url,
+            protocol=protocol,
+            model=model,
+            mode=req_mode,
+        )
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "url": preview_url,
+                "mode": req_mode,
+                "endpointSuffix": suffix,
+                "exactUrl": exact_url,
+            },
+        )
 
     def _post_setup_test_video(self, path: str, body: dict[str, Any]) -> None:
         for skey in (
@@ -3256,9 +4486,8 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             if isinstance(body.get("allow_private_cloud_relay"), bool)
             else bool(internal.get("allow_private_cloud_relay"))
         )
-        from app.cloud_http import is_video_key_optional
         from app.cloud_import import sanitize_api_key
-        from app.storage import VALID_AUTH_MODES, VALID_KEY_POOL_MODES, VALID_VIDEO_DIALECTS
+        from app.storage import VALID_AUTH_MODES, VALID_KEY_POOL_MODES
 
         valid_vprovs = {
             str(p.get("id") or "") for p in (self.server.presets.video_models.get("providers") or []) if p.get("id")
@@ -3310,8 +4539,13 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)}, extra_secrets=[req_key] if req_key else None)
             return
-        except Exception as exc:
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": f"测试视频连通失败：{exc}"}, extra_secrets=[req_key] if req_key else None)
+        except Exception:
+            _log.exception("test_video_connection failed")
+            self._send_json(
+                HTTPStatus.INTERNAL_SERVER_ERROR,
+                {"error": "测试云端视频接口时遇到意外错误，请检查地址与网络后重试；如持续出现可导出诊断包查看详情。"},
+                extra_secrets=[req_key] if req_key else None,
+            )
             return
         self._send_json(HTTPStatus.OK, res_video, extra_secrets=[req_key] if req_key else None)
 
@@ -3440,9 +4674,9 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"未知接口：{path}"})
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-        except Exception as exc:
+        except Exception:
             _log.exception("Unhandled POST error on %s", path)
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": _friendly_server_error("提交操作")})
 
     def do_PUT(self) -> None:  # noqa: N802
         if not self._verify_local_origin():
@@ -3458,23 +4692,58 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "未知接口"})
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-        except Exception as exc:
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+        except Exception:
+            _log.exception("Unhandled PUT error on %s", parsed.path)
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": _friendly_server_error("保存设置")})
 
     def do_DELETE(self) -> None:  # noqa: N802
         if not self._verify_local_origin():
             return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
+        is_hard = _parse_hard_delete_flag(parsed.query)
         try:
+            if path.startswith("/api/video/recovery-jobs/"):
+                job_id = self._decode_segment(path[len("/api/video/recovery-jobs/"):])
+                if not job_id:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的恢复任务编号"})
+                    return
+                ok = self.server.video_jobs.discard_recovery_job(job_id)
+                if not ok:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到该待恢复视频任务"})
+                    return
+                self._send_json(HTTPStatus.OK, {"deleted": True, "jobId": job_id})
+                return
+
+            if path.startswith("/api/trash/"):
+                item_id = self._decode_segment(path[len("/api/trash/"):])
+                if not item_id:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的回收站条目编号"})
+                    return
+                purge_fn = getattr(self.server.storage, "purge_trash_item", None)
+                if not callable(purge_fn):
+                    self._send_json(HTTPStatus.NOT_IMPLEMENTED, {"error": "当前版本暂未启用回收站永久删除功能"})
+                    return
+                res = purge_fn(item_id)
+                if res is None or res is False or (isinstance(res, dict) and res.get("deleted") is False):
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到该回收站条目"})
+                    return
+                self._send_json(HTTPStatus.OK, {"deleted": True, "itemId": item_id})
+                return
+
             if path.startswith("/api/works/"):
                 work_id = self._decode_segment(path[len("/api/works/"):])
                 if not work_id:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的作品编号"})
                     return
+                self.server.cancel_media_ops_for_works([work_id])
                 self.server.jobs.cancel_jobs_for_works([work_id])
                 self.server.video_jobs.cancel_jobs_for_works([work_id])
-                count, removed_runs = self.server.storage.delete_works([work_id])
+                del_fn = self.server.storage.delete_works
+                if _callable_accepts_kwarg(del_fn, "hard"):
+                    count, removed_runs = del_fn([work_id], hard=is_hard)
+                else:
+                    count, removed_runs = del_fn([work_id])
                 for rid in removed_runs:
                     self.server.jobs.cancel_jobs_for_run(rid)
                     self.server.video_jobs.cancel_jobs_for_run(rid)
@@ -3491,7 +4760,11 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                     return
                 self.server.jobs.cancel_jobs_for_run(rid)
                 self.server.video_jobs.cancel_jobs_for_run(rid)
-                outcome = self.server.storage.delete_run(sid, rid)
+                del_run_fn = self.server.storage.delete_run
+                if _callable_accepts_kwarg(del_run_fn, "hard"):
+                    outcome = del_run_fn(sid, rid, hard=is_hard)
+                else:
+                    outcome = del_run_fn(sid, rid)
                 if outcome == "not_found":
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到对应的会话或版本"})
                     return
@@ -3506,7 +4779,12 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 if not cid:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的角色编号"})
                     return
-                with self.server.jobs._submit_lock, self.server.video_jobs._submit_lock:
+                # Keep refcounted _deleting_chars guard while draining via wait_for_jobs_for_char (lock-free, preserves patch contract)
+                with self.server.jobs._lock:
+                    self.server.jobs._deleting_chars[cid] = self.server.jobs._deleting_chars.get(cid, 0) + 1
+                with self.server.video_jobs._lock:
+                    self.server.video_jobs._deleting_chars[cid] = self.server.video_jobs._deleting_chars.get(cid, 0) + 1
+                try:
                     drained_img = self.server.jobs.wait_for_jobs_for_char(cid, timeout=3.0)
                     drained_vid = self.server.video_jobs.wait_for_jobs_for_char(cid, timeout=3.0)
                     if not (drained_img and drained_vid):
@@ -3515,7 +4793,11 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                             {"error": "该角色仍有生图或视频任务正在收尾退出，请稍后再试删除"},
                         )
                         return
-                    ok = self.server.storage.delete_custom_character(cid)
+                    with self.server.jobs._submit_lock, self.server.video_jobs._submit_lock:
+                        ok = self.server.storage.delete_custom_character(cid)
+                finally:
+                    self.server.jobs.end_delete_char(cid)
+                    self.server.video_jobs.end_delete_char(cid)
                 if not ok:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到该自创角色"})
                     return
@@ -3525,8 +4807,9 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "未知接口"})
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
-        except Exception as exc:
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": str(exc)})
+        except Exception:
+            _log.exception("Unhandled DELETE error on %s", path)
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": _friendly_server_error("删除操作")})
 
 
 def create_server(

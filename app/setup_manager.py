@@ -17,14 +17,17 @@ import subprocess
 import tempfile
 import threading
 import time
+import unicodedata
 import urllib.parse
 import urllib.request
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 import requests
 
+from app.process_registry import get_global_process_registry, terminate_process_tree
 from app.runtime_paths import get_app_dir, get_default_data_dir
 
 _log = logging.getLogger("naiwa.setup")
@@ -938,149 +941,437 @@ def _probe_comfyui(endpoint: str) -> bool:
         return False
     url = endpoint.rstrip("/") + "/system_stats"
     try:
+        from app import cloud_http
+
         opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirectHandler())
         req = urllib.request.Request(url, method="GET")
         with opener.open(req, timeout=0.35) as resp:
             if resp.status != 200:
                 return False
-            data = json.loads(resp.read(32768).decode("utf-8", errors="replace"))
+            ct = resp.headers.get("Content-Type", "") if getattr(resp, "headers", None) else ""
+            raw = resp.read(32768)
+            data = json.loads(cloud_http.decode_bytes_with_charset(raw, ct))
             return isinstance(data, dict) and "system" in data
     except Exception:
         return False
 
 
+_PROTOCOL_LABELS_ZH: dict[str, str] = {
+    "openai_edits": "OpenAI 图片编辑接口",
+    "openai_generations": "OpenAI 图片生成接口",
+    "openai_chat": "OpenAI 对话出图接口",
+    "gemini_native": "Gemini 原生接口",
+    "dashscope_image": "阿里云百炼生图接口",
+    "bfl_flux": "BFL Flux 接口",
+    "fal_queue": "Fal 队列接口",
+    "comfyui": "本地 ComfyUI 接口",
+    "pollinations": "Pollinations 接口",
+}
+_URL_SECRET_QUERY_KEYS = frozenset({"key", "api_key", "apikey", "token", "access_token", "sig", "signature"})
+_QUERY_CREDENTIAL_KEYS = frozenset({"key", "api_key", "apikey"})
+_ALLOWED_LICENSE_NAMES = frozenset({
+    "license",
+    "license.txt",
+    "license.md",
+    "license.rst",
+    "copying",
+    "copying.txt",
+    "notice",
+    "notice.txt",
+})
 _IMG_MODEL_RE = re.compile(
-    r"(image|flux|sdxl|sd3|dall-e|qwen-image|kolors|ideogram|recraft|imagen|seedream|jimeng|cogview|midjourney|\bmj\b|playground|hidream)",
+    r"(wanx|-image\b|\bimage-|_image\b|\bi2i\b|\bt2i\b|imageedit|text-to-image|nano-banana|"
+    r"gpt-image|dall-e|qwen-image|qwen-mt-image|z-image|kolors|ideogram|recraft|imagen|"
+    r"seedream|jimeng|cogview|\bflux\b|sdxl|sd3|midjourney|\bmj\b|playground|hidream|image)",
     re.IGNORECASE,
 )
 _VID_MODEL_RE = re.compile(
-    r"(video|sora|veo|kling|\bwan\b|wan\d|hailuo|minimax-h3|seedance|luma|runway|vidu|pixverse|pika|hunyuan-video|cogvideo)",
+    r"(video|\bsora\b|\bveo\b|\bkling\b|\bwan\b|\bwan\d|hailuo|minimax-h3|seedance|"
+    r"\bluma\b|runway|\bvidu\b|pixverse|\bpika\b|hunyuan-video|cogvideo|\bi2v\b|\bt2v\b|\br2v\b|\bs2v\b)",
     re.IGNORECASE,
 )
 _DASHSCOPE_IMG_PROBE_OK = frozenset(
     {"tasknotfound", "invalidtaskid", "invalidparameter.taskid", "resourcenotfound", "invalidparameter"}
 )
+_HTML_SNIPPET_RE = re.compile(r"<!doctype|<html\b|<head\b|<body\b|<script\b|<style\b", re.IGNORECASE)
+_PROBE_AUTH_ERR_TOKENS = (
+    "invalid api key",
+    "invalid_api_key",
+    "invalid key",
+    "invalid token",
+    "unauthorized",
+    "forbidden",
+    "authentication",
+    "not authenticated",
+    "permission denied",
+    "access denied",
+    "arrearage",
+    "insufficient",
+    "missing api key",
+    "api key required",
+)
+_MAX_MODEL_LIST_BYTES = 8 * 1024 * 1024
+_MAX_PROBE_BYTES = 2 * 1024 * 1024
 
 
 def _classify_model_buckets(model_ids: list[str]) -> dict[str, list[str]]:
     buckets: dict[str, list[str]] = {"image": [], "video": [], "chat": []}
+    seen: set[str] = set()
     for mid in model_ids:
-        clean = str(mid or "").strip()
-        if not clean:
+        if not isinstance(mid, str):
             continue
-        if _VID_MODEL_RE.search(clean):
-            buckets["video"].append(clean)
-        elif _IMG_MODEL_RE.search(clean):
+        clean = mid.strip()
+        if not clean or clean in seen:
+            continue
+        seen.add(clean)
+        # Check explicit image keywords BEFORE video regex so e.g. wan2.6-image/wanx2.1-t2i classify as image (CS-PROV-07)
+        if _IMG_MODEL_RE.search(clean):
             buckets["image"].append(clean)
+        elif _VID_MODEL_RE.search(clean):
+            buckets["video"].append(clean)
         else:
             buckets["chat"].append(clean)
     return buckets
 
 
-def test_cloud_connection(
-    api_base: str,
-    api_key: str,
-    model: str = "gpt-image-1",
-    *,
-    protocol: str = "auto",
-    auth_mode: str = "auto",
-    key_pool_mode: str = "client_rotate",
-    exact_url: bool = False,
-    allow_private_lan: bool = False,
-) -> dict[str, Any]:
-    """Perform a zero-charge, zero-false-positive, SSRF-safe connectivity & auth check."""
+def _extract_model_ids_strict(parsed_body: Any) -> tuple[list[str], int]:
+    """Extract deduplicated non-empty string model IDs without coercing malformed entries."""
+    raw_items: list[Any] | None = None
+    if isinstance(parsed_body, dict):
+        if isinstance(parsed_body.get("data"), list):
+            raw_items = parsed_body["data"]
+        elif isinstance(parsed_body.get("models"), list):
+            raw_items = parsed_body["models"]
+    elif isinstance(parsed_body, list):
+        raw_items = parsed_body
+
+    if raw_items is None:
+        return [], 0
+
+    out: list[str] = []
+    seen: set[str] = set()
+    skipped = 0
+    for entry in raw_items:
+        raw_id: Any = None
+        if isinstance(entry, str):
+            raw_id = entry
+        elif isinstance(entry, dict):
+            if "id" in entry and entry.get("id") is not None:
+                raw_id = entry.get("id")
+            elif "name" in entry and entry.get("name") is not None:
+                raw_id = entry.get("name")
+        if not isinstance(raw_id, str):
+            skipped += 1
+            continue
+        clean = raw_id.strip().removeprefix("models/").strip()
+        if not clean:
+            skipped += 1
+            continue
+        if clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out, skipped
+
+
+def _extract_url_query_secrets(*urls: str) -> tuple[list[str], bool]:
+    """Return `(secret_values, has_credential_query_key)` across given URLs."""
+    secrets: list[str] = []
+    has_cred_key = False
+    for raw_u in urls:
+        clean = (raw_u or "").strip()
+        if not clean or "?" not in clean:
+            continue
+        try:
+            parts = urllib.parse.urlsplit(clean)
+            for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=False):
+                kl = k.lower()
+                if kl in _URL_SECRET_QUERY_KEYS and v:
+                    if v != "***" and not v.startswith("****"):
+                        secrets.append(v)
+                    if kl in _QUERY_CREDENTIAL_KEYS:
+                        has_cred_key = True
+        except ValueError:
+            continue
+    return list(dict.fromkeys(secrets)), has_cred_key
+
+
+def _extract_nested_msg_from_json(parsed: Any) -> str:
+    if isinstance(parsed, dict):
+        for k in ("error", "detail", "message", "msg"):
+            val = parsed.get(k)
+            if isinstance(val, str) and val.strip():
+                return val.strip()
+            if isinstance(val, dict):
+                sub = _extract_nested_msg_from_json(val)
+                if sub:
+                    return sub
+    return ""
+
+
+def _clean_upstream_snippet(raw_text: str, *, max_len: int = 120) -> str:
+    text = (raw_text or "").strip()
+    if not text:
+        return "上游未返回详细说明"
+    if _HTML_SNIPPET_RE.search(text):
+        return "上游返回了网页错误页面，请检查接口地址是否正确"
+    try:
+        parsed = json.loads(text)
+    except ValueError:
+        parsed = None
+    if parsed is not None:
+        nested = _extract_nested_msg_from_json(parsed)
+        if nested:
+            text = nested
+    collapsed = re.sub(r"\s+", " ", text).strip()
+    if _HTML_SNIPPET_RE.search(collapsed):
+        return "上游返回了网页错误页面，请检查接口地址是否正确"
+    return collapsed[:max_len]
+
+
+def _evaluate_bfl_fal_probe_response(eff_proto: str, code: int, parsed_body: dict[str, Any]) -> tuple[bool, str, str]:
+    """Return `(ok, error_category, message_zh)` eliminating false positives on generic 400/404/422 JSON."""
+    label_zh = _PROTOCOL_LABELS_ZH.get(eff_proto, "云端接口")
+    parts: list[str] = []
+    for k in ("detail", "error", "message", "msg", "status", "code", "type"):
+        v = parsed_body.get(k)
+        if isinstance(v, str) and v.strip():
+            parts.append(v.strip())
+        elif isinstance(v, dict):
+            sub = _extract_nested_msg_from_json(v)
+            if sub:
+                parts.append(sub)
+    combined = " ".join(parts).lower()
+
+    if any(tok in combined for tok in _PROBE_AUTH_ERR_TOKENS):
+        return False, "auth", f"服务器可连通，但密钥无效或权限不足（HTTP {code}），请核对密钥"
+
+    if eff_proto == "bfl_flux":
+        if code == 404:
+            if any(ph in combined for ph in ("task not found", "request not found", "result not found", "job not found", "id not found")):
+                return True, "", f"{label_zh} 连通成功，密钥鉴权已通过。"
+            return False, "payload", f"{label_zh} 地址返回 404（未找到任务查询接口），请检查 Base URL 是否正确"
+        if code in (400, 422):
+            if any(ph in combined for ph in ("task", "uuid", "invalid id", "request id", "get_result", "id")):
+                if "not found" not in combined and "route" not in combined:
+                    return True, "", f"{label_zh} 连通成功，密钥鉴权已通过。"
+            return False, "payload", f"{label_zh} 返回异常参数错误（HTTP {code}），请确认接口地址是否指向官方兼容端点"
+    else:  # fal_queue
+        if code == 404:
+            if ("request" in combined and "not found" in combined) or ("queue" in combined and "not found" in combined):
+                return True, "", f"{label_zh} 连通成功，密钥鉴权已通过。"
+            return False, "payload", f"{label_zh} 地址返回 404（未找到队列接口），请检查 Base URL 与模型路径是否正确"
+        if code in (400, 422):
+            if any(ph in combined for ph in ("request_id", "request id", "invalid request", "uuid", "status")):
+                if "not found" not in combined and "route" not in combined:
+                    return True, "", f"{label_zh} 连通成功，密钥鉴权已通过。"
+            return False, "payload", f"{label_zh} 返回异常参数错误（HTTP {code}），请确认接口地址是否指向官方兼容端点"
+
+    return False, "payload", f"{label_zh} 返回未识别的响应（HTTP {code}），无法确认地址与密钥是否有效"
+
+
+def _decode_probe_response_text(resp: Any, *, max_bytes: int) -> tuple[str | None, str | None]:
+    """Decode compressed response with charset detection; returns `(text, limit_error_zh)`."""
     from app import cloud_http
-    from app.backends import _safe_http_request
-    from app.logging_setup import redact_text
-    from app.storage import _validate_cloud_base_url
 
-    raw_proto = (protocol or "auto").strip().lower()
-    raw_auth = (auth_mode or "auto").strip().lower()
-    raw_base = (api_base or "").strip()
-    is_exact = bool(exact_url) or raw_base.endswith("#")
-    clean_base = _validate_cloud_base_url(
-        raw_base,
-        allow_private_lan=allow_private_lan,
-        allow_query=True,
-    )
-    clean_key = (api_key or "").strip()
-    clean_model = (model or "gpt-image-1").strip()
-    if not clean_base:
-        raise ValueError("请先填写云端接口地址（例如 https://api.openai.com/v1）")
-    eff_proto = cloud_http.resolve_cloud_image_protocol(clean_base, clean_model, raw_proto)
-    key_optional = cloud_http.is_cloud_key_optional(clean_base, clean_model, eff_proto, raw_auth)
-    if not clean_key and not key_optional:
-        raise ValueError("请先填写云端 API Key（或先保存过密钥后再测试）")
-    if any(ch in clean_key for ch in ("\r", "\n", "\x00")):
-        raise ValueError("云端 API Key 包含非法控制字符")
+    try:
+        decoded_bytes = cloud_http.decode_response_content(resp, max_decompressed_bytes=max_bytes)
+    except RuntimeError as exc:
+        msg_low = str(exc).lower()
+        if any(tok in msg_low for tok in ("上限", "过大", "炸弹", "limit", "exceed", "max", "decompressed", "size")):
+            return None, f"模型列表响应体积过大（解压后超过 {max_bytes // (1024 * 1024)} MB 上限），已安全中止解析；可直接手填模型名使用。"
+        return None, f"模型列表响应解压失败：{str(exc)[:120]}"
+    except Exception:
+        return None, "模型列表响应读取失败，请检查网络连接或代理设置。"
+    ct = ""
+    hdrs = getattr(resp, "headers", None)
+    if isinstance(hdrs, dict) or hasattr(hdrs, "get"):
+        ct = str(hdrs.get("Content-Type") or hdrs.get("content-type") or "")
+    if not decoded_bytes:
+        return "", None
+    return cloud_http.decode_bytes_with_charset(decoded_bytes[:max_bytes], ct), None
 
-    key_pool = cloud_http.split_key_pool(clean_key, key_pool_mode)
-    probe_key = key_pool[0] if key_pool else clean_key
+
+def _build_cloud_probe_url(clean_base: str, clean_model: str, eff_proto: str, is_exact: bool) -> str:
+    from app import cloud_http
 
     parsed = urllib.parse.urlsplit(clean_base)
-    allow_loopback = parsed.hostname in ("127.0.0.1", "localhost", "::1")
-
     if eff_proto == "comfyui":
         base_no_prompt = re.sub(r"/prompt/?$", "", clean_base, flags=re.IGNORECASE)
-        probe_url = cloud_http.build_endpoint_url(base_no_prompt, "/system_stats", exact_url=is_exact)
-    elif eff_proto == "gemini_native":
-        probe_url = cloud_http.build_endpoint_url(clean_base, "/v1beta/models", exact_url=is_exact)
-    elif eff_proto == "dashscope_image":
-        probe_url = cloud_http.build_endpoint_url(
+        return cloud_http.build_endpoint_url(base_no_prompt, "/system_stats", exact_url=is_exact)
+    if eff_proto == "gemini_native":
+        return cloud_http.build_endpoint_url(clean_base, "/v1beta/models", exact_url=is_exact)
+    if eff_proto == "dashscope_image":
+        return cloud_http.build_endpoint_url(
             clean_base,
             "/api/v1/tasks/00000000-0000-0000-0000-000000000000",
             exact_url=is_exact,
         )
-    elif eff_proto == "bfl_flux":
-        probe_url = cloud_http.build_endpoint_url(clean_base, "/v1/get_result", exact_url=is_exact)
-    elif eff_proto == "fal_queue":
+    if eff_proto == "bfl_flux":
+        return cloud_http.build_endpoint_url(clean_base, "/v1/get_result", exact_url=is_exact)
+    if eff_proto == "fal_queue":
         fal_model_path = clean_model.strip("/") if "/" in clean_model else "fal-ai/flux/dev"
-        probe_url = cloud_http.build_endpoint_url(
+        return cloud_http.build_endpoint_url(
             clean_base,
             f"/{fal_model_path}/requests/00000000-0000-0000-0000-000000000000/status",
             exact_url=is_exact,
         )
-    elif eff_proto == "pollinations":
-        probe_url = cloud_http.build_endpoint_url(clean_base, "/models", exact_url=is_exact)
-    else:
-        path = parsed.path.rstrip("/")
-        for trim_suf in ("/images/edits", "/images/generations", "/chat/completions"):
-            if path.lower().endswith(trim_suf):
-                path = path[: -len(trim_suf)]
-                break
-        if path.lower().endswith("/models") or is_exact:
-            base_for_models = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
-            probe_url = base_for_models
-        else:
-            base_for_models = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
-            probe_url = cloud_http.build_endpoint_url(base_for_models, "/v1/models", exact_url=False)
+    if eff_proto == "pollinations":
+        return cloud_http.build_endpoint_url(clean_base, "/models", exact_url=is_exact)
+    path = parsed.path.rstrip("/")
+    for trim_suf in ("/images/edits", "/images/generations", "/chat/completions"):
+        if path.lower().endswith(trim_suf):
+            path = path[: -len(trim_suf)]
+            break
+    if path.lower().endswith("/models") or is_exact:
+        return urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
+    base_for_models = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, path, parsed.query, ""))
+    return cloud_http.build_endpoint_url(base_for_models, "/v1/models", exact_url=False)
 
-    # Unified pre-proxy SSRF validation & Fake-IP / DNS classification
-    _use_proxy, safe_ips, block_reason = cloud_http.resolve_request_targets(
-        probe_url,
-        allow_loopback=allow_loopback,
-        allow_private_lan=allow_private_lan,
-    )
-    if not safe_ips:
-        raise ValueError(block_reason or "云端接口地址解析到受保护的内网或非法地址，已出于安全原因拦截")
+
+def _merge_sanitized_custom_headers(base_headers: dict[str, str], custom_headers: dict[str, str] | None) -> dict[str, str]:
+    if not custom_headers or not isinstance(custom_headers, dict):
+        return base_headers
+    try:
+        from app import cloud_image_profiles
+
+        cleaned, _ = cloud_image_profiles.sanitize_custom_headers(custom_headers)
+    except Exception:
+        cleaned = {}
+    out = dict(base_headers)
+    existing_lower = {k.lower() for k in out}
+    for k, v in cleaned.items():
+        if k.lower() not in existing_lower:
+            out[k] = v
+            existing_lower.add(k.lower())
+    return out
+
+
+def _paginate_gemini_models(
+    probe_url: str,
+    first_body: dict[str, Any],
+    *,
+    req_kwargs: dict[str, Any],
+    allow_loopback: bool,
+    allow_private_lan: bool,
+    max_pages: int,
+    max_bytes: int,
+    safe_http_fn: Any,
+) -> tuple[list[str], int, bool]:
+    """Follow Gemini `nextPageToken` pages safely with token-cycle and page-cap guards."""
+    from app import cloud_http
+
+    all_ids, skipped_total = _extract_model_ids_strict(first_body)
+    seen_ids = set(all_ids)
+    next_tok_raw = first_body.get("nextPageToken")
+    next_tok = next_tok_raw.strip() if isinstance(next_tok_raw, str) else ""
+    seen_tokens: set[str] = set()
+    truncated = False
+    page_num = 1
+
+    while next_tok:
+        if page_num >= max(1, int(max_pages)) or next_tok in seen_tokens:
+            truncated = True
+            break
+        seen_tokens.add(next_tok)
+        page_num += 1
+        _up, ips, _br = cloud_http.resolve_request_targets(
+            probe_url,
+            allow_loopback=allow_loopback,
+            allow_private_lan=allow_private_lan,
+        )
+        if not ips:
+            truncated = True
+            break
+        page_kwargs = dict(req_kwargs)
+        page_params = dict(page_kwargs.get("params") or {})
+        page_params["pageToken"] = next_tok
+        page_kwargs["params"] = page_params
+        try:
+            resp_p = safe_http_fn("GET", probe_url, pinned_ip=ips[0], **page_kwargs)
+        except Exception:
+            truncated = True
+            break
+        if resp_p.status_code != 200:
+            truncated = True
+            break
+        txt_p, lim_err = _decode_probe_response_text(resp_p, max_bytes=max_bytes)
+        if lim_err or txt_p is None:
+            truncated = True
+            break
+        try:
+            body_p = json.loads(txt_p) if txt_p else None
+        except ValueError:
+            truncated = True
+            break
+        if not isinstance(body_p, dict):
+            truncated = True
+            break
+        page_ids, page_skipped = _extract_model_ids_strict(body_p)
+        skipped_total += page_skipped
+        for mid in page_ids:
+            if mid not in seen_ids:
+                seen_ids.add(mid)
+                all_ids.append(mid)
+        raw_next = body_p.get("nextPageToken")
+        next_tok = raw_next.strip() if isinstance(raw_next, str) else ""
+
+    return all_ids, skipped_total, truncated
+
+
+def _single_key_cloud_probe(
+    *,
+    clean_base: str,
+    probe_url: str,
+    clean_model: str,
+    eff_proto: str,
+    raw_auth: str,
+    key_optional: bool,
+    has_query_key: bool,
+    probe_key: str,
+    all_secrets: tuple[str, ...],
+    safe_ips: list[str],
+    allow_loopback: bool,
+    allow_private_lan: bool,
+    is_exact: bool,
+    custom_headers: dict[str, str] | None,
+    max_bytes: int,
+    max_pages: int,
+    no_store: bool = False,
+) -> dict[str, Any]:
+    from app import cloud_http
+    from app.backends import _safe_http_request
+    from app.logging_setup import redact_text
 
     def _scrub(text: str) -> str:
-        secrets_tuple = tuple(dict.fromkeys([clean_key, probe_key, *key_pool]))
+        secrets_tuple = tuple(dict.fromkeys([*all_secrets, probe_key]))
         out = redact_text(str(text or ""), extra_secrets=secrets_tuple)
         for sec in secrets_tuple:
-            if sec and len(sec) >= 4 and sec in out:
-                out = out.replace(sec, "***")
+            if sec and len(sec) >= 4:
+                if sec in out:
+                    out = out.replace(sec, "***")
+                enc_sec = urllib.parse.quote(sec, safe="")
+                if enc_sec != sec and enc_sec in out:
+                    out = out.replace(enc_sec, "***")
         return out
 
+    label_zh = _PROTOCOL_LABELS_ZH.get(eff_proto, "云端接口")
     req_auth_mode = cloud_http.resolve_default_auth_mode(eff_proto, clean_base, raw_auth)
-    if key_optional and not probe_key and raw_auth in ("", "auto"):
+    if (key_optional or has_query_key) and not probe_key and raw_auth in ("", "auto"):
         req_auth_mode = "none"
+    # Never duplicate ?key= when clean_base already carries a query key
+    if has_query_key and req_auth_mode == "query_key" and not probe_key:
+        req_auth_mode = "none"
+
+    base_extra: dict[str, str] = {"Accept": "application/json"}
+    if no_store:
+        base_extra["Cache-Control"] = "no-store"
     hdrs, qparams = cloud_http.build_auth_headers_and_params(
         probe_key,
         auth_mode=req_auth_mode,
         model=clean_model,
-        extra_headers={"Accept": "application/json"},
+        extra_headers=base_extra,
     )
+    hdrs = _merge_sanitized_custom_headers(hdrs, custom_headers)
     if eff_proto == "bfl_flux":
         qparams = dict(qparams or {})
         qparams["id"] = "00000000-0000-0000-0000-000000000000"
@@ -1098,9 +1389,15 @@ def test_cloud_connection(
             "status_code": 0,
             "latency_ms": int((time.time() - t0) * 1000),
             "model_found": False,
+            "models": [],
+            "model_count": 0,
+            "model_buckets": {"image": [], "video": [], "chat": []},
+            "skipped_count": 0,
+            "truncated": False,
             "error_category": "network",
             "protocol": eff_proto,
-            "message": _scrub(f"安全证书校验失败（SSL 错误），请检查接口域名或本机网络代理：{exc}")[:220],
+            "protocol_label": label_zh,
+            "message": _scrub(cloud_http._translate_request_exception(exc, probe_url))[:220],
         }
     except requests.exceptions.Timeout:
         return {
@@ -1108,19 +1405,15 @@ def test_cloud_connection(
             "status_code": 0,
             "latency_ms": int((time.time() - t0) * 1000),
             "model_found": False,
+            "models": [],
+            "model_count": 0,
+            "model_buckets": {"image": [], "video": [], "chat": []},
+            "skipped_count": 0,
+            "truncated": False,
             "error_category": "timeout",
             "protocol": eff_proto,
+            "protocol_label": label_zh,
             "message": "连接超时（12 秒未响应），请检查接口地址是否可访问或网络代理是否开启",
-        }
-    except requests.exceptions.InvalidSchema as exc:
-        return {
-            "ok": False,
-            "status_code": 0,
-            "latency_ms": int((time.time() - t0) * 1000),
-            "model_found": False,
-            "error_category": "network",
-            "protocol": eff_proto,
-            "message": _scrub(cloud_http._translate_request_exception(exc, probe_url))[:220],
         }
     except requests.exceptions.RequestException as exc:
         return {
@@ -1128,20 +1421,38 @@ def test_cloud_connection(
             "status_code": 0,
             "latency_ms": int((time.time() - t0) * 1000),
             "model_found": False,
+            "models": [],
+            "model_count": 0,
+            "model_buckets": {"image": [], "video": [], "chat": []},
+            "skipped_count": 0,
+            "truncated": False,
             "error_category": "network",
             "protocol": eff_proto,
-            "message": _scrub(f"无法连接到云端接口：{exc}")[:220],
+            "protocol_label": label_zh,
+            "message": _scrub(cloud_http._translate_request_exception(exc, probe_url))[:220],
         }
 
     latency_ms = int((time.time() - t0) * 1000)
     code = resp.status_code
     raw_headers = dict(resp.headers) if getattr(resp, "headers", None) else {}
-    # Decode gzip/br/zstd safely (capped at 2 MB for probe responses) before parsing JSON/text
-    try:
-        decoded_bytes = cloud_http.decode_response_content(resp, max_decompressed_bytes=2 * 1024 * 1024)
-        raw_text = decoded_bytes[: 2 * 1024 * 1024].decode("utf-8", errors="replace") if decoded_bytes else ""
-    except Exception:
-        raw_text = (resp.text if isinstance(getattr(resp, "text", None), str) else "")[: 2 * 1024 * 1024]
+    raw_text, limit_err = _decode_probe_response_text(resp, max_bytes=max_bytes)
+    if limit_err:
+        return {
+            "ok": False,
+            "status_code": code,
+            "latency_ms": latency_ms,
+            "model_found": False,
+            "models": [],
+            "model_count": 0,
+            "model_buckets": {"image": [], "video": [], "chat": []},
+            "skipped_count": 0,
+            "truncated": True,
+            "error_category": "payload",
+            "protocol": eff_proto,
+            "protocol_label": label_zh,
+            "message": _scrub(limit_err),
+        }
+    assert raw_text is not None
 
     if 300 <= code < 400:
         return {
@@ -1149,8 +1460,14 @@ def test_cloud_connection(
             "status_code": code,
             "latency_ms": latency_ms,
             "model_found": False,
+            "models": [],
+            "model_count": 0,
+            "model_buckets": {"image": [], "video": [], "chat": []},
+            "skipped_count": 0,
+            "truncated": False,
             "error_category": "network",
             "protocol": eff_proto,
+            "protocol_label": label_zh,
             "message": f"接口返回重定向（HTTP {code}），出于安全考虑已拦截，请填写最终直连地址",
         }
     if code in (401, 403):
@@ -1159,8 +1476,14 @@ def test_cloud_connection(
             "status_code": code,
             "latency_ms": latency_ms,
             "model_found": False,
+            "models": [],
+            "model_count": 0,
+            "model_buckets": {"image": [], "video": [], "chat": []},
+            "skipped_count": 0,
+            "truncated": False,
             "error_category": "auth",
             "protocol": eff_proto,
+            "protocol_label": label_zh,
             "message": _scrub(f"服务器可连通，但 API Key 无效或权限不足（HTTP {code}），请核对密钥"),
         }
 
@@ -1178,22 +1501,35 @@ def test_cloud_connection(
                 "status_code": 200,
                 "latency_ms": latency_ms,
                 "model_found": False,
+                "models": [],
+                "model_count": 0,
+                "model_buckets": {"image": [], "video": [], "chat": []},
+                "skipped_count": 0,
+                "truncated": False,
                 "error_category": "network",
                 "protocol": eff_proto,
+                "protocol_label": label_zh,
                 "trace_ids": trace_ids,
-                "message": "目标地址返回了 HTTP 200，但不包含 ComfyUI system_stats JSON 结构，请确认端口和地址是否正确。",
+                "message": "目标地址返回了 HTTP 200，但不包含 ComfyUI system_stats 结构，请确认端口和地址是否正确。",
             }
 
     if eff_proto in ("bfl_flux", "fal_queue") and code in (400, 404, 422) and isinstance(parsed_body, dict):
+        ok_bf, cat_bf, msg_bf = _evaluate_bfl_fal_probe_response(eff_proto, code, parsed_body)
         return {
-            "ok": True,
+            "ok": ok_bf,
             "status_code": code,
             "latency_ms": latency_ms,
             "model_found": False,
+            "models": [],
+            "model_count": 0,
             "model_buckets": {"image": [], "video": [], "chat": []},
+            "skipped_count": 0,
+            "truncated": False,
+            "error_category": cat_bf,
             "protocol": eff_proto,
+            "protocol_label": label_zh,
             "trace_ids": trace_ids,
-            "message": f"{eff_proto} 接口连通成功（{latency_ms} ms），密钥鉴权已通过。",
+            "message": _scrub(msg_bf.replace("连通成功", f"连通成功（{latency_ms} ms）") if ok_bf else msg_bf),
         }
 
     if eff_proto == "dashscope_image" and code in (400, 404) and isinstance(parsed_body, dict):
@@ -1205,8 +1541,13 @@ def test_cloud_connection(
                 "status_code": code,
                 "latency_ms": latency_ms,
                 "model_found": False,
+                "models": [],
+                "model_count": 0,
                 "model_buckets": {"image": [], "video": [], "chat": []},
+                "skipped_count": 0,
+                "truncated": False,
                 "protocol": eff_proto,
+                "protocol_label": label_zh,
                 "trace_ids": trace_ids,
                 "message": f"百炼生图接口连通成功（{latency_ms} ms），密钥有效。",
             }
@@ -1219,8 +1560,14 @@ def test_cloud_connection(
                 "status_code": 200,
                 "latency_ms": latency_ms,
                 "model_found": False,
+                "models": [],
+                "model_count": 0,
+                "model_buckets": {"image": [], "video": [], "chat": []},
+                "skipped_count": 0,
+                "truncated": False,
                 "error_category": str(embedded.get("category") or "relay"),
                 "protocol": eff_proto,
+                "protocol_label": label_zh,
                 "trace_ids": trace_ids,
                 "message": _scrub(embedded.get("message") or "接口返回了网页或隐藏错误内容，未通过连通检查"),
             }
@@ -1230,32 +1577,31 @@ def test_cloud_connection(
                 "status_code": 200,
                 "latency_ms": latency_ms,
                 "model_found": False,
+                "models": [],
+                "model_count": 0,
+                "model_buckets": {"image": [], "video": [], "chat": []},
+                "skipped_count": 0,
+                "truncated": False,
                 "error_category": "network",
                 "protocol": eff_proto,
+                "protocol_label": label_zh,
                 "trace_ids": trace_ids,
                 "message": "接口返回了非 JSON 文本或网页内容（HTTP 200），请检查 Base URL 是否漏写 /v1 或填写了后台页面地址",
             }
-        model_ids: list[str] = []
-        if isinstance(parsed_body, dict):
-            data_list = parsed_body.get("data")
-            if isinstance(data_list, list):
-                model_ids = [
-                    str(m.get("id", "")).strip().removeprefix("models/")
-                    for m in data_list
-                    if isinstance(m, dict) and m.get("id")
-                ]
-            elif isinstance(parsed_body.get("models"), list):
-                model_ids = [
-                    str(m.get("name") or m.get("id") or "").strip().removeprefix("models/")
-                    for m in parsed_body["models"]
-                    if isinstance(m, dict) and (m.get("name") or m.get("id"))
-                ]
-        elif isinstance(parsed_body, list):
-            for m in parsed_body:
-                if isinstance(m, str) and m.strip():
-                    model_ids.append(m.strip().removeprefix("models/"))
-                elif isinstance(m, dict) and (m.get("name") or m.get("id")):
-                    model_ids.append(str(m.get("name") or m.get("id") or "").strip().removeprefix("models/"))
+        truncated = False
+        if eff_proto == "gemini_native" and isinstance(parsed_body, dict) and parsed_body.get("nextPageToken"):
+            model_ids, skipped_count, truncated = _paginate_gemini_models(
+                probe_url,
+                parsed_body,
+                req_kwargs=req_kwargs,
+                allow_loopback=allow_loopback,
+                allow_private_lan=allow_private_lan,
+                max_pages=max_pages,
+                max_bytes=max_bytes,
+                safe_http_fn=_safe_http_request,
+            )
+        else:
+            model_ids, skipped_count = _extract_model_ids_strict(parsed_body)
         model_count = len(model_ids)
         model_buckets = _classify_model_buckets(model_ids)
         norm_clean_model = clean_model.removeprefix("models/")
@@ -1276,12 +1622,17 @@ def test_cloud_connection(
             "status_code": code,
             "latency_ms": latency_ms,
             "model_found": model_found,
+            "models": model_ids,
             "model_count": model_count,
             "model_buckets": model_buckets,
+            "skipped_count": skipped_count,
+            "truncated": truncated,
             "protocol": eff_proto,
+            "protocol_label": label_zh,
             "trace_ids": trace_ids,
             "message": msg,
         }
+
     if code == 404:
         if not is_exact and eff_proto in ("openai_edits", "openai_generations", "openai_chat") and probe_url.rstrip("/").lower().endswith("/v1/models"):
             alt_url = probe_url[: -len("/v1/models")] + "/models"
@@ -1294,24 +1645,27 @@ def test_cloud_connection(
                 if ips2:
                     resp2 = _safe_http_request("GET", alt_url, pinned_ip=ips2[0], **req_kwargs)
                     if resp2.status_code == 200:
-                        dec2 = cloud_http.decode_response_content(resp2, max_decompressed_bytes=2 * 1024 * 1024)
-                        txt2 = dec2[: 2 * 1024 * 1024].decode("utf-8", errors="replace") if dec2 else ""
+                        txt2, lim_err2 = _decode_probe_response_text(resp2, max_bytes=max_bytes)
+                        if lim_err2:
+                            return {
+                                "ok": False,
+                                "status_code": 200,
+                                "latency_ms": int((time.time() - t0) * 1000),
+                                "model_found": False,
+                                "models": [],
+                                "model_count": 0,
+                                "model_buckets": {"image": [], "video": [], "chat": []},
+                                "skipped_count": 0,
+                                "truncated": True,
+                                "error_category": "payload",
+                                "protocol": eff_proto,
+                                "protocol_label": label_zh,
+                                "message": _scrub(lim_err2),
+                            }
                         body2 = json.loads(txt2) if txt2 else None
-                        emb2 = cloud_http.detect_embedded_error(200, dict(resp2.headers or {}), txt2, body2)
+                        emb2 = cloud_http.detect_embedded_error(200, dict(resp2.headers or {}), txt2 or "", body2)
                         if body2 is not None and not emb2:
-                            m_ids2: list[str] = []
-                            if isinstance(body2, dict) and isinstance(body2.get("data"), list):
-                                m_ids2 = [
-                                    str(m.get("id", "")).strip().removeprefix("models/")
-                                    for m in body2["data"]
-                                    if isinstance(m, dict) and m.get("id")
-                                ]
-                            elif isinstance(body2, list):
-                                m_ids2 = [
-                                    str(m.get("name") or m.get("id") or m).strip().removeprefix("models/")
-                                    for m in body2
-                                    if (isinstance(m, str) and m.strip()) or (isinstance(m, dict) and (m.get("name") or m.get("id")))
-                                ]
+                            m_ids2, sk2 = _extract_model_ids_strict(body2)
                             b2 = _classify_model_buckets(m_ids2)
                             norm_m = clean_model.removeprefix("models/")
                             mf2 = norm_m in m_ids2 or clean_model in m_ids2
@@ -1320,9 +1674,13 @@ def test_cloud_connection(
                                 "status_code": 200,
                                 "latency_ms": int((time.time() - t0) * 1000),
                                 "model_found": mf2,
+                                "models": m_ids2,
                                 "model_count": len(m_ids2),
                                 "model_buckets": b2,
+                                "skipped_count": sk2,
+                                "truncated": False,
                                 "protocol": eff_proto,
+                                "protocol_label": label_zh,
                                 "trace_ids": cloud_http.extract_trace_ids(dict(resp2.headers or {}), body2),
                                 "message": f"云端连通成功（{int((time.time() - t0) * 1000)} ms，经 /models 确认），密钥有效。",
                             }
@@ -1333,8 +1691,14 @@ def test_cloud_connection(
             "status_code": code,
             "latency_ms": latency_ms,
             "model_found": False,
+            "models": [],
+            "model_count": 0,
+            "model_buckets": {"image": [], "video": [], "chat": []},
+            "skipped_count": 0,
+            "truncated": False,
             "error_category": "payload",
             "protocol": eff_proto,
+            "protocol_label": label_zh,
             "trace_ids": trace_ids,
             "message": "服务器已连通，但 /models 地址返回 404（请检查 Base URL 是否漏写 /v1；若中转站仅开放生图接口，可直接点击生成验证）",
         }
@@ -1343,11 +1707,260 @@ def test_cloud_connection(
         "status_code": code,
         "latency_ms": latency_ms,
         "model_found": False,
+        "models": [],
+        "model_count": 0,
+        "model_buckets": {"image": [], "video": [], "chat": []},
+        "skipped_count": 0,
+        "truncated": False,
         "error_category": "relay",
         "protocol": eff_proto,
+        "protocol_label": label_zh,
         "trace_ids": trace_ids,
-        "message": _scrub(f"云端返回异常状态 HTTP {code}：{raw_text[:140]}"),
+        "message": _scrub(f"云端返回异常状态 HTTP {code}：{_clean_upstream_snippet(raw_text)}"),
     }
+
+
+def list_cloud_models(
+    api_base: str,
+    api_key: str,
+    *,
+    protocol: str = "auto",
+    auth_mode: str = "auto",
+    key_pool_mode: str = "client_rotate",
+    exact_url: bool = False,
+    allow_private_lan: bool = False,
+    custom_headers: dict[str, str] | None = None,
+    max_pages: int = 8,
+) -> dict[str, Any]:
+    """Read-only, zero-charge model catalog fetch with pagination, strict parsing & SSRF protection."""
+    from app import cloud_http
+    from app.logging_setup import register_secret
+    from app.storage import _validate_cloud_base_url
+
+    zero_charge_notice = "仅拉取只读模型清单或无副作用元信息，不会发起真实生图或生视频扣费请求。"
+    raw_proto = (protocol or "auto").strip().lower()
+    raw_auth = (auth_mode or "auto").strip().lower()
+    raw_base = (api_base or "").strip()
+    is_exact = bool(exact_url) or raw_base.endswith("#")
+    clean_base = _validate_cloud_base_url(raw_base, allow_private_lan=allow_private_lan, allow_query=True)
+    clean_key = (api_key or "").strip()
+    if not clean_base:
+        raise ValueError("请先填写云端接口地址（例如 https://api.openai.com/v1）")
+    if any(ch in clean_key for ch in ("\r", "\n", "\x00")):
+        raise ValueError("云端 API Key 包含非法控制字符")
+
+    query_secrets, has_query_key = _extract_url_query_secrets(raw_base, clean_base)
+    for qs in query_secrets:
+        register_secret(qs)
+
+    eff_proto = cloud_http.resolve_cloud_image_protocol(clean_base, "", raw_proto)
+    label_zh = _PROTOCOL_LABELS_ZH.get(eff_proto, "云端接口")
+    if eff_proto in ("dashscope_image", "bfl_flux", "fal_queue", "comfyui"):
+        return {
+            "ok": True,
+            "status_code": 0,
+            "latency_ms": 0,
+            "protocol": eff_proto,
+            "protocol_label": label_zh,
+            "supported": False,
+            "models": [],
+            "model_count": 0,
+            "model_buckets": {"image": [], "video": [], "chat": []},
+            "skipped_count": 0,
+            "truncated": False,
+            "error_category": "",
+            "trace_ids": {},
+            "message": f"{label_zh} 未提供免费的统一模型列表接口；为避免误扣费，请直接从下拉预设选择或手动填写模型名。",
+            "zero_charge_notice": zero_charge_notice,
+        }
+
+    key_optional = cloud_http.is_cloud_key_optional(clean_base, "", eff_proto, raw_auth)
+    if not clean_key and not key_optional and not has_query_key:
+        raise ValueError("请先填写云端 API Key（或先保存过密钥后再拉取模型列表）")
+
+    key_pool = cloud_http.split_key_pool(clean_key, key_pool_mode)
+    probe_key = key_pool[0] if key_pool else clean_key
+    probe_url = _build_cloud_probe_url(clean_base, "", eff_proto, is_exact)
+    parsed = urllib.parse.urlsplit(clean_base)
+    allow_loopback = parsed.hostname in ("127.0.0.1", "localhost", "::1")
+
+    _use_proxy, safe_ips, block_reason = cloud_http.resolve_request_targets(
+        probe_url,
+        allow_loopback=allow_loopback,
+        allow_private_lan=allow_private_lan,
+    )
+    if not safe_ips:
+        raise ValueError(block_reason or "云端接口地址解析到受保护的内网或非法地址，已出于安全原因拦截")
+
+    probe_secrets, _ = _extract_url_query_secrets(probe_url)
+    all_secrets = tuple(dict.fromkeys([clean_key, probe_key, *key_pool, *query_secrets, *probe_secrets]))
+    res = _single_key_cloud_probe(
+        clean_base=clean_base,
+        probe_url=probe_url,
+        clean_model="",
+        eff_proto=eff_proto,
+        raw_auth=raw_auth,
+        key_optional=key_optional,
+        has_query_key=has_query_key,
+        probe_key=probe_key,
+        all_secrets=all_secrets,
+        safe_ips=safe_ips,
+        allow_loopback=allow_loopback,
+        allow_private_lan=allow_private_lan,
+        is_exact=is_exact,
+        custom_headers=custom_headers,
+        max_bytes=_MAX_MODEL_LIST_BYTES,
+        max_pages=max_pages,
+        no_store=True,
+    )
+    return {
+        "ok": bool(res.get("ok")),
+        "status_code": int(res.get("status_code") or 0),
+        "latency_ms": int(res.get("latency_ms") or 0),
+        "protocol": eff_proto,
+        "protocol_label": label_zh,
+        "supported": True,
+        "models": list(res.get("models") or []),
+        "model_count": int(res.get("model_count") or 0),
+        "model_buckets": dict(res.get("model_buckets") or {"image": [], "video": [], "chat": []}),
+        "skipped_count": int(res.get("skipped_count") or 0),
+        "truncated": bool(res.get("truncated")),
+        "error_category": str(res.get("error_category") or ""),
+        "trace_ids": dict(res.get("trace_ids") or {}),
+        "message": str(res.get("message") or ""),
+        "zero_charge_notice": zero_charge_notice,
+    }
+
+
+def test_cloud_connection(
+    api_base: str,
+    api_key: str,
+    model: str = "gpt-image-1",
+    *,
+    protocol: str = "auto",
+    auth_mode: str = "auto",
+    key_pool_mode: str = "client_rotate",
+    exact_url: bool = False,
+    allow_private_lan: bool = False,
+    check_all_keys: bool = False,
+    custom_headers: dict[str, str] | None = None,
+) -> dict[str, Any]:
+    """Perform a zero-charge, zero-false-positive, SSRF-safe connectivity & auth check."""
+    from app import cloud_http
+    from app.logging_setup import register_secret
+    from app.storage import _validate_cloud_base_url, mask_secret
+
+    raw_proto = (protocol or "auto").strip().lower()
+    raw_auth = (auth_mode or "auto").strip().lower()
+    raw_base = (api_base or "").strip()
+    is_exact = bool(exact_url) or raw_base.endswith("#")
+    clean_base = _validate_cloud_base_url(
+        raw_base,
+        allow_private_lan=allow_private_lan,
+        allow_query=True,
+    )
+    clean_key = (api_key or "").strip()
+    clean_model = (model or "gpt-image-1").strip()
+    if not clean_base:
+        raise ValueError("请先填写云端接口地址（例如 https://api.openai.com/v1）")
+
+    query_secrets, has_query_key = _extract_url_query_secrets(raw_base, clean_base)
+    for qs in query_secrets:
+        register_secret(qs)
+
+    eff_proto = cloud_http.resolve_cloud_image_protocol(clean_base, clean_model, raw_proto)
+    key_optional = cloud_http.is_cloud_key_optional(clean_base, clean_model, eff_proto, raw_auth)
+    if not clean_key and not key_optional and not has_query_key:
+        raise ValueError("请先填写云端 API Key（或先保存过密钥后再测试）")
+    if any(ch in clean_key for ch in ("\r", "\n", "\x00")):
+        raise ValueError("云端 API Key 包含非法控制字符")
+
+    key_pool = cloud_http.split_key_pool(clean_key, key_pool_mode)
+    probe_url = _build_cloud_probe_url(clean_base, clean_model, eff_proto, is_exact)
+    parsed = urllib.parse.urlsplit(clean_base)
+    allow_loopback = parsed.hostname in ("127.0.0.1", "localhost", "::1")
+
+    _use_proxy, safe_ips, block_reason = cloud_http.resolve_request_targets(
+        probe_url,
+        allow_loopback=allow_loopback,
+        allow_private_lan=allow_private_lan,
+    )
+    if not safe_ips:
+        raise ValueError(block_reason or "云端接口地址解析到受保护的内网或非法地址，已出于安全原因拦截")
+
+    probe_secrets, _ = _extract_url_query_secrets(probe_url)
+    all_secrets = tuple(dict.fromkeys([clean_key, *key_pool, *query_secrets, *probe_secrets]))
+
+    keys_to_probe = (key_pool[:20] if (check_all_keys and len(key_pool) > 1) else ([key_pool[0]] if key_pool else [clean_key]))
+
+    def _probe_idx(item: tuple[int, str]) -> dict[str, Any]:
+        idx, k = item
+        r = _single_key_cloud_probe(
+            clean_base=clean_base,
+            probe_url=probe_url,
+            clean_model=clean_model,
+            eff_proto=eff_proto,
+            raw_auth=raw_auth,
+            key_optional=key_optional,
+            has_query_key=has_query_key,
+            probe_key=k,
+            all_secrets=all_secrets,
+            safe_ips=safe_ips,
+            allow_loopback=allow_loopback,
+            allow_private_lan=allow_private_lan,
+            is_exact=is_exact,
+            custom_headers=custom_headers,
+            max_bytes=_MAX_PROBE_BYTES,
+            max_pages=8,
+            no_store=True,
+        )
+        return {
+            "index": idx,
+            "masked": mask_secret(k) if k else ("URL?key" if has_query_key else "免密钥"),
+            "result": r,
+        }
+
+    if len(keys_to_probe) > 1:
+        with ThreadPoolExecutor(max_workers=min(3, len(keys_to_probe))) as ex:
+            items = list(ex.map(_probe_idx, enumerate(keys_to_probe)))
+    else:
+        items = [_probe_idx((0, keys_to_probe[0]))]
+
+    key_results: list[dict[str, Any]] = []
+    primary_res: dict[str, Any] | None = None
+    ok_count = 0
+    for it in items:
+        r = it["result"]
+        if r.get("ok"):
+            ok_count += 1
+            if primary_res is None:
+                primary_res = r
+        key_results.append(
+            {
+                "index": it["index"],
+                "masked": it["masked"],
+                "ok": bool(r.get("ok")),
+                "status_code": int(r.get("status_code") or 0),
+                "latency_ms": int(r.get("latency_ms") or 0),
+                "error_category": str(r.get("error_category") or ""),
+                "message": str(r.get("message") or ""),
+            }
+        )
+    if primary_res is None:
+        primary_res = items[0]["result"]
+
+    out = dict(primary_res)
+    out.pop("models", None)
+    out["key_count"] = len(key_pool) if key_pool else (1 if (clean_key or has_query_key) else 0)
+    out["key_results"] = key_results
+    if len(keys_to_probe) > 1:
+        out["ok"] = ok_count > 0
+        out["message"] = f"共检测 {len(keys_to_probe)} 把密钥，其中 {ok_count} 把可用。" + (
+            f"（{primary_res.get('message', '')}）" if ok_count > 0 else f"（首条错误：{primary_res.get('message', '')}）"
+        )
+    elif len(key_pool) > 1 and not check_all_keys:
+        out["message"] = f"{out.get('message', '')}（共填写 {len(key_pool)} 把密钥，本次仅检测第 1 把；可开启逐把检测排查其余密钥）"
+    return out
 
 
 def _is_safe_models_dir(raw_dir: str) -> bool:
@@ -1437,6 +2050,10 @@ def _sha256_file(path: Path) -> str:
     return h.hexdigest().lower()
 
 
+def _norm_zip_entry_key(name: str) -> str:
+    return unicodedata.normalize("NFC", name).casefold()
+
+
 def _extract_sdcpp_zip_safe(
     zip_path: Path,
     dst_dir: Path,
@@ -1444,7 +2061,7 @@ def _extract_sdcpp_zip_safe(
     allowed_exe_names: set[str] | None = None,
     missing_label: str = "sd-cli.exe",
 ) -> Path:
-    """Safely extract a binary archive via staging dir with Zip Slip, Zip-bomb, symlink & collision guards."""
+    """Safely extract a binary archive via staging dir with Zip Slip, Zip-bomb, symlink & NFC/NFD collision guards."""
     target_names = allowed_exe_names if allowed_exe_names is not None else ALLOWED_SDCPP_NAMES
     dst_dir.mkdir(parents=True, exist_ok=True)
     dst_resolved = dst_dir.resolve()
@@ -1457,32 +2074,40 @@ def _extract_sdcpp_zip_safe(
         total_written = 0
         staged_files: list[Path] = []
         with zipfile.ZipFile(zip_path, "r") as zf:
+            # Pre-scan central directory to catch duplicates & Unicode NFC/NFD collisions before writing (CS-NET-06)
+            valid_entries: list[tuple[zipfile.ZipInfo, str]] = []
             for info in zf.infolist():
                 if info.is_dir():
                     continue
-                # Skip POSIX symlink entries cleanly
                 if ((info.external_attr >> 16) & 0o170000) == 0o120000:
                     continue
                 entry_count += 1
                 if entry_count > _MAX_SDCPP_ZIP_ENTRIES:
                     raise ValueError(f"压缩包文件数量超过安全上限（{_MAX_SDCPP_ZIP_ENTRIES}）")
                 member_name = info.filename.replace("\\", "/")
-                if not member_name or member_name.startswith("/") or ".." in member_name.split("/"):
+                if (
+                    not member_name
+                    or member_name.startswith("/")
+                    or "\x00" in member_name
+                    or ":" in member_name
+                    or ".." in member_name.split("/")
+                ):
                     raise ValueError(f"压缩包包含不安全路径：{info.filename}")
                 if info.file_size > _MAX_SDCPP_ZIP_FILE_BYTES:
                     raise ValueError(f"压缩包单个文件超出大小上限：{info.filename}")
                 if info.compress_size > 0 and info.file_size > 1024 * 1024:
                     if (info.file_size / float(info.compress_size)) > _MAX_SDCPP_ZIP_RATIO:
                         raise ValueError(f"压缩包压缩比异常（疑似炸弹文件）：{info.filename}")
-                # Flatten leading single folder if archive wraps files inside a subfolder
                 flat_name = Path(member_name).name
-                if not flat_name or "\x00" in flat_name:
+                if not flat_name or "\x00" in flat_name or flat_name in (".", ".."):
                     raise ValueError(f"压缩包包含非法文件名：{info.filename}")
-                norm_key = flat_name.lower()
+                norm_key = _norm_zip_entry_key(flat_name)
                 if norm_key in seen_names:
-                    raise ValueError(f"压缩包内存在同名文件冲突：{flat_name}")
+                    raise ValueError(f"压缩包内存在同名或 Unicode 规范化冲突文件：{flat_name}")
                 seen_names.add(norm_key)
+                valid_entries.append((info, flat_name))
 
+            for info, flat_name in valid_entries:
                 target = (staging_resolved / flat_name).resolve()
                 if not target.is_relative_to(staging_resolved):
                     raise ValueError(f"压缩包路径越界：{info.filename}")
@@ -1498,7 +2123,7 @@ def _extract_sdcpp_zip_safe(
                             raise ValueError("压缩包解压体积超过安全上限")
                         out_fh.write(chunk)
                 staged_files.append(target)
-                if flat_name.lower() in target_names:
+                if _norm_zip_entry_key(flat_name) in target_names:
                     if platform.system() != "Windows":
                         target.chmod(target.stat().st_mode | 0o755)
                     exe_staged_name = flat_name
@@ -1557,6 +2182,8 @@ def _extract_ffmpeg_zip_safe(
         total_written = 0
         staged_files: list[Path] = []
         with zipfile.ZipFile(zip_path, "r") as zf:
+            # Pre-scan central directory for collisions, NFC/NFD overlaps, and disallowed paths (CS-NET-06, SRV-11)
+            valid_entries: list[tuple[zipfile.ZipInfo, str, str]] = []
             for info in zf.infolist():
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("已取消 FFmpeg 解压")
@@ -1568,7 +2195,13 @@ def _extract_ffmpeg_zip_safe(
                 if entry_count > _MAX_FFMPEG_ZIP_ENTRIES:
                     raise ValueError(f"FFmpeg 压缩包文件数量超过安全上限（{_MAX_FFMPEG_ZIP_ENTRIES}）")
                 member_name = info.filename.replace("\\", "/")
-                if not member_name or member_name.startswith("/") or ".." in member_name.split("/") or "\x00" in member_name:
+                if (
+                    not member_name
+                    or member_name.startswith("/")
+                    or "\x00" in member_name
+                    or ":" in member_name
+                    or ".." in member_name.split("/")
+                ):
                     raise ValueError(f"FFmpeg 压缩包包含不安全路径：{info.filename}")
                 if info.file_size > _MAX_FFMPEG_ZIP_FILE_BYTES:
                     raise ValueError(f"FFmpeg 压缩包单个文件超出大小上限：{info.filename}")
@@ -1577,20 +2210,21 @@ def _extract_ffmpeg_zip_safe(
                         raise ValueError(f"FFmpeg 压缩包压缩比异常：{info.filename}")
 
                 flat_name = Path(member_name).name
-                low_name = flat_name.lower()
-                is_wanted = (
-                    low_name in ALLOWED_FFMPEG_NAMES
-                    or low_name.endswith(".dll")
-                    or low_name.startswith("license")
-                )
+                if not flat_name or "\x00" in flat_name or flat_name in (".", ".."):
+                    raise ValueError(f"FFmpeg 压缩包包含非法文件名：{info.filename}")
+                norm_key = _norm_zip_entry_key(flat_name)
+                is_license = norm_key in _ALLOWED_LICENSE_NAMES
+                is_wanted = norm_key in ALLOWED_FFMPEG_NAMES or norm_key.endswith(".dll") or is_license
                 if not is_wanted:
                     continue
-                if low_name in seen_names:
-                    if low_name.startswith("license"):
+                if norm_key in seen_names:
+                    if is_license:
                         continue
-                    raise ValueError(f"FFmpeg 压缩包内存在同名文件冲突：{flat_name}")
-                seen_names.add(low_name)
+                    raise ValueError(f"FFmpeg 压缩包内存在同名或 Unicode 规范化冲突文件：{flat_name}")
+                seen_names.add(norm_key)
+                valid_entries.append((info, flat_name, norm_key))
 
+            for info, flat_name, norm_key in valid_entries:
                 target = (staging_resolved / flat_name).resolve()
                 if not target.is_relative_to(staging_resolved):
                     raise ValueError(f"FFmpeg 压缩包路径越界：{info.filename}")
@@ -1608,7 +2242,7 @@ def _extract_ffmpeg_zip_safe(
                             raise ValueError("FFmpeg 压缩包解压体积超过安全上限")
                         out_fh.write(chunk)
                 staged_files.append(target)
-                if low_name in ALLOWED_FFMPEG_NAMES:
+                if norm_key in ALLOWED_FFMPEG_NAMES:
                     if platform.system() != "Windows":
                         target.chmod(target.stat().st_mode | 0o755)
                     exe_staged_name = flat_name
@@ -1630,12 +2264,46 @@ def _extract_ffmpeg_zip_safe(
         shutil.rmtree(staging_dir, ignore_errors=True)
 
 
+def _build_subprocess_proxy_env(base_env: dict[str, str], probe_url: str = HF_OFFICIAL_BASE) -> dict[str, str]:
+    """Propagate Windows registry/PAC proxy settings into child installer env if unset (CS-NET-09)."""
+    out = dict(base_env)
+    lower_keys = {k.lower() for k, v in out.items() if str(v or "").strip()}
+    has_explicit_proxy = bool(lower_keys & {"http_proxy", "https_proxy", "all_proxy", "socks_proxy"})
+    if not has_explicit_proxy:
+        try:
+            from app import cloud_http
+
+            resolved = cloud_http.resolve_proxy_config(probe_url)
+            http_px = str(resolved.get("http") or "").strip()
+            https_px = str(resolved.get("https") or "").strip()
+            if http_px:
+                out["HTTP_PROXY"] = http_px
+                out["http_proxy"] = http_px
+            if https_px:
+                out["HTTPS_PROXY"] = https_px
+                out["https_proxy"] = https_px
+        except Exception:
+            pass
+    if any(out.get(k) for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy")):
+        cur_no = str(out.get("NO_PROXY") or out.get("no_proxy") or "").strip()
+        parts = [p.strip() for p in re.split(r"[,;\s]+", cur_no) if p.strip()]
+        low_parts = {p.lower() for p in parts}
+        for local_tok in ("localhost", "127.0.0.1", "::1"):
+            if local_tok not in low_parts:
+                parts.append(local_tok)
+        joined = ",".join(parts)
+        out["NO_PROXY"] = joined
+        out["no_proxy"] = joined
+    return out
+
+
 class LocalSetupRunner:
     """Background resumable local engine installer supporting both `qil.exe setup` and pure-Python `sd-cli` downloads."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._cancel = threading.Event()
+        self._sealed = False
         self._thread: threading.Thread | None = None
         self._active_proc: subprocess.Popen[bytes] | None = None
         self._state: dict[str, Any] = {
@@ -1665,16 +2333,7 @@ class LocalSetupRunner:
 
     @staticmethod
     def _terminate_proc(proc: subprocess.Popen[bytes]) -> None:
-        if proc.poll() is None:
-            proc.terminate()
-            try:
-                proc.wait(timeout=3)
-            except subprocess.TimeoutExpired:
-                proc.kill()
-                try:
-                    proc.wait(timeout=3)
-                except subprocess.TimeoutExpired:
-                    pass
+        terminate_process_tree(proc, grace_sec=1.5)
 
     def cancel(self) -> bool:
         proc: subprocess.Popen[bytes] | None = None
@@ -1692,13 +2351,14 @@ class LocalSetupRunner:
         return True
 
     def shutdown(self, timeout: float = 3.0) -> None:
-        self._cancel.set()
         with self._lock:
+            self._sealed = True
+            self._cancel.set()
             proc = self._active_proc
             th = self._thread
         if proc is not None:
             try:
-                self._terminate_proc(proc)
+                terminate_process_tree(proc, grace_sec=min(1.5, max(0.2, timeout)))
             except OSError:
                 pass
         if th is not None and th.is_alive():
@@ -1724,6 +2384,8 @@ class LocalSetupRunner:
             raise ValueError("运行环境保存目录必须是本机固定硬盘上的绝对路径（不支持网络共享路径）")
 
         with self._lock:
+            if self._sealed:
+                raise RuntimeError("软件正在关闭，已拒绝启动新的本地安装任务")
             if self._state["running"]:
                 raise ValueError("已有本地模型安装任务正在运行，请等待完成或先取消")
             self._cancel.clear()
@@ -1779,7 +2441,10 @@ class LocalSetupRunner:
         ]
         if runtime_dir:
             cmd.extend(["--runtime-dir", runtime_dir])
-        env = dict(os.environ)
+        env = _build_subprocess_proxy_env(
+            dict(os.environ),
+            probe_url=(HF_MIRROR_BASE if source == "mirror" else HF_OFFICIAL_BASE),
+        )
         env["QIL_VERBOSE"] = "1"
         env["PYTHONUNBUFFERED"] = "1"
         env["PYTHONUTF8"] = "1"
@@ -1792,6 +2457,7 @@ class LocalSetupRunner:
         last_lines: list[str] = []
         done_steps: set[str] = set()
         models_path = Path(models_dir)
+        registry = get_global_process_registry()
         _log.info("qil setup started source=%s speed=%s", source, speed)
         try:
             models_path.mkdir(parents=True, exist_ok=True)
@@ -1805,9 +2471,12 @@ class LocalSetupRunner:
                 env=env,
                 **kwargs,
             )
+            registered_ok = registry.register(proc, kind="setup", job_id="qil_setup")
             with self._lock:
                 self._active_proc = proc
-            if self._cancel.is_set():
+                is_sealed_now = self._sealed
+            if not registered_ok or is_sealed_now or self._cancel.is_set():
+                self._cancel.set()
                 self._terminate_proc(proc)
             assert proc.stdout is not None
             stop_reader = threading.Event()
@@ -1970,6 +2639,7 @@ class LocalSetupRunner:
                         self._terminate_proc(proc)
                     except OSError:
                         pass
+                registry.unregister(proc)
                 if proc.stdout is not None:
                     try:
                         proc.stdout.close()
@@ -2028,6 +2698,8 @@ class LocalSetupRunner:
 
         total_steps = max(1, len(tasks))
         with self._lock:
+            if self._sealed:
+                raise RuntimeError("软件正在关闭，已拒绝启动新的本地安装任务")
             if self._state["running"]:
                 raise ValueError("已有本地模型安装任务正在运行，请等待完成或先取消")
             self._cancel.clear()
@@ -2082,7 +2754,8 @@ class LocalSetupRunner:
         models_dir: Path,
         expected_sha256: str | None = None,
     ) -> None:
-        from app.backends import _is_loopback_host, _resolve_safe_public_ips, _safe_http_stream
+        from app import cloud_http
+        from app.backends import _is_loopback_host, _safe_http_stream
 
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         part_path = dest_path.with_suffix(dest_path.suffix + ".part")
@@ -2143,9 +2816,13 @@ class LocalSetupRunner:
                 if prev_scheme == "https" and cur_scheme == "http":
                     raise RuntimeError("下载地址发生 HTTPS 到 HTTP 降级重定向，已拦截")
                 cur_allow_loopback = cur_allow_loopback and _is_loopback_host(cur_url)
-                safe_ips = _resolve_safe_public_ips(cur_url, allow_loopback=cur_allow_loopback)
+                _use_proxy, safe_ips, block_reason = cloud_http.resolve_request_targets(
+                    cur_url,
+                    allow_loopback=cur_allow_loopback,
+                    allow_private_lan=False,
+                )
                 if not safe_ips:
-                    raise RuntimeError("下载地址未通过安全校验（已拦截非法或内网地址）")
+                    raise RuntimeError(block_reason or "下载地址未通过安全校验（已拦截非法或内网地址）")
                 prev_scheme = cur_scheme
                 cm = _safe_http_stream(
                     "GET",
@@ -2372,6 +3049,8 @@ class LocalSetupRunner:
         *,
         data_dir: Path | None = None,
         zip_url_override: str | None = None,
+        expected_sha256: str | None = None,
+        checksums_url_override: str | None = None,
     ) -> dict[str, Any]:
         """Download and safely extract the LGPL-2.1+ Windows FFmpeg build on demand."""
         from app.video_transcoder import normalize_ffmpeg_path_input
@@ -2386,6 +3065,8 @@ class LocalSetupRunner:
         zip_url = (zip_url_override or FFMPEG_WIN_LGPL_ZIP_URL).strip()
         target_dir = Path(clean_dir)
         with self._lock:
+            if self._sealed:
+                raise RuntimeError("软件正在关闭，已拒绝启动新的本地安装任务")
             if self._state["running"]:
                 raise ValueError("已有本地组件安装任务正在运行，请等待完成或先取消")
             self._cancel.clear()
@@ -2412,7 +3093,7 @@ class LocalSetupRunner:
 
         th = threading.Thread(
             target=self._run_ffmpeg,
-            args=(target_dir, zip_url, bool(zip_url_override)),
+            args=(target_dir, zip_url, bool(zip_url_override), expected_sha256, checksums_url_override),
             name="naiwa-ffmpeg-setup",
             daemon=True,
         )
@@ -2422,9 +3103,12 @@ class LocalSetupRunner:
         return self.get_status()
 
     def _fetch_ffmpeg_checksum_sha256(self, checksums_url: str = FFMPEG_WIN_LGPL_CHECKSUMS_URL) -> str | None:
-        from app.backends import _resolve_safe_public_ips, _safe_http_stream
+        from app import cloud_http
+        from app.backends import _is_loopback_host, _safe_http_stream
 
         cur_url = checksums_url
+        init_host = (urllib.parse.urlparse(cur_url).hostname or "").lower()
+        allow_loopback_origin = init_host in ("127.0.0.1", "localhost", "::1")
         prev_scheme = urllib.parse.urlparse(cur_url).scheme.lower()
         try:
             for _ in range(5):
@@ -2433,7 +3117,12 @@ class LocalSetupRunner:
                 cur_scheme = urllib.parse.urlparse(cur_url).scheme.lower()
                 if prev_scheme == "https" and cur_scheme == "http":
                     return None
-                safe_ips = _resolve_safe_public_ips(cur_url, allow_loopback=False)
+                cur_allow_loopback = allow_loopback_origin and _is_loopback_host(cur_url)
+                _use_proxy, safe_ips, _br = cloud_http.resolve_request_targets(
+                    cur_url,
+                    allow_loopback=cur_allow_loopback,
+                    allow_private_lan=False,
+                )
                 if not safe_ips:
                     return None
                 prev_scheme = cur_scheme
@@ -2442,6 +3131,7 @@ class LocalSetupRunner:
                     cur_url,
                     pinned_ip=safe_ips[0],
                     headers={"User-Agent": "NaiwaStudio/2.0"},
+                    allow_loopback=cur_allow_loopback,
                     timeout=(5, 10),
                 ) as resp:
                     if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
@@ -2458,7 +3148,8 @@ class LocalSetupRunner:
                         if total > 512 * 1024:
                             return None
                         chunks.append(chunk)
-                    body = b"".join(chunks).decode("utf-8", errors="replace")
+                    ct = resp.headers.get("Content-Type", "") if getattr(resp, "headers", None) else ""
+                    body = cloud_http.decode_bytes_with_charset(b"".join(chunks), ct)
                     for line in body.splitlines():
                         parts = line.strip().split()
                         if len(parts) >= 2 and parts[1].lstrip("*").endswith(FFMPEG_WIN_LGPL_ZIP_NAME):
@@ -2469,16 +3160,29 @@ class LocalSetupRunner:
         except InterruptedError:
             raise
         except Exception as exc:
-            _log.warning("ffmpeg checksum fetch skipped: %s", exc)
+            _log.warning("ffmpeg checksum fetch failed: %s", exc)
         return None
 
-    def _run_ffmpeg(self, target_dir: Path, zip_url: str, used_override: bool = False) -> None:
+    def _run_ffmpeg(
+        self,
+        target_dir: Path,
+        zip_url: str,
+        used_override: bool = False,
+        expected_sha256_override: str | None = None,
+        checksums_url_override: str | None = None,
+    ) -> None:
         zip_path = target_dir / "ffmpeg-lgpl-download.zip"
         try:
             target_dir.mkdir(parents=True, exist_ok=True)
-            expected_sha256: str | None = None
-            if not used_override and zip_url == FFMPEG_WIN_LGPL_ZIP_URL:
-                expected_sha256 = self._fetch_ffmpeg_checksum_sha256()
+            expected_sha256: str | None = (expected_sha256_override or "").strip().lower() or None
+            require_checksum = (not used_override and zip_url == FFMPEG_WIN_LGPL_ZIP_URL) or bool(checksums_url_override)
+            if not expected_sha256 and require_checksum:
+                expected_sha256 = self._fetch_ffmpeg_checksum_sha256(checksums_url_override or FFMPEG_WIN_LGPL_CHECKSUMS_URL)
+                if not expected_sha256:
+                    raise RuntimeError(
+                        "未能获取官方 FFmpeg 的安全校验指纹（checksums.sha256），"
+                        "为防止安装损坏或被篡改的文件，已中止下载与安装。请检查网络或代理后重试，也可手动指定本地 ffmpeg.exe。"
+                    )
             self._download_file_resumable(
                 zip_url,
                 zip_path,
