@@ -225,9 +225,33 @@
       if (msgEl) msgEl.textContent = "";
     };
 
-    const isCloudKeyOptionalFor = (baseVal, modelVal, protoVal, authVal) => {
+    const hasCredentialQueryKey = (rawUrl, { allowMasked = false } = {}) => {
+      const clean = String(rawUrl || "").trim();
+      if (!clean || !clean.includes("?")) return false;
+      const checkParams = (params) => {
+        for (const [k, v] of params.entries()) {
+          const kl = String(k || "").toLowerCase();
+          if (kl !== "key" && kl !== "api_key" && kl !== "apikey") continue;
+          const val = String(v || "").trim();
+          if (!val) continue;
+          if (!allowMasked && (val === "***" || val.startsWith("****"))) continue;
+          return true;
+        }
+        return false;
+      };
+      try {
+        return checkParams(new URL(clean).searchParams);
+      } catch (_) {
+        const noHash = clean.split("#", 1)[0];
+        const qIdx = noHash.indexOf("?");
+        if (qIdx < 0) return false;
+        return checkParams(new URLSearchParams(noHash.slice(qIdx + 1)));
+      }
+    };
+
+    const isCloudKeyOptionalFor = (baseVal, modelVal, protoVal, authVal, opts = {}) => {
       if (authVal === "none") return true;
-      if (/[?&](?:key|api_key|api-key|apikey|token|access_token)=[^&\s]+/i.test(String(baseVal || ""))) return true;
+      if (hasCredentialQueryKey(baseVal, opts)) return true;
       if (typeof _resolvePreviewCloudProto === "function") {
         const effProto = _resolvePreviewCloudProto(baseVal, modelVal, protoVal);
         return effProto === "pollinations" || effProto === "comfyui";
@@ -252,7 +276,7 @@
       const proto = serverSettings.cloud_protocol || "auto";
       const auth = serverSettings.cloud_auth_mode || "auto";
       environment.cloud_configured = Boolean(
-        base && (serverSettings.cloud_api_key_set || isCloudKeyOptionalFor(base, model, proto, auth))
+        base && (serverSettings.cloud_api_key_set || isCloudKeyOptionalFor(base, model, proto, auth, { allowMasked: true }))
       );
     };
 
@@ -262,7 +286,7 @@
       const model = (serverSettings.video_model || "").trim();
       const auth = serverSettings.video_auth_mode || "auto";
       environment.video_configured = Boolean(
-        base && model && (serverSettings.video_api_key_set || auth === "none")
+        base && model && (serverSettings.video_api_key_set || auth === "none" || hasCredentialQueryKey(base, { allowMasked: true }))
       );
     };
 
@@ -630,17 +654,26 @@
       btn.addEventListener("click", async () => {
         if (btn.disabled || btn.dataset.cancelling === "true") return;
         const prevText = btn.textContent;
+        const explicitJobId = btn.dataset.queuedJobId || "";
         btn.dataset.cancelling = "true";
         btn.disabled = true;
         btn.textContent = "取消中…";
         try {
-          await cancelActiveJob();
+          await cancelActiveJob(explicitJobId);
         } finally {
           btn.dataset.cancelling = "";
-          const activeId = state.activeJob?.id || "";
+          const curRunId = typeof getActiveRun === "function" ? getActiveRun()?.id : null;
+          const curRunJob = explicitJobId
+            ? null
+            : (
+                (typeof getActiveVideoJobForRun === "function" ? getActiveVideoJobForRun(curRunId) : null)
+                || (typeof getActiveImageJobForRun === "function" ? getActiveImageJobForRun(curRunId) : null)
+                || state.activeJob
+              );
+          const checkId = explicitJobId || curRunJob?.id || "";
           const stillCancelling = Boolean(
-            (activeId && state.cancellingJobIds && state.cancellingJobIds.has(activeId))
-            || state.activeJob?.status === "cancelling"
+            (checkId && state.cancellingJobIds && state.cancellingJobIds.has(checkId))
+            || curRunJob?.status === "cancelling"
           );
           if (stillCancelling) {
             btn.disabled = true;
@@ -866,10 +899,22 @@
         const res = await apiJson(`/api/sessions/${encodeURIComponent(sess.id)}/runs/${encodeURIComponent(deletingRunId)}`, { method: "DELETE" });
         deleteSucceeded = true;
         if (state.activeJob?.runId === deletingRunId) {
+          const legacyActiveJobId = state.activeJob.id;
           deletedActiveJob = true;
-          stopPolling();
-          state.activeJob = null;
-          state.jobStartedAt = 0;
+          if (legacyActiveJobId) {
+            if (typeof _dropTrackedImageJob === "function") {
+              _dropTrackedImageJob(legacyActiveJobId);
+            } else {
+              if (typeof stopSingleImagePoll === "function") stopSingleImagePoll(legacyActiveJobId);
+              state.activeImageJobs?.delete?.(legacyActiveJobId);
+              state.cancellingJobIds?.delete?.(legacyActiveJobId);
+            }
+          }
+          if (state.activeJob?.runId === deletingRunId) {
+            state.activeJob = null;
+            state.jobStartedAt = 0;
+          }
+          if (typeof syncLegacyActiveImageJob === "function") syncLegacyActiveImageJob();
         }
         if (state.activeImageJobs instanceof Map) {
           for (const [jid, imgJob] of [...state.activeImageJobs.entries()]) {
@@ -878,6 +923,7 @@
               if (typeof _dropTrackedImageJob === "function") {
                 _dropTrackedImageJob(jid);
               } else {
+                if (typeof stopSingleImagePoll === "function") stopSingleImagePoll(jid);
                 state.activeImageJobs.delete(jid);
                 state.cancellingJobIds?.delete?.(jid);
               }
@@ -909,10 +955,15 @@
           pruneDeletedRunAndWorkState(deletedWorkIds, res.sessions);
         }
         mergeSessionsFromServer(res.sessions);
-        bumpEnhanceToken();
-        const afterSess = getActiveSession();
-        if (afterSess && afterSess.runs?.length) {
-          switchRunInActiveSession(afterSess.activeRunIndex);
+        if (state.activeSessionId === sess.id) {
+          bumpEnhanceToken();
+          const afterSess = getActiveSession();
+          if (afterSess && afterSess.runs?.length) {
+            switchRunInActiveSession(afterSess.activeRunIndex);
+          } else {
+            lastMultiStageSig = "";
+            syncStudioUI();
+          }
         } else {
           lastMultiStageSig = "";
           syncStudioUI();
@@ -937,12 +988,16 @@
         if (delBtn2) delBtn2.disabled = false;
         if (deleteSucceeded) {
           let promotedQueue = false;
-          if (deletedActiveJob && state.queuedJobIds.length > 0 && !state.activeJob) {
-            const nextJobId = state.queuedJobIds.shift();
-            queuedJobRunIds.delete(nextJobId);
-            state.jobStartedAt = Date.now();
-            startPollingJob(nextJobId, { fromQueue: true });
-            promotedQueue = true;
+          if (deletedActiveJob && state.queuedJobIds.length > 0) {
+            if (typeof _advanceLocalQueueImmediately === "function") {
+              promotedQueue = Boolean(_advanceLocalQueueImmediately());
+            } else if (!state.activeJob) {
+              const nextJobId = state.queuedJobIds.shift();
+              queuedJobRunIds.delete(nextJobId);
+              state.jobStartedAt = Date.now();
+              startPollingJob(nextJobId, { fromQueue: true });
+              promotedQueue = true;
+            }
           }
           if (!promotedQueue && (deletedActiveJob || hadVidJobs)) {
             if (typeof releaseWakeLockIfIdle === "function") {
@@ -1737,7 +1792,8 @@
     $("#style-ref-file")?.addEventListener("cancel", () => {
       state.pendingUploadReturnToStudio = false;
     });
-    $('.upload-dropzone[for="style-ref-file"]')?.addEventListener("click", () => {
+    $('.upload-dropzone[for="style-ref-file"]')?.addEventListener("click", (e) => {
+      if (e.target === $("#style-ref-file")) return;
       state.pendingUploadReturnToStudio = false;
     });
     $("#style-ref-file").addEventListener("change", async (e) => {
@@ -1845,7 +1901,27 @@
     // Settings Dialog
     let resumeLocalInstallIfRunning = () => {};
     let abortAllInstallPolls = () => {};
+    let installCloseCheckInFlight = false;
+    const syncLocalInstallRunningOnClose = () => {
+      if (!state.isLocalInstallRunning || installCloseCheckInFlight) return;
+      installCloseCheckInFlight = true;
+      const localSeqSnap = localInstallPollSeq;
+      const ffSeqSnap = ffmpegPollSeq;
+      apiJson("/api/setup/install-status", { timeoutMs: 4000 })
+        .then((st) => {
+          if (localSeqSnap !== localInstallPollSeq || ffSeqSnap !== ffmpegPollSeq) return;
+          if (st && !st.running) {
+            state.isLocalInstallRunning = false;
+            if (typeof releaseWakeLockIfIdle === "function") releaseWakeLockIfIdle();
+          }
+        })
+        .catch(() => {})
+        .finally(() => {
+          installCloseCheckInFlight = false;
+        });
+    };
     const resetSettingsTransientUI = () => {
+      if (typeof abortCloudModelFetch === "function") abortCloudModelFetch();
       if (cloudTestAbort) { try { cloudTestAbort.abort(); } catch (_) {} cloudTestAbort = null; }
       if (videoTestAbort) { try { videoTestAbort.abort(); } catch (_) {} videoTestAbort = null; }
       const cTestBtn = $("#test-cloud-btn");
@@ -1940,6 +2016,7 @@
       abortAllInstallPolls();
       resetSettingsTransientUI();
       if (typeof clearKeyManagerMeta === "function") clearKeyManagerMeta("all");
+      syncLocalInstallRunningOnClose();
     });
     $$("[data-dismiss-inline-error]").forEach((btn) => {
       btn.addEventListener("click", () => hideInlineError(btn.dataset.dismissInlineError));
@@ -2590,7 +2667,8 @@
       const exactVal = Boolean($("#cloud-exact-url-switch")?.checked) || baseVal.endsWith("#");
       const allowLanVal = Boolean($("#allow-private-relay-switch")?.checked);
       // UI-04: Reuse unified protocol resolver so auto mode with Pollinations or query-key isn't falsely blocked.
-      const keyOptional = isCloudKeyOptionalFor(baseVal, modelVal, protoVal, authVal);
+      const allowMaskedCloudQuery = Boolean(baseVal && baseVal === (serverSettings.cloud_api_base || "").trim());
+      const keyOptional = isCloudKeyOptionalFor(baseVal, modelVal, protoVal, authVal, { allowMasked: allowMaskedCloudQuery });
       if (!keyVal && !keyOptional && !serverSettings.cloud_api_key_set) {
         const msg = "请先填写云端 API Key 后再测试连通";
         if (resBox) { resBox.hidden = false; resBox.className = "cloud-test-result err"; resBox.textContent = msg; }
@@ -3367,7 +3445,8 @@
         showToast(headersParsed.error);
         return;
       }
-      const hasQueryKey = /[?&](?:key|api_key|api-key|apikey|token|access_token)=[^&\s]+/i.test(baseVal);
+      const allowMaskedVideoQuery = Boolean(baseVal && baseVal === (serverSettings.video_api_base || "").trim());
+      const hasQueryKey = hasCredentialQueryKey(baseVal, { allowMasked: allowMaskedVideoQuery });
       if (!keyVal && authVal !== "none" && !hasQueryKey && !serverSettings.video_api_key_set) {
         showToast("请先填写视频 API Key 后再测试连通");
         return;
