@@ -534,6 +534,9 @@
       if (btn && state.activeDetailWorkId === workId && !state.activeClippingWorkIds.has(workId)) {
         btn.disabled = false;
       }
+      if (state.activeDetailWorkId !== workId || !$("#work-detail-dialog")?.open) {
+        return;
+      }
       w = findWorkById(workId);
       if (!w || !isVideoWork(w.item)) return;
     }

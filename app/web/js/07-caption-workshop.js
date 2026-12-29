@@ -91,7 +91,22 @@
 
   let isDraggingCaptionBox = false;
   let pendingPreviewAfterDrag = null;
+  let activeDragWindowCleanup = null;
   let lastPrimaryWasNone = true;
+
+  function _clearCaptionDragListeners() {
+    if (typeof activeDragWindowCleanup === "function") {
+      const fn = activeDragWindowCleanup;
+      activeDragWindowCleanup = null;
+      fn();
+    }
+  }
+
+  function _resetCaptionDragState() {
+    _clearCaptionDragListeners();
+    isDraggingCaptionBox = false;
+    pendingPreviewAfterDrag = null;
+  }
 
   function _setApplyingCaption(val) {
     isApplyingCaption = Boolean(val);
@@ -108,10 +123,24 @@
     }
   }
 
-  function syncCaptionBatchUI() {
+  function syncCaptionBatchUI({ preserveError = false } = {}) {
     const w = findWorkById(state.postCapTargetId);
     const batchIds = Array.isArray(state.postCapBatchIds) ? state.postCapBatchIds : [];
-    const batchActive = Boolean(state.postCapApplyAll && batchIds.length >= 2);
+    const showBatch = batchIds.length >= 2;
+    if (!showBatch) state.postCapApplyAll = false;
+    const batchWrap = $("#post-caption-batch-wrap");
+    const batchSwitch = $("#post-caption-apply-all-switch");
+    const batchLabel = $("#post-caption-apply-all-label");
+    if (batchWrap) batchWrap.hidden = !showBatch;
+    if (batchSwitch) batchSwitch.checked = Boolean(showBatch && state.postCapApplyAll);
+    if (batchLabel) {
+      batchLabel.textContent = showBatch
+        ? (state.postCapBatchContext === "group"
+          ? `同步应用到本组 ${batchIds.length} 张`
+          : `同步应用到已选 ${batchIds.length} 张`)
+        : "";
+    }
+    const batchActive = Boolean(state.postCapApplyAll && showBatch);
     const vidBatchCount = batchActive
       ? batchIds.filter((id) => isVideoWork(findWorkById(id)?.item)).length
       : 0;
@@ -128,6 +157,9 @@
       clearSpan.textContent = batchActive ? "批量恢复无字" : "恢复无字";
     }
     const inlineErr = $("#caption-inline-error");
+    if (preserveError && inlineErr && !inlineErr.hidden) {
+      return;
+    }
     if (batchActive && vidBatchCount > 0) {
       const msg = environment?.ffmpeg_found
         ? `当前批次包含 ${vidBatchCount} 个视频（需本机 FFmpeg 逐条重编码，耗时较久；若某视频失败将提示具体原因）`
@@ -153,6 +185,7 @@
     primaryBtn.setAttribute("aria-selected", String(state.postCapActiveLayerIndex === 0));
     primaryBtn.innerHTML = `<i class="ph ${escHtml(primaryMeta.icon)}" aria-hidden="true"></i><span>${escHtml(primaryLabel)}</span>`;
     primaryBtn.addEventListener("click", () => {
+      _resetCaptionDragState();
       state.postCapActiveLayerIndex = 0;
       state.postCapSelection = null;
       syncPostCaptionModal(false);
@@ -170,6 +203,7 @@
       const shortTxt = Array.from(layer.text.trim()).slice(0, 6).join("") || `文字 ${layerIdx + 1}`;
       btn.innerHTML = `<i class="ph ${escHtml(meta.icon)}" aria-hidden="true"></i><span>${escHtml(shortTxt)}</span>`;
       btn.addEventListener("click", () => {
+        _resetCaptionDragState();
         state.postCapActiveLayerIndex = layerIdx;
         state.postCapSelection = null;
         syncPostCaptionModal(false);
@@ -184,6 +218,7 @@
     addBtn.disabled = draft.extraLayers.length >= 4;
     addBtn.innerHTML = `<i class="ph ph-plus" aria-hidden="true"></i><span>添加文字</span>`;
     addBtn.addEventListener("click", () => {
+      _resetCaptionDragState();
       const d = state.postCapDraft;
       if (!d) return;
       if (d.style === "none" && d.extraLayers.length === 0) {
@@ -254,6 +289,7 @@
       delBtn.title = `删除文字 ${delNum}`;
       delBtn.innerHTML = `<i class="ph ph-trash" aria-hidden="true"></i><span>删除</span>`;
       delBtn.addEventListener("click", () => {
+        _resetCaptionDragState();
         const d = state.postCapDraft;
         if (!d || d.extraLayers.length < 1) return;
         if (state.postCapActiveLayerIndex === 0) {
@@ -917,13 +953,17 @@
       const getSpriteEl = () => $(`#post-caption-sprites .caption-layer-sprite[data-layer-index="${box.layerIndex}"]`);
 
       const finishDrag = (e, commit) => {
+        _clearCaptionDragListeners();
         if (!$("#post-caption-dialog")?.open) {
           dragState = null;
           isDraggingCaptionBox = false;
           pendingPreviewAfterDrag = null;
           return;
         }
-        if (!dragState || dragState.committed) return;
+        if (!dragState || dragState.committed) {
+          isDraggingCaptionBox = false;
+          return;
+        }
         dragState.committed = true;
         btn.classList.remove("dragging");
         const ds = dragState;
@@ -1031,6 +1071,24 @@
           committed: false,
         };
         btn.classList.add("dragging");
+        _clearCaptionDragListeners();
+        const onWinPointerUp = (ev) => {
+          if (!dragState || ev.pointerId !== dragState.pointerId) return;
+          finishDrag(ev, true);
+        };
+        const onWinPointerCancel = (ev) => {
+          if (!dragState || (ev?.pointerId !== undefined && ev.pointerId !== dragState.pointerId)) return;
+          finishDrag(ev, false);
+        };
+        const onWinBlur = () => finishDrag(null, false);
+        activeDragWindowCleanup = () => {
+          window.removeEventListener("pointerup", onWinPointerUp);
+          window.removeEventListener("pointercancel", onWinPointerCancel);
+          window.removeEventListener("blur", onWinBlur);
+        };
+        window.addEventListener("pointerup", onWinPointerUp);
+        window.addEventListener("pointercancel", onWinPointerCancel);
+        window.addEventListener("blur", onWinBlur);
         try { btn.setPointerCapture(e.pointerId); } catch (_) {}
       });
 
@@ -1098,8 +1156,7 @@
   }
 
   function releaseCaptionDialogMemory() {
-    isDraggingCaptionBox = false;
-    pendingPreviewAfterDrag = null;
+    _resetCaptionDragState();
     postCapPreviewData = null;
     resetCaptionPendingDrop();
     const imgEl = $("#post-caption-img");
@@ -1233,8 +1290,8 @@
     const detailVid = $("#work-detail-video");
     if (detailVid && !detailVid.paused) detailVid.pause();
     cancelCaptionPreview();
-    isDraggingCaptionBox = false;
-    pendingPreviewAfterDrag = null;
+    _resetCaptionDragState();
+    state.postCapPendingCloseAfterApply = false;
     state.postCapTargetId = workId;
     state.postCapBatchIds = Array.isArray(batchIds) ? [...new Set(batchIds.filter((id) => Boolean(findWorkById(id))))] : [];
     state.postCapBatchContext = batchContext || (state.postCapBatchIds.length >= 2 ? "selected" : "");
@@ -1483,36 +1540,39 @@
 
   async function applyCaptionFromDialog(forceClear = false) {
     if (!state.postCapTargetId || isApplyingCaption || state.isApplyingCaption || !state.postCapDraft) return;
-    _setApplyingCaption(true);
-    // UP-48: Immediately abort any debounced/in-flight preview before applying
-    cancelCaptionPreview();
-    clearInlineModalError("caption-inline-error");
-
     const targetId = state.postCapTargetId;
-    const batchIds = [...(state.postCapBatchIds || [])];
-    const useBatch = Boolean(state.postCapApplyAll && batchIds.length >= 2);
     const applyBtn = $("#apply-post-caption-btn");
     const clearBtn = $("#clear-post-caption-btn");
     const closeBtns = $$('[data-close-dialog="post-caption-dialog"]');
     const applySpan = applyBtn?.querySelector("span") || applyBtn;
     const prevBtnText = applySpan ? applySpan.textContent : "";
-    if (applyBtn) applyBtn.disabled = true;
-    if (clearBtn) clearBtn.disabled = true;
-    closeBtns.forEach((b) => { b.disabled = true; });
-    if (applySpan) applySpan.textContent = "正在合成…";
-
-    const payload = forceClear
-      ? { captionStyle: "none", captionText: "", captionConfig: null }
-      : buildPayloadFromDraft(state.postCapDraft);
-    const hasVideoTarget = useBatch
-      ? batchIds.some((id) => isVideoWork(findWorkById(id)?.item))
-      : isVideoWork(findWorkById(targetId)?.item);
-    if (hasVideoTarget) {
-      state.activeTranscodeCount += 1;
-      acquireWakeLockIfEnabled();
-    }
+    let transcodeIncremented = false;
 
     try {
+      _setApplyingCaption(true);
+      // UP-48: Immediately abort any debounced/in-flight preview before applying
+      cancelCaptionPreview();
+      clearInlineModalError("caption-inline-error");
+
+      const batchIds = [...(state.postCapBatchIds || [])];
+      const useBatch = Boolean(state.postCapApplyAll && batchIds.length >= 2);
+      if (applyBtn) applyBtn.disabled = true;
+      if (clearBtn) clearBtn.disabled = true;
+      closeBtns.forEach((b) => { b.disabled = true; });
+      if (applySpan) applySpan.textContent = "正在合成…";
+
+      const payload = forceClear
+        ? { captionStyle: "none", captionText: "", captionConfig: null }
+        : buildPayloadFromDraft(state.postCapDraft);
+      const hasVideoTarget = useBatch
+        ? batchIds.some((id) => isVideoWork(findWorkById(id)?.item))
+        : isVideoWork(findWorkById(targetId)?.item);
+      if (hasVideoTarget) {
+        state.activeTranscodeCount += 1;
+        transcodeIncremented = true;
+        acquireWakeLockIfEnabled();
+      }
+
       if (useBatch) {
         const res = await apiJson("/api/works/batch-caption", {
           method: "POST",
@@ -1543,7 +1603,8 @@
           syncWorkDetailDialog();
         }
         if (state.postCapTargetId === targetId) {
-          await closeDialogSmooth($("#post-caption-dialog"));
+          _setApplyingCaption(false);
+          await closeDialogSmooth($("#post-caption-dialog"), { force: true });
         }
         if (typeof broadcastSyncEvent === "function") {
           broadcastSyncEvent("sessions_changed", { workIds: items.map((it) => it.id) });
@@ -1572,7 +1633,8 @@
           syncWorkDetailDialog();
         }
         if (state.postCapTargetId === targetId) {
-          await closeDialogSmooth($("#post-caption-dialog"));
+          _setApplyingCaption(false);
+          await closeDialogSmooth($("#post-caption-dialog"), { force: true });
         }
         if (typeof broadcastSyncEvent === "function") {
           broadcastSyncEvent("sessions_changed", { workIds: [resolvedId] });
@@ -1594,7 +1656,7 @@
       showToast(err.message);
     } finally {
       _setApplyingCaption(false);
-      if (hasVideoTarget) {
+      if (transcodeIncremented) {
         state.activeTranscodeCount = Math.max(0, state.activeTranscodeCount - 1);
         releaseWakeLockIfIdle();
       }
@@ -1602,8 +1664,16 @@
       if (clearBtn) clearBtn.disabled = false;
       closeBtns.forEach((b) => { b.disabled = false; });
       if (applySpan && prevBtnText) applySpan.textContent = prevBtnText;
-      if ($("#post-caption-dialog")?.open && state.postCapTargetId === targetId) {
-        syncCaptionBatchUI();
+      if (state.postCapPendingCloseAfterApply) {
+        state.postCapPendingCloseAfterApply = false;
+        state.postCapTargetId = null;
+        state.postCapBatchIds = [];
+        state.postCapSelection = null;
+        if ($("#post-caption-dialog")?.open) {
+          closeDialogSmooth($("#post-caption-dialog"), { force: true });
+        }
+      } else if ($("#post-caption-dialog")?.open && state.postCapTargetId === targetId) {
+        syncCaptionBatchUI({ preserveError: true });
       }
     }
   }

@@ -872,7 +872,7 @@ class TestWebE2E(unittest.TestCase):
                     page.locator("#vgen-model-select").select_option("happywan")
                     self.assertEqual(page.locator("#vgen-dur-range").get_attribute("max"), "45")
                     page.locator("#vgen-mode-seg [data-vgen-mode='r2v']").click()
-                    self.assertEqual(page.locator("#vgen-first-frame-tag").inner_text().strip(), "参考图")
+                    self.assertEqual(page.locator("#vgen-first-frame-tag").inner_text().strip(), "参考图（已选 1 张）")
                     self.assertFalse(page.locator("#vgen-r2v-refs-list").is_hidden())
                     self.assertGreaterEqual(page.locator("#vgen-r2v-refs-list input[type='checkbox']:checked").count(), 1)
                     page.locator("#vgen-model-select").select_option("wan2.6-i2v-flash")
