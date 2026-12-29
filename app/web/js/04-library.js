@@ -82,6 +82,7 @@
         }
         state.activeSessionId = sess.id;
         loadSessionIntoState(sess);
+        if (typeof saveTabSessionSnapshot === "function") saveTabSessionSnapshot();
         switchView("studio");
       });
       list.appendChild(btn);
@@ -91,8 +92,14 @@
   function applyComposerParams(src, { resetOtherMode = false } = {}) {
     if (!src) return;
     const validCharIds = (src.charIds || []).filter((id) => characters.some((c) => c.id === id));
-    state.selectedCharIds = validCharIds.length ? validCharIds : [characters[0]?.id || "naiwa"];
-    state.genMode = src.genMode || (state.selectedCharIds.length >= 2 ? "batch" : "single");
+    state.selectedCharIds = validCharIds.length ? [...validCharIds] : [characters[0]?.id || "naiwa"];
+    let nextGenMode = src.genMode || (state.selectedCharIds.length >= 2 ? "batch" : "single");
+    if (state.selectedCharIds.length < 2 && nextGenMode !== "single") {
+      nextGenMode = "single";
+    } else if (nextGenMode === "single" && state.selectedCharIds.length > 1) {
+      state.selectedCharIds = [state.selectedCharIds[0]];
+    }
+    state.genMode = nextGenMode;
     state.genCount = src.genCount || 1;
     state.styleMode = src.styleMode || "world";
     state.worldId = src.worldId || "amber_noir_film";
@@ -126,38 +133,70 @@
     $("#popover-custom-style").value = state.customStyleText;
   }
 
-  function loadSessionIntoState(sess, { preserveDraft = true } = {}) {
+  function loadSessionIntoState(sess, { preserveDraft = true, restoreDraftRun = false } = {}) {
     if (!sess) return;
     state.draftVersionSessionId = null;
-    // Clear stale cross-session error card on session change (UI-06)
-    if (state.lastErrorDiagnostic && state.lastErrorDiagnostic.sessionId && state.lastErrorDiagnostic.sessionId !== sess.id) {
-      state.lastErrorDiagnostic = null;
-    } else if (state.lastErrorDiagnostic && !state.lastErrorDiagnostic.sessionId) {
-      state.lastErrorDiagnostic = null;
+    if (typeof enhanceToken === "number") enhanceToken += 1;
+    // Only clear unattributed global error; per-session errors stay isolated in state.errorBySessionId (UP-41)
+    if (state.errorBySessionId?.has("__global__")) {
+      state.errorBySessionId.delete("__global__");
     }
     const run = (sess.runs || [])[sess.activeRunIndex || 0];
     const src = run && run.kind !== "video" && run.params ? { ...sess, ...run.params } : sess;
     // Reset opposite mode draft & isolate autoPostCaption per session (CS-UX-08)
     applyComposerParams(src, { resetOtherMode: true });
     const savedDraft = preserveDraft ? state.draftBySessionId?.get(sess.id) : null;
+    const isBlankSess = !sess.runs?.length;
+    const shouldRestoreFullDraft = Boolean(
+      savedDraft && (isBlankSess || savedDraft.isDraftRun)
+    );
+    state.multiStageView = "grid";
+    state.multiFocusIndex = 0;
+    lastMultiStageSig = "";
+    if (shouldRestoreFullDraft && typeof _restoreSessionDraftSnapshot === "function") {
+      const wantDraftRun = Boolean(savedDraft.isDraftRun && !isBlankSess);
+      _restoreSessionDraftSnapshot(sess.id, { restoreDraftRun: wantDraftRun });
+      renderHistory();
+      return;
+    }
     if (savedDraft?.autoPostCaption) {
       state.autoPostCaption = { ...savedDraft.autoPostCaption };
     } else {
       state.autoPostCaption = { style: "none", text: "", subText: "" };
     }
-    if (savedDraft && savedDraft.isDraftRun && !run?.items?.length) {
-      state.sceneDraftText = savedDraft.sceneDraftText || "";
-      state.stickerDraftText = savedDraft.stickerDraftText || "";
-      state.sceneRatio = savedDraft.sceneRatio || "3:4";
-      state.stickerRatio = savedDraft.stickerRatio || "1:1";
-    }
-    state.multiStageView = "grid";
-    state.multiFocusIndex = 0;
-    lastMultiStageSig = "";
     renderCharacterSelectors();
     renderWorldSelectors();
     renderHistory();
     syncStudioUI();
+  }
+
+  function switchCreationType(nextType, { silent = false } = {}) {
+    const normalized = nextType === "sticker" ? "sticker" : "scene";
+    if (state.creationType === normalized) return false;
+    const curVal = $("#scene-input")?.value ?? "";
+    if (state.creationType === "sticker") {
+      state.stickerDraftText = curVal;
+      state.stickerRatio = state.ratio || state.stickerRatio || "1:1";
+    } else {
+      state.sceneDraftText = curVal;
+      state.sceneRatio = state.ratio || state.sceneRatio || "3:4";
+    }
+    state.creationType = normalized;
+    if (normalized === "sticker") {
+      state.ratio = state.stickerRatio || "1:1";
+      state.scenePresetId = "free";
+      const nextText = state.stickerDraftText || "";
+      if ($("#scene-input")) $("#scene-input").value = nextText;
+      if ($("#wb-scene-input")) $("#wb-scene-input").value = nextText;
+    } else {
+      state.ratio = state.sceneRatio || "3:4";
+      const nextText = state.sceneDraftText || "";
+      if ($("#scene-input")) $("#scene-input").value = nextText;
+      if ($("#wb-scene-input")) $("#wb-scene-input").value = nextText;
+    }
+    if (typeof enhanceToken === "number") enhanceToken += 1;
+    if (!silent) syncStudioUI();
+    return true;
   }
 
   function getIdleSceneDisplay() {
@@ -342,6 +381,8 @@
       btn.textContent = ar;
       btn.addEventListener("click", () => {
         state.ratio = ar;
+        if (state.creationType === "sticker") state.stickerRatio = ar;
+        else state.sceneRatio = ar;
         syncStudioUI();
       });
       ratioList.appendChild(btn);
@@ -356,6 +397,7 @@
       // Scene presets belong strictly to the selected style & NEVER overwrite chosen Character or Action!
       $("#scene-input").value = preset.text;
       $("#wb-scene-input").value = preset.text;
+      if (state.creationType !== "sticker") state.sceneDraftText = preset.text;
     }
     syncStudioUI();
   }
@@ -540,8 +582,10 @@
           if (!state.selectedCharIds.length && characters.length) state.selectedCharIds = [characters[0].id];
           if (state.selectedCharIds.length < 2 && state.genMode !== "single") state.genMode = "single";
           if (state.worksCharFilter === cid) state.worksCharFilter = "all";
+          lastWorksRenderSig = "";
           renderAssetsView();
           renderCharacterSelectors();
+          renderHistory();
           syncStudioUI();
           showToast(`已删除自创角色“${ch.name}”`);
         } catch (err) {
@@ -595,11 +639,7 @@
     $$("[data-apply-world]").forEach((btn) => {
       btn.addEventListener("click", () => {
         if (state.creationType === "sticker") {
-          state.stickerDraftText = $("#scene-input").value;
-          state.creationType = "scene";
-          state.ratio = state.sceneRatio || "3:4";
-          $("#scene-input").value = state.sceneDraftText || "";
-          $("#wb-scene-input").value = state.sceneDraftText || "";
+          switchCreationType("scene", { silent: true });
         }
         state.styleMode = "world";
         state.worldId = btn.dataset.applyWorld;
@@ -618,8 +658,8 @@
         return ids.includes(state.worksCharFilter);
       });
     }
-    if (state.worksTypeFilter === "scene") list = list.filter((w) => !isVideoWork(w.item) && (w.sess.creationType || "scene") !== "sticker");
-    else if (state.worksTypeFilter === "sticker") list = list.filter((w) => !isVideoWork(w.item) && w.sess.creationType === "sticker");
+    if (state.worksTypeFilter === "scene") list = list.filter((w) => !isVideoWork(w.item) && (w.creationType || "scene") !== "sticker");
+    else if (state.worksTypeFilter === "sticker") list = list.filter((w) => !isVideoWork(w.item) && w.creationType === "sticker");
     else if (state.worksTypeFilter === "single") list = list.filter((w) => !isVideoWork(w.item) && w.runKind === "single");
     else if (state.worksTypeFilter === "multi") list = list.filter((w) => w.runKind === "multi");
     else if (state.worksTypeFilter === "batch") list = list.filter((w) => w.runKind === "batch");
@@ -631,7 +671,7 @@
       list = list.filter((w) => {
         const extraTxt = (w.item.captionConfig?.extraLayers || []).map((l) => l.text || "").join(" ");
         const subTxt = w.item.captionConfig?.subText || "";
-        return `${w.sess.title} ${w.sess.scene} ${w.sess.customStyleText || ""} ${w.item.captionText || ""} ${subTxt} ${extraTxt} ${w.charName} ${w.worldName} ${w.item.videoModel || ""}`
+        return `${w.sess.title} ${w.scene || ""} ${w.customStyleText || ""} ${w.item.captionText || ""} ${subTxt} ${extraTxt} ${w.charName} ${w.worldName} ${w.item.videoModel || ""}`
           .toLowerCase()
           .includes(q);
       });
@@ -667,7 +707,7 @@
       q: state.worksSearch,
       batch: state.worksBatchMode,
       sel: [...state.worksSelectedIds].sort(),
-      items: list.map((w) => [w.id, getWorkDisplayUrl(w.item), !!w.item.starred, getWorkCaptionActive(w.item), w.item.gif || "", w.item.captionedVideo || "", w.item.video || ""]),
+      items: list.map((w) => [w.id, getWorkDisplayUrl(w.item), !!w.item.starred, getWorkCaptionActive(w.item), w.item.gif || "", w.item.captionedVideo || "", w.item.video || "", w.charName, w.worldName, w.creationType, w.ratio]),
     });
     if (worksSig === lastWorksRenderSig) return;
     lastWorksRenderSig = worksSig;
@@ -686,7 +726,7 @@
       const hasCap = getWorkCaptionActive(w.item);
       const isVid = isVideoWork(w.item);
       const dlInfo = getWorkDownloadInfo(w.item);
-      const isSticker = w.sess.creationType === "sticker";
+      const isSticker = w.creationType === "sticker";
       const durNum = Number(w.item.durationSec);
       const durText = isVid ? (durNum > 0 ? `${durNum}s` : "视频") : "";
       const card = document.createElement("article");
@@ -702,7 +742,7 @@
         <div class="work-card-body">
           <div class="work-card-meta">
             <strong>${escHtml(w.charName)} · ${escHtml(isVid ? (w.item.videoModel || "视频") : w.worldName)}</strong>
-            <span>${escHtml(isVid ? (w.item.resolution || w.sess.ratio) : w.sess.ratio)} · ${escHtml(w.sess.title)}</span>
+            <span>${escHtml(isVid ? (w.item.resolution || w.ratio || w.sess.ratio) : (w.ratio || w.sess.ratio))} · ${escHtml(w.sess.title)}</span>
           </div>
           <div class="work-card-actions">
             ${isVid ? "" : `<button type="button" class="icon-btn icon-btn-sm" data-work-video="${escHtml(w.id)}" title="生成视频/动图" aria-label="生成视频/动图"><i class="ph ph-film-strip" aria-hidden="true"></i></button>`}

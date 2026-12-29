@@ -13,7 +13,11 @@
     const plannedTotal = isRunningThisRun ? job.totalCount : run.items.length;
     const isMultiStage = plannedTotal > 1 || run.items.length > 1;
     const isVid = Boolean(job && (job.jobType === "video" || state.activeVideoJobs?.has(job.id) || job === state.activeVideoJob));
-    const startedAt = isVid ? (videoJobStartedAts.get(job.id) || state.videoJobStartedAt) : state.jobStartedAt;
+    const startedAt = isVid
+      ? (videoJobStartedAts.get(job.id) || state.videoJobStartedAt)
+      : (typeof imageJobStartedAts !== "undefined" && imageJobStartedAts instanceof Map && imageJobStartedAts.get(job.id)
+        ? imageJobStartedAts.get(job.id)
+        : (Number(job.createdAt) > 0 ? Math.round(Number(job.createdAt) * 1000) : state.jobStartedAt));
     if (isMultiStage) {
       const banner = $("#multi-streaming-banner");
       banner.hidden = false;
@@ -53,7 +57,9 @@
     const msgEl = $("#studio-error-msg");
     const copyBtn = $("#studio-error-copy-trace-btn");
     if (!card) return;
-    const diag = state.lastErrorDiagnostic;
+    const diag = typeof getSessionError === "function"
+      ? getSessionError(state.activeSessionId)
+      : state.lastErrorDiagnostic;
     if (!diag || !diag.message) {
       card.hidden = true;
       if (typeof _renderToastStack === "function") _renderToastStack();
@@ -72,9 +78,16 @@
     if (typeof _renderToastStack === "function") _renderToastStack();
   }
 
-  function _syncCancelButtonState(btn, jobId) {
+  function _syncCancelButtonState(btn, jobId, jobObj = null) {
     if (!btn) return;
-    const isCancelling = Boolean(jobId && state.cancellingJobIds?.has(jobId));
+    const effJob = jobObj || (jobId
+      ? (state.activeVideoJobs?.get(jobId) || state.activeImageJobs?.get(jobId) || (state.activeJob?.id === jobId ? state.activeJob : null))
+      : null);
+    const isCancelling = Boolean(
+      (jobId && state.cancellingJobIds?.has(jobId)) ||
+      effJob?.cancelRequested === true ||
+      effJob?.status === "cancelling"
+    );
     btn.disabled = isCancelling;
     if (btn.id === "single-cancel-gen-btn") {
       btn.textContent = isCancelling ? "取消中…" : "取消生成";
@@ -87,22 +100,41 @@
     if (!characters.length || !styleWorlds.length) return;
     const chars = getSelectedChars();
     const run = getActiveRun();
-    const activeImgJob = isJobRunningStatus(state.activeJob) ? state.activeJob : null;
+    const activeImgRunJob = typeof getActiveImageJobForRun === "function"
+      ? getActiveImageJobForRun(run.id)
+      : ((isJobRunningStatus(state.activeJob) && !state.activeJob.rerollWorkId && state.activeJob.runId === run.id) ? state.activeJob : null);
+    const activeRerollRunJob = typeof getActiveRerollJobForRun === "function"
+      ? getActiveRerollJobForRun(run)
+      : ((isJobRunningStatus(state.activeJob) && state.activeJob.rerollWorkId && (run.items || []).some((it) => it.id === state.activeJob.rerollWorkId)) ? state.activeJob : null);
     const activeVidJob = getActiveVideoJobForRun(run.id);
-    const activeJob = activeVidJob || activeImgJob;
+    const activeJob = activeVidJob || activeImgRunJob || activeRerollRunJob || null;
     const activeStartedAt = (activeJob && activeJob === activeVidJob)
       ? (videoJobStartedAts.get(activeVidJob.id) || state.videoJobStartedAt)
-      : state.jobStartedAt;
-    const isJobActive = Boolean(activeJob);
-    const isRunningThisRun = isJobActive && !activeJob.rerollWorkId && activeJob.runId === run.id;
-    const isRerollingInRun = isJobActive && !!activeJob.rerollWorkId && (run.items || []).some((it) => it.id === activeJob.rerollWorkId);
+      : (activeJob && typeof imageJobStartedAts !== "undefined" && imageJobStartedAts instanceof Map && imageJobStartedAts.get(activeJob.id)
+        ? imageJobStartedAts.get(activeJob.id)
+        : (activeJob && Number(activeJob.createdAt) > 0 ? Math.round(Number(activeJob.createdAt) * 1000) : state.jobStartedAt));
+    const isRunningThisRun = Boolean(activeVidJob || activeImgRunJob);
+    const isRerollingInRun = Boolean(!isRunningThisRun && activeRerollRunJob);
+    let queuedJobIdForRun = null;
+    if (!isRunningThisRun && !isRerollingInRun && !run.items.length && run.id && run.id !== "empty" && run.id !== "draft" && queuedJobRunIds instanceof Map) {
+      for (const [jid, rid] of queuedJobRunIds.entries()) {
+        if (rid === run.id) {
+          queuedJobIdForRun = jid;
+          break;
+        }
+      }
+    }
+    const isQueuedEmptyRun = Boolean(queuedJobIdForRun);
+    const sessionDiag = typeof getSessionError === "function"
+      ? getSessionError(state.activeSessionId)
+      : state.lastErrorDiagnostic;
 
     // Explicit finite stage state machine (CS-UX-20)
-    if (isRunningThisRun || isRerollingInRun) {
-      state.stageState = activeJob?.status === "cancelling" ? "cancelled" : "awaiting";
+    if (isRunningThisRun || isRerollingInRun || isQueuedEmptyRun) {
+      state.stageState = (activeJob?.status === "cancelling" || activeJob?.cancelRequested === true) ? "cancelled" : "awaiting";
     } else if (run.items.length > 0) {
       state.stageState = "ready";
-    } else if (state.lastErrorDiagnostic && (!state.lastErrorDiagnostic.sessionId || state.lastErrorDiagnostic.sessionId === state.activeSessionId)) {
+    } else if (sessionDiag && (!sessionDiag.sessionId || sessionDiag.sessionId === state.activeSessionId)) {
       state.stageState = "failed";
     } else {
       state.stageState = "idle";
@@ -121,13 +153,13 @@
       // E2E-05: Always reset hidden single-artwork progress overlay when switching to multi-image stage!
       const singleOverlay = $("#gen-progress-overlay");
       if (singleOverlay) singleOverlay.hidden = true;
-      _syncCancelButtonState($("#multi-cancel-gen-btn"), isRunningThisRun || isRerollingInRun ? activeJob?.id : null);
+      _syncCancelButtonState($("#multi-cancel-gen-btn"), isRunningThisRun || isRerollingInRun ? activeJob?.id : null, activeJob);
       renderMultiStage(run, isRunningThisRun || isRerollingInRun ? activeJob : null);
     } else {
       lastMultiStageSig = "";
       const item = run.items[0];
       const isGeneratingSingle = isRunningThisRun || isRerollingInRun;
-      const isIdleEmpty = !item && !isGeneratingSingle;
+      const isIdleEmpty = !item && !isGeneratingSingle && !isQueuedEmptyRun;
       const emptyPlaceholder = $("#empty-stage-placeholder");
       const artworkFrame = $("#artwork-frame");
       const actionBar = $("#single-artwork-actions");
@@ -244,15 +276,24 @@
       }
 
       const singleOverlay = $("#gen-progress-overlay");
+      const singleCancelBtn = $("#single-cancel-gen-btn");
       if (isGeneratingSingle) {
         singleOverlay.hidden = false;
         const pct = activeJob.stepTotal > 0 ? Math.max(8, Math.round((activeJob.stepCurrent / activeJob.stepTotal) * 100)) : 12;
         $("#progress-step").textContent = `${activeJob.stageText || "正在生成…"}${formatElapsed(activeStartedAt)}`;
         $("#progress-bar-fill").style.inlineSize = `${pct}%`;
-        _syncCancelButtonState($("#single-cancel-gen-btn"), activeJob.id);
+        if (singleCancelBtn) delete singleCancelBtn.dataset.queuedJobId;
+        _syncCancelButtonState(singleCancelBtn, activeJob.id, activeJob);
+      } else if (isQueuedEmptyRun) {
+        singleOverlay.hidden = false;
+        $("#progress-step").textContent = "排队等待中…";
+        $("#progress-bar-fill").style.inlineSize = "6%";
+        if (singleCancelBtn) singleCancelBtn.dataset.queuedJobId = queuedJobIdForRun;
+        _syncCancelButtonState(singleCancelBtn, queuedJobIdForRun);
       } else {
         singleOverlay.hidden = true;
-        _syncCancelButtonState($("#single-cancel-gen-btn"), null);
+        if (singleCancelBtn) delete singleCancelBtn.dataset.queuedJobId;
+        _syncCancelButtonState(singleCancelBtn, null);
       }
     }
 
@@ -406,7 +447,11 @@
     const banner = $("#multi-streaming-banner");
     if (runningJob) {
       const isVidRun = Boolean(runningJob.jobType === "video" || state.activeVideoJobs?.has(runningJob.id));
-      const runStartedAt = isVidRun ? (videoJobStartedAts.get(runningJob.id) || state.videoJobStartedAt) : state.jobStartedAt;
+      const runStartedAt = isVidRun
+        ? (videoJobStartedAts.get(runningJob.id) || state.videoJobStartedAt)
+        : (typeof imageJobStartedAts !== "undefined" && imageJobStartedAts instanceof Map && imageJobStartedAts.get(runningJob.id)
+          ? imageJobStartedAts.get(runningJob.id)
+          : (Number(runningJob.createdAt) > 0 ? Math.round(Number(runningJob.createdAt) * 1000) : state.jobStartedAt));
       banner.hidden = false;
       $("#multi-streaming-text").textContent = `${runningJob.stageText || "正在生成…"}${formatElapsed(runStartedAt)}`;
       const overallPct = Math.min(
@@ -476,6 +521,9 @@
       const dispUrl = getWorkDisplayUrl(item);
       const hasCap = getWorkCaptionActive(item);
       const isRerollingThis = Boolean(runningJob?.rerollWorkId && runningJob.rerollWorkId === item.id);
+      const isStreamingRun = Boolean(runningJob && !runningJob.rerollWorkId);
+      const isAnyRerollInRun = Boolean(runningJob && runningJob.rerollWorkId);
+      const disableReroll = isRerollingThis || isStreamingRun || isAnyRerollInRun;
       const card = document.createElement("article");
       card.className = `batch-item-card${idx === state.multiFocusIndex ? " focused" : ""}`;
       const dlInfo = getWorkDownloadInfo(item);
@@ -497,7 +545,7 @@
             <button type="button" class="icon-btn icon-btn-sm${getWorkCaptionActive(item) ? " has-caption" : ""}" data-caption-item="${escHtml(item.id)}" title="后期配字" aria-label="配字 ${escHtml(cardTitle)}" ${isRerollingThis ? "disabled" : ""}>
               <i class="ph ph-text-t" aria-hidden="true"></i>
             </button>
-            <button type="button" class="icon-btn icon-btn-sm" data-reroll-item="${escHtml(item.id)}" title="单张重抽" aria-label="重抽 ${escHtml(cardTitle)}" ${isRerollingThis ? "disabled" : ""}>
+            <button type="button" class="icon-btn icon-btn-sm" data-reroll-item="${escHtml(item.id)}" title="单张重抽" aria-label="重抽 ${escHtml(cardTitle)}" ${disableReroll ? "disabled" : ""}>
               <i class="ph ph-arrows-clockwise" aria-hidden="true"></i>
             </button>
             <a class="icon-btn icon-btn-sm" href="${escHtml(dlInfo.href)}" download="${escHtml(dlInfo.filename)}" title="保存此张" aria-label="保存 ${escHtml(cardTitle)}">
@@ -543,6 +591,8 @@
       const curTitle = curItem.label || `方案 #${state.multiFocusIndex + 1}`;
       const curUrl = getWorkDisplayUrl(curItem);
       const isRerollingCur = Boolean(runningJob?.rerollWorkId && runningJob.rerollWorkId === curItem.id);
+      const isStreamingRun = Boolean(runningJob && !runningJob.rerollWorkId);
+      const isAnyRerollInRun = Boolean(runningJob && runningJob.rerollWorkId);
       $("#multi-focus-img").src = curUrl;
       $(".multi-focus-frame")?.classList.toggle("batch-card-rerolling", isRerollingCur);
       $("#multi-focus-caption").dataset.skipIfRendered = "true";
@@ -553,8 +603,9 @@
       $("#multi-focus-star-btn").classList.toggle("starred", !!curItem.starred);
       $("#multi-focus-caption-btn").disabled = isRerollingCur;
       $("#multi-focus-caption-btn").classList.toggle("has-caption", getWorkCaptionActive(curItem));
+      if ($("#multi-focus-video-btn")) $("#multi-focus-video-btn").disabled = isRerollingCur;
       if ($("#multi-focus-copy-btn")) $("#multi-focus-copy-btn").disabled = isRerollingCur;
-      $("#multi-focus-reroll-btn").disabled = isRerollingCur;
+      $("#multi-focus-reroll-btn").disabled = isRerollingCur || isStreamingRun || isAnyRerollInRun;
       const curDl = getWorkDownloadInfo(curItem);
       $("#multi-focus-download-btn").href = curDl.href;
       $("#multi-focus-download-btn").download = curDl.filename;

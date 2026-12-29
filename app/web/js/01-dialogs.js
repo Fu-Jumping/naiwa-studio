@@ -270,6 +270,14 @@
 
   function closeDialogSmooth(dialog) {
     if (!dialog || !dialog.open) return Promise.resolve();
+    if (
+      dialog.id === "post-caption-dialog" &&
+      ((typeof isCaptionApplying === "function" && isCaptionApplying()) ||
+        Boolean(state?.isApplyingCaption) ||
+        (typeof isApplyingCaption !== "undefined" && Boolean(isApplyingCaption)))
+    ) {
+      return Promise.resolve();
+    }
     if (matchMedia("(prefers-reduced-motion: reduce)").matches || !canTransitionDisplay()) {
       dialog.close();
       restoreToastHost();
@@ -299,7 +307,7 @@
         if (idx >= 0) openDialogStack.splice(idx, 1);
         restoreToastHost();
       });
-      if ("closedBy" in dialog) return;
+      if ("closedBy" in dialog || dialog.getAttribute("closedby") === "none") return;
       dialog.addEventListener("click", (e) => {
         if (e.target === dialog) closeDialogSmooth(dialog);
       });
@@ -414,8 +422,10 @@
   function renderConflictBanner() {
     const banner = $("#studio-conflict-banner");
     const list = $("#studio-conflict-list");
-    const ctx = state.lastConflictContext;
     const sess = getActiveSession();
+    const ctx = typeof getSessionConflict === "function"
+      ? getSessionConflict(sess?.id || state.activeSessionId)
+      : state.lastConflictContext;
     if (!ctx || !ctx.conflicts?.length || (sess && ctx.sessionId && ctx.sessionId !== sess.id)) {
       banner.hidden = true;
       list.textContent = "";
@@ -423,27 +433,36 @@
     }
     banner.hidden = false;
     list.textContent = "";
+    const hasOverridePayload = Boolean(ctx.payload && typeof ctx.payload === "object" && Object.keys(ctx.payload).length > 0);
     ctx.conflicts.forEach((c) => {
       const row = document.createElement("div");
       row.className = "conflict-banner-item";
       const msgSpan = document.createElement("span");
       msgSpan.textContent = c.message;
       row.appendChild(msgSpan);
-      if (c.override_key) {
+      if (c.override_key && hasOverridePayload) {
         const btn = document.createElement("button");
         btn.type = "button";
         btn.className = "mini-action-btn";
         btn.textContent = c.override_label || "按原设置重画";
         btn.addEventListener("click", async () => {
-          const prevCtx = state.lastConflictContext;
-          const overridePayload = { ...ctx.payload, replaceActive: true };
+          const targetSid = ctx.sessionId || sess?.id || state.activeSessionId || null;
+          const prevCtx = typeof getSessionConflict === "function"
+            ? getSessionConflict(targetSid)
+            : state.lastConflictContext;
+          const overridePayload = { ...ctx.payload, replaceActive: true, replaceSessionId: targetSid };
           if (c.override_key === "force_preset_lighting") overridePayload.forcePresetLighting = true;
           if (c.override_key === "use_base_quality") overridePayload.quality = "base";
-          state.lastConflictContext = null;
+          if (typeof setSessionConflict === "function") setSessionConflict(targetSid, null);
+          else state.lastConflictContext = null;
           renderConflictBanner();
           const ok = await runRealGeneration(overridePayload);
-          if (!ok && !state.lastConflictContext) {
-            state.lastConflictContext = prevCtx;
+          const curCtx = typeof getSessionConflict === "function"
+            ? getSessionConflict(targetSid)
+            : state.lastConflictContext;
+          if (!ok && !curCtx) {
+            if (typeof setSessionConflict === "function") setSessionConflict(targetSid, prevCtx);
+            else state.lastConflictContext = prevCtx;
             renderConflictBanner();
           }
         });

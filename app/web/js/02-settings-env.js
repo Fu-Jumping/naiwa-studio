@@ -555,6 +555,74 @@
     return window.confirm("设置中有尚未保存的修改，确定放弃修改并关闭吗？");
   }
 
+  function _parseCustomHeadersStrict(rawText, label = "自定义请求头") {
+    const raw = String(rawText ?? "").trim();
+    if (!raw) return { ok: true, value: {} };
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (_) {
+      return { ok: false, error: `${label}不是合法 JSON 对象（示例：{"X-Tenant":"demo"}）` };
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { ok: false, error: `${label}必须是 JSON 键值对象（例如 {"X-Tenant":"demo"}）` };
+    }
+    const clean = {};
+    for (const [k, v] of Object.entries(parsed)) {
+      const key = String(k || "").trim();
+      if (!key || v === null || v === undefined) continue;
+      if (typeof v === "object") {
+        return { ok: false, error: `${label}中的值必须是文字或数字` };
+      }
+      clean[key] = String(v);
+    }
+    return { ok: true, value: clean };
+  }
+
+  function applyServerSettingsToUI(freshSettings, { broadcast = false } = {}) {
+    if (!freshSettings || typeof freshSettings !== "object") return;
+    serverSettings = freshSettings;
+    if (freshSettings.color_scheme && typeof applyScheme === "function") {
+      applyScheme(freshSettings.color_scheme, false, { broadcast });
+    }
+    if (freshSettings.layout && typeof setStudioLayout === "function") {
+      setStudioLayout(freshSettings.layout, false);
+    }
+    if (freshSettings.channel && (freshSettings.channel === "local_qwen" || freshSettings.channel === "cloud_ref")) {
+      state.channel = freshSettings.channel;
+    }
+    if (freshSettings.quality === "turbo" || freshSettings.quality === "base") {
+      state.speed = freshSettings.quality;
+    }
+    if (freshSettings.submit_key === "enter" || freshSettings.submit_key === "ctrl_enter") {
+      state.submitKey = freshSettings.submit_key;
+    }
+    if (typeof freshSettings.auto_yield_light === "boolean") {
+      state.autoYieldLight = freshSettings.auto_yield_light;
+    }
+    if ($("#setting-keep-versions")) {
+      $("#setting-keep-versions").checked = freshSettings.keep_versions !== false;
+    }
+    if ($("#setting-prevent-sleep")) {
+      $("#setting-prevent-sleep").checked = freshSettings.prevent_sleep !== false;
+    }
+    if ($("#setting-update-check")) {
+      $("#setting-update-check").checked = freshSettings.update_check_enabled !== false;
+    }
+    if ($("#setting-auto-yield-light")) {
+      $("#setting-auto-yield-light").checked = state.autoYieldLight;
+    }
+    $$("#setting-submit-key-seg .mini-seg-btn").forEach((x) => {
+      x.classList.toggle("active", x.dataset.submitKey === state.submitKey);
+    });
+    const qMode = freshSettings.queue_mode || "queue";
+    $$("#setting-queue-seg .mini-seg-btn").forEach((x) => {
+      x.classList.toggle("active", x.dataset.queueMode === qMode);
+    });
+    if (typeof syncChannelUI === "function") syncChannelUI();
+    if (typeof syncStudioUI === "function") syncStudioUI();
+  }
+
   async function fetchCloudModelList(mode = "image") {
     const isVideo = mode === "video";
     const btn = $(isVideo ? "#fetch-video-models-btn" : "#fetch-cloud-models-btn");
@@ -564,6 +632,15 @@
     if (!baseVal) {
       showToast("请先填写接口地址后再拉取模型列表");
       $(isVideo ? "#video-url-input" : "#cloud-url-input")?.focus();
+      return;
+    }
+    const hdrInput = $(isVideo ? "#video-custom-headers-input" : "#cloud-custom-headers-input");
+    const hdrLabel = isVideo ? "视频自定义请求头" : "生图自定义请求头";
+    const parsedHeaders = _parseCustomHeadersStrict(hdrInput?.value || "", hdrLabel);
+    if (!parsedHeaders.ok) {
+      if (resBox) { resBox.hidden = false; resBox.className = "cloud-test-result err"; resBox.textContent = parsedHeaders.error; }
+      showToast(parsedHeaders.error);
+      hdrInput?.focus();
       return;
     }
     if (btn) btn.disabled = true;
@@ -577,11 +654,8 @@
         key_pool_mode: $(isVideo ? "#video-key-pool-mode-select" : "#cloud-key-pool-mode-select")?.value || "client_rotate",
         exact_url: Boolean($(isVideo ? "#video-exact-url-switch" : "#cloud-exact-url-switch")?.checked) || baseVal.endsWith("#"),
         allow_private_cloud_relay: Boolean($(isVideo ? "#video-allow-private-relay-switch" : "#allow-private-relay-switch")?.checked),
+        custom_headers: parsedHeaders.value,
       };
-      const hdrInput = $(isVideo ? "#video-custom-headers-input" : "#cloud-custom-headers-input");
-      if (hdrInput && hdrInput.value.trim()) {
-        payload.custom_headers = _parseCustomHeadersText(hdrInput.value);
-      }
       const res = await apiJson("/api/setup/list-models", {
         method: "POST",
         body: JSON.stringify(payload),
@@ -603,24 +677,33 @@
       if (isVideo) state.lastFetchedVideoModels = models;
       else state.lastFetchedCloudModels = models;
 
+      const b = res.model_buckets || {};
+      const imgCount = Array.isArray(b.image) ? b.image.length : Number(b.image || 0);
+      const vidCount = Array.isArray(b.video) ? b.video.length : Number(b.video || 0);
+      const chatCount = Array.isArray(b.chat) ? b.chat.length : Number(b.chat || 0);
       const dl = $(isVideo ? "#video-models-datalist" : "#cloud-models-datalist");
       if (dl) {
         dl.textContent = "";
         const targetBucket = isVideo ? "video" : "image";
+        const bucketSet = new Set(Array.isArray(b[targetBucket]) ? b[targetBucket].map((x) => String(x || "").trim()) : []);
+        const modelIdOf = (m) => (typeof m === "string" ? m : String(m?.id || m?.name || "")).trim();
+        const isInBucket = (m) => {
+          const mid = modelIdOf(m);
+          return bucketSet.size > 0 ? bucketSet.has(mid) : ((m?.bucket || m?.type) === targetBucket);
+        };
         const ordered = [
-          ...models.filter((m) => (m.bucket || m.type) === targetBucket),
-          ...models.filter((m) => (m.bucket || m.type) !== targetBucket),
+          ...models.filter((m) => isInBucket(m)),
+          ...models.filter((m) => !isInBucket(m)),
         ];
         ordered.forEach((m) => {
-          const mid = typeof m === "string" ? m : String(m?.id || m?.name || "").trim();
+          const mid = modelIdOf(m);
           if (!mid) return;
           const opt = document.createElement("option");
           opt.value = mid;
           dl.appendChild(opt);
         });
       }
-      const b = res.model_buckets || {};
-      const bucketNote = `（生图 ${b.image ?? 0} / 视频 ${b.video ?? 0} / 对话 ${b.chat ?? 0}）`;
+      const bucketNote = `（生图 ${imgCount} / 视频 ${vidCount} / 对话 ${chatCount}）`;
       const zeroNote = res.zero_charge_notice ? ` · ${res.zero_charge_notice}` : " · 仅只读查询，不会触发付费生成";
       const okMsg = `已获取 ${res.model_count ?? models.length} 个模型${bucketNote}${zeroNote}`;
       if (resBox) { resBox.hidden = false; resBox.className = "cloud-test-result ok"; resBox.textContent = okMsg; }
@@ -862,9 +945,14 @@
         const meta = document.createElement("div");
         meta.style.cssText = "display:flex;flex-direction:column;gap:2px;min-inline-size:0;flex:1;";
         const tsStr = job.submittedAt ? new Date(job.submittedAt * 1000).toLocaleString() : "时间未知";
+        const liveStatus = String(job.liveStatus || "pending");
+        const isLiveActive = liveStatus === "running" || liveStatus === "queued";
+        const isUnrecoverable = job.recoverable === false;
         const tags = [
+          liveStatus === "running" ? "正在恢复中" : (liveStatus === "queued" ? "排队恢复中" : ""),
           job.hasLocalMp4 ? "已下载到本地" : "",
           job.expired ? "已过期" : "",
+          isUnrecoverable && !job.expired ? "暂不可恢复" : "",
           job.pausedReason === "shutdown" ? "退出前暂停" : "",
         ].filter(Boolean).join(" · ");
         meta.innerHTML = `<strong>${escHtml(job.label || "云端视频")} · ${escHtml(job.model || job.provider || "")}</strong><span style="font-size:12px;color:var(--text-muted)">${escHtml(tsStr)} · ${escHtml(job.resolution || "")}${tags ? ` · ${escHtml(tags)}` : ""}${job.skipReason ? ` · ${escHtml(job.skipReason)}` : ""}</span>`;
@@ -874,8 +962,8 @@
         const retryBtn = document.createElement("button");
         retryBtn.type = "button";
         retryBtn.className = "pill-btn pill-btn-accent";
-        retryBtn.textContent = "重试恢复";
-        retryBtn.disabled = Boolean(job.expired) && !job.hasLocalMp4;
+        retryBtn.textContent = liveStatus === "running" ? "恢复中…" : (liveStatus === "queued" ? "排队中…" : "重试恢复");
+        retryBtn.disabled = isLiveActive || isUnrecoverable || (Boolean(job.expired) && !job.hasLocalMp4);
         retryBtn.addEventListener("click", async () => {
           retryBtn.disabled = true;
           try {
@@ -884,6 +972,7 @@
             if (jobObj) {
               trackVideoJob(jobObj, Date.now());
               acquireWakeLockIfEnabled();
+              if (typeof syncStudioUI === "function") syncStudioUI();
               ensureVideoPolling();
             }
             showToast(ret?.message || "已重新拉起视频恢复轮询");
@@ -901,12 +990,24 @@
         delBtn.textContent = "放弃";
         delBtn.addEventListener("click", async () => {
           if (!window.confirm(`确定放弃并移除待恢复任务“${job.label || job.jobId}”吗？`)) return;
+          delBtn.disabled = true;
           try {
             await apiJson(`/api/video/recovery-jobs/${encodeURIComponent(job.jobId)}`, { method: "DELETE" });
+            if (typeof _dropTrackedVideoJob === "function") _dropTrackedVideoJob(job.jobId);
+            const resSess = await apiJson("/api/sessions", { timeoutMs: 15000 }).catch(() => null);
+            if (resSess && Array.isArray(resSess.sessions)) {
+              mergeSessionsFromServer(resSess.sessions);
+              lastMultiStageSig = "";
+              lastWorksRenderSig = "";
+              if (typeof renderHistory === "function") renderHistory();
+              if (typeof syncStudioUI === "function") syncStudioUI();
+              broadcastSyncEvent("sessions_changed", {});
+            }
             showToast("已移除待恢复视频任务");
             broadcastSyncEvent("recovery_changed", {});
             loadRecoveryJobs({ silent: true });
           } catch (err) {
+            delBtn.disabled = false;
             showToast(err.message);
           }
         });
@@ -918,6 +1019,24 @@
     } catch (err) {
       if (!silent) showToast(`读取待恢复视频失败：${err.message}`);
       return [];
+    }
+  }
+
+  function openTrashPanel() {
+    if (state.view !== "works" && typeof switchView === "function") {
+      switchView("works");
+    }
+    const panel = $("#trash-panel");
+    const btn = $("#open-trash-btn");
+    if (panel) panel.hidden = false;
+    if (btn) btn.setAttribute("aria-expanded", "true");
+    if (typeof loadTrashItems === "function") loadTrashItems();
+  }
+
+  function refreshTrashPanelIfOpen() {
+    const panel = $("#trash-panel");
+    if (panel && !panel.hidden && typeof loadTrashItems === "function") {
+      loadTrashItems({ silent: true });
     }
   }
 
@@ -942,8 +1061,11 @@
         meta.style.cssText = "display:flex;align-items:center;gap:10px;min-inline-size:0;flex:1;";
         const thumbUrl = firstWork ? getWorkDisplayUrl(firstWork) : VIDEO_PLACEHOLDER_POSTER;
         const remainDays = entry.expiresAt ? Math.max(0, Math.ceil((entry.expiresAt - nowSec) / 86400)) : 7;
+        const itemCount = Array.isArray(entry.items) ? entry.items.length : 0;
+        const isMultiRun = entry.kind === "run" && itemCount > 1;
+        const kindNote = isMultiRun ? ` · 整组版本 · 共 ${itemCount} 张` : "";
         const label = firstWork?.label || entry.sessionTitle || (entry.kind === "run" ? "已删除版本" : "已删除作品");
-        meta.innerHTML = `<img src="${escHtml(thumbUrl)}" alt="" style="width:42px;height:42px;border-radius:8px;object-fit:cover;flex-shrink:0;" /><div style="display:flex;flex-direction:column;gap:2px;min-inline-size:0;"><strong>${escHtml(label)}</strong><span style="font-size:12px;color:var(--text-muted)">来自「${escHtml(entry.sessionTitle || "创作会话")}」 · 约剩 ${remainDays} 天</span></div>`;
+        meta.innerHTML = `<img src="${escHtml(thumbUrl)}" alt="" style="width:42px;height:42px;border-radius:8px;object-fit:cover;flex-shrink:0;" /><div style="display:flex;flex-direction:column;gap:2px;min-inline-size:0;"><strong>${escHtml(label)}</strong><span style="font-size:12px;color:var(--text-muted)">来自「${escHtml(entry.sessionTitle || "创作会话")}」${escHtml(kindNote)} · 约剩 ${remainDays} 天</span></div>`;
 
         const acts = document.createElement("div");
         acts.style.cssText = "display:flex;gap:6px;";
