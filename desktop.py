@@ -491,7 +491,12 @@ def _query_active_tasks_summary(server: Any) -> dict[str, Any]:
     )
 
 
-def _default_confirm_quit_dialog(summary: dict[str, Any], window: Any = None) -> bool:
+def _default_confirm_quit_dialog(
+    summary: dict[str, Any],
+    window: Any = None,
+    *,
+    on_dialog_state: Callable[[bool], None] | None = None,
+) -> bool:
     """Show native quit confirmation dialog defaulting to 'No/Cancel' so Enter won't drop paid tasks."""
     message = str(summary.get("message") or "").strip()
     if not message:
@@ -508,16 +513,23 @@ def _default_confirm_quit_dialog(summary: dict[str, Any], window: Any = None) ->
             user32.MessageBoxW.restype = ctypes.c_int
             # MB_YESNO (0x04) | MB_ICONWARNING (0x30) | MB_DEFBUTTON2 (0x100) | MB_SETFOREGROUND (0x10000) | MB_TOPMOST (0x40000)
             flags = 0x00000004 | 0x00000030 | 0x00000100 | 0x00010000 | 0x00040000
+
+            def _show_modal(hwnd: int) -> int:
+                if callable(on_dialog_state):
+                    on_dialog_state(True)
+                try:
+                    return int(user32.MessageBoxW(hwnd or None, message, _CONFIRM_QUIT_DIALOG_TITLE, flags))
+                finally:
+                    if callable(on_dialog_state):
+                        on_dialog_state(False)
+
             owner_hwnd = 0
             if window is not None and win_native_frame.get_winforms_instance(window) is not None:
-                ran_on_ui, ui_res = win_native_frame.invoke_on_window_ui_thread(
-                    window,
-                    lambda hwnd: int(user32.MessageBoxW(hwnd or None, message, _CONFIRM_QUIT_DIALOG_TITLE, flags)),
-                )
+                ran_on_ui, ui_res = win_native_frame.invoke_on_window_ui_thread(window, _show_modal)
                 if ran_on_ui and ui_res is not None:
                     return int(ui_res) == 6  # IDYES
                 owner_hwnd = win_native_frame.get_window_hwnd(window)
-            result = user32.MessageBoxW(owner_hwnd or None, message, _CONFIRM_QUIT_DIALOG_TITLE, flags)
+            result = _show_modal(owner_hwnd)
             return int(result) == 6  # IDYES
         except Exception as exc:
             logging.getLogger("naiwa.desktop").warning("系统退出确认弹窗调用失败：%s", exc)
@@ -614,8 +626,24 @@ class DesktopWindowAPI:
         self._close_flight_result: list[bool] = [False]
         self._form_closing_depth = 0
         self._form_closing_confirmed = False
+        self._ui_confirm_dialog_depth = 0
+        self._ui_confirm_dialog_threads: dict[int, int] = {}
         self._destroy_dispatched = False
         self._shutdown_done = False
+
+    def _set_ui_confirm_dialog_state(self, active: bool) -> None:
+        tid = threading.get_ident()
+        with self._close_lock:
+            if active:
+                self._ui_confirm_dialog_depth += 1
+                self._ui_confirm_dialog_threads[tid] = self._ui_confirm_dialog_threads.get(tid, 0) + 1
+            else:
+                self._ui_confirm_dialog_depth = max(0, self._ui_confirm_dialog_depth - 1)
+                cnt = self._ui_confirm_dialog_threads.get(tid, 0) - 1
+                if cnt > 0:
+                    self._ui_confirm_dialog_threads[tid] = cnt
+                else:
+                    self._ui_confirm_dialog_threads.pop(tid, None)
 
     def attach(self, window: Any) -> None:
         self._window = window
@@ -638,7 +666,11 @@ class DesktopWindowAPI:
             except Exception as exc:
                 logging.getLogger("naiwa.desktop").warning("退出确认回调执行异常，已阻止退出：%s", exc)
                 return False
-        return _default_confirm_quit_dialog(summary, window=self._window)
+        return _default_confirm_quit_dialog(
+            summary,
+            window=self._window,
+            on_dialog_state=self._set_ui_confirm_dialog_state,
+        )
 
     def _run_graceful_shutdown_once(self, *, timeout: float = 3.0) -> None:
         if self._server is None:
@@ -660,6 +692,11 @@ class DesktopWindowAPI:
                     self._form_closing_confirmed = True
                 return True
             if self._close_in_flight:
+                if (
+                    self._ui_confirm_dialog_depth > 0
+                    and threading.get_ident() in self._ui_confirm_dialog_threads
+                ):
+                    return False
                 wait_ev = self._close_done_event
                 wait_res = self._close_flight_result
                 is_owner = False
@@ -713,7 +750,14 @@ class DesktopWindowAPI:
 
     def handle_closing(self) -> bool:
         """pywebview `window.events.closing` hook; returning literal False cancels window close."""
+        tid = threading.get_ident()
         with self._close_lock:
+            if (
+                self._close_in_flight
+                and self._ui_confirm_dialog_depth > 0
+                and tid in self._ui_confirm_dialog_threads
+            ):
+                return False
             self._form_closing_depth += 1
         try:
             return True if self._authorize_close(from_form_event=True) else False

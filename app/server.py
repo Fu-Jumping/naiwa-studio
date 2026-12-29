@@ -44,7 +44,7 @@ from app.backends import (
     check_sdcpp_vram_preflight,
 )
 from app.captioner import is_caption_active, normalize_caption_config
-from app.cloud_http import is_cloud_key_optional, is_video_key_optional, preview_endpoint_url
+from app.cloud_http import extract_url_query_secrets, is_cloud_key_optional, is_video_key_optional, preview_endpoint_url
 from app.cloud_import import parse_cloud_import_text
 from app.logging_setup import redact_text, register_secret, scrub_home_dir, setup_logging, shutdown_logging
 from app.presets_loader import PresetBundle, load_presets
@@ -68,7 +68,6 @@ from app.setup_manager import (
 from app.storage import (
     StudioStorage,
     WorkStateConflictError,
-    _extract_url_query_secrets,
     _is_masked_secret_placeholder,
     _restore_masked_url_query_secrets,
     _same_cloud_credential_scope,
@@ -2073,7 +2072,7 @@ class VideoJobManager:
                 return False, "当前视频接口地址与任务提交时的主/备用地址不一致，切回原地址后可恢复", False
         elif not cur_base:
             return False, "尚未配置视频接口地址", False
-        if not cur_key and not is_video_key_optional(rec_auth):
+        if not cur_key and not is_video_key_optional(rec_auth, cur_base):
             return False, "缺少对应的视频 API Key", False
         return True, "", False
 
@@ -2267,17 +2266,18 @@ class VideoJobManager:
             return HTTPStatus.ACCEPTED, snap
 
     def discard_recovery_job(self, job_id: str) -> bool:
-        records = self.storage.list_cloud_video_jobs()
-        rec = next((r for r in records if isinstance(r, dict) and str(r.get("job_id") or "").strip() == job_id), None)
-        cancelled_live = self.cancel_job(job_id)
-        if rec is None and not cancelled_live:
-            return False
-        self.storage.remove_cloud_video_job(job_id)
-        with self._lock:
-            self._recovery_skip_reasons.pop(job_id, None)
-        if rec is not None and rec.get("session_id") and rec.get("run_id"):
-            self.storage.discard_empty_run(str(rec["session_id"]), str(rec["run_id"]))
-        return True
+        with self._submit_lock:
+            records = self.storage.list_cloud_video_jobs()
+            rec = next((r for r in records if isinstance(r, dict) and str(r.get("job_id") or "").strip() == job_id), None)
+            cancelled_live = self.cancel_job(job_id)
+            if rec is None and not cancelled_live:
+                return False
+            self.storage.remove_cloud_video_job(job_id)
+            with self._lock:
+                self._recovery_skip_reasons.pop(job_id, None)
+            if rec is not None and rec.get("session_id") and rec.get("run_id"):
+                self.storage.discard_empty_run(str(rec["session_id"]), str(rec["run_id"]))
+            return True
 
     def submit_video_generation(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._submit_lock:
@@ -3391,6 +3391,7 @@ class NaiwaServer(ThreadingHTTPServer):
         self._preview_procs: set[Any] = set()
         self._media_ops_lock = threading.Lock()
         self._media_ops: dict[str, dict[str, Any]] = {}
+        self._run_delete_lock = threading.Lock()
         # Bind socket BEFORE spawning background worker thread so port-in-use OSError leaves zero orphan threads
         try:
             super().__init__(server_address, NaiwaRequestHandler)
@@ -3434,6 +3435,15 @@ class NaiwaServer(ThreadingHTTPServer):
             patch["channel"] = "local_qwen"
             patch["onboarding_done"] = True
         elif engine == "qil":
+            qil_path = str(status.get("qilPath") or "").strip()
+            if qil_path:
+                patch["local_qil_path"] = qil_path
+            try:
+                cur_mode = str(self.storage.get_internal_settings().get("local_backend_mode") or "auto").strip().lower()
+            except Exception:
+                cur_mode = "auto"
+            if cur_mode == "sdcpp":
+                patch["local_backend_mode"] = "qil"
             patch["channel"] = "local_qwen"
             patch["onboarding_done"] = True
         try:
@@ -4363,6 +4373,10 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         except InterruptedError:
             self._send_json(HTTPStatus.CONFLICT, {"error": "批量配字已取消"})
             return
+        except RuntimeError as exc:
+            err_msg = scrub_home_dir(redact_text(str(exc))).strip() or "批量配字处理失败，请重试"
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": err_msg})
+            return
         if isinstance(res_batch, tuple) and len(res_batch) == 2:
             items, skipped_ids = res_batch
         else:
@@ -4721,8 +4735,8 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
         raw_key = body.get("cloud_api_key")
         req_key = raw_key.strip() if isinstance(raw_key, str) else ""
-        query_secrets = _extract_url_query_secrets(req_base)
-        key_opt = is_cloud_key_optional(req_base, req_model, req_proto, req_auth) or bool(query_secrets)
+        query_secrets, _ = extract_url_query_secrets(req_base)
+        key_opt = is_cloud_key_optional(req_base, req_model, req_proto, req_auth)
         if not req_key or _is_masked_secret_placeholder(req_key):
             if key_opt and not _same_cloud_credential_scope(saved_base, req_base):
                 req_key = ""
@@ -4873,10 +4887,12 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
         raw_key = body.get("api_key") if "api_key" in body else body.get("video_api_key" if is_video else "cloud_api_key")
         req_key = raw_key.strip() if isinstance(raw_key, str) else ""
-        query_secrets = _extract_url_query_secrets(req_base)
+        query_secrets, _ = extract_url_query_secrets(req_base)
         key_opt = (
-            is_video_key_optional(req_auth) if is_video else is_cloud_key_optional(req_base, "", req_proto, req_auth)
-        ) or bool(query_secrets)
+            is_video_key_optional(req_auth, req_base)
+            if is_video
+            else is_cloud_key_optional(req_base, "", req_proto, req_auth)
+        )
         if not req_key or _is_masked_secret_placeholder(req_key):
             if key_opt and not _same_cloud_credential_scope(saved_base, req_base):
                 req_key = ""
@@ -5115,8 +5131,8 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
         raw_key = body.get("video_api_key")
         req_key = raw_key.strip() if isinstance(raw_key, str) else ""
-        query_secrets = _extract_url_query_secrets(req_base)
-        v_key_opt = is_video_key_optional(req_auth) or bool(query_secrets)
+        query_secrets, _ = extract_url_query_secrets(req_base)
+        v_key_opt = is_video_key_optional(req_auth, req_base)
         if not req_key or _is_masked_secret_placeholder(req_key):
             if v_key_opt and not _same_cloud_credential_scope(saved_base, req_base):
                 req_key = ""
@@ -5134,7 +5150,11 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             if len(req_key) > 4096:
                 raise ValueError("视频 API Key 长度超出安全上限（4096 字符）")
         v_headers: dict[str, str] = {}
-        raw_vhdr = body["video_custom_headers"] if "video_custom_headers" in body else body.get("custom_headers")
+        raw_vhdr = (
+            body["video_custom_headers"]
+            if body.get("video_custom_headers") is not None
+            else body.get("custom_headers")
+        )
         if raw_vhdr is not None:
             if not isinstance(raw_vhdr, dict):
                 raise ValueError("自定义请求头必须是键值对对象")
@@ -5145,7 +5165,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             and internal["video_custom_headers"]
         ):
             v_headers = dict(internal["video_custom_headers"])
-        scrub_secrets = list(dict.fromkeys([*([req_key] if req_key else []), *_extract_url_query_secrets(req_base)])) or None
+        scrub_secrets = list(dict.fromkeys([*([req_key] if req_key else []), *query_secrets])) or None
         try:
             v_cfg: dict[str, Any] = {
                 "video_provider": req_provider,
@@ -5397,30 +5417,32 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 if not sid or not rid:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的会话或版本编号"})
                     return
-                sess_before = self.server.storage.get_session(sid)
-                run_before = (
-                    next((r for r in (sess_before.get("runs") or []) if r.get("id") == rid), None)
-                    if sess_before
-                    else None
-                )
-                existed_before = run_before is not None
-                run_work_ids = [
-                    str(it["id"])
-                    for it in ((run_before or {}).get("items") or [])
-                    if isinstance(it, dict) and it.get("id")
-                ]
-                if run_work_ids:
-                    self.server.cancel_media_ops_for_works(run_work_ids)
-                self.server.jobs.cancel_jobs_for_run(rid)
-                self.server.video_jobs.cancel_jobs_for_run(rid)
-                del_run_fn = self.server.storage.delete_run
-                if _callable_accepts_kwarg(del_run_fn, "hard"):
-                    outcome = del_run_fn(sid, rid, hard=is_hard)
-                else:
-                    outcome = del_run_fn(sid, rid)
+                with self.server._run_delete_lock:
+                    sess_before = self.server.storage.get_session(sid)
+                    runs_before = (sess_before.get("runs") or []) if sess_before else []
+                    run_before = next((r for r in runs_before if r.get("id") == rid), None)
+                    existed_before = run_before is not None
+                    run_work_ids = [
+                        str(it["id"])
+                        for it in ((run_before or {}).get("items") or [])
+                        if isinstance(it, dict) and it.get("id")
+                    ]
+                    if existed_before and len(runs_before) <= 1 and run_work_ids:
+                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "当前只剩 1 个版本，无法删除"})
+                        return
+                    if existed_before:
+                        if run_work_ids:
+                            self.server.cancel_media_ops_for_works(run_work_ids)
+                        self.server.jobs.cancel_jobs_for_run(rid)
+                        self.server.video_jobs.cancel_jobs_for_run(rid)
+                    del_run_fn = self.server.storage.delete_run
+                    if _callable_accepts_kwarg(del_run_fn, "hard"):
+                        outcome = del_run_fn(sid, rid, hard=is_hard)
+                    else:
+                        outcome = del_run_fn(sid, rid)
                 if outcome == "not_found":
                     if existed_before:
-                        self._send_json(HTTPStatus.OK, {"deleted": 1, "sessions": self.server.storage.list_sessions()})
+                        self._send_json(HTTPStatus.OK, {"deleted": True, "sessions": self.server.storage.list_sessions()})
                         return
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到对应的会话或版本"})
                     return

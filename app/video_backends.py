@@ -1373,7 +1373,7 @@ class BaseCloudVideoAdapter:
             raise RuntimeError("视频接口地址包含非法控制字符，已拦截。")
         if self._has_illegal_control_chars(self._raw_backup_base or ""):
             raise RuntimeError("备用视频接口地址包含非法控制字符，已拦截。")
-        if not self.api_base or (not self.api_key and not cloud_http.is_video_key_optional(self.auth_mode)):
+        if not self.api_base or (not self.api_key and not cloud_http.is_video_key_optional(self.auth_mode, self.api_base)):
             raise RuntimeError("尚未填写视频接口地址或访问密钥，请先在「设置 → 视频接口」中配置。")
         self._validate_single_base(self.api_base, label="视频接口地址")
         if self.backup_base:

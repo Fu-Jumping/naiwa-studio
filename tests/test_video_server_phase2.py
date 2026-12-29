@@ -1775,6 +1775,111 @@ class TestVideoServerPhase2(unittest.TestCase):
             self.assertEqual(j_cap2["status"], "completed")
             self.assertEqual(captured_i2v[0].first_frame, cap_p.resolve())
 
+    def test_up31_url_query_key_recovery_and_adapter_and_up14_discard_lock(self) -> None:
+        from app.video_backends import OpenAIVideoAdapter
+
+        # 1. BaseCloudVideoAdapter._validate_base_and_key accepts ?key= and rejects ?sig= / ?token=
+        adapter_ok = OpenAIVideoAdapter(
+            {
+                "video_api_base": "https://relay.example.com/v1?key=VK_QUERY_OK",
+                "video_api_key": "",
+                "video_model": "sora-2",
+                "video_auth_mode": "auto",
+            }
+        )
+        adapter_ok._validate_base_and_key()
+
+        for bad_url in ("https://relay.example.com/v1?sig=ONLY_SIG", "https://relay.example.com/v1?token=ONLY_TOK"):
+            adapter_bad = OpenAIVideoAdapter(
+                {
+                    "video_api_base": bad_url,
+                    "video_api_key": "",
+                    "video_model": "sora-2",
+                    "video_auth_mode": "auto",
+                }
+            )
+            with self.assertRaises(RuntimeError):
+                adapter_bad._validate_base_and_key()
+
+        # 2. _evaluate_recovery_eligibility passes cur_base to is_video_key_optional
+        now = time.time()
+        rec_base = "https://relay.example.com/v1?key=VK_REC_OK"
+        rec = {
+            "job_id": "vj_qkey",
+            "task_id": "tk_qkey",
+            "provider": "openai_video",
+            "api_base": rec_base,
+            "auth_mode": "auto",
+            "model": "sora-2",
+            "submitted_at": now - 10,
+            "duration_sec": 5,
+        }
+        ok, reason, expired = self.server.video_jobs._evaluate_recovery_eligibility(
+            rec,
+            {"video_provider": "openai_video", "video_api_base": rec_base, "video_api_key": "", "video_auth_mode": "auto"},
+            now,
+        )
+        self.assertTrue(ok, reason)
+        self.assertFalse(expired)
+
+        sig_base = "https://relay.example.com/v1?sig=ONLY_SIG"
+        rec_sig = {**rec, "api_base": sig_base}
+        ok_sig, reason_sig, _ = self.server.video_jobs._evaluate_recovery_eligibility(
+            rec_sig,
+            {"video_provider": "openai_video", "video_api_base": sig_base, "video_api_key": "", "video_auth_mode": "auto"},
+            now,
+        )
+        self.assertFalse(ok_sig)
+        self.assertIn("API Key", reason_sig)
+
+        # 3. UP-14: discard_recovery_job holds _submit_lock so retry_recovery_job cannot interleave and resurrect it
+        self.server.storage.save_cloud_video_job(
+            {
+                "job_id": "vj_lock_race",
+                "task_id": "tk_lock_race",
+                "provider": "openai_video",
+                "api_base": rec_base,
+                "auth_mode": "auto",
+                "model": "sora-2",
+                "submitted_at": now - 5,
+                "duration_sec": 5,
+                "mode": "t2v",
+            }
+        )
+        discard_returned = threading.Event()
+        discard_result: list[bool] = []
+        orig_cancel = self.server.video_jobs.cancel_job
+        in_cancel = threading.Event()
+        release_cancel = threading.Event()
+
+        def _slow_cancel(jid: str) -> bool:
+            if jid == "vj_lock_race":
+                in_cancel.set()
+                release_cancel.wait(timeout=3.0)
+            return orig_cancel(jid)
+
+        retry_outcome: list[tuple[int, dict]] = []
+        with patch.object(self.server.video_jobs, "cancel_job", side_effect=_slow_cancel):
+            t_disc = threading.Thread(
+                target=lambda: (discard_result.append(self.server.video_jobs.discard_recovery_job("vj_lock_race")), discard_returned.set()),
+            )
+            t_disc.start()
+            self.assertTrue(in_cancel.wait(timeout=3.0))
+            t_retry = threading.Thread(
+                target=lambda: retry_outcome.append(self.server.video_jobs.retry_recovery_job("vj_lock_race")),
+            )
+            t_retry.start()
+            # While discard holds _submit_lock inside cancel_job, retry must remain blocked
+            time.sleep(0.15)
+            self.assertTrue(t_retry.is_alive(), "retry_recovery_job ran concurrently with discard_recovery_job!")
+            release_cancel.set()
+            t_disc.join(timeout=3.0)
+            t_retry.join(timeout=3.0)
+
+        self.assertEqual(discard_result, [True])
+        self.assertEqual(retry_outcome[0][0], 404)
+        self.assertNotIn("vj_lock_race", self.server.video_jobs._jobs)
+
 
 if __name__ == "__main__":
     unittest.main()

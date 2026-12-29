@@ -1176,6 +1176,11 @@ class TestDesktopPackaging(unittest.TestCase):
 
     def test_up55_confirm_quit_owner_hwnd_destroy_guard_and_ui_thread_maximize(self) -> None:
         import threading
+        from app.process_registry import get_global_process_registry
+
+        registry = get_global_process_registry()
+        self.addCleanup(registry.reset_for_testing)
+        registry.reset_for_testing()
 
         # 1. query_native_maximized marshals form.Handle + IsZoomed onto UI thread
         class _FakeHandle:
@@ -1299,6 +1304,78 @@ class TestDesktopPackaging(unittest.TestCase):
             self.assertTrue(api2.close())
             self.assertTrue(api2.close())
             self.assertEqual(spy2.destroy_calls, 1)
+
+    def test_up55_ui_thread_modal_reentrant_handle_closing_no_deadlock(self) -> None:
+        import threading
+        from app.process_registry import get_global_process_registry
+
+        registry = get_global_process_registry()
+        self.addCleanup(registry.reset_for_testing)
+        registry.reset_for_testing()
+
+        class _FakeForm:
+            IsDisposed = False
+            Disposing = False
+
+        class _BusyServer:
+            def get_active_tasks_summary(self) -> dict:
+                return {"video": 1}
+
+            def shutdown_workers(self, timeout: float = 3.0) -> None:
+                return None
+
+        class _DestroySpy(_FakeWindow):
+            def __init__(self) -> None:
+                super().__init__()
+                self.destroy_calls = 0
+
+            def destroy(self) -> None:
+                self.destroy_calls += 1
+                self.destroyed = True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            api = desktop.DesktopWindowAPI(
+                data_dir=Path(tmp),
+                server=_BusyServer(),
+                persist_grace_sec=0.0,
+            )
+            spy = _DestroySpy()
+            api.attach(spy)
+            reentrant_results: list[bool] = []
+            close_results: list[bool] = []
+
+            def _run_on_fake_ui_thread(_win, fn):
+                ui_holder: list[int] = []
+
+                def _ui_body() -> None:
+                    ui_holder.append(fn(0xBEEF))
+
+                ui_thread = threading.Thread(target=_ui_body, name="fake-winforms-ui")
+                ui_thread.start()
+                ui_thread.join(timeout=2.0)
+                if ui_thread.is_alive():
+                    raise RuntimeError("fake UI thread deadlocked")
+                return True, ui_holder[0] if ui_holder else None
+
+            def _reentrant_msgbox(_owner, _msg, _title, _flags):
+                reentrant_results.append(api.handle_closing())
+                return 6  # IDYES
+
+            with (
+                mock.patch.object(os, "name", "nt"),
+                mock.patch.object(win_native_frame, "get_winforms_instance", return_value=_FakeForm()),
+                mock.patch.object(win_native_frame, "is_window_disposing", return_value=False),
+                mock.patch.object(win_native_frame, "invoke_on_window_ui_thread", side_effect=_run_on_fake_ui_thread),
+                mock.patch("ctypes.windll.user32.MessageBoxW", side_effect=_reentrant_msgbox),
+            ):
+                t_close = threading.Thread(target=lambda: close_results.append(api.close()), name="js-api-close")
+                t_close.start()
+                t_close.join(timeout=3.0)
+                self.assertFalse(t_close.is_alive(), "api.close() deadlocked on reentrant handle_closing()")
+
+            self.assertEqual(reentrant_results, [False])
+            self.assertEqual(close_results, [True])
+            self.assertEqual(spy.destroy_calls, 1)
 
 
 if __name__ == "__main__":

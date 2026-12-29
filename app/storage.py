@@ -2417,6 +2417,16 @@ class StudioStorage:
         self.presets.get_ratio(ratio, strict=True)
         world_id = str(payload.get("worldId") or self.presets.defaults["style_id"])
         self.presets.get_style(world_id, strict=True)
+        scene_preset_id = str(payload.get("scenePresetId") or "free").strip()[:40] or "free"
+        if creation_type == "sticker" or style_mode != "world":
+            scene_preset_id = "free"
+        elif scene_preset_id != "free":
+            matched_scene = next(
+                (sc for sc in self.presets.scenes if sc.get("id") == scene_preset_id),
+                None,
+            )
+            if matched_scene is None or matched_scene.get("style_id") != world_id:
+                scene_preset_id = "free"
 
         with self._lock:
             ch = self.presets.get_variant(char_ids[0], self._custom_chars, strict=False)
@@ -2436,7 +2446,7 @@ class StudioStorage:
                 "customStyleText": str(payload.get("customStyleText") or "")[:300],
                 "styleRefUrl": style_ref_url,
                 "ratio": ratio,
-                "scenePresetId": "free" if creation_type == "sticker" else str(payload.get("scenePresetId") or "free")[:40],
+                "scenePresetId": scene_preset_id,
                 "actionPresetId": action_preset_id,
                 "outfitPresetId": outfit_preset_id,
                 "scene": str(payload.get("scene") or "")[:1000],

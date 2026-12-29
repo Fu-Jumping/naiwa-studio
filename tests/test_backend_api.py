@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 import zipfile
 from pathlib import Path
 
@@ -2653,6 +2654,165 @@ class TestBackendAPI(unittest.TestCase):
             )
         self.server.storage._reconcile_trash_with_sessions()
         self.assertFalse(any(t.get("id") == "tr_dup_run" for t in self.server.storage._trash))
+
+    def test_round2_audit_backend_regressions(self) -> None:
+        # 1. UP-31: ?token= / ?sig= must NOT satisfy optional-key check in test-cloud, list-models, or test-video
+        with (
+            mock.patch("app.server.test_cloud_connection", return_value={"ok": True}) as m_tc,
+            mock.patch("app.setup_manager.list_cloud_models", return_value={"models": []}) as m_lm,
+            mock.patch("app.server.test_video_connection", return_value={"ok": True}) as m_tv,
+        ):
+            r_tc_sig = requests.post(
+                f"{self.base}/api/setup/test-cloud",
+                json={"cloud_api_base": "https://relay.example.com/v1?sig=SIG_SECRET", "cloud_api_key": "", "cloud_auth_mode": "auto"},
+                timeout=5,
+            )
+            self.assertEqual(r_tc_sig.status_code, 400, r_tc_sig.text)
+            self.assertNotIn("SIG_SECRET", r_tc_sig.text)
+            m_tc.assert_not_called()
+
+            r_lm_img_tok = requests.post(
+                f"{self.base}/api/setup/list-models",
+                json={"mode": "image", "api_base": "https://relay.example.com/v1?token=TOK_SECRET", "api_key": "", "auth_mode": "auto"},
+                timeout=5,
+            )
+            self.assertEqual(r_lm_img_tok.status_code, 400, r_lm_img_tok.text)
+            self.assertNotIn("TOK_SECRET", r_lm_img_tok.text)
+            r_lm_vid_tok = requests.post(
+                f"{self.base}/api/setup/list-models",
+                json={"mode": "video", "api_base": "https://relay.example.com/v1?token=TOK_SECRET", "api_key": "", "auth_mode": "auto"},
+                timeout=5,
+            )
+            self.assertEqual(r_lm_vid_tok.status_code, 400, r_lm_vid_tok.text)
+            m_lm.assert_not_called()
+
+            r_tv_sig = requests.post(
+                f"{self.base}/api/setup/test-video",
+                json={
+                    "video_provider": "openai_video",
+                    "video_api_base": "https://relay.example.com/v1?sig=VSIG_SECRET",
+                    "video_api_key": "",
+                    "video_auth_mode": "auto",
+                },
+                timeout=5,
+            )
+            self.assertEqual(r_tv_sig.status_code, 400, r_tv_sig.text)
+            self.assertNotIn("VSIG_SECRET", r_tv_sig.text)
+            m_tv.assert_not_called()
+
+            # Valid ?key= passes and video_custom_headers=None falls back to custom_headers (UP-03)
+            r_tv_ok = requests.post(
+                f"{self.base}/api/setup/test-video",
+                json={
+                    "video_provider": "openai_video",
+                    "video_api_base": "https://relay.example.com/v1?key=VK_QUERY_999",
+                    "video_api_key": "",
+                    "video_auth_mode": "auto",
+                    "video_custom_headers": None,
+                    "custom_headers": {"X-Trace": "fallback-ok"},
+                },
+                timeout=5,
+            )
+            self.assertEqual(r_tv_ok.status_code, 200, r_tv_ok.text)
+            self.assertEqual(m_tv.call_args.args[0].get("video_custom_headers"), {"X-Trace": "fallback-ok"})
+
+            r_tc_ok = requests.post(
+                f"{self.base}/api/setup/test-cloud",
+                json={"cloud_api_base": "https://relay.example.com/v1?key=CK_QUERY_999", "cloud_api_key": "", "cloud_auth_mode": "auto"},
+                timeout=5,
+            )
+            self.assertEqual(r_tc_ok.status_code, 200, r_tc_ok.text)
+            m_tc.assert_called_once()
+
+            r_lm_vid_ok = requests.post(
+                f"{self.base}/api/setup/list-models",
+                json={"mode": "video", "api_base": "https://relay.example.com/v1?key=VK_QUERY_999", "api_key": "", "auth_mode": "auto"},
+                timeout=5,
+            )
+            self.assertEqual(r_lm_vid_ok.status_code, 200, r_lm_vid_ok.text)
+            m_lm.assert_called_once()
+
+        # 2. UP-47: batch-caption RuntimeError returns 400 with redacted per-work error message
+        with mock.patch.object(
+            self.server.storage,
+            "batch_apply_work_caption",
+            side_effect=RuntimeError(f"处理作品 「测试图」（w_seed_101） 失败：编码异常 {Path.home()}"),
+        ):
+            r_bc = requests.post(
+                f"{self.base}/api/works/batch-caption",
+                json={"workIds": ["w_seed_101"], "captionStyle": "top_bar", "captionText": "你好"},
+                timeout=5,
+            )
+        self.assertEqual(r_bc.status_code, 400, r_bc.text)
+        err_text = r_bc.json().get("error", "")
+        self.assertIn("w_seed_101", err_text)
+        self.assertNotIn(str(Path.home()), err_text)
+
+        # 3. UP-04: _on_setup_install_complete persists qilPath and switches sdcpp -> qil
+        fake_qil = self.data_dir / "qil_bin" / "qil.exe"
+        fake_qil.parent.mkdir(parents=True, exist_ok=True)
+        fake_qil.write_bytes(b"MZ")
+        self.server.storage.update_settings({"local_backend_mode": "sdcpp", "local_qil_path": ""})
+        self.server._on_setup_install_complete(
+            {"status": "completed", "engine": "qil", "qilPath": str(fake_qil)}
+        )
+        saved_after_qil = self.server.storage.get_internal_settings()
+        self.assertEqual(saved_after_qil["local_qil_path"], str(fake_qil))
+        self.assertEqual(saved_after_qil["local_backend_mode"], "qil")
+        self.assertEqual(saved_after_qil["channel"], "local_qwen")
+        self.assertTrue(saved_after_qil["onboarding_done"])
+        self.server._on_setup_install_complete({"status": "completed", "engine": "qil", "qilPath": ""})
+        self.assertEqual(self.server.storage.get_internal_settings()["local_qil_path"], str(fake_qil))
+
+        # 4. UP-38: DELETE last run returns 400 WITHOUT cancelling active media ops/jobs; race returns deleted=True
+        only_sess = self.server.storage.create_session({"charIds": ["naiwa"], "title": "唯一版本测试"})
+        _, only_rid, _, _ = self.server.storage.begin_run_in_session(only_sess["id"], {"charIds": ["naiwa"]})
+        self.server.storage.append_item_to_run(
+            only_sess["id"], only_rid, {"id": "w_last_keep", "charId": "naiwa", "label": "最后一张", "image": "data/outputs/last.png"}
+        )
+        with (
+            mock.patch.object(self.server, "cancel_media_ops_for_works") as m_cm,
+            mock.patch.object(self.server.jobs, "cancel_jobs_for_run") as m_cj,
+            mock.patch.object(self.server.video_jobs, "cancel_jobs_for_run") as m_cvj,
+        ):
+            r_last = requests.delete(f"{self.base}/api/sessions/{only_sess['id']}/runs/{only_rid}", timeout=5)
+            self.assertEqual(r_last.status_code, 400, r_last.text)
+            m_cm.assert_not_called()
+            m_cj.assert_not_called()
+            m_cvj.assert_not_called()
+
+        _, second_rid, _, _ = self.server.storage.begin_run_in_session(only_sess["id"], {"charIds": ["naiwa"]})
+        self.server.storage.append_item_to_run(
+            only_sess["id"], second_rid, {"id": "w_race_del", "charId": "naiwa", "label": "竞态版本", "image": "data/outputs/race.png"}
+        )
+        with mock.patch.object(self.server.storage, "delete_run", return_value="not_found"):
+            r_race = requests.delete(f"{self.base}/api/sessions/{only_sess['id']}/runs/{second_rid}", timeout=5)
+            self.assertEqual(r_race.status_code, 200, r_race.text)
+            self.assertIs(r_race.json().get("deleted"), True)
+
+        # 5. UP-56: create_session normalizes scenePresetId to "free" for non-world styleMode or cross-style/unknown preset
+        first_scene = self.server.presets.scenes[0]
+        other_style = next(
+            (st["id"] for st in self.server.presets.styles if st["id"] != first_scene.get("style_id")),
+            None,
+        )
+        s_custom = self.server.storage.create_session(
+            {"charIds": ["naiwa"], "styleMode": "custom", "worldId": first_scene["style_id"], "scenePresetId": first_scene["id"]}
+        )
+        self.assertEqual(s_custom["scenePresetId"], "free")
+        s_ref = self.server.storage.create_session(
+            {"charIds": ["naiwa"], "styleMode": "ref", "worldId": first_scene["style_id"], "scenePresetId": first_scene["id"]}
+        )
+        self.assertEqual(s_ref["scenePresetId"], "free")
+        if other_style is not None:
+            s_cross = self.server.storage.create_session(
+                {"charIds": ["naiwa"], "styleMode": "world", "worldId": other_style, "scenePresetId": first_scene["id"]}
+            )
+            self.assertEqual(s_cross["scenePresetId"], "free")
+        s_valid = self.server.storage.create_session(
+            {"charIds": ["naiwa"], "styleMode": "world", "worldId": first_scene["style_id"], "scenePresetId": first_scene["id"]}
+        )
+        self.assertEqual(s_valid["scenePresetId"], first_scene["id"])
 
 
 if __name__ == "__main__":
