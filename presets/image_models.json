@@ -26,11 +26,12 @@
     },
     {
       "id": "openai_generations",
-      "label": "通用文生图 / 火山 Seedream / 硅基流动（/v1/images/generations）",
-      "endpoint_hint": "POST {base}/images/generations",
+      "label": "通用文生图 / 火山 Seedream / 硅基流动 / 智谱 CogView（/v1/images/generations）",
+      "endpoint_hint": "POST {base}/images/generations（智谱 open.bigmodel.cn/api/paas/v4、百炼 /compatible-mode/v1 均适用）",
       "default_api_base": "https://api.openai.com/v1",
       "default_model": "dall-e-3",
-      "default_auth_mode": "bearer"
+      "default_auth_mode": "bearer",
+      "compat_notes": "支持 OpenAI dall-e-3、硅基流动、火山方舟 / BytePlus Seedream、智谱 CogView，以及百炼 / QwenCloud 国际版 /compatible-mode/v1；纯文生图模型不会附带参考图。"
     },
     {
       "id": "openai_chat",
@@ -38,7 +39,9 @@
       "endpoint_hint": "POST {base}/chat/completions",
       "default_api_base": "https://openrouter.ai/api/v1",
       "default_model": "google/gemini-2.5-flash-image",
-      "default_auth_mode": "bearer"
+      "default_auth_mode": "bearer",
+      "model_aliases": ["nano-banana", "gemini-nano-banana-3", "google/gemini-2.5-flash-image"],
+      "compat_notes": "适用于 OpenRouter 及按对话格式返回图片的聚合站（含 nano-banana 等 Gemini 图像别名）。"
     },
     {
       "id": "gemini_native",
@@ -46,15 +49,28 @@
       "endpoint_hint": "POST {base}/v1beta/models/{model}:generateContent",
       "default_api_base": "https://generativelanguage.googleapis.com",
       "default_model": "gemini-2.5-flash-image",
-      "default_auth_mode": "x_goog_api_key"
+      "default_auth_mode": "x_goog_api_key",
+      "model_aliases": ["nano-banana", "gemini-nano-banana-3", "gemini-2.5-flash-image"],
+      "compat_notes": "官方 Google 与 /v1beta 反代路径均自动识别（含 nano-banana 别名）；若路径含 /openai 则改走 OpenAI 兼容协议。"
     },
     {
       "id": "dashscope_image",
-      "label": "阿里云百炼通义万相 / 千问图像（异步任务）",
-      "endpoint_hint": "POST {base}/services/aigc/text2image/image-synthesis",
+      "label": "阿里云百炼 / QwenCloud 国际版（万相 / 千问图像）",
+      "endpoint_hint": "同步多模态（qwen-image-max / z-image-turbo / wan2.7-image / wan2.6-image）：POST {base}/services/aigc/multimodal-generation/generation；旧版文生图异步（wanx2.1-*）：POST {base}/services/aigc/text2image/image-synthesis；图像翻译（qwen-mt-image）须走专用参数与端点",
       "default_api_base": "https://dashscope.aliyuncs.com/api/v1",
       "default_model": "wanx2.1-t2i-turbo",
-      "default_auth_mode": "bearer"
+      "default_auth_mode": "bearer",
+      "model_routing_hints": {
+        "multimodal_sync_models": ["qwen-image-max", "qwen-image-plus", "qwen-image", "z-image-turbo", "wan2.7-image", "wan2.6-image"],
+        "legacy_t2i_async_models": ["wanx2.1-t2i-turbo", "wanx2.1-t2i-plus"],
+        "translation_models": ["qwen-mt-image"],
+        "compatible_endpoints": [
+          "https://dashscope.aliyuncs.com/api/v1",
+          "https://dashscope-intl.aliyuncs.com/api/v1",
+          "https://maas.qianwenaiapi.com/api/v1"
+        ],
+        "openai_compat_note": "若填 /compatible-mode/v1（含 QwenCloud 国际版），请改走 openai_generations / openai_edits 协议；wan2.6-image 图文混排开关为 parameters.enable_interleave，或区分异步 image-generation/generation。"
+      }
     },
     {
       "id": "bfl_flux",
@@ -83,10 +99,11 @@
     {
       "id": "pollinations",
       "label": "Pollinations 免费直出（GET 图片流）",
-      "endpoint_hint": "GET {base}/prompt/{text}",
+      "endpoint_hint": "旧版：GET {base}/prompt/{text}；新版 gen.pollinations.ai：GET {base}/image/{text}",
       "default_api_base": "https://image.pollinations.ai",
       "default_model": "flux",
       "default_auth_mode": "none"
     }
-  ]
+  ],
+  "provider_compat_note": "当前原生支持以上 10 项协议模式（含阿里云百炼 / QwenCloud 国际版原生、智谱 CogView 通用文生图、Gemini / nano-banana 等别名）。MiniMax 原生生图、魔搭 ModelScope、PPIO、DMXAPI、AiHubMix、TokenHub 等专用方言尚未内置原生适配器，填写时请确认中转站是否提供 OpenAI / Gemini 兼容端点。"
 }

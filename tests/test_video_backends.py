@@ -850,7 +850,7 @@ class TestVideoAdapters(unittest.TestCase):
                 ds.submit_task(VideoGenRequest(prompt="不重提", mode="i2v", first_frame=self.first_img), "wan2.6-i2v-flash")
             self.assertEqual(mock_raw.call_count, 1)
 
-        # generate_video retries transient poll errors then cancels on exceeding 5 consecutive failures
+        # VID-22: 6 consecutive raw transient network errors MUST preserve recovery record & NOT auto-cancel remote paid task
         volc = VolcSeedanceAdapter({"video_api_base": f"{self.mock.base}/api/v3", "video_api_key": "k", "video_model": "doubao-seedance-2-6-flash-261215"})
         volc.poll_interval_min = 0.01
         volc.poll_interval_max = 0.02
@@ -860,10 +860,16 @@ class TestVideoAdapters(unittest.TestCase):
             patch.object(volc, "cancel_task", return_value=True) as mock_cancel,
             patch.object(volc, "_sleep_interruptible"),
         ):
-            with self.assertRaises(RuntimeError):
+            with self.assertRaises(Exception) as net_ctx:
                 volc.generate_video(VideoGenRequest(prompt="重试耗尽", mode="t2v"), self.tmp_dir / "never.mp4")
+            from app.backends import CloudAPIError
+
+            self.assertIsInstance(net_ctx.exception, CloudAPIError)
+            self.assertEqual(net_ctx.exception.category, "network")
+            self.assertTrue(net_ctx.exception.retryable)
+            self.assertIn("t-flaky", str(net_ctx.exception))
             self.assertEqual(mock_poll.call_count, 6)
-            mock_cancel.assert_called_once_with("t-flaky", "doubao-seedance-2-6-flash-261215")
+            mock_cancel.assert_not_called()
 
         # C18: expired / canceled / cancelled / empty status + OpenAI NaN/bool progress
         oai = OpenAIVideoAdapter({"video_api_base": f"{self.mock.base}/v1", "video_api_key": "sk-test"})
@@ -1044,6 +1050,379 @@ class TestVideoAdapters(unittest.TestCase):
                 download_video_safely("https://example.com/v.mp4", cancel_dst, cancel_event=cancel_ev)
         self.assertFalse(cancel_dst.exists())
         self.assertEqual(list(self.tmp_dir.glob(".cancel_dl.mp4.*")), [])
+
+    def test_stage2_video_security_failover_and_contracts(self) -> None:
+        from app import cloud_http
+        from app.backends import CloudAPIError
+        from app.video_backends import (
+            VALID_VIDEO_DIALECTS,
+            _AppShutdownPause,
+            _infer_concrete_ratio,
+            _parse_json_safe,
+            _resolve_video_ips,
+            download_video_with_meta,
+            prepare_resized_jpeg_bytes,
+        )
+
+        # BE-CONTRACT-03: exported VALID_VIDEO_DIALECTS matches presets/video_models.json (9 dialects)
+        cat = load_video_models_catalog(REPO_ROOT)
+        openai_spec = next(p for p in cat["providers"] if p["id"] == "openai_video")
+        self.assertEqual(set(VALID_VIDEO_DIALECTS), {d["id"] for d in openai_spec["dialects"]})
+
+        # VID-01: SSRF blocked BEFORE proxy fallback for hex/decimal/octal/shortened IPs, localhost & DNS rebind
+        rebind_info = [(0, 0, 0, "", ("169.254.169.254", 443))]
+        with (
+            patch("app.cloud_http.should_use_proxy", return_value=True),
+            patch("socket.getaddrinfo", return_value=rebind_info),
+        ):
+            for bad_url in (
+                "https://localhost/api/v1",
+                "https://foo.localhost/api/v1",
+                "https://0x7f000001/api/v1",
+                "https://2130706433/api/v1",
+                "https://0177.0.0.1/api/v1",
+                "https://127.1/api/v1",
+                "https://0xa9fea9fe/latest/meta-data",
+                "https://2852039166/latest/meta-data",
+                "https://evil-rebind.example/api/v1",
+            ):
+                self.assertEqual(_resolve_video_ips(bad_url, allow_loopback=False), [], f"Should block {bad_url}")
+
+        # PARSE-01: download_video_with_meta ip_resolver forwards narrowed allow_private_lan=False
+        captured: dict[str, Any] = {}
+
+        def _fake_dl(*args: Any, **kwargs: Any) -> dict[str, Any]:
+            resolver = kwargs["ip_resolver"]
+            captured["sig"] = resolver
+            with patch("app.video_backends._resolve_video_ips", return_value=[]) as mock_res:
+                resolver("http://192.168.1.1/v.mp4", allow_loopback=False, allow_private_lan=False)
+                captured["call_kwargs"] = mock_res.call_args.kwargs
+            return {"path": str(self.tmp_dir / "stub.mp4"), "bytes_size": 0, "final_url": "", "is_hls": False}
+
+        with patch("app.cloud_media.download_media_safely", side_effect=_fake_dl):
+            download_video_with_meta("https://example.com/v.mp4", self.tmp_dir / "stub.mp4", allow_private_lan=True)
+        self.assertEqual(captured["call_kwargs"]["allow_private_lan"], False)
+
+        # VID-02: key-pool failover rotates past failing key and exports winning key_index (no plaintext secret)
+        ds_pool = DashScopeWanAdapter(
+            {
+                "video_api_base": f"{self.mock.base}/api/v1",
+                "video_api_key": "badkey1111,goodkey2222",
+                "video_model": "wan2.6-t2v",
+            }
+        )
+        ds_pool.poll_interval_min = 0.01
+        ds_pool.poll_interval_max = 0.02
+        seen_auths: list[str] = []
+
+        def _key_submit(req: VideoGenRequest, model: str, **kw: Any) -> str:
+            auth = ds_pool._auth_headers().get("Authorization", "")
+            seen_auths.append(auth)
+            if "badkey1111" in auth:
+                raise CloudAPIError("invalid key", category="auth", status_code=401)
+            return "ds-task-key2"
+
+        VideoPollResult_stub = __import__("app.video_backends", fromlist=["VideoPollResult"]).VideoPollResult(
+            status="succeeded", video_url=f"{self.mock.base}/media/ok.mp4"
+        )
+        with (
+            patch.object(ds_pool, "submit_task", side_effect=_key_submit),
+            patch.object(ds_pool, "poll_task", return_value=VideoPollResult_stub),
+        ):
+            ds_pool.generate_video(VideoGenRequest(prompt="test", mode="t2v"), self.tmp_dir / "keypool.mp4")
+        self.assertEqual(seen_auths, ["Bearer badkey1111", "Bearer goodkey2222"])
+        exported_pool = ds_pool.export_task_meta("ds-task-key2")
+        self.assertEqual(exported_pool["key_index"], 1)
+        self.assertNotIn("goodkey2222", json.dumps(exported_pool))
+        ds_reborn = DashScopeWanAdapter(
+            {
+                "video_api_base": f"{self.mock.base}/api/v1",
+                "video_api_key": "badkey1111,goodkey2222",
+                "video_model": "wan2.6-t2v",
+            }
+        )
+        ds_reborn.import_task_meta("ds-task-key2", exported_pool)
+        self.assertEqual(ds_reborn._active_api_key(), "goodkey2222")
+
+        # VID-03: _auth_headers respects video_auth_mode and allows empty key when auth_mode="none"
+        for cls in (DashScopeWanAdapter, MiniMaxVideoAdapter, VolcSeedanceAdapter):
+            ad_x = cls({"video_api_base": f"{self.mock.base}/api/v1", "video_api_key": "tok-1234", "video_auth_mode": "x_api_key"})
+            self.assertEqual(ad_x._auth_headers().get("X-API-Key"), "tok-1234")
+            self.assertNotIn("Authorization", ad_x._auth_headers())
+            ad_none = cls({"video_api_base": f"{self.mock.base}/api/v1", "video_api_key": "", "video_auth_mode": "none"})
+            ad_none._validate_base_and_key()
+            self.assertNotIn("Authorization", ad_none._auth_headers())
+
+        # VID-05: in-flight HTTP cancel during poll_task triggers remote cancel_task
+        volc_cancel = VolcSeedanceAdapter(
+            {"video_api_base": f"{self.mock.base}/api/v3", "video_api_key": "vk", "video_model": "doubao-seedance-2-6-flash-261215"}
+        )
+        with (
+            patch.object(volc_cancel, "poll_task", side_effect=InterruptedError("cancelled in flight")),
+            patch.object(volc_cancel, "cancel_task", return_value=True) as mock_del,
+        ):
+            with self.assertRaises(InterruptedError):
+                volc_cancel.resume_from_task_id("tid-inflight", "doubao-seedance-2-6-flash-261215", self.tmp_dir / "x.mp4")
+            mock_del.assert_called_once_with("tid-inflight", "doubao-seedance-2-6-flash-261215")
+
+        # VID-06 + CS-PROV-04: backup_base rejects plaintext HTTP, switches on 503/conn error, never retries POST ReadTimeout, restores state on failure
+        ad_http_bak = DashScopeWanAdapter(
+            {
+                "video_api_base": "https://example.com/api/v1",
+                "video_backup_base": "http://93.184.216.34/api/v1",
+                "video_api_key": "k",
+            }
+        )
+        with self.assertRaises(RuntimeError):
+            ad_http_bak._validate_base_and_key()
+
+        ad_bak = DashScopeWanAdapter(
+            {
+                "video_api_base": f"{self.mock.base}/primary",
+                "video_backup_base": f"{self.mock.base}/backup",
+                "video_api_key": "k1,k2",
+                "video_model": "wan2.6-t2v",
+            }
+        )
+        ad_bak.poll_interval_min = 0.01
+        hit_bases: list[str] = []
+
+        def _bak_submit_503(req: VideoGenRequest, model: str, **kw: Any) -> str:
+            hit_bases.append(ad_bak.api_base)
+            if ad_bak.api_base.endswith("/primary"):
+                raise CloudAPIError("service unavailable", category="relay", status_code=503, retryable=True)
+            return "bak-tid-1"
+
+        with (
+            patch.object(ad_bak, "submit_task", side_effect=_bak_submit_503),
+            patch.object(ad_bak, "poll_task", return_value=VideoPollResult_stub),
+        ):
+            ad_bak.generate_video(VideoGenRequest(prompt="t", mode="t2v"), self.tmp_dir / "bak.mp4")
+        self.assertTrue(any(b.endswith("/backup") for b in hit_bases))
+
+        # POST ReadTimeout NEVER retries backup_base or 2nd key
+        ad_rt = DashScopeWanAdapter(
+            {
+                "video_api_base": f"{self.mock.base}/primary",
+                "video_backup_base": f"{self.mock.base}/backup",
+                "video_api_key": "k1,k2",
+                "video_model": "wan2.6-t2v",
+            }
+        )
+        with patch.object(ad_rt, "submit_task", side_effect=requests.exceptions.ReadTimeout("slow")) as mock_rt:
+            with self.assertRaises(CloudAPIError) as rt_ctx:
+                ad_rt.generate_video(VideoGenRequest(prompt="t", mode="t2v"), self.tmp_dir / "rt.mp4")
+            self.assertEqual(mock_rt.call_count, 1)
+            self.assertTrue(rt_ctx.exception.billed_or_submitted)
+            self.assertFalse(rt_ctx.exception.retryable)
+
+        # CS-PROV-04: failed submit after switching base & key restores instance state
+        ad_restore = DashScopeWanAdapter(
+            {
+                "video_api_base": f"{self.mock.base}/primary",
+                "video_backup_base": f"{self.mock.base}/backup",
+                "video_api_key": "k1,k2",
+                "video_model": "wan2.6-t2v",
+            }
+        )
+
+        def _fail_on_backup(req: VideoGenRequest, model: str, **kw: Any) -> str:
+            if ad_restore.api_base.endswith("/primary"):
+                raise CloudAPIError("bad auth", category="auth", status_code=401)
+            raise CloudAPIError("bad request", category="payload", status_code=400)
+
+        with patch.object(ad_restore, "submit_task", side_effect=_fail_on_backup):
+            with self.assertRaises(CloudAPIError):
+                ad_restore.generate_video(VideoGenRequest(prompt="t", mode="t2v"), self.tmp_dir / "rst.mp4")
+        self.assertEqual(ad_restore.api_base, f"{self.mock.base}/primary")
+        self.assertEqual(ad_restore._active_key_override, "")
+
+        # CS-PROV-05: MiniMax preserves /v1 suffix when exact_url=True
+        mm_exact = MiniMaxVideoAdapter(
+            {"video_api_base": "https://relay.example.com/custom-mm/v1#", "video_api_key": "k", "video_model": "MiniMax-H3-Lite"}
+        )
+        self.assertTrue(mm_exact.exact_url)
+        self.assertEqual(mm_exact.api_base, "https://relay.example.com/custom-mm/v1")
+
+        # CS-VID-04 + VID-14: MiniMax V2 catches base_resp 1004/1008; V1 S2V-01 omits duration/resolution & survives non-numeric status_code
+        mm_v2 = MiniMaxVideoAdapter({"video_api_base": self.mock.base, "video_api_key": "k", "video_model": "MiniMax-H3-Lite"})
+        for bcode, exp_cat in ((1004, "auth"), (1008, "billing")):
+            with patch.object(mm_v2, "_request_json", return_value=(200, {"base_resp": {"status_code": bcode, "status_msg": f"err-{bcode}"}})):
+                with self.assertRaises(CloudAPIError) as mm_ctx:
+                    mm_v2.submit_task(VideoGenRequest(prompt="t", mode="t2v"), "MiniMax-H3-Lite")
+                self.assertEqual(mm_ctx.exception.category, exp_cat)
+        with patch.object(mm_v2, "_request_json", return_value=(200, {"base_resp": {"status_code": "ERR", "status_msg": "bad"}})):
+            with self.assertRaises(CloudAPIError):
+                mm_v2.submit_task(VideoGenRequest(prompt="t", mode="t2v"), "MiniMax-Hailuo-2.3")
+        with patch.object(mm_v2, "_request_json", return_value=(200, {"base_resp": {"status_code": 0}, "task_id": "s2v-1"})) as mock_s2v:
+            mm_v2.submit_task(VideoGenRequest(prompt="t", mode="r2v", ref_images=[self.first_img], duration_sec=6, resolution="720P"), "S2V-01")
+            s2v_body = mock_s2v.call_args.kwargs["json"]
+            self.assertNotIn("duration", s2v_body)
+            self.assertNotIn("resolution", s2v_body)
+
+        # VID-07: unknown terminal statuses fail/moderate immediately; remote timeout/not_found never map to cancelled
+        oai_st = OpenAIVideoAdapter({"video_api_base": f"{self.mock.base}/v1", "video_api_key": "k"})
+        for raw_st, exp_st in (
+            ("moderation_blocked", "moderated"),
+            ("content_policy_violation", "moderated"),
+            ("terminated", "failed"),
+            ("system_error", "failed"),
+            ("timeout", "failed"),
+            ("timed_out", "failed"),
+            ("not_found", "failed"),
+            ("task not found", "failed"),
+        ):
+            with patch.object(oai_st, "_request_json_with_retry", return_value=(200, {"status": raw_st})):
+                self.assertEqual(oai_st.poll_task("t1", "sora-2").status, exp_st, raw_st)
+
+        # VID-09 + VID-19: strict test_connection rejects false positives & trailing-dot public host
+        ds_dot = DashScopeWanAdapter({"video_api_base": "https://dashscope.aliyuncs.com./api/v1", "video_api_key": "k", "video_model": "wan3.0-video"})
+        with self.assertRaises(ValueError):
+            ds_dot.validate_request(VideoGenRequest(prompt="t", mode="t2v"), "wan3.0-video")
+        for bad_url in ("https://example.com/api\r\n/v1", "https://example.com:0/api/v1"):
+            ad_ctl = DashScopeWanAdapter({"video_api_base": bad_url, "video_api_key": "k"})
+            with self.assertRaises(RuntimeError):
+                ad_ctl._validate_base_and_key()
+        ds_probe = DashScopeWanAdapter({"video_api_base": f"{self.mock.base}/api/v1", "video_api_key": "k"})
+        for code, payload in (
+            (400, {"request_id": "r1", "code": "InvalidApiKey.Expired", "message": "expired"}),
+            (400, {"request_id": "r2", "code": "Arrearage", "message": "overdue"}),
+            (200, {"code": "Arrearage", "message": "overdue"}),
+            (200, {"hello": "unrelated"}),
+        ):
+            with patch.object(ds_probe, "_request_json", return_value=(code, payload)):
+                self.assertFalse(ds_probe.test_connection()["ok"], f"{code} {payload}")
+        for code, payload in (
+            (404, {"detail": "Not Found"}),
+            (200, {"error": {"message": "unauthorized"}}),
+            (200, {}),
+        ):
+            with patch.object(mm_v2, "_request_json", return_value=(code, payload)):
+                self.assertFalse(mm_v2.test_connection()["ok"], f"mm {code} {payload}")
+        volc_probe = VolcSeedanceAdapter({"video_api_base": f"{self.mock.base}/api/v3", "video_api_key": "k"})
+        with patch.object(volc_probe, "_request_json", return_value=(200, {"foo": "bar"})):
+            self.assertFalse(volc_probe.test_connection()["ok"])
+
+        # VID-13: expired signed URL (HTTP 403) refreshes once via poll_task + resolve_download_url
+        ds_exp = DashScopeWanAdapter({"video_api_base": f"{self.mock.base}/api/v1", "video_api_key": "k"})
+        ds_exp.poll_interval_min = 0.01
+        poll_cls = __import__("app.video_backends", fromlist=["VideoPollResult"]).VideoPollResult
+        dl_calls: list[str] = []
+
+        def _fake_exp_dl(url: str, dst: Path, **kw: Any) -> dict[str, Any]:
+            dl_calls.append(url)
+            if len(dl_calls) == 1:
+                raise RuntimeError("下载云端媒体失败（HTTP 403）。")
+            dst.write_bytes(FAKE_MP4)
+            return {"path": str(dst), "bytes_size": len(FAKE_MP4), "final_url": url, "is_hls": False}
+
+        with (
+            patch.object(
+                ds_exp,
+                "poll_task",
+                side_effect=[
+                    poll_cls(status="succeeded", video_url="https://cdn.example/expired.mp4"),
+                    poll_cls(status="succeeded", video_url="https://cdn.example/fresh.mp4"),
+                ],
+            ) as mock_p,
+            patch("app.video_backends.download_video_with_meta", side_effect=_fake_exp_dl),
+        ):
+            r_exp = ds_exp.resume_from_task_id("tid-exp", "wan2.6-t2v", self.tmp_dir / "fresh.mp4")
+        self.assertEqual(mock_p.call_count, 2)
+        self.assertEqual(dl_calls, ["https://cdn.example/expired.mp4", "https://cdn.example/fresh.mp4"])
+        self.assertEqual(r_exp.source_url, "https://cdn.example/fresh.mp4")
+
+        # VID-16 + VID-23 + CS-PROV-08: error normalization, key-pool masking, JSON container filtering & priority
+        msg_pool = normalize_video_error("failed with key1_secret and key2_secret", "openai_video", 401, "key1_secret,key2_secret")
+        self.assertNotIn("key1_secret", msg_pool)
+        self.assertNotIn("key2_secret", msg_pool)
+        self.assertIn("余额或额度不足", normalize_video_error("insufficient_quota: 余额不足", "openai_video", 429))
+        self.assertIn("地区", normalize_video_error("Country, region, or territory not supported", "openai_video", 403))
+        self.assertIn("客户端", normalize_video_error("Unauthorized client detected", "openai_video", 401))
+        self.assertIn("余额或额度不足", normalize_video_error("payment required", "openai_video", 402))
+        self.assertIn("过大", normalize_video_error("Request Entity Too Large", "openai_video", 413))
+        self.assertIn("参数格式", normalize_video_error("Validation error", "openai_video", 422))
+        self.assertIn("中文或非英文", normalize_video_error(UnicodeEncodeError("latin-1", "钥匙", 0, 2, "bad"), "openai_video"))
+        raw_json_msg = normalize_video_error('{"error":{"code":"bad","message":"raw secret detail"}}', "openai_video", 500)
+        self.assertNotIn("{", raw_json_msg)
+        self.assertNotIn("raw secret detail", raw_json_msg)
+
+        # VID-17 + VID-18 + CS-VID-11: ratio/4K sizes, Volc 4k casing, adapter duration guards & cost guards
+        self.assertEqual(_resolution_ratio_to_dashscope_size("720P", "2:3"), "832*1248")
+        self.assertEqual(_resolution_ratio_to_dashscope_size("720P", "21:9"), "1680*720")
+        self.assertEqual(_parse_openai_size("720P", "2:3"), ("832x1248", (832, 1248)))
+        self.assertEqual(_parse_openai_size("4K", "16:9"), ("3840x2160", (3840, 2160)))
+        with patch.object(volc_probe, "_request_json", return_value=(200, {"id": "v4k"})) as mock_v4k:
+            volc_probe.submit_task(VideoGenRequest(prompt="t", mode="t2v", resolution="4K", seed=42), "doubao-seedance-2-6-261215")
+            v4k_body = mock_v4k.call_args.kwargs["json"]
+            self.assertEqual(v4k_body["resolution"], "4k")
+            self.assertEqual(v4k_body["seed"], 42)
+        with self.assertRaises(ValueError):
+            volc_probe.validate_request(VideoGenRequest(prompt="t", mode="t2v", ratio="2:3"), "doubao-seedance-2-6-261215")
+        for model_name, bad_dur in (("wan2.2-i2v-flash", 15), ("wan2.5-i2v-preview", 7), ("wan2.6-i2v-flash", 1)):
+            with self.assertRaises(ValueError):
+                ds_probe.validate_request(VideoGenRequest(prompt="t", mode="i2v", first_frame=self.first_img, duration_sec=bad_dur), model_name)
+        for bad_dur in (True, float("nan"), float("inf"), "abc", 999999):
+            c = estimate_video_cost(cat, "dashscope_wan", "wan2.6-i2v-flash", bad_dur, "720P")  # type: ignore[arg-type]
+            self.assertFalse(c["known"])
+        cat_neg = dict(cat, usd_to_cny=-5)
+        self.assertGreater(estimate_video_cost(cat_neg, "minimax_video", "MiniMax-H3-Lite", 5, "480P")["estimated_cny"], 0)
+        self.assertTrue(estimate_video_cost(cat, "openai_video", "sora-2", 4, "720P")["known"])
+
+        # VID-20: uniform aspect-ratio scaling & decimal MB limit & prepare_resized_jpeg_bytes max_bytes
+        import os as _os
+
+        noisy = self.tmp_dir / "noisy_strip.png"
+        Image.frombytes("RGB", (1024, 128), _os.urandom(1024 * 128 * 3)).save(noisy, "PNG")
+        b64_ok = prepare_video_init_image_b64(noisy, max_bytes=45 * 1024)
+        with Image.open(io.BytesIO(base64.b64decode(b64_ok.split(",", 1)[1]))) as out_im:
+            ratio_out = out_im.width / float(out_im.height)
+            self.assertAlmostEqual(ratio_out, 8.0, delta=0.5)
+        with self.assertRaises(RuntimeError) as lim_ctx:
+            prepare_video_init_image_b64(noisy, max_bytes=1 * 1024)
+        self.assertNotIn("0 MB", str(lim_ctx.exception))
+        resized = prepare_resized_jpeg_bytes(noisy, (512, 512), max_bytes=60 * 1024)
+        self.assertLessEqual(len(resized), 60 * 1024)
+
+        # CS-EDGE-02: cancel_event takes precedence over shutdown_event
+        ev_c = threading.Event()
+        ev_s = threading.Event()
+        ev_c.set()
+        ev_s.set()
+        with self.assertRaises(InterruptedError):
+            ds_probe._sleep_interruptible(1.0, ev_c, ev_s)
+        ev_c.clear()
+        with self.assertRaises(_AppShutdownPause):
+            ds_probe._sleep_interruptible(1.0, ev_c, ev_s)
+
+        # CS-EDGE-03: _infer_concrete_ratio applies EXIF orientation (Orientation 6 swaps 240x120 -> 16:9)
+        exif_img = self.tmp_dir / "exif6.jpg"
+        raw_im = Image.new("RGB", (120, 240), (10, 200, 10))
+        exif = raw_im.getexif()
+        exif[0x0112] = 6
+        raw_im.save(exif_img, "JPEG", exif=exif)
+        self.assertEqual(_infer_concrete_ratio(exif_img, "adaptive"), "16:9")
+
+        # CS-EDGE-06: _parse_json_safe honors Content-Type charset=gbk
+        gbk_resp = MagicMock()
+        gbk_resp.headers = {"Content-Type": "application/json; charset=gbk"}
+        gbk_bytes = json.dumps({"msg": "余额不足"}, ensure_ascii=False).encode("gbk")
+        gbk_resp._content = gbk_bytes
+        gbk_resp._content_consumed = True
+        with patch("app.cloud_http.decode_response_content", return_value=gbk_bytes):
+            self.assertEqual(_parse_json_safe(gbk_resp)["msg"], "余额不足")
+
+        # CS-VID-11: video_succeeded audit snapshot written even when download fails
+        audit_dir = self.tmp_dir / "audit_data"
+        ds_aud = DashScopeWanAdapter({"video_api_base": f"{self.mock.base}/api/v1", "video_api_key": "k"}, data_dir=audit_dir)
+        with (
+            patch.object(ds_aud, "poll_task", return_value=poll_cls(status="succeeded", video_url="https://cdn.example/fail.mp4")),
+            patch("app.video_backends.download_video_with_meta", side_effect=RuntimeError("dl fail")),
+        ):
+            with self.assertRaises(RuntimeError):
+                ds_aud.resume_from_task_id("tid-aud-1", "wan2.6-i2v-flash", self.tmp_dir / "aud.mp4", duration_sec=5, resolution="720P")
+        audit_lines = (audit_dir / "logs" / "cloud_audit.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertTrue(any(json.loads(ln).get("kind") == "video_succeeded" and json.loads(ln).get("task_id") == "tid-aud-1" for ln in audit_lines))
 
 
 if __name__ == "__main__":

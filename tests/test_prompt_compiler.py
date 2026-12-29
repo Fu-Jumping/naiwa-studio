@@ -1794,6 +1794,166 @@ class TestPromptCompiler(unittest.TestCase):
         self.assertNotIn("物品稳放地面", t_m4.instruction)
         self.assertNotIn("安静闭嘴一字微笑不露舌", t_m4.instruction)
 
+    def test_img12_and_img15_cloud_instruction_rewriting(self) -> None:
+        from app.prompt_compiler import compile_cloud_instruction
+
+        # IMG-15: sticker, craft, ref, world, custom, board-drop never leak "目标画幅" or "<image1>"
+        cases = [
+            CompileRequest(char_ids=["naiwa"], creation_type="sticker", scene_text="开心吃火锅", ratio="1:1"),
+            CompileRequest(char_ids=["naiwa", "naidan"], gen_mode="group", creation_type="sticker", ratio="4:3"),
+            CompileRequest(char_ids=["naiwa"], style_mode="world", style_id="clay_stopmotion", scene_text="在咖啡馆喝拿铁", ratio="3:4"),
+            CompileRequest(char_ids=["naidou"], style_mode="custom", custom_style_text="乐高积木质感", scene_text="阳光木桌", ratio="4:3"),
+            CompileRequest(char_ids=["naiwa"], style_mode="ref", style_ref_path=REPO_ROOT / "assets" / "styles" / "shuimo_ink.jpg", scene_text="竹林品茶", ratio="4:3"),
+            CompileRequest(char_ids=["naiwa"], style_mode="world", style_id="ukiyoe_woodblock", scene_text="深夜拉面摊吃拉面", ratio="3:4"),
+            CompileRequest(
+                char_ids=["naiwa"],
+                style_mode="world",
+                style_id="impressionist_oil",
+                scene_preset_id="pond_fishing",
+                scene_text=next(p["text"] for p in self.presets.scenes if p["id"] == "pond_fishing"),
+                ratio="3:4",
+            ),
+        ]
+        for req in cases:
+            task = compile_generation_tasks(req, self.presets)[0]
+            dropped = compile_cloud_instruction(task, protocol="openai_edits", dropped_blank_canvas=True)
+            self.assertNotIn("目标画幅", dropped, task.reference_strategy)
+            self.assertNotIn("<image", dropped, task.reference_strategy)
+            self.assertNotIn("参考 的【", dropped, task.reference_strategy)
+
+            # IMG-12: pure text-to-image (supports_refs=False) strips all ref-image numbering & 3-view cues
+            noref = compile_cloud_instruction(
+                task,
+                protocol="openai_generations",
+                dropped_blank_canvas=True,
+                supports_refs=False,
+                char_anchors=["暖黄圆润卡通奶蛙，浅米白肚皮"],
+            )
+            for forbidden in ("<image", "目标画幅", "第 1 张", "第 2 张", "参考图", "三视图", "严格忠实）"):
+                self.assertNotIn(forbidden, noref, f"Unexpected {forbidden!r} in {noref}")
+            self.assertIn("暖黄圆润卡通奶蛙，浅米白肚皮", noref)
+            self.assertIn("纯文字描述", noref)
+
+        # IMG-12 backward compatibility: default supports_refs=True preserves dashscope_image passthrough
+        sample_task = compile_generation_tasks(cases[0], self.presets)[0]
+        self.assertEqual(
+            compile_cloud_instruction(sample_task, protocol="dashscope_image", dropped_blank_canvas=True),
+            sample_task.instruction,
+        )
+        # supports_refs=False still rewrites even when protocol="dashscope_image" and dropped_blank_canvas=False
+        ds_noref = compile_cloud_instruction(
+            sample_task,
+            protocol="dashscope_image",
+            dropped_blank_canvas=False,
+            supports_refs=False,
+        )
+        self.assertNotIn("<image", ds_noref)
+        self.assertNotIn("参考图", ds_noref)
+
+    def test_be_contract_06_image_models_required_and_validated(self) -> None:
+        from app.presets_loader import VALID_AUTH_MODES, VALID_CLOUD_PROTOCOLS, VALID_KEY_POOL_MODES
+        from app.storage import (
+            VALID_AUTH_MODES as STORAGE_AUTH_MODES,
+            VALID_CLOUD_PROTOCOLS as STORAGE_CLOUD_PROTOCOLS,
+            VALID_KEY_POOL_MODES as STORAGE_KEY_POOL_MODES,
+        )
+
+        # Keep loader validation sets strictly aligned with app.storage
+        self.assertEqual(set(VALID_CLOUD_PROTOCOLS), set(STORAGE_CLOUD_PROTOCOLS))
+        self.assertEqual(set(VALID_AUTH_MODES), set(STORAGE_AUTH_MODES))
+        self.assertEqual(set(VALID_KEY_POOL_MODES), set(STORAGE_KEY_POOL_MODES))
+
+        # IMG-19 / CS-IMG-03 / CS-IMG-06 metadata present in image_models.json
+        protos = {p["id"]: p for p in self.presets.image_models["protocols"]}
+        self.assertIn("multimodal-generation/generation", protos["dashscope_image"]["endpoint_hint"])
+        self.assertIn("qwen-image-max", protos["dashscope_image"]["endpoint_hint"])
+        self.assertIn("z-image-turbo", protos["dashscope_image"]["endpoint_hint"])
+        self.assertIn("wan2.7-image", protos["dashscope_image"]["endpoint_hint"])
+        self.assertIn("/image/{text}", protos["pollinations"]["endpoint_hint"])
+        self.assertIn("nano-banana", protos["gemini_native"].get("model_aliases", []))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            shutil.copytree(REPO_ROOT / "presets", tmp_root / "presets")
+            img_path = tmp_root / "presets" / "image_models.json"
+            orig = img_path.read_text(encoding="utf-8")
+
+            # Missing image_models.json MUST fail loudly at load time
+            img_path.unlink()
+            with self.assertRaises(FileNotFoundError):
+                load_presets(tmp_root)
+
+            def _expect_img_fail(mutator) -> None:
+                data = json.loads(orig)
+                mutator(data)
+                img_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    load_presets(tmp_root)
+
+            _expect_img_fail(lambda d: d.__setitem__("schema_version", "1.0"))
+            _expect_img_fail(lambda d: d.pop("defaults"))
+            _expect_img_fail(lambda d: d["defaults"].__setitem__("protocol", "nonexistent_proto"))
+            _expect_img_fail(lambda d: d["defaults"].__setitem__("auth_mode", "bad_auth"))
+            _expect_img_fail(lambda d: d["defaults"].__setitem__("key_pool_mode", "bad_pool"))
+            _expect_img_fail(lambda d: d["protocols"][0].__setitem__("id", "unknown_proto"))
+            _expect_img_fail(lambda d: d["protocols"][0].__setitem__("default_auth_mode", "bad_auth"))
+            _expect_img_fail(lambda d: d["protocols"][0].__setitem__("default_api_base", "ftp://bad.example"))
+
+    def test_vid08_vid17_and_vid23_video_catalog_metadata(self) -> None:
+        vm = self.presets.video_models
+        r2v_models = []
+        audio_models = []
+        for prov in vm["providers"]:
+            for m in prov["models"]:
+                if "r2v" in m.get("modes", []):
+                    r2v_models.append((prov["id"], m["id"], m.get("max_ref_images")))
+                if m.get("supports_audio_toggle"):
+                    audio_models.append((prov["id"], m))
+                if prov["id"] == "volc_seedance":
+                    # VID-17: lowercase 4k and explicit supported_ratios (21:9 yes, 2:3 no)
+                    self.assertNotIn("4K", m["resolutions"], m["id"])
+                    self.assertNotIn("4K", m["pricing"]["rates"], m["id"])
+                    ratios = m.get("supported_ratios") or []
+                    self.assertIn("21:9", ratios, m["id"])
+                    self.assertNotIn("2:3", ratios, m["id"])
+
+        # VID-08: all 20 r2v models declare positive integer max_ref_images (S2V-01 == 1)
+        self.assertEqual(len(r2v_models), 20)
+        for pid, mid, cap in r2v_models:
+            self.assertIsInstance(cap, int, f"{pid}/{mid} missing max_ref_images")
+            self.assertGreater(cap, 0, f"{pid}/{mid} invalid max_ref_images={cap}")
+            if mid == "S2V-01":
+                self.assertEqual(cap, 1)
+
+        # VID-23: all 27 audio-toggle models define _silent & _audio plus backward-compatible base keys
+        self.assertEqual(len(audio_models), 27)
+        for pid, m in audio_models:
+            rates = m["pricing"]["rates"]
+            for res in m["resolutions"]:
+                self.assertIn(f"{res}_silent", rates, f"{pid}/{m['id']} missing {res}_silent")
+                self.assertIn(f"{res}_audio", rates, f"{pid}/{m['id']} missing {res}_audio")
+                if m["id"] != "wan2.6-i2v-flash":
+                    self.assertIn(res, rates, f"{pid}/{m['id']} dropped legacy base key {res}")
+            if m["id"] == "doubao-seedance-1-5-pro-251215":
+                self.assertLess(rates["720p_silent"], rates["720p_audio"])
+
+        # Loader strictly rejects missing max_ref_images on r2v or missing audio split rates
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            shutil.copytree(REPO_ROOT / "presets", tmp_root / "presets")
+            vm_path = tmp_root / "presets" / "video_models.json"
+            orig = vm_path.read_text(encoding="utf-8")
+
+            def _expect_vm_fail(mutator) -> None:
+                data = json.loads(orig)
+                mutator(data)
+                vm_path.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    load_presets(tmp_root)
+
+            _expect_vm_fail(lambda d: d["providers"][0]["models"][1].pop("max_ref_images"))
+            _expect_vm_fail(lambda d: d["providers"][0]["models"][1]["pricing"]["rates"].pop("720P_silent"))
+
 
 if __name__ == "__main__":
     unittest.main()

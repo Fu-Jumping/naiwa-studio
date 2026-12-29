@@ -1776,24 +1776,8 @@ def compile_video_prompt(
     }
 
 
-def compile_cloud_instruction(
-    task: CompiledTask,
-    *,
-    protocol: str = "openai_edits",
-    dropped_blank_canvas: bool = False,
-) -> str:
-    """Compile a cloud-friendly prompt without touching local Qwen `compile_task()` snapshots.
-
-    Handles both `dropped_blank_canvas=True` (strips `<image1>` blank canvas framing sentences and
-    shifts `<imageN>` down) and `solid_white_canvas` stickers (never emits contradictory anti-white text).
-    """
-    text = str(task.instruction or "").strip()
-    if not text:
-        return text
-    if protocol == "dashscope_image" or not dropped_blank_canvas:
-        return text
-
-    is_white_sticker = bool(
+def _is_white_sticker_task(task: CompiledTask, text: str) -> bool:
+    return bool(
         task.canvas_color == (255, 255, 255)
         and (
             "纯白" in text
@@ -1804,30 +1788,150 @@ def compile_cloud_instruction(
         )
     )
 
+
+def _strip_ref_language(text: str) -> str:
+    """Remove `<imageN>`, numbered ref-image hints, and 3-view sheet cues for pure text-to-image."""
     cleaned = text
-    # Cover real template phrasings (including optional "的")
+    # Strip blank-canvas openers cleanly without leaving placeholder words
     cleaned = re.sub(
-        r"在\s*<image1>\s*的?(?:空白(?:画布|背景)?|纯[白黑灰]色?(?:的)?(?:画布|背景)?|画布)上(?:全新)?(?:构图|绘制|创作)[，,。；;]?",
-        "全新构图绘制：",
+        r"在\s*<image1>\s*(?:的\s*(?:纯净|空白|纯[白黑灰]色?)+\s*(?:的)?\s*(?:画布|背景)|的\s*(?:画布|背景))?\s*上\s*",
+        "",
         cleaned,
     )
+    cleaned = re.sub(r"参考\s*<image1>\s*的\s*(【[^】]+】)", r"整体采用\1", cleaned)
+    cleaned = re.sub(
+        r"(?:以|参考|使用)\s*<image1>\s*(?:作为|为)?(?:空白)?(?:画布|底图|参考图)[，,。；;]?",
+        "",
+        cleaned,
+    )
+    # Strip style / character image-index clauses while keeping natural Chinese descriptions
+    cleaned = re.sub(
+        r"画风与媒介严格继承\s*(?:<image\d+>|第\s*\d+\s*张(?:参考)?图)\s*的",
+        "画风与媒介采用",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"色调与媒介仅借用\s*(?:<image\d+>|第\s*\d+\s*张(?:参考)?图)\s*的艺术配色与纸张/笔触纹理[，,]\s*并用该色调重新绘制上述全新场景与角色",
+        "色调与媒介按以下艺术配色与纸张/笔触纹理绘制上述全新场景与角色",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"色调与媒介仅借用\s*(?:<image\d+>|第\s*\d+\s*张(?:参考)?图)\s*的",
+        "色调与媒介参考",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"绝对不要(?:沿用|照搬)\s*(?:<image\d+>|第\s*\d+\s*张(?:参考)?图)\s*原有的[^；。]*[，,]?",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"完全放弃\s*(?:<image\d+>|第\s*\d+\s*张(?:参考)?图)\s*原有的[^，；。]*[，,]?",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"采用\s*(?:<image\d+>|第\s*\d+\s*张(?:参考)?图)\s*中的",
+        "主角为",
+        cleaned,
+    )
+    cleaned = re.sub(
+        r"仅保留\s*(?:<image\d+>|第\s*\d+\s*张(?:参考)?图)\s*角色（([^）]+)）的",
+        r"主角\1保持",
+        cleaned,
+    )
+    cleaned = re.sub(r"\s*(?:<image\d+>|第\s*\d+\s*张(?:参考)?图)\s*的\s*", "", cleaned)
+    cleaned = re.sub(r"(?:请)?(?:严格)?参考\s*第\s*\d+\s*张(?:参考)?图[，,。；;]?", "", cleaned)
+    cleaned = re.sub(r"第\s*\d+\s*张(?:参考)?图", "", cleaned)
+    cleaned = re.sub(r"<image\d+>", "", cleaned)
+    cleaned = re.sub(
+        r"或保留白底三视图|[，,、]\s*不要白底三视图|切勿原样照搬三视图排版(?:或保留空白底图)?|保留白底三视图|不要白底三视图|白底三视图|三视图",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(r"严格忠实参考图中的", "保持清晰的", cleaned)
+    cleaned = re.sub(r"严格忠实参考图", "协调准确", cleaned)
+    cleaned = re.sub(r"严格保持参考图", "严格保持", cleaned)
+    cleaned = re.sub(r"保持参考图原本的", "保持", cleaned)
+    cleaned = re.sub(r"保持参考图标志性", "保持标志性", cleaned)
+    cleaned = re.sub(r"顺应参考图原本", "顺应", cleaned)
+    cleaned = re.sub(r"参考图中的|参考图的|参考图", "", cleaned)
+    cleaned = re.sub(r"目标画幅", "", cleaned)
+    cleaned = re.sub(r"[，,]\s*([；;。])", r"\1", cleaned)
+    cleaned = re.sub(r"([：:；;])\s*[，,；;]+", r"\1", cleaned)
+    cleaned = re.sub(r"[，,]{2,}", "，", cleaned)
+    cleaned = re.sub(r"[；;]{2,}", "；", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ，,；;")
+    return cleaned
+
+
+def compile_cloud_instruction(
+    task: CompiledTask,
+    *,
+    protocol: str = "openai_edits",
+    dropped_blank_canvas: bool = False,
+    supports_refs: bool = True,
+    char_anchors: list[str] | None = None,
+) -> str:
+    """Compile a cloud-friendly prompt without touching local Qwen `compile_task()` snapshots.
+
+    Handles `supports_refs=False` (strips all numbered reference-image / 3-view wording for pure
+    text-to-image protocols), `dropped_blank_canvas=True` (strips `<image1>` blank canvas framing
+    across sticker/world/custom/ref/craft templates and shifts `<imageN>` down), and
+    `solid_white_canvas` stickers (never emits contradictory anti-white text).
+    """
+    text = str(task.instruction or "").strip()
+    if not text:
+        return text
+
+    is_white_sticker = _is_white_sticker_task(task, text)
+
+    if not supports_refs:
+        cleaned = _strip_ref_language(text)
+        extra_anchors = [
+            str(a).strip(" ，,；;。")
+            for a in (char_anchors or [])
+            if str(a).strip(" ，,；;。") and str(a).strip(" ，,；;。") not in cleaned
+        ]
+        if extra_anchors:
+            anchor_clause = f"角色外观特征：{'；'.join(extra_anchors)}；"
+            cleaned = f"{anchor_clause}{cleaned}" if cleaned else anchor_clause.rstrip("；")
+        if is_white_sticker:
+            prefix = "请根据以下纯文字描述绘制一张干净的纯白背景角色插画/表情包："
+        else:
+            prefix = "请根据以下纯文字描述全新创作一张完整插画："
+        return f"{prefix}{cleaned}"
+
+    if protocol == "dashscope_image" or not dropped_blank_canvas:
+        return text
+
+    cleaned = text
+    # Cover every template opener: sticker ("纯净纯白色画布上居中绘制"), craft ("在 <image1> 上全新构图创作"),
+    # ref ("在 <image1> 的画布上严格按以下新场景..."), world/custom/board-drop
+    cleaned = re.sub(
+        r"在\s*<image1>\s*(?:的\s*(?:纯净|空白|纯[白黑灰]色?)+\s*(?:的)?\s*(?:画布|背景)|的\s*(?:画布|背景))?\s*上\s*",
+        "",
+        cleaned,
+    )
+    cleaned = re.sub(r"参考\s*<image1>\s*的\s*(【[^】]+】)", r"整体采用\1", cleaned)
     cleaned = re.sub(
         r"(?:以|参考|使用)\s*<image1>\s*(?:作为|为)?(?:空白)?(?:画布|底图)[，,。；;]?",
         "",
         cleaned,
     )
-    cleaned = cleaned.replace("<image1>", "目标画幅")
 
     # Shift `<imageN>` (N >= 2) down by 1 to match the stripped cloud reference image list
     def _shift_tag(match: re.Match[str]) -> str:
         idx = int(match.group(1))
         if idx >= 2:
             return f"第 {idx - 1} 张参考图"
-        return "目标画幅"
+        return ""
 
     cleaned = re.sub(r"<image(\d+)>", _shift_tag, cleaned)
+    cleaned = re.sub(r"[，,]\s*([；;。])", r"\1", cleaned)
+    cleaned = re.sub(r"([：:；;])\s*[，,；;]+", r"\1", cleaned)
     cleaned = re.sub(r"[，,]{2,}", "，", cleaned)
-    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip()
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ，,；;")
 
     if is_white_sticker:
         prefix = "请根据以下描述绘制一张干净的纯白背景角色插画/表情包（参考图仅用于锁定角色五官特征与画风质感，切勿原样照搬三视图排版）："

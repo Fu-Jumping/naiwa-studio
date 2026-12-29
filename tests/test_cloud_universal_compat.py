@@ -802,7 +802,19 @@ class TestCloudUniversalCompat44(unittest.TestCase):
             {"video_api_base": f"{self.mock.base}/v1", "video_api_key": "kk", "video_model": "sora-2"}
         )
         with patch.object(oai_seq, "_sleep_interruptible", side_effect=lambda d, *a, **k: slept.append(d)):
-            self.assertEqual(oai_seq.poll_task("vid-seq", "sora-2").status, "succeeded")
+            # VID-21 caps per-poll inner retries at 3 to avoid stacking with outer polling;
+            # simulate outer poll loop resuming transient errors across the 5-failure sequence.
+            from app.video_backends import _TransientPollError
+            res_seq = None
+            for _ in range(3):
+                try:
+                    res_seq = oai_seq.poll_task("vid-seq", "sora-2")
+                    break
+                except _TransientPollError:
+                    continue
+            self.assertIsNotNone(res_seq)
+            assert res_seq is not None
+            self.assertEqual(res_seq.status, "succeeded")
         self.assertIn(1.0, [round(x, 1) for x in slept])
 
         # Overdue started_at (120s ago) MUST NOT trigger 15s 404 grace retry

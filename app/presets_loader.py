@@ -13,6 +13,39 @@ VALID_ANATOMIES = frozenset({"biped", "quadruped", "armless"})
 VALID_VIDEO_MODES = frozenset({"i2v", "fl2v", "r2v", "t2v"})
 VALID_VIDEO_HAND_USES = frozenset({"none", "one", "two"})
 VALID_VIDEO_PRICE_UNITS = frozenset({"sec", "clip"})
+# Kept in sync with app.storage to avoid circular imports during startup validation
+VALID_CLOUD_PROTOCOLS = frozenset({
+    "auto",
+    "openai_edits",
+    "openai_generations",
+    "openai_chat",
+    "gemini_native",
+    "dashscope_image",
+    "bfl_flux",
+    "fal_queue",
+    "comfyui",
+    "pollinations",
+})
+VALID_AUTH_MODES = frozenset({
+    "auto",
+    "bearer",
+    "raw",
+    "key",
+    "token",
+    "appcode",
+    "x_api_key",
+    "api_key",
+    "apikey",
+    "x_goog_api_key",
+    "x_key",
+    "mj_secret",
+    "query_key",
+    "kling_jwt",
+    "pruna_model",
+    "cashu",
+    "none",
+})
+VALID_KEY_POOL_MODES = frozenset({"client_rotate", "raw_passthrough"})
 # Shared vocabulary linking outfits/actions to style scenes when the user leaves the scene empty
 VALID_SCENE_TAGS = frozenset({
     "water", "rain", "food", "ramen", "drink", "cozy", "work", "vista", "sunny", "street", "explore", "show",
@@ -249,29 +282,10 @@ def load_presets(repo_root: Path) -> PresetBundle:
         json.loads((presets_dir / "video_models.json").read_text(encoding="utf-8")),
         "video_models.json",
     )
-    image_models_path = presets_dir / "image_models.json"
-    image_models_raw: dict[str, Any] = {}
-    if image_models_path.is_file():
-        image_models_raw = _require_dict(
-            json.loads(image_models_path.read_text(encoding="utf-8")),
-            "image_models.json",
-        )
-        if image_models_raw.get("schema_version") != "2.0":
-            raise ValueError("预设文件 image_models.json 的 schema_version 必须为 2.0")
-        protocols_list = _require_list(image_models_raw.get("protocols"), "image_models.json.protocols")
-        seen_proto_ids: set[str] = set()
-        for p_idx, proto_obj in enumerate(protocols_list):
-            if not isinstance(proto_obj, dict):
-                raise ValueError(f"image_models.json.protocols[{p_idx}] 必须是对象")
-            pid = str(proto_obj.get("id") or "").strip()
-            if not pid:
-                raise ValueError(f"image_models.json.protocols[{p_idx}] 缺少非空 id")
-            if pid in seen_proto_ids:
-                raise ValueError(f"image_models.json.protocols 存在重复 id：{pid}")
-            seen_proto_ids.add(pid)
-            for req_k in ("label", "default_api_base", "default_model", "default_auth_mode"):
-                if not str(proto_obj.get(req_k) or "").strip():
-                    raise ValueError(f"image_models.json 协议 {pid} 缺少必填字段 {req_k}")
+    image_models_raw = _require_dict(
+        json.loads((presets_dir / "image_models.json").read_text(encoding="utf-8")),
+        "image_models.json",
+    )
 
     for fname, raw in (
         ("variants.json", variants_raw),
@@ -281,9 +295,58 @@ def load_presets(repo_root: Path) -> PresetBundle:
         ("outfits.json", outfits_raw),
         ("params.json", params_raw),
         ("video_models.json", video_models_raw),
+        ("image_models.json", image_models_raw),
     ):
         if raw.get("schema_version") != "2.0":
             raise ValueError(f"预设文件 {fname} 的 schema_version 必须为 2.0")
+
+    protocols_list = _require_list(image_models_raw.get("protocols"), "image_models.json.protocols")
+    seen_proto_ids: set[str] = set()
+    for p_idx, proto_obj in enumerate(protocols_list):
+        if not isinstance(proto_obj, dict):
+            raise ValueError(f"image_models.json.protocols[{p_idx}] 必须是对象")
+        pid = str(proto_obj.get("id") or "").strip()
+        if not pid:
+            raise ValueError(f"image_models.json.protocols[{p_idx}] 缺少非空 id")
+        if pid in seen_proto_ids:
+            raise ValueError(f"image_models.json.protocols 存在重复 id：{pid}")
+        if pid not in VALID_CLOUD_PROTOCOLS:
+            raise ValueError(f"image_models.json.protocols 包含未支持的协议 id：{pid}")
+        seen_proto_ids.add(pid)
+        for req_k in ("label", "default_api_base", "default_model", "default_auth_mode"):
+            if not str(proto_obj.get(req_k) or "").strip():
+                raise ValueError(f"image_models.json 协议 {pid} 缺少必填字段 {req_k}")
+        def_auth = str(proto_obj["default_auth_mode"]).strip().lower()
+        if def_auth not in VALID_AUTH_MODES:
+            raise ValueError(f"image_models.json 协议 {pid} 的 default_auth_mode 无效：{def_auth!r}")
+        def_base = str(proto_obj["default_api_base"]).strip()
+        if not def_base.lower().startswith(("http://", "https://")):
+            raise ValueError(f"image_models.json 协议 {pid} 的 default_api_base 必须以 http:// 或 https:// 开头：{def_base!r}")
+        if "endpoint_hint" in proto_obj and not str(proto_obj.get("endpoint_hint") or "").strip():
+            raise ValueError(f"image_models.json 协议 {pid} 的 endpoint_hint 不能为空")
+        if "model_aliases" in proto_obj:
+            aliases = _require_list(proto_obj["model_aliases"], f"image_models.json.protocols[{pid}].model_aliases", allow_empty=True)
+            for a_item in aliases:
+                if not isinstance(a_item, str) or not a_item.strip():
+                    raise ValueError(f"image_models.json 协议 {pid} 的 model_aliases 包含非法项：{a_item!r}")
+        if "model_routing_hints" in proto_obj:
+            _require_dict(proto_obj["model_routing_hints"], f"image_models.json.protocols[{pid}].model_routing_hints")
+
+    image_defaults = _require_dict(image_models_raw.get("defaults"), "image_models.json.defaults")
+    def_iprot = str(image_defaults.get("protocol") or "").strip().lower()
+    if def_iprot not in seen_proto_ids:
+        raise ValueError(f"image_models.json.defaults.protocol 无效或未在 protocols 中定义：{def_iprot!r}")
+    def_iauth = str(image_defaults.get("auth_mode") or "").strip().lower()
+    if def_iauth not in VALID_AUTH_MODES:
+        raise ValueError(f"image_models.json.defaults.auth_mode 无效：{def_iauth!r}")
+    def_ipool = str(image_defaults.get("key_pool_mode") or "").strip().lower()
+    if def_ipool not in VALID_KEY_POOL_MODES:
+        raise ValueError(f"image_models.json.defaults.key_pool_mode 无效：{def_ipool!r}")
+    if not str(image_defaults.get("model") or "").strip():
+        raise ValueError("image_models.json.defaults.model 不能为空")
+    def_ibase = str(image_defaults.get("api_base") or "").strip()
+    if not def_ibase.lower().startswith(("http://", "https://")):
+        raise ValueError(f"image_models.json.defaults.api_base 必须以 http:// 或 https:// 开头：{def_ibase!r}")
 
     variants = copy.deepcopy(_require_list(variants_raw.get("variants"), "variants.json.variants"))
     custom_template = copy.deepcopy(_require_dict(variants_raw.get("custom_template"), "variants.json.custom_template"))
@@ -342,6 +405,18 @@ def load_presets(repo_root: Path) -> PresetBundle:
             for mode_item in vm_modes:
                 if not isinstance(mode_item, str) or mode_item not in VALID_VIDEO_MODES:
                     raise ValueError(f"{ctx}.modes 包含无效模式：{mode_item!r}")
+            max_ref_images = vm.get("max_ref_images")
+            if "r2v" in vm_modes:
+                if not _is_pos_int(max_ref_images):
+                    raise ValueError(f"{ctx} 支持 r2v 模式，必须配置正整数 max_ref_images")
+            elif max_ref_images is not None and not _is_pos_int(max_ref_images):
+                raise ValueError(f"{ctx}.max_ref_images 必须为正整数：{max_ref_images!r}")
+            supported_ratios = vm.get("supported_ratios")
+            if supported_ratios is not None:
+                sr_list = _require_list(supported_ratios, f"{ctx}.supported_ratios")
+                for sr_item in sr_list:
+                    if not isinstance(sr_item, str) or not sr_item.strip():
+                        raise ValueError(f"{ctx}.supported_ratios 包含空或非字符串项：{sr_item!r}")
             min_d = vm.get("min_duration")
             def_d = vm.get("default_duration")
             max_d = vm.get("max_duration")
@@ -400,6 +475,12 @@ def load_presets(repo_root: Path) -> PresetBundle:
                     raise ValueError(f"{ctx}.pricing.rates 存在空键")
                 if not _is_finite_num(rv) or float(rv) < 0:
                     raise ValueError(f"{ctx}.pricing.rates[{rk}] 必须为非负数字：{rv!r}")
+            if unit == "sec" and vm.get("supports_audio_toggle"):
+                for r_item in vm_res:
+                    for suf in ("_silent", "_audio"):
+                        expected_key = f"{r_item}{suf}"
+                        if expected_key not in rates:
+                            raise ValueError(f"{ctx}.pricing.rates 缺少音频区分费率键：{expected_key}")
             video_model_specs[(pid, mid)] = vm
         def_model = str(vp.get("default_model") or "").strip()
         if not def_model or def_model not in vp_model_ids:

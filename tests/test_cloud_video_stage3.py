@@ -730,6 +730,210 @@ class TestCloudVideoStage3(unittest.TestCase):
         finally:
             mgr2.shutdown(timeout=3.0)
 
+    def test_stage2_openai_dialects_recovery_and_wave2_fixes(self) -> None:
+        from app.video_backends import (
+            VideoPollResult,
+            VideoRouteDescriptor,
+            _AppShutdownPause,
+        )
+
+        # VID-04 + CS-VID-12: export_task_meta / import_task_meta preserves Kling t2v kind, newapi fallback dialect & chat immediate_url
+        kling = OpenAIVideoAdapter(
+            {"video_api_base": self.mock.base, "video_api_key": "ak|sk", "video_model": "kling-v1-6", "video_dialect": "kling_video"}
+        )
+        with patch.object(kling, "_request_json", return_value=(200, {"code": 0, "data": {"task_id": "k-t2v-99"}})):
+            tid = kling.submit_task(VideoGenRequest(prompt="walk", mode="t2v", kling_mode="pro", cfg_scale=0.6, generate_audio=True), "kling-v1-6")
+        meta_k = kling.export_task_meta(tid)
+        self.assertEqual(meta_k["kind"], "text2video")
+        self.assertEqual(meta_k["dialect"], "kling_video")
+        self.assertEqual(meta_k["max_submit_attempts"], 1)
+        self.assertTrue(meta_k["resumable"])
+        self.assertEqual(VideoRouteDescriptor.from_dict(meta_k["route_descriptor"]).kind, "text2video")
+        kling_reborn = OpenAIVideoAdapter(
+            {"video_api_base": self.mock.base, "video_api_key": "ak|sk", "video_model": "kling-v1-6", "video_dialect": "auto"}
+        )
+        kling_reborn.import_task_meta(tid, meta_k)
+        with patch.object(kling_reborn, "_request_json_with_retry", return_value=(200, {"data": {"task_status": "succeed", "task_result": {"videos": [{"url": f"{self.mock.base}/media/ok.mp4"}]}}})) as mock_kp:
+            res_kp = kling_reborn.poll_task(tid, "kling-v1-6")
+            self.assertEqual(res_kp.status, "succeeded")
+            self.assertIn("/v1/videos/text2video/k-t2v-99", mock_kp.call_args.args[1])
+
+        # OpenAI 404 route-missing fallback records dialect="newapi_video" in export_task_meta
+        oai_fb = OpenAIVideoAdapter({"video_api_base": f"{self.mock.base}/v1", "video_api_key": "sk-fb", "video_model": "sora-2"})
+        with patch.object(
+            oai_fb,
+            "_request_json",
+            side_effect=[
+                (404, {"error": {"message": "Not Found"}}),
+                (200, {"data": {"task_id": "na-fb-1"}}),
+            ],
+        ):
+            tid_na = oai_fb.submit_task(VideoGenRequest(prompt="test", mode="t2v"), "sora-2")
+        meta_na = oai_fb.export_task_meta(tid_na)
+        self.assertEqual(meta_na["dialect"], "newapi_video")
+        oai_reborn = OpenAIVideoAdapter({"video_api_base": f"{self.mock.base}/v1", "video_api_key": "sk-fb", "video_model": "sora-2"})
+        oai_reborn.import_task_meta(tid_na, meta_na)
+        with patch.object(oai_reborn, "_request_json_with_retry", return_value=(200, {"data": {"state": "processing"}})) as mock_nap:
+            oai_reborn.poll_task(tid_na, "sora-2")
+            self.assertIn("/v1/video/generations/na-fb-1", mock_nap.call_args.args[1])
+
+        # CS-VID-06: OpenAI 404 model-not-found does NOT fall back to /v1/video/generations; JSON fallback sends int seconds
+        with patch.object(
+            oai_fb,
+            "_request_json",
+            return_value=(404, {"error": {"code": "model_not_found", "message": "The model 'sora-99' does not exist"}}),
+        ) as mock_404m:
+            with self.assertRaises(CloudAPIError):
+                oai_fb.submit_task(VideoGenRequest(prompt="test", mode="t2v"), "sora-99")
+            self.assertEqual(mock_404m.call_count, 1)
+
+        with patch.object(
+            oai_fb,
+            "_request_json",
+            side_effect=[(415, {"error": {"message": "unsupported media type"}}), (200, {"id": "oai-int-sec"})],
+        ) as mock_415:
+            oai_fb.submit_task(VideoGenRequest(prompt="test", mode="t2v", duration_sec=4), "sora-2")
+            self.assertIs(type(mock_415.call_args_list[1].kwargs["json"]["seconds"]), int)
+            self.assertEqual(mock_415.call_args_list[1].kwargs["json"]["seconds"], 4)
+
+        # CS-VID-06: DashScope sends watermark=False and extracts output.results[0].url
+        ds = DashScopeWanAdapter({"video_api_base": f"{self.mock.base}/api/v1", "video_api_key": "dk", "video_model": "wan2.6-t2v"})
+        with patch.object(ds, "_request_json", return_value=(200, {"output": {"task_id": "ds-wm"}})) as mock_dswm:
+            ds.submit_task(VideoGenRequest(prompt="t", mode="t2v"), "wan2.6-t2v")
+            self.assertIs(mock_dswm.call_args.kwargs["json"]["parameters"]["watermark"], False)
+        with patch.object(
+            ds,
+            "_request_json_with_retry",
+            return_value=(200, {"output": {"task_status": "SUCCEEDED", "results": [{"url": f"{self.mock.base}/media/ok.mp4"}]}}),
+        ):
+            self.assertEqual(ds.poll_task("ds-wm", "wan2.6-t2v").video_url, f"{self.mock.base}/media/ok.mp4")
+
+        # VID-08 + CS-VID-11: Kling / Duomi / Suchuang / Gemini Veo / Chat pass ALL ref_images & last_frame (official OpenAI rejects)
+        ref_b = self.tmp_dir / "ref_b.png"
+        Image.new("RGB", (200, 200), (10, 200, 180)).save(ref_b, "PNG")
+        for dialect_name, check_fn in (
+            ("kling_video", lambda kw: len(kw["json"].get("image_list") or []) == 2),
+            ("duomi_video", lambda kw: len(kw["json"].get("images") or []) == 2),
+            ("suchuang_video", lambda kw: len(json.loads(kw["data"].get("referenceImages") or "[]")) == 2),
+        ):
+            ad_r2v = OpenAIVideoAdapter(
+                {"video_api_base": self.mock.base, "video_api_key": "k|s" if dialect_name == "kling_video" else "k", "video_dialect": dialect_name}
+            )
+            with patch.object(ad_r2v, "_request_json", return_value=(200, {"task_id": "r2v-1"})) as mock_r2v:
+                ad_r2v.submit_task(VideoGenRequest(prompt="hi", mode="r2v", ref_images=[self.portrait_img, ref_b]), "m")
+                self.assertTrue(check_fn(mock_r2v.call_args.kwargs), dialect_name)
+
+        veo_ad = OpenAIVideoAdapter({"video_api_base": self.mock.base, "video_api_key": "vk", "video_dialect": "gemini_veo"})
+        with patch.object(veo_ad, "_request_json", return_value=(200, {"name": "operations/veo-2"})) as mock_veo:
+            veo_ad.submit_task(
+                VideoGenRequest(
+                    prompt="fl",
+                    mode="fl2v",
+                    first_frame=self.portrait_img,
+                    last_frame=ref_b,
+                    negative_prompt="blur",
+                    generate_audio=True,
+                ),
+                "models/veo-3.0-generate-001",
+            )
+            # VID-21: stripped duplicate models/ prefix
+            self.assertNotIn("models%2F", mock_veo.call_args.args[1])
+            self.assertIn("/models/veo-3.0-generate-001:predictLongRunning", mock_veo.call_args.args[1])
+            vbody = mock_veo.call_args.kwargs["json"]
+            self.assertIn("lastFrame", vbody["instances"][0])
+            self.assertEqual(vbody["parameters"]["negativePrompt"], "blur")
+            self.assertTrue(vbody["parameters"]["generateAudio"])
+
+        oai_off = OpenAIVideoAdapter({"video_api_base": "https://api.openai.com/v1", "video_api_key": "sk-off"})
+        with self.assertRaises(ValueError):
+            oai_off.submit_task(VideoGenRequest(prompt="t", mode="fl2v", first_frame=self.portrait_img, last_frame=ref_b), "sora-2")
+
+        # VID-10: Veo traversal blocked & GCS download does NOT receive x-goog-api-key
+        for bad_op in ("operations/../../admin/secret?leak=1", "https://evil.example/op", "operations/a\\b"):
+            with self.assertRaises(CloudAPIError):
+                veo_ad.poll_task(bad_op, "veo-3.0-generate-001")
+        self.assertEqual(veo_ad.get_download_headers("https://storage.googleapis.com/bucket/video.mp4"), {})
+        self.assertIn("x-goog-api-key", veo_ad.get_download_headers("https://generativelanguage.googleapis.com/v1beta/files/x"))
+
+        # VID-11 + VID-09: exact_url preserves reverse-proxy subpath & query; test_connection probes /v1/models and rejects unverified Kling 404
+        ad_ex = OpenAIVideoAdapter(
+            {"video_api_base": f"{self.mock.base}/custom-sub/v1/videos?key=abc#", "video_api_key": "k", "video_dialect": "newapi_video"}
+        )
+        self.assertEqual(
+            ad_ex._build_dialect_poll_url("/v1/video/generations/t123"),
+            f"{self.mock.base}/custom-sub/v1/video/generations/t123?key=abc",
+        )
+        with patch.object(ad_ex, "_request_json", return_value=(200, {"data": [{"id": "sora-2"}]})) as mock_tc:
+            self.assertTrue(ad_ex.test_connection()["ok"])
+            self.assertEqual(mock_tc.call_args.args[1], f"{self.mock.base}/custom-sub/v1/models?key=abc")
+        with patch.object(kling, "_request_json", return_value=(404, {"message": "not found"})):
+            k_res = kling.test_connection()
+            self.assertFalse(k_res["ok"])
+            self.assertFalse(k_res.get("verified_key"))
+
+        # VID-15: chat_video handles data:video/mp4;base64 inline & direct binary MP4, rejects 302/HTML
+        chat_ad = OpenAIVideoAdapter(
+            {"video_api_base": self.mock.base, "video_api_key": "ck", "video_dialect": "chat_video", "video_model": "sora-chat"},
+            tmp_dir=self.tmp_dir,
+        )
+        b64_mp4 = base64.b64encode(self.real_mp4).decode("ascii")
+        sse_data = f'data: {{"choices":[{{"delta":{{"content":"data:video/mp4;base64,{b64_mp4}"}}}}]}}\n\ndata: [DONE]\n\n'.encode("utf-8")
+        r_data = MagicMock(status_code=200, headers={"Content-Type": "text/event-stream"}, content=sse_data)
+        with patch.object(chat_ad, "_request_raw", return_value=r_data), patch("app.cloud_http.decode_response_content", return_value=sse_data):
+            tid_inline = chat_ad.submit_task(VideoGenRequest(prompt="inline", mode="t2v"), "sora-chat")
+            self.assertFalse(chat_ad.export_task_meta(tid_inline)["resumable"])
+            res_inline = chat_ad.resume_from_task_id(tid_inline, "sora-chat", self.tmp_dir / "chat_inline.mp4")
+            self.assertEqual(res_inline.bytes_size, len(self.real_mp4))
+        r_302 = MagicMock(status_code=302, headers={"Location": "https://other.example/x"}, text="")
+        with patch.object(chat_ad, "_request_raw", return_value=r_302):
+            with self.assertRaises(CloudAPIError):
+                chat_ad.submit_task(VideoGenRequest(prompt="redir", mode="t2v"), "sora-chat")
+
+        # VID-16: query_key preserved on same-origin download URL & 429 classified as rate_limit
+        qk_ad = OpenAIVideoAdapter(
+            {"video_api_base": f"{self.mock.base}/v1", "video_api_key": "myqkey99", "video_auth_mode": "query_key"}
+        )
+        dl_u = qk_ad.resolve_download_url(VideoPollResult(status="succeeded", video_url=f"{self.mock.base}/v1/videos/x/content"), "sora-2")
+        self.assertIn("key=myqkey99", dl_u)
+        with patch.object(oai_fb, "_request_json", return_value=(429, {"error": {"message": "too many requests"}})):
+            with self.assertRaises(CloudAPIError) as c429:
+                oai_fb.submit_task(VideoGenRequest(prompt="t", mode="t2v"), "sora-2")
+            self.assertEqual(c429.exception.category, "rate_limit")
+
+        # VID-21: string progress "45%" parsed; 503 honors Retry-After; shutdown_event raises _AppShutdownPause during download
+        with patch.object(oai_fb, "_request_json_with_retry", return_value=(200, {"status": "in_progress", "progress": "45%"})):
+            self.assertEqual(oai_fb.poll_task("t-p", "sora-2").progress_pct, 45)
+        r503 = MagicMock(status_code=503, headers={"Retry-After": "1"}, text='{"message":"busy"}')
+        r503.json.return_value = {"message": "busy"}
+        rok = MagicMock(status_code=200, headers={}, text='{"status":"completed","video_url":"https://cdn.example/v.mp4"}')
+        rok.json.return_value = {"status": "completed", "video_url": "https://cdn.example/v.mp4"}
+        with patch.object(oai_fb, "_request_raw", side_effect=[r503, rok]), patch.object(oai_fb, "_sleep_interruptible") as ms:
+            oai_fb.poll_task("t-503", "sora-2")
+            self.assertAlmostEqual(ms.call_args_list[0].args[0], 1.0, places=2)
+        sd_ev = threading.Event()
+        sd_ev.set()
+        with (
+            patch.object(ds, "poll_task", return_value=VideoPollResult(status="succeeded", video_url=f"{self.mock.base}/media/ok.mp4")),
+        ):
+            with self.assertRaises(_AppShutdownPause):
+                ds.resume_from_task_id("tid-sd", "wan2.6-t2v", self.tmp_dir / "sd.mp4", shutdown_event=sd_ev)
+
+        # CS-VID-08: MiniMax V1 resolve_download_url gets independent timeout budget even when render deadline already passed
+        mm_v1 = MiniMaxVideoAdapter({"video_api_base": self.mock.base, "video_api_key": "mk", "video_model": "MiniMax-Hailuo-2.3"})
+        r_ok_file = MagicMock(status_code=200, headers={}, text='{"base_resp":{"status_code":0},"file":{"download_url":"https://cdn.example/mm.mp4"}}')
+        r_ok_file.json.return_value = {"base_resp": {"status_code": 0}, "file": {"download_url": "https://cdn.example/mm.mp4"}}
+        with (
+            patch.object(mm_v1, "poll_task", return_value=VideoPollResult(status="succeeded", file_id="fid-9")),
+            patch.object(mm_v1, "_request_raw", side_effect=[r503, r_ok_file]) as mock_ret,
+            patch.object(mm_v1, "_sleep_interruptible"),
+            patch("app.video_backends.download_video_with_meta", return_value={"path": str(self.tmp_dir / "mm.mp4"), "bytes_size": len(self.real_mp4), "final_url": "https://cdn.example/mm.mp4", "is_hls": False}),
+            patch("app.video_backends.compute_poll_timeout_sec", return_value=0.01),
+        ):
+            (self.tmp_dir / "mm.mp4").write_bytes(self.real_mp4)
+            res_mm = mm_v1.resume_from_task_id("mm-t-budget", "MiniMax-Hailuo-2.3", self.tmp_dir / "mm.mp4", started_at=time.time() - 5.0, allow_one_overdue_poll=True)
+            self.assertEqual(res_mm.source_url, "https://cdn.example/mm.mp4")
+            self.assertEqual(mock_ret.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
