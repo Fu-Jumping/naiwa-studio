@@ -13,20 +13,27 @@ import threading
 import time
 import urllib.parse
 import uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
 
+from app.process_registry import get_global_process_registry, terminate_process_tree
 from app.runtime_paths import get_app_dir, get_default_data_dir
 
 _log = logging.getLogger("naiwa.video_transcoder")
 
 ALLOWED_FFMPEG_NAMES = frozenset({"ffmpeg", "ffmpeg.exe"})
 MAX_CLIP_DURATION_SEC = 30.0
-DEFAULT_SUBPROCESS_TIMEOUT_SEC = 180.0
+DEFAULT_SUBPROCESS_TIMEOUT_SEC = 600.0
+DEFAULT_IDLE_TIMEOUT_SEC = 60.0
+MAX_PIPE_CAPTURE_BYTES = 64 * 1024
+_PIPE_HEAD_RESERVE_BYTES = 8 * 1024
+DEFAULT_MAX_HLS_KEYS = 16
+DEFAULT_MAX_HLS_MAPS = 16
+DEFAULT_MAX_HLS_PLAYLIST_LINES = 5000
 
 _DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)")
 _VIDEO_STREAM_RE = re.compile(
-    r"Stream\s+#\d+:\d+.*?Video:.*?(\d{2,5})x(\d{2,5})(?:[^\r\n]*?(\d+(?:\.\d+)?)\s*fps)?",
+    r"Stream\s+#\d+:\d+.*?Video:.*?[\s,]([1-9]\d{0,4})x([1-9]\d{0,4})(?=[\s,\[]|$)(?:[^\r\n]*?(\d+(?:\.\d+)?)\s*fps)?",
     re.IGNORECASE,
 )
 _VIDEO_CODEC_RE = re.compile(
@@ -36,6 +43,29 @@ _VIDEO_CODEC_RE = re.compile(
 _AUDIO_STREAM_RE = re.compile(r"Stream\s+#\d+:\d+.*?Audio:\s*([a-zA-Z0-9_]+)?", re.IGNORECASE)
 _INPUT_FMT_RE = re.compile(r"Input\s+#0,\s*([a-zA-Z0-9_,]+)\s*,", re.IGNORECASE)
 _HEX_COLOR_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
+_HEX_COLOR_SHORT_RE = re.compile(r"^#?([0-9a-fA-F]{3})$")
+_STILL_IMAGE_CONTAINERS = frozenset(
+    {
+        "png_pipe",
+        "jpeg_pipe",
+        "mjpeg",
+        "webp_pipe",
+        "bmp_pipe",
+        "tiff_pipe",
+        "ppm_pipe",
+        "pgm_pipe",
+        "pbm_pipe",
+        "pam_pipe",
+        "j2k_pipe",
+        "psd_pipe",
+        "qdraw_pipe",
+        "pcx_pipe",
+        "svg_pipe",
+        "ico",
+        "image2",
+        "image2pipe",
+    }
+)
 _ENCODER_CANDIDATES: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("libx264", ("-c:v", "libx264", "-preset", "veryfast", "-crf", "20")),
     ("h264_mf", ("-c:v", "h264_mf", "-b:v", "3M")),
@@ -47,6 +77,9 @@ _WEBVIEW_H264_ENCODERS: tuple[tuple[str, tuple[str, ...]], ...] = (
     ("h264_mf", ("-c:v", "h264_mf", "-b:v", "4M", "-pix_fmt", "yuv420p")),
     ("libopenh264", ("-c:v", "libopenh264", "-b:v", "4M", "-pix_fmt", "yuv420p")),
 )
+_PROGRESS_ARGS: tuple[str, ...] = ("-progress", "pipe:1", "-stats_period", "1")
+_HLS_SUPPORTED_MEDIA_URI_TAGS = frozenset({"#EXT-X-KEY", "#EXT-X-MAP"})
+_HLS_CRYPTO_TAGS = frozenset({"#EXT-X-KEY", "#EXT-X-SESSION-KEY"})
 
 
 def _creation_flags() -> int:
@@ -58,7 +91,9 @@ def _creation_flags() -> int:
 def normalize_ffmpeg_path_input(raw: str | None) -> str:
     if not raw:
         return ""
-    return str(raw).strip().strip('"').strip("'")
+    from app.setup_manager import normalize_qil_path_input
+
+    return normalize_qil_path_input(str(raw))
 
 
 def is_safe_ffmpeg_path(raw: str | None) -> bool:
@@ -79,8 +114,12 @@ def find_ffmpeg_executable(
     """Locate a valid local ffmpeg binary in priority order."""
     exe_names = ("ffmpeg.exe", "ffmpeg") if os.name == "nt" else ("ffmpeg", "ffmpeg.exe")
     candidates: list[str] = []
-    if explicit_path:
-        candidates.append(normalize_ffmpeg_path_input(explicit_path))
+    explicit_clean = normalize_ffmpeg_path_input(explicit_path) if explicit_path else ""
+    if explicit_clean:
+        if not is_safe_ffmpeg_path(explicit_clean):
+            _log.warning("Configured FFmpeg path is invalid or missing, falling back to auto-detection: %s", explicit_clean)
+        else:
+            candidates.append(explicit_clean)
     env_path = os.environ.get("NAIWA_FFMPEG_PATH")
     if env_path:
         candidates.append(normalize_ffmpeg_path_input(env_path))
@@ -125,26 +164,133 @@ def _require_ffmpeg(
     return exe
 
 
-def _terminate_popen(proc: subprocess.Popen[bytes]) -> None:
-    if proc.poll() is None:
-        proc.terminate()
-        try:
-            proc.wait(timeout=1.5)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            try:
-                proc.wait(timeout=1.5)
-            except subprocess.TimeoutExpired:
-                pass
+def _terminate_popen(proc: subprocess.Popen[bytes], *, grace_sec: float = 1.5) -> None:
+    terminate_process_tree(proc, grace_sec=grace_sec)
+
+
+class _BoundedPipeBuffer:
+    """Keep head + rolling tail strictly bounded so noisy subprocess output cannot exhaust memory."""
+
+    def __init__(self, max_bytes: int = MAX_PIPE_CAPTURE_BYTES, head_bytes: int = _PIPE_HEAD_RESERVE_BYTES) -> None:
+        self.max_bytes = max(256, int(max_bytes))
+        self.head_bytes = max(0, min(self.max_bytes // 2, int(head_bytes)))
+        self.tail_bytes = max(128, self.max_bytes - self.head_bytes)
+        self._head = bytearray()
+        self._tail = bytearray()
+        self.total_seen = 0
+        self.truncated = False
+
+    def append(self, chunk: bytes) -> None:
+        if not chunk:
+            return
+        self.total_seen += len(chunk)
+        if not self.truncated and len(self._head) < self.head_bytes:
+            need = self.head_bytes - len(self._head)
+            self._head.extend(chunk[:need])
+            chunk = chunk[need:]
+            if not chunk:
+                return
+        if len(chunk) >= self.tail_bytes:
+            self._tail = bytearray(chunk[-self.tail_bytes :])
+            self.truncated = True
+        else:
+            self._tail.extend(chunk)
+            if len(self._tail) > self.tail_bytes:
+                overflow = len(self._tail) - self.tail_bytes
+                del self._tail[:overflow]
+                self.truncated = True
+
+    def getbytes(self) -> bytes:
+        if not self.truncated:
+            return bytes(self._head) + bytes(self._tail)
+        marker = b"\n...[output truncated]...\n"
+        budget = max(0, self.max_bytes - len(marker))
+        head_keep = min(len(self._head), budget // 4)
+        tail_keep = max(0, budget - head_keep)
+        tail_part = bytes(self._tail[-tail_keep:]) if tail_keep > 0 else b""
+        return bytes(self._head[:head_keep]) + marker + tail_part
+
+    def getvalue(self) -> str:
+        return self.getbytes().decode("utf-8", errors="replace")
+
+
+def _parse_finite_float_param(
+    value: Any,
+    label: str,
+    *,
+    min_value: float | None = None,
+    strict_positive: bool = False,
+) -> float:
+    if isinstance(value, bool):
+        raise ValueError(f"{label}必须是有效数字。")
+    try:
+        num = float(value)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label}必须是有效数字。") from exc
+    if not math.isfinite(num):
+        raise ValueError(f"{label}不能为 NaN 或无穷大。")
+    if strict_positive and num <= 0.0:
+        raise ValueError(f"{label}必须大于 0。")
+    if min_value is not None and num < min_value:
+        if min_value == 0.0:
+            raise ValueError(f"{label}不能小于 0。")
+        raise ValueError(f"{label}不能小于 {min_value}。")
+    return num
+
+
+def _parse_finite_int_param(
+    value: Any,
+    label: str,
+    *,
+    min_value: int | None = None,
+    strict_positive: bool = False,
+) -> int:
+    num = _parse_finite_float_param(
+        value,
+        label,
+        min_value=float(min_value) if min_value is not None else None,
+        strict_positive=strict_positive,
+    )
+    return int(num)
+
+
+def _validate_gif_params(
+    fps: Any,
+    width: Any,
+    max_mb: Any,
+    start_sec: Any = None,
+    end_sec: Any = None,
+) -> tuple[int, int, float, float | None, float | None]:
+    fps_f = _parse_finite_float_param(fps, "动图帧率", strict_positive=True)
+    width_f = _parse_finite_float_param(width, "动图宽度", strict_positive=True)
+    max_mb_f = _parse_finite_float_param(max_mb, "动图体积上限", min_value=0.0)
+    cur_fps = max(8, min(30, int(fps_f)))
+    cur_width = max(200, min(1280, int(width_f)))
+    start_f = _parse_finite_float_param(start_sec, "开始秒数", min_value=0.0) if start_sec is not None else None
+    end_f = _parse_finite_float_param(end_sec, "结束秒数", min_value=0.0) if end_sec is not None else None
+    if start_f is not None and end_f is not None and end_f <= start_f:
+        raise ValueError("结束秒数必须大于开始秒数。")
+    return cur_fps, cur_width, max_mb_f, start_f, end_f
 
 
 def _run_ffmpeg(
     cmd: list[str],
     *,
     timeout: float = DEFAULT_SUBPROCESS_TIMEOUT_SEC,
+    idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT_SEC,
+    wall_timeout: float | None = None,
     cancel_event: threading.Event | None = None,
     proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
+    job_id: str = "",
 ) -> subprocess.CompletedProcess[str]:
+    eff_wall_raw = wall_timeout if wall_timeout is not None else timeout
+    eff_wall = max(0.1, _parse_finite_float_param(eff_wall_raw, "FFmpeg 总超时时间", strict_positive=True))
+    eff_idle: float | None = None
+    if idle_timeout is not None:
+        parsed_idle = _parse_finite_float_param(idle_timeout, "FFmpeg 空闲超时时间", min_value=0.0)
+        if parsed_idle > 0.0:
+            eff_idle = max(0.1, parsed_idle)
+
     if cancel_event is not None and cancel_event.is_set():
         raise InterruptedError("已取消 FFmpeg 转码")
 
@@ -155,20 +301,25 @@ def _run_ffmpeg(
         stderr=subprocess.PIPE,
         creationflags=_creation_flags(),
     )
-    if proc_register is not None:
-        proc_register(proc)
+    registry = get_global_process_registry()
+    if not registry.register(proc, kind="ffmpeg", job_id=job_id):
+        _terminate_popen(proc)
+        raise InterruptedError("服务正在关闭，已取消 FFmpeg 转码")
 
-    stdout_chunks: list[bytes] = []
-    stderr_chunks: list[bytes] = []
+    stdout_buf = _BoundedPipeBuffer(MAX_PIPE_CAPTURE_BYTES)
+    stderr_buf = _BoundedPipeBuffer(MAX_PIPE_CAPTURE_BYTES)
+    last_activity = [time.monotonic()]
 
-    def _drain(pipe: Any, sink: list[bytes]) -> None:
+    def _drain(pipe: Any, sink: _BoundedPipeBuffer) -> None:
         if pipe is None:
             return
+        read_fn = getattr(pipe, "read1", None) or pipe.read
         try:
             while True:
-                chunk = pipe.read(65536)
+                chunk = read_fn(16384)
                 if not chunk:
                     break
+                last_activity[0] = time.monotonic()
                 sink.append(chunk)
         except Exception:
             pass
@@ -178,28 +329,49 @@ def _run_ffmpeg(
             except Exception:
                 pass
 
-    t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_chunks), daemon=True)
-    t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_chunks), daemon=True)
+    t_out = threading.Thread(target=_drain, args=(proc.stdout, stdout_buf), daemon=True)
+    t_err = threading.Thread(target=_drain, args=(proc.stderr, stderr_buf), daemon=True)
     t_out.start()
     t_err.start()
 
-    deadline = time.monotonic() + max(0.1, float(timeout))
+    wall_deadline = time.monotonic() + eff_wall
     try:
+        if proc_register is not None:
+            proc_register(proc)
+
         while proc.poll() is None:
             if cancel_event is not None and cancel_event.is_set():
                 _terminate_popen(proc)
                 t_out.join(timeout=1.0)
                 t_err.join(timeout=1.0)
                 raise InterruptedError("已取消 FFmpeg 转码")
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            now = time.monotonic()
+            rem_wall = wall_deadline - now
+            if rem_wall <= 0:
                 _terminate_popen(proc)
                 t_out.join(timeout=1.0)
                 t_err.join(timeout=1.0)
-                out_s = b"".join(stdout_chunks).decode("utf-8", errors="replace")
-                err_s = b"".join(stderr_chunks).decode("utf-8", errors="replace")
-                raise subprocess.TimeoutExpired(cmd, timeout, output=out_s, stderr=err_s)
-            sleep_for = min(0.15, remaining)
+                raise subprocess.TimeoutExpired(
+                    cmd,
+                    eff_wall,
+                    output=stdout_buf.getvalue(),
+                    stderr=stderr_buf.getvalue(),
+                )
+            sleep_for = min(0.15, rem_wall)
+            if eff_idle is not None:
+                rem_idle = eff_idle - (now - last_activity[0])
+                if rem_idle <= 0:
+                    _terminate_popen(proc)
+                    t_out.join(timeout=1.0)
+                    t_err.join(timeout=1.0)
+                    err_s = stderr_buf.getvalue().strip() or f"FFmpeg 空闲超过 {eff_idle:.1f} 秒无输出，已强制终止"
+                    raise subprocess.TimeoutExpired(
+                        cmd,
+                        eff_idle,
+                        output=stdout_buf.getvalue(),
+                        stderr=err_s,
+                    )
+                sleep_for = min(sleep_for, rem_idle)
             if cancel_event is not None:
                 cancel_event.wait(timeout=sleep_for)
             else:
@@ -212,10 +384,11 @@ def _run_ffmpeg(
         return subprocess.CompletedProcess(
             cmd,
             proc.returncode,
-            stdout=b"".join(stdout_chunks).decode("utf-8", errors="replace"),
-            stderr=b"".join(stderr_chunks).decode("utf-8", errors="replace"),
+            stdout=stdout_buf.getvalue(),
+            stderr=stderr_buf.getvalue(),
         )
     finally:
+        registry.unregister(proc)
         if proc_register is not None:
             proc_register(None)
 
@@ -236,10 +409,18 @@ def _cleanup_quietly(path: Path | None) -> None:
 
 
 def _normalize_pad_color(color: str) -> str:
-    match = _HEX_COLOR_RE.match((color or "").strip())
-    if not match:
+    raw = (color or "").strip()
+    if not raw:
         return "0xFFFFFF"
-    return f"0x{match.group(1).upper()}"
+    match = _HEX_COLOR_RE.match(raw)
+    if match:
+        return f"0x{match.group(1).upper()}"
+    short_match = _HEX_COLOR_SHORT_RE.match(raw)
+    if short_match:
+        s = short_match.group(1).upper()
+        return f"0x{s[0]}{s[0]}{s[1]}{s[1]}{s[2]}{s[2]}"
+    _log.warning("Invalid pad_color %r, falling back to 0xFFFFFF", raw)
+    return "0xFFFFFF"
 
 
 def probe_video_info(
@@ -248,19 +429,32 @@ def probe_video_info(
     *,
     cancel_event: threading.Event | None = None,
     proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
+    idle_timeout: float | None = None,
+    wall_timeout: float | None = None,
+    job_id: str = "",
 ) -> dict[str, Any]:
     """Read width, height, duration_sec, fps, and has_audio via `ffmpeg -i` stderr."""
     src = Path(mp4_path)
     if not src.is_file():
         raise FileNotFoundError(f"找不到视频文件：{src}")
     exe = _require_ffmpeg(ffmpeg_path)
+    eff_timeout = wall_timeout if wall_timeout is not None else 30.0
     res = _run_ffmpeg(
         [str(exe), "-hide_banner", "-i", str(src)],
-        timeout=30.0,
+        timeout=eff_timeout,
+        idle_timeout=idle_timeout if idle_timeout is not None else DEFAULT_IDLE_TIMEOUT_SEC,
+        wall_timeout=wall_timeout,
         cancel_event=cancel_event,
         proc_register=proc_register,
+        job_id=job_id,
     )
     output = f"{res.stdout}\n{res.stderr}"
+
+    fmt_match = _INPUT_FMT_RE.search(output)
+    container = (fmt_match.group(1) or "").lower() if fmt_match else ""
+    container_tokens = {tok.strip().lower() for tok in container.split(",") if tok.strip()}
+    if container_tokens and container_tokens.issubset(_STILL_IMAGE_CONTAINERS):
+        raise RuntimeError(f"检测到静态图片格式（{container}），并非有效视频：{src.name}")
 
     duration_sec = 0.0
     dur_match = _DURATION_RE.search(output)
@@ -287,8 +481,6 @@ def probe_video_info(
     audio_match = _AUDIO_STREAM_RE.search(output)
     has_audio = bool(audio_match)
     audio_codec = (audio_match.group(1) or "").lower() if audio_match else ""
-    fmt_match = _INPUT_FMT_RE.search(output)
-    container = (fmt_match.group(1) or "").lower() if fmt_match else ""
     if width <= 0 or height <= 0:
         raise RuntimeError(f"无法读取视频画面尺寸：{src.name}")
 
@@ -305,19 +497,108 @@ def probe_video_info(
     }
 
 
+def _split_hls_attr_list(attr_str: str) -> list[str]:
+    """Split an HLS attribute list by commas while respecting quoted values."""
+    parts: list[str] = []
+    buf: list[str] = []
+    in_quote: str | None = None
+    for ch in attr_str:
+        if in_quote is not None:
+            buf.append(ch)
+            if ch == in_quote:
+                in_quote = None
+        else:
+            if ch in ('"', "'"):
+                in_quote = ch
+                buf.append(ch)
+            elif ch == ",":
+                item = "".join(buf).strip()
+                if item:
+                    parts.append(item)
+                buf.clear()
+            else:
+                buf.append(ch)
+    if in_quote is not None:
+        raise ValueError("HLS 播放列表包含未闭合的属性引号。")
+    tail = "".join(buf).strip()
+    if tail:
+        parts.append(tail)
+    return parts
+
+
+def _parse_hls_attributes(line: str) -> tuple[str, list[tuple[str, str, str, str]]]:
+    """Parse `#EXT-X-TAG:K=V,...` into `(TAG_UPPER, [(key_raw, KEY_UPPER, raw_val, unquoted_val), ...])`."""
+    stripped = (line or "").strip()
+    if ":" not in stripped:
+        return stripped.upper(), []
+    tag, rest = stripped.split(":", 1)
+    attrs: list[tuple[str, str, str, str]] = []
+    for item in _split_hls_attr_list(rest):
+        if "=" not in item:
+            continue
+        k_raw, v_raw = item.split("=", 1)
+        key_clean = k_raw.strip()
+        val_clean = v_raw.strip()
+        if len(val_clean) >= 2 and val_clean[0] == val_clean[-1] and val_clean[0] in ('"', "'"):
+            unquoted = val_clean[1:-1].strip()
+        else:
+            unquoted = val_clean
+        attrs.append((key_clean, key_clean.upper(), val_clean, unquoted))
+    return tag.strip().upper(), attrs
+
+
+def _format_hls_tag(tag_raw: str, attrs: list[tuple[str, str, str, str]]) -> str:
+    if not attrs:
+        return tag_raw
+    return f"{tag_raw}:" + ",".join(f"{k_raw}={v_raw}" for k_raw, _, v_raw, _ in attrs)
+
+
+def _get_hls_attr(line: str, attr_name: str) -> str:
+    """Return exact attribute value for `attr_name` (case-insensitive key match)."""
+    target = attr_name.upper()
+    try:
+        _, attrs = _parse_hls_attributes(line)
+    except ValueError:
+        return ""
+    for _, k_up, _, unquoted in attrs:
+        if k_up == target:
+            return unquoted
+    return ""
+
+
 def _parse_hls_attr_uri(line: str) -> str:
-    """Extract URI="..." value from `#EXT-X-KEY:` or `#EXT-X-MAP:` directives."""
-    m = re.search(r'URI\s*=\s*"([^"]+)"', line, flags=re.IGNORECASE)
-    if m:
-        return m.group(1).strip()
-    m2 = re.search(r"URI\s*=\s*([^,\s]+)", line, flags=re.IGNORECASE)
-    return m2.group(1).strip().strip("'\"") if m2 else ""
+    """Extract exact `URI=` value from any `#EXT-X-*` directive without matching `*URI=`."""
+    return _get_hls_attr(line, "URI")
+
+
+def _replace_hls_attr_uri(line: str, local_name: str) -> str:
+    """Rewrite only the exact `URI=` attribute on an `#EXT-X-*` directive."""
+    tag_raw = line.split(":", 1)[0].strip() if ":" in line else line.strip()
+    _, attrs = _parse_hls_attributes(line)
+    new_attrs: list[tuple[str, str, str, str]] = []
+    replaced = False
+    for k_raw, k_up, v_raw, unquoted in attrs:
+        if k_up == "URI" and not replaced:
+            new_attrs.append((k_raw, k_up, f'"{local_name}"', local_name))
+            replaced = True
+        else:
+            new_attrs.append((k_raw, k_up, v_raw, unquoted))
+    return _format_hls_tag(tag_raw, new_attrs)
+
+
+def _strip_hls_attr(line: str, attr_name: str) -> str:
+    """Remove an exact attribute from an `#EXT-X-*` directive."""
+    target = attr_name.upper()
+    tag_raw = line.split(":", 1)[0].strip() if ":" in line else line.strip()
+    _, attrs = _parse_hls_attributes(line)
+    kept = [a for a in attrs if a[1] != target]
+    return _format_hls_tag(tag_raw, kept)
 
 
 def _validate_hls_remote_uri(abs_uri: str) -> str:
     """Strictly allow only http/https URIs when fetching remote HLS playlists/segments."""
     u = (abs_uri or "").strip()
-    if not u or u.startswith("\\\\") or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in u):
+    if not u or u.startswith(("\\\\", "//")) or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in u):
         raise ValueError("HLS 播放列表包含非法或不支持的地址。")
     parsed = urllib.parse.urlsplit(u)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
@@ -325,41 +606,99 @@ def _validate_hls_remote_uri(abs_uri: str) -> str:
     return u
 
 
-def _validate_local_m3u8_safety(m3u8_path: Path) -> bool:
-    """Ensure local `.m3u8` only references plain relative filenames inside `m3u8_path.parent`.
+def _has_symlink_or_junction_between(base_dir: Path, target_rel: str) -> bool:
+    isjunction = getattr(os.path, "isjunction", None)
+    cur = base_dir
+    for part in PurePosixPath(target_rel).parts:
+        if part in ("", "."):
+            continue
+        cur = cur / part
+        try:
+            if os.path.islink(str(cur)) or cur.is_symlink():
+                return True
+        except OSError:
+            return True
+        if isjunction is not None:
+            try:
+                if isjunction(str(cur)):
+                    return True
+            except OSError:
+                return True
+    return False
 
-    Returns True when the playlist uses `#EXT-X-KEY` (needs `crypto` in whitelist).
+
+def _validate_local_hls_uri(uri_candidate: str, m3u8_dir: Path, parent_resolved: Path) -> Path:
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in uri_candidate):
+        raise ValueError("本地 HLS 播放列表包含非法控制字符，已拦截。")
+    # Reject any scheme/protocol prefix (`file:`, `http:`, `crypto:`, `concat:`, etc.) and Windows drive letters (`C:`)
+    if ":" in uri_candidate:
+        raise ValueError("本地 HLS 播放列表包含远程、协议前缀或盘符路径引用，已拦截。")
+    if uri_candidate.startswith(("/", "\\")):
+        raise ValueError("本地 HLS 播放列表包含绝对或网络共享路径引用，已拦截。")
+    if "\\" in uri_candidate:
+        raise ValueError("本地 HLS 播放列表包含非法路径分隔符引用，已拦截。")
+    if (
+        ".." in PurePosixPath(uri_candidate).parts
+        or ".." in PureWindowsPath(uri_candidate).parts
+        or ".." in Path(uri_candidate).parts
+    ):
+        raise ValueError("本地 HLS 播放列表包含越权路径引用，已拦截。")
+    if _has_symlink_or_junction_between(m3u8_dir, uri_candidate):
+        raise ValueError("本地 HLS 播放列表包含符号链接或目录联接引用，已拦截。")
+    resolved_target = (m3u8_dir / uri_candidate).resolve()
+    try:
+        resolved_target.relative_to(parent_resolved)
+    except ValueError as exc:
+        raise ValueError("本地 HLS 播放列表引用超出隔离临时目录，已拦截。") from exc
+    return resolved_target
+
+
+def _validate_local_m3u8_safety(m3u8_path: Path, _visited: set[Path] | None = None, _root_dir: Path | None = None) -> bool:
+    """Ensure local `.m3u8` only references plain relative filenames inside its root directory.
+
+    Validates all `#EXT-X-*` attributes named `URI` as well as all non-comment URI lines.
+    Returns True when the playlist uses encryption (needs `crypto` in whitelist).
     """
-    parent_resolved = m3u8_path.parent.resolve()
+    m3u8_resolved = m3u8_path.resolve()
+    parent_resolved = _root_dir if _root_dir is not None else m3u8_resolved.parent
+    visited = _visited if _visited is not None else set()
+    if m3u8_resolved in visited:
+        return False
+    visited.add(m3u8_resolved)
+
     text = m3u8_path.read_text(encoding="utf-8", errors="replace")
     uses_crypto = False
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line:
             continue
-        uri_candidate = ""
-        if line.upper().startswith("#EXT-X-KEY"):
-            if "METHOD=NONE" not in line.upper().replace(" ", ""):
+        if line.startswith("#"):
+            if ":" not in line:
+                continue
+            try:
+                tag_up, attrs = _parse_hls_attributes(line)
+            except ValueError as exc:
+                raise ValueError(f"本地 HLS 播放列表语法异常，已拦截：{exc}") from exc
+            if tag_up in _HLS_CRYPTO_TAGS:
+                method = ""
+                for _, k_up, _, unquoted in attrs:
+                    if k_up == "METHOD":
+                        method = unquoted.upper()
+                        break
+                if method != "NONE":
+                    uses_crypto = True
+            for _, k_up, _, unquoted in attrs:
+                if k_up == "URI" and unquoted:
+                    resolved = _validate_local_hls_uri(unquoted, m3u8_path.parent, parent_resolved)
+                    if resolved.suffix.lower() == ".m3u8" and resolved.is_file():
+                        if _validate_local_m3u8_safety(resolved, visited, parent_resolved):
+                            uses_crypto = True
+            continue
+
+        resolved = _validate_local_hls_uri(line, m3u8_path.parent, parent_resolved)
+        if resolved.suffix.lower() == ".m3u8" and resolved.is_file():
+            if _validate_local_m3u8_safety(resolved, visited, parent_resolved):
                 uses_crypto = True
-            uri_candidate = _parse_hls_attr_uri(line)
-        elif line.upper().startswith("#EXT-X-MAP"):
-            uri_candidate = _parse_hls_attr_uri(line)
-        elif line.startswith("#"):
-            continue
-        else:
-            uri_candidate = line
-        if not uri_candidate:
-            continue
-        low = uri_candidate.lower()
-        if "://" in uri_candidate or low.startswith("file:") or uri_candidate.startswith(("/", "\\")):
-            raise ValueError("本地 HLS 播放列表包含远程或绝对路径引用，已拦截。")
-        if ".." in Path(uri_candidate).parts or (len(uri_candidate) >= 2 and uri_candidate[1] == ":"):
-            raise ValueError("本地 HLS 播放列表包含越权路径引用，已拦截。")
-        resolved_target = (m3u8_path.parent / uri_candidate).resolve()
-        try:
-            resolved_target.relative_to(parent_resolved)
-        except ValueError as exc:
-            raise ValueError("本地 HLS 播放列表引用超出隔离临时目录，已拦截。") from exc
     return uses_crypto
 
 
@@ -375,31 +714,52 @@ def download_hls_to_local_dir(
     max_total_bytes: int = 300 * 1024 * 1024,
     max_segments: int = 300,
     max_depth: int = 2,
+    max_keys: int = DEFAULT_MAX_HLS_KEYS,
+    max_maps: int = DEFAULT_MAX_HLS_MAPS,
+    max_playlist_lines: int = DEFAULT_MAX_HLS_PLAYLIST_LINES,
 ) -> tuple[Path, bool]:
     """Download remote HLS playlist & segments through safe Python HTTP into `dest_dir` and rewrite local.m3u8."""
     from app.cloud_media import download_media_safely
 
     dest = Path(dest_dir)
+    dest_existed = dest.exists()
     dest.mkdir(parents=True, exist_ok=True)
     cur_playlist_path = Path(m3u8_file)
-    cur_url = _validate_hls_remote_uri(base_url)
+    origin_url = _validate_hls_remote_uri(base_url)
+    origin_scheme = urllib.parse.urlsplit(origin_url).scheme.lower()
+    cur_url = origin_url
     bytes_used = 0
-    seg_count = 0
+    unique_segs = 0
+    playlist_seg_lines = 0
     key_count = 0
     map_count = 0
+    total_requests = 0
+    max_total_requests = max(1, int(max_segments)) + max(0, int(max_keys)) + max(0, int(max_maps)) + max(0, int(max_depth))
     has_crypto = False
+    created_files: list[Path] = []
+
+    def _resolve_hls_ref(ref: str) -> str:
+        joined = urllib.parse.urljoin(cur_url, ref)
+        checked = _validate_hls_remote_uri(joined)
+        if origin_scheme == "https" and urllib.parse.urlsplit(checked).scheme.lower() != "https":
+            raise ValueError("出于安全考虑，已拦截 HLS 从 HTTPS 降级至 HTTP 的不安全跳转。")
+        return checked
 
     def _fetch_bytes_capped(target_url: str, out_name: str, *, strict_magic: bool = False) -> Path:
-        nonlocal bytes_used
+        nonlocal bytes_used, total_requests
+        total_requests += 1
+        if total_requests > max_total_requests:
+            raise RuntimeError(f"HLS 总请求数超过上限（{max_total_requests} 次），已中止下载。")
         remain = max_total_bytes - bytes_used
         if remain <= 0:
             raise RuntimeError("HLS 视频总下载体积超过 300 MB 安全上限。")
         out_path = dest / out_name
+        created_files.append(out_path)
         info = download_media_safely(
             target_url,
             out_path,
             media_kind="video",
-            api_base=cur_url,
+            api_base=origin_url,
             allow_loopback=allow_loopback,
             allow_private_lan=allow_private_lan,
             headers=headers,
@@ -410,89 +770,117 @@ def download_hls_to_local_dir(
         bytes_used += int(info.get("bytes_size") or 0)
         return out_path
 
-    # Follow master playlist -> highest-bandwidth variant playlist (depth <= max_depth)
-    depth = 0
-    while True:
-        raw_text = cur_playlist_path.read_text(encoding="utf-8", errors="replace")
-        lines = raw_text.splitlines()
-        variants: list[tuple[int, str]] = []
-        i = 0
-        while i < len(lines):
-            ln = lines[i].strip()
-            if ln.upper().startswith("#EXT-X-STREAM-INF"):
-                bw_m = re.search(r"BANDWIDTH\s*=\s*(\d+)", ln, flags=re.IGNORECASE)
-                bw = int(bw_m.group(1)) if bw_m else 0
-                j = i + 1
-                while j < len(lines) and (not lines[j].strip() or lines[j].strip().startswith("#")):
-                    j += 1
-                if j < len(lines):
-                    variants.append((bw, lines[j].strip()))
-                    i = j
-            i += 1
-        if not variants:
-            break
-        if depth >= max_depth:
-            raise RuntimeError("HLS 主播放列表嵌套层数过多，已拒绝解析。")
-        variants.sort(key=lambda item: item[0], reverse=True)
-        next_uri = _validate_hls_remote_uri(urllib.parse.urljoin(cur_url, variants[0][1]))
-        depth += 1
-        cur_playlist_path = _fetch_bytes_capped(next_uri, f"playlist_{depth}.m3u8", strict_magic=False)
-        cur_url = next_uri
+    try:
+        # Follow master playlist -> highest-bandwidth variant playlist (depth <= max_depth)
+        depth = 0
+        while True:
+            raw_text = cur_playlist_path.read_text(encoding="utf-8", errors="replace")
+            lines = raw_text.splitlines()
+            variants: list[tuple[int, str]] = []
+            i = 0
+            while i < len(lines):
+                ln = lines[i].strip()
+                if ln.upper().startswith("#EXT-X-STREAM-INF"):
+                    bw_m = re.search(r"BANDWIDTH\s*=\s*(\d+)", ln, flags=re.IGNORECASE)
+                    bw = int(bw_m.group(1)) if bw_m else 0
+                    j = i + 1
+                    while j < len(lines) and (not lines[j].strip() or lines[j].strip().startswith("#")):
+                        j += 1
+                    if j < len(lines):
+                        variants.append((bw, lines[j].strip()))
+                        i = j
+                i += 1
+            if not variants:
+                break
+            if depth >= max_depth:
+                raise RuntimeError("HLS 主播放列表嵌套层数过多，已拒绝解析。")
+            variants.sort(key=lambda item: item[0], reverse=True)
+            next_uri = _resolve_hls_ref(variants[0][1])
+            depth += 1
+            cur_playlist_path = _fetch_bytes_capped(next_uri, f"playlist_{depth}.m3u8", strict_magic=False)
+            cur_url = next_uri
 
-    # Media playlist: fetch keys, init maps, and media segments via Python safe transport
-    rewritten_lines: list[str] = []
-    cached_uris: dict[str, str] = {}
-    for raw_line in cur_playlist_path.read_text(encoding="utf-8", errors="replace").splitlines():
-        line = raw_line.strip()
-        if not line:
-            continue
-        if line.upper().startswith("#EXT-X-KEY"):
-            raw_uri = _parse_hls_attr_uri(line)
-            if raw_uri:
-                has_crypto = True
-                abs_uri = _validate_hls_remote_uri(urllib.parse.urljoin(cur_url, raw_uri))
-                if abs_uri not in cached_uris:
-                    key_count += 1
-                    local_name = f"key_{key_count}.key"
-                    _fetch_bytes_capped(abs_uri, local_name, strict_magic=False)
-                    cached_uris[abs_uri] = local_name
-                line = re.sub(r'URI\s*=\s*"[^"]+"|URI\s*=\s*[^,\s]+', f'URI="{cached_uris[abs_uri]}"', line, count=1, flags=re.IGNORECASE)
-            rewritten_lines.append(line)
-            continue
-        if line.upper().startswith("#EXT-X-MAP"):
-            raw_uri = _parse_hls_attr_uri(line)
-            if raw_uri:
-                abs_uri = _validate_hls_remote_uri(urllib.parse.urljoin(cur_url, raw_uri))
-                if abs_uri not in cached_uris:
-                    map_count += 1
-                    local_name = f"init_{map_count}.mp4"
-                    _fetch_bytes_capped(abs_uri, local_name, strict_magic=False)
-                    cached_uris[abs_uri] = local_name
-                line = re.sub(r'URI\s*=\s*"[^"]+"|URI\s*=\s*[^,\s]+', f'URI="{cached_uris[abs_uri]}"', line, count=1, flags=re.IGNORECASE)
-            rewritten_lines.append(line)
-            continue
-        if line.startswith("#"):
-            rewritten_lines.append(line)
-            continue
-        seg_count += 1
-        if seg_count > max_segments:
-            raise RuntimeError(f"HLS 视频分片数量超过上限（{max_segments} 片），已中止下载。")
-        abs_seg = _validate_hls_remote_uri(urllib.parse.urljoin(cur_url, line))
-        if abs_seg not in cached_uris:
-            ext = Path(urllib.parse.urlsplit(abs_seg).path).suffix.lower()
-            if ext not in (".ts", ".m4s", ".mp4", ".aac", ".m4a"):
-                ext = ".ts"
-            local_seg = f"seg_{seg_count:05d}{ext}"
-            _fetch_bytes_capped(abs_seg, local_seg, strict_magic=False)
-            cached_uris[abs_seg] = local_seg
-        rewritten_lines.append(cached_uris[abs_seg])
+        # Media playlist: fetch keys, init maps, and media segments via Python safe transport
+        rewritten_lines: list[str] = []
+        cached_uris: dict[str, str] = {}
+        for raw_line in cur_playlist_path.read_text(encoding="utf-8", errors="replace").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if line.startswith("#"):
+                if ":" in line:
+                    tag_up, attrs = _parse_hls_attributes(line)
+                    if tag_up == "#EXT-X-KEY":
+                        method = _get_hls_attr(line, "METHOD").upper()
+                        if method == "NONE":
+                            rewritten_lines.append(_strip_hls_attr(line, "URI"))
+                            continue
+                        raw_uri = _get_hls_attr(line, "URI")
+                        if raw_uri:
+                            has_crypto = True
+                            abs_uri = _resolve_hls_ref(raw_uri)
+                            if abs_uri not in cached_uris:
+                                key_count += 1
+                                if key_count > max_keys:
+                                    raise RuntimeError(f"HLS 加密密钥数量超过上限（{max_keys} 个），已中止下载。")
+                                local_name = f"key_{key_count}.key"
+                                _fetch_bytes_capped(abs_uri, local_name, strict_magic=False)
+                                cached_uris[abs_uri] = local_name
+                            line = _replace_hls_attr_uri(line, cached_uris[abs_uri])
+                        rewritten_lines.append(line)
+                        continue
+                    if tag_up == "#EXT-X-MAP":
+                        raw_uri = _get_hls_attr(line, "URI")
+                        if raw_uri:
+                            abs_uri = _resolve_hls_ref(raw_uri)
+                            if abs_uri not in cached_uris:
+                                map_count += 1
+                                if map_count > max_maps:
+                                    raise RuntimeError(f"HLS 初始化片段数量超过上限（{max_maps} 个），已中止下载。")
+                                local_name = f"init_{map_count}.mp4"
+                                _fetch_bytes_capped(abs_uri, local_name, strict_magic=False)
+                                cached_uris[abs_uri] = local_name
+                            line = _replace_hls_attr_uri(line, cached_uris[abs_uri])
+                        rewritten_lines.append(line)
+                        continue
+                    if tag_up not in _HLS_SUPPORTED_MEDIA_URI_TAGS and any(k_up == "URI" and val for _, k_up, _, val in attrs):
+                        _log.warning("Skipping unsupported remote URI tag in HLS media playlist: %s", tag_up)
+                        continue
+                rewritten_lines.append(line)
+                continue
 
-    if seg_count == 0:
-        raise RuntimeError("HLS 播放列表中没有可下载的视频分片。")
+            playlist_seg_lines += 1
+            if playlist_seg_lines > max_playlist_lines:
+                raise RuntimeError(f"HLS 播放列表分片条目过多（超过 {max_playlist_lines} 行），已中止下载。")
+            abs_seg = _resolve_hls_ref(line)
+            if abs_seg not in cached_uris:
+                unique_segs += 1
+                if unique_segs > max_segments:
+                    raise RuntimeError(f"HLS 视频分片数量超过上限（{max_segments} 片），已中止下载。")
+                ext = Path(urllib.parse.urlsplit(abs_seg).path).suffix.lower()
+                if ext not in (".ts", ".m4s", ".mp4", ".aac", ".m4a"):
+                    ext = ".ts"
+                local_seg = f"seg_{unique_segs:05d}{ext}"
+                _fetch_bytes_capped(abs_seg, local_seg, strict_magic=False)
+                cached_uris[abs_seg] = local_seg
+            rewritten_lines.append(cached_uris[abs_seg])
 
-    local_m3u8 = dest / "local.m3u8"
-    local_m3u8.write_text("\n".join(rewritten_lines) + "\n", encoding="utf-8")
-    return local_m3u8, has_crypto
+        if playlist_seg_lines == 0:
+            raise RuntimeError("HLS 播放列表中没有可下载的视频分片。")
+
+        local_m3u8 = dest / "local.m3u8"
+        created_files.append(local_m3u8)
+        local_m3u8.write_text("\n".join(rewritten_lines) + "\n", encoding="utf-8")
+        return local_m3u8, has_crypto
+    except Exception:
+        for created in reversed(created_files):
+            _cleanup_quietly(created)
+        if not dest_existed:
+            try:
+                dest.rmdir()
+            except OSError:
+                pass
+        raise
 
 
 def remux_hls_to_mp4(
@@ -502,13 +890,18 @@ def remux_hls_to_mp4(
     ffmpeg_path: str | Path | None = None,
     cancel_event: threading.Event | None = None,
     proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
+    idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT_SEC,
+    wall_timeout: float | None = None,
+    job_id: str = "",
 ) -> Path:
     """Remux a strictly LOCAL `.m3u8` playlist (downloaded via Python) into faststart MP4 atomically."""
     src_str = str(m3u8_source or "").strip()
     if not src_str:
         raise ValueError("HLS 播放列表地址不能为空。")
-    if "://" in src_str or src_str.lower().startswith("file:") or src_str.startswith("\\\\"):
-        raise ValueError("出于安全考虑，FFmpeg 禁止直接拉取远端或协议 URL 的 HLS 播放列表。")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in src_str):
+        raise ValueError("HLS 播放列表地址包含非法控制字符。")
+    if "://" in src_str or src_str.lower().startswith("file:") or src_str.startswith(("\\\\", "//", "/\\", "\\/")):
+        raise ValueError("出于安全考虑，FFmpeg 禁止直接拉取远端、网络共享或协议 URL 的 HLS 播放列表。")
     src_path = Path(src_str)
     if not src_path.is_file():
         raise FileNotFoundError(f"找不到本地 HLS 播放列表文件：{src_path}")
@@ -525,6 +918,7 @@ def remux_hls_to_mp4(
             "-hide_banner",
             "-loglevel",
             "error",
+            *_PROGRESS_ARGS,
             "-protocol_whitelist",
             whitelist,
             "-allowed_extensions",
@@ -535,11 +929,25 @@ def remux_hls_to_mp4(
             "copy",
         ]
         cmd_with_bsf = [*base_cmd, "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", "-f", "mp4", str(tmp_out)]
-        res = _run_ffmpeg(cmd_with_bsf, cancel_event=cancel_event, proc_register=proc_register)
+        res = _run_ffmpeg(
+            cmd_with_bsf,
+            idle_timeout=idle_timeout,
+            wall_timeout=wall_timeout,
+            cancel_event=cancel_event,
+            proc_register=proc_register,
+            job_id=job_id,
+        )
         if res.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
             _cleanup_quietly(tmp_out)
             cmd_no_bsf = [*base_cmd, "-movflags", "+faststart", "-f", "mp4", str(tmp_out)]
-            res2 = _run_ffmpeg(cmd_no_bsf, cancel_event=cancel_event, proc_register=proc_register)
+            res2 = _run_ffmpeg(
+                cmd_no_bsf,
+                idle_timeout=idle_timeout,
+                wall_timeout=wall_timeout,
+                cancel_event=cancel_event,
+                proc_register=proc_register,
+                job_id=job_id,
+            )
             if res2.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
                 err_txt = (res2.stderr or res.stderr or "").strip() or f"退出码 {res2.returncode}"
                 raise RuntimeError(f"HLS 视频流合并为 MP4 失败：{err_txt}")
@@ -556,13 +964,24 @@ def ensure_webview_playable_mp4(
     ffmpeg_path: str | Path | None = None,
     cancel_event: threading.Event | None = None,
     proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
+    idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT_SEC,
+    wall_timeout: float | None = None,
+    job_id: str = "",
 ) -> tuple[bool, list[str]]:
     """Whitelist-ensure WebView playability: MP4 container + H.264 `yuv420p` + even dims + AAC/MP3 audio."""
     src = Path(src_mp4)
     if not src.is_file():
         raise FileNotFoundError(f"找不到视频文件：{src}")
     exe = _require_ffmpeg(ffmpeg_path)
-    info = probe_video_info(src, ffmpeg_path=exe, cancel_event=cancel_event, proc_register=proc_register)
+    info = probe_video_info(
+        src,
+        ffmpeg_path=exe,
+        cancel_event=cancel_event,
+        proc_register=proc_register,
+        idle_timeout=idle_timeout,
+        wall_timeout=wall_timeout,
+        job_id=job_id,
+    )
     codec = str(info.get("video_codec") or "").lower()
     pix = str(info.get("pix_fmt") or "").lower()
     acodec = str(info.get("audio_codec") or "").lower()
@@ -580,11 +999,18 @@ def ensure_webview_playable_mp4(
         # Fast audio-only remux when video stream is already WebView-safe H.264 yuv420p even MP4
         if is_video_ok and not is_audio_ok:
             cmd_a = [
-                str(exe), "-y", "-hide_banner", "-loglevel", "error", "-i", str(src),
+                str(exe), "-y", "-hide_banner", "-loglevel", "error", *_PROGRESS_ARGS, "-i", str(src),
                 "-map", "0:v:0", "-c:v", "copy", "-map", "0:a?", "-c:a", "aac", "-b:a", "128k",
                 "-movflags", "+faststart", "-f", "mp4", str(tmp_out),
             ]
-            res_a = _run_ffmpeg(cmd_a, cancel_event=cancel_event, proc_register=proc_register)
+            res_a = _run_ffmpeg(
+                cmd_a,
+                idle_timeout=idle_timeout,
+                wall_timeout=wall_timeout,
+                cancel_event=cancel_event,
+                proc_register=proc_register,
+                job_id=job_id,
+            )
             if res_a.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
                 os.replace(tmp_out, src)
                 return True, [f"已将音频编码（{acodec}）自动转为通用 AAC，避免浏览器播放静音。"]
@@ -599,6 +1025,7 @@ def ensure_webview_playable_mp4(
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                *_PROGRESS_ARGS,
                 "-i",
                 str(src),
                 "-map",
@@ -610,7 +1037,14 @@ def ensure_webview_playable_mp4(
             if info.get("has_audio"):
                 cmd.extend(["-map", "0:a?", "-c:a", "aac", "-b:a", "128k"])
             cmd.extend(["-movflags", "+faststart", "-f", "mp4", str(tmp_out)])
-            res = _run_ffmpeg(cmd, cancel_event=cancel_event, proc_register=proc_register)
+            res = _run_ffmpeg(
+                cmd,
+                idle_timeout=idle_timeout,
+                wall_timeout=wall_timeout,
+                cancel_event=cancel_event,
+                proc_register=proc_register,
+                job_id=job_id,
+            )
             if res.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
                 os.replace(tmp_out, src)
                 _log.info("Transcoded %s (%s/%s/%s) to H.264 yuv420p via %s", src.name, codec, pix, acodec, encoder_name)
@@ -630,26 +1064,44 @@ def ensure_audio_track(
     ffmpeg_path: str | Path | None = None,
     cancel_event: threading.Event | None = None,
     proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
+    idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT_SEC,
+    wall_timeout: float | None = None,
+    job_id: str = "",
 ) -> bool:
     """Inject a silent AAC track via `anullsrc` when a video lacks audio (prevents concat/platform failures)."""
     src = Path(src_mp4)
     if not src.is_file():
         raise FileNotFoundError(f"找不到视频文件：{src}")
     exe = _require_ffmpeg(ffmpeg_path)
-    info = probe_video_info(src, ffmpeg_path=exe, cancel_event=cancel_event, proc_register=proc_register)
+    info = probe_video_info(
+        src,
+        ffmpeg_path=exe,
+        cancel_event=cancel_event,
+        proc_register=proc_register,
+        idle_timeout=idle_timeout,
+        wall_timeout=wall_timeout,
+        job_id=job_id,
+    )
     if info.get("has_audio"):
         return False
     tmp_out = _atomic_tmp_path(src)
     try:
         cmd = [
-            str(exe), "-y", "-hide_banner", "-loglevel", "error",
+            str(exe), "-y", "-hide_banner", "-loglevel", "error", *_PROGRESS_ARGS,
             "-i", str(src),
             "-f", "lavfi", "-i", "anullsrc=channel_layout=stereo:sample_rate=44100",
             "-map", "0:v:0", "-map", "1:a:0",
             "-c:v", "copy", "-c:a", "aac", "-shortest",
             "-movflags", "+faststart", "-f", "mp4", str(tmp_out),
         ]
-        res = _run_ffmpeg(cmd, cancel_event=cancel_event, proc_register=proc_register)
+        res = _run_ffmpeg(
+            cmd,
+            idle_timeout=idle_timeout,
+            wall_timeout=wall_timeout,
+            cancel_event=cancel_event,
+            proc_register=proc_register,
+            job_id=job_id,
+        )
         if res.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
             raise RuntimeError(f"补齐静音音轨失败：{(res.stderr or '').strip() or f'退出码 {res.returncode}'}")
         os.replace(tmp_out, src)
@@ -667,14 +1119,17 @@ def extract_poster_png(
     timestamp_sec: float = 0.0,
     cancel_event: threading.Event | None = None,
     proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
+    idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT_SEC,
+    wall_timeout: float | None = None,
+    job_id: str = "",
 ) -> Path:
     """Extract one PNG poster frame from a video file using atomic replacement."""
     src = Path(mp4_path)
     if not src.is_file():
         raise FileNotFoundError(f"找不到视频文件：{src}")
+    ts = _parse_finite_float_param(timestamp_sec, "抽帧时间点", min_value=0.0)
     dst = Path(dst_png)
     exe = _require_ffmpeg(ffmpeg_path)
-    ts = max(0.0, float(timestamp_sec))
     tmp_out = _atomic_tmp_path(dst)
     try:
         cmd = [
@@ -693,9 +1148,20 @@ def extract_poster_png(
             "image2",
             str(tmp_out),
         ]
-        res = _run_ffmpeg(cmd, timeout=60.0, cancel_event=cancel_event, proc_register=proc_register)
-        if res.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
+        eff_timeout = wall_timeout if wall_timeout is not None else 60.0
+        res = _run_ffmpeg(
+            cmd,
+            timeout=eff_timeout,
+            idle_timeout=idle_timeout,
+            wall_timeout=wall_timeout,
+            cancel_event=cancel_event,
+            proc_register=proc_register,
+            job_id=job_id,
+        )
+        if res.returncode != 0:
             raise RuntimeError(f"提取视频封面帧失败：{res.stderr.strip() or f'退出码 {res.returncode}'}")
+        if not tmp_out.is_file() or tmp_out.stat().st_size == 0:
+            raise RuntimeError("在指定时间点未提取到有效画面帧（可能已超出视频总时长）。")
         os.replace(tmp_out, dst)
         return dst
     except Exception:
@@ -714,14 +1180,18 @@ def _run_two_pass_gif(
     end_sec: float | None,
     cancel_event: threading.Event | None = None,
     proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
+    idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT_SEC,
+    wall_timeout: float | None = None,
+    job_id: str = "",
 ) -> None:
+    eff_fps, eff_width, _, eff_start, eff_end = _validate_gif_params(fps, width, 0.0, start_sec, end_sec)
     trim_args: list[str] = []
-    if start_sec is not None:
-        trim_args.extend(["-ss", f"{float(start_sec):.3f}"])
-    if end_sec is not None:
-        trim_args.extend(["-to", f"{float(end_sec):.3f}"])
+    if eff_start is not None:
+        trim_args.extend(["-ss", f"{eff_start:.3f}"])
+    if eff_end is not None:
+        trim_args.extend(["-to", f"{eff_end:.3f}"])
 
-    scale_filter = f"fps={int(fps)},scale=min({int(width)}\\,iw):-1:flags=lanczos"
+    scale_filter = f"fps={eff_fps},scale=min({eff_width}\\,iw):-1:flags=lanczos"
     with tempfile.TemporaryDirectory(prefix="naiwa_pal_") as pal_dir:
         palette_path = Path(pal_dir) / "palette.png"
         cmd_pass1 = [
@@ -730,6 +1200,7 @@ def _run_two_pass_gif(
             "-hide_banner",
             "-loglevel",
             "error",
+            *_PROGRESS_ARGS,
             *trim_args,
             "-i",
             str(src),
@@ -741,7 +1212,14 @@ def _run_two_pass_gif(
             "image2",
             str(palette_path),
         ]
-        res1 = _run_ffmpeg(cmd_pass1, cancel_event=cancel_event, proc_register=proc_register)
+        res1 = _run_ffmpeg(
+            cmd_pass1,
+            idle_timeout=idle_timeout,
+            wall_timeout=wall_timeout,
+            cancel_event=cancel_event,
+            proc_register=proc_register,
+            job_id=job_id,
+        )
         if res1.returncode != 0:
             raise RuntimeError(f"生成动图调色板失败：{res1.stderr.strip() or f'退出码 {res1.returncode}'}")
         if not palette_path.is_file() or palette_path.stat().st_size == 0:
@@ -753,6 +1231,7 @@ def _run_two_pass_gif(
             "-hide_banner",
             "-loglevel",
             "error",
+            *_PROGRESS_ARGS,
             *trim_args,
             "-i",
             str(src),
@@ -766,7 +1245,14 @@ def _run_two_pass_gif(
             "gif",
             str(dst),
         ]
-        res2 = _run_ffmpeg(cmd_pass2, cancel_event=cancel_event, proc_register=proc_register)
+        res2 = _run_ffmpeg(
+            cmd_pass2,
+            idle_timeout=idle_timeout,
+            wall_timeout=wall_timeout,
+            cancel_event=cancel_event,
+            proc_register=proc_register,
+            job_id=job_id,
+        )
         if res2.returncode != 0:
             raise RuntimeError(f"转换循环动图失败：{res2.stderr.strip() or f'退出码 {res2.returncode}'}")
         if not dst.is_file() or dst.stat().st_size == 0:
@@ -785,17 +1271,18 @@ def transcode_mp4_to_gif(
     end_sec: float | None = None,
     cancel_event: threading.Event | None = None,
     proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
+    idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT_SEC,
+    wall_timeout: float | None = None,
+    job_id: str = "",
 ) -> Path:
     """Convert an MP4 (or sub-range) to a looping animated GIF via 2-pass palettegen/paletteuse."""
+    cur_fps, cur_width, max_mb_f, start_f, end_f = _validate_gif_params(fps, width, max_mb, start_sec, end_sec)
     src = Path(mp4_path)
     if not src.is_file():
         raise FileNotFoundError(f"找不到视频文件：{src}")
     dst = Path(dst_gif)
     exe = _require_ffmpeg(ffmpeg_path)
-
-    cur_fps = max(8, min(30, int(fps)))
-    cur_width = max(200, min(1280, int(width)))
-    target_bytes = int(float(max_mb) * 1024 * 1024) if max_mb and float(max_mb) > 0 else 0
+    target_bytes = int(max_mb_f * 1024 * 1024) if max_mb_f > 0 else 0
 
     tmp_out = _atomic_tmp_path(dst)
     try:
@@ -806,10 +1293,13 @@ def transcode_mp4_to_gif(
                 tmp_out,
                 fps=cur_fps,
                 width=cur_width,
-                start_sec=start_sec,
-                end_sec=end_sec,
+                start_sec=start_f,
+                end_sec=end_f,
                 cancel_event=cancel_event,
                 proc_register=proc_register,
+                idle_timeout=idle_timeout,
+                wall_timeout=wall_timeout,
+                job_id=job_id,
             )
             if target_bytes <= 0 or tmp_out.stat().st_size <= target_bytes or attempt == 3:
                 break
@@ -819,7 +1309,7 @@ def transcode_mp4_to_gif(
                 break
             cur_width = next_width
             cur_fps = next_fps
-            _log.info("GIF exceeds %.2f MB; retrying shrink pass %d (%dpx, %dfps)", max_mb, attempt + 1, cur_width, cur_fps)
+            _log.info("GIF exceeds %.2f MB; retrying shrink pass %d (%dpx, %dfps)", max_mb_f, attempt + 1, cur_width, cur_fps)
         os.replace(tmp_out, dst)
         return dst
     except Exception:
@@ -839,16 +1329,13 @@ def clip_mp4_to_gif(
     max_mb: float = 0.0,
     cancel_event: threading.Event | None = None,
     proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
+    idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT_SEC,
+    wall_timeout: float | None = None,
+    job_id: str = "",
 ) -> Path:
     """Slice a validated [start_sec, end_sec] window from a video and export a looping GIF."""
-    start_f = float(start_sec)
-    end_f = float(end_sec)
-    if not (math.isfinite(start_f) and math.isfinite(end_f)):
-        raise ValueError("截取起止时间必须是有效数字。")
-    if start_f < 0:
-        raise ValueError("开始秒数不能小于 0。")
-    if end_f <= start_f:
-        raise ValueError("结束秒数必须大于开始秒数。")
+    eff_fps, eff_width, max_mb_f, start_f, end_f = _validate_gif_params(fps, width, max_mb, start_sec, end_sec)
+    assert start_f is not None and end_f is not None
     if (end_f - start_f) > MAX_CLIP_DURATION_SEC:
         raise ValueError(f"单次截取动图最长支持 {int(MAX_CLIP_DURATION_SEC)} 秒，请缩短截取范围。")
 
@@ -856,7 +1343,15 @@ def clip_mp4_to_gif(
     src = Path(mp4_path)
     if not src.is_file():
         raise FileNotFoundError(f"找不到视频文件：{src}")
-    info = probe_video_info(src, ffmpeg_path=exe, cancel_event=cancel_event, proc_register=proc_register)
+    info = probe_video_info(
+        src,
+        ffmpeg_path=exe,
+        cancel_event=cancel_event,
+        proc_register=proc_register,
+        idle_timeout=idle_timeout,
+        wall_timeout=wall_timeout,
+        job_id=job_id,
+    )
     dur = float(info.get("duration_sec") or 0.0)
     if dur > 0 and start_f >= dur:
         raise ValueError(f"开始秒数（{start_f:.1f} 秒）已超出视频总时长（{dur:.1f} 秒）")
@@ -865,13 +1360,16 @@ def clip_mp4_to_gif(
         src,
         dst_gif,
         ffmpeg_path=exe,
-        fps=fps,
-        width=width,
-        max_mb=max_mb,
+        fps=eff_fps,
+        width=eff_width,
+        max_mb=max_mb_f,
         start_sec=start_f,
         end_sec=end_f,
         cancel_event=cancel_event,
         proc_register=proc_register,
+        idle_timeout=idle_timeout,
+        wall_timeout=wall_timeout,
+        job_id=job_id,
     )
 
 
@@ -892,8 +1390,19 @@ def burn_caption_onto_video(
     gif_max_mb: float = 0.0,
     cancel_event: threading.Event | None = None,
     proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
+    idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT_SEC,
+    wall_timeout: float | None = None,
+    job_id: str = "",
 ) -> dict[str, Path]:
     """Composite a transparent RGBA caption PNG onto an MP4 (with optional frame padding & GIF export)."""
+    pt = _parse_finite_int_param(pad_top, "上边框宽度", min_value=0)
+    pb = _parse_finite_int_param(pad_bottom, "下边框宽度", min_value=0)
+    pl = _parse_finite_int_param(pad_left, "左边框宽度", min_value=0)
+    pr = _parse_finite_int_param(pad_right, "右边框宽度", min_value=0)
+    eff_gif_fps, eff_gif_width, eff_gif_max_mb = gif_fps, gif_width, gif_max_mb
+    if dst_gif is not None:
+        eff_gif_fps, eff_gif_width, eff_gif_max_mb, _, _ = _validate_gif_params(gif_fps, gif_width, gif_max_mb)
+
     src = Path(src_mp4)
     overlay = Path(overlay_png)
     dst = Path(dst_mp4)
@@ -903,11 +1412,15 @@ def burn_caption_onto_video(
         raise FileNotFoundError(f"找不到配字图层文件：{overlay}")
 
     exe = _require_ffmpeg(ffmpeg_path)
-    info = probe_video_info(src, ffmpeg_path=exe, cancel_event=cancel_event, proc_register=proc_register)
-    pt = max(0, int(pad_top))
-    pb = max(0, int(pad_bottom))
-    pl = max(0, int(pad_left))
-    pr = max(0, int(pad_right))
+    info = probe_video_info(
+        src,
+        ffmpeg_path=exe,
+        cancel_event=cancel_event,
+        proc_register=proc_register,
+        idle_timeout=idle_timeout,
+        wall_timeout=wall_timeout,
+        job_id=job_id,
+    )
 
     out_w = info["width"] + pl + pr
     out_h = info["height"] + pt + pb
@@ -934,7 +1447,10 @@ def burn_caption_onto_video(
         f"[bg][ov]overlay=0:0:format=auto,format=yuv420p[outv]"
     )
 
+    audio_codec = str(info.get("audio_codec") or "").lower()
     tmp_mp4 = _atomic_tmp_path(dst)
+    gif_dst = Path(dst_gif) if dst_gif is not None else None
+    tmp_gif: Path | None = None
     last_err = ""
     try:
         for encoder_name, encoder_args in _ENCODER_CANDIDATES:
@@ -945,6 +1461,7 @@ def burn_caption_onto_video(
                 "-hide_banner",
                 "-loglevel",
                 "error",
+                *_PROGRESS_ARGS,
                 "-i",
                 str(src),
                 "-i",
@@ -955,7 +1472,10 @@ def burn_caption_onto_video(
                 "[outv]",
             ]
             if info.get("has_audio"):
-                cmd.extend(["-map", "0:a?", "-c:a", "copy"])
+                if audio_codec in ("aac", "mp3"):
+                    cmd.extend(["-map", "0:a?", "-c:a", "copy"])
+                else:
+                    cmd.extend(["-map", "0:a?", "-c:a", "aac", "-b:a", "128k"])
             cmd.extend(
                 [
                     *encoder_args,
@@ -963,32 +1483,47 @@ def burn_caption_onto_video(
                     "+faststart",
                     "-f",
                     "mp4",
-                    str(tmp_mp4),
+                    str(tmp_out := tmp_mp4),
                 ]
             )
-            res = _run_ffmpeg(cmd, cancel_event=cancel_event, proc_register=proc_register)
-            if res.returncode == 0 and tmp_mp4.is_file() and tmp_mp4.stat().st_size > 0:
-                os.replace(tmp_mp4, dst)
+            res = _run_ffmpeg(
+                cmd,
+                idle_timeout=idle_timeout,
+                wall_timeout=wall_timeout,
+                cancel_event=cancel_event,
+                proc_register=proc_register,
+                job_id=job_id,
+            )
+            if res.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
                 last_err = ""
                 break
             last_err = f"[{encoder_name}] {res.stderr.strip() or f'退出码 {res.returncode}'}"
         else:
             raise RuntimeError(f"视频配字压制失败（所有可用编码器均未成功）：{last_err}")
 
-        outputs: dict[str, Path] = {"mp4": dst}
-        if dst_gif is not None:
-            gif_out = transcode_mp4_to_gif(
-                dst,
-                Path(dst_gif),
+        if gif_dst is not None:
+            tmp_gif = _atomic_tmp_path(gif_dst)
+            transcode_mp4_to_gif(
+                tmp_mp4,
+                tmp_gif,
                 ffmpeg_path=exe,
-                fps=gif_fps,
-                width=gif_width,
-                max_mb=gif_max_mb,
+                fps=eff_gif_fps,
+                width=eff_gif_width,
+                max_mb=eff_gif_max_mb,
                 cancel_event=cancel_event,
                 proc_register=proc_register,
+                idle_timeout=idle_timeout,
+                wall_timeout=wall_timeout,
+                job_id=job_id,
             )
-            outputs["gif"] = gif_out
+
+        os.replace(tmp_mp4, dst)
+        outputs: dict[str, Path] = {"mp4": dst}
+        if gif_dst is not None and tmp_gif is not None:
+            os.replace(tmp_gif, gif_dst)
+            outputs["gif"] = gif_dst
         return outputs
     except Exception:
         _cleanup_quietly(tmp_mp4)
+        _cleanup_quietly(tmp_gif)
         raise

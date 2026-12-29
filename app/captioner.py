@@ -105,7 +105,71 @@ _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 _LINE_BREAK_RE = re.compile(r"\r\n|\r|\x0b|\x0c|\x1c|\x1d|\x1e|\x85|\u2028|\u2029")
 _FONT_CACHE_LOCK = threading.Lock()
 _FONT_PATH_CACHE: dict[tuple[str, bool], tuple[str, bool] | None] = {}
+_FALLBACK_PATHS_CACHE: dict[str, tuple[str, ...]] = {}
 _ORIG_PATH_IS_FILE = Path.is_file
+
+
+def _emoji_font_candidates() -> tuple[str, ...]:
+    win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    return (
+        str(win_fonts / "seguiemj.ttf"),
+        "/System/Library/Fonts/Apple Color Emoji.ttc",
+        "/usr/share/fonts/truetype/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/noto/NotoColorEmoji.ttf",
+        "/usr/share/fonts/truetype/twemoji/TwemojiMozilla.ttf",
+    )
+
+
+def _ext_glyph_font_candidates() -> tuple[str, ...]:
+    win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+    return (
+        str(win_fonts / "simsunb.ttf"),
+        str(win_fonts / "seguisym.ttf"),
+        str(win_fonts / "arialuni.ttf"),
+        "/System/Library/Fonts/Supplemental/Songti.ttc",
+        "/System/Library/Fonts/Supplemental/Arial Unicode.ttf",
+        "/Library/Fonts/Arial Unicode.ttf",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+        "/usr/share/fonts/truetype/symbola/Symbola.ttf",
+    )
+
+
+def _is_emoji_modifier_or_joiner(ch: str) -> bool:
+    return (
+        ch in ("\ufe0e", "\ufe0f", "\u200d", "\u20e3")
+        or "\U0001f3fb" <= ch <= "\U0001f3ff"
+        or unicodedata.combining(ch) != 0
+    )
+
+
+def _grapheme_prefers_color_emoji(grapheme: str) -> bool:
+    if not grapheme or "\ufe0e" in grapheme:
+        return False
+    if "\ufe0f" in grapheme or "\u20e3" in grapheme:
+        return True
+    for ch in grapheme:
+        cp = ord(ch)
+        if (
+            0x1F300 <= cp <= 0x1FAFF
+            or 0x1F1E6 <= cp <= 0x1F1FF
+            or 0x1F000 <= cp <= 0x1F02F
+            or 0x2600 <= cp <= 0x27BF
+        ):
+            return True
+    return False
+
+
+def _grapheme_is_fast_common(ch: str) -> bool:
+    cp = ord(ch)
+    return (
+        cp < 128
+        or 0x4E00 <= cp <= 0x9FFF
+        or 0x3000 <= cp <= 0x303F
+        or 0xFF00 <= cp <= 0xFFEF
+        or 0x2010 <= cp <= 0x2027
+    )
 
 
 def _is_regional_indicator(ch: str) -> bool:
@@ -288,14 +352,124 @@ def _font_has_glyph(font: ImageFont.FreeTypeFont | ImageFont.ImageFont, ch: str)
         return False
     try:
         notdef = font.getmask("\uffff")
-        sample = font.getmask(ch)
-        if sample.size[0] <= 0 or sample.size[1] <= 0:
-            return False
-        if sample.size == notdef.size and bytes(sample) == bytes(notdef):
-            return False
+        notdef_bytes = bytes(notdef)
+        if len(ch) == 1:
+            sample = font.getmask(ch)
+            if sample.size[0] <= 0 or sample.size[1] <= 0:
+                return False
+            if sample.size == notdef.size and bytes(sample) == notdef_bytes:
+                return False
+            return True
+        bases = [c for c in ch if not _is_emoji_modifier_or_joiner(c)]
+        if not bases:
+            return True
+        for base in bases:
+            sample = font.getmask(base)
+            if sample.size[0] <= 0 or sample.size[1] <= 0:
+                return False
+            if sample.size == notdef.size and bytes(sample) == notdef_bytes:
+                return False
         return True
     except Exception:
         return False
+
+
+def _resolve_fallback_font_paths(kind: str) -> tuple[str, ...]:
+    use_cache = Path.is_file is _ORIG_PATH_IS_FILE
+    if use_cache:
+        with _FONT_CACHE_LOCK:
+            cached = _FALLBACK_PATHS_CACHE.get(kind)
+            if cached is not None:
+                return cached
+    candidates = _emoji_font_candidates() if kind == "emoji" else _ext_glyph_font_candidates()
+    found = tuple(p for p in candidates if Path(p).is_file())
+    if use_cache:
+        with _FONT_CACHE_LOCK:
+            _FALLBACK_PATHS_CACHE[kind] = found
+    return found
+
+
+def _load_fallback_fonts(
+    size: int,
+    kind: str,
+    cache: dict[Any, Any] | None = None,
+) -> list[tuple[str, ImageFont.FreeTypeFont]]:
+    sz = max(8, int(size))
+    cache_key = ("__fallback__", kind, sz)
+    if cache is not None and cache_key in cache:
+        return cache[cache_key]
+    loaded: list[tuple[str, ImageFont.FreeTypeFont]] = []
+    for path in _resolve_fallback_font_paths(kind):
+        try:
+            loaded.append((path, ImageFont.truetype(path, size=sz)))
+        except OSError:
+            continue
+    if cache is not None:
+        cache[cache_key] = loaded
+    return loaded
+
+
+def _resolve_glyph_font(
+    grapheme: str,
+    primary_font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    primary_is_ft: bool,
+    primary_supports_cjk: bool,
+    primary_needs_synth: bool,
+    size: int,
+    font_family: str,
+    bold: bool,
+    font_cache: dict[Any, Any] | None = None,
+) -> tuple[str, str, ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool, bool, bool]:
+    """Return `(key, render_text, font, is_ft, supports_cjk, needs_synth, is_color_emoji)`."""
+    primary_key = f"primary:{font_family}:{int(bool(bold))}"
+    if not grapheme or grapheme.isspace() or (len(grapheme) == 1 and ord(grapheme[0]) < 128):
+        return primary_key, grapheme, primary_font, primary_is_ft, primary_supports_cjk, primary_needs_synth, False
+
+    prefer_emoji = _grapheme_prefers_color_emoji(grapheme)
+    primary_has = _font_has_glyph(primary_font, grapheme)
+    if primary_has and not (prefer_emoji and ("\ufe0f" in grapheme or ord(grapheme[0]) >= 0x1F000)):
+        return primary_key, grapheme, primary_font, primary_is_ft, primary_supports_cjk, primary_needs_synth, False
+
+    if prefer_emoji:
+        for em_path, em_font in _load_fallback_fonts(size, "emoji", font_cache):
+            if _font_has_glyph(em_font, grapheme):
+                render_g = grapheme.replace("\ufe0f", "")
+                return f"emoji:{em_path}", (render_g or grapheme), em_font, True, True, False, True
+
+    if primary_has:
+        return primary_key, grapheme, primary_font, primary_is_ft, primary_supports_cjk, primary_needs_synth, False
+
+    for ext_path, ext_font in _load_fallback_fonts(size, "ext", font_cache):
+        if _font_has_glyph(ext_font, grapheme):
+            return f"ext:{ext_path}", grapheme, ext_font, True, True, bool(bold), False
+
+    for em_path, em_font in _load_fallback_fonts(size, "emoji", font_cache):
+        if _font_has_glyph(em_font, grapheme):
+            render_g = grapheme.replace("\ufe0f", "")
+            return f"emoji:{em_path}", (render_g or grapheme), em_font, True, True, False, True
+
+    return primary_key, grapheme, primary_font, primary_is_ft, primary_supports_cjk, primary_needs_synth, False
+
+
+def _text_needs_glyph_fallback(
+    text: str,
+    font_family: str,
+    base_size: int,
+    font_cache: dict[Any, Any] | None = None,
+) -> bool:
+    if not text or all(_grapheme_is_fast_common(ch) for ch in text):
+        return False
+    font, is_ft, supports_cjk, needs_synth = _load_font_styled(
+        base_size, font_family=font_family, bold=False, cache=font_cache
+    )
+    primary_key = f"primary:{font_family}:0"
+    for g in _split_graphemes(text):
+        if not g or g.isspace() or (len(g) == 1 and ord(g[0]) < 128):
+            continue
+        r_key, *_ = _resolve_glyph_font(g, font, is_ft, supports_cjk, needs_synth, base_size, font_family, False, font_cache)
+        if r_key != primary_key:
+            return True
+    return False
 
 
 def _resolve_font_candidate(fam: str, is_bold: bool) -> tuple[str, bool] | None:
@@ -321,6 +495,7 @@ def _resolve_font_candidate(fam: str, is_bold: bool) -> tuple[str, bool] | None:
 def _clear_font_cache() -> None:
     with _FONT_CACHE_LOCK:
         _FONT_PATH_CACHE.clear()
+        _FALLBACK_PATHS_CACHE.clear()
 
 
 def _load_font_styled(
@@ -1462,15 +1637,27 @@ def _build_rich_run(
     stroke_ratio: float,
     stroke_scale: float,
     font_cache: dict[Any, Any],
+    *,
+    font_override: tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool, bool, bool] | None = None,
 ) -> dict[str, Any]:
     run_size = max(10, int(round(base_size * scale)))
-    font, is_ft, supports_cjk, needs_synth = _load_font_styled(
-        run_size, font_family=font_family, bold=bold, cache=font_cache
-    )
-    sw = _calc_stroke_width(run_size, stroke_ratio, stroke_scale, is_ft)
-    synth_dx, synth_sw = _synth_bold_params(run_size, needs_synth, is_ft)
-    outer_sw = sw + synth_sw
-    safe_txt = _safe_text_for_font(text, supports_cjk, font=font)
+    if font_override is not None:
+        font, is_ft, supports_cjk, needs_synth, is_color = font_override
+    else:
+        font, is_ft, supports_cjk, needs_synth = _load_font_styled(
+            run_size, font_family=font_family, bold=bold, cache=font_cache
+        )
+        is_color = False
+    if is_color:
+        sw = 0
+        synth_dx, synth_sw = 0, 0
+        outer_sw = 0
+        safe_txt = text
+    else:
+        sw = _calc_stroke_width(run_size, stroke_ratio, stroke_scale, is_ft)
+        synth_dx, synth_sw = _synth_bold_params(run_size, needs_synth, is_ft)
+        outer_sw = sw + synth_sw
+        safe_txt = _safe_text_for_font(text, supports_cjk, font=font)
     bb = _measure_text(draw, safe_txt, font, stroke_width=outer_sw)
     if synth_dx > 0:
         bb = (bb[0], bb[1], bb[2] + synth_dx, bb[3])
@@ -1488,6 +1675,7 @@ def _build_rich_run(
         "size": run_size,
         "font": font,
         "is_ft": is_ft,
+        "is_color": is_color,
         "sw": sw,
         "synth_dx": synth_dx,
         "synth_sw": synth_sw,
@@ -1508,23 +1696,33 @@ def _finalize_rich_line(
     font_family: str,
     font_cache: dict[Any, Any],
 ) -> dict[str, Any]:
-    # Group adjacent graphemes ONLY when all 4 attributes `(scale, color, font, bold)` match
-    grouped: list[tuple[str, float, str, str, bool]] = []
+    # Group adjacent graphemes ONLY when all 4 style attributes AND resolved font match
+    grouped: list[tuple[str, float, str, str, bool, str, tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool, bool, bool]]] = []
     for g_txt, g_sc, g_col, g_fnt, g_bld in items:
+        run_size = max(10, int(round(base_size * g_sc)))
+        p_font, p_ft, p_cjk, p_synth = _load_font_styled(run_size, font_family=g_fnt, bold=g_bld, cache=font_cache)
+        r_key, r_txt, r_font, r_ft, r_cjk, r_synth, r_color = _resolve_glyph_font(
+            g_txt, p_font, p_ft, p_cjk, p_synth, run_size, g_fnt, g_bld, font_cache
+        )
+        override = (r_font, r_ft, r_cjk, r_synth, r_color)
         if (
             grouped
             and abs(grouped[-1][1] - g_sc) < 0.005
             and grouped[-1][2] == g_col
             and grouped[-1][3] == g_fnt
             and grouped[-1][4] is g_bld
+            and grouped[-1][5] == r_key
         ):
-            grouped[-1] = (grouped[-1][0] + g_txt, grouped[-1][1], g_col, g_fnt, g_bld)
+            grouped[-1] = (grouped[-1][0] + r_txt, grouped[-1][1], g_col, g_fnt, g_bld, r_key, override)
         else:
-            grouped.append((g_txt, g_sc, g_col, g_fnt, g_bld))
+            grouped.append((r_txt, g_sc, g_col, g_fnt, g_bld, r_key, override))
 
     runs = [
-        _build_rich_run(draw, r_txt, r_sc, r_col, r_fnt, r_bld, base_size, stroke_ratio, stroke_scale, font_cache)
-        for r_txt, r_sc, r_col, r_fnt, r_bld in grouped
+        _build_rich_run(
+            draw, r_txt, r_sc, r_col, r_fnt, r_bld, base_size, stroke_ratio, stroke_scale, font_cache,
+            font_override=r_ovr,
+        )
+        for r_txt, r_sc, r_col, r_fnt, r_bld, _, r_ovr in grouped
     ]
     if not runs:
         runs = [_build_rich_run(draw, " ", 1.0, "", font_family, False, base_size, stroke_ratio, stroke_scale, font_cache)]
@@ -1851,9 +2049,11 @@ def _draw_rich_lines(
             offsets = (0, 1) if r["synth_dx"] > 0 else (0,)
             for sdx in offsets:
                 draw.text((px + sdx, py), r["text"], font=r["font"], fill=r_stroke, stroke_width=r["outer_sw"], stroke_fill=r_stroke)
-    # Pass 2: fills (with size-adaptive synthetic bold when needed)
+    # Pass 2: fills (with size-adaptive synthetic bold when needed; color emoji uses embedded_color)
     for px, py, r, r_fill, _ in draw_ops:
-        if r["synth_sw"] > 0 and r["is_ft"]:
+        if r.get("is_color"):
+            draw.text((px, py), r["text"], font=r["font"], embedded_color=True)
+        elif r["synth_sw"] > 0 and r["is_ft"]:
             draw.text((px, py), r["text"], font=r["font"], fill=r_fill, stroke_width=r["synth_sw"], stroke_fill=r_fill)
         elif r["synth_dx"] > 0:
             draw.text((px, py), r["text"], font=r["font"], fill=r_fill)
@@ -1896,13 +2096,22 @@ def _layout_vertical_rich_columns(
         cur_w = base_size
         for g, g_sc, g_col, g_fnt, g_bld in para_items:
             g_size = max(10, int(round(base_size * g_sc)))
-            g_font, g_is_ft, supports_cjk, needs_synth = _load_font_styled(
+            p_font, p_is_ft, p_supports_cjk, p_needs_synth = _load_font_styled(
                 g_size, font_family=g_fnt, bold=g_bld, cache=font_cache
             )
-            g_sw = _calc_stroke_width(g_size, stroke_ratio, stroke_scale, g_is_ft)
-            synth_dx, synth_sw = _synth_bold_params(g_size, needs_synth, g_is_ft)
-            outer_sw = g_sw + synth_sw
-            safe_g = _safe_text_for_font(g, supports_cjk, font=g_font)
+            _, r_g, g_font, g_is_ft, supports_cjk, needs_synth, g_is_color = _resolve_glyph_font(
+                g, p_font, p_is_ft, p_supports_cjk, p_needs_synth, g_size, g_fnt, g_bld, font_cache
+            )
+            if g_is_color:
+                g_sw = 0
+                synth_dx, synth_sw = 0, 0
+                outer_sw = 0
+                safe_g = r_g
+            else:
+                g_sw = _calc_stroke_width(g_size, stroke_ratio, stroke_scale, g_is_ft)
+                synth_dx, synth_sw = _synth_bold_params(g_size, needs_synth, g_is_ft)
+                outer_sw = g_sw + synth_sw
+                safe_g = _safe_text_for_font(r_g, supports_cjk, font=g_font)
             char_gap = max(1, int(round(g_size * 0.08)))
 
             if g.isspace():
@@ -1916,11 +2125,11 @@ def _layout_vertical_rich_columns(
                     cur_h = 0
                     cur_w = base_size
                     continue
-                cur_col.append({"glyph": " ", "color": "", "bbox": (0, 0, 0, 0), "cell_h": sp_adv, "adv": sp_adv, "font": g_font, "is_ft": g_is_ft, "sw": 0, "synth_dx": 0, "synth_sw": 0, "outer_sw": 0})
+                cur_col.append({"glyph": " ", "color": "", "bbox": (0, 0, 0, 0), "cell_h": sp_adv, "adv": sp_adv, "font": g_font, "is_ft": g_is_ft, "is_color": False, "sw": 0, "synth_dx": 0, "synth_sw": 0, "outer_sw": 0})
                 cur_h += sp_adv
                 continue
 
-            vg = _map_vertical_char(safe_g, g_font, glyph_cache) if len(safe_g) == 1 else safe_g
+            vg = _map_vertical_char(safe_g, g_font, glyph_cache) if (not g_is_color and len(safe_g) == 1) else safe_g
             bb = _measure_text(draw, vg, g_font, stroke_width=outer_sw)
             if synth_dx > 0:
                 bb = (bb[0], bb[1], bb[2] + synth_dx, bb[3])
@@ -1948,7 +2157,7 @@ def _layout_vertical_rich_columns(
                 cur_w = max(cur_w if cur_col else min_w, min_w)
             cur_col.append({
                 "glyph": vg, "color": g_col, "bbox": bb, "cell_h": cell_h, "adv": adv,
-                "font": g_font, "is_ft": g_is_ft, "sw": g_sw, "synth_dx": synth_dx,
+                "font": g_font, "is_ft": g_is_ft, "is_color": g_is_color, "sw": g_sw, "synth_dx": synth_dx,
                 "synth_sw": synth_sw, "outer_sw": outer_sw,
             })
             cur_h += adv
@@ -2092,9 +2301,11 @@ def _draw_vertical_rich_cols(
             offsets = (0, 1) if it["synth_dx"] > 0 else (0,)
             for sdx in offsets:
                 draw.text((px + sdx, py), it["glyph"], font=it["font"], fill=it_stroke, stroke_width=it["outer_sw"], stroke_fill=it_stroke)
-    # Pass 2: fills (with size-adaptive synthetic bold when needed)
+    # Pass 2: fills (with size-adaptive synthetic bold when needed; color emoji uses embedded_color)
     for px, py, it, it_fill, _ in positions:
-        if it["synth_sw"] > 0 and it["is_ft"]:
+        if it.get("is_color"):
+            draw.text((px, py), it["glyph"], font=it["font"], embedded_color=True)
+        elif it["synth_sw"] > 0 and it["is_ft"]:
             draw.text((px, py), it["glyph"], font=it["font"], fill=it_fill, stroke_width=it["synth_sw"], stroke_fill=it_fill)
         elif it["synth_dx"] > 0:
             draw.text((px, py), it["glyph"], font=it["font"], fill=it_fill)
@@ -2118,7 +2329,7 @@ def _fit_horiz_block(
     font_bold: bool = False,
     font_cache: dict[Any, Any] | None = None,
 ) -> dict[str, Any]:
-    if spans or font_bold:
+    if spans or font_bold or _text_needs_glyph_fallback(text, font_family, max(10, int(base_size)), font_cache):
         sz, gap, w, h, lines = _fit_rich_lines(
             draw, text, spans, base_size, min_size, max_width, max_block_height,
             stroke_ratio=stroke_ratio, stroke_scale=stroke_scale,
@@ -2180,7 +2391,7 @@ def _fit_vert_block(
     font_bold: bool = False,
     font_cache: dict[Any, Any] | None = None,
 ) -> dict[str, Any]:
-    if spans or font_bold:
+    if spans or font_bold or _text_needs_glyph_fallback(text, font_family, max(10, int(base_size)), font_cache):
         sz, cols, col_ws, col_hs, col_gap, total_w, block_h = _fit_vertical_rich_cols(
             draw, text, spans, base_size, min_size, max_width, max_col_height,
             stroke_ratio=stroke_ratio, stroke_scale=stroke_scale, font_family=font_family,
@@ -3160,7 +3371,7 @@ def _draw_polaroid(
     stroke_scale = float(cfg.get("strokeScale", 0.0))
     frame_mode = str(cfg.get("frameMode") or "append")
 
-    side_pad = max(12, int(round(short * 0.052)))
+    side_pad = max(12, ((int(round(short * 0.052)) + 1) // 2) * 2)
     top_pad = side_pad
     inner_text_pad_x = max(6, int(round(side_pad * 0.35)))
     max_text_w = max(24, (w - side_pad * 2 if frame_mode == "overlay" else w) - inner_text_pad_x * 2)
@@ -3193,6 +3404,7 @@ def _draw_polaroid(
     content_h = m_total_h + (sub_gap + s_blk["height"] if s_blk else 0)
     chin_pad_y = max(14, int(round(side_pad * 0.78)))
     bottom_pad = max(int(round(side_pad * 2.5)), content_h + chin_pad_y * 2)
+    bottom_pad = ((bottom_pad + 1) // 2) * 2
 
     main_rgba = _hex_to_rgba(cfg["textColor"], (41, 37, 36), 255)
     sub_rgba = (113, 113, 122, 245)
@@ -3200,9 +3412,9 @@ def _draw_polaroid(
     sub_stroke = _contrast_stroke_for_text(sub_rgba)
 
     if frame_mode == "overlay":
-        bottom_pad = min(h, min(max(36, int(round(h * 0.34))), bottom_pad))
-        side_pad = min(side_pad, max(8, int(round(w * 0.14))))
-        top_pad = min(top_pad, max(8, int(round(h * 0.14))))
+        bottom_pad = ((min(h, min(max(36, int(round(h * 0.34))), bottom_pad))) // 2) * 2
+        side_pad = max(8, (min(side_pad, int(round(w * 0.14))) // 2) * 2)
+        top_pad = max(8, (min(top_pad, int(round(h * 0.14))) // 2) * 2)
         bg_alpha = _opacity_alpha(float(cfg["bgOpacity"]))
         paper_rgba = _hex_to_rgba(cfg["accentColor"], (250, 247, 242), bg_alpha)
 

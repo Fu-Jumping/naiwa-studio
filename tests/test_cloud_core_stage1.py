@@ -581,6 +581,706 @@ class TestCloudCoreStage1(unittest.TestCase):
         for leak in ("AIzaSyFakeKey", "FK-12345678", "r8_abcd12345678", "rhSecret99", "qSecret", "bodySec", "tempUnsaved"):
             self.assertNotIn(leak, red)
 
+    def test_http01_tunnel_headers_origin_scoping(self) -> None:
+        from app.cloud_http import apply_tunnel_headers, safe_http_stream
+
+        with patch.dict(
+            os.environ,
+            {
+                "NAIWA_CF_ACCESS_CLIENT_ID": "FAKE_CF_ID_12345",
+                "NAIWA_CF_ACCESS_CLIENT_SECRET": "FAKE_CF_SECRET_67890",
+            },
+            clear=False,
+        ):
+            # Default: env CF-Access creds MUST NOT leak to arbitrary URLs or cross-origin redirects
+            h_default = apply_tunnel_headers("https://cdn.thirdparty.example/file.png", {})
+            self.assertNotIn("CF-Access-Client-Id", h_default)
+            self.assertNotIn("CF-Access-Client-Secret", h_default)
+
+            # Matching allowed origin attaches creds; mismatching origin drops them
+            h_ok = apply_tunnel_headers(
+                "https://relay.example.com:443/v1",
+                {},
+                allowed_origins={"https://relay.example.com"},
+                allow_cf_access_env=True,
+            )
+            self.assertEqual(h_ok.get("CF-Access-Client-Id"), "FAKE_CF_ID_12345")
+            self.assertEqual(h_ok.get("CF-Access-Client-Secret"), "FAKE_CF_SECRET_67890")
+            h_bad = apply_tunnel_headers(
+                "https://other.example.com/v1",
+                {},
+                allowed_origins={"https://relay.example.com"},
+                allow_cf_access_env=True,
+            )
+            self.assertNotIn("CF-Access-Client-Id", h_bad)
+
+            # Trailing dot ngrok host still receives anti-interstitial header (HTTP-18)
+            h_ng = apply_tunnel_headers("https://abc.ngrok-free.app./v1", {})
+            self.assertEqual(h_ng.get("ngrok-skip-browser-warning"), "true")
+
+            # safe_http_stream does NOT leak env CF-Access creds on cross-origin redirect target
+            with safe_http_stream("GET", f"{self.cdn.base}/final-media.mp4", allow_loopback=True) as resp:
+                self.assertEqual(resp.status_code, 200)
+                _ = resp.content
+            cdn_hdrs = self.cdn.last_headers["GET /final-media.mp4"]
+            self.assertNotIn("cf-access-client-id", cdn_hdrs)
+            self.assertNotIn("cf-access-client-secret", cdn_hdrs)
+
+    def test_http02_http06_pac_pointer_and_windows_proxy_parsing(self) -> None:
+        import inspect
+        from app.cloud_http import _parse_windows_proxy_string, _resolve_windows_pac_proxy, _normalize_proxy_scheme
+
+        # HTTP-02: source contract guarantees raw c_void_p + wstring_at + GlobalFree(wt.HGLOBAL(...))
+        pac_src = inspect.getsource(_resolve_windows_pac_proxy)
+        self.assertIn('("lpszProxy", ctypes.c_void_p)', pac_src)
+        self.assertIn('("lpszProxyBypass", ctypes.c_void_p)', pac_src)
+        struct_block = "\n".join(
+            ln
+            for ln in pac_src.split("class _WINHTTP_PROXY_INFO", 1)[1].split("winhttp =", 1)[0].splitlines()
+            if not ln.strip().startswith("#")
+        )
+        self.assertNotIn("LPWSTR", struct_block)
+        self.assertIn("ctypes.wstring_at(info.lpszProxy)", pac_src)
+        self.assertIn("kernel32.GlobalFree(wt.HGLOBAL(info.lpszProxy))", pac_src)
+
+        # HTTP-06 & CS-NET-04: WinHTTP / Windows registry formats
+        self.assertEqual(
+            _parse_windows_proxy_string("http=127.0.0.1:7890;https=127.0.0.1:7891"),
+            {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7891"},
+        )
+        self.assertEqual(
+            _parse_windows_proxy_string("socks=127.0.0.1:1080"),
+            {"http": "socks5h://127.0.0.1:1080", "https": "socks5h://127.0.0.1:1080"},
+        )
+        self.assertEqual(
+            _parse_windows_proxy_string("PROXY 127.0.0.1:7890; DIRECT"),
+            {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"},
+        )
+        self.assertEqual(
+            _parse_windows_proxy_string("127.0.0.1:7890;DIRECT"),
+            {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"},
+        )
+        self.assertEqual(_parse_windows_proxy_string("DIRECT"), {})
+        self.assertEqual(_normalize_proxy_scheme("socks=127.0.0.1:1080"), "")
+        self.assertEqual(_normalize_proxy_scheme("socks5://127.0.0.1"), "")
+        self.assertEqual(_normalize_proxy_scheme("http://127.0.0.1:7890/a@b"), "http://127.0.0.1:7890/a@b")
+
+    def test_http03_http18_http21_http24_ssrf_nfkc_toctou_and_bypass(self) -> None:
+        from app.cloud_http import (
+            _host_matches_bypass,
+            _is_ip_allowed,
+            is_loopback_host,
+            is_private_lan_ip,
+            resolve_proxy_config,
+            resolve_request_targets,
+            validate_target_url,
+        )
+
+        # HTTP-03 & HTTP-24: metadata, NFKC fullwidth, octal/hex/leading-zero, fragment
+        blocked_urls = [
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://metadata.google.internal./computeMetadata/v1/",
+            "http://metadata.goog/",
+            "http://instance-data/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://169.254.170.2/v2/credentials",
+            "http://100.100.100.200/latest/meta-data/",
+            "http://[fd00:ec2::254]/latest/meta-data/",
+            "http://ｌｏｃａｌｈｏｓｔ:8080/",
+            "http://127。0。0。1:8080/",
+            "http://１６９。２５４。１６９。２５４/",
+            "http://0177.0.0.1:8080/",
+            "http://0x7f000001:8080/",
+            "http://08.0.0.1:8080/",
+            "http://api.example.com/v1#frag",
+        ]
+        for bad in blocked_urls:
+            ok, _reason = validate_target_url(bad, allow_loopback=False, allow_private_lan=True)
+            self.assertFalse(ok, f"Expected blocked: {bad}")
+
+        # Single DNS lookup eliminates TOCTOU flipping & DNS_FAILED is NOT blindly allowed via proxy
+        dns_calls = {"n": 0}
+
+        def _flipping_dns(*_args: Any, **_kw: Any) -> list[Any]:
+            dns_calls["n"] += 1
+            if dns_calls["n"] == 1:
+                return [(2, 1, 6, "", ("127.0.0.1", 443))]
+            return [(2, 1, 6, "", ("198.18.1.2", 443))]
+
+        with (
+            patch("app.cloud_http.should_use_proxy", return_value=True),
+            patch("app.cloud_http.socket.getaddrinfo", side_effect=_flipping_dns),
+        ):
+            _up, cands, _br = resolve_request_targets("https://rebind.example.com/v1")
+            self.assertEqual(dns_calls["n"], 1)
+            self.assertEqual(cands, [])
+
+        with (
+            patch("app.cloud_http.should_use_proxy", return_value=True),
+            patch("app.cloud_http.socket.getaddrinfo", side_effect=OSError("nxdomain")),
+        ):
+            _up, cands, _br = resolve_request_targets("https://unresolvable.example.com/v1")
+            self.assertEqual(cands, [])
+
+        # HTTP-21: NAT64 consistency between is_private_lan_ip and _is_ip_allowed
+        for nat64_str in ("64:ff9b::10.0.0.1", "64:ff9b:1::10.0.0.1"):
+            ip_obj = ipaddress.IPv6Address(nat64_str)
+            self.assertTrue(is_private_lan_ip(ip_obj))
+            self.assertTrue(_is_ip_allowed(ip_obj, allow_loopback=False, allow_private_lan=True))
+            self.assertFalse(_is_ip_allowed(ip_obj, allow_loopback=False, allow_private_lan=False))
+        self.assertFalse(is_private_lan_ip(ipaddress.IPv4Address("100.100.100.200")))
+        self.assertFalse(is_private_lan_ip(ipaddress.IPv6Address("fd00:ec2::254")))
+
+        # HTTP-18 & CS-NET-04: loopback, origin trailing dot & bypass semantics
+        for lp in (
+            "http://localhost.:8080/",
+            "http://sub.localhost:8080/",
+            "http://127.1:8080/",
+            "http://0x7f000001:8080/",
+            "http://2130706433:8080/",
+            "http://[64:ff9b::127.0.0.1]/",
+        ):
+            self.assertTrue(is_loopback_host(lp), f"Expected loopback: {lp}")
+        self.assertEqual(normalized_origin_key("https://cdn.test./a"), normalized_origin_key("https://cdn.test/b"))
+
+        self.assertTrue(_host_matches_bypass("localhost.", ["<local>"]))
+        self.assertTrue(_host_matches_bypass("127.0.0.2", ["<local>"]))
+        self.assertTrue(_host_matches_bypass("0:0:0:0:0:0:0:1", ["<local>"]))
+        self.assertTrue(_host_matches_bypass("foo.localhost", ["<local>"]))
+        self.assertTrue(_host_matches_bypass("api.example.com.", ["api.example.com"]))
+        self.assertTrue(_host_matches_bypass("::ffff:127.0.0.1", ["127.0.0.0/8"]))
+        self.assertTrue(_host_matches_bypass("127.1", ["127.0.0.0/8"]))
+        self.assertTrue(_host_matches_bypass("::1", ["[::1]"]))
+        self.assertTrue(_host_matches_bypass("::ffff:127.0.0.1", ["[::ffff:127.0.0.0]/104"]))
+        self.assertTrue(_host_matches_bypass("0:0:0:0:0:0:0:1", ["::1"]))
+        self.assertTrue(_host_matches_bypass("::1", ["0:0:0:0:0:0:0:1"]))
+        self.assertFalse(_host_matches_bypass("localhost", ["localhost", "<-loopback>"]))
+        self.assertTrue(_host_matches_bypass("example.com", ["*.example.com"]))
+        self.assertTrue(_host_matches_bypass("https://internal.local:8443/v1", ["internal.local:8443"]))
+        self.assertFalse(_host_matches_bypass("https://internal.local:9443/v1", ["internal.local:8443"]))
+        self.assertTrue(_host_matches_bypass("http://api.test/v1", ["http://api.test"]))
+        self.assertFalse(_host_matches_bypass("https://api.test/v1", ["http://api.test"]))
+
+        with (
+            patch.dict(
+                os.environ,
+                {"SOCKS_PROXY": "socks5://127.0.0.1:1080", "HTTP_PROXY": "", "HTTPS_PROXY": "", "ALL_PROXY": "", "NO_PROXY": "a.test;b.test"},
+                clear=False,
+            ),
+            patch("app.cloud_http._read_windows_registry_proxies", return_value={}),
+        ):
+            self.assertEqual(resolve_proxy_config("https://a.test/v1"), {})
+            self.assertEqual(resolve_proxy_config("https://c.test/v1").get("https"), "socks5h://127.0.0.1:1080")
+
+    def test_http04_cookie_isolation_and_proxy_pool_reconciliation(self) -> None:
+        from app.cloud_http import _get_thread_session, reset_thread_session
+
+        seen_cookies: list[str] = []
+
+        class _CookieHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                seen_cookies.append(self.headers.get("Cookie") or "")
+                self.send_response(200)
+                self.send_header("Set-Cookie", f"tenant={self.headers.get('Authorization', 'x')}; Path=/")
+                self.send_header("Content-Type", "application/json")
+                body = b'{"ok":true}'
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _CookieHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        try:
+            url = f"http://127.0.0.1:{srv.server_address[1]}/whoami"
+            request_with_policy("GET", url, headers={"Authorization": "Bearer key-A"}, allow_loopback=True)
+            request_with_policy("GET", url, headers={"Authorization": "Bearer key-B"}, allow_loopback=True)
+            self.assertEqual(seen_cookies, ["", ""])
+
+            # Proxy fingerprint change replaces pooled Session cleanly
+            s1 = _get_thread_session(key="proxy", trust_env=False, proxy_fingerprint="fp1")
+            s2 = _get_thread_session(key="proxy", trust_env=False, proxy_fingerprint="fp2")
+            self.assertIsNot(s1, s2)
+            reset_thread_session("proxy")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_http09_csnet01_csnet02_streaming_decompression_and_deadlines(self) -> None:
+        import gzip
+        import time as _t
+        import zlib
+        import brotli
+        import zstandard
+        from app.cloud_http import decode_response_content
+
+        raw_ok = b'{"ok":true,"msg":"hello"}' * 20
+        bomb_raw = b"A" * (4 * 1024 * 1024)
+        raw_def_co = zlib.compressobj(wbits=-zlib.MAX_WBITS)
+        raw_def_bytes = raw_def_co.compress(raw_ok) + raw_def_co.flush()
+        payloads = {
+            "/ok-gzip": ("gzip", gzip.compress(raw_ok)),
+            "/ok-deflate": ("deflate", zlib.compress(raw_ok)),
+            "/ok-deflate-raw": ("deflate", raw_def_bytes),
+            "/ok-br": ("br", brotli.compress(raw_ok)),
+            "/ok-zstd": ("zstd", zstandard.ZstdCompressor().compress(raw_ok)),
+            "/bomb-gzip": ("gzip", gzip.compress(bomb_raw)),
+            "/bomb-deflate": ("deflate", zlib.compress(bomb_raw)),
+            "/bomb-br": ("br", brotli.compress(bomb_raw)),
+            "/bomb-zstd": ("zstd", zstandard.ZstdCompressor().compress(bomb_raw)),
+            "/bad-gzip": ("gzip", b"\x1f\x8bCORRUPT"),
+            "/bad-deflate": ("deflate", b"\x78\x9cCORRUPT"),
+            "/bad-br": ("br", b"\x81\x01CORRUPT"),
+            "/bad-zstd": ("zstd", b"\x28\xb5\x2f\xfdCORRUPT"),
+            "/trunc-zstd": ("zstd", zstandard.ZstdCompressor().compress(b"hello" * 50000)[:-5]),
+            "/bad-enc": ("unknownzip", b"abc"),
+        }
+
+        class _EncHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path == "/drip":
+                    self.send_response(200)
+                    self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", "16")
+                    self.end_headers()
+                    for _ in range(16):
+                        try:
+                            self.wfile.write(b"a")
+                            self.wfile.flush()
+                            _t.sleep(0.06)
+                        except OSError:
+                            return
+                    return
+                enc, body = payloads[self.path]
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Encoding", enc)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _EncHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            for p in ("/ok-gzip", "/ok-deflate", "/ok-deflate-raw", "/ok-br", "/ok-zstd"):
+                res = request_with_policy("GET", f"{base}{p}", allow_loopback=True, max_retries=0)
+                self.assertEqual(res.response.content, raw_ok, p)
+                self.assertEqual(decode_response_content(res.response), raw_ok, p)
+
+            for p in ("/bomb-gzip", "/bomb-deflate", "/bomb-br", "/bomb-zstd"):
+                with self.assertRaises(RuntimeError, msg=p):
+                    request_with_policy(
+                        "GET",
+                        f"{base}{p}",
+                        allow_loopback=True,
+                        max_retries=0,
+                        max_decompressed_bytes=1 * 1024 * 1024,
+                    )
+
+            for p in ("/bad-gzip", "/bad-deflate", "/bad-br", "/bad-zstd", "/trunc-zstd", "/bad-enc"):
+                with self.assertRaises(RuntimeError, msg=p):
+                    request_with_policy("GET", f"{base}{p}", allow_loopback=True, max_retries=0)
+
+            # CS-NET-02: wall deadline stops slow-drip stream promptly
+            t0 = _t.monotonic()
+            with self.assertRaises(RuntimeError):
+                request_with_policy(
+                    "GET",
+                    f"{base}/drip",
+                    allow_loopback=True,
+                    max_retries=0,
+                    timeout=(1.0, 0.2),
+                    deadline=_t.time() + 0.30,
+                )
+            self.assertLess(_t.monotonic() - t0, 0.55)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_http12_http13_post429_stream_and_cancel_speed(self) -> None:
+        import time as _t
+
+        hits = {"post429": 0}
+
+        class _PolicyHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                if length:
+                    self.rfile.read(length)
+                hits["post429"] += 1
+                self.send_response(429)
+                self.send_header("Retry-After", "0")
+                self.send_header("Content-Type", "application/json")
+                body = b'{"error":"limit"}'
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                if self.path == "/slow-cancel":
+                    _t.sleep(3.0)
+                body = b'{"request_id":"req-stream-1"}'
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    self.wfile.write(body)
+                except OSError:
+                    pass
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _PolicyHandler)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            # HTTP-12: POST 429 honors max_retries strictly
+            r_def = request_with_policy("POST", f"{base}/p", allow_loopback=True)
+            self.assertEqual(r_def.response.status_code, 429)
+            self.assertEqual(hits["post429"], 1)
+
+            hits["post429"] = 0
+            r_one = request_with_policy("POST", f"{base}/p", allow_loopback=True, max_retries=1)
+            self.assertEqual(r_one.response.status_code, 429)
+            self.assertEqual(hits["post429"], 2)
+
+            # stream=True does NOT eagerly consume JSON body
+            r_st = request_with_policy("GET", f"{base}/fast", allow_loopback=True, stream=True)
+            self.assertFalse(r_st.response._content_consumed)
+            r_st.response.close()
+
+            # HTTP-13: 10 fast GETs with cancel_event have no 50ms/req penalty
+            ev = threading.Event()
+            t_fast = _t.monotonic()
+            for _ in range(10):
+                res = request_with_policy("GET", f"{base}/fast", allow_loopback=True, cancel_event=ev)
+                self.assertEqual(res.response.status_code, 200)
+            self.assertLess(_t.monotonic() - t_fast, 0.45)
+
+            # Cancelling slow GET aborts quickly and leaves NO lingering naiwa-http-req thread
+            ev_cancel = threading.Event()
+            threading.Timer(0.10, ev_cancel.set).start()
+            t_c = _t.monotonic()
+            with self.assertRaises(InterruptedError):
+                request_with_policy("GET", f"{base}/slow-cancel", allow_loopback=True, cancel_event=ev_cancel)
+            self.assertLess(_t.monotonic() - t_c, 0.8)
+            _t.sleep(0.05)
+            leaked = [t.name for t in threading.enumerate() if t.name == "naiwa-http-req" and t.is_alive()]
+            self.assertEqual(leaked, [])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_http10_http11_http15_csprov08_errors_and_redaction(self) -> None:
+        from app.cloud_http import _translate_request_exception, parse_retry_after
+
+        # HTTP-15: NaN / Inf rejected
+        self.assertIsNone(parse_retry_after("nan"))
+        self.assertIsNone(parse_retry_after("inf"))
+        self.assertIsNone(parse_retry_after("-inf"))
+
+        # HTTP-11 & CS-PROV-08: timeout query key stripped + non-ASCII translated
+        msg_to = _translate_request_exception(
+            requests.exceptions.ReadTimeout("timeout"),
+            "https://generativelanguage.googleapis.com/v1beta/models/x:generateContent?key=AIzaSyREAL_SECRET_TEST_123",
+        )
+        self.assertNotIn("AIzaSyREAL_SECRET_TEST_123", msg_to)
+        msg_na = _translate_request_exception(
+            UnicodeEncodeError("latin-1", "sk-中文", 3, 5, "ordinal not in range(256)"),
+            "https://relay.example.com/v1",
+        )
+        self.assertIn("非英文字符", msg_na)
+
+        # HTTP-10: JSON containing Cloudflare phrase is NOT WAF; empty MiniMax status_code skipped; XML 200 caught
+        self.assertIsNone(
+            detect_embedded_error(
+                200,
+                {"Content-Type": "application/json"},
+                '{"prompt":"attention required just a moment..."}',
+                {"prompt": "attention required just a moment..."},
+            )
+        )
+        self.assertIsNone(detect_embedded_error(200, {}, "", {"base_resp": {"status_code": "", "status_msg": "ok"}}))
+        self.assertIsNotNone(detect_embedded_error(200, {}, "", {"code": "RATE_LIMIT_EXCEEDED", "id": "req_1"}))
+        self.assertIsNotNone(detect_embedded_error(200, {}, "", {"code": 40001, "data": {"detail": "bad"}}))
+        self.assertEqual(
+            detect_embedded_error(200, {}, "", {"message": "WEB_RISK_CONTROL_MESSAGE_REJECT_GENERATION"})["category"],
+            "safety",
+        )
+        self.assertIsNotNone(
+            detect_embedded_error(200, {"Content-Type": "application/xml"}, "<?xml version='1.0'?><Error><Code>AccessDenied</Code></Error>", None)
+        )
+        self.assertEqual(
+            detect_embedded_error(400, {}, "", {"error": {"message": "content_filtered by safety policy"}})["category"],
+            "safety",
+        )
+
+        # CS-PROV-08: billing before 429, region before 403, permission, nested extraction, echo poisoning
+        err_429_q = detect_embedded_error(429, {}, "", {"error": {"code": "insufficient_quota", "message": "余额不足"}})
+        self.assertEqual((err_429_q["category"], err_429_q["retryable"]), ("billing", False))
+        self.assertEqual(
+            detect_embedded_error(403, {}, "", {"error": {"message": "Country, region, or territory not supported"}})["category"],
+            "region",
+        )
+        self.assertEqual(
+            detect_embedded_error(401, {}, "", {"error": {"message": "Unauthorized client detected"}})["category"],
+            "permission",
+        )
+        self.assertEqual(
+            detect_embedded_error(400, {}, "", {"error": {"code": "Arrearage", "message": "account overdue"}})["category"],
+            "billing",
+        )
+        self.assertEqual(
+            detect_embedded_error(400, {}, "", {"detail": {"error": {"message": "nested boom"}}})["message"],
+            "nested boom",
+        )
+        self.assertIn(
+            "field required",
+            detect_embedded_error(422, {}, "", {"detail": [{"loc": ["body", "size"], "msg": "field required"}]})["message"],
+        )
+        self.assertEqual(
+            detect_embedded_error(
+                400,
+                {},
+                "",
+                {"error": {"message": "bad", "metadata": {"raw": '{"error":{"message":"upstream real msg"}}'}}},
+            )["message"],
+            "upstream real msg",
+        )
+        self.assertEqual(
+            detect_embedded_error(400, {}, "", {"error": {"message": "Unknown parameter '余额不足' is not valid"}})["category"],
+            "payload",
+        )
+
+    def test_http14_csnet05_csnet08_http19_csprov06_http20_csprov02_http22_be07_img01_edge06(self) -> None:
+        import inspect
+        import ssl
+        from app.cloud_http import (
+            SENSITIVE_HEADERS_LOWER,
+            PinnedIPAdapter,
+            append_cloud_audit_record,
+            decode_bytes_with_charset,
+            preview_endpoint_url,
+            resolve_cloud_image_protocol,
+            resolve_default_auth_mode,
+        )
+
+        # HTTP-14 & CS-NET-05 & PARSE-02
+        for hdr in (
+            "authorization", "proxy-authorization", "x-api-key", "x-goog-api-key",
+            "api-key", "xi-api-key", "x-fal-key", "x-auth-token",
+            "x-dashscope-api-key", "cf-access-client-id", "cf-access-client-secret",
+            "cookie", "cookie2", "referer", "origin", "model",
+        ):
+            self.assertIn(hdr, SENSITIVE_HEADERS_LOWER)
+        stripped = strip_sensitive_headers(
+            {
+                "Referer": "https://a/proxy/SECRET/",
+                "Origin": "https://a",
+                "Xi-Api-Key": "s1",
+                "X-Fal-Key": "s2",
+                "X-Custom-API-Key": "s3",
+                "Cookie2": "old=1",
+                "Model": "p-image-2",
+                "Accept": "image/png",
+            }
+        )
+        self.assertEqual(stripped, {"Accept": "image/png"})
+        auth_h, _ = build_auth_headers_and_params(
+            "sk-1", extra_headers={"authorization": "Bearer override", "user-agent": "custom"}
+        )
+        self.assertEqual(len([k for k in auth_h if k.lower() == "authorization"]), 1)
+        self.assertEqual(auth_h["authorization"], "Bearer override")
+        self.assertEqual(len([k for k in auth_h if k.lower() == "user-agent"]), 1)
+
+        # HTTP-19 & CS-PROV-06 & preview_endpoint_url SSOT
+        self.assertEqual(normalize_cloud_url("https://relay.test/v1beta/v1beta"), ("https://relay.test/v1beta", False))
+        self.assertEqual(
+            build_endpoint_url("https://relay.test/v1", "/v1beta/models/g:generateContent"),
+            "https://relay.test/v1beta/models/g:generateContent",
+        )
+        self.assertEqual(
+            build_endpoint_url("https://relay.test/v1", "/api/v1/services/aigc/text2image/image-synthesis"),
+            "https://relay.test/api/v1/services/aigc/text2image/image-synthesis",
+        )
+        self.assertEqual(
+            preview_endpoint_url("https://generativelanguage.googleapis.com/v1beta", "/v1/chat/completions", protocol="openai_chat"),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        )
+        self.assertEqual(
+            build_endpoint_url("https://gateway.ai.cloudflare.com/v1/acct/gw/openai", "/v1/images/edits"),
+            "https://gateway.ai.cloudflare.com/v1/acct/gw/openai/images/edits",
+        )
+
+        # HTTP-20 & CS-PROV-02
+        self.assertEqual(split_key_pool(",,, ; ； \n "), [])
+        self.assertEqual(
+            split_key_pool("sk-a\r\nsk-b，sk-a;sk-c；sk-d\\,part"),
+            ["sk-a", "sk-b", "sk-c", "sk-d,part"],
+        )
+        self.assertEqual(split_key_pool("sk-1，sk-2", "raw_passthrough"), ["sk-1，sk-2"])
+
+        # HTTP-22: concurrent JSONL writes + secret with quote/backslash redacted
+        audit_dir = self.tmp_dir / "audit"
+        secret_q = 'sec"quote\\slash123'
+        threads = [
+            threading.Thread(
+                target=append_cloud_audit_record,
+                args=(audit_dir, {"idx": i, "note": f"leaked={secret_q}"}),
+                kwargs={"extra_secrets": (secret_q,)},
+            )
+            for i in range(20)
+        ]
+        for th in threads:
+            th.start()
+        for th in threads:
+            th.join()
+        lines = (audit_dir / "logs" / "cloud_audit.jsonl").read_text(encoding="utf-8").splitlines()
+        self.assertEqual(len(lines), 20)
+        for ln in lines:
+            obj = json.loads(ln)
+            self.assertNotIn("quote", obj["note"])
+
+        # HTTP-24: sign_liblib_query strips query string
+        self.assertEqual(
+            sign_liblib_query("/api/gen?foo=bar", "ak", "sk", timestamp_ms=1, nonce="n"),
+            sign_liblib_query("/api/gen", "ak", "sk", timestamp_ms=1, nonce="n"),
+        )
+
+        # BE-CONTRACT-07: pruna_model dead branch removed
+        self.assertNotIn("pruna_model", inspect.getsource(resolve_default_auth_mode))
+        self.assertEqual(resolve_default_auth_mode("auto", "https://api.bfl.ai"), "x_key")
+
+        # IMG-01 & CS-IMG-03
+        self.assertEqual(resolve_cloud_image_protocol("https://api.siliconflow.cn/v1", "Kolors"), "openai_generations")
+        self.assertEqual(resolve_cloud_image_protocol("api.siliconflow.cn/v1", "FLUX.1-dev"), "openai_generations")
+        self.assertEqual(resolve_cloud_image_protocol("https://ark.cn-beijing.volces.com/api/v3", "doubao-seedream-4-0"), "openai_generations")
+        self.assertEqual(resolve_cloud_image_protocol("https://proxy.example.com/v1beta", "gemini-2.5-flash-image"), "gemini_native")
+        self.assertEqual(resolve_cloud_image_protocol("https://openrouter.ai/api/v1", "flux-kontext-pro"), "openai_chat")
+        self.assertEqual(resolve_cloud_image_protocol("https://relay.example.com/v1", "flux-kontext-pro"), "openai_generations")
+        self.assertEqual(resolve_cloud_image_protocol("https://relay.example.com/v1", "nano-banana"), "openai_chat")
+        self.assertEqual(resolve_cloud_image_protocol("https://maas.qianwenaiapi.com", "qwen-image"), "dashscope_image")
+        self.assertEqual(resolve_cloud_image_protocol("https://open.bigmodel.cn/api/paas/v4", "cogview-4"), "openai_generations")
+
+        # CS-NET-08: IP literal omits TLS SNI server_hostname while keeping assert_hostname
+        ad_ip = PinnedIPAdapter("93.184.216.34", is_https=True)
+        self.assertEqual(ad_ip.poolmanager.connection_pool_kw.get("assert_hostname"), "93.184.216.34")
+        self.assertNotIn("server_hostname", ad_ip.poolmanager.connection_pool_kw)
+        ad_dom = PinnedIPAdapter("api.example.com", is_https=True)
+        self.assertEqual(ad_dom.poolmanager.connection_pool_kw.get("server_hostname"), "api.example.com")
+        self.assertEqual(ad_dom.poolmanager.connection_pool_kw.get("assert_hostname"), "api.example.com")
+        _ = ssl.CERT_REQUIRED  # keep import checked
+
+        # CS-EDGE-06: decode_bytes_with_charset across GBK, UTF-16, BOMs, fallback
+        self.assertEqual(decode_bytes_with_charset("余额不足，请充值".encode("gbk"), "application/json; charset=gbk"), "余额不足，请充值")
+        self.assertEqual(decode_bytes_with_charset("UTF16 鉴权失败".encode("utf-16"), "application/json; charset=utf-16"), "UTF16 鉴权失败")
+        self.assertEqual(decode_bytes_with_charset("中文BOM".encode("utf-8-sig")), "中文BOM")
+        self.assertEqual(decode_bytes_with_charset("余额不足".encode("gb18030")), "余额不足")
+        self.assertNotIn("\x00", decode_bytes_with_charset("你好".encode("utf-16-le")))
+
+    def test_http07_http08_http16_http17_http23_e2e06_importer_hardening(self) -> None:
+        # HTTP-07: CMD caret, PowerShell backtick, Bash $'...', --json, -e referer skip, compact flags, uppercase HTTPS, multi -d
+        cmd_res = parse_cloud_import_text(
+            r'curl.exe ^"https://relay.example.com/v1/images/generations^" -H ^"Authorization: Bearer sk-cmd-123456^" -d ^{^\^"model^\^":^\^"gpt-image-1^\^"^}'
+        )
+        self.assertEqual((cmd_res["api_base"], cmd_res["api_key"], cmd_res["model"]), ("https://relay.example.com/v1", "sk-cmd-123456", "gpt-image-1"))
+
+        ps_res = parse_cloud_import_text(
+            'curl `\n  "https://relay.example.com/v1/images/generations" `\n  -H "Authorization: Bearer sk-ps-123456" `\n  -d "{`"model`":`"flux-pro`"}"'
+        )
+        self.assertEqual((ps_res["api_key"], ps_res["model"]), ("sk-ps-123456", "flux-pro"))
+
+        ansi_res = parse_cloud_import_text(
+            """curl https://relay.example.com/v1/chat/completions -H "Authorization: Bearer sk-ansi-1" -d $'{\\"model\\":\\"gpt-image-1\\",\\"note\\":\\"it\\'s ok\\"}'"""
+        )
+        self.assertEqual((ansi_res["api_key"], ansi_res["model"]), ("sk-ansi-1", "gpt-image-1"))
+
+        ref_res = parse_cloud_import_text(
+            'curl -e https://referer.example.com/page HTTPS://relay.example.com/v1/chat/completions -H"Authorization: Bearer sk-ref-1" --json \'{"model":"gpt-image-1"}\''
+        )
+        self.assertEqual((ref_res["api_base"], ref_res["api_key"], ref_res["model"]), ("https://relay.example.com/v1", "sk-ref-1", "gpt-image-1"))
+
+        md_res = parse_cloud_import_text(
+            'curl https://relay.example.com/v1/images/edits -d prompt=cat -d model=dall-e-2 --oauth2-bearer sk-oa2'
+        )
+        self.assertEqual((md_res["api_key"], md_res["model"], md_res["protocol"]), ("sk-oa2", "dall-e-2", "openai_edits"))
+
+        # HTTP-08 & E2E-06: query secret stripped everywhere, no substring collision, leaf boundaries, .env keys
+        leak_curl = parse_cloud_import_text(
+            'curl "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent?key=AIzaSyLeak123&api-version=1" -H "Authorization: Bearer sk-other"'
+        )
+        self.assertNotIn("key=", leak_curl["api_base"])
+        self.assertEqual(leak_curl["model"], "gemini-2.5-flash-image")
+        self.assertEqual(leak_curl["api_base"], "https://generativelanguage.googleapis.com/v1beta?api-version=1")
+
+        bailian_vid = parse_cloud_import_text(
+            'curl https://dashscope.aliyuncs.com/api/v1/services/aigc/video-generation/video-synthesis -H "Authorization: Bearer sk-ds-1"'
+        )
+        self.assertEqual(bailian_vid["api_base"], "https://dashscope.aliyuncs.com/api/v1")
+
+        mh_res = parse_cloud_import_text('curl https://relay.example.com/api/models-hub/v1 -H "Authorization: Bearer sk-1"')
+        self.assertEqual(mh_res["api_base"], "https://relay.example.com/api/models-hub/v1")
+        va_res = parse_cloud_import_text('curl https://relay.example.com/videos-api/v1 -H "Authorization: Bearer sk-1"')
+        self.assertEqual(va_res["api_base"], "https://relay.example.com/videos-api/v1")
+
+        env_img = parse_cloud_import_text(
+            "GEMINI_BASE_URL=https://generativelanguage.googleapis.com/v1beta?key=AIzaSyEnv123\nOPENAI_IMAGE_MODEL=gpt-image-1"
+        )
+        self.assertNotIn("key=", env_img["api_base"])
+        self.assertEqual(env_img["api_key"], "AIzaSyEnv123")
+        self.assertEqual(env_img["model"], "gpt-image-1")
+
+        dark_res = parse_cloud_import_text("https://dark.relay.com/v1\nsk-dark-123456")
+        self.assertEqual(dark_res["protocol"], "auto")
+        bfl_eu = parse_cloud_import_text("https://api.eu.bfl.ai/v1\nbfl-key-123456")
+        self.assertEqual(bfl_eu["protocol"], "bfl_flux")
+
+        # HTTP-16: SSRF metadata & CRLF blocked on import
+        for bad_imp in (
+            "http://0xA9FEA9FE/latest/meta-data\nsk-1",
+            "http://2852039166/latest/meta-data\nsk-1",
+            "http://[::ffff:169.254.169.254]\nsk-1",
+            "http://metadata.google.internal.\nsk-1",
+            "http://[fd00:ec2::254]\nsk-1",
+            "http://relay.example.com:0/v1\nsk-1",
+        ):
+            r_imp = parse_cloud_import_text(bad_imp)
+            self.assertEqual(r_imp["api_base"], "", f"Expected cleared: {bad_imp}")
+        crlf_imp = parse_cloud_import_text('{"baseUrl":"https://relay.example.com/v1\\r\\nX-Evil: 1","apiKey":"sk-1"}')
+        self.assertEqual(crlf_imp["api_base"], "")
+
+        # HTTP-17: deep JSON nesting, non-string apiKey, .env comment with curl, CN punctuation, mj-api-secret, appcode
+        with self.assertRaises(ValueError):
+            parse_cloud_import_text('{"a":' * 3000 + '1' + '}' * 3000)
+        j_ns = parse_cloud_import_text('{"baseUrl":"https://relay.example.com/v1","apiKey":["sk-list-1"]}')
+        self.assertEqual(j_ns["api_key"], "")
+        env_c = parse_cloud_import_text("# curl example\nOPENAI_BASE_URL=https://env.test/v1\nDASHSCOPE_API_KEY=sk-ds-99")
+        self.assertEqual((env_c["source_type"], env_c["api_key"]), ("env", "sk-ds-99"))
+        plain_cn = parse_cloud_import_text("以下是我的配置：\nhttps://relay.test/v1，密钥：sk-abc123")
+        self.assertEqual((plain_cn["api_base"], plain_cn["api_key"]), ("https://relay.test/v1", "sk-abc123"))
+        mj_c = parse_cloud_import_text('curl https://mj.test/mj/submit -H "mj-api-secret: mj-sec-1"')
+        self.assertEqual((mj_c["api_key"], mj_c["auth_mode"]), ("mj-sec-1", "mj_secret"))
+        ac_c = parse_cloud_import_text('curl https://ap.test/v1 -H "Authorization: APPCODE ac-123"')
+        self.assertEqual((ac_c["api_key"], ac_c["auth_mode"], ac_c["warnings"]), ("ac-123", "appcode", []))
+
+        # HTTP-23 & CS-PROV-02: Key prefix, truthful space warning, multiline key pool normalization, unsafe URL no proto leak
+        k_pref = sanitize_api_key("Key sk-abc123")
+        self.assertEqual((k_pref["key"], k_pref["valid"]), ("sk-abc123", True))
+        k_sp = sanitize_api_key("sk-abc def")
+        self.assertIn("空格", "".join(k_sp["warnings"]))
+        k_ml = sanitize_api_key("sk-key1\nsk-key2")
+        self.assertEqual((k_ml["key"], k_ml["valid"]), ("sk-key1,sk-key2", True))
+        bad_proto = parse_cloud_import_text('curl https://metadata.google.internal/v1/chat/completions -H "Authorization: Bearer sk-bad"')
+        self.assertEqual((bad_proto["api_base"], bad_proto["protocol"]), ("", "auto"))
+
 
 if __name__ == "__main__":
     unittest.main()

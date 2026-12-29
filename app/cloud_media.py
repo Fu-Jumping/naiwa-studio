@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
-import html
 import inspect
 import io
 import os
+import re
 import threading
+import time
 import urllib.parse
 import uuid
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterable
 
 from PIL import Image, ImageOps
 
+from app import cloud_http as _cloud_http
 from app.cloud_http import (
     DEFAULT_USER_AGENT,
     is_loopback_host,
@@ -26,7 +28,7 @@ from app.cloud_http import (
     strip_sensitive_headers,
     validate_target_url,
 )
-from app.cloud_parsers import sniff_magic_bytes
+from app.cloud_parsers import _unescape_url_entities, sniff_magic_bytes
 
 MAX_CLOUD_IMAGE_BYTES = 30 * 1024 * 1024
 MAX_CLOUD_VIDEO_BYTES = 300 * 1024 * 1024
@@ -44,7 +46,199 @@ _SIGNED_QUERY_MARKERS = (
     "expires=",
     "x-goog-signature=",
 )
-_REJECTED_CTYPES = ("text/html", "application/json", "application/xml", "text/xml")
+_REJECTED_CTYPES = ("text/html", "application/json", "application/xml", "text/xml", "image/svg+xml", "text/svg")
+_REDIRECT_STATUS_CODES: frozenset[int] = frozenset({301, 302, 303, 307, 308})
+_FALLBACK_SENSITIVE_HEADERS_LOWER: frozenset[str] = frozenset(
+    {
+        "authorization",
+        "proxy-authorization",
+        "x-api-key",
+        "x-goog-api-key",
+        "api-key",
+        "apikey",
+        "xi-api-key",
+        "x-fal-key",
+        "x-auth-token",
+        "x-dashscope-api-key",
+        "x-api-secret",
+        "x-secret-key",
+        "private-token",
+        "cf-access-client-id",
+        "cf-access-client-secret",
+        "cookie",
+        "cookie2",
+        "referer",
+        "origin",
+        "x-key",
+        "mj-api-secret",
+    }
+)
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+_CD_FILENAME_STAR_RE = re.compile(r"""filename\*\s*=\s*([A-Za-z0-9._-]+)'[^']*'([^;\r\n]+)""", re.IGNORECASE)
+_CD_FILENAME_RE = re.compile(r"""filename\s*=\s*(?:"([^"]*)"|([^;\r\n]+))""", re.IGNORECASE)
+_NON_RETRYABLE_SECURITY_HINTS = (
+    "安全校验",
+    "内网",
+    "非法地址",
+    "回环",
+    "元数据",
+    "降级",
+    "已拦截",
+    "只允许 http",
+)
+
+
+def _strip_cross_origin_headers(headers: dict[str, str]) -> dict[str, str]:
+    """Strip all auth/cookie/referer/origin headers on cross-origin redirect (works even before cloud_http updates)."""
+    cleaned = strip_sensitive_headers(headers)
+    shared_sens = getattr(_cloud_http, "SENSITIVE_HEADERS_LOWER", None)
+    blocked = _FALLBACK_SENSITIVE_HEADERS_LOWER | (frozenset(shared_sens) if shared_sens else frozenset())
+    out: dict[str, str] = {}
+    for k, v in cleaned.items():
+        k_low = str(k).lower()
+        if (
+            k_low in blocked
+            or k_low.endswith("api-key")
+            or k_low.endswith("-api-secret")
+            or k_low.endswith("-auth-token")
+            or k_low.endswith("-access-token")
+        ):
+            continue
+        out[k] = v
+    return out
+
+
+def parse_content_disposition_filename(header_value: str) -> str:
+    """Parse RFC 5987 `filename*=` or plain `filename=` from Content-Disposition and strip path components."""
+    raw = (header_value or "").strip()
+    if not raw:
+        return ""
+    candidate = ""
+    m_star = _CD_FILENAME_STAR_RE.search(raw)
+    if m_star:
+        charset = m_star.group(1).strip().lower() or "utf-8"
+        encoded = m_star.group(2).strip().strip('"')
+        try:
+            candidate = urllib.parse.unquote(encoded, encoding=charset, errors="replace")
+        except LookupError:
+            candidate = urllib.parse.unquote(encoded, encoding="utf-8", errors="replace")
+    else:
+        m = _CD_FILENAME_RE.search(raw)
+        if m:
+            candidate = (m.group(1) if m.group(1) is not None else m.group(2)).strip()
+    if not candidate:
+        return ""
+    candidate = candidate.replace("\x00", "").replace("\\", "/").rsplit("/", 1)[-1]
+    candidate = re.sub(r"[\x00-\x1f\x7f]+", "", candidate).strip().strip(".")
+    if candidate in ("", ".", ".."):
+        return ""
+    return candidate
+
+
+def _parse_retry_after_capped(raw_value: str, *, max_wait: float = 5.0) -> float:
+    s = (raw_value or "").strip()
+    if not s:
+        return 0.0
+    fn = getattr(_cloud_http, "parse_retry_after", None)
+    if callable(fn):
+        try:
+            val = float(fn(s))
+            if val > 0:
+                return min(max_wait, val)
+        except (TypeError, ValueError):
+            pass
+    try:
+        val = float(s)
+        return min(max_wait, max(0.0, val))
+    except ValueError:
+        return 0.0
+
+
+def _effective_port(parsed: urllib.parse.SplitResult) -> int | None:
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None:
+        return port
+    scheme = parsed.scheme.lower()
+    if scheme == "https":
+        return 443
+    if scheme == "http":
+        return 80
+    return None
+
+
+def _matches_keep_auth(
+    parsed_cur: urllib.parse.SplitResult,
+    cur_origin_key: Any,
+    origin_0: Any,
+    origin_0_scheme: str,
+    origin_0_port: int | None,
+    keep_origins_norm: set[Any],
+    keep_auth_hosts: tuple[str, ...],
+) -> bool:
+    if cur_origin_key and origin_0 and cur_origin_key == origin_0:
+        return True
+    if cur_origin_key and cur_origin_key in keep_origins_norm:
+        return True
+    if not keep_auth_hosts:
+        return False
+    cur_scheme = parsed_cur.scheme.lower()
+    cur_host = (parsed_cur.hostname or "").strip().lower()
+    cur_port = _effective_port(parsed_cur)
+    for entry in keep_auth_hosts:
+        raw = (entry or "").strip()
+        if not raw:
+            continue
+        if "://" in raw:
+            if normalized_origin_key(raw) == cur_origin_key:
+                return True
+            continue
+        if ":" in raw and not raw.startswith("["):
+            e_host, e_port_s = raw.rsplit(":", 1)
+            if e_port_s.isascii() and e_port_s.isdigit():
+                if cur_host == e_host.lower() and cur_port == int(e_port_s) and not (origin_0_scheme == "https" and cur_scheme != "https"):
+                    return True
+                continue
+        # Bare hostname: forbid cross-port leakage and HTTPS->HTTP downgrade!
+        if cur_host == raw.lower() and cur_port == origin_0_port and not (origin_0_scheme == "https" and cur_scheme != "https"):
+            return True
+    return False
+
+
+def _parse_content_range(header_value: str) -> tuple[int, int, int | None] | None:
+    m = _CONTENT_RANGE_RE.match((header_value or "").strip())
+    if not m:
+        return None
+    start = int(m.group(1))
+    end = int(m.group(2))
+    total_s = m.group(3)
+    total = None if total_s == "*" else int(total_s)
+    if end < start:
+        return None
+    if total is not None and end >= total:
+        return None
+    return start, end, total
+
+
+def _ensure_pillow_image_decoders() -> None:
+    """Initialize Pillow plugins (needed on cold start before checking `Image.OPEN`) and optional AVIF/HEIF."""
+    Image.init()
+    if "AVIF" not in Image.OPEN:
+        try:
+            import pillow_avif  # type: ignore[import-not-found]  # noqa: F401
+        except Exception:
+            pass
+    if "HEIF" not in Image.OPEN:
+        try:
+            import pillow_heif  # type: ignore[import-not-found]
+
+            reg = getattr(pillow_heif, "register_heif_opener", None)
+            if callable(reg):
+                reg()
+        except Exception:
+            pass
 
 
 def _origin_str(url: str) -> str:
@@ -106,8 +300,8 @@ def _call_custom_ip_resolver(
 
 
 def sanitize_download_url(raw_url: str, *, api_base: str = "", rewrite_loopback: bool = False) -> str:
-    """Unescape HTML entities (`&amp;`), resolve relative paths, preserve signed query strings untouched."""
-    clean = html.unescape((raw_url or "").strip()).replace("\\/", "/")
+    """Unescape explicit HTML entities (`&amp;` only), resolve relative paths, preserve signed query strings."""
+    clean = _unescape_url_entities((raw_url or "").strip()).replace("\\/", "/")
     if not clean:
         return ""
     if clean.startswith("/") and api_base:
@@ -159,6 +353,7 @@ def download_media_safely(
     allow_private_lan: bool = False,
     headers: dict[str, str] | None = None,
     keep_auth_hosts: tuple[str, ...] = (),
+    keep_auth_origins: Iterable[str] | None = None,
     max_bytes: int = MAX_CLOUD_VIDEO_BYTES,
     cancel_event: threading.Event | None = None,
     progress_cb: ProgressCb | None = None,
@@ -166,8 +361,14 @@ def download_media_safely(
     ip_resolver: Callable[..., list[str]] | None = None,
     loopback_checker: Callable[[str], bool] | None = None,
     strict_magic: bool = True,
+    idle_timeout: float = 60.0,
+    wall_timeout: float | None = None,
+    byte_budget: list[int] | None = None,
 ) -> dict[str, Any]:
-    """Download media with SSRF checks, cross-origin secret stripping, Referer probe, Range resume & magic check."""
+    """Download media with SSRF checks, cross-origin secret stripping, timeouts, shared byte budget & magic check.
+
+    `byte_budget`: optional single-element list `[remaining_bytes]` shared across multiple downloads/redirects.
+    """
     cur_url = sanitize_download_url(media_url, api_base=api_base, rewrite_loopback=(not allow_loopback))
     if not cur_url:
         raise RuntimeError("云端未返回可下载的媒体地址。")
@@ -175,18 +376,28 @@ def download_media_safely(
     dst = Path(dst_path)
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dst.with_name(f".{dst.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.part")
-    origin_0 = normalized_origin_key(api_base) if api_base else normalized_origin_key(cur_url)
+    origin_src_url = api_base if api_base else cur_url
+    origin_0 = normalized_origin_key(origin_src_url)
+    origin_0_parsed = urllib.parse.urlsplit(origin_src_url)
+    origin_0_scheme = origin_0_parsed.scheme.lower()
+    origin_0_port = _effective_port(origin_0_parsed)
+    keep_origins_norm = {normalized_origin_key(o) for o in (keep_auth_origins or ()) if (o or "").strip()}
     # Only allow private-LAN media fetches when `allow_private_lan` is on AND either no api_base was given
-    # or `api_base` itself lives on private LAN (prevents a public API from 302-redirecting into LAN).
-    eff_allow_lan = bool(allow_private_lan) and ((not api_base) or _host_is_private_lan_hint(api_base) or _host_is_private_lan_hint(cur_url))
+    # or `api_base` itself lives on private LAN (prevents a public API from returning or redirecting into LAN).
+    eff_allow_lan = bool(allow_private_lan) and ((not api_base) or _host_is_private_lan_hint(api_base))
     base_headers = dict(headers) if headers else {}
     base_headers.setdefault("User-Agent", DEFAULT_USER_AGENT)
     cur_allow_loopback = bool(allow_loopback)
     prev_scheme = urllib.parse.urlparse(cur_url).scheme.lower()
-    keep_hosts_low = {h.lower() for h in keep_auth_hosts}
     open_fn = stream_opener if stream_opener is not None else safe_http_stream
     resolve_fn = ip_resolver if ip_resolver is not None else resolve_safe_public_ips
     loopback_fn = loopback_checker if loopback_checker is not None else is_loopback_host
+
+    eff_idle_timeout = max(0.05, float(idle_timeout))
+    eff_wall_timeout = float(wall_timeout) if wall_timeout is not None else (120.0 if media_kind == "image" else 600.0)
+    eff_wall_timeout = max(0.05, eff_wall_timeout)
+    start_mono = time.monotonic()
+    deadline = start_mono + eff_wall_timeout
 
     referer_idx = 0
     referer_cands = _build_referer_candidates(cur_url, api_base)
@@ -194,11 +405,25 @@ def download_media_safely(
     net_retries = 0
     etag = ""
 
+    def _sleep_capped(wait_s: float) -> None:
+        rem = deadline - time.monotonic()
+        if rem <= 0:
+            raise RuntimeError("下载云端媒体超过总时长上限，已中止。")
+        sleep_for = min(wait_s, rem)
+        if cancel_event is not None:
+            if cancel_event.wait(timeout=sleep_for):
+                raise InterruptedError("已取消下载云端媒体任务")
+        else:
+            time.sleep(sleep_for)
+
     try:
         hops = 0
         while hops < 6:
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("已取消下载云端媒体任务")
+            rem_wall = deadline - time.monotonic()
+            if rem_wall <= 0:
+                raise RuntimeError("下载云端媒体超过总时长上限，已中止。")
             parsed_cur = urllib.parse.urlsplit(cur_url)
             cur_scheme = parsed_cur.scheme.lower()
             if cur_scheme not in ("http", "https"):
@@ -206,7 +431,7 @@ def download_media_safely(
             if prev_scheme == "https" and cur_scheme == "http":
                 raise RuntimeError("云端媒体下载地址发生不安全的 HTTPS 到 HTTP 降级跳转，已拦截。")
             cur_allow_loopback = cur_allow_loopback and loopback_fn(cur_url)
-            # Re-scope private-LAN allowance per hop (public api_base cannot jump into LAN via 302)
+            # Re-scope private-LAN allowance per hop (public api_base cannot access or jump into LAN)
             hop_allow_lan = eff_allow_lan if (hops == 0 or _host_is_private_lan_hint(api_base)) else False
 
             if ip_resolver is not None:
@@ -250,24 +475,36 @@ def download_media_safely(
             req_headers = dict(base_headers)
             # Default to identity encoding so Content-Length matches decoded stream bytes
             req_headers.setdefault("Accept-Encoding", "identity")
-            same_origin = normalized_origin_key(cur_url) == origin_0
-            host_low = (parsed_cur.hostname or "").lower()
-            if not same_origin and host_low not in keep_hosts_low:
-                req_headers = strip_sensitive_headers(req_headers)
+            cur_origin_key = normalized_origin_key(cur_url)
+            allow_auth = _matches_keep_auth(
+                parsed_cur,
+                cur_origin_key,
+                origin_0,
+                origin_0_scheme,
+                origin_0_port,
+                keep_origins_norm,
+                keep_auth_hosts,
+            )
+            if not allow_auth:
+                req_headers = _strip_cross_origin_headers(req_headers)
             # Apply Referer probe on 403 hotlink recovery
             if referer_idx > 0 and referer_idx < len(referer_cands):
                 req_headers["Referer"] = referer_cands[referer_idx]
 
             existing_size = tmp_path.stat().st_size if tmp_path.is_file() else 0
+            sent_range = False
             if existing_size > 0 and resume_attempts > 0:
                 req_headers["Range"] = f"bytes={existing_size}-"
+                sent_range = True
                 if etag and not etag.startswith("W/"):
                     req_headers["If-Range"] = etag
 
+            read_to = min(120.0, eff_idle_timeout, max(0.05, deadline - time.monotonic()))
+            connect_to = min(15.0, read_to)
             stream_kwargs: dict[str, Any] = {
                 "pinned_ip": safe_ips[0],
                 "headers": req_headers,
-                "timeout": (15, 120),
+                "timeout": (connect_to, read_to),
             }
             try:
                 open_sig = inspect.signature(open_fn)
@@ -282,30 +519,29 @@ def download_media_safely(
                 stream_kwargs["allow_private_lan"] = hop_allow_lan
             if has_varkw or "cancel_event" in open_params:
                 stream_kwargs["cancel_event"] = cancel_event
+            if "allow_cf_access_env" in open_params:
+                stream_kwargs["allow_cf_access_env"] = allow_auth
 
             try:
                 resp_cm = open_fn("GET", cur_url, **stream_kwargs)
                 resp_entered = resp_cm.__enter__()
             except InterruptedError:
                 raise
-            except Exception:
-                if net_retries < 2:
+            except Exception as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("已取消下载云端媒体任务") from None
+                if isinstance(exc, RuntimeError) and any(h in str(exc) for h in _NON_RETRYABLE_SECURITY_HINTS):
+                    raise
+                if net_retries < 2 and time.monotonic() < deadline:
                     net_retries += 1
-                    wait_s = 0.4 * net_retries
-                    if cancel_event is not None:
-                        if cancel_event.wait(timeout=wait_s):
-                            raise InterruptedError("已取消下载云端媒体任务")
-                    else:
-                        import time as _t
-
-                        _t.sleep(wait_s)
+                    _sleep_capped(0.4 * net_retries)
                     continue
                 raise
 
             try:
                 resp = resp_entered
                 status = resp.status_code
-                if 300 <= status < 400:
+                if status in _REDIRECT_STATUS_CODES:
                     loc = resp.headers.get("Location")
                     if not loc:
                         raise RuntimeError(f"云端媒体地址返回重定向（HTTP {status}）但缺少目标地址。")
@@ -316,21 +552,25 @@ def download_media_safely(
                     hops += 1
                     continue
 
+                if status == 304:
+                    raise RuntimeError("云端媒体地址返回 HTTP 304（未返回文件内容），请稍后重试。")
+
+                if 300 <= status < 400:
+                    raise RuntimeError(f"下载云端媒体失败（HTTP {status}）。")
+
                 # Hotlink Referer adaptive probe on 403 (max 2 extra tries)
                 if status == 403 and referer_idx + 1 < len(referer_cands):
                     referer_idx += 1
                     continue
 
-                if status in (429, 500, 502, 503, 504) and net_retries < 2:
+                if status in (429, 500, 502, 503, 504) and net_retries < 2 and time.monotonic() < deadline:
                     net_retries += 1
                     wait_s = 0.5 * net_retries
-                    if cancel_event is not None:
-                        if cancel_event.wait(timeout=wait_s):
-                            raise InterruptedError("已取消下载云端媒体任务")
-                    else:
-                        import time as _t
-
-                        _t.sleep(wait_s)
+                    if status == 429:
+                        ra_wait = _parse_retry_after_capped(str(resp.headers.get("Retry-After") or ""), max_wait=5.0)
+                        if ra_wait > 0:
+                            wait_s = ra_wait
+                    _sleep_capped(wait_s)
                     continue
 
                 # HTTP 416 Range Not Satisfiable -> reset partial file and retry full GET once
@@ -346,10 +586,10 @@ def download_media_safely(
                     raise RuntimeError(f"下载云端媒体失败（HTTP {status}）。")
 
                 ctype = (resp.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
-                if any(bad in ctype for bad in _REJECTED_CTYPES) or (
+                if any(bad in ctype for bad in _REJECTED_CTYPES) or "svg" in ctype or (
                     ctype.startswith("text/") and "mpegurl" not in ctype and "plain" not in ctype
                 ):
-                    raise RuntimeError("云端媒体地址返回了网页或错误文本而非真实文件，已拒绝保存。")
+                    raise RuntimeError("云端媒体地址返回了网页、矢量脚本或错误文本而非真实文件，已拒绝保存。")
                 if ctype == "text/plain" and media_kind == "video":
                     # Only allow plain text if it turns out to be `#EXTM3U` HLS playlist; inspect below
                     pass
@@ -360,25 +600,62 @@ def download_media_safely(
                 is_encoded = bool(content_enc and content_enc != "identity")
                 etag = "" if is_encoded else str(resp.headers.get("ETag") or "").strip()
                 expected_len_raw = str(resp.headers.get("Content-Length") or "").strip()
-                expected_len = (0 if is_encoded else (int(expected_len_raw) if expected_len_raw.isdigit() else 0))
+                expected_len = (
+                    0
+                    if is_encoded
+                    else (int(expected_len_raw) if (expected_len_raw.isascii() and expected_len_raw.isdigit()) else 0)
+                )
                 if expected_len > max_bytes:
                     raise RuntimeError(f"云端媒体体积超过 {max_bytes // (1024 * 1024)} MB 安全上限。")
+                if byte_budget is not None and expected_len > 0 and expected_len > byte_budget[0]:
+                    raise RuntimeError("下载云端媒体超出共享总字节预算上限，已中止。")
 
-                # Strict Range resume discipline: only append on HTTP 206 starting at existing_size!
+                # Strict Range/206 discipline: never accept unexpected or misaligned partial 206 as a full file!
                 append_mode = False
-                if existing_size > 0 and status == 206 and not is_encoded:
-                    cr = str(resp.headers.get("Content-Range") or "")
-                    if cr.startswith(f"bytes {existing_size}-"):
-                        append_mode = True
-                    elif resume_attempts < 2:
-                        # Misaligned 206 offset -> wipe partial file, clear ETag, restart clean full GET
-                        try:
-                            tmp_path.unlink(missing_ok=True)
-                        except OSError:
-                            pass
-                        etag = ""
-                        resume_attempts += 1
-                        continue
+                expected_range_len = 0
+                if status == 206:
+                    parsed_cr = None if is_encoded else _parse_content_range(str(resp.headers.get("Content-Range") or ""))
+                    if not sent_range or existing_size == 0:
+                        if parsed_cr is not None and parsed_cr[0] == 0 and parsed_cr[2] is not None and parsed_cr[1] == parsed_cr[2] - 1:
+                            expected_range_len = parsed_cr[1] - parsed_cr[0] + 1
+                        elif resume_attempts < 2:
+                            try:
+                                tmp_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                            etag = ""
+                            resume_attempts += 1
+                            continue
+                        else:
+                            raise RuntimeError("云端返回了不完整的分段响应（HTTP 206），已拒绝保存。")
+                    else:
+                        if parsed_cr is not None and parsed_cr[0] == existing_size and (
+                            parsed_cr[2] is None or parsed_cr[1] == parsed_cr[2] - 1
+                        ):
+                            append_mode = True
+                            expected_range_len = parsed_cr[1] - parsed_cr[0] + 1
+                            if expected_len > 0 and expected_len != expected_range_len:
+                                try:
+                                    tmp_path.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                                etag = ""
+                                if resume_attempts < 2:
+                                    resume_attempts += 1
+                                    continue
+                                raise RuntimeError("云端断点续传返回的长度与分段范围不符（HTTP 206），已拒绝保存。")
+                        elif resume_attempts < 2:
+                            # Misaligned 206 offset -> wipe partial file, clear ETag, restart clean full GET
+                            try:
+                                tmp_path.unlink(missing_ok=True)
+                            except OSError:
+                                pass
+                            etag = ""
+                            resume_attempts += 1
+                            continue
+                        else:
+                            raise RuntimeError("云端断点续传返回了偏移不匹配的分段响应（HTTP 206），已拒绝保存。")
+
                 if existing_size > 0 and not append_mode:
                     try:
                         tmp_path.unlink(missing_ok=True)
@@ -392,43 +669,90 @@ def download_media_safely(
                 first_bytes = b""
                 if append_mode and tmp_path.is_file():
                     with open(tmp_path, "rb") as rfh:
-                        first_bytes = rfh.read(64)
+                        first_bytes = rfh.read(2048)
 
                 truncated = False
                 stream_broken = False
+                early_magic_checked = False
+                last_progress_mono = time.monotonic()
+                slow_win_start = last_progress_mono
+                slow_win_bytes = 0
+                slow_win_sec = max(30.0, eff_idle_timeout)
+
                 with open(tmp_path, "ab" if append_mode else "wb") as fh:
                     try:
                         for chunk in resp.iter_content(chunk_size=65536):
                             if cancel_event and cancel_event.is_set():
                                 raise InterruptedError("已取消下载云端媒体任务")
+                            now_mono = time.monotonic()
+                            if now_mono >= deadline:
+                                raise RuntimeError("下载云端媒体超过总时长上限，已中止。")
                             if not chunk:
+                                if now_mono - last_progress_mono >= eff_idle_timeout:
+                                    raise RuntimeError("下载云端媒体长时间无数据响应（空闲超时），已中止。")
                                 continue
-                            if len(first_bytes) < 64:
-                                first_bytes = (first_bytes + chunk)[:64]
+                            last_progress_mono = now_mono
+                            slow_win_bytes += len(chunk)
+                            if eff_idle_timeout >= 5.0 and (now_mono - slow_win_start) >= slow_win_sec:
+                                if slow_win_bytes < 1024:
+                                    raise RuntimeError("下载云端媒体速度过慢（疑似慢滴流），已中止。")
+                                slow_win_start = now_mono
+                                slow_win_bytes = 0
+
+                            if len(first_bytes) < 2048:
+                                first_bytes = (first_bytes + chunk)[:2048]
                             received_this_hop += len(chunk)
                             total += len(chunk)
                             if total > max_bytes:
                                 raise RuntimeError(f"云端媒体体积超过 {max_bytes // (1024 * 1024)} MB 安全上限。")
+                            if byte_budget is not None:
+                                if byte_budget[0] - len(chunk) < 0:
+                                    raise RuntimeError("下载云端媒体超出共享总字节预算上限，已中止。")
+                                byte_budget[0] -= len(chunk)
+
+                            # Abort early when server disguises HTML/XML/JSON/SVG as binary stream!
+                            if not early_magic_checked and (len(first_bytes) >= 16):
+                                early_m = sniff_magic_bytes(first_bytes)
+                                if early_m == "svg":
+                                    raise RuntimeError("出于安全考虑拒绝保存 SVG 矢量图。")
+                                if early_m in ("html", "xml", "json"):
+                                    raise RuntimeError(f"云端媒体文件实际内容为错误文本（{early_m}），已拒绝保存。")
+                                if len(first_bytes) >= 2048:
+                                    early_magic_checked = True
+
                             fh.write(chunk)
                             if progress_cb:
                                 if expected_len > 0:
                                     pct = min(98, 86 + int((received_this_hop / expected_len) * 12))
                                     progress_cb(pct, 100, "正在下载云端生成文件…")
                                 else:
-                                    # Chunked transfer without Content-Length: report live byte progress
                                     pct = min(97, 86 + int(min(11.0, total / (1024 * 1024) * 0.8)))
                                     progress_cb(pct, 100, f"正在下载云端文件（已接收 {_format_mb(total)}）…")
                     except InterruptedError:
                         raise
+                    except RuntimeError:
+                        raise
                     except Exception:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise InterruptedError("已取消下载云端媒体任务") from None
+                        if time.monotonic() >= deadline:
+                            raise RuntimeError("下载云端媒体超过总时长上限，已中止。") from None
                         if expected_len > 0 and received_this_hop < expected_len:
                             stream_broken = True
                         else:
                             raise
 
+                if expected_range_len > 0 and received_this_hop != expected_range_len:
+                    if resume_attempts < 2 and time.monotonic() < deadline:
+                        resume_attempts += 1
+                        continue
+                    raise RuntimeError(
+                        f"云端媒体分段下载不完整（预期 {expected_range_len} 字节，实收 {received_this_hop} 字节），已拒绝保存。"
+                    )
+
                 if stream_broken or (expected_len > 0 and received_this_hop < expected_len):
                     truncated = True
-                    if resume_attempts < 2:
+                    if resume_attempts < 2 and time.monotonic() < deadline:
                         resume_attempts += 1
                         continue
                     raise RuntimeError(
@@ -439,13 +763,26 @@ def download_media_safely(
                     raise RuntimeError("云端返回了空的媒体文件。")
 
                 magic = sniff_magic_bytes(first_bytes)
+                if magic == "svg":
+                    raise RuntimeError("出于安全考虑拒绝保存 SVG 矢量图。")
                 if magic in ("html", "xml", "json"):
                     raise RuntimeError(f"云端媒体文件实际内容为错误文本（{magic}），已拒绝保存。")
+                if ctype == "image/octet-stream" and media_kind == "image" and magic not in (
+                    "png",
+                    "jpeg",
+                    "webp",
+                    "gif",
+                    "avif",
+                    "heic",
+                    "bmp",
+                ):
+                    raise RuntimeError("云端返回了无法识别的 image/octet-stream 内容，已拒绝保存。")
                 if media_kind == "video" and strict_magic and magic not in ("mp4", "webm", "hls_m3u8"):
                     raise RuntimeError("云端视频文件头校验未通过（不是有效的 MP4/WebM/HLS 流），已拒绝保存。")
                 if media_kind == "image" and strict_magic and magic not in ("png", "jpeg", "webp", "gif", "avif", "heic", "bmp"):
                     raise RuntimeError("云端图片文件头校验未通过（不是有效的图片格式），已拒绝保存。")
 
+                suggested_filename = parse_content_disposition_filename(str(resp.headers.get("Content-Disposition") or ""))
                 os.replace(tmp_path, dst)
                 return {
                     "path": dst,
@@ -455,6 +792,7 @@ def download_media_safely(
                     "content_type": ctype,
                     "is_hls": magic == "hls_m3u8",
                     "truncated": truncated,
+                    "suggested_filename": suggested_filename,
                 }
             finally:
                 resp_cm.__exit__(None, None, None)
@@ -476,7 +814,7 @@ def decode_and_save_image_atomic(
     max_pixels: int = MAX_CLOUD_PIXELS,
     max_axis: int = MAX_CLOUD_AXIS,
 ) -> tuple[int, int]:
-    """Validate magic bytes, fix EXIF orientation, convert CMYK->sRGB onto white RGB & write PNG atomically."""
+    """Validate magic bytes, init Pillow plugins, fix EXIF/16-bit/CMYK/alpha & write PNG atomically."""
     if not raw_bytes or len(raw_bytes) > max_bytes:
         raise RuntimeError("云端返回的图片体积异常或超过 30 MB 上限。")
     magic = sniff_magic_bytes(raw_bytes)
@@ -485,6 +823,7 @@ def decode_and_save_image_atomic(
     if magic in ("html", "xml", "json"):
         raise RuntimeError("云端返回的是错误网页或文本内容而非图片文件。")
 
+    _ensure_pillow_image_decoders()
     base_formats = ["PNG", "JPEG", "WEBP", "GIF", "BMP"]
     for extra_fmt in ("AVIF", "HEIF"):
         if extra_fmt in Image.OPEN and extra_fmt not in base_formats:
@@ -504,19 +843,42 @@ def decode_and_save_image_atomic(
             im = ImageOps.exif_transpose(im)
             if im.mode == "CMYK":
                 im = im.convert("RGB")
-            elif im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+            elif im.mode in ("RGBA", "LA") or "transparency" in im.info:
                 rgba = im.convert("RGBA")
                 bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
                 im = Image.alpha_composite(bg, rgba).convert("RGB")
+            elif im.mode in ("I;16", "I;16L", "I;16B", "I;16N"):
+                im = im.point(lambda v: v * (1.0 / 256.0)).convert("L").convert("RGB")
+            elif im.mode == "I":
+                lo, hi = im.getextrema()
+                scale = (1.0 / 256.0) if hi > 255 else 1.0
+                im = im.point(lambda v: v * scale).convert("L").convert("RGB")
             elif im.mode != "RGB":
                 im = im.convert("RGB")
             im.save(tmp_path, "PNG")
             size = im.size
-        os.replace(tmp_path, dst)
-        return size
     except RuntimeError:
         tmp_path.unlink(missing_ok=True)
         raise
+    except Image.DecompressionBombError as exc:
+        tmp_path.unlink(missing_ok=True)
+        raise RuntimeError("云端返回的图片分辨率超过安全上限。") from exc
     except Exception as exc:
         tmp_path.unlink(missing_ok=True)
         raise RuntimeError(f"云端返回的图片数据损坏无法解码：{exc}") from exc
+
+    last_os_err: OSError | None = None
+    for attempt in range(3):
+        try:
+            os.replace(tmp_path, dst)
+            return size
+        except PermissionError as exc:
+            last_os_err = exc
+            if attempt < 2:
+                time.sleep(0.05 * (attempt + 1))
+                continue
+        except OSError as exc:
+            last_os_err = exc
+            break
+    tmp_path.unlink(missing_ok=True)
+    raise RuntimeError(f"目标图片文件正在被其他程序占用，无法覆盖保存，请关闭预览窗口后重试：{last_os_err}") from last_os_err

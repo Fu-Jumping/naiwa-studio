@@ -1988,5 +1988,69 @@ class TestCaptionStudio(unittest.TestCase):
             server.server_close()
 
 
+    def test_emoji_extb_glyph_fallback_and_polaroid_even_borders(self) -> None:
+        import os
+
+        # Polaroid border widths must be even even on sizes like 326x326 (prevents YUV420p chroma fringe)
+        src_326 = self._make_base_image("pol_326.png", (326, 326), color=(220, 40, 40))
+        out_pol_app = self.work_dir / "pol_326_app.png"
+        captioner.render_captioned_image(src_326, out_pol_app, "polaroid", "拍立得", config={"frameMode": "append"})
+        with Image.open(out_pol_app) as im_pa:
+            self.assertEqual(im_pa.size[0] % 2, 0)
+            self.assertEqual(im_pa.size[1] % 2, 0)
+            self.assertGreater(im_pa.size[0], 326)
+        out_pol_ov = self.work_dir / "pol_326_ov.png"
+        captioner.render_captioned_image(src_326, out_pol_ov, "polaroid", "拍立得", config={"frameMode": "overlay"})
+        with Image.open(out_pol_ov) as im_po:
+            self.assertEqual(im_po.size, (326, 326))
+
+        # Emoji fallback renders colored glyphs (not missing boxes or solid stroke blobs)
+        win_fonts = Path(os.environ.get("WINDIR", r"C:\Windows")) / "Fonts"
+        if (win_fonts / "seguiemj.ttf").is_file():
+            neutral = self._make_base_image("emoji_bg.png", (640, 240), color=(240, 240, 240))
+            out_no_em = self.work_dir / "emoji_plain.png"
+            out_em_h = self.work_dir / "emoji_horiz.png"
+            out_em_v = self.work_dir / "emoji_vert.png"
+            captioner.render_captioned_image(
+                neutral,
+                out_no_em,
+                "topstroke",
+                "笑死我了",
+                config={"textColor": "#111111", "accentColor": "#FFFFFF", "strokeScale": 1.5},
+            )
+            captioner.render_captioned_image(
+                neutral,
+                out_em_h,
+                "topstroke",
+                "笑死我了😂🔥🐸❤️",
+                config={"textColor": "#111111", "accentColor": "#FFFFFF", "strokeScale": 1.5},
+            )
+            self.assertTrue(_images_differ(out_no_em, out_em_h))
+            with Image.open(out_em_h) as im_em:
+                rgb_em = im_em.convert("RGB")
+                colored_px = sum(1 for r, g, b in rgb_em.get_flattened_data() if max(r, g, b) - min(r, g, b) > 40)
+                self.assertGreater(colored_px, 40, "Expected color emoji pixels with embedded_color=True")
+
+            captioner.render_captioned_image(
+                neutral,
+                out_em_v,
+                "burst",
+                "急了😂🔥",
+                config={"textDir": "vertical", "strokeScale": 1.2},
+            )
+            with Image.open(out_em_v) as im_ev:
+                im_ev.verify()
+
+        # CJK Ext-B fallback resolves to a font containing the glyph when installed
+        if (win_fonts / "simsunb.ttf").is_file():
+            self.assertTrue(captioner._text_needs_glyph_fallback("生僻字𠀀", "sans", 32))
+            ext_src = self._make_base_image("extb_bg.png", (480, 180), color=(30, 30, 30))
+            out_ext = self.work_dir / "extb.png"
+            out_q = self.work_dir / "extb_q.png"
+            captioner.render_captioned_image(ext_src, out_ext, "topstroke", "测试𠀀字")
+            captioner.render_captioned_image(ext_src, out_q, "topstroke", "测试?字")
+            self.assertTrue(_images_differ(out_ext, out_q))
+
+
 if __name__ == "__main__":
     unittest.main()

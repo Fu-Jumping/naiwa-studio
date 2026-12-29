@@ -1195,6 +1195,532 @@ class TestCloudUniversalCompat44(unittest.TestCase):
         )
         self.assertTrue(b_comfy.generate_image(_make_task(self.tmp_dir), self.tmp_dir / "comfy.png").output_path.is_file())
 
+    def test_stage1_media_parse_audit_fixes(self) -> None:
+        import subprocess
+        import sys
+        from unittest.mock import MagicMock
+
+        # PARSE-01: public api_base + private LAN media_url on hop 0 MUST be blocked even with allow_private_lan=True
+        with self.assertRaisesRegex(RuntimeError, "安全|内网|已拦截"):
+            cloud_media.download_media_safely(
+                "http://192.168.1.1/secret.png",
+                self.tmp_dir / "lan_hop0.png",
+                media_kind="image",
+                api_base="https://api.public.example/v1",
+                allow_private_lan=True,
+                stream_opener=lambda *a, **k: self.fail("stream_opener must not be called for blocked LAN hop 0"),
+            )
+
+        # PARSE-02 & CS-NET-05: cross-origin redirect strips Referer/Origin/cookie2/platform keys; keep_auth_origins & port-locked keep_auth_hosts
+        seen_cdn_hdrs: list[dict[str, str]] = []
+
+        class _RedirectThenOk:
+            def __init__(self) -> None:
+                self.n = 0
+
+            def __call__(self, method: str, url: str, **kw: Any) -> Any:
+                self.n += 1
+                hdrs_l = {k.lower(): v for k, v in (kw.get("headers") or {}).items()}
+                if self.n == 1:
+                    r = MagicMock(status_code=302, headers={"Location": "https://cdn.other.example:9999/out.png"})
+                else:
+                    seen_cdn_hdrs.append(hdrs_l)
+                    r = MagicMock(status_code=200, headers={"Content-Type": "image/png", "Content-Length": str(len(self.outer_png))})
+                    r.iter_content.return_value = iter([self.outer_png])
+                ctx = MagicMock()
+                ctx.__enter__.return_value = r
+                ctx.__exit__.return_value = False
+                return ctx
+
+        red_open = _RedirectThenOk()
+        red_open.outer_png = self.png_bytes  # type: ignore[attr-defined]
+        secret_hdrs = {
+            "Authorization": "Bearer secret",
+            "Proxy-Authorization": "Basic abc",
+            "Referer": "https://relay.example/proxy/SECRET/",
+            "Origin": "https://relay.example",
+            "Cookie": "sid=1",
+            "Cookie2": "old=1",
+            "X-API-Key": "k1",
+            "X-Goog-Api-Key": "k2",
+            "API-Key": "k3",
+            "Xi-Api-Key": "k4",
+            "X-Fal-Key": "k5",
+            "X-Auth-Token": "k6",
+            "X-DashScope-API-Key": "k7",
+            "X-Custom-API-Key": "k8",
+            "X-Api-Secret": "k9",
+            "Private-Token": "k10",
+            "CF-Access-Client-Id": "cf1",
+            "CF-Access-Client-Secret": "cf2",
+        }
+        cloud_media.download_media_safely(
+            "https://relay.example/start.png",
+            self.tmp_dir / "strip_all.png",
+            media_kind="image",
+            api_base="https://relay.example/v1",
+            headers=secret_hdrs,
+            keep_auth_hosts=("cdn.other.example",),  # port 443 != 9999 -> MUST NOT leak!
+            ip_resolver=lambda *a, **k: ["93.184.216.34"],
+            stream_opener=red_open,
+        )
+        self.assertEqual(len(seen_cdn_hdrs), 1)
+        for bad_k in (
+            "authorization", "proxy-authorization", "referer", "origin", "cookie", "cookie2",
+            "x-api-key", "x-goog-api-key", "api-key", "xi-api-key", "x-fal-key", "x-auth-token",
+            "x-dashscope-api-key", "x-custom-api-key", "x-api-secret", "private-token",
+            "cf-access-client-id", "cf-access-client-secret",
+        ):
+            self.assertNotIn(bad_k, seen_cdn_hdrs[0], f"leaked header: {bad_k}")
+
+        # Exact keep_auth_origins match DOES preserve Authorization
+        seen_origin_hdrs: list[dict[str, str]] = []
+        red_open2 = _RedirectThenOk()
+        red_open2.outer_png = self.png_bytes  # type: ignore[attr-defined]
+        orig_call = red_open2.__call__
+
+        def _cap_open(method: str, url: str, **kw: Any) -> Any:
+            if "cdn.other.example:9999" in url:
+                seen_origin_hdrs.append({k.lower(): v for k, v in (kw.get("headers") or {}).items()})
+            return orig_call(method, url, **kw)
+
+        cloud_media.download_media_safely(
+            "https://relay.example/start.png",
+            self.tmp_dir / "keep_origin.png",
+            media_kind="image",
+            api_base="https://relay.example/v1",
+            headers={"Authorization": "Bearer keep-me"},
+            keep_auth_origins={"https://cdn.other.example:9999"},
+            ip_resolver=lambda *a, **k: ["93.184.216.34"],
+            stream_opener=_cap_open,
+        )
+        self.assertEqual(seen_origin_hdrs[0].get("authorization"), "Bearer keep-me")
+
+        # CS-NET-05: HTTP 304 not reported as missing-location redirect; SVG rejected even with strict_magic=False
+        def _resp_ctx(status: int, hdrs: dict[str, str], chunks: list[bytes]) -> Any:
+            r = MagicMock(status_code=status, headers=hdrs)
+            r.iter_content.return_value = iter(chunks)
+            c = MagicMock()
+            c.__enter__.return_value = r
+            c.__exit__.return_value = False
+            return c
+
+        with self.assertRaisesRegex(RuntimeError, "304"):
+            cloud_media.download_media_safely(
+                "https://cdn.example/notmod.png",
+                self.tmp_dir / "nm.png",
+                media_kind="image",
+                ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                stream_opener=lambda *a, **k: _resp_ctx(304, {}, []),
+            )
+        svg_bytes = b'<svg xmlns="http://www.w3.org/2000/svg"><script>alert(1)</script></svg>'
+        with self.assertRaisesRegex(RuntimeError, "SVG"):
+            cloud_media.download_media_safely(
+                "https://cdn.example/x.svg",
+                self.tmp_dir / "x.png",
+                media_kind="image",
+                strict_magic=False,
+                ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                stream_opener=lambda *a, **k: _resp_ctx(200, {"Content-Type": "application/octet-stream"}, [svg_bytes]),
+            )
+
+        # PARSE-03: preserve &region= / &timestamp= / &copy= / &not= while unescaping &amp;
+        san = cloud_media.sanitize_download_url(
+            "https://x.com/img?a=1&region=us&timestamp=123&copy=2&not=3&reg=4&times=5&para=6&amp;sig=9"
+        )
+        self.assertEqual(
+            san,
+            "https://x.com/img?a=1&region=us&timestamp=123&copy=2&not=3&reg=4&times=5&para=6&sig=9",
+        )
+
+        # PARSE-04: cold-start AVIF decode succeeds in a fresh Python process
+        avif_buf = io.BytesIO()
+        Image.new("RGB", (24, 24), (20, 120, 220)).save(avif_buf, format="AVIF")
+        avif_in = self.tmp_dir / "cold.avif"
+        avif_out = self.tmp_dir / "cold_out.png"
+        avif_in.write_bytes(avif_buf.getvalue())
+        cold_cp = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import pathlib; from app.cloud_media import decode_and_save_image_atomic; "
+                f"print(decode_and_save_image_atomic(pathlib.Path(r'{avif_in}').read_bytes(), pathlib.Path(r'{avif_out}')))",
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        self.assertIn("(24, 24)", cold_cp.stdout)
+
+        # PARSE-05: O(N) multiline SSE scan (no quadratic blowup)
+        big_sse = "\n".join(
+            ['data: {"choices":[{"delta":{"content":"' + ("x" * 120) + '"}}']
+            + ["data: " + ("a" * 180) for _ in range(1000)]
+            + ["data: [DONE]"]
+        )
+        t_sse = time.monotonic()
+        res_sse_big = cloud_parsers.parse_sse_stream(big_sse)
+        self.assertTrue(res_sse_big["done"])
+        self.assertLess(time.monotonic() - t_sse, 0.5)
+
+        # PARSE-06 & CS-IMG-02: spaced statuses, PPIO statuses, DashScope UNKNOWN -> failed
+        self.assertEqual(cloud_parsers.normalize_status_text("Request Moderated"), "moderated")
+        self.assertEqual(cloud_parsers.normalize_status_text("Content Moderated"), "moderated")
+        self.assertEqual(cloud_parsers.normalize_status_text("Task Not Found"), "cancelled")
+        self.assertEqual(cloud_parsers.normalize_status_text("TASK_STATUS_QUEUED"), "queued")
+        self.assertEqual(cloud_parsers.normalize_status_text("TASK_STATUS_PROCESSING"), "running")
+        self.assertEqual(cloud_parsers.normalize_status_text("TASK_STATUS_SUCCEED"), "succeeded")
+        self.assertEqual(cloud_parsers.normalize_status_text("TASK_STATUS_FAILED"), "failed")
+        self.assertEqual(cloud_parsers.normalize_status_text("UNKNOWN"), "failed")
+        self.assertEqual(cloud_parsers.normalize_status_text(None), "unknown")
+        # PARSE-21: done=True with error beats COMPLETED
+        self.assertEqual(
+            cloud_parsers.normalize_status_text("COMPLETED", payload={"done": True, "error": {"message": "boom"}}),
+            "failed",
+        )
+
+        # PARSE-07: deep nested JSON does not raise RecursionError
+        deep_s = "[" * 5000 + "1" + "]" * 5000
+        self.assertEqual(cloud_parsers.unwrap_nested_json(deep_s), deep_s)
+        ext_deep = cloud_parsers.extract_media_candidates(deep_s.encode("utf-8"), "application/json")
+        self.assertEqual(ext_deep["items"], [])
+
+        # PARSE-08: unexpected 206 and misaligned 206 after retries exhausted are rejected
+        with self.assertRaisesRegex(RuntimeError, "206|不完整"):
+            cloud_media.download_media_safely(
+                "https://cdn.example/partial.mp4",
+                self.tmp_dir / "p206.mp4",
+                media_kind="video",
+                ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                stream_opener=lambda *a, **k: _resp_ctx(
+                    206,
+                    {"Content-Type": "video/mp4", "Content-Range": "bytes 0-199/540", "Content-Length": "200"},
+                    [FAKE_MP4 + b"\x00" * (200 - len(FAKE_MP4))],
+                ),
+            )
+        mis_calls = {"n": 0}
+
+        def _mis_open(*a: Any, **k: Any) -> Any:
+            mis_calls["n"] += 1
+            if mis_calls["n"] == 1:
+                return _resp_ctx(200, {"Content-Type": "video/mp4", "Content-Length": "500"}, [FAKE_MP4])
+            return _resp_ctx(
+                206,
+                {"Content-Type": "video/mp4", "Content-Range": "bytes 0-299/500", "Content-Length": "300"},
+                [FAKE_MP4 + b"\x00" * (300 - len(FAKE_MP4))],
+            )
+
+        with self.assertRaisesRegex(RuntimeError, "206|不完整|偏移"):
+            cloud_media.download_media_safely(
+                "https://cdn.example/mis.mp4",
+                self.tmp_dir / "mis206.mp4",
+                media_kind="video",
+                ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                stream_opener=_mis_open,
+            )
+
+        # PARSE-09: ChunkedEncodingError while cancel_event is set -> InterruptedError
+        ev_chk = threading.Event()
+
+        def _abort_chunks(chunk_size: int = 65536):
+            ev_chk.set()
+            raise requests.exceptions.ChunkedEncodingError("connection aborted")
+            yield b""  # pragma: no cover
+
+        r_chk = MagicMock(status_code=200, headers={"Content-Type": "video/mp4"})
+        r_chk.iter_content.side_effect = _abort_chunks
+        c_chk = MagicMock()
+        c_chk.__enter__.return_value = r_chk
+        c_chk.__exit__.return_value = False
+        with self.assertRaises(InterruptedError):
+            cloud_media.download_media_safely(
+                "https://cdn.example/cancel.mp4",
+                self.tmp_dir / "cchk.mp4",
+                media_kind="video",
+                cancel_event=ev_chk,
+                ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                stream_opener=lambda *a, **k: c_chk,
+            )
+
+        # PARSE-10: media_kind=video prefers video_url/MP4 over image_url/cover_url
+        vid_json = json.dumps(
+            {
+                "image_url": "https://cdn.example/thumb.png",
+                "cover_url": "https://cdn.example/cover.jpg",
+                "video_url": "https://cdn.example/out.mp4",
+            }
+        ).encode("utf-8")
+        vid_ext = cloud_parsers.extract_media_candidates(vid_json, "application/json", media_kind="video")
+        self.assertEqual([it["url"] for it in vid_ext["items"]], ["https://cdn.example/out.mp4"])
+        self.assertTrue(any(it.get("url") == "https://cdn.example/cover.jpg" for it in vid_ext["auxiliary"]))
+
+        # PARSE-11: ftyp box length respected, 4-byte brand alignment, heif recognized
+        mp4_after_ftyp = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isomiso2" + b"free\x00\x00\x00\x10avis"
+        mp4_theicon = b"\x00\x00\x00\x20ftypisom\x00\x00\x02\x00isomtheicon\x00\x00\x00\x00\x00"
+        heif_hdr = b"\x00\x00\x00\x18ftypheif\x00\x00\x00\x00heifmif1"
+        self.assertEqual(cloud_parsers.sniff_magic_bytes(mp4_after_ftyp), "mp4")
+        self.assertEqual(cloud_parsers.sniff_magic_bytes(mp4_theicon), "mp4")
+        self.assertEqual(cloud_parsers.sniff_magic_bytes(heif_hdr), "heic")
+        self.assertEqual(cloud_parsers.sniff_magic_bytes(b"\x1a\x45\xdf\xa3" + b"\x00" * 8 + b"matroska"), "mkv")
+
+        # PARSE-12: commented/padded HTML, doctype SVG, XML+520B comment+SVG, id: SSE, empty zip EOCD
+        self.assertEqual(cloud_parsers.sniff_magic_bytes(b"<!-- hi --><html><body>err</body></html>"), "html")
+        self.assertEqual(cloud_parsers.sniff_magic_bytes(b" " * 80 + b"<!doctype html><html></html>"), "html")
+        self.assertEqual(cloud_parsers.sniff_magic_bytes(b"<!DOCTYPE svg><svg></svg>"), "svg")
+        self.assertEqual(cloud_parsers.sniff_magic_bytes(b'<?xml version="1.0"?><!-- ' + b"x" * 520 + b" --><svg></svg>"), "svg")
+        self.assertEqual(cloud_parsers.sniff_magic_bytes(b"id: 1\ndata: {}\n\n"), "sse")
+        self.assertEqual(cloud_parsers.sniff_magic_bytes(b"PK\x05\x06" + b"\x00" * 18), "zip")
+        with self.assertRaisesRegex(RuntimeError, "html|错误文本"):
+            cloud_media.download_media_safely(
+                "https://cdn.example/c.html",
+                self.tmp_dir / "chtml.png",
+                media_kind="image",
+                strict_magic=False,
+                ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                stream_opener=lambda *a, **k: _resp_ctx(
+                    200, {"Content-Type": "application/octet-stream"}, [b"<!-- err --><html>bad</html>"]
+                ),
+            )
+
+        # PARSE-13 & CS-NET-07: keep-alive text preserved, nested multiline JSON, broken->DONE, error msg, BOM array, responses.completed, wrapped keepalive
+        ka_prose = 'data: {"choices":[{"delta":{"content":"Connection: keep-alive header test"}}]}\n\n'
+        self.assertEqual(cloud_parsers.parse_sse_stream(ka_prose)["content_text"], "Connection: keep-alive header test")
+        nested_ml = 'data: {"choices": [\ndata: {"delta": {"content": "ok"}}\ndata: ]}\n\n'
+        self.assertEqual(cloud_parsers.parse_sse_stream(nested_ml)["content_text"], "ok")
+        self.assertTrue(cloud_parsers.parse_sse_stream('data: {"broken": [\ndata: [DONE]\n\n')["done"])
+        self.assertEqual(
+            cloud_parsers.parse_sse_stream('event: error\ndata: {"code":500,"msg":"bad quota"}\n\n')["errors"],
+            ["bad quota"],
+        )
+        b64_png = base64.b64encode(self.png_bytes).decode("ascii")
+        bom_arr = ('\ufeff[{"candidates":[{"content":{"parts":[{"inlineData":{"mimeType":"image/png","data":"' + b64_png + '"}}]}}]}]').encode("utf-8")
+        self.assertEqual(len(cloud_parsers.extract_media_candidates(bom_arr, "application/json")["items"]), 1)
+        resp_done = 'data: {"type":"response.completed","response":{"output":[{"type":"image_generation_call","result":"' + b64_png + '"}]}}\n\n'
+        self.assertEqual(len(cloud_parsers.parse_sse_stream(resp_done)["final_images"]), 1)
+        ig_url = 'data: {"type":"image_generation.completed","url":"https://cdn.example/final.png"}\n\n'
+        self.assertEqual(cloud_parsers.parse_sse_stream(ig_url)["final_images"][0]["url"], "https://cdn.example/final.png")
+        err_ka = 'event: error\ndata: : keepalive\n\ndata: {"choices":[{"delta":{"content":"after"}}]}\n\n'
+        parsed_err_ka = cloud_parsers.parse_sse_stream(err_ka)
+        self.assertEqual(parsed_err_ka["errors"], [])
+        self.assertEqual(parsed_err_ka["content_text"], "after")
+
+        # PARSE-14 & CS-IMG-02: echoed primary doesn't mask fallback; JSON fields; vendor formats; blacklist keys
+        bl = cloud_parsers.InputFingerprintBlacklist()
+        bl.add_bytes(self.png_bytes)
+        bl.add_url("https://cdn.example/ref.png?se=1&sign=aaa&t=111")
+        new_b64 = base64.b64encode(_make_png_bytes((200, 30, 30))).decode("ascii")
+        masked = json.dumps(
+            {
+                "data": [{"b64_json": b64_png}],
+                "result_url": "https://cdn.example/real.png",
+                "input_image": {"url": "https://cdn.example/input.png"},
+                "source_image": {"url": "https://cdn.example/src.png"},
+                "end_frame_url": {"url": "https://cdn.example/end.png"},
+            }
+        ).encode("utf-8")
+        self.assertEqual(
+            [it["url"] for it in cloud_parsers.extract_media_candidates(masked, "application/json", blacklist=bl)["items"]],
+            ["https://cdn.example/real.png"],
+        )
+        # 4 CS-IMG-02 formats
+        self.assertEqual(len(cloud_parsers.extract_media_candidates(json.dumps({"data": {"image_base64": [new_b64]}}).encode(), "application/json")["items"]), 1)
+        self.assertEqual(len(cloud_parsers.extract_media_candidates(json.dumps({"data": [{"base64_json": new_b64}]}).encode(), "application/json")["items"]), 1)
+        self.assertEqual(cloud_parsers.extract_media_candidates(json.dumps({"images": ["https://ppio.example/a.png"]}).encode(), "application/json")["items"][0]["url"], "https://ppio.example/a.png")
+        dmx_resp = {"output": [{"type": "message", "content": [{"type": "output_text", "text": "![img](https://dmx.example/out.png)"}]}]}
+        self.assertEqual(cloud_parsers.extract_media_candidates(json.dumps(dmx_resp).encode(), "application/json")["items"][0]["url"], "https://dmx.example/out.png")
+        # video_urls & Gemini JSON text markdown
+        self.assertEqual(
+            cloud_parsers.extract_media_candidates(json.dumps({"video_urls": ["https://cdn.example/v1.mp4"]}).encode(), "application/json", media_kind="video")["items"][0]["url"],
+            "https://cdn.example/v1.mp4",
+        )
+        gem_md = {"candidates": [{"content": {"parts": [{"text": "![gen](https://gem.example/g.png)"}]}}]}
+        self.assertEqual(cloud_parsers.extract_media_candidates(json.dumps(gem_md).encode(), "application/json")["items"][0]["url"], "https://gem.example/g.png")
+
+        # PARSE-15: empty base64 rejected; size cap enforced
+        with self.assertRaises(ValueError):
+            cloud_parsers.decode_wild_base64('""')
+        with self.assertRaises(ValueError):
+            cloud_parsers.decode_wild_base64("data:image/png;base64,")
+        with self.assertRaises(ValueError):
+            cloud_parsers.decode_wild_base64("AAAA" * 100, max_decoded_bytes=100)
+
+        # PARSE-16 & CS-NET-06: ZIP symlink, duplicate, Unicode NFC/NFD collision rejected; BMP allowed
+        bmp_buf = io.BytesIO()
+        Image.new("RGB", (8, 8), (10, 20, 30)).save(bmp_buf, format="BMP")
+        self.assertEqual(len(cloud_parsers.extract_media_candidates(_make_zip_bytes({"a.bmp": bmp_buf.getvalue()}), "application/zip")["items"]), 1)
+
+        sym_buf = io.BytesIO()
+        with zipfile.ZipFile(sym_buf, "w") as zf:
+            zi = zipfile.ZipInfo("link.png")
+            zi.external_attr = 0o120777 << 16
+            zf.writestr(zi, self.png_bytes)
+        with self.assertRaisesRegex(RuntimeError, "符号链接"):
+            cloud_parsers.extract_media_candidates(sym_buf.getvalue(), "application/zip")
+
+        nfc_buf = io.BytesIO()
+        with zipfile.ZipFile(nfc_buf, "w") as zf:
+            zf.writestr("caf\u00e9.png", self.png_bytes)
+            zf.writestr("cafe\u0301.png", self.png_bytes)
+        with self.assertRaisesRegex(RuntimeError, "重名|冲突|规范化"):
+            cloud_parsers.extract_media_candidates(nfc_buf.getvalue(), "application/zip")
+
+        # PARSE-17: early magic abort, SSRF error not retried, Unicode Content-Length doesn't crash
+        ssrf_calls = {"n": 0}
+
+        def _ssrf_boom(*a: Any, **k: Any) -> Any:
+            ssrf_calls["n"] += 1
+            raise RuntimeError("接口地址未通过安全校验（已拦截内网或非法地址）。")
+
+        with self.assertRaises(RuntimeError):
+            cloud_media.download_media_safely(
+                "https://cdn.example/x.png",
+                self.tmp_dir / "ssrf_nr.png",
+                media_kind="image",
+                ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                stream_opener=_ssrf_boom,
+            )
+        self.assertEqual(ssrf_calls["n"], 1)
+
+        chunks_read = {"n": 0}
+
+        def _huge_html_chunks(chunk_size: int = 65536):
+            for _ in range(50):
+                chunks_read["n"] += 1
+                yield b"<!doctype html>" + b"x" * 10000
+
+        r_hh = MagicMock(status_code=200, headers={"Content-Type": "application/octet-stream", "Content-Length": "²"})
+        r_hh.iter_content.side_effect = _huge_html_chunks
+        c_hh = MagicMock()
+        c_hh.__enter__.return_value = r_hh
+        c_hh.__exit__.return_value = False
+        with self.assertRaisesRegex(RuntimeError, "html|错误文本"):
+            cloud_media.download_media_safely(
+                "https://cdn.example/huge.html",
+                self.tmp_dir / "huge.png",
+                media_kind="image",
+                ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                stream_opener=lambda *a, **k: c_hh,
+            )
+        self.assertEqual(chunks_read["n"], 1)
+
+        # PARSE-18: locked destination reports occupied error (not corrupt); I;16 scales to ~128
+        i16_buf = io.BytesIO()
+        Image.new("I;16", (16, 16), 32768).save(i16_buf, format="PNG")
+        i16_out = self.tmp_dir / "i16.png"
+        cloud_media.decode_and_save_image_atomic(i16_buf.getvalue(), i16_out)
+        with Image.open(i16_out) as im16_res:
+            self.assertLessEqual(abs(im16_res.getpixel((4, 4))[0] - 128), 1)
+        with patch("app.cloud_media.os.replace", side_effect=PermissionError(13, "Access is denied")):
+            with self.assertRaisesRegex(RuntimeError, "占用"):
+                cloud_media.decode_and_save_image_atomic(self.png_bytes, self.tmp_dir / "locked.png")
+
+        # PARSE-19: RGB tRNS transparency, animated GIF black frame 0, corrupt bytes, nested data.code 1006
+        trns_buf = io.BytesIO()
+        trns_im = Image.new("RGB", (32, 32), (0, 0, 0))
+        trns_im.putpixel((16, 16), (255, 0, 0))
+        trns_im.save(trns_buf, format="PNG", transparency=(0, 0, 0))
+        self.assertTrue(cloud_parsers.inspect_image_quality(trns_buf.getvalue())["ok"])
+
+        gif_buf = io.BytesIO()
+        f0 = Image.new("RGB", (16, 16), (0, 0, 0))
+        f1 = Image.new("RGB", (16, 16), (200, 100, 50))
+        f0.save(gif_buf, format="GIF", save_all=True, append_images=[f1], duration=100, loop=0)
+        self.assertTrue(cloud_parsers.inspect_image_quality(gif_buf.getvalue())["ok"])
+        self.assertFalse(cloud_parsers.inspect_image_quality(b"not-an-image")["ok"])
+        with patch("app.cloud_parsers.Image.open", side_effect=Image.DecompressionBombError("bomb")):
+            self.assertEqual(cloud_parsers.inspect_image_quality(self.png_bytes)["code"], "pixel_limit")
+        self.assertTrue(
+            any("1006" in w for w in cloud_parsers.inspect_image_quality(self.png_bytes, payload={"data": {"code": 1006}})["warnings"])
+        )
+
+        # PARSE-20: Azure/CDN signing params rotated, relative path echo, Chinese punctuation & bare .gif
+        self.assertTrue(bl.is_blocked_url("https://cdn.example/ref.png?se=9&sign=bbb&t=222"))
+        bl_rel = cloud_parsers.InputFingerprintBlacklist(api_base="https://relay.example/v1")
+        bl_rel.add_url("https://relay.example/files/ref.png")
+        self.assertTrue(bl_rel.is_blocked_url("/files/ref.png"))
+        bl.add_prompt_urls("看 https://ref.example/a.png。以及[https://ref.example/b.png]")
+        self.assertIn("https://ref.example/a.png", bl.urls)
+        self.assertIn("https://ref.example/b.png", bl.urls)
+        gif_ext = cloud_parsers.extract_media_candidates("见 https://cdn.example/out.gif。".encode("utf-8"), "text/plain")
+        self.assertEqual([it["url"] for it in gif_ext["items"]], ["https://cdn.example/out.gif"])
+
+        # CS-NET-02: slow drip aborted by wall_timeout
+        def _drip_chunks(chunk_size: int = 65536):
+            for _ in range(20):
+                time.sleep(0.06)
+                yield b"x"
+
+        r_drip = MagicMock(status_code=200, headers={"Content-Type": "application/octet-stream"})
+        r_drip.iter_content.side_effect = _drip_chunks
+        c_drip = MagicMock()
+        c_drip.__enter__.return_value = r_drip
+        c_drip.__exit__.return_value = False
+        t_drip = time.monotonic()
+        with self.assertRaisesRegex(RuntimeError, "总时长|超时"):
+            cloud_media.download_media_safely(
+                "https://cdn.example/drip.bin",
+                self.tmp_dir / "drip.bin",
+                media_kind="image",
+                strict_magic=False,
+                idle_timeout=0.5,
+                wall_timeout=0.25,
+                ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                stream_opener=lambda *a, **k: c_drip,
+            )
+        self.assertLess(time.monotonic() - t_drip, 0.7)
+
+        # CS-NET-10: shared byte_budget + RFC 5987 filename* decoding
+        budget = [len(self.png_bytes) + 10]
+        dl_b1 = cloud_media.download_media_safely(
+            "https://cdn.example/b1.png",
+            self.tmp_dir / "b1.png",
+            media_kind="image",
+            byte_budget=budget,
+            ip_resolver=lambda *a, **k: ["93.184.216.34"],
+            stream_opener=lambda *a, **k: _resp_ctx(
+                200,
+                {"Content-Type": "image/png", "Content-Disposition": "attachment; filename*=UTF-8''%E5%A5%B6%E8%9B%99.png"},
+                [self.png_bytes],
+            ),
+        )
+        self.assertEqual(dl_b1["suggested_filename"], "奶蛙.png")
+        self.assertEqual(budget[0], 10)
+        with self.assertRaisesRegex(RuntimeError, "字节预算"):
+            cloud_media.download_media_safely(
+                "https://cdn.example/b2.png",
+                self.tmp_dir / "b2.png",
+                media_kind="image",
+                byte_budget=budget,
+                ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                stream_opener=lambda *a, **k: _resp_ctx(200, {"Content-Type": "image/png"}, [self.png_bytes]),
+            )
+
+        # CS-EDGE-05: Gemini `"thought": "true"` string isolated as thought draft, not final image
+        gem_thought_str = json.dumps(
+            {
+                "candidates": [
+                    {
+                        "content": {
+                            "parts": [
+                                {"thought": "true", "inline_data": {"mime_type": "image/png", "data": b64_png}},
+                                {"thought": "false", "inline_data": {"mime_type": "image/png", "data": new_b64}},
+                            ]
+                        }
+                    }
+                ]
+            }
+        ).encode("utf-8")
+        ext_gt = cloud_parsers.extract_media_candidates(gem_thought_str, "application/json")
+        self.assertEqual(len(ext_gt["thought_items"]), 1)
+        self.assertEqual(len(ext_gt["items"]), 1)
+        self.assertEqual(ext_gt["items"][0]["b64"], new_b64)
+
+        # CS-EDGE-06: GBK and UTF-16 Content-Type charset decoding
+        gbk_raw = '{"error":{"message":"余额不足，请充值"}}'.encode("gbk")
+        utf16_raw = '{"error":{"message":"UTF16 鉴权失败"}}'.encode("utf-16")
+        self.assertIn("余额不足，请充值", cloud_parsers._decode_bytes(gbk_raw, "application/json; charset=gbk"))
+        self.assertIn("UTF16 鉴权失败", cloud_parsers._decode_bytes(utf16_raw, "application/json; charset=utf-16"))
+
 
 if __name__ == "__main__":
     unittest.main()

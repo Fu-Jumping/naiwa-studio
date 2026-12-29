@@ -10,11 +10,13 @@ from __future__ import annotations
 
 import base64
 import binascii
+import codecs
 import hashlib
-import html
 import io
 import json
 import re
+import unicodedata
+import urllib.parse
 import zipfile
 from dataclasses import dataclass, field
 from typing import Any
@@ -22,6 +24,139 @@ from typing import Any
 from PIL import Image, ImageStat
 
 POLLINATIONS_RATE_LIMIT_MD5 = "2090a5dc21c32952cbf8496339752bd1"
+
+_URL_HTML_ENTITY_MAP: dict[str, str] = {
+    "&amp;": "&",
+    "&quot;": '"',
+    "&#39;": "'",
+    "&#x27;": "'",
+    "&lt;": "<",
+    "&gt;": ">",
+}
+_URL_HTML_ENTITY_RE = re.compile(r"&(?:amp|quot|lt|gt|#39|#x27);", re.IGNORECASE)
+_CHARSET_HDR_RE = re.compile(r"""charset\s*=\s*["']?([A-Za-z0-9._-]+)["']?""", re.IGNORECASE)
+_XML_ENCODING_RE = re.compile(rb"""<\?xml[^>]*encoding\s*=\s*["']([A-Za-z0-9._-]+)["']""", re.IGNORECASE)
+_HTML_META_CHARSET_RE = re.compile(
+    rb"""<meta[^>]+charset\s*=\s*["']?([A-Za-z0-9._-]+)["']?""",
+    re.IGNORECASE,
+)
+_SAFE_FALLBACK_CHARSETS: frozenset[str] = frozenset(
+    {
+        "utf-8",
+        "utf-8-sig",
+        "utf-16",
+        "utf-16-le",
+        "utf-16-be",
+        "utf-32",
+        "utf-32-le",
+        "utf-32-be",
+        "gb18030",
+        "gbk",
+        "gb2312",
+        "big5",
+        "iso-8859-1",
+        "latin-1",
+        "cp1252",
+        "ascii",
+        "shift_jis",
+        "euc-jp",
+        "euc-kr",
+    }
+)
+
+
+def _unescape_url_entities(raw_url: str) -> str:
+    """Unescape only explicit semicolon-terminated HTML entities (never `&region=` / `&timestamp=`)."""
+    s = raw_url or ""
+    if "&" not in s:
+        return s
+    return _URL_HTML_ENTITY_RE.sub(lambda m: _URL_HTML_ENTITY_MAP.get(m.group(0).lower(), m.group(0)), s)
+
+
+def _decode_bytes_local(raw: bytes, content_type: str = "") -> str:
+    """Charset-aware byte decoder (HTTP charset header -> BOM -> HTML/XML sniff -> UTF-8 -> GB18030)."""
+    if not raw:
+        return ""
+    if raw.startswith((b"\xff\xfe\x00\x00", b"\x00\x00\xfe\xff")):
+        try:
+            return raw.decode("utf-32")
+        except UnicodeDecodeError:
+            pass
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        try:
+            return raw.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    if raw.startswith(b"\xef\xbb\xbf"):
+        try:
+            return raw.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            return raw[3:].decode("utf-8", errors="replace")
+
+    declared = ""
+    if content_type:
+        m = _CHARSET_HDR_RE.search(content_type)
+        if m:
+            declared = m.group(1).strip().lower()
+    if not declared:
+        ctype_low = (content_type or "").lower()
+        head = raw[:1024]
+        if "xml" in ctype_low or head.lstrip().startswith(b"<?xml"):
+            mx = _XML_ENCODING_RE.search(head)
+            if mx:
+                declared = mx.group(1).decode("ascii", errors="ignore").lower()
+        elif "html" in ctype_low or b"<meta" in head.lower():
+            mh = _HTML_META_CHARSET_RE.search(head)
+            if mh:
+                declared = mh.group(1).decode("ascii", errors="ignore").lower()
+
+    if declared:
+        try:
+            canon = codecs.lookup(declared).name.lower()
+            if canon in _SAFE_FALLBACK_CHARSETS or declared in _SAFE_FALLBACK_CHARSETS:
+                return raw.decode(canon, errors="replace")
+        except LookupError:
+            pass
+
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+
+    ctype_low = (content_type or "").lower()
+    if "json" not in ctype_low:
+        for enc in ("gb18030", "gbk"):
+            try:
+                return raw.decode(enc)
+            except UnicodeDecodeError:
+                continue
+    return raw.decode("utf-8", errors="replace")
+
+
+def _decode_bytes(raw: bytes, content_type: str = "") -> str:
+    """Prefer `cloud_http.decode_bytes_with_charset` when available, with a local charset-sniffing fallback."""
+    try:
+        from app import cloud_http as _ch
+
+        fn = getattr(_ch, "decode_bytes_with_charset", None)
+        if callable(fn):
+            return fn(raw, content_type)
+    except Exception:
+        pass
+    return _decode_bytes_local(raw, content_type)
+
+
+def _is_truthy_flag(val: Any) -> bool:
+    """Parse boolean/string/int flags such as Gemini `thought: \"true\"` without treating `\"false\"` or `0` as True."""
+    if val is True:
+        return True
+    if isinstance(val, bool) or val is None:
+        return False
+    if isinstance(val, int):
+        return val == 1
+    if isinstance(val, str):
+        return val.strip().lower() in ("true", "1")
+    return False
 
 _DATA_URI_RE = re.compile(
     r"data:(?P<mime>[a-z0-9.+/-]+);base64,(?P<data>[A-Za-z0-9+/=_\-\r\n]+)",
@@ -33,7 +168,10 @@ _HTML_MEDIA_RE = re.compile(
     r"<(?:video|source|img)\b[^>]*?\bsrc\s*=\s*[\"'](?P<url>[^\"']+)[\"']",
     re.IGNORECASE,
 )
-_RAW_URL_RE = re.compile(r"https?://[^\s\"'<>\\]+", re.IGNORECASE)
+_RAW_URL_RE = re.compile(
+    r"https?://(?:\[[0-9a-fA-F:]+\])?[^\s\"'<>\\\[\]{}|^`。，；：！？、》」』】）（「『《【]+",
+    re.IGNORECASE,
+)
 
 # Subtrees to skip completely during recursive extraction to prevent echoing inputs as outputs
 _BLACKLIST_SUBTREES: frozenset[str] = frozenset(
@@ -43,18 +181,30 @@ _BLACKLIST_SUBTREES: frozenset[str] = frozenset(
         "revised_prompt",
         "negative_prompt",
         "input",
+        "input_image",
+        "input_images",
+        "image_input",
+        "source_image",
+        "source_images",
         "params",
         "parameters",
         "messages",
         "request",
+        "reference_image",
         "reference_images",
+        "reference_url",
+        "reference_urls",
+        "ref_image",
+        "ref_images",
         "input_references",
         "init_image",
+        "init_images",
         "first_frame",
         "first_frame_url",
         "first_frame_image",
         "last_frame_image",
         "end_frame_image",
+        "end_frame_url",
         "mask",
         "avatar",
         "error",
@@ -100,6 +250,7 @@ _QUEUED_TEXTS: frozenset[str] = frozenset(
         "planned",
         "fetching",
         "preprocessing",
+        "task_status_queued",
     }
 )
 _RUNNING_TEXTS: frozenset[str] = frozenset(
@@ -113,6 +264,7 @@ _RUNNING_TEXTS: frozenset[str] = frozenset(
         "active",
         "rendering",
         "saving",
+        "task_status_processing",
     }
 )
 _SUCCEEDED_TEXTS: frozenset[str] = frozenset(
@@ -125,12 +277,13 @@ _SUCCEEDED_TEXTS: frozenset[str] = frozenset(
         "ready",
         "done",
         "finished",
+        "task_status_succeed",
     }
 )
 _MODERATED_TEXTS: frozenset[str] = frozenset(
     {
-        "request moderated",
-        "content moderated",
+        "request_moderated",
+        "content_moderated",
         "image_safety",
         "content_filtered",
         "prohibited_content",
@@ -144,6 +297,8 @@ _FAILED_TEXTS: frozenset[str] = frozenset(
         "failure",
         "error",
         "rejected",
+        "task_status_failed",
+        "unknown",
     }
 )
 _CANCELLED_TEXTS: frozenset[str] = frozenset(
@@ -156,9 +311,82 @@ _CANCELLED_TEXTS: frozenset[str] = frozenset(
         "timed_out",
         "expired",
         "not_found",
-        "task not found",
+        "task_not_found",
     }
 )
+
+
+_BLACKLIST_STRIP_QUERY_KEYS: frozenset[str] = frozenset(
+    {
+        "sig",
+        "signature",
+        "expires",
+        "token",
+        "auth",
+        "policy",
+        "key-pair-id",
+        "ossaccesskeyid",
+        "googleaccessid",
+        "se",
+        "st",
+        "sv",
+        "sp",
+        "sr",
+        "skoid",
+        "sktid",
+        "skt",
+        "ske",
+        "sks",
+        "skv",
+        "sign",
+        "t",
+        "timestamp",
+        "e",
+        "hm",
+        "hdnea",
+        "hdnts",
+        "access_token",
+        "x-signature",
+    }
+)
+_BLACKLIST_STRIP_QUERY_PREFIXES: tuple[str, ...] = (
+    "x-amz-",
+    "x-oss-",
+    "x-goog-",
+    "x-cos-",
+    "x-obs-",
+    "x-tos-",
+    "q-",
+)
+_CN_TRAILING_PUNCT = "。，；：！？、》」』】）"
+
+
+def _canonicalize_blacklist_url(url: str, api_base: str = "") -> tuple[str, str]:
+    clean = _unescape_url_entities((url or "").strip())
+    if not clean:
+        return "", ""
+    if api_base and (clean.startswith("/") or ("://" not in clean and not clean.startswith("data:"))):
+        clean = urllib.parse.urljoin(api_base.rstrip("/") + "/", clean)
+    parts = urllib.parse.urlsplit(clean)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+    try:
+        port = parts.port
+    except ValueError:
+        port = None
+    default_port = 443 if scheme == "https" else (80 if scheme == "http" else None)
+    netloc = f"{host}:{port}" if (port and port != default_port) else host
+    kept_q = [
+        (k, v)
+        for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+        if not (
+            k.lower() in _BLACKLIST_STRIP_QUERY_KEYS
+            or k.lower().startswith(_BLACKLIST_STRIP_QUERY_PREFIXES)
+        )
+    ]
+    kept_q.sort()
+    canonical = urllib.parse.urlunsplit((scheme, netloc, parts.path, urllib.parse.urlencode(kept_q), ""))
+    return clean, canonical
 
 
 @dataclass
@@ -168,34 +396,13 @@ class InputFingerprintBlacklist:
     urls: set[str] = field(default_factory=set)
     paths: set[str] = field(default_factory=set)
     sha256s: set[str] = field(default_factory=set)
+    api_base: str = ""
 
-    def add_url(self, url: str) -> None:
-        import urllib.parse
-
-        clean = html.unescape((url or "").strip())
+    def add_url(self, url: str, *, api_base: str = "") -> None:
+        clean, canonical = _canonicalize_blacklist_url(url, api_base=api_base or self.api_base)
         if not clean:
             return
         self.urls.add(clean)
-        # Strip ONLY temporary signing/expiry query params while preserving asset identifiers (e.g. ?filename=, ?id=)
-        parts = urllib.parse.urlsplit(clean)
-        scheme = parts.scheme.lower()
-        host = (parts.hostname or "").lower()
-        try:
-            port = parts.port
-        except ValueError:
-            port = None
-        default_port = 443 if scheme == "https" else (80 if scheme == "http" else None)
-        netloc = f"{host}:{port}" if (port and port != default_port) else host
-        kept_q = [
-            (k, v)
-            for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
-            if not (
-                k.lower() in ("sig", "signature", "expires", "token", "auth", "policy", "key-pair-id", "ossaccesskeyid", "googleaccessid")
-                or k.lower().startswith(("x-amz-", "x-oss-", "x-goog-", "x-cos-", "x-obs-"))
-            )
-        ]
-        kept_q.sort()
-        canonical = urllib.parse.urlunsplit((scheme, netloc, parts.path, urllib.parse.urlencode(kept_q), ""))
         if canonical:
             self.paths.add(canonical)
 
@@ -205,35 +412,14 @@ class InputFingerprintBlacklist:
 
     def add_prompt_urls(self, prompt: str) -> None:
         for m in _RAW_URL_RE.finditer(prompt or ""):
-            self.add_url(m.group(0).rstrip(".,;:!?)"))
+            self.add_url(_clean_extracted_url(m.group(0)))
 
-    def is_blocked_url(self, url: str) -> bool:
-        import urllib.parse
-
-        clean = html.unescape((url or "").strip())
+    def is_blocked_url(self, url: str, *, api_base: str = "") -> bool:
+        clean, canonical = _canonicalize_blacklist_url(url, api_base=api_base or self.api_base)
         if not clean:
             return True
         if clean in self.urls:
             return True
-        parts = urllib.parse.urlsplit(clean)
-        scheme = parts.scheme.lower()
-        host = (parts.hostname or "").lower()
-        try:
-            port = parts.port
-        except ValueError:
-            port = None
-        default_port = 443 if scheme == "https" else (80 if scheme == "http" else None)
-        netloc = f"{host}:{port}" if (port and port != default_port) else host
-        kept_q = [
-            (k, v)
-            for k, v in urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
-            if not (
-                k.lower() in ("sig", "signature", "expires", "token", "auth", "policy", "key-pair-id", "ossaccesskeyid", "googleaccessid")
-                or k.lower().startswith(("x-amz-", "x-oss-", "x-goog-", "x-cos-", "x-obs-"))
-            )
-        ]
-        kept_q.sort()
-        canonical = urllib.parse.urlunsplit((scheme, netloc, parts.path, urllib.parse.urlencode(kept_q), ""))
         return bool(canonical and canonical in self.paths)
 
     def is_blocked_bytes(self, raw: bytes) -> bool:
@@ -242,11 +428,31 @@ class InputFingerprintBlacklist:
         return hashlib.sha256(raw).hexdigest() in self.sha256s
 
 
+_AVIF_BRANDS: frozenset[bytes] = frozenset({b"avif", b"avis"})
+_HEIC_BRANDS: frozenset[bytes] = frozenset(
+    {b"heic", b"heix", b"hevc", b"hevx", b"heim", b"heis", b"hevm", b"hevs", b"heif", b"mif1", b"msf1"}
+)
+
+
+def _strip_leading_markup_comments(buf: bytes) -> bytes:
+    """Strip leading UTF-8 BOM, whitespace, `<?xml ...?>` (tracked separately), and `<!-- ... -->` comments."""
+    out = buf.lstrip(b"\xef\xbb\xbf \t\r\n")
+    for _ in range(16):
+        if out.startswith(b"<!--"):
+            end_idx = out.find(b"-->", 4)
+            if end_idx == -1:
+                return out
+            out = out[end_idx + 3 :].lstrip(b" \t\r\n")
+        else:
+            break
+    return out
+
+
 def sniff_magic_bytes(data: bytes) -> str:
     """Identify true binary/text container type from leading bytes (never trust Content-Type alone)."""
     if not data:
         return "unknown"
-    head = data[:64]
+    head = data[:128]
     if head.startswith(b"\x89PNG\r\n\x1a\n"):
         return "png"
     if head.startswith(b"\xff\xd8\xff"):
@@ -261,71 +467,114 @@ def sniff_magic_bytes(data: bytes) -> str:
             if dib_size in (12, 40, 52, 56, 108, 124):
                 return "bmp"
         return "unknown"
-    if head.startswith(b"PK\x03\x04"):
+    if head.startswith((b"PK\x03\x04", b"PK\x05\x06")):
         return "zip"
     if head.startswith(b"\x1a\x45\xdf\xa3"):
+        ebml_low = head.lower()
+        if b"matroska" in ebml_low and b"webm" not in ebml_low:
+            return "mkv"
         return "webm"
     if len(head) >= 12 and head[4:8] == b"ftyp":
-        brand = head[8:12].lower()
-        compat = head[16:64].lower()
-        if brand in (b"avif", b"avis") or b"avif" in compat or b"avis" in compat:
+        box_size = int.from_bytes(head[0:4], "big")
+        if box_size == 1 and len(head) >= 20:
+            ext_size = int.from_bytes(head[8:16], "big")
+            end = min(ext_size, len(head)) if ext_size >= 24 else len(head)
+            brand = head[16:20].lower()
+            compat_start = 24
+        else:
+            brand = head[8:12].lower()
+            end = min(box_size, len(head)) if box_size >= 16 else 16
+            compat_start = 16
+        compat_brands = {head[i : i + 4].lower() for i in range(compat_start, max(compat_start, end - 3), 4)}
+        if brand in _AVIF_BRANDS or bool(compat_brands & _AVIF_BRANDS):
             return "avif"
-        if brand in (b"heic", b"heix", b"hevc", b"mif1", b"msf1") or b"heic" in compat:
+        if brand in _HEIC_BRANDS or bool(compat_brands & _HEIC_BRANDS):
             return "heic"
         return "mp4"
-    stripped = head.lstrip(b"\xef\xbb\xbf \t\r\n")
+
+    sample = data[:2048]
+    stripped = _strip_leading_markup_comments(sample)
     low = stripped.lower()
     if stripped.startswith(b"#EXTM3U"):
         return "hls_m3u8"
-    if low.startswith(b"<svg") or (low.startswith(b"<?xml") and b"<svg" in data[:512].lower()):
+    if low.startswith((b"<svg", b"<!doctype svg")):
         return "svg"
+    if low.startswith(b"<?xml"):
+        after_decl_end = stripped.find(b"?>")
+        if after_decl_end != -1:
+            after_decl = _strip_leading_markup_comments(sample[sample.find(b"?>") + 2 :] if b"?>" in sample else stripped[after_decl_end + 2 :])
+            after_low = after_decl.lower()
+            if after_low.startswith((b"<svg", b"<!doctype svg")) or b"<svg" in after_low:
+                return "svg"
+        if b"<svg" in data[:4096].lower():
+            return "svg"
+        return "xml"
     if low.startswith((b"<!doctype html", b"<html")):
         return "html"
-    if low.startswith((b"<?xml", b"<error")):
+    if low.startswith(b"<error"):
         return "xml"
-    if low.startswith((b"data:", b"event:", b":")):
+    if low.startswith((b"data:", b"event:", b":", b"id:", b"retry:")):
         return "sse"
     if low.startswith((b"{", b"[")):
         return "json"
     return "unknown"
 
 
-def decode_wild_base64(raw: str) -> bytes:
-    """Decode wild base64 variants (data URI prefix, newlines, URL-safe, missing padding, `\\/`)."""
+_B64_STRIP_TRANS = str.maketrans({"-": "+", "_": "/", " ": None, "\t": None, "\r": None, "\n": None})
+_DEFAULT_MAX_DECODED_B64_BYTES = 40 * 1024 * 1024
+
+
+def decode_wild_base64(raw: str, *, max_decoded_bytes: int = _DEFAULT_MAX_DECODED_B64_BYTES) -> bytes:
+    """Decode wild base64 variants with strict size cap & non-empty validation."""
     if not raw or not isinstance(raw, str):
         raise ValueError("空的 Base64 图片数据")
-    clean = raw.strip().strip('"').strip("'").replace("\\/", "/")
-    if "," in clean and clean.lower().startswith("data:"):
+    if max_decoded_bytes > 0 and len(raw) > max_decoded_bytes * 4 + 1024:
+        raise ValueError(f"Base64 数据长度超过安全上限（{max_decoded_bytes // (1024 * 1024)} MB）。")
+    clean = raw.strip().strip('"').strip("'")
+    if "\\/" in clean:
+        clean = clean.replace("\\/", "/")
+    if "," in clean and clean[:64].lower().startswith("data:"):
         clean = clean.split(",", 1)[1]
-    clean = re.sub(r"\s+", "", clean)
-    clean = clean.replace("-", "+").replace("_", "/")
+    clean = clean.translate(_B64_STRIP_TRANS)
+    if any(ch.isspace() for ch in clean):
+        clean = re.sub(r"\s+", "", clean)
+    if not clean:
+        raise ValueError("空的 Base64 图片数据")
+    max_b64_len = ((max_decoded_bytes + 2) // 3) * 4 if max_decoded_bytes > 0 else 0
+    if max_b64_len and len(clean) > max_b64_len:
+        raise ValueError(f"Base64 解码体积超过安全上限（{max_decoded_bytes // (1024 * 1024)} MB）。")
     rem = len(clean) % 4
     if rem == 1:
         raise ValueError("无效的 Base64 长度（余 1）")
     if rem:
         clean += "=" * (4 - rem)
     try:
-        return base64.b64decode(clean, validate=True)
+        decoded = base64.b64decode(clean, validate=True)
     except (ValueError, binascii.Error) as exc:
         raise ValueError(f"Base64 解码失败：{exc}") from exc
+    if not decoded:
+        raise ValueError("空的 Base64 图片数据")
+    if max_decoded_bytes > 0 and len(decoded) > max_decoded_bytes:
+        raise ValueError(f"Base64 解码体积超过安全上限（{max_decoded_bytes // (1024 * 1024)} MB）。")
+    return decoded
 
 
-def unwrap_nested_json(obj: Any, max_depth: int = 3, _tree_depth: int = 12) -> Any:
+def unwrap_nested_json(obj: Any, max_depth: int = 3, _tree_depth: int = 12, max_str_bytes: int = 16_000_000) -> Any:
     """Recursively parse embedded JSON strings (e.g. Kie.ai `data.resultJson`) separating tree vs unwrap depth."""
     if max_depth <= 0 or _tree_depth <= 0:
         return obj
     if isinstance(obj, dict):
-        return {k: unwrap_nested_json(v, max_depth, _tree_depth - 1) for k, v in obj.items()}
+        return {k: unwrap_nested_json(v, max_depth, _tree_depth - 1, max_str_bytes=max_str_bytes) for k, v in obj.items()}
     if isinstance(obj, list):
-        return [unwrap_nested_json(v, max_depth, _tree_depth - 1) for v in obj]
+        return [unwrap_nested_json(v, max_depth, _tree_depth - 1, max_str_bytes=max_str_bytes) for v in obj]
     if isinstance(obj, str):
         s = obj.strip()
         if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
-            if len(s) <= 2_000_000:
+            if len(s) <= max_str_bytes:
                 try:
                     parsed = json.loads(s)
-                    return unwrap_nested_json(parsed, max_depth - 1, _tree_depth - 1)
-                except ValueError:
+                    return unwrap_nested_json(parsed, max_depth - 1, _tree_depth - 1, max_str_bytes=max_str_bytes)
+                except (ValueError, RecursionError):
                     return obj
     return obj
 
@@ -376,6 +625,11 @@ def normalize_status_text(
     numeric_domain: str = "",
 ) -> str:
     """Normalize 79+ raw text/boolean/numeric task statuses to 6 canonical states."""
+    if isinstance(payload, dict) and payload.get("done") is True:
+        if payload.get("error"):
+            return "failed"
+        return "succeeded"
+
     if raw_status is not None and not isinstance(raw_status, bool):
         if numeric_domain:
             num_mapped = resolve_numeric_status(numeric_domain, raw_status)
@@ -396,10 +650,6 @@ def normalize_status_text(
             if s in _RUNNING_TEXTS:
                 return "running"
 
-    if isinstance(payload, dict) and payload.get("done") is True:
-        if payload.get("error"):
-            return "failed"
-        return "succeeded"
     if isinstance(payload, dict) and payload.get("done") is False:
         return "running"
 
@@ -410,11 +660,58 @@ def normalize_status_text(
     return "unknown"
 
 
+_SSE_KEEPALIVE_ONLY_RE = re.compile(
+    r":\s*(?:keep-?alive|openrouter\s+processing|ping)\s*",
+    re.IGNORECASE,
+)
+_SSE_TOP_LEVEL_RESET_KEYS: frozenset[str] = frozenset({"choices", "candidates", "output", "object", "error"})
+
+
+def _is_sse_keepalive_payload(s: str) -> bool:
+    return bool(_SSE_KEEPALIVE_ONLY_RE.fullmatch(s.strip()))
+
+
 def _strip_embedded_sse_comments(json_text: str) -> str:
-    """Remove `: keep-alive` or `: OPENROUTER PROCESSING` lines injected mid-line inside huge JSON."""
+    """Remove `: keep-alive` / `: keepalive` / `: OPENROUTER PROCESSING` injected inside huge JSON (fallback only)."""
     cleaned = re.sub(r"\r?\n\s*:[^\r\n]*\r?\n", "", json_text)
-    cleaned = re.sub(r":\s*(?:keep-alive|OPENROUTER PROCESSING|ping)\s*\r?\n?", "", cleaned, flags=re.IGNORECASE)
+    cleaned = re.sub(r":\s*(?:keep-?alive|OPENROUTER PROCESSING|ping)\s*\r?\n?", "", cleaned, flags=re.IGNORECASE)
     return cleaned
+
+
+def _update_json_brace_state(chunk: str, depth: int, in_str: bool, esc: bool) -> tuple[int, bool, bool]:
+    """Incrementally track JSON brace depth in O(len(chunk)) time."""
+    for ch in chunk:
+        if esc:
+            esc = False
+            continue
+        if in_str:
+            if ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+    return depth, in_str, esc
+
+
+def _is_new_top_level_sse_json(trimmed: str) -> bool:
+    if not (trimmed.startswith("{") and trimmed.endswith("}")):
+        return False
+    try:
+        cand = json.loads(trimmed)
+    except (ValueError, RecursionError):
+        return False
+    if not isinstance(cand, dict):
+        return False
+    if cand.keys() & _SSE_TOP_LEVEL_RESET_KEYS:
+        return True
+    t = str(cand.get("type") or "").lower()
+    return t.startswith(("response.", "image_generation.", "image_edit.", "content_block_"))
 
 
 def _extract_gemini_parts(
@@ -426,7 +723,7 @@ def _extract_gemini_parts(
     for part in parts:
         if not isinstance(part, dict):
             continue
-        is_thought = bool(part.get("thought") is True)
+        is_thought = _is_truthy_flag(part.get("thought"))
         if isinstance(part.get("text"), str) and not is_thought:
             content_chunks.append(part["text"])
         inline = part.get("inlineData") or part.get("inline_data")
@@ -441,16 +738,25 @@ def _extract_gemini_parts(
                 final_images.append(item)
 
 
-def parse_sse_stream(raw_text_or_lines: str | bytes | list[str]) -> dict[str, Any]:
-    """Parse SSE / NDJSON / Gemini JSON-array streams with keep-alive repair & draft/thought isolation."""
+def parse_sse_stream(
+    raw_text_or_lines: str | bytes | list[str],
+    *,
+    content_type: str = "",
+    max_total_bytes: int = 48 * 1024 * 1024,
+    max_event_bytes: int = 44 * 1024 * 1024,
+) -> dict[str, Any]:
+    """Parse SSE / NDJSON / Gemini JSON-array streams in O(N) time with keepalive & draft/thought isolation."""
     if isinstance(raw_text_or_lines, bytes):
-        text = raw_text_or_lines.decode("utf-8", errors="replace")
+        text = _decode_bytes(raw_text_or_lines, content_type=content_type)
     elif isinstance(raw_text_or_lines, list):
         text = "\n".join(raw_text_or_lines)
     else:
         text = raw_text_or_lines or ""
 
-    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    if max_total_bytes > 0 and len(text) > max_total_bytes:
+        raise ValueError(f"SSE 流体积超过安全上限（{max_total_bytes // (1024 * 1024)} MB）。")
+
+    text = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     result: dict[str, Any] = {
         "final_images": [],
         "preview_images": [],
@@ -482,23 +788,40 @@ def parse_sse_stream(raw_text_or_lines: str | bytes | list[str]) -> dict[str, An
                 result["reasoning_text"] = "".join(reasoning_chunks)
                 result["done"] = True
                 return result
-        except ValueError:
+        except (ValueError, RecursionError):
             pass
 
-    # Reconstruct `data:` payloads while tolerating `: keep-alive` injected mid-JSON
+    # Reconstruct `data:` payloads in O(N) while tolerating `: keep-alive` / `: keepalive` injected mid-JSON
     current_event = ""
     pending_data: list[str] = []
+    pending_bytes = 0
+    in_unclosed_json = False
+    brace_depth = 0
+    in_str = False
+    esc = False
+
+    def _reset_pending() -> None:
+        nonlocal pending_data, pending_bytes, in_unclosed_json, brace_depth, in_str, esc
+        pending_data = []
+        pending_bytes = 0
+        in_unclosed_json = False
+        brace_depth = 0
+        in_str = False
+        esc = False
 
     def _flush_pending() -> None:
-        nonlocal pending_data, current_event
+        nonlocal current_event
         if not pending_data:
             current_event = ""
             return
-        joined = "\n".join(pending_data).strip()
+        raw_parts = pending_data
         ev_name = current_event
-        pending_data = []
+        _reset_pending()
         current_event = ""
+        joined = "\n".join(raw_parts).strip()
         if not joined:
+            return
+        if _is_sse_keepalive_payload(joined):
             return
         if joined == "[DONE]":
             result["done"] = True
@@ -506,80 +829,68 @@ def parse_sse_stream(raw_text_or_lines: str | bytes | list[str]) -> dict[str, An
         obj: Any = None
         try:
             obj = json.loads(joined)
-        except ValueError:
+        except (ValueError, RecursionError):
             repaired = _strip_embedded_sse_comments(joined)
             try:
                 obj = json.loads(repaired)
-            except ValueError:
-                compact = _strip_embedded_sse_comments("".join(pending_data)) if pending_data else repaired.replace("\n", "")
+            except (ValueError, RecursionError):
+                compact = repaired.replace("\n", "")
                 try:
                     obj = json.loads(compact)
-                except ValueError:
-                    # Fallback on joined with newlines stripped (mid-string `: keep-alive` splice repair)
-                    try:
-                        obj = json.loads(repaired.replace("\n", ""))
-                    except ValueError:
-                        if ev_name == "error":
-                            result["errors"].append(joined[:240])
-                        return
+                except (ValueError, RecursionError):
+                    if ev_name == "error" and not _is_sse_keepalive_payload(joined):
+                        result["errors"].append(joined[:240])
+                    return
         if isinstance(obj, dict):
             _ingest_sse_json(obj, ev_name, result, content_chunks, reasoning_chunks)
 
-    def _make_url_or_data_uri_item(val: Any, source: str = "") -> dict[str, Any]:
-        u = _clean_extracted_url(str(val or ""))
-        item: dict[str, Any] = {"data_uri": u} if u.lower().startswith("data:") else {"url": u}
-        if source:
-            item["source"] = source
-        return item
-
-    def _json_brace_balance(s: str) -> int:
-        depth = 0
-        in_str = False
-        esc = False
-        for ch in s:
-            if esc:
-                esc = False
-                continue
-            if in_str:
-                if ch == "\\":
-                    esc = True
-                elif ch == '"':
-                    in_str = False
-                continue
-            if ch == '"':
-                in_str = True
-            elif ch == "{":
-                depth += 1
-            elif ch == "}":
-                depth -= 1
-        return depth
+    def _append_pending(chunk: str) -> None:
+        nonlocal pending_bytes, in_unclosed_json, brace_depth, in_str, esc
+        chunk_len = len(chunk) + (1 if pending_data else 0)
+        if max_event_bytes > 0 and pending_bytes + chunk_len > max_event_bytes:
+            raise ValueError(f"单条 SSE 事件体积超过安全上限（{max_event_bytes // (1024 * 1024)} MB）。")
+        first_chunk = not pending_data
+        pending_data.append(chunk)
+        pending_bytes += chunk_len
+        if first_chunk:
+            stripped_first = chunk.lstrip()
+            if stripped_first.startswith("{"):
+                brace_depth, in_str, esc = _update_json_brace_state(stripped_first, 0, False, False)
+                in_unclosed_json = brace_depth > 0
+            else:
+                brace_depth, in_str, esc = 0, False, False
+                in_unclosed_json = False
+        elif in_unclosed_json:
+            brace_depth, in_str, esc = _update_json_brace_state(chunk, brace_depth, in_str, esc)
+            if brace_depth <= 0 and not in_str:
+                in_unclosed_json = False
 
     lines = text.split("\n")
-    in_unclosed_json = False
     for raw_line in lines:
         line = raw_line
-        # Detect inline `: keep-alive` spliced right into a `data:` Base64 line
         if line.startswith("data:"):
             val = line[5:]
             if val.startswith(" "):
                 val = val[1:]
-            # Handle inline `: keep-alive` suffix appended without newline (or mid-base64)
-            val = re.sub(r":\s*(?:keep-alive|OPENROUTER PROCESSING)\s*$", "", val, flags=re.IGNORECASE)
-            val = re.sub(r":\s*keep-alive", "", val, flags=re.IGNORECASE)
+            # Drop standalone wrapped heartbeat frames (`data: : keepalive`, `data:: keep-alive`, etc.)
+            # without corrupting literal JSON text like `"Connection: keep-alive header test"`.
+            if _is_sse_keepalive_payload(val):
+                continue
             trimmed_v = val.strip()
-            # If a brand-new complete JSON frame arrives while previous frame was broken, drop broken frame cleanly
-            if in_unclosed_json and trimmed_v.startswith("{") and _json_brace_balance(trimmed_v) == 0:
-                pending_data = []
-                in_unclosed_json = False
-            elif pending_data and not in_unclosed_json:
+            if trimmed_v == "[DONE]":
+                if in_unclosed_json:
+                    _reset_pending()
+                elif pending_data:
+                    _flush_pending()
+                result["done"] = True
+                current_event = ""
+                continue
+            if in_unclosed_json:
+                if _is_new_top_level_sse_json(trimmed_v):
+                    _reset_pending()
+            elif pending_data:
                 _flush_pending()
-            pending_data.append(val)
-            if pending_data:
-                joined_now = "\n".join(pending_data).strip()
-                if joined_now.startswith("{"):
-                    in_unclosed_json = _json_brace_balance(joined_now) > 0
-                else:
-                    in_unclosed_json = False
+            _append_pending(val)
             continue
 
         if line.startswith(":"):
@@ -587,10 +898,8 @@ def parse_sse_stream(raw_text_or_lines: str | bytes | list[str]) -> dict[str, An
             continue
 
         if in_unclosed_json and line.strip():
-            pending_data.append(line)
-            joined_now = "\n".join(pending_data).strip()
-            if _json_brace_balance(joined_now) <= 0:
-                in_unclosed_json = False
+            _append_pending(line)
+            if not in_unclosed_json:
                 _flush_pending()
             continue
 
@@ -602,20 +911,21 @@ def parse_sse_stream(raw_text_or_lines: str | bytes | list[str]) -> dict[str, An
 
         if not line.strip():
             if pending_data:
-                # Reset broken/unclosed frame on blank SSE event delimiter so next event isn't poisoned
-                in_unclosed_json = False
                 _flush_pending()
+            else:
+                current_event = ""
             continue
 
         # NDJSON fallback line (raw JSON object without `data:` prefix)
-        if line.lstrip().startswith("{") and line.rstrip().endswith("}"):
+        stripped_line = line.strip()
+        if stripped_line.startswith("{") and stripped_line.endswith("}"):
             if pending_data:
                 _flush_pending()
             try:
-                obj = json.loads(line)
+                obj = json.loads(stripped_line)
                 if isinstance(obj, dict):
                     _ingest_sse_json(obj, "", result, content_chunks, reasoning_chunks)
-            except ValueError:
+            except (ValueError, RecursionError):
                 pass
 
     _flush_pending()
@@ -632,6 +942,43 @@ def _make_url_or_data_uri(val: Any, source: str = "") -> dict[str, Any]:
     return item
 
 
+def _extract_responses_output_items(
+    out_list: list[Any],
+    media_kind: str,
+) -> list[dict[str, Any]]:
+    extracted: list[dict[str, Any]] = []
+    for out_node in out_list:
+        if isinstance(out_node, dict):
+            if out_node.get("type") == "image_generation_call":
+                if out_node.get("result"):
+                    extracted.append({"b64": str(out_node["result"]), "source": "output.image_generation_call"})
+                elif out_node.get("b64_json"):
+                    extracted.append({"b64": str(out_node["b64_json"]), "source": "output.image_generation_call"})
+                elif out_node.get("url"):
+                    extracted.append(_make_url_or_data_uri(out_node["url"], "output.image_generation_call.url"))
+                continue
+            content_nodes = out_node.get("content")
+            if not isinstance(content_nodes, list) and isinstance(out_node.get("message"), dict):
+                content_nodes = out_node["message"].get("content")
+            if isinstance(content_nodes, list):
+                text_parts: list[str] = []
+                for cn in content_nodes:
+                    if isinstance(cn, dict):
+                        if isinstance(cn.get("text"), str) and cn["text"]:
+                            text_parts.append(cn["text"])
+                        elif isinstance(cn.get("image_url"), dict) and cn["image_url"].get("url"):
+                            extracted.append(_make_url_or_data_uri(cn["image_url"]["url"], "output.content.image_url"))
+                        elif isinstance(cn.get("image_url"), str) and cn["image_url"].strip():
+                            extracted.append(_make_url_or_data_uri(cn["image_url"], "output.content.image_url"))
+                if text_parts:
+                    extracted.extend(_extract_from_text("\n".join(text_parts), media_kind=media_kind))
+            elif isinstance(content_nodes, str) and content_nodes:
+                extracted.extend(_extract_from_text(content_nodes, media_kind=media_kind))
+        elif isinstance(out_node, str) and out_node.startswith(("http://", "https://")):
+            extracted.append({"url": _clean_extracted_url(out_node), "source": "output[]"})
+    return extracted
+
+
 def _ingest_sse_json(
     obj: dict[str, Any],
     ev_name: str,
@@ -642,9 +989,11 @@ def _ingest_sse_json(
     if ev_name == "error" or obj.get("error"):
         err = obj.get("error")
         if isinstance(err, dict):
-            result["errors"].append(str(err.get("message") or err))
+            msg = err.get("message") or err.get("msg") or err.get("detail") or err.get("error") or str(err)
+            result["errors"].append(str(msg))
         else:
-            result["errors"].append(str(err or obj.get("message") or "SSE 错误"))
+            msg = err or obj.get("message") or obj.get("msg") or obj.get("detail") or "SSE 错误"
+            result["errors"].append(str(msg))
         return
 
     obj_type = str(obj.get("type") or ev_name or "").lower()
@@ -656,14 +1005,35 @@ def _ingest_sse_json(
     if ("image_generation" in obj_type or "image_edit" in obj_type) and obj_type.endswith(".completed"):
         if obj.get("b64_json"):
             result["final_images"].append({"b64": str(obj["b64_json"]), "mime": "image/png"})
+        elif obj.get("base64_json"):
+            result["final_images"].append({"b64": str(obj["base64_json"]), "mime": "image/png"})
         elif obj.get("result"):
             result["final_images"].append({"b64": str(obj["result"]), "mime": "image/png"})
+        elif obj.get("url"):
+            result["final_images"].append(_make_url_or_data_uri(obj["url"], obj_type))
         return
     # OpenAI Responses `response.output_item.done` carrying an `image_generation_call`
     if obj_type == "response.output_item.done" and isinstance(obj.get("item"), dict):
         it = obj["item"]
-        if it.get("type") == "image_generation_call" and it.get("result"):
-            result["final_images"].append({"b64": str(it["result"]), "mime": "image/png"})
+        if it.get("type") == "image_generation_call":
+            if it.get("result"):
+                result["final_images"].append({"b64": str(it["result"]), "mime": "image/png"})
+                return
+            if it.get("b64_json"):
+                result["final_images"].append({"b64": str(it["b64_json"]), "mime": "image/png"})
+                return
+            if it.get("url"):
+                result["final_images"].append(_make_url_or_data_uri(it["url"], obj_type))
+                return
+    # OpenAI Responses `response.completed` carrying `response.output[]`
+    if obj_type == "response.completed" and isinstance(obj.get("response"), dict):
+        out_list = obj["response"].get("output")
+        if isinstance(out_list, list):
+            for it in _extract_responses_output_items(out_list, media_kind="image"):
+                if it.get("b64") and "mime" not in it:
+                    it["mime"] = "image/png"
+                result["final_images"].append(it)
+            result["done"] = True
             return
     # Anthropic `content_block_start` / `content_block_delta` image block
     if obj_type in ("content_block_start", "content_block_delta"):
@@ -734,12 +1104,19 @@ def _ingest_sse_json(
 
 
 def _clean_extracted_url(raw_url: str) -> str:
-    u = html.unescape((raw_url or "").strip()).replace("\\/", "/")
-    # Strip trailing unmatched closing parens/punctuation from Markdown/prose
-    while u and u[-1] in ".,;:!?'\"":
+    u = _unescape_url_entities((raw_url or "").strip()).replace("\\/", "/")
+    # Strip trailing punctuation (ASCII + Chinese prose) and unmatched closing brackets/parens
+    while u and (u[-1] in ".,;:!?'\"`" or u[-1] in _CN_TRAILING_PUNCT):
         u = u[:-1]
-    while u.endswith(")") and u.count(")") > u.count("("):
-        u = u[:-1]
+    while u:
+        if u.endswith(")") and u.count(")") > u.count("("):
+            u = u[:-1]
+        elif u.endswith("]") and u.count("]") > u.count("["):
+            u = u[:-1]
+        elif u and (u[-1] in ".,;:!?'\"`" or u[-1] in _CN_TRAILING_PUNCT):
+            u = u[:-1]
+        else:
+            break
     return u.strip()
 
 
@@ -799,7 +1176,7 @@ def _extract_from_text(text: str, media_kind: str = "image") -> list[dict[str, s
         if media_kind == "video" and any(ext in low for ext in (".mp4", ".webm", ".mov", ".m3u8")):
             seen.add(u)
             out.append({"url": u})
-        elif media_kind == "image" and any(ext in low for ext in (".png", ".jpg", ".jpeg", ".webp", ".avif")):
+        elif media_kind == "image" and any(ext in low for ext in (".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif")):
             seen.add(u)
             out.append({"url": u})
     return out
@@ -833,19 +1210,39 @@ def _read_zip_entry_capped(zf: zipfile.ZipFile, info: zipfile.ZipInfo, entry_lim
     return b"".join(chunks)
 
 
-def _extract_zip_media(zip_bytes: bytes, *, media_kind: str = "image") -> list[dict[str, Any]]:
+def _extract_zip_media(
+    zip_bytes: bytes,
+    *,
+    media_kind: str = "image",
+    warnings_out: list[str] | None = None,
+) -> list[dict[str, Any]]:
     """Safely extract images/video from NovelAI `201+ZIP` or composite Remove.bg `color.jpg + alpha.png`."""
     out: list[dict[str, Any]] = []
     with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
         entries: dict[str, bytes] = {}
+        seen_norm_paths: set[str] = set()
         total_read = 0
         seen_entries = 0
+        skipped_traversal = 0
         for info in zf.infolist():
-            name = info.filename.replace("\\", "/")
-            if info.is_dir() or name.startswith("/") or ".." in name.split("/"):
+            raw_name = info.filename
+            if "\x00" in raw_name:
+                raise ValueError("压缩包内包含非法文件名（空字符），已拦截。")
+            if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                raise ValueError("压缩包内包含符号链接，已拦截疑似越界读取攻击。")
+            name = raw_name.replace("\\", "/")
+            parts = name.split("/")
+            if info.is_dir():
                 continue
-            if len(name) >= 2 and name[1] == ":":
+            if name.startswith("/") or ".." in parts or (len(name) >= 2 and name[1] == ":"):
+                skipped_traversal += 1
                 continue
+            if "__proto__" in parts:
+                raise ValueError("压缩包内包含非法路径片段（__proto__），已拦截。")
+            norm_path = unicodedata.normalize("NFC", name).casefold()
+            if norm_path in seen_norm_paths:
+                raise ValueError("压缩包内存在重名或 Unicode 规范化冲突文件，已拦截。")
+            seen_norm_paths.add(norm_path)
             seen_entries += 1
             if seen_entries > _MAX_ZIP_ENTRIES:
                 raise ValueError(f"压缩包内文件数量超过安全上限（{_MAX_ZIP_ENTRIES} 个），已拦截。")
@@ -853,7 +1250,10 @@ def _extract_zip_media(zip_bytes: bytes, *, media_kind: str = "image") -> list[d
             total_read += len(data)
             entries[name] = data
 
-        lower_map = {k.lower().rsplit("/", 1)[-1]: k for k in entries}
+        if skipped_traversal and warnings_out is not None:
+            warnings_out.append(f"已跳过压缩包中 {skipped_traversal} 个越界/绝对路径条目。")
+
+        lower_map = {unicodedata.normalize("NFC", k.rsplit("/", 1)[-1]).casefold(): k for k in entries}
         # Remove.bg / ZeroBG / Cutout Labs split color + alpha composite
         if media_kind == "image" and "color.jpg" in lower_map and "alpha.png" in lower_map:
             color_bytes = entries[lower_map["color.jpg"]]
@@ -879,7 +1279,7 @@ def _extract_zip_media(zip_bytes: bytes, *, media_kind: str = "image") -> list[d
                 out.append({"bytes": buf.getvalue(), "mime": "image/png", "source": "zip_alpha_composite"})
                 return out
 
-        allowed_kinds = ("mp4", "webm") if media_kind == "video" else ("png", "jpeg", "webp", "gif", "avif")
+        allowed_kinds = ("mp4", "webm") if media_kind == "video" else ("png", "jpeg", "webp", "gif", "avif", "bmp", "heic")
         for name, data in entries.items():
             kind = sniff_magic_bytes(data)
             if kind in allowed_kinds:
@@ -890,16 +1290,18 @@ def _extract_zip_media(zip_bytes: bytes, *, media_kind: str = "image") -> list[d
 def _filter_and_classify_item(
     item: dict[str, Any],
     blacklist: InputFingerprintBlacklist | None,
+    *,
+    api_base: str = "",
 ) -> bool:
     if blacklist is None:
         return True
     if item.get("url"):
-        if blacklist.is_blocked_url(str(item["url"])):
+        if blacklist.is_blocked_url(str(item["url"]), api_base=api_base):
             return False
     if item.get("bytes"):
         if blacklist.is_blocked_bytes(item["bytes"]):
             return False
-    if item.get("b64") or item.get("data_uri"):
+    if blacklist.sha256s and (item.get("b64") or item.get("data_uri")):
         try:
             raw_dec = decode_wild_base64(str(item.get("b64") or item.get("data_uri") or ""))
             if raw_dec and blacklist.is_blocked_bytes(raw_dec):
@@ -907,6 +1309,48 @@ def _filter_and_classify_item(
         except Exception:
             pass
     return True
+
+
+_VIDEO_ONLY_KEYS: frozenset[str] = frozenset({"video_url", "video_urls", "motionmp4url", "video", "videos"})
+_IMAGE_ONLY_KEYS: frozenset[str] = frozenset(
+    {"image_url", "image_urls", "img_url", "image", "images", "image_base64", "base64_json", "resultimage", "output_images"}
+)
+_B64_FIELD_KEYS: frozenset[str] = frozenset(
+    {"b64_json", "base64_json", "bytesbase64encoded", "binary_data_base64", "image_base64"}
+)
+_SINGLE_URL_KEYS: frozenset[str] = frozenset(
+    {
+        "url",
+        "video_url",
+        "image_url",
+        "download_url",
+        "resulturl",
+        "result_url",
+        "imageurl",
+        "motionmp4url",
+        "remote_url",
+        "img_url",
+        "uri",
+        "gcsuri",
+        "sample",
+        "video",
+        "resultimage",
+        "file_url",
+    }
+)
+_ARRAY_MEDIA_KEYS: frozenset[str] = frozenset(
+    {"image_urls", "video_urls", "resulturls", "outputs", "output_images", "resultimage", "images", "videos"}
+)
+
+
+def _url_looks_video(u: str) -> bool:
+    path_low = urllib.parse.urlsplit(u).path.lower()
+    return path_low.endswith((".mp4", ".webm", ".mov", ".m3u8"))
+
+
+def _url_looks_image(u: str) -> bool:
+    path_low = urllib.parse.urlsplit(u).path.lower()
+    return path_low.endswith((".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".bmp", ".heic"))
 
 
 def _walk_json_media(
@@ -927,15 +1371,36 @@ def _walk_json_media(
     if not isinstance(obj, dict):
         return
 
-    target = auxiliary if is_aux else primary
     for k, v in obj.items():
         k_low = str(k).lower()
         if k_low in _BLACKLIST_SUBTREES:
             continue
-        child_aux = is_aux or (k_low in _AUX_MEDIA_KEYS)
+        is_key_aux = is_aux or (k_low in _AUX_MEDIA_KEYS)
+        cross_kind_aux = (
+            (media_kind == "video" and k_low in _IMAGE_ONLY_KEYS)
+            or (media_kind == "image" and k_low in _VIDEO_ONLY_KEYS)
+        )
+        child_aux = is_key_aux or cross_kind_aux
         child_target = auxiliary if child_aux else primary
 
-        if k_low in ("b64_json", "bytesbase64encoded", "binary_data_base64"):
+        def _pick_target_for_url(u: str) -> list[dict[str, Any]]:
+            if child_aux:
+                return auxiliary
+            if media_kind == "video" and _url_looks_image(u) and not _url_looks_video(u):
+                return auxiliary
+            if media_kind == "image" and _url_looks_video(u) and not _url_looks_image(u):
+                return auxiliary
+            return primary
+
+        if k_low in _AUX_MEDIA_KEYS and isinstance(v, str) and v.strip():
+            u = _clean_extracted_url(v)
+            if u.startswith("data:"):
+                auxiliary.append({"data_uri": u, "source": k})
+            elif u.startswith(("http://", "https://", "/")):
+                auxiliary.append({"url": u, "source": k})
+            continue
+
+        if k_low in _B64_FIELD_KEYS:
             vals = v if isinstance(v, list) else [v]
             for s in vals:
                 if isinstance(s, str) and len(s) > 32:
@@ -944,35 +1409,33 @@ def _walk_json_media(
         if k_low == "image" and isinstance(v, str) and v.strip():
             s_val = _clean_extracted_url(v)
             if s_val.startswith("data:"):
-                child_target.append({"data_uri": s_val, "source": "image_data_uri"})
+                _pick_target_for_url(s_val).append({"data_uri": s_val, "source": "image_data_uri"})
             elif s_val.startswith(("http://", "https://", "/")):
-                child_target.append({"url": s_val, "source": "image_url"})
+                _pick_target_for_url(s_val).append({"url": s_val, "source": "image_url"})
             elif len(s_val) > 100:
                 child_target.append({"b64": s_val, "source": "image_b64"})
             continue
-        if k_low in (
-            "url", "video_url", "image_url", "download_url", "resulturl", "imageurl",
-            "motionmp4url", "remote_url", "img_url", "uri", "gcsuri", "sample",
-            "video", "resultimage", "file_url",
-        ):
+        if k_low in _SINGLE_URL_KEYS:
             if isinstance(v, str) and v.strip():
                 u = _clean_extracted_url(v)
+                tgt = _pick_target_for_url(u)
                 if u.startswith("data:"):
-                    child_target.append({"data_uri": u, "source": k})
+                    tgt.append({"data_uri": u, "source": k})
                 elif u.startswith(("http://", "https://", "/")):
-                    child_target.append({"url": u, "source": k})
+                    tgt.append({"url": u, "source": k})
             elif isinstance(v, dict) and isinstance(v.get("url"), str):
-                child_target.append(_make_url_or_data_uri(v["url"], f"{k}.url"))
+                u_item = _make_url_or_data_uri(v["url"], f"{k}.url")
+                _pick_target_for_url(u_item.get("url") or u_item.get("data_uri") or "").append(u_item)
             continue
-        if k_low in ("image_urls", "resulturls", "outputs", "output_images", "resultimage"):
+        if k_low in _ARRAY_MEDIA_KEYS:
             if isinstance(v, list):
                 for item in v:
                     if isinstance(item, str) and item.strip():
                         u = _clean_extracted_url(item)
                         if u.startswith("data:"):
-                            child_target.append({"data_uri": u, "source": k})
+                            _pick_target_for_url(u).append({"data_uri": u, "source": k})
                         elif u.startswith(("http://", "https://", "/")):
-                            child_target.append({"url": u, "source": k})
+                            _pick_target_for_url(u).append({"url": u, "source": k})
                         elif len(u) > 64:
                             child_target.append({"b64": u, "source": k})
                     elif isinstance(item, dict):
@@ -1006,14 +1469,22 @@ def extract_media_candidates(
     # P0: Direct binary image / video / HLS / ZIP archive (trust magic bytes, never blindly trust Content-Type)
     if magic == "zip":
         try:
-            for z_item in _extract_zip_media(response_bytes, media_kind=media_kind):
-                if _filter_and_classify_item(z_item, blacklist):
+            for z_item in _extract_zip_media(response_bytes, media_kind=media_kind, warnings_out=warnings):
+                if _filter_and_classify_item(z_item, blacklist, api_base=api_base):
                     primary.append(z_item)
-        except (zipfile.BadZipFile, OSError, Image.UnidentifiedImageError, ValueError) as exc:
-            warnings.append(f"压缩包解压失败：{exc}")
-            # If it's a bomb/size limit error, propagate clearly instead of silently swallowing
-            if "上限" in str(exc) or "炸弹" in str(exc):
-                raise RuntimeError(str(exc)) from exc
+        except RuntimeError as exc:
+            err_l = str(exc).lower()
+            if "encrypted" in err_l or "password" in err_l:
+                raise RuntimeError("压缩包已加密，需要密码无法解压。") from exc
+            raise
+        except (zipfile.BadZipFile, OSError, Image.UnidentifiedImageError, Image.DecompressionBombError, ValueError) as exc:
+            msg = str(exc)
+            warnings.append(f"压缩包解压失败：{msg}")
+            if any(
+                kw in msg
+                for kw in ("上限", "炸弹", "符号链接", "重名", "冲突", "规范化", "非法文件名", "非法路径", "加密", "密码")
+            ):
+                raise RuntimeError(msg) from exc
         else:
             return {
                 "carrier": "zip",
@@ -1032,7 +1503,7 @@ def extract_media_candidates(
 
     if magic in ("png", "jpeg", "webp", "gif", "avif", "heic", "bmp") and media_kind == "image":
         cand = {"bytes": response_bytes, "mime": f"image/{magic}", "source": "direct_binary"}
-        if _filter_and_classify_item(cand, blacklist):
+        if _filter_and_classify_item(cand, blacklist, api_base=api_base):
             primary.append(cand)
         return {
             "carrier": "direct_binary_image",
@@ -1061,7 +1532,7 @@ def extract_media_candidates(
             "warnings": warnings,
         }
 
-    text = response_bytes.decode("utf-8", errors="replace")
+    text = _decode_bytes(response_bytes, content_type=content_type)
 
     # SSE / NDJSON / Gemini chunked JSON array
     if "event-stream" in ctype or "ndjson" in ctype or magic == "sse":
@@ -1069,15 +1540,15 @@ def extract_media_candidates(
         preview_items.extend(parsed_sse["preview_images"])
         thought_items.extend(parsed_sse["thought_images"])
         for it in parsed_sse["final_images"]:
-            if _filter_and_classify_item(it, blacklist):
+            if _filter_and_classify_item(it, blacklist, api_base=api_base):
                 primary.append(it)
         for it in _extract_from_text(parsed_sse["content_text"], media_kind=media_kind):
-            if _filter_and_classify_item(it, blacklist):
+            if _filter_and_classify_item(it, blacklist, api_base=api_base):
                 primary.append(it)
         # P7: reasoning_content fallback ONLY if no primary item was found
         if not primary and parsed_sse["reasoning_text"]:
             for it in _extract_from_text(parsed_sse["reasoning_text"], media_kind=media_kind):
-                if _filter_and_classify_item(it, blacklist):
+                if _filter_and_classify_item(it, blacklist, api_base=api_base):
                     primary.append(it)
         return {
             "carrier": "sse",
@@ -1096,15 +1567,19 @@ def extract_media_candidates(
     if magic == "json" or "json" in ctype or text.lstrip().startswith(("{", "[")):
         try:
             raw_payload = unwrap_nested_json(json.loads(text), max_depth=3)
-        except ValueError:
+        except (ValueError, RecursionError):
             raw_payload = None
 
     if isinstance(raw_payload, list) and raw_payload and all(isinstance(x, dict) and "candidates" in x for x in raw_payload):
         parsed_arr = parse_sse_stream(text)
         thought_items.extend(parsed_arr["thought_images"])
         for it in parsed_arr["final_images"]:
-            if _filter_and_classify_item(it, blacklist):
+            if _filter_and_classify_item(it, blacklist, api_base=api_base):
                 primary.append(it)
+        if not primary and parsed_arr["content_text"]:
+            for it in _extract_from_text(parsed_arr["content_text"], media_kind=media_kind):
+                if _filter_and_classify_item(it, blacklist, api_base=api_base):
+                    primary.append(it)
         return {
             "carrier": "gemini_json_array_stream",
             "status_code": status_code,
@@ -1116,6 +1591,10 @@ def extract_media_candidates(
             "payload": raw_payload,
             "warnings": warnings,
         }
+
+    def _add_primary(item: dict[str, Any]) -> None:
+        if _filter_and_classify_item(item, blacklist, api_base=api_base):
+            primary.append(item)
 
     if isinstance(raw_payload, dict):
         # Task ID hints
@@ -1131,25 +1610,32 @@ def extract_media_candidates(
         if not task_id and isinstance(raw_payload.get("output"), dict) and raw_payload["output"].get("task_id"):
             task_id = str(raw_payload["output"]["task_id"]).strip()
 
-        # P1: Strong-typed OpenAI / Responses / Gemini / OpenRouter fields
+        # P1: Strong-typed OpenAI / Responses / Gemini / OpenRouter / MiniMax / AiHubMix fields
         if isinstance(raw_payload.get("data"), list):
             for entry in raw_payload["data"]:
                 if isinstance(entry, dict):
-                    if entry.get("b64_json"):
-                        primary.append({"b64": str(entry["b64_json"]), "source": "data.b64_json"})
+                    b64_val = entry.get("b64_json") or entry.get("base64_json")
+                    if b64_val:
+                        _add_primary({"b64": str(b64_val), "source": "data.b64_json" if entry.get("b64_json") else "data.base64_json"})
                     elif entry.get("url"):
                         u = _clean_extracted_url(str(entry["url"]))
                         item = {"data_uri": u} if u.startswith("data:") else {"url": u}
                         item["source"] = "data.url"
-                        if _filter_and_classify_item(item, blacklist):
-                            primary.append(item)
+                        _add_primary(item)
+        elif isinstance(raw_payload.get("data"), dict) and media_kind != "video":
+            img_b64_node = raw_payload["data"].get("image_base64")
+            b64_vals = img_b64_node if isinstance(img_b64_node, list) else ([img_b64_node] if isinstance(img_b64_node, str) else [])
+            for s in b64_vals:
+                if isinstance(s, str) and len(s.strip()) > 32:
+                    s_clean = s.strip()
+                    if s_clean.startswith("data:"):
+                        _add_primary({"data_uri": _clean_extracted_url(s_clean), "source": "data.image_base64"})
+                    else:
+                        _add_primary({"b64": s_clean, "source": "data.image_base64"})
 
         if isinstance(raw_payload.get("output"), list):
-            for out_node in raw_payload["output"]:
-                if isinstance(out_node, dict) and out_node.get("type") == "image_generation_call" and out_node.get("result"):
-                    primary.append({"b64": str(out_node["result"]), "source": "output.image_generation_call"})
-                elif isinstance(out_node, str) and out_node.startswith(("http://", "https://")):
-                    primary.append({"url": _clean_extracted_url(out_node), "source": "output[]"})
+            for it in _extract_responses_output_items(raw_payload["output"], media_kind=media_kind):
+                _add_primary(it)
 
         if isinstance(raw_payload.get("candidates"), list):
             text_buf: list[str] = []
@@ -1159,7 +1645,11 @@ def extract_media_candidates(
                     if isinstance(parts, list):
                         img_tmp: list[dict[str, str]] = []
                         _extract_gemini_parts(parts, img_tmp, thought_items, text_buf)
-                        primary.extend(img_tmp)
+                        for it in img_tmp:
+                            _add_primary(it)
+            if not primary and text_buf:
+                for it in _extract_from_text("".join(text_buf), media_kind=media_kind):
+                    _add_primary(it)
 
         if isinstance(raw_payload.get("choices"), list):
             reasoning_buf: list[str] = []
@@ -1175,9 +1665,29 @@ def extract_media_candidates(
                         if isinstance(im, dict):
                             iu = im.get("image_url")
                             if isinstance(iu, dict) and iu.get("url"):
-                                primary.append(_make_url_or_data_uri(iu["url"]))
+                                _add_primary(_make_url_or_data_uri(iu["url"]))
+                            elif isinstance(iu, str) and iu.strip():
+                                _add_primary(_make_url_or_data_uri(iu))
                             elif im.get("url"):
-                                primary.append(_make_url_or_data_uri(im["url"]))
+                                _add_primary(_make_url_or_data_uri(im["url"]))
+                            elif im.get("b64_json"):
+                                _add_primary({"b64": str(im["b64_json"]), "mime": "image/png", "source": "choices.images.b64_json"})
+                            elif im.get("base64_json"):
+                                _add_primary({"b64": str(im["base64_json"]), "mime": "image/png", "source": "choices.images.base64_json"})
+                        elif isinstance(im, str) and im.strip():
+                            _add_primary(_make_url_or_data_uri(im, "choices.images"))
+                if isinstance(msg.get("multi_mod_content"), list):
+                    for mm in msg["multi_mod_content"]:
+                        if isinstance(mm, dict):
+                            ind = mm.get("inline_data") or mm.get("inlineData")
+                            if isinstance(ind, dict) and ind.get("data"):
+                                _add_primary(
+                                    {
+                                        "b64": str(ind["data"]),
+                                        "mime": str(ind.get("mime_type") or ind.get("mimeType") or "image/png"),
+                                        "source": "choices.multi_mod_content",
+                                    }
+                                )
                 if isinstance(msg.get("content"), str):
                     content_buf.append(msg["content"])
                 elif isinstance(msg.get("content"), list):
@@ -1186,18 +1696,16 @@ def extract_media_candidates(
                             if p.get("type") == "text" and p.get("text"):
                                 content_buf.append(str(p["text"]))
                             elif p.get("type") == "image_url" and isinstance(p.get("image_url"), dict) and p["image_url"].get("url"):
-                                primary.append(_make_url_or_data_uri(p["image_url"]["url"], "choices.content.image_url"))
+                                _add_primary(_make_url_or_data_uri(p["image_url"]["url"], "choices.content.image_url"))
                 if isinstance(msg.get("reasoning_content"), str):
                     reasoning_buf.append(msg["reasoning_content"])
 
             if not primary and content_buf:
                 for it in _extract_from_text("".join(content_buf), media_kind=media_kind):
-                    if _filter_and_classify_item(it, blacklist):
-                        primary.append(it)
+                    _add_primary(it)
             if not primary and reasoning_buf:
                 for it in _extract_from_text("".join(reasoning_buf), media_kind=media_kind):
-                    if _filter_and_classify_item(it, blacklist):
-                        primary.append(it)
+                    _add_primary(it)
 
         # P2–P3 & P6: Vendor whitelist + pruned recursive DFS (Kie resultJson already unwrapped!)
         if not primary:
@@ -1205,14 +1713,11 @@ def extract_media_candidates(
             walk_aux: list[dict[str, Any]] = []
             _walk_json_media(raw_payload, walk_p, walk_aux, media_kind=media_kind)
             for it in walk_p:
-                if _filter_and_classify_item(it, blacklist):
-                    primary.append(it)
+                _add_primary(it)
             for it in walk_aux:
-                if _filter_and_classify_item(it, blacklist):
+                if _filter_and_classify_item(it, blacklist, api_base=api_base):
                     auxiliary.append(it)
 
-        # Enforce input fingerprint blacklist uniformly across ALL primary JSON branches (incl. b64/inlineData)
-        primary = [it for it in primary if _filter_and_classify_item(it, blacklist)]
         return {
             "carrier": "json",
             "status_code": status_code,
@@ -1227,7 +1732,7 @@ def extract_media_candidates(
 
     # Fallback text / Markdown response
     for it in _extract_from_text(text, media_kind=media_kind):
-        if _filter_and_classify_item(it, blacklist):
+        if _filter_and_classify_item(it, blacklist, api_base=api_base):
             primary.append(it)
     return {
         "carrier": "text",
@@ -1304,12 +1809,29 @@ def inspect_image_quality(
                 "code": "rai_filtered",
                 "warnings": warnings,
             }
-        # Jimeng / free-api 1006 / 5000 silent 2K->1K hint
-        err_code = str(payload.get("code") or payload.get("ret") or "")
+        # Jimeng / free-api 1006 / 5000 silent 2K->1K hint (top-level or nested data.code)
+        nested_data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+        err_code = str(payload.get("code") or payload.get("ret") or nested_data.get("code") or nested_data.get("ret") or "")
         if err_code in ("1006", "5000"):
             warnings.append("检测到上游积分不足提示码（1006/5000），平台可能已静默降低成图分辨率。")
 
-    # 3. Inspect actual pixel variance (composite Alpha onto WHITE so black-line stickers never false-trigger!)
+    # 3. Inspect actual pixel variance (composite Alpha/transparency onto WHITE so black-line stickers never false-trigger!)
+    def _frame_lum_stats(frame: Image.Image) -> tuple[float, float]:
+        if frame.mode in ("RGBA", "LA") or "transparency" in frame.info:
+            rgba = frame.convert("RGBA")
+            bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            rgb = Image.alpha_composite(bg, rgba).convert("RGB")
+        elif frame.mode in ("I;16", "I;16L", "I;16B", "I;16N"):
+            rgb = frame.point(lambda v: v * (1.0 / 256.0)).convert("L").convert("RGB")
+        elif frame.mode == "I":
+            _lo, hi = frame.getextrema()
+            scale = (1.0 / 256.0) if hi > 255 else 1.0
+            rgb = frame.point(lambda v: v * scale).convert("L").convert("RGB")
+        else:
+            rgb = frame.convert("RGB")
+        stat = ImageStat.Stat(rgb)
+        return (sum(stat.mean) / 3.0, sum(stat.stddev) / 3.0)
+
     try:
         with Image.open(io.BytesIO(raw_bytes)) as im:
             w, h = im.size
@@ -1320,27 +1842,42 @@ def inspect_image_quality(
                     "code": "pixel_limit",
                     "warnings": warnings,
                 }
-            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
-                rgba = im.convert("RGBA")
-                bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-                rgb = Image.alpha_composite(bg, rgba).convert("RGB")
-            else:
-                rgb = im.convert("RGB")
-            stat = ImageStat.Stat(rgb)
-            mean_lum = sum(stat.mean) / 3.0
-            std_lum = sum(stat.stddev) / 3.0
+            mean_lum, std_lum = _frame_lum_stats(im)
             if mean_lum < 2.0 and std_lum < 1.0:
-                return {
-                    "ok": False,
-                    "reason": "检测到纯黑占位图（可能是内容审核拦截后的黑图废片），已拦截。",
-                    "code": "black_frame",
-                    "warnings": warnings,
-                }
+                is_non_black = False
+                n_frames = int(getattr(im, "n_frames", 1) or 1)
+                if bool(getattr(im, "is_animated", False)) and n_frames > 1:
+                    for frame_idx in dict.fromkeys((n_frames // 2, n_frames - 1)):
+                        if frame_idx > 0:
+                            im.seek(frame_idx)
+                            fm, fs = _frame_lum_stats(im)
+                            if not (fm < 2.0 and fs < 1.0):
+                                is_non_black = True
+                                break
+                if not is_non_black:
+                    return {
+                        "ok": False,
+                        "reason": "检测到纯黑占位图（可能是内容审核拦截后的黑图废片），已拦截。",
+                        "code": "black_frame",
+                        "warnings": warnings,
+                    }
             if requested_min_side > 0 and max(w, h) < int(requested_min_side * 0.8):
                 warnings.append(
                     f"实际成图分辨率（{w}x{h}）低于请求规格（长边预期≥{requested_min_side}），平台可能已静默降低画质。"
                 )
-    except Exception:
-        pass
+    except Image.DecompressionBombError:
+        return {
+            "ok": False,
+            "reason": "云端返回的图片分辨率或解压像素超过安全上限。",
+            "code": "pixel_limit",
+            "warnings": warnings,
+        }
+    except (Image.UnidentifiedImageError, OSError, SyntaxError, ValueError):
+        return {
+            "ok": False,
+            "reason": "云端返回的图片数据损坏或无法识别。",
+            "code": "corrupt_image",
+            "warnings": warnings,
+        }
 
     return {"ok": True, "reason": "", "code": "ok", "warnings": warnings}

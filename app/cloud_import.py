@@ -1,7 +1,7 @@
 """Five-in-one cloud config importer & live input sanitizers (zero external/WASM deps).
 
 Supports pasting:
-1. `cURL` commands
+1. `cURL` commands (Bash, Windows CMD, PowerShell)
 2. `cherrystudio://providers/api-keys?v=1&data=...` deep links
 3. `chatbox://` deep links or raw JSON settings objects
 4. NextChat `#/?settings=...` deep links
@@ -17,35 +17,165 @@ import shlex
 import urllib.parse
 from typing import Any
 
-from app.cloud_http import normalize_cloud_url
+from app.cloud_http import (
+    normalize_cloud_url,
+    resolve_cloud_image_protocol,
+    validate_target_url,
+)
 
 _ZERO_WIDTH_RE = re.compile(r"[\u200b-\u200f\u202a-\u202e\ufeff\u00a0]")
 _FULLWIDTH_SPACE_RE = re.compile(r"[\u3000]+")
 _NON_ASCII_RE = re.compile(r"[^\x21-\x7e]")
+_CTRL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
 _ENV_LINE_RE = re.compile(r"^\s*(?:export\s+|set\s+|\$env:)?([A-Z0-9_]+)\s*=\s*(.+?)\s*$", re.IGNORECASE)
-_URL_IN_TEXT_RE = re.compile(r"https?://[^\s'\"<>`]+", re.IGNORECASE)
+_URL_IN_TEXT_RE = re.compile(
+    r"https?://[^\s'\"<>`\u3000-\u303f\uff00-\uffef\u4e00-\u9fff]+",
+    re.IGNORECASE,
+)
+_SENSITIVE_QUERY_KEYS = frozenset({"key", "api_key", "apikey", "access_token", "token"})
+_ASCII_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-|:,./+]{6,}$")
+_GEMINI_MODEL_PATH_RE = re.compile(
+    r"/models/([A-Za-z0-9._-]+):(?:stream)?(?:generatecontent|predict|embedcontent)",
+    re.IGNORECASE,
+)
+_CURL_LEAF_PATTERNS: tuple[str, ...] = (
+    r"/services/aigc/video-generation/video-synthesis",
+    r"/services/aigc/multimodal-generation/generation",
+    r"/services/aigc/text2image/image-synthesis",
+    r"/images/edits",
+    r"/images/generations",
+    r"/chat/completions",
+    r"/video/generations",
+    r"/video_generation",
+    r"/videos/generations",
+    r"/videos",
+    r"/models/[A-Za-z0-9._-]+:(?:stream)?(?:generatecontent|predict|embedcontent)",
+    r"/models",
+)
+_CURL_SKIP_VALUE_FLAGS = frozenset(
+    {
+        "-x",
+        "--proxy",
+        "--socks5",
+        "--socks5-hostname",
+        "--socks4",
+        "--socks4a",
+        "--proxy-user",
+        "-u",
+        "--user",
+        "-U",
+        "-e",
+        "--referer",
+        "-A",
+        "--user-agent",
+        "-b",
+        "--cookie",
+        "-c",
+        "--cookie-jar",
+        "--resolve",
+        "--connect-to",
+        "-o",
+        "--output",
+        "--cacert",
+        "--cert",
+        "--key",
+        "--capath",
+        "-X",
+        "--request",
+        "-m",
+        "--max-time",
+        "--connect-timeout",
+        "-w",
+        "--write-out",
+        "-D",
+        "--dump-header",
+        "--interface",
+        "--noproxy",
+        "--retry",
+    }
+)
+_MAX_IMPORT_JSON_BYTES = 256 * 1024
+_MAX_IMPORT_JSON_DEPTH = 64
+
+
+def _exceeds_json_depth(text: str, max_depth: int = _MAX_IMPORT_JSON_DEPTH) -> bool:
+    depth = 0
+    in_str = False
+    esc = False
+    for ch in text:
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in ("{", "["):
+            depth += 1
+            if depth > max_depth:
+                return True
+        elif ch in ("}", "]"):
+            depth = max(0, depth - 1)
+    return False
 
 
 def _validate_imported_url(url: str) -> tuple[str, str | None]:
-    """Reject non-http(s), embedded userinfo, and metadata IPs from pasted import configs."""
-    clean = (url or "").strip()
-    if not clean:
+    """Reuse `cloud_http.validate_target_url` (allowing local/LAN services) to block SSRF metadata & malformed URLs."""
+    raw = str(url or "")
+    if not raw.strip():
         return "", None
+    if _CTRL_CHAR_RE.search(raw):
+        return "", "导入文本中的接口地址包含非法换行或控制字符，已自动清空。"
+    clean = raw.strip()
     low = clean.lower()
     if low.startswith(("javascript:", "file:", "data:", "ftp:", "gopher:")):
         return "", "导入文本中的接口地址使用了不安全协议，已自动清空。"
-    try:
-        parsed = urllib.parse.urlsplit(clean)
-    except ValueError:
-        return "", "导入文本中的接口地址格式异常，已自动清空。"
-    if parsed.scheme.lower() not in ("http", "https"):
-        return "", "导入文本中的接口地址仅支持 http 或 https，已自动清空。"
-    if parsed.username is not None or parsed.password is not None:
-        return "", "导入文本中的接口地址包含内嵌账号密码，出于安全考虑已清空。"
-    host = (parsed.hostname or "").strip().lower()
-    if host in ("169.254.169.254", "metadata.google.internal"):
-        return "", "导入文本中的接口地址指向云元数据地址，已出于安全原因拦截清空。"
+    ok, reason = validate_target_url(clean, allow_loopback=True, allow_private_lan=True)
+    if not ok:
+        if "元数据" in reason:
+            return "", "导入文本中的接口地址指向云元数据地址，已出于安全原因拦截清空。"
+        if "账号密码" in reason:
+            return "", "导入文本中的接口地址包含内嵌账号密码，出于安全考虑已清空。"
+        if "http 或 https" in reason:
+            return "", "导入文本中的接口地址仅支持 http 或 https，已自动清空。"
+        return "", f"导入文本中的接口地址未通过安全校验（{reason}），已自动清空。"
     return clean, None
+
+
+def _extract_and_strip_query_secrets(
+    url: str,
+    api_key: str = "",
+    auth_mode: str = "auto",
+) -> tuple[str, str, str]:
+    """Extract `?key=`/`?api_key=` into `api_key` and ALWAYS strip sensitive query params from `api_base`."""
+    raw = (url or "").strip()
+    if not raw or _CTRL_CHAR_RE.search(raw) or "?" not in raw:
+        return raw, api_key, auth_mode
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+    except ValueError:
+        return raw, api_key, auth_mode
+    if not parsed.query:
+        return raw, api_key, auth_mode
+    kept_q: list[tuple[str, str]] = []
+    eff_key = api_key
+    eff_auth = auth_mode
+    for qk, qv in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True):
+        if qk.lower() in _SENSITIVE_QUERY_KEYS:
+            if qv and not eff_key:
+                eff_key = qv
+                eff_auth = "query_key"
+            # Always drop sensitive query keys from api_base even when Authorization header exists!
+            continue
+        if qk.lower() == "api-version":
+            kept_q.append((qk, qv))
+    cleaned = urllib.parse.urlunsplit(
+        (parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(kept_q), parsed.fragment)
+    )
+    return cleaned, eff_key, eff_auth
 
 
 def _strip_env_inline_comment(val: str) -> str:
@@ -58,32 +188,47 @@ def _strip_env_inline_comment(val: str) -> str:
         end = s.find(q, 1)
         if end != -1:
             return s[1:end].strip()
-    # Keep trailing `#` immediately after URL path (exact_url marker), only strip ` # ...` whitespace comments
     m = re.search(r"\s+#", s)
     if m:
         s = s[: m.start()].rstrip()
     return s.strip().strip('"').strip("'")
 
 
+def _strip_markdown_fences(text: str) -> str:
+    lines = text.splitlines()
+    if lines and lines[0].strip().startswith("```"):
+        lines = lines[1:]
+        if lines and lines[-1].strip().startswith("```"):
+            lines = lines[:-1]
+    return "\n".join(lines).strip()
+
+
 def sanitize_api_key(raw: str) -> dict[str, Any]:
-    """Strip whitespace/zero-width/full-width chars, deduplicate `Bearer `, normalize comma pools, flag non-ASCII."""
+    """Strip whitespace/zero-width/full-width chars, normalize multi-key delimiters & auth prefixes, flag non-ASCII."""
     orig = str(raw or "")
     cleaned = orig.strip().strip('"').strip("'")
     had_ws = False
+    had_pool_norm = False
     if "\r" in cleaned or "\n" in cleaned or _ZERO_WIDTH_RE.search(cleaned) or _FULLWIDTH_SPACE_RE.search(cleaned):
         had_ws = True
     cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
     cleaned = _FULLWIDTH_SPACE_RE.sub("", cleaned)
-    cleaned = re.sub(r"[\r\n]+", "", cleaned).strip()
 
-    had_bearer = False
-    next_cleaned = re.sub(r"^(?:bearer[\s\u00a0\u3000]+)+", "", cleaned, flags=re.IGNORECASE)
+    # Convert internal newlines/CN commas/semicolons into comma pool separator instead of silently gluing keys together
+    if re.search(r"[\r\n]+", cleaned) or any(sep in cleaned for sep in ("，", ";", "；")):
+        cleaned = re.sub(r"[\r\n]+", ",", cleaned)
+        cleaned = cleaned.replace("，", ",").replace("；", ",").replace(";", ",")
+        had_pool_norm = True
+        had_ws = True
+
+    cleaned = cleaned.strip()
+    had_prefix = False
+    next_cleaned = re.sub(r"^(?:(?:bearer|key|token)[\s\u00a0\u3000]+)+", "", cleaned, flags=re.IGNORECASE)
     if next_cleaned != cleaned:
-        had_bearer = True
+        had_prefix = True
         cleaned = next_cleaned.strip()
     cleaned = re.sub(r"\t+", "", cleaned).strip()
 
-    # Normalize spaces around commas for multi-key pools without flagging valid pool separators
     if "," in cleaned:
         parts = [p.strip() for p in cleaned.split(",") if p.strip()]
         norm_pool = ",".join(parts)
@@ -97,17 +242,23 @@ def sanitize_api_key(raw: str) -> dict[str, Any]:
             bad_chars.append({"index": idx, "char": ch, "codepoint": f"U+{ord(ch):04X}"})
 
     warnings: list[str] = []
-    if had_ws:
+    if had_pool_norm:
+        warnings.append("已将多行或中文逗号分隔的多把密钥自动规范为英文逗号分隔格式。")
+    elif had_ws:
         warnings.append("已自动清除密钥中混入的换行、零宽字符、多余空格或全角空格。")
-    if had_bearer:
-        warnings.append("已自动去掉密钥开头重复的 Bearer 前缀。")
+    if had_prefix:
+        warnings.append("已自动去掉密钥开头重复的 Bearer/Key/Token 前缀。")
     if bad_chars:
+        ws_only = all(ord(c["char"]) <= 0x20 or ord(c["char"]) == 0x7F for c in bad_chars)
         pos_desc = "、".join(f"第 {c['index'] + 1} 位 ({c['codepoint']})" for c in bad_chars[:4])
-        warnings.append(f"密钥中存在非法可见字符：{pos_desc}，请核对是否误粘贴了中文或同形字。")
+        if ws_only:
+            warnings.append(f"密钥中存在多余空格或不可见控制字符：{pos_desc}，请检查是否多粘贴了空格。")
+        else:
+            warnings.append(f"密钥中存在非法可见字符：{pos_desc}，请核对是否误粘贴了中文或同形字。")
     return {
         "key": cleaned,
         "valid": not bad_chars,
-        "had_cleanup": had_ws or had_bearer,
+        "had_cleanup": had_ws or had_prefix or had_pool_norm,
         "bad_chars": bad_chars,
         "warnings": warnings,
     }
@@ -115,7 +266,10 @@ def sanitize_api_key(raw: str) -> dict[str, Any]:
 
 def sanitize_base_url(raw: str, *, exact_url: bool = False) -> dict[str, Any]:
     """Fix capitalized schemes, strip web admin paths, collapse `//` and deduplicate `/v1/v1`."""
-    orig = (raw or "").strip()
+    raw_str = str(raw or "")
+    if _CTRL_CHAR_RE.search(raw_str):
+        return {"url": raw_str, "exact_url": False, "warnings": ["接口地址包含非法换行或控制字符。"]}
+    orig = raw_str.strip()
     norm, is_exact = normalize_cloud_url(orig, exact_url=exact_url, strip_admin_suffix=True)
     warnings: list[str] = []
     if orig and orig.rstrip("/") != norm:
@@ -127,65 +281,220 @@ def sanitize_base_url(raw: str, *, exact_url: bool = False) -> dict[str, Any]:
 
 
 def _infer_protocol_and_auth(url: str, model: str, auth_hint: str = "") -> tuple[str, str]:
-    low_u = (url or "").lower()
-    low_m = (model or "").lower()
+    clean_u = (url or "").strip()
     auth_mode = auth_hint or "auto"
-    if "openrouter.ai" in low_u:
+    if not clean_u:
+        return "auto", auth_mode
+    try:
+        parsed = urllib.parse.urlsplit(clean_u)
+    except ValueError:
+        return "auto", auth_mode
+    host_low = (parsed.hostname or "").strip().rstrip(".").lower()
+    path_low = (parsed.path or "").lower()
+    low_m = (model or "").lower()
+
+    if host_low == "openrouter.ai" or host_low.endswith(".openrouter.ai"):
         return "openai_chat", "bearer"
-    if "generativelanguage.googleapis.com" in low_u and "/openai" not in low_u:
+    if host_low == "generativelanguage.googleapis.com" and "/openai" not in path_low:
         return "gemini_native", "x_goog_api_key"
-    if "dashscope" in low_u or "maas.aliyuncs.com" in low_u:
+    if (
+        host_low in ("dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "maas.qianwenaiapi.com")
+        or host_low.endswith(".maas.aliyuncs.com")
+    ):
+        if "/compatible-mode" in path_low:
+            proto = resolve_cloud_image_protocol(clean_u, model, "auto")
+            return proto, "bearer"
         return "dashscope_image", "bearer"
-    if "ark." in low_u or "volces.com" in low_u or "bytepluses.com" in low_u:
+    if (
+        host_low.startswith("ark.")
+        or host_low == "volces.com"
+        or host_low.endswith(".volces.com")
+        or host_low == "bytepluses.com"
+        or host_low.endswith(".bytepluses.com")
+    ):
         return "openai_generations", "bearer"
-    if "siliconflow" in low_u:
+    if (
+        host_low in ("siliconflow.cn", "siliconflow.com")
+        or host_low.endswith(".siliconflow.cn")
+        or host_low.endswith(".siliconflow.com")
+    ):
         return "openai_generations", "bearer"
-    if "api.bfl.ai" in low_u:
+    if host_low == "bfl.ai" or host_low.endswith(".bfl.ai"):
         return "bfl_flux", "x_key"
-    if "queue.fal.run" in low_u or "fal.run" in low_u:
+    if host_low == "fal.run" or host_low.endswith(".fal.run") or host_low == "fal.ai" or host_low.endswith(".fal.ai"):
         return "fal_queue", "key"
-    if "chat/completions" in low_u:
+    if re.search(r"/chat/completions(?:/|$)", path_low):
         return "openai_chat", auth_mode
-    if "images/generations" in low_u or any(k in low_m for k in ("dall-e", "flux", "sd3", "cogview")):
+    if re.search(r"/images/edits(?:/|$)", path_low):
+        return "openai_edits", auth_mode
+    if re.search(r"/images/generations(?:/|$)", path_low) or any(k in low_m for k in ("dall-e-3", "flux", "sd3", "cogview")):
         return "openai_generations", auth_mode
+    if "dall-e-2" in low_m or "gpt-image" in low_m:
+        return "openai_edits", auth_mode
     return "auto", auth_mode
 
 
-def _parse_curl(text: str) -> dict[str, Any]:
-    # Support Windows CMD line continuation (^), Bash ($'...'), leading prompt ($ ), curl.exe
-    cleaned = text.strip()
+def _decode_bash_ansi_c_quotes(text: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        inner = m.group(1)
+        out: list[str] = []
+        i = 0
+        esc_map = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", "'": "'", '"': '"'}
+        while i < len(inner):
+            ch = inner[i]
+            if ch == "\\" and i + 1 < len(inner) and inner[i + 1] in esc_map:
+                out.append(esc_map[inner[i + 1]])
+                i += 2
+                continue
+            out.append(ch)
+            i += 1
+        decoded = "".join(out)
+        # Re-quote safely as POSIX single-quoted literal for shlex.split
+        return "'" + decoded.replace("'", "'\"'\"'") + "'"
+
+    return re.sub(r"\$'((?:\\.|[^'])*)'", _repl, text)
+
+
+def _unescape_powershell_quotes(text: str) -> str:
+    """Convert PowerShell backtick escapes so `shlex.split` preserves literal quotes inside `\"...\"`."""
+    out: list[str] = []
+    in_dq = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if ch == "`" and i + 1 < n:
+            nxt = text[i + 1]
+            if nxt in ("\r", "\n"):
+                out.append(" ")
+                i += 3 if (nxt == "\r" and i + 2 < n and text[i + 2] == "\n") else 2
+                continue
+            if nxt == '"':
+                out.append(r'\"' if in_dq else '"')
+                i += 2
+                continue
+            if nxt == "'":
+                out.append("'")
+                i += 2
+                continue
+            if nxt == "`":
+                out.append("`")
+                i += 2
+                continue
+        if ch == '"' and (i == 0 or text[i - 1] != "\\"):
+            in_dq = not in_dq
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _normalize_curl_shell_syntax(text: str) -> str:
+    cleaned = _strip_markdown_fences(text.strip())
+    # Drop leading comment lines before checking prompt prefix
+    lines = [ln for ln in cleaned.splitlines() if not ln.strip().startswith("#")]
+    cleaned = "\n".join(lines).strip()
     cleaned = re.sub(r"^\$\s+", "", cleaned)
-    cleaned = cleaned.replace("\\\r\n", " ").replace("\\\n", " ").replace("^\r\n", " ").replace("^\n", " ")
-    # Unescape Windows CMD caret quotes (`^"` -> `"`) and bash ANSI-C single-quoted strings (`$'...'` -> `'...'`)
-    cleaned = re.sub(r"\^([\"'^&|<>])", r"\1", cleaned)
-    cleaned = re.sub(r"\$'((?:\\.|[^'])*)'", r"'\1'", cleaned)
+
+    is_powershell = bool(re.search(r"`(?:\r?\n|\"|'|`)", cleaned))
+    is_cmd = bool(
+        re.search(r"\^\r?\n", cleaned)
+        or re.search(r"\^[\"'{}\\]", cleaned)
+        or re.match(r"^curl\.exe\s+", cleaned, flags=re.IGNORECASE)
+        and "^" in cleaned
+    )
+
+    if is_powershell:
+        cleaned = _unescape_powershell_quotes(cleaned)
+    if is_cmd:
+        cleaned = cleaned.replace("^\r\n", " ").replace("^\n", " ")
+        # Replace CMD caret escapes (`^^` -> `^`, `^X` -> `X`)
+        cleaned = re.sub(r"\^(.)", lambda m: m.group(1), cleaned)
+
+    cleaned = cleaned.replace("\\\r\n", " ").replace("\\\n", " ")
+    cleaned = _decode_bash_ansi_c_quotes(cleaned)
+    return cleaned
+
+
+def _expand_compact_curl_tokens(tokens: list[str]) -> list[str]:
+    out: list[str] = []
+    for tok in tokens:
+        if len(tok) > 2 and tok[:2] in ("-H", "-d", "-F", "-X", "-e", "-A", "-b", "-u", "-x", "-o") and not tok.startswith("--"):
+            out.append(tok[:2])
+            out.append(tok[2:])
+        else:
+            out.append(tok)
+    return out
+
+
+def _extract_model_from_body_str(body_str: str, existing_model: str, existing_key: str) -> tuple[str, str]:
+    model = existing_model
+    api_key = existing_key
+    s = (body_str or "").strip()
+    if not s:
+        return model, api_key
+    if s.startswith("{"):
+        try:
+            body_obj = json.loads(s)
+            if isinstance(body_obj, dict):
+                if body_obj.get("model") and isinstance(body_obj["model"], str):
+                    model = body_obj["model"].strip()
+                if not api_key and isinstance(body_obj.get("apiKey"), str) and body_obj["apiKey"].strip():
+                    api_key = body_obj["apiKey"].strip()
+        except (ValueError, RecursionError):
+            pass
+        return model, api_key
+    # Fallback: form-urlencoded payload (`model=xxx&prompt=...`)
     try:
-        tokens = shlex.split(cleaned)
+        pairs = urllib.parse.parse_qsl(s, keep_blank_values=False)
+        for pk, pv in pairs:
+            if pk.lower() == "model" and pv.strip() and not model:
+                model = pv.strip()
+            elif pk.lower() in ("api_key", "apikey") and pv.strip() and not api_key:
+                api_key = pv.strip()
     except ValueError:
-        tokens = cleaned.split()
+        pass
+    return model, api_key
+
+
+def _parse_curl(text: str) -> dict[str, Any]:
+    cleaned = _normalize_curl_shell_syntax(text)
+    try:
+        raw_tokens = shlex.split(cleaned)
+    except ValueError:
+        raw_tokens = cleaned.split()
+    tokens = _expand_compact_curl_tokens(raw_tokens)
 
     url = ""
     api_key = ""
     auth_mode = "auto"
     model = ""
-    body_str = ""
+    bodies: list[str] = []
     i = 0
     while i < len(tokens):
         tok = tokens[i]
-        # Skip proxy flags so proxy URL is NEVER mistaken for API base URL!
-        if tok in ("-x", "--proxy", "--socks5", "--socks5-hostname") and i + 1 < len(tokens):
+        if tok in _CURL_SKIP_VALUE_FLAGS and i + 1 < len(tokens):
             i += 2
             continue
-        if tok.startswith(("--proxy=", "-x=")):
+        if "=" in tok and tok.startswith("--") and tok.split("=", 1)[0] in _CURL_SKIP_VALUE_FLAGS:
             i += 1
             continue
-        # Handle `--header=K: V` and `--data=...` / `--url=...`
+        if tok == "--oauth2-bearer" and i + 1 < len(tokens):
+            api_key = tokens[i + 1].strip()
+            auth_mode = "bearer"
+            i += 2
+            continue
+        if tok.startswith("--oauth2-bearer="):
+            api_key = tok.split("=", 1)[1].strip()
+            auth_mode = "bearer"
+            i += 1
+            continue
+
         hdr = ""
         if tok in ("-H", "--header") and i + 1 < len(tokens):
             hdr = tokens[i + 1]
             i += 2
         elif tok.startswith("--header="):
-            hdr = tok[len("--header="):]
+            hdr = tok[len("--header=") :]
             i += 1
         if hdr:
             if ":" in hdr:
@@ -194,17 +503,15 @@ def _parse_curl(text: str) -> dict[str, Any]:
                 if hk_l == "authorization":
                     low_v = hv_s.lower()
                     if low_v.startswith("bearer "):
-                        api_key = hv_s[7:].strip()
-                        auth_mode = "bearer"
+                        api_key, auth_mode = hv_s[7:].strip(), "bearer"
                     elif low_v.startswith("key "):
-                        api_key = hv_s[4:].strip()
-                        auth_mode = "key"
+                        api_key, auth_mode = hv_s[4:].strip(), "key"
                     elif low_v.startswith("token "):
-                        api_key = hv_s[6:].strip()
-                        auth_mode = "token"
+                        api_key, auth_mode = hv_s[6:].strip(), "token"
+                    elif low_v.startswith("appcode "):
+                        api_key, auth_mode = hv_s[8:].strip(), "appcode"
                     else:
-                        api_key = hv_s
-                        auth_mode = "raw"
+                        api_key, auth_mode = hv_s, "raw"
                 elif hk_l == "x-api-key":
                     api_key, auth_mode = hv_s, "x_api_key"
                 elif hk_l == "api-key":
@@ -213,6 +520,10 @@ def _parse_curl(text: str) -> dict[str, Any]:
                     api_key, auth_mode = hv_s, "x_goog_api_key"
                 elif hk_l == "x-key":
                     api_key, auth_mode = hv_s, "x_key"
+                elif hk_l == "mj-api-secret":
+                    api_key, auth_mode = hv_s, "mj_secret"
+                elif hk_l == "x-cashu":
+                    api_key, auth_mode = hv_s, "cashu"
                 elif hk_l == "model" and not model:
                     model = hv_s
                     if auth_mode == "apikey":
@@ -221,66 +532,68 @@ def _parse_curl(text: str) -> dict[str, Any]:
                     api_key = hv_s
                     auth_mode = "pruna_model" if model else "apikey"
             continue
+
         if tok in ("-F", "--form") and i + 1 < len(tokens):
             fval = tokens[i + 1]
             i += 2
             if fval.lower().startswith("model=") and not model:
                 model = fval.split("=", 1)[1].strip().strip('"').strip("'")
             continue
-        if tok in ("-d", "--data", "--data-raw", "--data-binary") and i + 1 < len(tokens):
-            body_str = tokens[i + 1]
+        if tok in ("-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--json") and i + 1 < len(tokens):
+            bodies.append(tokens[i + 1])
             i += 2
             continue
-        if tok.startswith(("--data=", "--data-raw=", "--data-binary=")):
-            body_str = tok.split("=", 1)[1]
+        if tok.startswith(("--data=", "--data-raw=", "--data-binary=", "--data-urlencode=", "--json=")):
+            bodies.append(tok.split("=", 1)[1])
             i += 1
             continue
-        if tok.startswith(("http://", "https://")) and not url:
-            url = tok
-        elif tok in ("--url",) and i + 1 < len(tokens):
+        if tok in ("--url",) and i + 1 < len(tokens):
             url = tokens[i + 1]
             i += 2
             continue
-        elif tok.startswith("--url="):
-            url = tok[len("--url="):]
+        if tok.startswith("--url="):
+            url = tok[len("--url=") :]
             i += 1
             continue
+        if tok.lower().startswith(("http://", "https://")) and not url:
+            url = tok
         i += 1
 
-    if body_str:
-        try:
-            body_obj = json.loads(body_str)
-            if isinstance(body_obj, dict):
-                if body_obj.get("model"):
-                    model = str(body_obj["model"]).strip()
-                if not api_key and body_obj.get("apiKey"):
-                    api_key = str(body_obj["apiKey"]).strip()
-        except ValueError:
-            pass
+    # Merge/inspect multiple -d flags (JSON bodies or form-encoded pairs)
+    for b_str in bodies:
+        model, api_key = _extract_model_from_body_str(b_str, model, api_key)
 
-    # Extract `?key=` into api_key while preserving safe query params like `?api-version=`
-    parsed_u = urllib.parse.urlsplit(url)
-    kept_q: list[tuple[str, str]] = []
-    if parsed_u.query:
-        for qk, qv in urllib.parse.parse_qsl(parsed_u.query, keep_blank_values=True):
-            if qk.lower() == "key" and qv and not api_key:
-                api_key = qv
-                auth_mode = "query_key"
-            elif qk.lower() in ("api-version", "key"):
-                kept_q.append((qk, qv))
-    path_u = parsed_u.path or ""
-    for leaf in ("/images/edits", "/images/generations", "/chat/completions", "/video/generations", "/videos", "/models"):
-        if leaf in path_u:
-            path_u = path_u.split(leaf, 1)[0]
-            break
-    clean_base = urllib.parse.urlunsplit(
-        (parsed_u.scheme, parsed_u.netloc, path_u, urllib.parse.urlencode(kept_q), parsed_u.fragment)
-    ) if parsed_u.scheme else url
+    # Extract `?key=` and ALWAYS strip sensitive query secrets from api_base
+    raw_url_for_infer = url
+    stripped_url, api_key, auth_mode = _extract_and_strip_query_secrets(url, api_key, auth_mode)
+
+    clean_base = stripped_url
+    if stripped_url and not _CTRL_CHAR_RE.search(stripped_url):
+        try:
+            parsed_u = urllib.parse.urlsplit(stripped_url)
+            if parsed_u.scheme:
+                path_u = parsed_u.path or ""
+                # Extract Gemini model name from `/models/<name>:generateContent` before stripping!
+                m_gem = _GEMINI_MODEL_PATH_RE.search(path_u)
+                if m_gem and not model:
+                    model = m_gem.group(1)
+                for pat in _CURL_LEAF_PATTERNS:
+                    m_leaf = re.search(rf"({pat})(?:/|$)", path_u, flags=re.IGNORECASE)
+                    if m_leaf:
+                        path_u = path_u[: m_leaf.start()]
+                        break
+                clean_base = urllib.parse.urlunsplit(
+                    (parsed_u.scheme, parsed_u.netloc, path_u, parsed_u.query, parsed_u.fragment)
+                )
+        except ValueError:
+            clean_base = stripped_url
 
     base_info = sanitize_base_url(clean_base)
     safe_u, url_warn = _validate_imported_url(base_info["url"])
     key_info = sanitize_api_key(api_key)
-    proto, eff_auth = _infer_protocol_and_auth(url or safe_u, model, auth_mode)
+    # Never infer protocol from an unsafe/blocked URL!
+    infer_url = (raw_url_for_infer if safe_u else "") or safe_u
+    proto, eff_auth = _infer_protocol_and_auth(infer_url, model, auth_mode)
     warns = base_info["warnings"] + ([url_warn] if url_warn else []) + key_info["warnings"]
     return {
         "source_type": "curl",
@@ -295,62 +608,67 @@ def _parse_curl(text: str) -> dict[str, Any]:
 
 
 def _decode_json_param(val: str) -> dict[str, Any] | None:
-    if not val:
+    if not val or len(val) > _MAX_IMPORT_JSON_BYTES:
         return None
     raw = urllib.parse.unquote(val).strip()
     if raw.startswith("{"):
+        if _exceeds_json_depth(raw):
+            return None
         try:
             obj = json.loads(raw)
             return obj if isinstance(obj, dict) else None
-        except ValueError:
+        except (ValueError, RecursionError):
             return None
-    # Restore spaces erroneously converted from '+' by parse_qs
     padded = raw.replace(" ", "+").replace("-", "+").replace("_", "/")
     rem = len(padded) % 4
     if rem:
         padded += "=" * (4 - rem)
     try:
         decoded = base64.b64decode(padded).decode("utf-8", errors="strict")
+        if _exceeds_json_depth(decoded):
+            return None
         obj = json.loads(decoded)
         return obj if isinstance(obj, dict) else None
     except Exception:
         return None
 
 
+def _first_str(obj: dict[str, Any], keys: tuple[str, ...]) -> str:
+    for k in keys:
+        val = obj.get(k)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return ""
+
+
 def _extract_from_json_dict(source_type: str, obj: dict[str, Any]) -> dict[str, Any]:
-    raw_base = (
-        obj.get("baseUrl")
-        or obj.get("base_url")
-        or obj.get("apiHost")
-        or obj.get("api_base")
-        or obj.get("url")
-        or obj.get("openaiUrl")
-        or obj.get("openaiApiHost")
-        or ""
+    raw_base = _first_str(
+        obj,
+        ("baseUrl", "base_url", "apiHost", "api_base", "url", "openaiUrl", "openaiApiHost"),
     )
-    raw_key = (
-        obj.get("apiKey")
-        or obj.get("api_key")
-        or obj.get("key")
-        or obj.get("token")
-        or obj.get("openaiApiKey")
-        or obj.get("openaiKey")
-        or ""
+    raw_key = _first_str(
+        obj,
+        ("apiKey", "api_key", "key", "token", "openaiApiKey", "openaiKey"),
     )
-    raw_model = obj.get("model") or obj.get("defaultModel") or obj.get("openaiModel") or ""
+    raw_model = _first_str(obj, ("model", "defaultModel", "openaiModel"))
     if not raw_model and isinstance(obj.get("models"), list) and obj["models"]:
         first_m = obj["models"][0]
-        raw_model = first_m.get("id") if isinstance(first_m, dict) else str(first_m)
-    base_info = sanitize_base_url(str(raw_base))
+        if isinstance(first_m, dict) and isinstance(first_m.get("id"), str):
+            raw_model = first_m["id"].strip()
+        elif isinstance(first_m, str):
+            raw_model = first_m.strip()
+
+    stripped_base, raw_key, auth_hint = _extract_and_strip_query_secrets(raw_base, raw_key, "auto")
+    base_info = sanitize_base_url(stripped_base)
     safe_u, url_warn = _validate_imported_url(base_info["url"])
-    key_info = sanitize_api_key(str(raw_key))
-    proto, auth_mode = _infer_protocol_and_auth(safe_u, str(raw_model))
+    key_info = sanitize_api_key(raw_key)
+    proto, auth_mode = _infer_protocol_and_auth(safe_u, raw_model, auth_hint)
     warns = base_info["warnings"] + ([url_warn] if url_warn else []) + key_info["warnings"]
     return {
         "source_type": source_type,
         "api_base": safe_u,
         "api_key": key_info["key"],
-        "model": str(raw_model).strip(),
+        "model": raw_model,
         "protocol": proto,
         "auth_mode": auth_mode,
         "exact_url": bool(base_info.get("exact_url")) if safe_u else False,
@@ -364,15 +682,19 @@ def parse_cloud_import_text(raw_text: str) -> dict[str, Any]:
     if not text:
         raise ValueError("请先粘贴 cURL、一键导入链接、JSON 或网址与密钥文本。")
 
-    low = text.lower()
+    unfenced = _strip_markdown_fences(text)
+    non_comment_lines = [ln for ln in unfenced.splitlines() if ln.strip() and not ln.strip().startswith("#")]
+    first_active = non_comment_lines[0].strip() if non_comment_lines else ""
 
-    # 1. cURL command (support `$ curl ...` and `curl.exe ...`)
-    if re.match(r"^(?:\$\s+)?curl(?:\.exe)?\s+", text, flags=re.IGNORECASE) or "\ncurl " in low:
-        return _parse_curl(text)
+    # 1. cURL command (only on active non-comment first line after stripping markdown fences)
+    if re.match(r"^(?:\$\s+)?curl(?:\.exe)?\s+", first_active, flags=re.IGNORECASE):
+        return _parse_curl(unfenced)
+
+    low = unfenced.lower()
 
     # 2. cherrystudio://providers/api-keys?v=1&data=...
     if low.startswith("cherrystudio://"):
-        parsed = urllib.parse.urlsplit(text)
+        parsed = urllib.parse.urlsplit(unfenced)
         qs = urllib.parse.parse_qs(parsed.query)
         data_param = (qs.get("data") or [""])[0]
         obj = _decode_json_param(data_param)
@@ -380,9 +702,9 @@ def parse_cloud_import_text(raw_text: str) -> dict[str, Any]:
             raise ValueError("无法解析 cherrystudio:// 导入链接中的 data 参数。")
         return _extract_from_json_dict("cherrystudio_deeplink", obj)
 
-    # 3. chatbox:// deep link (supports encoded JSON `config`/`data` or flat query `apiHost`/`openaiKey`)
+    # 3. chatbox:// deep link
     if low.startswith("chatbox://"):
-        parsed = urllib.parse.urlsplit(text)
+        parsed = urllib.parse.urlsplit(unfenced)
         qs = urllib.parse.parse_qs(parsed.query)
         data_param = (qs.get("config") or qs.get("data") or [""])[0]
         obj = _decode_json_param(data_param)
@@ -398,32 +720,66 @@ def parse_cloud_import_text(raw_text: str) -> dict[str, Any]:
         return _extract_from_json_dict("chatbox_deeplink", obj)
 
     # 4. NextChat `#/?settings=...`
-    if "settings=" in text:
-        frag = text.split("#", 1)[1] if "#" in text else text
+    if "settings=" in unfenced:
+        frag = unfenced.split("#", 1)[1] if "#" in unfenced else unfenced
         qstr = frag.split("?", 1)[1] if "?" in frag else frag
         qs = urllib.parse.parse_qs(qstr)
         obj = _decode_json_param((qs.get("settings") or [""])[0])
         if obj:
             return _extract_from_json_dict("nextchat_deeplink", obj)
 
-    # 5. Raw JSON object
-    if text.startswith("{") and text.endswith("}"):
+    # 5. Raw JSON object (guard size & deep nesting RecursionError)
+    if unfenced.startswith("{") and unfenced.endswith("}"):
+        if len(unfenced) > _MAX_IMPORT_JSON_BYTES:
+            raise ValueError("导入的 JSON 体积过大，请仅粘贴服务商配置片段。")
+        if _exceeds_json_depth(unfenced):
+            raise ValueError("导入的 JSON 嵌套过深，无法解析。")
         try:
-            obj = json.loads(text)
+            obj = json.loads(unfenced)
             if isinstance(obj, dict):
                 return _extract_from_json_dict("json", obj)
+        except RecursionError as exc:
+            raise ValueError("导入的 JSON 嵌套过深，无法解析。") from exc
         except ValueError:
             pass
 
-    # 6. `.env` / two-line plain text
+    # 6. `.env` snippets (expanded mainstream provider variables + E2E-06 OPENAI_IMAGE_MODEL)
     _KNOWN_ENV_KEYS = {
-        "OPENAI_BASE_URL", "OPENAI_API_BASE", "API_BASE", "BASE_URL",
-        "NAIWA_CLOUD_API_BASE", "NAIWA_VIDEO_API_BASE",
-        "OPENAI_API_KEY", "API_KEY", "NAIWA_CLOUD_API_KEY", "NAIWA_VIDEO_API_KEY",
-        "OPENAI_MODEL", "MODEL", "NAIWA_CLOUD_MODEL", "NAIWA_VIDEO_MODEL",
+        "OPENAI_BASE_URL",
+        "OPENAI_API_BASE",
+        "API_BASE",
+        "BASE_URL",
+        "NAIWA_CLOUD_API_BASE",
+        "NAIWA_VIDEO_API_BASE",
+        "GEMINI_BASE_URL",
+        "DASHSCOPE_BASE_URL",
+        "ARK_BASE_URL",
+        "MINIMAX_BASE_URL",
+        "SILICONFLOW_BASE_URL",
+        "OPENROUTER_BASE_URL",
+        "OPENAI_API_KEY",
+        "API_KEY",
+        "NAIWA_CLOUD_API_KEY",
+        "NAIWA_VIDEO_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "DASHSCOPE_API_KEY",
+        "ARK_API_KEY",
+        "MINIMAX_API_KEY",
+        "FAL_KEY",
+        "BFL_API_KEY",
+        "SILICONFLOW_API_KEY",
+        "OPENROUTER_API_KEY",
+        "OPENAI_IMAGE_MODEL",
+        "OPENAI_MODEL",
+        "IMAGE_MODEL",
+        "VIDEO_MODEL",
+        "MODEL",
+        "NAIWA_CLOUD_MODEL",
+        "NAIWA_VIDEO_MODEL",
     }
     env_map: dict[str, str] = {}
-    for line in text.splitlines():
+    for line in unfenced.splitlines():
         clean_ln = line.strip()
         if not clean_ln or clean_ln.startswith("#"):
             continue
@@ -438,6 +794,12 @@ def parse_cloud_import_text(raw_text: str) -> dict[str, Any]:
             or env_map.get("BASE_URL")
             or env_map.get("NAIWA_CLOUD_API_BASE")
             or env_map.get("NAIWA_VIDEO_API_BASE")
+            or env_map.get("GEMINI_BASE_URL")
+            or env_map.get("DASHSCOPE_BASE_URL")
+            or env_map.get("ARK_BASE_URL")
+            or env_map.get("MINIMAX_BASE_URL")
+            or env_map.get("SILICONFLOW_BASE_URL")
+            or env_map.get("OPENROUTER_BASE_URL")
             or ""
         )
         raw_key = (
@@ -445,19 +807,32 @@ def parse_cloud_import_text(raw_text: str) -> dict[str, Any]:
             or env_map.get("API_KEY")
             or env_map.get("NAIWA_CLOUD_API_KEY")
             or env_map.get("NAIWA_VIDEO_API_KEY")
+            or env_map.get("GEMINI_API_KEY")
+            or env_map.get("GOOGLE_API_KEY")
+            or env_map.get("DASHSCOPE_API_KEY")
+            or env_map.get("ARK_API_KEY")
+            or env_map.get("MINIMAX_API_KEY")
+            or env_map.get("FAL_KEY")
+            or env_map.get("BFL_API_KEY")
+            or env_map.get("SILICONFLOW_API_KEY")
+            or env_map.get("OPENROUTER_API_KEY")
             or ""
         )
         raw_model = (
-            env_map.get("OPENAI_MODEL")
+            env_map.get("OPENAI_IMAGE_MODEL")
+            or env_map.get("OPENAI_MODEL")
+            or env_map.get("IMAGE_MODEL")
+            or env_map.get("VIDEO_MODEL")
             or env_map.get("MODEL")
             or env_map.get("NAIWA_CLOUD_MODEL")
             or env_map.get("NAIWA_VIDEO_MODEL")
             or ""
         )
-        base_info = sanitize_base_url(raw_base)
+        stripped_base, raw_key, auth_hint = _extract_and_strip_query_secrets(raw_base, raw_key, "auto")
+        base_info = sanitize_base_url(stripped_base)
         safe_u, url_warn = _validate_imported_url(base_info["url"])
         key_info = sanitize_api_key(raw_key)
-        proto, auth_mode = _infer_protocol_and_auth(safe_u, raw_model)
+        proto, auth_mode = _infer_protocol_and_auth(safe_u, raw_model, auth_hint)
         warns = base_info["warnings"] + ([url_warn] if url_warn else []) + key_info["warnings"]
         return {
             "source_type": "env",
@@ -470,9 +845,9 @@ def parse_cloud_import_text(raw_text: str) -> dict[str, Any]:
             "warnings": warns,
         }
 
-    # Plain two-line / Chinese label snippet (strip backticks & Markdown emphasis/bullets)
+    # 7. Plain two-line / Chinese label snippet (avoid Chinese punctuation gluing & intro prose lines)
     cleaned_lines: list[str] = []
-    for ln in text.splitlines():
+    for ln in unfenced.splitlines():
         s = re.sub(r"^[\s>*\-•]+", "", ln).replace("`", "").replace("**", "").strip()
         if s:
             cleaned_lines.append(s)
@@ -484,24 +859,34 @@ def parse_cloud_import_text(raw_text: str) -> dict[str, Any]:
         if bad_m:
             raw_base = bad_m.group(0)
     raw_key = ""
+    fallback_candidates: list[str] = []
     for ln in cleaned_lines:
-        if re.search(r"(?:api[\s_-]*key|密钥|令牌|token|secret)\s*[:：]\s*(.+)$", ln, flags=re.IGNORECASE):
-            km = re.search(r"(?:api[\s_-]*key|密钥|令牌|token|secret)\s*[:：]\s*(.+)$", ln, flags=re.IGNORECASE)
-            if km and km.group(1).strip():
-                raw_key = km.group(1).strip()
-                break
+        km = re.search(r"(?:api[\s_-]*key|密钥|令牌|token|secret)\s*[:：]\s*([^\s，。；]+)", ln, flags=re.IGNORECASE)
+        if km and km.group(1).strip():
+            raw_key = km.group(1).strip()
+            break
         if raw_base and raw_base in ln:
             continue
         if re.match(r"^(?:接口地址|地址|base[\s_-]*url|url|endpoint)\s*[:：]", ln, flags=re.IGNORECASE):
             continue
-        if not raw_key:
-            raw_key = ln
+        # Skip obvious Chinese/intro prose lines ending with colon
+        if ln.endswith((":", "：")) or any(ord(ch) > 127 for ch in ln):
+            continue
+        fallback_candidates.append(ln)
+    if not raw_key:
+        for cand in fallback_candidates:
+            if _ASCII_TOKEN_RE.match(cand.strip()):
+                raw_key = cand.strip()
+                break
+        if not raw_key and fallback_candidates:
+            raw_key = fallback_candidates[0]
     if not raw_base and not raw_key:
         raise ValueError("未能从粘贴文本中识别出接口地址或密钥。")
-    base_info = sanitize_base_url(raw_base)
+    stripped_base, raw_key, auth_hint = _extract_and_strip_query_secrets(raw_base, raw_key, "auto")
+    base_info = sanitize_base_url(stripped_base)
     safe_u, url_warn = _validate_imported_url(base_info["url"])
     key_info = sanitize_api_key(raw_key)
-    proto, auth_mode = _infer_protocol_and_auth(safe_u, "")
+    proto, auth_mode = _infer_protocol_and_auth(safe_u, "", auth_hint)
     warns = base_info["warnings"] + ([url_warn] if url_warn else []) + key_info["warnings"]
     return {
         "source_type": "plain_text",
