@@ -614,6 +614,7 @@ class StudioStorage:
         self._cloud_video_jobs_quarantine_file = self.data_dir / "cloud_video_jobs_quarantine.json"
         self._trash_file = self.data_dir / "trash.json"
         self._lock = threading.RLock()
+        self._extra_referenced_urls_provider: Callable[[], set[str]] | None = None
         self._readonly_files: set[Path] = set()
         self._corrupt_files: set[Path] = set()
 
@@ -897,19 +898,49 @@ class StudioStorage:
             if not self._trash:
                 return
             live_items_by_id: dict[str, list[dict[str, Any]]] = {}
+            live_runs_by_key: dict[tuple[str, str], dict[str, Any]] = {}
             for sess in self._sessions:
                 if not isinstance(sess, dict):
                     continue
+                sess_id = str(sess.get("id") or "")
                 for run in sess.get("runs") or []:
                     if not isinstance(run, dict):
                         continue
+                    run_id = str(run.get("id") or "")
+                    if sess_id and run_id:
+                        live_runs_by_key[(sess_id, run_id)] = run
                     for it in run.get("items") or []:
                         if isinstance(it, dict) and it.get("id"):
                             live_items_by_id.setdefault(str(it["id"]), []).append(it)
             kept: list[dict[str, Any]] = []
             dropped = 0
             for entry in self._trash:
-                if str(entry.get("kind") or "work") != "work":
+                kind = str(entry.get("kind") or "work")
+                if kind == "run":
+                    run_id = str(entry.get("runId") or "")
+                    sess_id = str(entry.get("sessionId") or "")
+                    live_run = live_runs_by_key.get((sess_id, run_id))
+                    items = [it for it in (entry.get("items") or []) if isinstance(it, dict)]
+                    live_run_items = (
+                        [li for li in (live_run.get("items") or []) if isinstance(li, dict)]
+                        if live_run is not None
+                        else []
+                    )
+                    if live_run is not None and (
+                        (not items and not live_run_items)
+                        or (
+                            items
+                            and all(
+                                any(li == it for li in live_run_items)
+                                for it in items
+                            )
+                        )
+                    ):
+                        dropped += 1
+                        continue
+                    kept.append(entry)
+                    continue
+                if kind != "work":
                     kept.append(entry)
                     continue
                 items = [it for it in (entry.get("items") or []) if isinstance(it, dict)]
@@ -1406,6 +1437,9 @@ class StudioStorage:
                         urls.append(entry)
         return urls
 
+    def set_extra_referenced_urls_provider(self, provider: Callable[[], set[str]] | None) -> None:
+        self._extra_referenced_urls_provider = provider
+
     def _collect_referenced_data_urls_locked(self) -> set[str]:
         refs: set[str] = set()
 
@@ -1440,6 +1474,9 @@ class StudioStorage:
                 continue
             for mu in entry.get("mediaUrls") or []:
                 _add(mu)
+            ssnap = entry.get("sessionSnapshot")
+            if isinstance(ssnap, dict):
+                _add(ssnap.get("styleRefUrl"))
             rsnap = entry.get("runSnapshot")
             if isinstance(rsnap, dict) and isinstance(rsnap.get("params"), dict):
                 _add(rsnap["params"].get("styleRefUrl"))
@@ -1447,6 +1484,13 @@ class StudioStorage:
                 if isinstance(item, dict):
                     for k in ITEM_MEDIA_URL_KEYS:
                         _add(item.get(k))
+        provider = self._extra_referenced_urls_provider
+        if callable(provider):
+            try:
+                for eu in provider() or ():
+                    _add(eu)
+            except Exception as exc:
+                _log.warning("extra_referenced_urls_provider failed: %s", exc)
         return refs
 
     def _collect_referenced_resolved_paths_locked(self) -> set[Path]:
@@ -2154,6 +2198,17 @@ class StudioStorage:
         with self._lock:
             return [dict(c) for c in self._custom_chars]
 
+    def ensure_custom_character_name_available(self, name: str) -> None:
+        clean_raw = str(name or "").strip()
+        clean_key = clean_raw.casefold()
+        for v in self.presets.variants:
+            if str(v.get("name") or "").strip().casefold() == clean_key:
+                raise ValueError(f"角色名「{clean_raw}」与内置角色重名，请换一个名字")
+        with self._lock:
+            for c in self._custom_chars:
+                if str(c.get("name") or "").strip().casefold() == clean_key:
+                    raise ValueError(f"角色名「{clean_raw}」已存在，请换一个名字")
+
     def save_custom_character(
         self,
         name: str,
@@ -2161,8 +2216,9 @@ class StudioStorage:
         base_char_id: str,
         preview_sheet_path: Path,
     ) -> dict[str, Any]:
-        # Validate base_char_id BEFORE creating files so invalid ID leaves zero orphan directories
+        # Validate base_char_id and name uniqueness BEFORE creating files so invalid inputs leave zero orphan directories
         base_char = self.presets.get_variant(base_char_id, strict=True)
+        self.ensure_custom_character_name_available(name)
         cid = f"custom_{uuid.uuid4().hex[:10]}"
         cdir = self.custom_chars_dir / cid
         cdir.mkdir(parents=True, exist_ok=True)
@@ -2193,6 +2249,7 @@ class StudioStorage:
                 "is_custom": True,
             }
             with self._lock:
+                self.ensure_custom_character_name_available(name)
                 next_list = [*self._custom_chars, record]
                 self._atomic_write_json(self._custom_chars_file, next_list)
                 self._custom_chars = next_list
@@ -2988,17 +3045,18 @@ class StudioStorage:
         cancel_event: threading.Event | None = None,
         proc_register: Any | None = None,
         job_id: str = "",
-    ) -> list[dict[str, Any]]:
+    ) -> tuple[list[dict[str, Any]], list[str]]:
         norm = normalize_caption_config(style, text, caption_config)
         unique_ids = list(dict.fromkeys(str(w).strip() for w in work_ids if str(w).strip()))
         if len(unique_ids) > 100:
             raise ValueError("单次批量配字最多支持 100 张作品")
         if not unique_ids:
-            return []
+            return [], []
         active = is_caption_active(norm)
 
-        # Phase 1: snapshot valid targets under lock (skip works whose source file is missing)
-        snapshots: list[tuple[str, bool, str, Path | None, bool, str | None, dict[str, Any] | None]] = []
+        # Phase 1: snapshot valid targets under lock (record skipped works whose record or source file is missing)
+        snapshots: list[tuple[str, str, bool, str, Path | None, bool, str | None, dict[str, Any] | None]] = []
+        skipped_ids: list[str] = []
         with self._lock:
             target_set = set(unique_ids)
             items_by_id: dict[str, dict[str, Any]] = {}
@@ -3011,7 +3069,9 @@ class StudioStorage:
             for wid in unique_ids:
                 it = items_by_id.get(wid)
                 if it is None:
+                    skipped_ids.append(wid)
                     continue
+                item_label = str(it.get("label") or "").strip()
                 is_video = it.get("mediaType") == "video" or bool(it.get("video"))
                 snap_key = str(it.get("video") or "") if is_video else str(it.get("image") or "")
                 has_gif = bool(it.get("gif") or it.get("captionedGif"))
@@ -3022,62 +3082,71 @@ class StudioStorage:
                     else None
                 )
                 if not active:
-                    snapshots.append((wid, is_video, snap_key, None, has_gif, ffmpeg_path, None))
+                    snapshots.append((wid, item_label, is_video, snap_key, None, has_gif, ffmpeg_path, None))
                 else:
                     src = self.resolve_media_url(snap_key)
                     if src is None:
+                        skipped_ids.append(wid)
                         continue
-                    snapshots.append((wid, is_video, snap_key, src, has_gif, ffmpeg_path, clip_win))
+                    snapshots.append((wid, item_label, is_video, snap_key, src, has_gif, ffmpeg_path, clip_win))
 
         if not snapshots:
-            return []
+            return [], skipped_ids
 
         # Phase 2: render outside _lock so concurrent reads/polls stay responsive
         created_paths: list[Path] = []
         rendered_map: dict[str, tuple[bool, str, list[Path], dict[str, str]]] = {}
         try:
-            for wid, is_video, snap_key, src, has_gif, ff_path, clip_win in snapshots:
+            for wid, item_label, is_video, snap_key, src, has_gif, ff_path, clip_win in snapshots:
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("已取消批量配字")
                 if not active:
                     rendered_map[wid] = (is_video, snap_key, [], {"image": "", "video": "", "gif": ""})
                     continue
                 assert src is not None
-                if is_video:
-                    dst_mp4, dst_gif, dst_poster = self._render_video_caption_files(
-                        wid,
-                        src,
-                        norm,
-                        generate_gif=has_gif,
-                        ffmpeg_path=ff_path,
-                        clip_window=clip_win,
-                        cancel_event=cancel_event,
-                        proc_register=proc_register,
-                        job_id=job_id,
-                    )
-                    item_paths = [dst_mp4, dst_poster, *([dst_gif] if dst_gif is not None else [])]
-                    created_paths.extend(item_paths)
-                    rendered_map[wid] = (
-                        True,
-                        snap_key,
-                        item_paths,
-                        {
-                            "image": f"data/captioned/{dst_poster.name}",
-                            "video": f"data/captioned/{dst_mp4.name}",
-                            "gif": f"data/captioned/{dst_gif.name}" if dst_gif is not None else "",
-                        },
-                    )
-                else:
-                    safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(wid))[:32] or "work"
-                    fname = f"cap_{safe_id}_{uuid.uuid4().hex[:6]}.png"
-                    dst = self.captioned_dir / fname
-                    try:
-                        render_captioned_image(src, dst, norm["style"], norm["text"], config=norm)
-                    except Exception:
-                        dst.unlink(missing_ok=True)
-                        raise
-                    created_paths.append(dst)
-                    rendered_map[wid] = (False, snap_key, [dst], {"image": f"data/captioned/{fname}", "video": "", "gif": ""})
+                try:
+                    if is_video:
+                        dst_mp4, dst_gif, dst_poster = self._render_video_caption_files(
+                            wid,
+                            src,
+                            norm,
+                            generate_gif=has_gif,
+                            ffmpeg_path=ff_path,
+                            clip_window=clip_win,
+                            cancel_event=cancel_event,
+                            proc_register=proc_register,
+                            job_id=job_id,
+                        )
+                        item_paths = [dst_mp4, dst_poster, *([dst_gif] if dst_gif is not None else [])]
+                        created_paths.extend(item_paths)
+                        rendered_map[wid] = (
+                            True,
+                            snap_key,
+                            item_paths,
+                            {
+                                "image": f"data/captioned/{dst_poster.name}",
+                                "video": f"data/captioned/{dst_mp4.name}",
+                                "gif": f"data/captioned/{dst_gif.name}" if dst_gif is not None else "",
+                            },
+                        )
+                    else:
+                        safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(wid))[:32] or "work"
+                        fname = f"cap_{safe_id}_{uuid.uuid4().hex[:6]}.png"
+                        dst = self.captioned_dir / fname
+                        try:
+                            render_captioned_image(src, dst, norm["style"], norm["text"], config=norm)
+                        except Exception:
+                            dst.unlink(missing_ok=True)
+                            raise
+                        created_paths.append(dst)
+                        rendered_map[wid] = (False, snap_key, [dst], {"image": f"data/captioned/{fname}", "video": "", "gif": ""})
+                except InterruptedError:
+                    raise
+                except Exception as exc:
+                    label_desc = f"「{item_label}」（{wid}）" if item_label else wid
+                    if isinstance(exc, ValueError):
+                        raise ValueError(f"处理作品 {label_desc} 失败：{exc}") from exc
+                    raise RuntimeError(f"处理作品 {label_desc} 失败：{exc}") from exc
         except Exception:
             for cp in created_paths:
                 try:
@@ -3110,6 +3179,7 @@ class StudioStorage:
                 cur_key = str(target_item.get("video") or "") if (target_item and is_video) else (str(target_item.get("image") or "") if target_item else "")
                 if target_item is None or cur_key != snap_key:
                     unused_paths.extend(item_paths)
+                    skipped_ids.append(wid)
                     continue
                 for ck in ("captionedImage", "captionedVideo", "captionedGif"):
                     old_val = str(target_item.get(ck) or "")
@@ -3152,7 +3222,9 @@ class StudioStorage:
                 up.unlink(missing_ok=True)
             except OSError:
                 pass
-        return updated_items
+        skipped_set = set(skipped_ids)
+        skipped_ordered = [w for w in unique_ids if w in skipped_set]
+        return updated_items, skipped_ordered
 
     def preview_work_caption(
         self,
@@ -3371,9 +3443,16 @@ class StudioStorage:
             self._safe_unlink_data_urls_locked(expired_urls)
             return purged
 
-    def delete_works(self, work_ids: list[str], *, hard: bool = False) -> tuple[int, list[str]]:
+    def delete_works(
+        self,
+        work_ids: list[str],
+        *,
+        hard: bool = False,
+        protected_run_ids: set[str] | None = None,
+    ) -> tuple[int, list[str]]:
         """Delete works safely without disturbing active generating runs; soft-deletes into trash by default."""
         id_set = set(work_ids)
+        protected_set = {str(r) for r in (protected_run_ids or ()) if r}
         removed = 0
         removed_run_ids: list[str] = []
         stale_urls: list[str] = []
@@ -3422,8 +3501,8 @@ class StudioStorage:
                             )
 
                     # CRITICAL: Only clean up a run if items were ACTUALLY removed from it
-                    # (never touch an active generating run that legitimately starts with items=[])
-                    if len(kept_items) < before and not kept_items:
+                    # and the run is not currently protected by an active generation/video job
+                    if len(kept_items) < before and not kept_items and str(run["id"]) not in protected_set:
                         if len(sess["runs"]) > 1:
                             removed_run_ids.append(run["id"])
                             sess["runs"].pop(ri)
@@ -3567,12 +3646,13 @@ class StudioStorage:
                             return copy.deepcopy(item)
             return None
 
-    def _collect_works_zip_entries(self, work_ids: list[str]) -> list[tuple[Path, str]]:
+    def _collect_works_zip_entries(self, work_ids: list[str]) -> tuple[list[tuple[str, list[tuple[Path, str]]]], int]:
         safe_re = re.compile(r"[^\w\u4e00-\u9fff-]+")
         unique_ids = list(dict.fromkeys(str(w) for w in work_ids))
         if len(unique_ids) > 100:
             raise ValueError("单次打包导出最多支持 100 张作品")
-        entries: list[tuple[Path, str]] = []
+        grouped: list[tuple[str, list[tuple[Path, str]]]] = []
+        skipped_works = 0
 
         # Snapshot valid media paths under lock, then perform disk I/O & zip outside lock
         with self._lock:
@@ -3580,12 +3660,14 @@ class StudioStorage:
             for wid in unique_ids:
                 found = self.find_work(wid)
                 if not found:
+                    skipped_works += 1
                     continue
                 _, _, item = found
                 ch = self.presets.get_variant(item.get("charId", "naiwa"), self._custom_chars)
                 slug = safe_re.sub("_", f"{ch['name']}_{item.get('label', '')}").strip("_") or "naiwa"
                 tail = safe_re.sub("", wid[-6:]) or str(idx + 1)
                 is_video = item.get("mediaType") == "video" or bool(item.get("video"))
+                work_files: list[tuple[Path, str]] = []
                 if is_video:
                     mp4_path = None
                     used_cap_mp4 = False
@@ -3600,13 +3682,14 @@ class StudioStorage:
                     if gif_path is None and not used_cap_mp4 and item.get("gif"):
                         gif_path = self.resolve_media_url(str(item["gif"]))
                     if mp4_path is None and gif_path is None:
+                        skipped_works += 1
                         continue
                     idx += 1
                     if mp4_path is not None:
                         ext = mp4_path.suffix.lower() or ".mp4"
-                        entries.append((mp4_path, f"{idx:02d}_{slug}_{tail}{ext}"))
+                        work_files.append((mp4_path, f"{idx:02d}_{slug}_{tail}{ext}"))
                     if gif_path is not None:
-                        entries.append((gif_path, f"{idx:02d}_{slug}_{tail}.gif"))
+                        work_files.append((gif_path, f"{idx:02d}_{slug}_{tail}.gif"))
                 else:
                     path = None
                     if item.get("captionedImage"):
@@ -3614,18 +3697,20 @@ class StudioStorage:
                     if path is None and item.get("image"):
                         path = self.resolve_media_url(str(item["image"]))
                     if path is None:
+                        skipped_works += 1
                         continue
                     idx += 1
                     ext = path.suffix.lower() or ".png"
                     arcname = f"{idx:02d}_{slug}_{tail}{ext}"
-                    entries.append((path, arcname))
+                    work_files.append((path, arcname))
+                grouped.append((wid, work_files))
 
-        if not entries:
+        if not grouped:
             raise ValueError("未找到可导出的有效作品")
-        return entries
+        return grouped, skipped_works
 
-    def build_works_zip_file(self, work_ids: list[str]) -> Path:
-        entries = self._collect_works_zip_entries(work_ids)
+    def build_works_zip_file(self, work_ids: list[str]) -> tuple[Path, int, int]:
+        grouped, skipped_count = self._collect_works_zip_entries(work_ids)
         tmp_path: Path | None = None
         written_count = 0
         try:
@@ -3637,20 +3722,29 @@ class StudioStorage:
             ) as fh:
                 tmp_path = Path(fh.name)
             with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED) as zf:
-                for path, arcname in entries:
-                    if path.is_file():
-                        zf.write(path, arcname=arcname)
+                for _wid, work_files in grouped:
+                    wrote_any = False
+                    for path, arcname in work_files:
+                        try:
+                            if path.is_file():
+                                zf.write(path, arcname=arcname)
+                                wrote_any = True
+                        except OSError as exc:
+                            _log.warning("Skipping missing or unreadable file during ZIP export path=%s err=%s", path, exc)
+                    if wrote_any:
                         written_count += 1
+                    else:
+                        skipped_count += 1
             if written_count == 0:
                 raise ValueError("导出过程中作品文件已被移除，未找到可导出的有效作品")
-            return tmp_path
+            return tmp_path, written_count, skipped_count
         except Exception:
             if tmp_path is not None:
                 tmp_path.unlink(missing_ok=True)
             raise
 
     def build_works_zip(self, work_ids: list[str]) -> bytes:
-        tmp_zip = self.build_works_zip_file(work_ids)
+        tmp_zip, _written, _skipped = self.build_works_zip_file(work_ids)
         try:
             return tmp_zip.read_bytes()
         finally:

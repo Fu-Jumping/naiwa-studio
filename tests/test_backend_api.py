@@ -2304,6 +2304,356 @@ class TestBackendAPI(unittest.TestCase):
                 self.server._preview_procs.discard(alive_p)
                 self.server._preview_procs.discard(dead_p)
 
+    def test_user_path_audit_backend_regressions(self) -> None:
+        from unittest import mock
+
+        # --- UP-03: test-cloud & list-models honor cloud_custom_headers (priority) and explicit {} ---
+        r_set = requests.put(
+            f"{self.base}/api/settings",
+            json={
+                "cloud_api_base": "https://api.example.com/v1",
+                "cloud_api_key": "sk-old-cloud-key-1234",
+                "cloud_custom_headers": {"X-Old": "old-v"},
+                "video_api_base": "https://vid.example.com/v1",
+                "video_api_key": "sk-old-vid-key-5678",
+                "queue_mode": "replace",
+            },
+            timeout=5,
+        )
+        self.assertEqual(r_set.status_code, 200, r_set.text)
+
+        with mock.patch("app.server.test_cloud_connection", return_value={"ok": True}) as m_tc:
+            r1 = requests.post(
+                f"{self.base}/api/setup/test-cloud",
+                json={
+                    "cloud_api_base": "https://api.example.com/v1",
+                    "cloud_custom_headers": {"X-New": "new-v"},
+                    "custom_headers": {"X-Low": "low-v"},
+                },
+                timeout=5,
+            )
+            self.assertEqual(r1.status_code, 200, r1.text)
+            self.assertEqual(m_tc.call_args.kwargs.get("custom_headers"), {"X-New": "new-v"})
+
+            r2 = requests.post(
+                f"{self.base}/api/setup/test-cloud",
+                json={"cloud_api_base": "https://api.example.com/v1", "cloud_custom_headers": {}},
+                timeout=5,
+            )
+            self.assertEqual(r2.status_code, 200, r2.text)
+            self.assertEqual(m_tc.call_args.kwargs.get("custom_headers"), {})
+
+            r_bad = requests.post(
+                f"{self.base}/api/setup/test-cloud",
+                json={
+                    "cloud_api_base": "https://api.example.com/v1",
+                    "cloud_custom_headers": {"Authorization": "Bearer evil"},
+                },
+                timeout=5,
+            )
+            self.assertEqual(r_bad.status_code, 400)
+
+        with mock.patch("app.setup_manager.list_cloud_models", return_value={"ok": True, "models": []}) as m_lm:
+            rl1 = requests.post(
+                f"{self.base}/api/setup/list-models",
+                json={
+                    "mode": "image",
+                    "api_base": "https://api.example.com/v1",
+                    "cloud_custom_headers": {"X-Lm": "lm-v"},
+                    "custom_headers": {"X-Low": "low-v"},
+                },
+                timeout=5,
+            )
+            self.assertEqual(rl1.status_code, 200, rl1.text)
+            self.assertEqual(m_lm.call_args.kwargs.get("custom_headers"), {"X-Lm": "lm-v"})
+
+            rl2 = requests.post(
+                f"{self.base}/api/setup/list-models",
+                json={"mode": "image", "api_base": "https://api.example.com/v1", "custom_headers": {}},
+                timeout=5,
+            )
+            self.assertEqual(rl2.status_code, 200, rl2.text)
+            self.assertEqual(m_lm.call_args.kwargs.get("custom_headers"), {})
+
+        # --- UP-31: cross-domain URL ?key=... recognized as key-optional without leaking old saved key ---
+        with mock.patch("app.server.test_cloud_connection", return_value={"ok": True}) as m_tc2:
+            rc = requests.post(
+                f"{self.base}/api/setup/test-cloud",
+                json={"cloud_api_base": "https://other.example.com/v1?key=qsecret123"},
+                timeout=5,
+            )
+            self.assertEqual(rc.status_code, 200, rc.text)
+            self.assertEqual(m_tc2.call_args.args[1], "")
+
+        with mock.patch("app.setup_manager.list_cloud_models", return_value={"ok": True, "models": []}) as m_lm2:
+            rlc = requests.post(
+                f"{self.base}/api/setup/list-models",
+                json={"mode": "image", "api_base": "https://other.example.com/v1?key=qsecret456"},
+                timeout=5,
+            )
+            self.assertEqual(rlc.status_code, 200, rlc.text)
+            self.assertEqual(m_lm2.call_args.args[1], "")
+
+        with mock.patch("app.server.test_video_connection", return_value={"ok": True}) as m_tv2:
+            rvc = requests.post(
+                f"{self.base}/api/setup/test-video",
+                json={"video_api_base": "https://other-vid.example.com/v1?api_key=vsecret789"},
+                timeout=5,
+            )
+            self.assertEqual(rvc.status_code, 200, rvc.text)
+            self.assertEqual(m_tv2.call_args.args[0]["video_api_key"], "")
+
+        # --- UP-04: _on_setup_install_complete persists valid fields without overwriting unrelated settings ---
+        fake_ff = self.data_dir / "ffmpeg.exe"
+        fake_sd = self.data_dir / "sd-cli.exe"
+        fake_models = self.data_dir / "sd_models"
+        fake_ff.write_bytes(b"MZ")
+        fake_sd.write_bytes(b"MZ")
+        fake_models.mkdir(parents=True, exist_ok=True)
+        self.server._on_setup_install_complete(
+            {"status": "completed", "engine": "ffmpeg", "ffmpegPath": str(fake_ff)}
+        )
+        s_after_ff = self.server.storage.get_internal_settings()
+        self.assertEqual(s_after_ff["ffmpeg_path"], str(fake_ff))
+        self.assertEqual(s_after_ff["queue_mode"], "replace")
+        self.server._on_setup_install_complete(
+            {"status": "completed", "engine": "sdcpp", "sdcppPath": str(fake_sd), "modelsDir": str(fake_models)}
+        )
+        s_after_sd = self.server.storage.get_internal_settings()
+        self.assertEqual(s_after_sd["local_sdcpp_path"], str(fake_sd))
+        self.assertEqual(s_after_sd["local_sdcpp_models_dir"], str(fake_models))
+        self.assertEqual(s_after_sd["local_backend_mode"], "sdcpp")
+        self.assertEqual(s_after_sd["channel"], "local_qwen")
+        self.assertTrue(s_after_sd["onboarding_done"])
+        self.assertEqual(s_after_sd["queue_mode"], "replace")
+        self.assertEqual(s_after_sd["ffmpeg_path"], str(fake_ff))
+
+        # Reconfigure mock cloud for generation tests below
+        self.mock_cloud.configure_server(self.server)
+
+        # --- UP-08 & UP-56: createNewRun preserves old run when keep_versions=False; scenePresetId normalized ---
+        requests.put(f"{self.base}/api/settings", json={"keep_versions": False, "queue_mode": "queue"}, timeout=5)
+        s_new = requests.post(f"{self.base}/api/sessions", json={"charIds": ["naiwa"]}, timeout=5).json()
+        g1 = requests.post(
+            f"{self.base}/api/generate",
+            json={
+                "sessionId": s_new["id"],
+                "charIds": ["naiwa"],
+                "creationType": "scene",
+                "styleMode": "world",
+                "worldId": "amber_noir_film",
+                "scenePresetId": "azure_lake",
+                "channel": "cloud_ref",
+            },
+            timeout=5,
+        )
+        self.assertEqual(g1.status_code, 202, g1.text)
+        j1 = self._wait_job(g1.json()["id"])
+        self.assertEqual(j1["status"], "completed")
+        sess_after_g1 = self.server.storage.get_session(s_new["id"])
+        assert sess_after_g1 is not None
+        self.assertEqual(sess_after_g1["runs"][0]["params"]["scenePresetId"], "free")
+
+        g2 = requests.post(
+            f"{self.base}/api/generate",
+            json={
+                "sessionId": s_new["id"],
+                "charIds": ["naiwa"],
+                "creationType": "scene",
+                "styleMode": "world",
+                "worldId": "azure_horizon",
+                "scenePresetId": "azure_lake",
+                "createNewRun": True,
+                "channel": "cloud_ref",
+            },
+            timeout=5,
+        )
+        self.assertEqual(g2.status_code, 202, g2.text)
+        j2 = self._wait_job(g2.json()["id"])
+        self.assertEqual(j2["status"], "completed")
+        sess_after_g2 = self.server.storage.get_session(s_new["id"])
+        assert sess_after_g2 is not None
+        self.assertEqual(len(sess_after_g2["runs"]), 2)
+        self.assertEqual(sess_after_g2["runs"][1]["params"]["scenePresetId"], "azure_lake")
+
+        # --- UP-12: deleting sole item of a protected active run preserves the run ---
+        s_prot = requests.post(f"{self.base}/api/sessions", json={"charIds": ["naiwa"]}, timeout=5).json()
+        p_sid, p_rid, _, _ = self.server.storage.begin_run_in_session(s_prot["id"], {"charIds": ["naiwa"]})
+        p_img = self.server.storage.outputs_dir / "prot_1.png"
+        Image.new("RGB", (64, 64), (10, 20, 30)).save(p_img, "PNG")
+        self.server.storage.append_item_to_run(
+            p_sid, p_rid, {"id": "w_prot_1", "charId": "naiwa", "label": "保护测试", "image": "data/outputs/prot_1.png"}
+        )
+        ev_prot = threading.Event()
+        with self.server.jobs._lock:
+            self.server.jobs._jobs["j_prot_active"] = {
+                "id": "j_prot_active",
+                "status": "running",
+                "sessionId": p_sid,
+                "runId": p_rid,
+                "items": [],
+            }
+            self.server.jobs._cancels["j_prot_active"] = ev_prot
+        try:
+            del_prot = requests.delete(f"{self.base}/api/works/w_prot_1", timeout=5)
+            self.assertEqual(del_prot.status_code, 200)
+            self.assertEqual(del_prot.json()["deleted"], 1)
+            self.assertFalse(ev_prot.is_set())
+            self.assertIsNotNone(self.server.storage.get_run_index(p_sid, p_rid))
+        finally:
+            with self.server.jobs._lock:
+                self.server.jobs._jobs.pop("j_prot_active", None)
+                self.server.jobs._cancels.pop("j_prot_active", None)
+
+        # --- UP-13 & UP-37: replaceActive scopes to replaceSessionId and returns cancelledJobIds ---
+        s_a = requests.post(f"{self.base}/api/sessions", json={"charIds": ["naiwa"]}, timeout=5).json()["id"]
+        s_b = requests.post(f"{self.base}/api/sessions", json={"charIds": ["naiwa"]}, timeout=5).json()["id"]
+        with self.server.jobs._lock:
+            self.server.jobs._jobs["j_sess_a"] = {
+                "id": "j_sess_a", "status": "queued", "sessionId": s_a, "runId": None, "rerollWorkId": None, "items": []
+            }
+            self.server.jobs._cancels["j_sess_a"] = threading.Event()
+            self.server.jobs._jobs["j_sess_b"] = {
+                "id": "j_sess_b", "status": "queued", "sessionId": s_b, "runId": None, "rerollWorkId": None, "items": []
+            }
+            self.server.jobs._cancels["j_sess_b"] = threading.Event()
+        rep_r = requests.post(
+            f"{self.base}/api/generate",
+            json={
+                "sessionId": s_a,
+                "replaceActive": True,
+                "replaceSessionId": s_a,
+                "charIds": ["naiwa"],
+                "channel": "cloud_ref",
+            },
+            timeout=5,
+        )
+        self.assertEqual(rep_r.status_code, 202, rep_r.text)
+        self.assertIn("j_sess_a", rep_r.json()["cancelledJobIds"])
+        self.assertNotIn("j_sess_b", rep_r.json()["cancelledJobIds"])
+        self.assertEqual(self.server.jobs._jobs["j_sess_b"]["status"], "queued")
+        self._wait_job(rep_r.json()["id"])
+        with self.server.jobs._lock:
+            self.server.jobs._jobs.pop("j_sess_a", None)
+            self.server.jobs._cancels.pop("j_sess_a", None)
+            self.server.jobs._jobs.pop("j_sess_b", None)
+            self.server.jobs._cancels.pop("j_sess_b", None)
+
+        # --- UP-38: DELETE /runs/<rid> returns 200 when cancel triggers discard_empty_run ---
+        d_sid, d_rid, _, _ = self.server.storage.begin_run_in_session(s_b, {"charIds": ["naiwa"]})
+        with self.server.jobs._lock:
+            self.server.jobs._jobs["j_del_empty"] = {
+                "id": "j_del_empty", "status": "queued", "sessionId": d_sid, "runId": d_rid, "rerollWorkId": None, "items": []
+            }
+            self.server.jobs._cancels["j_del_empty"] = threading.Event()
+        r_del_run = requests.delete(f"{self.base}/api/sessions/{d_sid}/runs/{d_rid}", timeout=5)
+        self.assertEqual(r_del_run.status_code, 200, r_del_run.text)
+        self.assertEqual(r_del_run.json()["deleted"], 1)
+
+        # --- UP-49: single-prefix normalization & duplicate name blocking ---
+        for dup_name in ("奶蛋", "蛋", "奶粉"):
+            self.assertEqual(
+                requests.post(
+                    f"{self.base}/api/custom-characters/preview",
+                    json={"name": dup_name, "trait": "重名测试", "baseCharId": "naiwa", "channel": "cloud_ref"},
+                    timeout=5,
+                ).status_code,
+                400,
+                msg=f"Expected duplicate built-in name {dup_name!r} to be rejected",
+            )
+        p_nn = requests.post(
+            f"{self.base}/api/custom-characters/preview",
+            json={"name": "奶奶", "trait": "慈祥笑脸", "baseCharId": "naiwa", "channel": "cloud_ref"},
+            timeout=5,
+        )
+        self.assertEqual(p_nn.status_code, 200, p_nn.text)
+        self.assertEqual(p_nn.json()["name"], "奶奶")
+        p_nnt = requests.post(
+            f"{self.base}/api/custom-characters/preview",
+            json={"name": "奶奶茶", "trait": "珍珠奶茶色", "baseCharId": "naiwa", "channel": "cloud_ref"},
+            timeout=5,
+        )
+        self.assertEqual(p_nnt.status_code, 200, p_nnt.text)
+        self.assertEqual(p_nnt.json()["name"], "奶奶茶")
+        s_nnt = requests.post(
+            f"{self.base}/api/custom-characters/save",
+            json={
+                "name": p_nnt.json()["name"],
+                "trait": p_nnt.json()["trait"],
+                "baseCharId": p_nnt.json()["baseCharId"],
+                "previewUrl": p_nnt.json()["previewUrl"],
+            },
+            timeout=5,
+        )
+        self.assertEqual(s_nnt.status_code, 201, s_nnt.text)
+        self.assertEqual(
+            requests.post(
+                f"{self.base}/api/custom-characters/preview",
+                json={"name": "奶奶茶", "trait": "重复测试", "baseCharId": "naiwa", "channel": "cloud_ref"},
+                timeout=5,
+            ).status_code,
+            400,
+        )
+        self.assertEqual(
+            requests.post(
+                f"{self.base}/api/custom-characters/save",
+                json={
+                    "name": "奶奶茶",
+                    "trait": "重复测试",
+                    "baseCharId": "naiwa",
+                    "previewUrl": p_nn.json()["previewUrl"],
+                },
+                timeout=5,
+            ).status_code,
+            400,
+        )
+
+        # --- UP-50: ZIP export skips missing/unreadable files and exposes X-Export-Count / X-Skipped-Count ---
+        rz = requests.post(
+            f"{self.base}/api/works/export-zip",
+            json={"workIds": ["w_seed_101", "w_nonexistent_zip"]},
+            timeout=5,
+        )
+        self.assertEqual(rz.status_code, 200, rz.text)
+        self.assertEqual(rz.headers.get("X-Export-Count"), "1")
+        self.assertEqual(rz.headers.get("X-Skipped-Count"), "1")
+        with mock.patch("zipfile.ZipFile.write", side_effect=OSError("disk vanished")):
+            rz_all_fail = requests.post(
+                f"{self.base}/api/works/export-zip",
+                json={"workIds": ["w_seed_101"]},
+                timeout=5,
+            )
+            self.assertEqual(rz_all_fail.status_code, 400)
+
+        # --- UP-51: trash sessionSnapshot.styleRefUrl protection & kind=="run" reconciliation ---
+        ref_url = "data/uploads/ref_trash_keep.png"
+        with self.server.storage._lock:
+            self.server.storage._trash.append(
+                {
+                    "id": "tr_style_keep",
+                    "kind": "work",
+                    "sessionSnapshot": {"styleRefUrl": ref_url},
+                    "items": [],
+                    "mediaUrls": [],
+                }
+            )
+            refs_now = self.server.storage._collect_referenced_data_urls_locked()
+            self.assertIn(ref_url, refs_now)
+            live_sess = next(s for s in self.server.storage._sessions if s.get("runs") and s["runs"][0].get("items"))
+            live_run = live_sess["runs"][0]
+            self.server.storage._trash.append(
+                {
+                    "id": "tr_dup_run",
+                    "kind": "run",
+                    "sessionId": live_sess["id"],
+                    "runId": live_run["id"],
+                    "items": list(live_run["items"]),
+                    "mediaUrls": [],
+                }
+            )
+        self.server.storage._reconcile_trash_with_sessions()
+        self.assertFalse(any(t.get("id") == "tr_dup_run" for t in self.server.storage._trash))
+
 
 if __name__ == "__main__":
     unittest.main()

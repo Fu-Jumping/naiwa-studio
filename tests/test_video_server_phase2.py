@@ -1567,6 +1567,214 @@ class TestVideoServerPhase2(unittest.TestCase):
         self.assertEqual(self.server.video_jobs._jobs[jid]["status"], "completed")
         self.assertTrue(self.server.video_jobs._jobs[jid]["items"][0]["video"].endswith(local_name))
 
+    def test_user_path_audit_video_regressions(self) -> None:
+        from app.video_backends import VideoGenResult
+
+        requests.put(
+            f"{self.base}/api/settings",
+            json={
+                "video_provider": "dashscope_wan",
+                "video_api_base": f"{self.mock.base}/api/v1",
+                "video_api_key": "sk-vtest-12345678",
+                "video_model": "wan2.6-i2v-flash",
+                "allow_private_cloud_relay": True,
+            },
+            timeout=5,
+        )
+
+        # --- UP-14: concurrent retry_recovery_job never double-submits ---
+        sid0 = self.server.storage.list_sessions()[0]["id"]
+        _, rid0, _, _ = self.server.storage.begin_run_in_session(sid0, {"kind": "video", "charIds": ["naiwa"]})
+        rec_jid = "vjob_up14_race"
+        self.server.storage.save_cloud_video_job({
+            "job_id": rec_jid,
+            "task_id": "tid_up14_race",
+            "provider": "dashscope_wan",
+            "model": "wan2.6-i2v-flash",
+            "api_base": f"{self.mock.base}/api/v1",
+            "mode": "t2v",
+            "duration_sec": 2,
+            "resolution": "720P",
+            "session_id": sid0,
+            "run_id": rid0,
+            "char_ids": ["naiwa"],
+            "label": "并发恢复",
+            "submitted_at": time.time(),
+        })
+        submit_calls = 0
+        submit_lock = threading.Lock()
+        barrier = threading.Barrier(4)
+        outcomes: list[tuple[int, dict[str, Any]]] = []
+        errors: list[Exception] = []
+        outcomes_lock = threading.Lock()
+
+        def _fake_pool_submit(fn, *args, **kwargs):
+            nonlocal submit_calls
+            with submit_lock:
+                submit_calls += 1
+            return None
+
+        def _worker():
+            barrier.wait()
+            try:
+                res = self.server.video_jobs.retry_recovery_job(rec_jid)
+                with outcomes_lock:
+                    outcomes.append(res)
+            except Exception as exc:
+                with outcomes_lock:
+                    errors.append(exc)
+
+        with patch.object(self.server.video_jobs._pool, "submit", side_effect=_fake_pool_submit):
+            threads = [threading.Thread(target=_worker) for _ in range(4)]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join(timeout=5.0)
+        self.assertEqual(errors, [])
+        self.assertEqual(submit_calls, 1)
+        codes = sorted(c for c, _ in outcomes)
+        self.assertEqual(codes, [200, 200, 200, 202])
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs.pop(rec_jid, None)
+            self.server.video_jobs._cancels.pop(rec_jid, None)
+        self.server.video_jobs._clear_active_ref_urls(rec_jid)
+        self.server.storage.remove_cloud_video_job(rec_jid)
+
+        # --- UP-17: T2V honors explicit sessionId & charIds and validates/falls back ---
+        s_target = requests.post(f"{self.base}/api/sessions", json={"charIds": ["naifen"]}, timeout=5).json()["id"]
+        captured_t2v: list[Any] = []
+
+        class _CaptureAdapter:
+            api_base = f"{self.mock.base}/api/v1"
+            exact_url = False
+            dialect = "auto"
+            auth_mode = "auto"
+            key_pool_mode = "client_rotate"
+
+            def validate_request(self, req, model):
+                return None
+
+            def generate_video(self, req, out_path, **kwargs):
+                captured_t2v.append(req)
+                out_path.write_bytes(self.mp4_bytes)
+                return VideoGenResult(
+                    mp4_path=out_path, provider="dashscope_wan", model=req.model, task_id="tid_cap_t2v",
+                    duration_sec=req.duration_sec, resolution=req.resolution, has_audio=False,
+                    elapsed_sec=0.1, bytes_size=len(self.mp4_bytes), source_url="", is_hls=False, warnings=[],
+                )
+
+            mp4_bytes = self.mock.mp4_bytes
+
+        with patch("app.server.create_video_backend", return_value=_CaptureAdapter()):
+            bad_sess = requests.post(
+                f"{self.base}/api/video/generate",
+                json={"mode": "t2v", "model": "wan2.6-t2v", "durationSec": 2, "sessionId": "s_missing_xyz"},
+                timeout=5,
+            )
+            self.assertEqual(bad_sess.status_code, 400)
+
+            ok_t2v = requests.post(
+                f"{self.base}/api/video/generate",
+                json={"mode": "t2v", "model": "wan2.6-t2v", "durationSec": 2, "sessionId": s_target, "charIds": ["naifen"]},
+                timeout=5,
+            )
+            self.assertEqual(ok_t2v.status_code, 202, ok_t2v.text)
+            j_t2v = self._wait_job(ok_t2v.json()["id"])
+            self.assertEqual(j_t2v["status"], "completed", j_t2v)
+            self.assertEqual(j_t2v["sessionId"], s_target)
+            self.assertEqual(j_t2v["items"][0]["charId"], "naifen")
+
+            fb_t2v = requests.post(
+                f"{self.base}/api/video/generate",
+                json={"mode": "t2v", "model": "wan2.6-t2v", "durationSec": 2, "sessionId": s_target, "charIds": ["deleted_999"]},
+                timeout=5,
+            )
+            self.assertEqual(fb_t2v.status_code, 202, fb_t2v.text)
+            j_fb = self._wait_job(fb_t2v.json()["id"])
+            self.assertEqual(j_fb["status"], "completed", j_fb)
+            self.assertEqual(j_fb["items"][0]["charId"], self.server.presets.defaults["char_id"])
+
+        # --- UP-20: cancel_jobs_for_works protects remote-billed & running soft-delete jobs ---
+        def _mk_vjob(jid: str, status: str, remote_tid: str) -> threading.Event:
+            ev = threading.Event()
+            with self.server.video_jobs._lock:
+                self.server.video_jobs._jobs[jid] = {
+                    "id": jid, "status": status, "remoteTaskId": remote_tid,
+                    "sessionId": None, "runId": None,
+                    "sourceWorkId": "w_up20_src", "_referencedWorkIds": ["w_up20_src"], "items": [],
+                }
+                self.server.video_jobs._cancels[jid] = ev
+            return ev
+
+        ev_billed = _mk_vjob("v_billed", "running", "tid_paid")
+        ev_run_unsub = _mk_vjob("v_run_unsub", "running", "")
+        ev_queued = _mk_vjob("v_queued", "queued", "")
+        self.server.video_jobs.cancel_jobs_for_works(["w_up20_src"], hard_delete=False)
+        self.assertFalse(ev_billed.is_set())
+        self.assertFalse(ev_run_unsub.is_set())
+        self.assertTrue(ev_queued.is_set())
+        self.server.video_jobs.cancel_jobs_for_works(["w_up20_src"], hard_delete=True)
+        self.assertFalse(ev_billed.is_set())
+        self.assertTrue(ev_run_unsub.is_set())
+        with self.server.video_jobs._lock:
+            for k in ("v_billed", "v_run_unsub", "v_queued"):
+                self.server.video_jobs._jobs.pop(k, None)
+                self.server.video_jobs._cancels.pop(k, None)
+
+        # --- UP-42: useOriginalImage picks uncaptioned image & active URLs protected without deadlock ---
+        orig_p = self.server.storage.outputs_dir / "up42_orig.png"
+        cap_p = self.server.storage.captioned_dir / "up42_cap.png"
+        Image.new("RGB", (64, 64), (100, 120, 140)).save(orig_p, "PNG")
+        Image.new("RGB", (64, 64), (200, 80, 80)).save(cap_p, "PNG")
+        _, u_rid, _, _ = self.server.storage.begin_run_in_session(s_target, {"charIds": ["naiwa"]})
+        self.server.storage.append_item_to_run(
+            s_target, u_rid, {
+                "id": "w_up42", "charId": "naiwa", "label": "原图开关",
+                "image": "data/outputs/up42_orig.png", "captionedImage": "data/captioned/up42_cap.png",
+            }
+        )
+        gate_in_gen = threading.Event()
+        release_gen = threading.Event()
+        captured_i2v: list[Any] = []
+
+        class _OrigCheckAdapter(_CaptureAdapter):
+            def generate_video(self, req, out_path, **kwargs):
+                captured_i2v.append(req)
+                gate_in_gen.set()
+                release_gen.wait(timeout=5.0)
+                return super().generate_video(req, out_path, **kwargs)
+
+        with patch("app.server.create_video_backend", return_value=_OrigCheckAdapter()):
+            rv_orig = requests.post(
+                f"{self.base}/api/video/generate",
+                json={"mode": "i2v", "model": "wan2.6-i2v-flash", "sourceWorkId": "w_up42", "durationSec": 2, "useOriginalImage": True},
+                timeout=5,
+            )
+            self.assertEqual(rv_orig.status_code, 202, rv_orig.text)
+            self.assertTrue(gate_in_gen.wait(timeout=5.0))
+            with self.server.storage._lock:
+                refs_protected = self.server.storage._collect_referenced_data_urls_locked()
+            self.assertIn("data/outputs/up42_orig.png", refs_protected)
+            release_gen.set()
+            j_orig = self._wait_job(rv_orig.json()["id"])
+            self.assertEqual(j_orig["status"], "completed")
+            self.assertEqual(captured_i2v[0].first_frame, orig_p.resolve())
+            self.assertEqual(self.server.video_jobs._jobs[j_orig["id"]]["_referencedUrls"], ["data/outputs/up42_orig.png"])
+            self.assertNotIn("data/outputs/up42_orig.png", self.server.video_jobs.get_active_referenced_urls())
+
+            captured_i2v.clear()
+            gate_in_gen.clear()
+            release_gen.set()
+            rv_cap = requests.post(
+                f"{self.base}/api/video/generate",
+                json={"mode": "i2v", "model": "wan2.6-i2v-flash", "sourceWorkId": "w_up42", "durationSec": 2, "useOriginalImage": False},
+                timeout=5,
+            )
+            self.assertEqual(rv_cap.status_code, 202, rv_cap.text)
+            j_cap2 = self._wait_job(rv_cap.json()["id"])
+            self.assertEqual(j_cap2["status"], "completed")
+            self.assertEqual(captured_i2v[0].first_frame, cap_p.resolve())
+
 
 if __name__ == "__main__":
     unittest.main()

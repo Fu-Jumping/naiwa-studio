@@ -2051,6 +2051,75 @@ class TestCaptionStudio(unittest.TestCase):
             captioner.render_captioned_image(ext_src, out_q, "topstroke", "测试?字")
             self.assertTrue(_images_differ(out_ext, out_q))
 
+    def test_user_path_audit_caption_regressions(self) -> None:
+        from app.server import create_server
+
+        srv = create_server(host="127.0.0.1", port=0, repo_root=REPO_ROOT, data_dir=self.work_dir / "up_cap_data")
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        th = threading.Thread(target=srv.serve_forever, daemon=True)
+        th.start()
+        try:
+            src_img = srv.storage.outputs_dir / "up_cap_src.png"
+            Image.new("RGB", (320, 320), (220, 230, 240)).save(src_img, "PNG")
+            sid = srv.storage.list_sessions()[0]["id"]
+            _, rid, _, _ = srv.storage.begin_run_in_session(sid, {"charIds": ["naiwa"]})
+            srv.storage.append_item_to_run(
+                sid, rid, {"id": "w_up_cap_1", "charId": "naiwa", "label": "双梗测试图", "image": "data/outputs/up_cap_src.png"}
+            )
+            srv.storage.append_item_to_run(
+                sid, rid, {"id": "w_up_cap_2", "charId": "naiwa", "label": "出错目标图", "image": "data/outputs/up_cap_src.png"}
+            )
+
+            # --- UP-23: meme_duet with empty text & non-empty subText keeps text == "" ---
+            duet_payload = {
+                "captionStyle": "meme_duet",
+                "captionText": "下句文案不应复制到上句",
+                "captionConfig": {"style": "meme_duet", "text": "", "subText": "下句文案不应复制到上句"},
+            }
+            r_prev = requests.post(f"{base}/api/works/w_up_cap_1/caption-preview", json=duet_payload, timeout=10)
+            self.assertEqual(r_prev.status_code, 200, r_prev.text)
+            r_cap = requests.post(f"{base}/api/works/w_up_cap_1/caption", json=duet_payload, timeout=10)
+            self.assertEqual(r_cap.status_code, 200, r_cap.text)
+            self.assertEqual(r_cap.json()["captionConfig"]["text"], "")
+            self.assertEqual(r_cap.json()["captionConfig"]["subText"], "下句文案不应复制到上句")
+
+            # --- UP-47: batch caption returns skippedIds and names failing item on error ---
+            r_batch = requests.post(
+                f"{base}/api/works/batch-caption",
+                json={
+                    "workIds": ["w_up_cap_1", "w_missing_cap"],
+                    "captionStyle": "meme_duet",
+                    "captionText": "只放底部",
+                    "captionConfig": {"style": "meme_duet", "text": "", "subText": "只放底部"},
+                },
+                timeout=10,
+            )
+            self.assertEqual(r_batch.status_code, 200, r_batch.text)
+            bj = r_batch.json()
+            self.assertEqual(bj["updated"], 1)
+            self.assertEqual(bj["skippedIds"], ["w_missing_cap"])
+            self.assertEqual(bj["items"][0]["captionConfig"]["text"], "")
+
+            real_render = captioner.render_captioned_image
+            calls = {"n": 0}
+
+            def _boom_second(*args, **kwargs):
+                calls["n"] += 1
+                if calls["n"] == 2:
+                    raise RuntimeError("boom!")
+                return real_render(*args, **kwargs)
+
+            with mock.patch("app.storage.render_captioned_image", side_effect=_boom_second):
+                with self.assertRaises(RuntimeError) as ctx:
+                    srv.storage.batch_apply_work_caption(["w_up_cap_1", "w_up_cap_2"], "redbar", "测试")
+            self.assertIn("出错目标图", str(ctx.exception))
+            self.assertIn("w_up_cap_2", str(ctx.exception))
+        finally:
+            srv.shutdown_workers(timeout=2.0)
+            srv.shutdown()
+            srv.server_close()
+            th.join(timeout=2.0)
+
 
 if __name__ == "__main__":
     unittest.main()
