@@ -72,7 +72,6 @@
       });
       renderAssetsView();
       initCrossTabSync();
-      state.bootReady = true;
 
       try {
         const instSt = await apiJson("/api/setup/install-status", { timeoutMs: 8000 });
@@ -103,7 +102,7 @@
 
       // Check jobs that were pending before F5 and already finished/failed during reload (UP-40)
       let recoveredTerminalJob = null;
-      if (!hasActiveJobs && tabSnap?.pendingJobIds?.length) {
+      if (tabSnap?.pendingJobIds?.length) {
         const activeIdSet = new Set([...activeImgJobs, ...activeVidJobs].map((j) => j?.id).filter(Boolean));
         const missingIds = tabSnap.pendingJobIds.filter((id) => !activeIdSet.has(id));
         for (const mid of missingIds) {
@@ -178,7 +177,12 @@
         }
       }
 
-      if (tabSnap?.autoPostCaption && tabSnap.autoPostCaption.style !== "none") {
+      if (
+        tabSnap?.autoPostCaption &&
+        tabSnap.autoPostCaption.style !== "none" &&
+        tabSnap.activeSessionId &&
+        state.activeSessionId === tabSnap.activeSessionId
+      ) {
         state.autoPostCaption = { ...tabSnap.autoPostCaption };
         if (typeof syncAutoCaptionUI === "function") syncAutoCaptionUI();
       }
@@ -191,22 +195,23 @@
         state.activeJob = firstJob;
         if (state.activeImageJobs instanceof Map) state.activeImageJobs.set(firstJob.id, firstJob);
         state.jobStartedAt = Number(firstJob.createdAt) > 0 ? Math.round(Number(firstJob.createdAt) * 1000) : Date.now();
-        const extraCloudRunningIds = [];
+        const extraActivePollIds = [];
         for (const extraJob of activeImgJobs.slice(1)) {
           if (!extraJob?.id) continue;
           if (extraJob.cancelRequested === true) state.cancellingJobIds.add(extraJob.id);
-          if (extraJob.status === "running" && extraJob.channel === "cloud_ref" && state.activeImageJobs instanceof Map) {
+          if ((extraJob.channel === "cloud_ref" || extraJob.status === "running") && state.activeImageJobs instanceof Map) {
             state.activeImageJobs.set(extraJob.id, extraJob);
-            extraCloudRunningIds.push(extraJob.id);
+            extraActivePollIds.push(extraJob.id);
           } else {
             state.queuedJobIds.push(extraJob.id);
             if (extraJob.runId) queuedJobRunIds.set(extraJob.id, extraJob.runId);
+            if (extraJob.sessionId) queuedJobSessionIds.set(extraJob.id, extraJob.sessionId);
           }
         }
         acquireWakeLockIfEnabled();
         syncStudioUI();
         startPollingJob(firstJob.id);
-        extraCloudRunningIds.forEach((cid) => startPollingJob(cid));
+        extraActivePollIds.forEach((jid) => startPollingJob(jid));
       }
       if (hasActiveVideoJobs) {
         activeVidJobs.forEach((vj) => {
@@ -220,6 +225,7 @@
         ensureVideoPolling();
       }
       saveTabSessionSnapshot();
+      state.bootReady = true;
       // Refresh recovery badge silently if button exists
       if (typeof loadRecoveryJobs === "function" && $("#open-recovery-jobs-btn")) {
         loadRecoveryJobs({ silent: true });

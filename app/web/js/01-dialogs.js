@@ -268,12 +268,12 @@
     return supportsDisplayTransition;
   }
 
-  function closeDialogSmooth(dialog) {
+  function closeDialogSmooth(dialog, opts = {}) {
     if (!dialog || !dialog.open) return Promise.resolve();
     if (
       dialog.id === "post-caption-dialog" &&
-      ((typeof isCaptionApplying === "function" && isCaptionApplying()) ||
-        Boolean(state?.isApplyingCaption) ||
+      !opts?.force &&
+      (Boolean(state?.isApplyingCaption) ||
         (typeof isApplyingCaption !== "undefined" && Boolean(isApplyingCaption)))
     ) {
       return Promise.resolve();

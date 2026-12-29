@@ -175,6 +175,7 @@
     bootReady: false,
     isLocalInstallRunning: false,
     isApplyingCaption: false,
+    postCapPendingCloseAfterApply: false,
     selectedCharIds: ["naiwa"],
     genMode: "single",
     genCount: 1,
@@ -300,6 +301,7 @@
   const videoJobFailCounts = new Map();
   const videoJobStartedAts = new Map();
   const queuedJobRunIds = new Map();
+  const queuedJobSessionIds = new Map();
   let wakeLockSentinel = null;
   let enhanceToken = 0;
   let ccPreviewSeq = 0;
@@ -945,6 +947,11 @@
           if (isJobRunningStatus(j) && jid) pendingSet.add(jid);
         }
       }
+      if (state.activeVideoJobs instanceof Map) {
+        for (const [jid, vj] of state.activeVideoJobs.entries()) {
+          if (isJobRunningStatus(vj) && jid) pendingSet.add(jid);
+        }
+      }
       if (Array.isArray(state.queuedJobIds)) {
         state.queuedJobIds.forEach((jid) => { if (jid) pendingSet.add(jid); });
       }
@@ -1203,7 +1210,7 @@
 
   function isDashScopePublicHost(urlStr) {
     try {
-      const host = new URL(String(urlStr || "").trim()).hostname.toLowerCase();
+      const host = new URL(String(urlStr || "").trim()).hostname.replace(/\.+$/, "").toLowerCase();
       return host === "dashscope.aliyuncs.com" || host === "dashscope-intl.aliyuncs.com";
     } catch (_) {
       return false;
@@ -1700,9 +1707,11 @@
     const rmSet = new Set((removedWorkIds || []).filter(Boolean));
     rmSet.forEach((id) => state.deletedWorkIds.add(id));
     const list = Array.isArray(freshSessions) ? freshSessions : sessions;
+    const validSessionIds = new Set();
     const validRunIds = new Set();
     const validWorkIds = new Set();
     list.forEach((s) => {
+      if (s?.id) validSessionIds.add(s.id);
       (s.runs || []).forEach((r) => {
         if (r?.id) validRunIds.add(r.id);
         (r.items || []).forEach((it) => { if (it?.id) validWorkIds.add(it.id); });
@@ -1715,13 +1724,16 @@
         const deadRun = imgJob?.runId && !validRunIds.has(imgJob.runId);
         const deadReroll = imgJob?.rerollWorkId && (rmSet.has(imgJob.rerollWorkId) || !validWorkIds.has(imgJob.rerollWorkId));
         if (deadRun || deadReroll) {
-          state.activeImageJobs.delete(jid);
-          state.cancellingJobIds?.delete(jid);
-          if (typeof stopSingleImagePoll === "function") stopSingleImagePoll(jid);
-          if (state.activeJob?.id === jid) {
-            if (typeof stopPolling === "function") stopPolling();
-            state.activeJob = null;
-            state.jobStartedAt = 0;
+          if (typeof _dropTrackedImageJob === "function") {
+            _dropTrackedImageJob(jid);
+          } else {
+            state.activeImageJobs.delete(jid);
+            state.cancellingJobIds?.delete(jid);
+            if (typeof stopSingleImagePoll === "function") stopSingleImagePoll(jid);
+            if (state.activeJob?.id === jid) {
+              state.activeJob = null;
+              state.jobStartedAt = 0;
+            }
           }
           activeChanged = true;
         }
@@ -1731,10 +1743,15 @@
       const deadRun = state.activeJob.runId && !validRunIds.has(state.activeJob.runId);
       const deadReroll = state.activeJob.rerollWorkId && (rmSet.has(state.activeJob.rerollWorkId) || !validWorkIds.has(state.activeJob.rerollWorkId));
       if (deadRun || deadReroll) {
-        if (typeof stopPolling === "function") stopPolling();
-        state.cancellingJobIds?.delete(state.activeJob.id);
-        state.activeJob = null;
-        state.jobStartedAt = 0;
+        const deadId = state.activeJob.id;
+        if (deadId && typeof _dropTrackedImageJob === "function") {
+          _dropTrackedImageJob(deadId);
+        } else {
+          if (deadId && typeof stopSingleImagePoll === "function") stopSingleImagePoll(deadId);
+          state.cancellingJobIds?.delete(deadId);
+          state.activeJob = null;
+          state.jobStartedAt = 0;
+        }
         activeChanged = true;
       }
     }
@@ -1750,8 +1767,10 @@
     if (Array.isArray(state.queuedJobIds) && state.queuedJobIds.length) {
       state.queuedJobIds = state.queuedJobIds.filter((jid) => {
         const rid = queuedJobRunIds.get(jid);
-        if (rid && !validRunIds.has(rid)) {
+        const sid = queuedJobSessionIds.get(jid);
+        if ((rid && !validRunIds.has(rid)) || (sid && !validSessionIds.has(sid))) {
           queuedJobRunIds.delete(jid);
+          queuedJobSessionIds.delete(jid);
           return false;
         }
         return true;
@@ -1771,11 +1790,16 @@
       syncLegacyActiveVideoJob();
     }
     if (state.postCapTargetId && (rmSet.has(state.postCapTargetId) || !validWorkIds.has(state.postCapTargetId))) {
-      state.postCapTargetId = null;
-      state.postCapBatchIds = [];
-      state.postCapSelection = null;
-      if ($("#post-caption-dialog")?.open && typeof closeDialogSmooth === "function") {
-        closeDialogSmooth($("#post-caption-dialog"));
+      if (state.isApplyingCaption || (typeof isApplyingCaption !== "undefined" && Boolean(isApplyingCaption))) {
+        state.postCapPendingCloseAfterApply = true;
+      } else {
+        state.postCapPendingCloseAfterApply = false;
+        state.postCapTargetId = null;
+        state.postCapBatchIds = [];
+        state.postCapSelection = null;
+        if ($("#post-caption-dialog")?.open && typeof closeDialogSmooth === "function") {
+          closeDialogSmooth($("#post-caption-dialog"));
+        }
       }
     } else if (Array.isArray(state.postCapBatchIds) && state.postCapBatchIds.length) {
       const prevLen = state.postCapBatchIds.length;
@@ -1792,11 +1816,42 @@
     }
     if (activeChanged) {
       releaseWakeLockIfIdle();
-      if (state.queuedJobIds.length > 0 && !state.activeJob && typeof startPollingJob === "function") {
-        const nextJobId = state.queuedJobIds.shift();
-        queuedJobRunIds.delete(nextJobId);
-        state.jobStartedAt = Date.now();
-        startPollingJob(nextJobId, { fromQueue: true });
+      if (state.queuedJobIds.length > 0) {
+        if (typeof _advanceLocalQueueImmediately === "function") {
+          _advanceLocalQueueImmediately();
+        } else if (typeof startPollingJob === "function") {
+          const hasRunningLocal =
+            state.activeImageJobs instanceof Map &&
+            [...state.activeImageJobs.values()].some((j) => j && j.channel !== "cloud_ref" && isJobRunningStatus(j));
+          if (!hasRunningLocal) {
+            const nextJobId = state.queuedJobIds.shift();
+            const nextRunId = queuedJobRunIds.get(nextJobId) || null;
+            const nextSessionId = queuedJobSessionIds.get(nextJobId) || null;
+            queuedJobRunIds.delete(nextJobId);
+            queuedJobSessionIds.delete(nextJobId);
+            const placeholder = {
+              id: nextJobId,
+              runId: nextRunId,
+              sessionId: nextSessionId,
+              channel: "local_qwen",
+              status: "queued",
+              stageText: "即将开始生成…",
+              totalCount: 1,
+              completedCount: 0,
+              stepCurrent: 0,
+              stepTotal: 100,
+            };
+            if (typeof trackImageJob === "function") {
+              trackImageJob(placeholder, Date.now());
+            } else {
+              if (state.activeImageJobs instanceof Map) state.activeImageJobs.set(nextJobId, placeholder);
+              state.activeJob = placeholder;
+              state.jobStartedAt = Date.now();
+            }
+            if (typeof saveTabSessionSnapshot === "function") saveTabSessionSnapshot();
+            startPollingJob(nextJobId, { fromQueue: true });
+          }
+        }
       }
     }
   }
@@ -1881,7 +1936,13 @@
       }
     }
     state.draftVersionSessionId = null;
-    enhanceToken += 1;
+    if (typeof bumpEnhanceToken === "function") {
+      bumpEnhanceToken();
+    } else if (typeof enhanceToken === "number") {
+      enhanceToken += 1;
+      if ($("#enhance-btn")) $("#enhance-btn").disabled = false;
+      if ($("#wb-enhance-btn")) $("#wb-enhance-btn").disabled = false;
+    }
     const clamped = Math.max(0, Math.min(newIdx, sess.runs.length - 1));
     sess.activeRunIndex = clamped;
     const run = sess.runs[clamped];

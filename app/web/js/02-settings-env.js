@@ -623,6 +623,22 @@
     if (typeof syncStudioUI === "function") syncStudioUI();
   }
 
+  let _cloudModelFetchAbort = null;
+  let _cloudModelFetchSeq = 0;
+  let _cloudModelFetchBtn = null;
+
+  function abortCloudModelFetch() {
+    _cloudModelFetchSeq += 1;
+    if (_cloudModelFetchAbort) {
+      try { _cloudModelFetchAbort.abort(); } catch (_) {}
+      _cloudModelFetchAbort = null;
+    }
+    if (_cloudModelFetchBtn) {
+      _cloudModelFetchBtn.disabled = false;
+      _cloudModelFetchBtn = null;
+    }
+  }
+
   async function fetchCloudModelList(mode = "image") {
     const isVideo = mode === "video";
     const btn = $(isVideo ? "#fetch-video-models-btn" : "#fetch-cloud-models-btn");
@@ -643,6 +659,11 @@
       hdrInput?.focus();
       return;
     }
+    abortCloudModelFetch();
+    const mySeq = _cloudModelFetchSeq;
+    const ac = new AbortController();
+    _cloudModelFetchAbort = ac;
+    _cloudModelFetchBtn = btn || null;
     if (btn) btn.disabled = true;
     try {
       const payload = {
@@ -660,7 +681,9 @@
         method: "POST",
         body: JSON.stringify(payload),
         timeoutMs: 25000,
+        signal: ac.signal,
       });
+      if (ac.signal.aborted || mySeq !== _cloudModelFetchSeq) return;
       if (!res.ok) {
         const msg = res.message || "拉取模型列表失败";
         if (resBox) { resBox.hidden = false; resBox.className = "cloud-test-result err"; resBox.textContent = msg; }
@@ -709,10 +732,17 @@
       if (resBox) { resBox.hidden = false; resBox.className = "cloud-test-result ok"; resBox.textContent = okMsg; }
       showToast(`已拉取 ${res.model_count ?? models.length} 个模型，点击模型框可下拉选择`);
     } catch (err) {
+      if (ac.signal.aborted || mySeq !== _cloudModelFetchSeq || err?.name === "AbortError") {
+        return;
+      }
       if (resBox) { resBox.hidden = false; resBox.className = "cloud-test-result err"; resBox.textContent = err.message; }
       showToast(err.message);
     } finally {
-      if (btn) btn.disabled = false;
+      if (_cloudModelFetchAbort === ac) {
+        _cloudModelFetchAbort = null;
+        _cloudModelFetchBtn = null;
+        if (btn) btn.disabled = false;
+      }
     }
   }
 

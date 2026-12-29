@@ -16,7 +16,11 @@
       const items = r.items || [];
       const hasStar = items.some((it) => it.starred);
       const isBatch = items.length > 1;
-      const isImgRunning = isJobRunningStatus(state.activeJob) && state.activeJob.runId === r.id && !state.activeJob.rerollWorkId;
+      const isImgRunning = Boolean(
+        typeof getActiveImageJobForRun === "function"
+          ? getActiveImageJobForRun(r.id)
+          : (isJobRunningStatus(state.activeJob) && state.activeJob.runId === r.id && !state.activeJob.rerollWorkId)
+      );
       const isVidRunning = Boolean(getActiveVideoJobForRun(r.id));
       const isLoading = isImgRunning || queuedRunIds.has(r.id) || isVidRunning;
       const isActive = !isDraft && idx === sess.activeRunIndex;
@@ -136,7 +140,13 @@
   function loadSessionIntoState(sess, { preserveDraft = true, restoreDraftRun = false } = {}) {
     if (!sess) return;
     state.draftVersionSessionId = null;
-    if (typeof enhanceToken === "number") enhanceToken += 1;
+    if (typeof bumpEnhanceToken === "function") {
+      bumpEnhanceToken();
+    } else if (typeof enhanceToken === "number") {
+      enhanceToken += 1;
+      if ($("#enhance-btn")) $("#enhance-btn").disabled = false;
+      if ($("#wb-enhance-btn")) $("#wb-enhance-btn").disabled = false;
+    }
     // Only clear unattributed global error; per-session errors stay isolated in state.errorBySessionId (UP-41)
     if (state.errorBySessionId?.has("__global__")) {
       state.errorBySessionId.delete("__global__");
@@ -194,7 +204,13 @@
       if ($("#scene-input")) $("#scene-input").value = nextText;
       if ($("#wb-scene-input")) $("#wb-scene-input").value = nextText;
     }
-    if (typeof enhanceToken === "number") enhanceToken += 1;
+    if (typeof bumpEnhanceToken === "function") {
+      bumpEnhanceToken();
+    } else if (typeof enhanceToken === "number") {
+      enhanceToken += 1;
+      if ($("#enhance-btn")) $("#enhance-btn").disabled = false;
+      if ($("#wb-enhance-btn")) $("#wb-enhance-btn").disabled = false;
+    }
     if (!silent) syncStudioUI();
     return true;
   }
