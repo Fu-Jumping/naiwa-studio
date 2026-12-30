@@ -79,9 +79,15 @@ class TestWebE2E(unittest.TestCase):
 
                 # Typing a description switches the slot back to free description; clearing returns to auto
                 page.locator("#wb-scene-input").fill("在海边堆沙堡")
-                self.assertEqual(page.locator("#wb-scene-preset-label").inner_text().strip(), "自由描述")
+                page.wait_for_function(
+                    "() => document.querySelector('#wb-scene-preset-label')?.textContent.trim() === '自由描述'",
+                    timeout=5000,
+                )
                 page.locator("#wb-scene-input").fill("")
-                self.assertEqual(page.locator("#wb-scene-preset-label").inner_text().strip(), "自动场景")
+                page.wait_for_function(
+                    "() => document.querySelector('#wb-scene-preset-label')?.textContent.trim() === '自动场景'",
+                    timeout=5000,
+                )
 
                 # Impressionist oil + bamboo fishing rod with no scene should land on the waterside pond scene
                 page.locator("#wb-world-grid [data-world-id='impressionist_oil']").click()

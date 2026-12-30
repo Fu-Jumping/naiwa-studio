@@ -1277,12 +1277,14 @@ class TestSetupConfiguration(unittest.TestCase):
         if os.name == "nt":
             with self.assertRaises(RuntimeError):
                 runner.start_sdcpp(str(tmp_path / "sd_s"))
+            with self.assertRaises(RuntimeError):
+                runner.start_ffmpeg(str(tmp_path / "ff_s"))
         else:
-            # Low-VRAM engine one-click download is Windows-only; other platforms fail fast with ValueError
+            # One-click sdcpp / FFmpeg downloads ship Windows builds only; other platforms fail fast
             with self.assertRaises(ValueError):
                 runner.start_sdcpp(str(tmp_path / "sd_s"))
-        with self.assertRaises(RuntimeError):
-            runner.start_ffmpeg(str(tmp_path / "ff_s"))
+            with self.assertRaises(ValueError):
+                runner.start_ffmpeg(str(tmp_path / "ff_s"))
 
         pid_file = tmp_path / "gc.pid"
         parent_code = (
