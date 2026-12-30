@@ -2,7 +2,7 @@
   "use strict";
 
   const rootEl = document.documentElement;
-  const appVersion = rootEl.getAttribute("data-version") || "0.1.2";
+  const appVersion = rootEl.getAttribute("data-version") || "0.1.3";
 
   const PREVIEWS = [
     {

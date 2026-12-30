@@ -11,10 +11,10 @@
 One chubby yellow frog plus 7 round relatives running offline on your PC for free—<br>
 No prompt witchcraft · Zero background lock-in · Armless Naidan never sprouts surprise hands · Quadruped Naigou keeps its signature no-nose grin!
 
-**[🌐 Website](https://fu-jumping.github.io/naiwa-studio/)** · **[📦 Download Windows Portable (v0.1.2)](https://github.com/Fu-Jumping/naiwa-studio/releases/latest)** · [✨ Showcase](#-studio-screenshots--real-local-gpu-showcase) · [🧩 Meet the Cast](#-built-in-assets-schema_version-20) · [🚀 Quickstart](#-quickstart-desktop-window-standalone-exe-or-browser) · [简体中文](README.md)
+**[🌐 Website](https://fu-jumping.github.io/naiwa-studio/)** · **[📦 Download Windows Portable (v0.1.3)](https://github.com/Fu-Jumping/naiwa-studio/releases/latest)** · [✨ Showcase](#-studio-screenshots--real-local-gpu-showcase) · [🧩 Meet the Cast](#-built-in-assets-schema_version-20) · [🚀 Quickstart](#-quickstart-desktop-window-standalone-exe-or-browser) · [简体中文](README.md)
 
 <p>
-  <a href="https://github.com/Fu-Jumping/naiwa-studio/releases/latest"><img src="assets/badges/release.svg" height="24" alt="Release v0.1.2" /></a>
+  <a href="https://github.com/Fu-Jumping/naiwa-studio/releases/latest"><img src="assets/badges/release.svg" height="24" alt="Release v0.1.3" /></a>
   <a href="https://github.com/Fu-Jumping/naiwa-studio/actions"><img src="assets/badges/ci.svg" height="24" alt="CI Win & Ubuntu" /></a>
   <a href="#-engine-configuration-guided-setup-one-click-install-or-env"><img src="assets/badges/gpu-en.svg" height="24" alt="Local GPU 4GB+ NV/AMD/Intel" /></a>
   <a href="#-built-in-assets-schema_version-20"><img src="assets/badges/presets-en.svg" height="24" alt="8 Chars 18 Styles 45 Scenes" /></a>
@@ -99,7 +99,7 @@ No prompt witchcraft · Zero background lock-in · Armless Naidan never sprouts 
 
 ## 🚀 Quickstart (Desktop Window, Standalone `.exe`, or Browser)
 
-> **Just want to jump in?** Windows users can grab the pre-built [v0.1.2 Portable ZIP from GitHub Releases](https://github.com/Fu-Jumping/naiwa-studio/releases/latest) (includes both local engines, the Caption Studio, plus diagnostics export and update notifications—unzip and double-click `NaiwaStudio.exe`, no Python required; click **More info → Run anyway** if SmartScreen prompts for the unsigned `.exe`).
+> **Just want to jump in?** Windows users can grab the pre-built [v0.1.3 Portable ZIP from GitHub Releases](https://github.com/Fu-Jumping/naiwa-studio/releases/latest) (includes both local engines, the Caption Studio, plus diagnostics export and update notifications—unzip and double-click `NaiwaStudio.exe`, no Python required; click **More info → Run anyway** if SmartScreen prompts for the unsigned `.exe`).
 
 ### Option 1: Native Frameless Desktop Window (Recommended on Windows)
 
