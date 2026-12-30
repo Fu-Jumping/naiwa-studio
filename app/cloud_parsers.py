@@ -565,6 +565,34 @@ def decode_wild_base64(raw: str, *, max_decoded_bytes: int = _DEFAULT_MAX_DECODE
     return decoded
 
 
+_MAX_UNWRAP_NESTING_DEPTH = 64
+
+
+def _json_exceeds_nesting_limit(text: str, limit: int) -> bool:
+    """Linear scan: report whether bracket nesting in `text` exceeds `limit` (ignores string literals)."""
+    depth = 0
+    in_str = False
+    escaped = False
+    for ch in text:
+        if in_str:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch in "[{":
+            depth += 1
+            if depth > limit:
+                return True
+        elif ch in "]}":
+            depth -= 1
+    return False
+
+
 def unwrap_nested_json(obj: Any, max_depth: int = 3, _tree_depth: int = 12, max_str_bytes: int = 16_000_000) -> Any:
     """Recursively parse embedded JSON strings (e.g. Kie.ai `data.resultJson`) separating tree vs unwrap depth."""
     if max_depth <= 0 or _tree_depth <= 0:
@@ -576,7 +604,7 @@ def unwrap_nested_json(obj: Any, max_depth: int = 3, _tree_depth: int = 12, max_
     if isinstance(obj, str):
         s = obj.strip()
         if (s.startswith("{") and s.endswith("}")) or (s.startswith("[") and s.endswith("]")):
-            if len(s) <= max_str_bytes:
+            if len(s) <= max_str_bytes and not _json_exceeds_nesting_limit(s, _MAX_UNWRAP_NESTING_DEPTH):
                 try:
                     parsed = json.loads(s)
                     return unwrap_nested_json(parsed, max_depth - 1, _tree_depth - 1, max_str_bytes=max_str_bytes)

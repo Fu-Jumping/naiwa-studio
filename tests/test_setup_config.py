@@ -178,9 +178,9 @@ class TestSetupConfiguration(unittest.TestCase):
             self.assertFalse(env2["local_ready"])
             self.assertEqual(env2["recommended_channel"], "local_qwen")
 
-        # Health endpoint exposes synced v0.1.2 version; demo channel rejected; legacy settings.json sanitized
+        # Health endpoint exposes synced v0.1.3 version; demo channel rejected; legacy settings.json sanitized
         health = requests.get(f"{self.base}/api/health", timeout=5).json()
-        self.assertEqual(health["version"], "0.1.2")
+        self.assertEqual(health["version"], "0.1.3")
         self.assertEqual(
             requests.put(f"{self.base}/api/settings", json={"channel": "demo"}, timeout=5).status_code,
             400,
@@ -1187,6 +1187,8 @@ class TestSetupConfiguration(unittest.TestCase):
             d3.mkdir(parents=True)
             sentinel = d3 / "settings.json"
             sentinel.write_text('{"cloud_model":"keep"}', encoding="utf-8")
+            # StudioStorage resolves data_dir; compare against the resolved path so Windows short paths / casing match
+            sentinel = sentinel.resolve()
             orig_read = Path.read_text
 
             def _boom_read(p_self: Path, *args, **kwargs):
@@ -1272,8 +1274,13 @@ class TestSetupConfiguration(unittest.TestCase):
         runner.shutdown(timeout=0.5)
         with self.assertRaises(RuntimeError):
             runner.start(tmp_path / "qil.exe", str(tmp_path / "m_s"))
-        with self.assertRaises(RuntimeError):
-            runner.start_sdcpp(str(tmp_path / "sd_s"))
+        if os.name == "nt":
+            with self.assertRaises(RuntimeError):
+                runner.start_sdcpp(str(tmp_path / "sd_s"))
+        else:
+            # Low-VRAM engine one-click download is Windows-only; other platforms fail fast with ValueError
+            with self.assertRaises(ValueError):
+                runner.start_sdcpp(str(tmp_path / "sd_s"))
         with self.assertRaises(RuntimeError):
             runner.start_ffmpeg(str(tmp_path / "ff_s"))
 
@@ -1295,8 +1302,10 @@ class TestSetupConfiguration(unittest.TestCase):
             time.sleep(0.3)
             self.assertIsNotNone(parent.poll())
             if os.name == "nt":
-                chk = subprocess.run(["tasklist", "/FI", f"PID eq {gc_pid}"], capture_output=True, text=True)
-                self.assertNotIn(str(gc_pid), chk.stdout)
+                chk = subprocess.run(["tasklist", "/FI", f"PID eq {gc_pid}"], capture_output=True)
+                # tasklist output is localized (e.g. GBK on zh-CN Windows); decode leniently instead of text=True
+                chk_out = chk.stdout.decode("mbcs", errors="replace")
+                self.assertNotIn(str(gc_pid), chk_out)
         finally:
             if gc_pid and os.name == "nt":
                 subprocess.run(["taskkill", "/F", "/PID", str(gc_pid)], capture_output=True)

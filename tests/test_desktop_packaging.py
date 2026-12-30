@@ -1305,6 +1305,7 @@ class TestDesktopPackaging(unittest.TestCase):
             self.assertTrue(api2.close())
             self.assertEqual(spy2.destroy_calls, 1)
 
+    @unittest.skipUnless(sys.platform == "win32", "uses Windows-only ctypes.windll MessageBoxW")
     def test_up55_ui_thread_modal_reentrant_handle_closing_no_deadlock(self) -> None:
         import threading
         from app.process_registry import get_global_process_registry

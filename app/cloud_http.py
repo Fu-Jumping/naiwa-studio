@@ -2386,9 +2386,15 @@ def execute_cancellable_request(
             raise InterruptedError("已取消云端请求")
     if "exc" in req_box:
         _close_session_safely(sess)
-        if cancel_event.is_set():
+        if cancel_event.is_set() or aborted.is_set():
             raise InterruptedError("已取消云端请求") from req_box["exc"]
         raise req_box["exc"]
+    # Cancellation may land after the request thread has already finished (or was aborted
+    # mid-flight by `_abort_now`), in which case `_do_req` closes the response without
+    # storing it in `req_box`. Treat that as cancellation instead of raising KeyError.
+    if "resp" not in req_box or cancel_event.is_set() or aborted.is_set():
+        _close_session_safely(sess)
+        raise InterruptedError("已取消云端请求")
     resp = req_box["resp"]
     if kwargs.get("stream"):
         # Attach cleanup hook so closing the streamed response releases the isolated session cleanly

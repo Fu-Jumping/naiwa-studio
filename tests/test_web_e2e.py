@@ -100,7 +100,13 @@ class TestWebE2E(unittest.TestCase):
                     timeout=15000,
                 )
                 page.locator(".sidebar-nav [data-view='works']").click()
-                page.wait_for_timeout(250)
+                # The grid renders from the page's polled session state; wait until the new work has been
+                # merged (card count grew) before clicking, otherwise we may open an older seeded work.
+                page.wait_for_function(
+                    "(n) => document.querySelectorAll('#works-grid .work-card').length > n",
+                    arg=before,
+                    timeout=10000,
+                )
                 page.locator("#works-grid .work-card-media").first.click()
                 page.wait_for_function("() => document.querySelector('#work-detail-dialog')?.open === true", timeout=5000)
                 meta = page.locator("#work-detail-meta").inner_text()
@@ -395,12 +401,12 @@ class TestWebE2E(unittest.TestCase):
                 page.keyboard.press("Escape")
                 page.wait_for_timeout(150)
 
-                # 7b. Verify v0.1.2 label, 2 single-line engine cards, & 2-route Onboarding Wizard
+                # 7b. Verify v0.1.3 label, 2 single-line engine cards, & 2-route Onboarding Wizard
                 page.locator("#open-settings-btn").click()
                 page.wait_for_timeout(120)
                 page.locator(".settings-nav [data-settings-tab='engine']").click()
                 page.wait_for_timeout(120)
-                self.assertIn("v0.1.2", page.locator("#settings-dialog").inner_text())
+                self.assertIn("v0.1.3", page.locator("#settings-dialog").inner_text())
                 self.assertEqual(page.locator("[data-engine-choice]").count(), 2)
                 title_heights = page.evaluate("""() => [...document.querySelectorAll('[data-engine-choice] strong')]
                   .map(el => Math.round(el.getBoundingClientRect().height))""")

@@ -2410,6 +2410,10 @@ class TestBackendAPI(unittest.TestCase):
         fake_models = self.data_dir / "sd_models"
         fake_ff.write_bytes(b"MZ")
         fake_sd.write_bytes(b"MZ")
+        if os.name != "nt":
+            # Real binaries carry the exec bit; without it the POSIX path validator rejects them
+            os.chmod(fake_ff, 0o755)
+            os.chmod(fake_sd, 0o755)
         fake_models.mkdir(parents=True, exist_ok=True)
         self.server._on_setup_install_complete(
             {"status": "completed", "engine": "ffmpeg", "ffmpegPath": str(fake_ff)}
@@ -2752,6 +2756,8 @@ class TestBackendAPI(unittest.TestCase):
         fake_qil = self.data_dir / "qil_bin" / "qil.exe"
         fake_qil.parent.mkdir(parents=True, exist_ok=True)
         fake_qil.write_bytes(b"MZ")
+        if os.name != "nt":
+            os.chmod(fake_qil, 0o755)
         self.server.storage.update_settings({"local_backend_mode": "sdcpp", "local_qil_path": ""})
         self.server._on_setup_install_complete(
             {"status": "completed", "engine": "qil", "qilPath": str(fake_qil)}

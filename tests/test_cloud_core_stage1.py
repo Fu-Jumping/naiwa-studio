@@ -7,6 +7,7 @@ import io
 import ipaddress
 import json
 import os
+import socket
 import tempfile
 import threading
 import unittest
@@ -212,9 +213,11 @@ class TestCloudCoreStage1(unittest.TestCase):
         self.assertEqual(resolve_safe_public_ips("http://192.168.1.20/v1", allow_private_lan=True), ["192.168.1.20"])
 
         # Fake-IP 198.18.1.2 allowed when proxy is configured (proxy-first)
+        fake_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
         with (
             patch("app.cloud_http.should_use_proxy", return_value=True),
             patch("app.cloud_http.resolve_proxy_config", return_value={"http": "http://127.0.0.1:7890"}),
+            patch("app.cloud_http.socket.getaddrinfo", return_value=fake_dns),
             patch("app.cloud_http._get_thread_session") as m_sess,
         ):
             fake_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
