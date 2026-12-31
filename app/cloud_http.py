@@ -46,12 +46,15 @@ import urllib3.util.connection as _urllib3_util_conn
 from requests.adapters import HTTPAdapter
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 
+from app.fs_utils import replace_file_with_retry, unlink_file_with_retry
 from app.logging_setup import redact_text
 
 _log = logging.getLogger("naiwa.cloud_http")
 
 DEFAULT_USER_AGENT = "NaiwaStudio/2.0 (CloudClient)"
 DEFAULT_MAX_DECOMPRESSED_BYTES = 32 * 1024 * 1024
+CLOUD_AUDIT_MAX_BYTES = 5 * 1024 * 1024
+CLOUD_AUDIT_BACKUP_COUNT = 3
 
 SENSITIVE_HEADERS_LOWER: frozenset[str] = frozenset(
     {
@@ -2019,7 +2022,9 @@ def apply_tunnel_headers(
 def _force_abort_socket(sock: Any) -> None:
     seen: set[int] = set()
     cur = sock
-    while cur is not None and id(cur) not in seen:
+    for _ in range(8):
+        if cur is None or id(cur) in seen:
+            break
         seen.add(id(cur))
         nxt = getattr(cur, "socket", None)
         try:
@@ -3049,6 +3054,7 @@ def _iter_raw_chunks(
     idle_timeout: float = 60.0,
     wall_timeout: float | None = None,
     cancel_event: threading.Event | None = None,
+    yield_empty_from_iter_content: bool = False,
 ):
     """Yield raw compressed wire chunks (`decode_content=False`) honoring idle, wall, and cancel limits."""
     start_t = time.monotonic()
@@ -3168,6 +3174,8 @@ def _iter_raw_chunks(
                 if isinstance(chunk, (bytes, bytearray)) and chunk:
                     last_t = now
                     yield bytes(chunk)
+                elif yield_empty_from_iter_content and chunk == b"":
+                    yield b""
 
 
 def read_response_bytes_bounded(
@@ -3197,9 +3205,16 @@ def read_response_bytes_bounded(
     return b"".join(chunks)
 
 
-def _decompress_gzip_or_deflate(raw_iter: Any, encoding: str, max_bytes: int) -> bytes:
-    """Strictly bounded streaming decompression for `gzip`/`x-gzip`/`deflate`."""
+def _iter_decompress_gzip_or_deflate(
+    raw_iter: Any,
+    encoding: str,
+    max_bytes: int,
+    *,
+    step_size: int = 65536,
+):
+    """Strictly bounded streaming decompression generator for `gzip`/`x-gzip`/`deflate`."""
     limit_mb = max(1, max_bytes // (1024 * 1024))
+    step = max(1024, int(step_size))
     is_gzip = encoding in ("gzip", "x-gzip")
     wbits = (16 + zlib.MAX_WBITS) if is_gzip else zlib.MAX_WBITS
     label = "Gzip" if is_gzip else "Deflate"
@@ -3208,9 +3223,9 @@ def _decompress_gzip_or_deflate(raw_iter: Any, encoding: str, max_bytes: int) ->
     raw_chunks: list[bytes] | None = [] if not is_gzip else None
     raw_buffered = 0
     decomp = zlib.decompressobj(wbits)
-    out_chunks: list[bytes] = []
     total = 0
     saw_data = False
+    yielded_any = False
     saw_member_eof = False
     fed_since_reset = False
     try:
@@ -3229,12 +3244,13 @@ def _decompress_gzip_or_deflate(raw_iter: Any, encoding: str, max_bytes: int) ->
             while pending:
                 rem = max_bytes - total
                 fed_since_reset = True
-                piece = decomp.decompress(pending, rem + 1)
+                piece = decomp.decompress(pending, min(step, rem + 1))
                 total += len(piece)
                 if total > max_bytes:
                     raise RuntimeError(f"响应 {label} 解压后体积超出安全上限（{limit_mb} MB）。")
                 if piece:
-                    out_chunks.append(piece)
+                    yielded_any = True
+                    yield piece
                 if is_gzip and decomp.eof:
                     saw_member_eof = True
                     leftover = decomp.unused_data
@@ -3244,15 +3260,16 @@ def _decompress_gzip_or_deflate(raw_iter: Any, encoding: str, max_bytes: int) ->
                 else:
                     pending = decomp.unconsumed_tail
         if not saw_data:
-            return b""
+            return
         if not is_gzip or fed_since_reset:
             rem = max_bytes - total
-            tail = decomp.flush(rem + 1)
+            tail = decomp.flush(min(step, rem + 1))
             total += len(tail)
             if total > max_bytes:
                 raise RuntimeError(f"响应 {label} 解压后体积超出安全上限（{limit_mb} MB）。")
             if tail:
-                out_chunks.append(tail)
+                yielded_any = True
+                yield tail
             if is_gzip and decomp.eof:
                 saw_member_eof = True
                 leftover = decomp.unused_data
@@ -3260,20 +3277,27 @@ def _decompress_gzip_or_deflate(raw_iter: Any, encoding: str, max_bytes: int) ->
                 while leftover:
                     decomp = zlib.decompressobj(wbits)
                     fed_since_reset = True
-                    rem = max_bytes - total
-                    piece = decomp.decompress(leftover, rem + 1)
-                    total += len(piece)
-                    if total > max_bytes:
-                        raise RuntimeError(f"响应 {label} 解压后体积超出安全上限（{limit_mb} MB）。")
-                    if piece:
-                        out_chunks.append(piece)
+                    pending_lo = leftover
+                    while pending_lo:
+                        rem = max_bytes - total
+                        piece = decomp.decompress(pending_lo, min(step, rem + 1))
+                        total += len(piece)
+                        if total > max_bytes:
+                            raise RuntimeError(f"响应 {label} 解压后体积超出安全上限（{limit_mb} MB）。")
+                        if piece:
+                            yielded_any = True
+                            yield piece
+                        if decomp.eof:
+                            break
+                        pending_lo = decomp.unconsumed_tail
                     if not decomp.eof:
-                        tail2 = decomp.flush(max_bytes - total + 1)
+                        tail2 = decomp.flush(min(step, max_bytes - total + 1))
                         total += len(tail2)
                         if total > max_bytes:
                             raise RuntimeError(f"响应 {label} 解压后体积超出安全上限（{limit_mb} MB）。")
                         if tail2:
-                            out_chunks.append(tail2)
+                            yielded_any = True
+                            yield tail2
                     if not decomp.eof:
                         raise RuntimeError(f"响应 {label} 解压数据不完整或已损坏。")
                     saw_member_eof = True
@@ -3284,37 +3308,35 @@ def _decompress_gzip_or_deflate(raw_iter: Any, encoding: str, max_bytes: int) ->
                 raise RuntimeError(f"响应 {label} 解压数据不完整或已损坏。")
         elif not decomp.eof:
             raise RuntimeError(f"响应 {label} 解压数据不完整或已损坏。")
-        return b"".join(out_chunks)
     except RuntimeError:
         raise
     except zlib.error as exc:
-        if not is_gzip and raw_chunks is not None:
+        if not is_gzip and not yielded_any and raw_chunks is not None:
             # Retry raw deflate (-MAX_WBITS) for servers omitting the zlib header
             decomp2 = zlib.decompressobj(-zlib.MAX_WBITS)
-            out2: list[bytes] = []
             tot2 = 0
             try:
                 for chunk in raw_chunks:
                     pending = chunk
                     while pending:
                         rem = max_bytes - tot2
-                        piece = decomp2.decompress(pending, rem + 1)
+                        piece = decomp2.decompress(pending, min(step, rem + 1))
                         tot2 += len(piece)
                         if tot2 > max_bytes:
                             raise RuntimeError(f"响应 Deflate 解压后体积超出安全上限（{limit_mb} MB）。")
                         if piece:
-                            out2.append(piece)
+                            yield piece
                         pending = decomp2.unconsumed_tail
                 rem = max_bytes - tot2
-                tail2 = decomp2.flush(rem + 1)
+                tail2 = decomp2.flush(min(step, rem + 1))
                 tot2 += len(tail2)
                 if tot2 > max_bytes:
                     raise RuntimeError(f"响应 Deflate 解压后体积超出安全上限（{limit_mb} MB）。")
                 if tail2:
-                    out2.append(tail2)
+                    yield tail2
                 if not decomp2.eof:
                     raise RuntimeError("响应 Deflate 解压数据不完整或已损坏。")
-                return b"".join(out2)
+                return
             except RuntimeError:
                 raise
             except zlib.error as exc2:
@@ -3322,15 +3344,20 @@ def _decompress_gzip_or_deflate(raw_iter: Any, encoding: str, max_bytes: int) ->
         raise RuntimeError(f"响应 {label} 解压失败：{exc}") from exc
 
 
-def _decompress_brotli(raw_iter: Any, max_bytes: int) -> bytes:
-    """Strictly bounded streaming Brotli decompression using `output_buffer_limit`."""
+def _decompress_gzip_or_deflate(raw_iter: Any, encoding: str, max_bytes: int) -> bytes:
+    """Strictly bounded streaming decompression for `gzip`/`x-gzip`/`deflate`."""
+    return b"".join(_iter_decompress_gzip_or_deflate(raw_iter, encoding, max_bytes))
+
+
+def _iter_decompress_brotli(raw_iter: Any, max_bytes: int, *, step_size: int = 65536):
+    """Strictly bounded streaming Brotli decompression generator using `output_buffer_limit`."""
     try:
         import brotli  # type: ignore[import-not-found]
     except ImportError as exc:
         raise RuntimeError("当前环境缺少 brotli 解压组件，无法解析 Brotli 压缩响应。") from exc
     limit_mb = max(1, max_bytes // (1024 * 1024))
+    step = max(1024, int(step_size))
     decomp = brotli.Decompressor()
-    out_chunks: list[bytes] = []
     total = 0
     saw_data = False
     try:
@@ -3339,43 +3366,47 @@ def _decompress_brotli(raw_iter: Any, max_bytes: int) -> bytes:
                 continue
             saw_data = True
             rem = max_bytes - total
-            step_lim = min(65536, rem + 1)
+            step_lim = min(step, rem + 1)
             piece = decomp.process(chunk, output_buffer_limit=step_lim)
             total += len(piece)
             if total > max_bytes:
                 raise RuntimeError(f"响应解压后体积超出安全上限（{limit_mb} MB）。")
             if piece:
-                out_chunks.append(piece)
+                yield piece
             while not decomp.can_accept_more_data():
                 rem = max_bytes - total
-                step_lim = min(65536, rem + 1)
+                step_lim = min(step, rem + 1)
                 piece = decomp.process(b"", output_buffer_limit=step_lim)
                 total += len(piece)
                 if total > max_bytes:
                     raise RuntimeError(f"响应解压后体积超出安全上限（{limit_mb} MB）。")
                 if piece:
-                    out_chunks.append(piece)
+                    yield piece
                 elif not decomp.can_accept_more_data():
                     break
         if not saw_data:
-            return b""
+            return
         while not decomp.is_finished():
             rem = max_bytes - total
-            step_lim = min(65536, rem + 1)
+            step_lim = min(step, rem + 1)
             piece = decomp.process(b"", output_buffer_limit=step_lim)
             if not piece:
                 break
             total += len(piece)
             if total > max_bytes:
                 raise RuntimeError(f"响应解压后体积超出安全上限（{limit_mb} MB）。")
-            out_chunks.append(piece)
+            yield piece
         if not decomp.is_finished():
             raise RuntimeError("响应 Brotli 解压数据不完整或已损坏。")
-        return b"".join(out_chunks)
     except (RuntimeError, InterruptedError, TimeoutError, requests.RequestException, _urllib3_exc.HTTPError, OSError):
         raise
     except Exception as exc:
         raise RuntimeError(f"响应 Brotli 解压失败：{exc}") from exc
+
+
+def _decompress_brotli(raw_iter: Any, max_bytes: int) -> bytes:
+    """Strictly bounded streaming Brotli decompression using `output_buffer_limit`."""
+    return b"".join(_iter_decompress_brotli(raw_iter, max_bytes))
 
 
 class _ZstdFrameTracker:
@@ -3553,38 +3584,121 @@ class _ChunkIterReader(io.RawIOBase):
         return False
 
 
-def _decompress_zstd(raw_iter: Any, max_bytes: int) -> bytes:
-    """Strictly bounded streaming Zstd decompression rejecting bombs, corrupt headers & truncated frames of any size."""
+def _iter_decompress_zstd(raw_iter: Any, max_bytes: int, *, step_size: int = 65536):
+    """Strictly bounded streaming Zstd decompression generator rejecting bombs, corrupt headers & truncated frames."""
     try:
         import zstandard  # type: ignore[import-not-found]
     except ImportError as exc:
         raise RuntimeError("当前环境缺少 zstandard 解压组件，无法解析 Zstd 压缩响应。") from exc
     limit_mb = max(1, max_bytes // (1024 * 1024))
+    step = max(1024, int(step_size))
     dctx = zstandard.ZstdDecompressor()
     src = _ChunkIterReader(raw_iter)
-    out_chunks: list[bytes] = []
     total = 0
     try:
         with dctx.stream_reader(src, read_size=16384, read_across_frames=True, closefd=False) as reader:
             while True:
                 rem = max_bytes - total
-                piece = reader.read(min(65536, rem + 1))
+                piece = reader.read(min(step, rem + 1))
                 if not piece:
                     break
                 total += len(piece)
                 if total > max_bytes:
                     raise RuntimeError(f"响应 Zstd 解压后体积超出安全上限（{limit_mb} MB）。")
-                out_chunks.append(piece)
+                yield piece
         if not src.saw_data:
-            return b""
+            return
         # Streaming RFC 8878 frame verification detects truncated/corrupt frames even above 8 MB with O(1) memory
         if src.has_unread_data() or not src.tracker.is_clean_eof():
             raise RuntimeError("响应 Zstd 解压数据不完整或已损坏。")
-        return b"".join(out_chunks)
     except (RuntimeError, InterruptedError, TimeoutError, requests.RequestException, _urllib3_exc.HTTPError, OSError):
         raise
     except Exception as exc:
         raise RuntimeError(f"响应 Zstd 解压失败：{exc}") from exc
+
+
+def _decompress_zstd(raw_iter: Any, max_bytes: int) -> bytes:
+    """Strictly bounded streaming Zstd decompression rejecting bombs, corrupt headers & truncated frames of any size."""
+    return b"".join(_iter_decompress_zstd(raw_iter, max_bytes))
+
+
+def _iter_decompress_single(raw_iter: Any, encoding: str, max_bytes: int, *, step_size: int = 65536):
+    if encoding in ("gzip", "x-gzip", "deflate"):
+        return _iter_decompress_gzip_or_deflate(raw_iter, encoding, max_bytes, step_size=step_size)
+    if encoding == "br":
+        return _iter_decompress_brotli(raw_iter, max_bytes, step_size=step_size)
+    if encoding == "zstd":
+        return _iter_decompress_zstd(raw_iter, max_bytes, step_size=step_size)
+    raise RuntimeError(f"不支持的响应压缩格式：{encoding}")
+
+
+def iter_decoded_response_chunks(
+    resp: requests.Response,
+    *,
+    chunk_size: int = 65536,
+    max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+    idle_timeout: float = 60.0,
+    wall_timeout: float | None = None,
+    cancel_event: threading.Event | None = None,
+    yield_empty_from_iter_content: bool = False,
+):
+    """Yield bounded decoded response chunks directly from wire (`decode_content=False`) in O(chunk_size) RAM."""
+    limit = max(1, int(max_decompressed_bytes))
+    step = max(1024, int(chunk_size))
+    if getattr(resp, "_naiwa_decoded", False) and isinstance(getattr(resp, "_content", None), (bytes, bytearray)):
+        buf = bytes(resp._content)
+        if len(buf) > limit:
+            raise RuntimeError(f"响应体积超出安全上限（{max(1, limit // (1024 * 1024))} MB）。")
+        for off in range(0, len(buf), step):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("已取消云端请求")
+            yield buf[off : off + step]
+        return
+
+    hdrs = getattr(resp, "headers", None) or {}
+    enc_raw = str(hdrs.get("Content-Encoding") or hdrs.get("content-encoding") or "").strip().lower()
+    encodings = [e.strip() for e in enc_raw.split(",") if e.strip() and e.strip() != "identity"]
+
+    for enc in encodings:
+        if enc not in ("gzip", "x-gzip", "deflate", "br", "zstd"):
+            CancellableRequestScope._force_close(resp)
+            raise RuntimeError(f"不支持的响应压缩格式：{enc}")
+
+    raw_iter = _iter_raw_chunks(
+        resp,
+        chunk_size=step,
+        idle_timeout=idle_timeout,
+        wall_timeout=wall_timeout,
+        cancel_event=cancel_event,
+        yield_empty_from_iter_content=(yield_empty_from_iter_content and not encodings),
+    )
+
+    try:
+        if not encodings:
+            total = 0
+            for chunk in raw_iter:
+                if not chunk:
+                    if yield_empty_from_iter_content:
+                        yield b""
+                    continue
+                total += len(chunk)
+                if total > limit:
+                    CancellableRequestScope._force_close(resp)
+                    raise RuntimeError(f"响应体积超出安全上限（{max(1, limit // (1024 * 1024))} MB）。")
+                yield chunk
+            return
+
+        cur_iter: Any = raw_iter
+        for enc in reversed(encodings):
+            cur_iter = _iter_decompress_single(cur_iter, enc, limit, step_size=step)
+        for piece in cur_iter:
+            if piece:
+                yield piece
+    except (RuntimeError, TimeoutError, InterruptedError) as exc:
+        CancellableRequestScope._force_close(resp)
+        if not isinstance(exc, InterruptedError) and cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("已取消云端请求") from exc
+        raise
 
 
 def _decompress_bytes_single(data: bytes, encoding: str, max_bytes: int) -> bytes:
@@ -4668,27 +4782,123 @@ def _redact_nested_value(value: Any, extra_secrets: tuple[str, ...]) -> Any:
     return value
 
 
+@contextlib.contextmanager
+def _cloud_audit_file_lock(lock_path: Path):
+    """Best-effort cross-process lock around cloud_audit.jsonl append & rotation."""
+    fh = None
+    locked = False
+    try:
+        fh = open(lock_path, "a+b")
+        if os.name == "nt":
+            import msvcrt
+
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"\x00")
+                fh.flush()
+            for _ in range(25):
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    time.sleep(0.02)
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+                locked = True
+            except OSError:
+                pass
+    except OSError:
+        fh = None
+    try:
+        yield
+    finally:
+        if fh is not None:
+            if locked:
+                try:
+                    if os.name == "nt":
+                        import msvcrt
+
+                        fh.seek(0)
+                        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                    else:
+                        import fcntl
+
+                        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                fh.close()
+            except OSError:
+                pass
+
+
+def _rotate_cloud_audit_if_needed(
+    audit_path: Path,
+    incoming_len: int,
+    *,
+    max_bytes: int = CLOUD_AUDIT_MAX_BYTES,
+    backup_count: int = CLOUD_AUDIT_BACKUP_COUNT,
+) -> None:
+    if max_bytes <= 0 or backup_count <= 0:
+        return
+    try:
+        if not audit_path.is_file():
+            return
+        cur_size = audit_path.stat().st_size
+        if cur_size <= 0 or cur_size + incoming_len <= max_bytes:
+            return
+        oldest = Path(f"{audit_path}.{backup_count}")
+        unlink_file_with_retry(oldest, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+        for idx in range(backup_count - 1, 0, -1):
+            src = Path(f"{audit_path}.{idx}")
+            dst = Path(f"{audit_path}.{idx + 1}")
+            if src.is_file():
+                replace_file_with_retry(src, dst, retries=6, base_delay=0.02)
+        replace_file_with_retry(audit_path, Path(f"{audit_path}.1"), retries=6, base_delay=0.02)
+    except OSError:
+        pass
+
+
 def append_cloud_audit_record(
     data_dir: Path | None,
     record: dict[str, Any],
     *,
     extra_secrets: tuple[str, ...] = (),
+    state_dir: Path | None = None,
+    max_bytes: int = CLOUD_AUDIT_MAX_BYTES,
+    backup_count: int = CLOUD_AUDIT_BACKUP_COUNT,
 ) -> None:
-    """Thread-safely append a recursively redacted JSONL audit entry for refund traceability."""
-    if data_dir is None:
+    """Thread- & process-safely append a recursively redacted JSONL audit entry with size-based rotation."""
+    base_dir = state_dir if state_dir is not None else data_dir
+    if base_dir is None:
         return
     try:
-        logs_dir = Path(data_dir) / "logs"
+        logs_dir = Path(base_dir) / "logs"
         logs_dir.mkdir(parents=True, exist_ok=True)
         audit_path = logs_dir / "cloud_audit.jsonl"
+        lock_path = logs_dir / ".cloud_audit.lock"
         payload = dict(record)
         payload.setdefault("ts", time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
         # Redact strings BEFORE JSON escaping so secrets containing `"` or `\` never escape redaction
         clean_payload = _redact_nested_value(payload, extra_secrets)
         raw = json.dumps(clean_payload, ensure_ascii=False)
         redacted = redact_text(raw, extra_secrets=extra_secrets)
+        line_bytes = (redacted + "\n").encode("utf-8")
         with _AUDIT_LOCK:
-            with open(audit_path, "a", encoding="utf-8") as fh:
-                fh.write(redacted + "\n")
+            with _cloud_audit_file_lock(lock_path):
+                _rotate_cloud_audit_if_needed(
+                    audit_path,
+                    len(line_bytes),
+                    max_bytes=max_bytes,
+                    backup_count=backup_count,
+                )
+                with open(audit_path, "ab") as fh:
+                    fh.write(line_bytes)
+                    fh.flush()
     except OSError:
         pass

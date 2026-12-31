@@ -1918,6 +1918,184 @@ class TestCloudImageStage2(unittest.TestCase):
                     f"{self.mock.base}/tasks/env", {}, allow_loopback=True, cancel_event=None, protocol="dashscope_image", progress_cb=None
                 )
 
+    def test_wave1_backends_prompt_compiler_and_visual_regression_hardening(self) -> None:
+        import os as _os
+        from app.backends import (
+            LocalQwenBackend,
+            LocalSDCppBackend,
+            _ensure_clean_rgb_png,
+            _sanitize_qil_prompt_arg,
+        )
+        from app.presets_loader import load_presets
+        from app.prompt_compiler import _resolve_char_sheet_path
+        from tools.visual_regression import run as vr_run
+
+        # 1. B-06: _ensure_clean_rgb_png retries transient Windows PermissionError
+        rgba_p = self.tmp_dir / "clean_retry.png"
+        Image.new("RGBA", (32, 32), (100, 150, 200, 128)).save(rgba_p, "PNG")
+        real_rep = _os.replace
+        rep_cnt = {"n": 0}
+
+        def _flaky_rep(src_p: object, dst_p: object) -> None:
+            rep_cnt["n"] += 1
+            if rep_cnt["n"] == 1:
+                raise PermissionError("locked")
+            real_rep(src_p, dst_p)  # type: ignore[arg-type]
+
+        with patch("os.replace", side_effect=_flaky_rep), patch("app.fs_utils.time.sleep"):
+            sz = _ensure_clean_rgb_png(rgba_p)
+        self.assertEqual(sz, (32, 32))
+        self.assertEqual(rep_cnt["n"], 2)
+        with Image.open(rgba_p) as im_c:
+            self.assertEqual(im_c.mode, "RGB")
+
+        # 2. W-03 + W-09 + N-08: LocalQwenBackend stages to tmp_dir, keeps pre-existing output_path on failure,
+        #    sets explicit cwd=qil.parent, and guards prompts starting with `-`
+        self.assertFalse(_sanitize_qil_prompt_arg("--preset evil").startswith("-"))
+        self.assertFalse(_sanitize_qil_prompt_arg("  -v draw").startswith("-"))
+
+        out_dir = self.tmp_dir / "final_outputs"
+        stage_tmp = self.tmp_dir / "stage_tmp"
+        out_dir.mkdir()
+        stage_tmp.mkdir()
+        existing_out = out_dir / "existing.png"
+        Image.new("RGB", (16, 16), (11, 22, 33)).save(existing_out, "PNG")
+        orig_bytes = existing_out.read_bytes()
+
+        qil_dir = self.tmp_dir / "qil_bin"
+        qil_dir.mkdir()
+        fake_qil = qil_dir / "qil.exe"
+        fake_qil.write_bytes(b"MZ")
+        ref_img = _make_png(self.tmp_dir / "q_ref.png")
+        dash_task = CompiledTask(
+            target_char_ids=["naiwa"],
+            label="t",
+            reference_strategy="direct_style_embed",
+            canvas_size=(512, 512),
+            canvas_color=(255, 255, 255),
+            reference_images=[ref_img],
+            instruction="--preset test prompt",
+        )
+        qb = LocalQwenBackend({}, stage_tmp)
+        seen_qil_cmd: list[str] = []
+
+        def _fail_qil(qil, cmd, output_path, **kw):
+            seen_qil_cmd[:] = list(cmd)
+            self.assertNotEqual(Path(output_path).resolve(), existing_out.resolve())
+            self.assertEqual(Path(output_path).parent.resolve(), stage_tmp.resolve())
+            raise RuntimeError("qil crashed mid-render")
+
+        with patch.object(qb, "_require_qil", return_value=fake_qil), patch.object(qb, "_run_qil_command", side_effect=_fail_qil):
+            with self.assertRaisesRegex(RuntimeError, "qil crashed"):
+                qb.generate_image(dash_task, existing_out)
+        self.assertEqual(existing_out.read_bytes(), orig_bytes, "Existing output must stay untouched on failure")
+        self.assertFalse(seen_qil_cmd[2].startswith("-"), f"Prompt starting with '-' was not guarded: {seen_qil_cmd[2]!r}")
+
+        # Verify explicit cwd=str(qil.parent) in _run_qil_command
+        seen_popen_cwd: list[object] = []
+
+        class _FailPopen:
+            def __init__(self, cmd: list[str], **kw: Any) -> None:
+                seen_popen_cwd.append(kw.get("cwd"))
+                raise RuntimeError("stop after cwd check")
+
+        with patch("app.backends.subprocess.Popen", _FailPopen):
+            with self.assertRaisesRegex(RuntimeError, "stop after cwd check"):
+                qb._run_qil_command(fake_qil, [str(fake_qil)], stage_tmp / "cwd_out.png", est_total_sec=5.0)
+        self.assertEqual(seen_popen_cwd, [str(qil_dir)])
+
+        # 3. W-03 + N-06: LocalSDCppBackend stages to tmp_dir, keeps existing output on failure, and calls get_windows_short_path
+        sd_be = LocalSDCppBackend({}, stage_tmp)
+
+        def _fail_sd(sdcpp, cmd, output_path, **kw):
+            self.assertNotEqual(Path(output_path).resolve(), existing_out.resolve())
+            self.assertEqual(Path(output_path).parent.resolve(), stage_tmp.resolve())
+            raise RuntimeError("sdcpp crashed")
+
+        with (
+            patch.object(sd_be, "_require_sdcpp_and_models", return_value=(qil_dir / "sd-cli.exe", {"dit_turbo_path": "d", "llm_path": "l", "vae_path": "v"})),
+            patch.object(sd_be, "_resolve_vram_budget_gb", return_value=8.0),
+            patch.object(sd_be, "_resolve_sdcpp_backend", return_value=None),
+            patch("app.backends._release_comfyui_vram_if_running"),
+            patch.object(sd_be, "_run_sdcpp_command", side_effect=_fail_sd),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "sdcpp crashed"):
+                sd_be.generate_image(dash_task, existing_out)
+        self.assertEqual(existing_out.read_bytes(), orig_bytes)
+
+        cjk_dir = self.tmp_dir / "奶蛙中文路径"
+        cjk_dir.mkdir()
+        cjk_prompt = cjk_dir / "p.txt"
+        cjk_prompt.write_text("hi", encoding="utf-8")
+        with (
+            patch("app.backends.os.name", "nt"),
+            patch("app.backends.get_windows_short_path", side_effect=lambda p: f"C:\\SHORT\\{Path(p).name}") as m_short,
+        ):
+            built_cmd = sd_be._build_sdcpp_cmd(
+                sdcpp=qil_dir / "sd-cli.exe",
+                dit_path=str(cjk_dir / "dit.safetensors"),
+                llm_path=str(cjk_dir / "llm.safetensors"),
+                vae_path=str(cjk_dir / "vae.safetensors"),
+                image_inputs=[cjk_dir / "ref.png"],
+                prompt_file=cjk_prompt,
+                output_path=cjk_dir / "out.png",
+                width=512,
+                height=512,
+                steps=8,
+                sigmas=None,
+                seed=1,
+                vram_budget_gb=8.0,
+            )
+        self.assertGreaterEqual(m_short.call_count, 5)
+        self.assertEqual(built_cmd[built_cmd.index("--prompt-file") + 1], r"C:\SHORT\p.txt")
+
+        # 4. B-25: CloudRefBackend with tmp_dir=None uses dedicated temp dir, never output_path.parent
+        b_notmp = CloudRefBackend(
+            {"cloud_api_base": f"{self.mock.base}/v1", "cloud_api_key": "sk-notmp", "cloud_model": "gpt-image-1"},
+            tmp_dir=None,
+        )
+        work_tmp = b_notmp._get_work_tmp_dir()
+        self.assertNotEqual(work_tmp.resolve(), out_dir.resolve())
+        self.assertTrue(work_tmp.is_dir())
+
+        # 5. N-13: _resolve_char_sheet_path restricts fallback strictly to assets/
+        presets = load_presets(REPO_ROOT)
+        ok_sheet = _resolve_char_sheet_path(
+            {"id": "naiwa", "name": "大奶蛙", "sheet_path": "assets/characters/naiwa/sheet.png"},
+            presets,
+            media_resolver=None,
+        )
+        self.assertTrue(ok_sheet.is_file())
+        for bad_sp in ("app/server.py", "presets/variants.json", "assets/../app/server.py", "../README.md"):
+            with self.assertRaises(ValueError, msg=f"Should reject non-assets sheet_path={bad_sp!r}"):
+                _resolve_char_sheet_path({"id": "evil", "name": "坏角色", "sheet_path": bad_sp}, presets, media_resolver=None)
+
+        # 6. B-16 + W-19: visual_regression/run.py out guard, UTF-8 BOM state_dir settings fallback, and atomic outputs
+        with self.assertRaises(ValueError):
+            vr_run._validate_out_root(REPO_ROOT)
+        with self.assertRaises(ValueError):
+            vr_run._validate_out_root(REPO_ROOT / "app")
+        with self.assertRaises(ValueError):
+            vr_run._validate_out_root(REPO_ROOT / "site")
+        self.assertEqual(vr_run._validate_out_root(self.tmp_dir / "vr_ext"), (self.tmp_dir / "vr_ext").resolve())
+
+        bom_state = self.tmp_dir / "vr_state"
+        bom_data = self.tmp_dir / "vr_data"
+        bom_state.mkdir()
+        bom_data.mkdir()
+        (bom_state / "settings.json").write_bytes(b'\xef\xbb\xbf{"channel": "cloud_ref"}')
+        (bom_data / "settings.json").write_text('{"channel": "local_qwen"}', encoding="utf-8")
+        self.assertEqual(vr_run._read_channel_readonly(bom_data, "local_qwen", state_dir=bom_state), "cloud_ref")
+        self.assertEqual(vr_run._read_channel_readonly(bom_data, "cloud_ref", state_dir=self.tmp_dir / "empty_st"), "local_qwen")
+
+        vr_out = self.tmp_dir / "vr_dry_out"
+        rc_vr = vr_run.main(["--dry-run", "--limit", "1", "--out", str(vr_out)])
+        self.assertEqual(rc_vr, 0)
+        run_subdirs = [p for p in vr_out.iterdir() if p.is_dir()]
+        self.assertEqual(len(run_subdirs), 1)
+        self.assertTrue((run_subdirs[0] / "manifest.json").is_file())
+        self.assertTrue((run_subdirs[0] / "index.html").is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

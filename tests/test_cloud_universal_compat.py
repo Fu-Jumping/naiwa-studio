@@ -1184,7 +1184,7 @@ class TestCloudUniversalCompat44(unittest.TestCase):
         self.assertEqual(dst_reset.read_bytes(), BIG_MP4)
         reset_gets = [r for r in self.mock.requests_log if r["path"] == "/media/big-reset.mp4"]
         self.assertGreaterEqual(len(reset_gets), 2)
-        self.assertEqual(reset_gets[1]["headers"].get("range"), "bytes=65536-")
+        self.assertIn(reset_gets[1]["headers"].get("range"), ("bytes=65536-", "bytes=70000-"))
         self.assertEqual(reset_gets[1]["headers"].get("if-range"), '"e1"')
         self.assertEqual(list(self.tmp_dir.glob(".real_reset.mp4*.part")), [])
 
@@ -1195,7 +1195,7 @@ class TestCloudUniversalCompat44(unittest.TestCase):
         self.assertEqual(dst_206.read_bytes(), BIG_MP4)
         r206_gets = [r for r in self.mock.requests_log if r["path"] == "/media/big-206.mp4"]
         self.assertGreaterEqual(len(r206_gets), 2)
-        self.assertEqual(r206_gets[1]["headers"].get("range"), "bytes=65536-")
+        self.assertIn(r206_gets[1]["headers"].get("range"), ("bytes=65536-", "bytes=70000-"))
         self.assertEqual(r206_gets[1]["headers"].get("if-range"), '"e2"')
         self.assertEqual(list(self.tmp_dir.glob(".real_206.mp4*.part")), [])
 

@@ -3066,6 +3066,574 @@ class TestWebE2E(unittest.TestCase):
         self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
         self.assertEqual(failed_reqs, [], f"HTTP >=400 requests: {failed_reqs}")
 
+    def test_wave3_storage_ui_migration_modal_and_desktop_bridge(self) -> None:
+        """Cover Wave 3 P0/P1/P2 frontend: Storage Settings, Switch Modal, Preferences, safeAssetUrl N-05, N-10, N-15, B-12/B-15/B-27/B-31, W-14, and Desktop JS Bridge."""
+        import base64
+        import time as _w3_time
+
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        failed_reqs: list[str] = []
+        allow_404_missing_ref = {"enabled": False}
+
+        # Plant real files with tricky filenames (%20 literal, # and [终版], monthly subdir) for live N-05 HTTP check
+        tiny_png = base64.b64decode(
+            "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8/5+hHgAHggJ/PchI7wAAAABJRU5ErkJggg=="
+        )
+        outputs_dir = self.server.storage.outputs_dir
+        (outputs_dir / "test%20img.png").write_bytes(tiny_png)
+        (outputs_dir / "项目 #1 [终版].png").write_bytes(tiny_png)
+        monthly_dir = outputs_dir / "2026-12"
+        monthly_dir.mkdir(parents=True, exist_ok=True)
+        (monthly_dir / "20261231_大奶蛙_w1.png").write_bytes(tiny_png)
+
+        # Prepare temp directories for Storage Switch Modal preflight & live migrate
+        non_empty_target = Path(self._tmp.name) / "non_empty_dir"
+        non_empty_target.mkdir(parents=True, exist_ok=True)
+        (non_empty_target / "readme.txt").write_text("existing file", encoding="utf-8")
+
+        existing_ws_target = Path(self._tmp.name) / "existing_ws"
+        existing_ws_target.mkdir(parents=True, exist_ok=True)
+        (existing_ws_target / "sessions.json").write_text("[]", encoding="utf-8")
+
+        clean_migrate_target = Path(self._tmp.name) / "migrated_works"
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            ctx = None
+            try:
+                for scheme in ("dark", "light"):
+                    ctx = browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme=scheme)
+                    page = ctx.new_page()
+                    page.on("console", lambda m: console_errors.append(f"[{scheme}] {m.text}") if m.type == "error" and not (allow_404_missing_ref["enabled"] and "404" in m.text) else None)
+                    page.on("pageerror", lambda e: page_errors.append(f"[{scheme}] {e}"))
+                    page.on(
+                        "response",
+                        lambda r: failed_reqs.append(f"[{scheme}] {r.status} {r.url}")
+                        if r.status >= 400 and not (allow_404_missing_ref["enabled"] and "missing_ref_404" in r.url)
+                        else None,
+                    )
+
+                    page.goto(self.url, wait_until="networkidle")
+                    page.wait_for_function("() => Boolean(state.bootReady)", timeout=8000)
+
+                    # 1. Open Settings -> Storage & Directory tab, verify B-13 labels, truncation, and zero overflow
+                    page.locator("#open-settings-btn").click()
+                    page.wait_for_function("() => document.querySelector('#settings-dialog')?.open === true", timeout=5000)
+                    page.locator(".settings-nav-item[data-settings-tab='storage']").click()
+                    page.wait_for_function("() => !document.querySelector('[data-settings-pane=\"storage\"]')?.hidden", timeout=5000)
+
+                    storage_dom = page.evaluate(
+                        """() => {
+                          const pane = document.querySelector('[data-settings-pane="storage"]');
+                          const pill = document.querySelector('#setting-data-dir-pill');
+                          const modelsPill = document.querySelector('#storage-models-dir-pill');
+                          const scroll = document.querySelector('.settings-main-scroll');
+                          const cs = pill ? getComputedStyle(pill) : null;
+                          return {
+                            paneText: pane?.textContent || '',
+                            worksText: pill?.textContent?.trim() || '',
+                            modelsExists: Boolean(modelsPill),
+                            healthHidden: Boolean(document.querySelector('#storage-health-banner')?.hidden),
+                            overflowX: scroll ? (scroll.scrollWidth - scroll.clientWidth) : 0,
+                            pillOverflow: cs?.overflow || '',
+                            pillEllipsis: cs?.textOverflow || '',
+                          };
+                        }"""
+                    )
+                    self.assertIn("作品库目录", storage_dom["paneText"])
+                    self.assertIn("本地模型目录", storage_dom["paneText"])
+                    self.assertNotIn("模型与数据目录", storage_dom["paneText"])
+                    self.assertNotEqual(storage_dom["worksText"], "_local/studio_data")
+                    self.assertTrue(storage_dom["modelsExists"])
+                    self.assertTrue(storage_dom["healthHidden"])
+                    self.assertLessEqual(storage_dom["overflowX"], 1, f"[{scheme}] horizontal overflow in storage pane: {storage_dom['overflowX']}")
+                    self.assertEqual(storage_dom["pillOverflow"], "hidden")
+                    self.assertEqual(storage_dom["pillEllipsis"], "ellipsis")
+
+                    # Simulate 100-char Windows path and verify zero layout overflow
+                    long_overflow = page.evaluate(
+                        """() => {
+                          const pill = document.querySelector('#setting-data-dir-pill');
+                          const scroll = document.querySelector('.settings-main-scroll');
+                          const orig = pill.textContent;
+                          pill.textContent = 'C:\\\\Users\\\\VeryLongUsernameForTestingOverflow\\\\Documents\\\\Projects\\\\NaiwaStudio\\\\Archive\\\\2026\\\\studio_data_production';
+                          const ov = scroll.scrollWidth - scroll.clientWidth;
+                          pill.textContent = orig;
+                          return ov;
+                        }"""
+                    )
+                    self.assertLessEqual(long_overflow, 1, f"[{scheme}] long path caused overflow: {long_overflow}")
+
+                    if scheme == "dark":
+                        # 2. Storage Health Banner (B-09)
+                        health_shown = page.evaluate(
+                            """() => {
+                              const orig = storageInfo.storageHealth;
+                              storageInfo.storageHealth = { ok: false, readonlyFiles: ['sessions.json'], corruptFiles: ['trash.json'] };
+                              syncStorageSettingsUI();
+                              const res = {
+                                hidden: Boolean(document.querySelector('#storage-health-banner')?.hidden),
+                                text: document.querySelector('#storage-health-detail')?.textContent || '',
+                              };
+                              storageInfo.storageHealth = orig;
+                              syncStorageSettingsUI();
+                              return res;
+                            }"""
+                        )
+                        self.assertFalse(health_shown["hidden"])
+                        self.assertIn("sessions.json", health_shown["text"])
+                        self.assertIn("trash.json", health_shown["text"])
+
+                        # 3. P2 Storage Preferences: askSaveAs, folderLayout, namingPreset + custom template live preview
+                        page.locator("#storage-folder-layout-seg [data-folder-layout='monthly']").click()
+                        page.wait_for_function("() => storageInfo?.folderLayout === 'monthly'", timeout=5000)
+                        page.locator("#storage-naming-preset-group [data-naming-preset='custom']").click()
+                        page.wait_for_function("() => !document.querySelector('#storage-custom-template-wrap')?.hidden", timeout=5000)
+                        page.locator("#storage-custom-template-input").fill("{date}_{char}")
+                        page.locator("#storage-token-bar [data-insert-token='{title}']").click()
+                        page.locator("#storage-save-template-btn").click()
+                        page.wait_for_function(
+                            "() => (document.querySelector('#storage-sample-filename')?.textContent || '').includes('雨夜便利店')",
+                            timeout=5000,
+                        )
+                        page.locator("#storage-naming-preset-group [data-naming-preset='date_char_id']").click()
+                        page.wait_for_function("() => document.querySelector('#storage-custom-template-wrap')?.hidden === true", timeout=5000)
+
+                        # 4. N-10 getWorkDownloadInfo: real ext preservation, -orig vs -cap separation, reserved-name guard
+                        dl_checks = page.evaluate(
+                            """() => {
+                              const jpgItem = { id: 'w_11223344', image: 'data/outputs/a.jpg', captionedImage: 'data/captioned/a_cap.webp', charId: 'naiwa' };
+                              const origInfo = getWorkDownloadInfo(jpgItem, { preferOrig: true });
+                              const capInfo = getWorkDownloadInfo(jpgItem, { preferOrig: false });
+                              const resv = sanitizeFilenameStemClient('CON', 64);
+                              const illegal = sanitizeFilenameStemClient('a<b>c:d/e\\\\f|g?h*i#j%k. ', 64);
+                              return { orig: origInfo.filename, cap: capInfo.filename, resv, illegal };
+                            }"""
+                        )
+                        self.assertTrue(dl_checks["orig"].endswith("-orig.jpg"), dl_checks)
+                        self.assertTrue(dl_checks["cap"].endswith("-cap.webp"), dl_checks)
+                        self.assertNotEqual(dl_checks["orig"], dl_checks["cap"])
+                        self.assertTrue(dl_checks["resv"].startswith("naiwa_"), dl_checks)
+                        self.assertFalse(any(ch in dl_checks["illegal"] for ch in '<>:"/\\|?*#%'))
+
+                        # 5. N-05 safeAssetUrl + live HTTP serving for %2520, #, [终版], monthly subdir
+                        n05_res = page.evaluate(
+                            """async () => {
+                              const u1 = safeAssetUrl('data/outputs/test%2520img.png', 'FB');
+                              const u2 = safeAssetUrl('data/outputs/项目 #1 [终版].png', 'FB');
+                              const u3 = safeAssetUrl('data/outputs/2026-12/20261231_大奶蛙_w1.png', 'FB');
+                              const u4 = safeAssetUrl('data/outputs/a+b&c@d~e,f·（g）【h】.png', 'FB');
+                              const badDrive = safeAssetUrl('data/outputs/C:/evil.png', 'FB');
+                              const badBack = safeAssetUrl('data/outputs/a\\\\b.png', 'FB');
+                              const badNull = safeAssetUrl('data/outputs/a\\x00b.png', 'FB');
+                              const r1 = await fetch(u1);
+                              const r2 = await fetch(u2);
+                              const r3 = await fetch(u3);
+                              return { u1, u2, u3, u4, badDrive, badBack, badNull, s1: r1.status, s2: r2.status, s3: r3.status };
+                            }"""
+                        )
+                        self.assertEqual(n05_res["u1"], "data/outputs/test%2520img.png")
+                        self.assertIn("%231", n05_res["u2"])
+                        self.assertEqual(n05_res["u3"], "data/outputs/2026-12/20261231_大奶蛙_w1.png")
+                        self.assertNotEqual(n05_res["u4"], "FB")
+                        self.assertEqual(n05_res["badDrive"], "FB")
+                        self.assertEqual(n05_res["badBack"], "FB")
+                        self.assertEqual(n05_res["badNull"], "FB")
+                        self.assertEqual(n05_res["s1"], 200)
+                        self.assertEqual(n05_res["s2"], 200)
+                        self.assertEqual(n05_res["s3"], 200)
+
+                        # 6. N-15 parseContentDispositionFilename (RFC 5987 + illegal char sanitization)
+                        n15_res = page.evaluate(
+                            """() => ({
+                              rfc5987: parseContentDispositionFilename("attachment; filename*=UTF-8''%E8%AF%8A%E6%96%AD%E5%8C%85.zip"),
+                              quoted: parseContentDispositionFilename('attachment; filename="bad<name>:*.zip"'),
+                              reserved: parseContentDispositionFilename('attachment; filename="CON.zip"'),
+                            })"""
+                        )
+                        self.assertEqual(n15_res["rfc5987"], "诊断包.zip")
+                        self.assertFalse(any(ch in n15_res["quoted"] for ch in '<>:"/\\|?*'))
+                        self.assertTrue(n15_res["reserved"].startswith("naiwa_"))
+
+                        # 7. Storage Cleanup (tmp)
+                        page.locator("#storage-cleanup-tmp-btn").click()
+                        page.wait_for_function(
+                            "() => (document.querySelector('#toast-message')?.textContent || '').includes('临时缓存') || (document.querySelector('#toast-message')?.textContent || '').includes('释放')",
+                            timeout=5000,
+                        )
+
+                        # 8. Storage Switch Modal: Hard Block -> Non-Empty Subdir -> Existing Workspace -> Live Migrate
+                        page.locator("#storage-switch-open-btn").click()
+                        page.wait_for_function("() => document.querySelector('#storage-switch-modal')?.open === true", timeout=5000)
+
+                        # Hard block 1: current worksDir (overlap_current) -> hides subdir & mode options
+                        page.locator("#storage-switch-target-input").fill(str(self.server.storage.data_dir))
+                        page.locator("#storage-switch-check-btn").click()
+                        page.wait_for_function("() => !document.querySelector('#storage-preflight-blocks')?.hidden", timeout=5000)
+                        self.assertTrue(page.locator("#storage-switch-confirm-btn").is_disabled())
+                        self.assertTrue(page.locator("#storage-create-subdir-wrap").is_hidden())
+
+                        # Hard block 2: state_dir (overlap_state) MUST NOT be bypassed by auto-createSubdir!
+                        state_dir_str = page.evaluate("() => storageInfo?.stateDir || ''")
+                        if state_dir_str:
+                            page.locator("#storage-switch-target-input").fill(state_dir_str)
+                            # Editing input must immediately hide stale preflight panel (Defect #3 regression)
+                            self.assertTrue(page.locator("#storage-preflight-panel").is_hidden())
+                            page.locator("#storage-switch-check-btn").click()
+                            page.wait_for_function("() => !document.querySelector('#storage-preflight-blocks')?.hidden", timeout=5000)
+                            self.assertTrue(page.locator("#storage-switch-confirm-btn").is_disabled())
+                            self.assertTrue(page.locator("#storage-create-subdir-wrap").is_hidden())
+                            self.assertTrue(page.locator("#storage-preflight-effective").is_hidden())
+
+                        # Non-empty directory auto-checks NaiwaStudioData subfolder
+                        page.locator("#storage-switch-target-input").fill(str(non_empty_target))
+                        page.locator("#storage-switch-check-btn").click()
+                        page.wait_for_function(
+                            "() => !document.querySelector('#storage-create-subdir-wrap')?.hidden && document.querySelector('#storage-create-subdir-checkbox')?.checked === true",
+                            timeout=5000,
+                        )
+                        self.assertIn("NaiwaStudioData", page.locator("#storage-preflight-effective").inner_text())
+
+                        # Soft warning ack gate (uncheck subdir -> non_empty_dir warning requires explicit ack!)
+                        page.locator("#storage-create-subdir-checkbox").uncheck()
+                        page.wait_for_function("() => !document.querySelector('#storage-preflight-warnings-wrap')?.hidden", timeout=5000)
+                        self.assertTrue(page.locator("#storage-switch-confirm-btn").is_disabled())
+                        page.locator("#storage-warn-ack-checkbox").check()
+                        self.assertFalse(page.locator("#storage-switch-confirm-btn").is_disabled())
+
+                        # Existing workspace offers connect_existing (default) & migrate_subdir
+                        page.locator("#storage-switch-target-input").fill(str(existing_ws_target))
+                        page.locator("#storage-switch-check-btn").click()
+                        page.wait_for_function(
+                            "() => document.querySelector('#storage-mode-radios input[value=\"connect_existing\"]')?.checked === true",
+                            timeout=5000,
+                        )
+                        self.assertEqual(page.locator("#storage-mode-radios input[value='migrate_subdir']").count(), 1)
+
+                        # Clean target live migrate -> completes with needsRestart view & browser restart note
+                        page.locator("#storage-switch-target-input").fill(str(clean_migrate_target))
+                        page.locator("#storage-switch-check-btn").click()
+                        page.wait_for_function(
+                            "() => !document.querySelector('#storage-switch-confirm-btn')?.disabled",
+                            timeout=5000,
+                        )
+                        page.locator("#storage-switch-confirm-btn").click()
+                        page.wait_for_function("() => !document.querySelector('#storage-switch-done-view')?.hidden", timeout=15000)
+                        self.assertIn("重启后立即生效", page.locator("#storage-switch-done-view").inner_text())
+                        self.assertFalse(page.locator("#storage-switch-browser-restart-note").is_hidden())
+                        page.locator("#storage-switch-footer-cancel-btn").click()
+                        page.wait_for_function("() => !document.querySelector('#storage-switch-modal')?.open", timeout=5000)
+
+                        # 9. W-14: Decoupled relay switch + serialized PUT /api/settings + *_from_env badges
+                        page.locator(".settings-nav-item[data-settings-tab='engine']").click()
+                        page.wait_for_function("() => !document.querySelector('[data-settings-pane=\"engine\"]')?.hidden", timeout=5000)
+                        img_lan_before = page.locator("#allow-private-relay-switch").is_checked()
+                        vid_lan_before = page.locator("#video-allow-private-relay-switch").is_checked()
+                        page.locator("#cloud-advanced-details > summary").click()
+                        page.locator("#allow-private-relay-switch").click()
+                        self.assertNotEqual(page.locator("#allow-private-relay-switch").is_checked(), img_lan_before)
+                        self.assertEqual(page.locator("#video-allow-private-relay-switch").is_checked(), vid_lan_before)
+                        # Revert toggle so closing settings is clean
+                        page.locator("#allow-private-relay-switch").click()
+
+                        env_badges_ok = page.evaluate(
+                            """() => {
+                              serverSettings.local_qil_path_from_env = true;
+                              serverSettings.ffmpeg_path_from_env = true;
+                              syncEnvOverrideBadges();
+                              const res = {
+                                qilVisible: !document.querySelector('#env-badge-qil')?.hidden,
+                                ffVisible: !document.querySelector('#env-badge-ffmpeg')?.hidden,
+                              };
+                              serverSettings.local_qil_path_from_env = false;
+                              serverSettings.ffmpeg_path_from_env = false;
+                              syncEnvOverrideBadges();
+                              return res;
+                            }"""
+                        )
+                        self.assertTrue(env_badges_ok["qilVisible"])
+                        self.assertTrue(env_badges_ok["ffVisible"])
+
+                        # Serialized PUT /api/settings: verify max concurrent in-flight PUT === 1
+                        put_stats = {"inflight": 0, "max_inflight": 0, "bodies": []}
+
+                        def _serial_put(route):
+                            if route.request.method != "PUT":
+                                route.continue_()
+                                return
+                            put_stats["inflight"] += 1
+                            put_stats["max_inflight"] = max(put_stats["max_inflight"], put_stats["inflight"])
+                            put_stats["bodies"].append(route.request.post_data_json)
+                            _w3_time.sleep(0.08)
+                            try:
+                                resp = route.fetch()
+                                route.fulfill(response=resp)
+                            finally:
+                                put_stats["inflight"] -= 1
+
+                        page.route("**/api/settings", _serial_put)
+                        try:
+                            page.evaluate(
+                                """async () => {
+                                  const p1 = persistSettingPatch({ submit_key: 'ctrl-enter' });
+                                  const p2 = persistSettingPatch({ submit_key: 'enter' });
+                                  await Promise.all([p1, p2]);
+                                }"""
+                            )
+                        finally:
+                            page.unroute("**/api/settings", _serial_put)
+                        self.assertEqual(put_stats["max_inflight"], 1, f"PUT /api/settings ran concurrently: {put_stats}")
+                        self.assertEqual(len(put_stats["bodies"]), 2)
+                        self.assertEqual(page.evaluate("() => serverSettings.submit_key"), "enter")
+
+                        page.locator("#close-settings-btn").click()
+                        page.wait_for_function("() => !document.querySelector('#settings-dialog')?.open", timeout=5000)
+
+                        # 10. B-15 Global drag-drop guard + B-31 missing styleRef fallback
+                        drag_guard = page.evaluate(
+                            """() => {
+                              const ev1 = new Event('dragover', { cancelable: true });
+                              const ev2 = new Event('drop', { cancelable: true });
+                              window.dispatchEvent(ev1);
+                              window.dispatchEvent(ev2);
+                              return { overPrevented: ev1.defaultPrevented, dropPrevented: ev2.defaultPrevented };
+                            }"""
+                        )
+                        self.assertTrue(drag_guard["overPrevented"])
+                        self.assertTrue(drag_guard["dropPrevented"])
+
+                        allow_404_missing_ref["enabled"] = True
+                        try:
+                            page.locator("#titlebar-layout-switch [data-layout='workbench']").click()
+                            page.evaluate(
+                                """() => {
+                                  state.styleMode = 'ref';
+                                  state.styleRefUrl = 'data/uploads/missing_ref_404.png';
+                                  state.styleRefName = 'my_deleted_ref.png';
+                                  syncStudioUI();
+                                }"""
+                            )
+                            page.wait_for_function(
+                                "() => !document.querySelector('#wb-style-ref-missing-notice')?.hidden",
+                                timeout=5000,
+                            )
+                            page.locator("#wb-style-ref-clear-btn").click()
+                            page.wait_for_function(
+                                "() => document.querySelector('#wb-style-ref-missing-notice')?.hidden === true && state.styleRefUrl === ''",
+                                timeout=5000,
+                            )
+                        finally:
+                            allow_404_missing_ref["enabled"] = False
+                        page.locator("#titlebar-layout-switch [data-layout='chat']").click()
+
+                        # 11. B-12 Backend-backed composerDeckCollapsed survives localStorage clear + reload
+                        page.locator("#composer-deck-toggle-btn").click()
+                        page.wait_for_function("() => state.composerDeckCollapsed === true", timeout=5000)
+                        page.wait_for_timeout(150)
+                        page.evaluate("() => localStorage.removeItem('nawa-v2-composer-deck-collapsed')")
+                        page.reload(wait_until="networkidle")
+                        page.wait_for_function("() => Boolean(state.bootReady)", timeout=8000)
+                        self.assertTrue(page.evaluate("() => state.composerDeckCollapsed === true"))
+                        # Expand back cleanly
+                        page.locator("#composer-deck-summary").click()
+                        page.wait_for_function("() => state.composerDeckCollapsed === false", timeout=5000)
+
+                        # 12. Desktop JS Bridge hooks (B-14 open_managed_folder error toast, B-27 pick_folder initial_dir, P2 reveal_work, save_work_as, export_zip_as)
+                        bridge_calls = page.evaluate(
+                            """async () => {
+                              window.__bridgeLog = [];
+                              window.pywebview = {
+                                api: {
+                                  get_window_state: async () => ({ desktop: true, nativeSnap: false, maximized: false, canSaveAs: true, canRevealWork: true, canRestart: true }),
+                                  open_managed_folder: async (target) => {
+                                    window.__bridgeLog.push(['open_managed_folder', target]);
+                                    return { ok: false, error: '模拟目录不可访问' };
+                                  },
+                                  pick_folder: async (initDir) => {
+                                    window.__bridgeLog.push(['pick_folder', initDir]);
+                                    return 'D:\\\\PickedModelsDir';
+                                  },
+                                  pick_qil_file: async (initDir) => {
+                                    window.__bridgeLog.push(['pick_qil_file', initDir]);
+                                    return '';
+                                  },
+                                  pick_sdcpp_file: async (initDir) => {
+                                    window.__bridgeLog.push(['pick_sdcpp_file', initDir]);
+                                    return '';
+                                  },
+                                  pick_ffmpeg_file: async (initDir) => {
+                                    window.__bridgeLog.push(['pick_ffmpeg_file', initDir]);
+                                    return '';
+                                  },
+                                  reveal_work: async (workId, preferOrig) => {
+                                    window.__bridgeLog.push(['reveal_work', workId, preferOrig]);
+                                    return { ok: true, path: 'D:\\\\fake.png', error: '' };
+                                  },
+                                  save_work_as: async (workId, preferOrig) => {
+                                    window.__bridgeLog.push(['save_work_as', workId, preferOrig]);
+                                    return { ok: true, savedPath: 'D:\\\\Saved\\\\test.png', cancelled: false, error: '' };
+                                  },
+                                  export_zip_as: async (workIds, zipName) => {
+                                    window.__bridgeLog.push(['export_zip_as', workIds, zipName]);
+                                    return { ok: true, savedPath: 'D:\\\\Saved\\\\' + zipName, writtenCount: workIds.length, skippedCount: 0, cancelled: false, error: '' };
+                                  },
+                                  restart_app: async () => ({ ok: true, restarting: true }),
+                                },
+                              };
+                              window.dispatchEvent(new Event('pywebviewready'));
+                              await new Promise((r) => setTimeout(r, 120));
+                              return {
+                                canSaveAs: desktopCapabilities.canSaveAs,
+                                canRevealWork: desktopCapabilities.canRevealWork,
+                                installBrowseVisible: !document.querySelector('#browse-install-models-dir-btn')?.hidden,
+                              };
+                            }"""
+                        )
+                        self.assertTrue(bridge_calls["canSaveAs"])
+                        self.assertTrue(bridge_calls["canRevealWork"])
+                        self.assertTrue(bridge_calls["installBrowseVisible"])
+
+                        # Test B-14 error toast on open_managed_folder failure
+                        page.locator("#open-settings-btn").click()
+                        page.wait_for_function("() => document.querySelector('#settings-dialog')?.open === true", timeout=5000)
+                        page.locator(".settings-nav-item[data-settings-tab='storage']").click()
+                        page.locator("#storage-open-works-btn").click()
+                        page.wait_for_function(
+                            "() => (document.querySelector('#toast-message')?.textContent || '').includes('模拟目录不可访问')",
+                            timeout=5000,
+                        )
+
+                        # Test B-27 pick_folder passes initial_dir from #install-models-dir-input
+                        page.locator(".settings-nav-item[data-settings-tab='engine']").click()
+                        page.evaluate(
+                            """() => {
+                              document.querySelector('#local-install-box').hidden = false;
+                              document.querySelector('#install-models-dir-input').value = 'E:\\\\PrevModels';
+                            }"""
+                        )
+                        page.locator("#browse-install-models-dir-btn").click()
+                        page.wait_for_function(
+                            "() => document.querySelector('#install-models-dir-input')?.value === 'D:\\\\PickedModelsDir'",
+                            timeout=5000,
+                        )
+                        page.locator("#close-settings-btn").click()
+                        page.wait_for_function("() => !document.querySelector('#settings-dialog')?.open", timeout=5000)
+
+                        # Test P2 reveal_work & save_work_as on stage + export_zip_as in Works Library
+                        page.locator("#history-list .history-item[data-session-id='s_rainy']").click()
+                        page.wait_for_function("() => !document.querySelector('#reveal-stage-btn')?.hidden", timeout=5000)
+                        page.locator("#reveal-stage-btn").click()
+                        page.locator("#download-stage-btn").click()
+                        page.wait_for_function(
+                            "() => (document.querySelector('#toast-message')?.textContent || '').includes('D:\\\\Saved\\\\test.png')",
+                            timeout=5000,
+                        )
+
+                        page.locator(".sidebar-nav [data-view='works']").click()
+                        page.wait_for_function("() => document.querySelectorAll('#works-grid [data-work-reveal]').length >= 1", timeout=5000)
+                        page.locator("#works-batch-toggle-btn").click()
+                        page.locator("#works-grid .work-card-media").first.click()
+                        page.locator("#works-batch-export-btn").click()
+                        page.wait_for_function(
+                            "() => window.__bridgeLog.some((e) => e[0] === 'export_zip_as')",
+                            timeout=5000,
+                        )
+                        log = page.evaluate("() => window.__bridgeLog")
+                        self.assertTrue(any(e[0] == "open_managed_folder" and e[1] == "works" for e in log), log)
+                        self.assertTrue(any(e[0] == "pick_folder" and e[1] == "E:\\PrevModels" for e in log), log)
+                        self.assertTrue(any(e[0] == "reveal_work" for e in log), log)
+                        self.assertTrue(any(e[0] == "save_work_as" for e in log), log)
+                        zip_ev = next(e for e in log if e[0] == "export_zip_as")
+                        self.assertTrue(str(zip_ev[2]).startswith("naiwa-pack-") and str(zip_ev[2]).endswith(".zip"), zip_ev)
+
+                    if scheme == "light":
+                        # 13. Mobile 390x844 responsive check: zero overflow, storage tab & all buttons visible inside 390px!
+                        page.set_viewport_size({"width": 390, "height": 844})
+                        page.wait_for_timeout(150)
+                        page.locator(".settings-nav-item[data-settings-tab='storage']").click()
+                        page.wait_for_timeout(120)
+                        mobile_geom = page.evaluate(
+                            """() => {
+                              const vpW = window.innerWidth;
+                              const dlg = document.querySelector('#settings-dialog');
+                              const scroll = document.querySelector('.settings-main-scroll');
+                              const worksRow = document.querySelector('#storage-works-row');
+                              const card = worksRow?.closest('.settings-card-group');
+                              const tab = document.querySelector('.settings-nav-item[data-settings-tab="storage"]');
+                              const closeBtn = document.querySelector('#close-settings-btn');
+                              const pill = document.querySelector('#setting-data-dir-pill');
+                              const orig = pill.textContent;
+                              const origRecent = Array.isArray(storageInfo?.recentWorksDirs) ? [...storageInfo.recentWorksDirs] : [];
+                              storageInfo.recentWorksDirs = ['C:\\\\Users\\\\VeryLongUsernameForRecentChipOverflowTest\\\\Documents\\\\Projects\\\\NaiwaStudio\\\\Archive\\\\2026\\\\old_works_backup'];
+                              syncStorageSettingsUI();
+                              pill.textContent = 'C:\\\\Users\\\\VeryLongUsernameForMobileOverflowTest\\\\Documents\\\\Projects\\\\NaiwaStudio\\\\Archive\\\\studio_data';
+                              const cardRect = card ? card.getBoundingClientRect() : null;
+                              const chip = document.querySelector('.storage-recent-chip');
+                              const chipRect = chip ? chip.getBoundingClientRect() : null;
+                              const btns = ['#storage-open-works-btn', '#storage-copy-works-btn', '#storage-switch-open-btn', '#storage-cleanup-tmp-btn', '#storage-cleanup-trash-btn']
+                                .map((sel) => {
+                                  const r = document.querySelector(sel)?.getBoundingClientRect();
+                                  return { sel, right: r ? r.right : 9999, width: r ? r.width : 0 };
+                                });
+                              const res = {
+                                vpW,
+                                dlgRight: dlg.getBoundingClientRect().right,
+                                cardRight: cardRect ? cardRect.right : vpW,
+                                scrollOv: scroll.scrollWidth - scroll.clientWidth,
+                                rowOv: worksRow ? (worksRow.scrollWidth - worksRow.clientWidth) : 0,
+                                chipRight: chipRect ? chipRect.right : 0,
+                                tabLeft: tab.getBoundingClientRect().left,
+                                tabRight: tab.getBoundingClientRect().right,
+                                closeRight: closeBtn.getBoundingClientRect().right,
+                                btns,
+                              };
+                              storageInfo.recentWorksDirs = origRecent;
+                              syncStorageSettingsUI();
+                              pill.textContent = orig;
+                              return res;
+                            }"""
+                        )
+                        self.assertLessEqual(mobile_geom["scrollOv"], 1, f"Mobile storage scroll overflow: {mobile_geom}")
+                        self.assertLessEqual(mobile_geom["rowOv"], 1, f"Mobile works row overflow with long recent chip: {mobile_geom}")
+                        self.assertLessEqual(mobile_geom["chipRight"], mobile_geom["cardRight"] + 1, f"Mobile recent chip overflowed card: {mobile_geom}")
+                        self.assertLessEqual(mobile_geom["tabRight"], mobile_geom["vpW"] + 1, f"Mobile storage tab clipped: {mobile_geom}")
+                        self.assertLessEqual(mobile_geom["closeRight"], mobile_geom["vpW"] + 1, f"Mobile close btn clipped: {mobile_geom}")
+                        for b in mobile_geom["btns"]:
+                            self.assertGreater(b["width"], 20, f"Mobile button collapsed: {b}")
+                            self.assertLessEqual(b["right"], mobile_geom["cardRight"] + 1, f"Mobile button clipped off card: {b}")
+                            self.assertLessEqual(b["right"], mobile_geom["vpW"] + 1, f"Mobile button clipped off-screen: {b}")
+
+                        # Open Switch Modal at 390x844 and assert 0px horizontal overflow
+                        page.locator("#storage-switch-open-btn").click()
+                        page.wait_for_function("() => document.querySelector('#storage-switch-modal')?.open === true", timeout=5000)
+                        modal_ov = page.evaluate(
+                            """() => {
+                              const m = document.querySelector('#storage-switch-modal');
+                              const body = m.querySelector('.storage-switch-body');
+                              return {
+                                vpW: window.innerWidth,
+                                modalRight: m.getBoundingClientRect().right,
+                                bodyOv: body.scrollWidth - body.clientWidth,
+                              };
+                            }"""
+                        )
+                        self.assertLessEqual(modal_ov["modalRight"], modal_ov["vpW"] + 1, modal_ov)
+                        self.assertLessEqual(modal_ov["bodyOv"], 1, modal_ov)
+                        page.locator("#storage-switch-close-btn").click()
+                        page.wait_for_function("() => !document.querySelector('#storage-switch-modal')?.open", timeout=5000)
+
+                    ctx.close()
+                    ctx = None
+            finally:
+                if ctx is not None:
+                    ctx.close()
+                browser.close()
+
+        self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
+        self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
+        self.assertEqual(failed_reqs, [], f"HTTP >=400 requests: {failed_reqs}")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import inspect
 import io
 import os
@@ -17,6 +18,7 @@ from typing import Any, Callable, Iterable
 from PIL import Image, ImageChops, ImageOps
 
 from app import cloud_http as _cloud_http
+from app.fs_utils import replace_file_with_retry, unlink_file_with_retry
 from app.cloud_http import (
     DEFAULT_USER_AGENT,
     is_loopback_host,
@@ -79,6 +81,17 @@ _FALLBACK_SENSITIVE_HEADERS_LOWER: frozenset[str] = frozenset(
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
 _CD_FILENAME_STAR_RE = re.compile(r"""filename\*\s*=\s*([A-Za-z0-9._-]+)'[^']*'([^;\r\n]+)""", re.IGNORECASE)
 _CD_FILENAME_RE = re.compile(r"""filename\s*=\s*(?:"([^"]*)"|([^;\r\n]+))""", re.IGNORECASE)
+_CD_UNSAFE_CHARS_RE = re.compile(
+    r'[\x00-\x1f\x7f-\x9f\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff<>:"|?*]+'
+)
+_WIN_RESERVED_DEVICE_NAMES: frozenset[str] = frozenset(
+    {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+_MAX_CD_FILENAME_LEN = 120
+_WIN_DISK_FULL_ERRORS = frozenset({39, 112})
+_WIN_PERMISSION_ERRORS = frozenset({5, 19, 32, 33})
 _BUDGET_LOCK = threading.Lock()
 _NON_RETRYABLE_SECURITY_HINTS = (
     "安全校验",
@@ -112,8 +125,19 @@ def _strip_cross_origin_headers(headers: dict[str, str]) -> dict[str, str]:
     return out
 
 
+def _cap_filename_preserve_ext(name: str, max_len: int = _MAX_CD_FILENAME_LEN) -> str:
+    if len(name) <= max_len:
+        return name
+    stem, dot, ext = name.rpartition(".")
+    if dot and stem and 1 <= len(ext) <= 16 and ext.isalnum():
+        max_stem = max(1, max_len - 1 - len(ext))
+        trimmed_stem = stem[:max_stem].rstrip(" .") or "file"
+        return f"{trimmed_stem}.{ext}"
+    return name[:max_len].rstrip(" .")
+
+
 def parse_content_disposition_filename(header_value: str) -> str:
-    """Parse RFC 5987 `filename*=` or plain `filename=` from Content-Disposition and strip path components."""
+    """Parse RFC 5987 `filename*=` or plain `filename=` from Content-Disposition and sanitize for Windows/POSIX."""
     raw = (header_value or "").strip()
     if not raw:
         return ""
@@ -133,10 +157,35 @@ def parse_content_disposition_filename(header_value: str) -> str:
     if not candidate:
         return ""
     candidate = candidate.replace("\x00", "").replace("\\", "/").rsplit("/", 1)[-1]
-    candidate = re.sub(r"[\x00-\x1f\x7f]+", "", candidate).strip().strip(".")
+    candidate = _CD_UNSAFE_CHARS_RE.sub("", candidate)
+    candidate = candidate.lstrip(" \t.-").rstrip(" \t.")
+    if candidate in ("", ".", ".."):
+        return ""
+    candidate = _cap_filename_preserve_ext(candidate, _MAX_CD_FILENAME_LEN)
+    candidate = candidate.lstrip(" \t.-").rstrip(" \t.")
+    if candidate in ("", ".", ".."):
+        return ""
+    base_before_dot = candidate.split(".", 1)[0].rstrip(" .").upper()
+    if base_before_dot in _WIN_RESERVED_DEVICE_NAMES:
+        candidate = _cap_filename_preserve_ext(f"naiwa_{candidate}", _MAX_CD_FILENAME_LEN)
+        candidate = candidate.rstrip(" \t.")
     if candidate in ("", ".", ".."):
         return ""
     return candidate
+
+
+def _describe_disk_write_error(exc: OSError) -> str:
+    err_no = getattr(exc, "errno", None)
+    winerr = getattr(exc, "winerror", None)
+    if err_no == errno.ENOSPC or winerr in _WIN_DISK_FULL_ERRORS:
+        return "磁盘空间已满，无法保存云端媒体文件，请清理磁盘空间或更换保存位置后重试。"
+    if (
+        isinstance(exc, PermissionError)
+        or err_no in (errno.EACCES, errno.EPERM, errno.EROFS)
+        or winerr in _WIN_PERMISSION_ERRORS
+    ):
+        return "目标目录没有写入权限或文件被占用，无法保存云端媒体文件，请检查目录权限后重试。"
+    return f"写入本地磁盘失败，无法保存云端媒体文件（{exc}）。"
 
 
 def _parse_retry_after_capped(raw_value: str, *, max_wait: float = 5.0) -> float:
@@ -444,10 +493,7 @@ def download_media_safely(
             budget_charged_on_tmp = 0
 
     def _discard_tmp_part() -> None:
-        try:
-            tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+        unlink_file_with_retry(tmp_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
         _refund_tmp_budget()
 
     def _sleep_capped(wait_s: float) -> None:
@@ -738,72 +784,112 @@ def download_media_safely(
                 slow_win_bytes = 0
                 slow_win_sec = max(30.0, eff_idle_timeout)
 
-                with open(tmp_path, "ab" if append_mode else "wb") as fh:
-                    try:
-                        for chunk in resp.iter_content(chunk_size=65536):
-                            if cancel_event and cancel_event.is_set():
-                                raise InterruptedError("已取消下载云端媒体任务")
-                            now_mono = time.monotonic()
-                            if now_mono >= deadline:
-                                raise RuntimeError("下载云端媒体超过总时长上限，已中止。")
-                            if not chunk:
-                                if now_mono - last_progress_mono >= eff_idle_timeout:
-                                    raise RuntimeError("下载云端媒体长时间无数据响应（空闲超时），已中止。")
-                                continue
-                            last_progress_mono = now_mono
-                            slow_win_bytes += len(chunk)
-                            if eff_idle_timeout >= 5.0 and (now_mono - slow_win_start) >= slow_win_sec:
-                                if slow_win_bytes < 1024:
-                                    raise RuntimeError("下载云端媒体速度过慢（疑似慢滴流），已中止。")
-                                slow_win_start = now_mono
-                                slow_win_bytes = 0
+                try:
+                    fh_cm = open(tmp_path, "ab" if append_mode else "wb")
+                except OSError as disk_exc:
+                    raise RuntimeError(_describe_disk_write_error(disk_exc)) from disk_exc
 
-                            if len(first_bytes) < 2048:
-                                first_bytes = (first_bytes + chunk)[:2048]
-                            received_this_hop += len(chunk)
-                            total += len(chunk)
-                            if total > max_bytes:
-                                raise RuntimeError(f"云端媒体体积超过 {max_bytes // (1024 * 1024)} MB 安全上限。")
-                            if byte_budget is not None:
-                                with _BUDGET_LOCK:
-                                    if byte_budget[0] - len(chunk) < 0:
-                                        raise RuntimeError("下载云端媒体超出共享总字节预算上限，已中止。")
-                                    byte_budget[0] -= len(chunk)
-                                budget_charged_on_tmp += len(chunk)
-
-                            # Abort early when server disguises HTML/XML/JSON/SVG as binary stream!
-                            if not skip_text_magic_check and not early_magic_checked and (len(first_bytes) >= 16):
-                                early_m = sniff_magic_bytes(first_bytes)
-                                if early_m == "svg":
-                                    raise RuntimeError("出于安全考虑拒绝保存 SVG 矢量图。")
-                                if early_m in ("html", "xml", "json"):
-                                    raise RuntimeError(f"云端媒体文件实际内容为错误文本（{early_m}），已拒绝保存。")
-                                if len(first_bytes) >= 2048:
-                                    early_magic_checked = True
-
-                            fh.write(chunk)
-                            rem_sock = min(120.0, eff_idle_timeout, max(0.05, deadline - now_mono))
-                            _cloud_http._set_raw_socket_timeout(resp, rem_sock)
-                            if progress_cb:
-                                if expected_len > 0:
-                                    pct = min(98, 86 + int((received_this_hop / expected_len) * 12))
-                                    progress_cb(pct, 100, "正在下载云端生成文件…")
-                                else:
-                                    pct = min(97, 86 + int(min(11.0, total / (1024 * 1024) * 0.8)))
-                                    progress_cb(pct, 100, f"正在下载云端文件（已接收 {_format_mb(total)}）…")
-                    except InterruptedError:
-                        raise
-                    except RuntimeError:
-                        raise
-                    except Exception:
-                        if cancel_event is not None and cancel_event.is_set():
-                            raise InterruptedError("已取消下载云端媒体任务") from None
-                        if time.monotonic() >= deadline:
-                            raise RuntimeError("下载云端媒体超过总时长上限，已中止。") from None
-                        if expected_len > 0 and received_this_hop < expected_len:
-                            stream_broken = True
-                        else:
+                with fh_cm as fh:
+                    hop_max_bytes = max(1, max_bytes - existing_size)
+                    rem_wall_hop = max(0.05, deadline - time.monotonic())
+                    chunk_iter = iter(
+                        _cloud_http.iter_decoded_response_chunks(
+                            resp,
+                            chunk_size=65536,
+                            max_decompressed_bytes=hop_max_bytes,
+                            idle_timeout=eff_idle_timeout,
+                            wall_timeout=rem_wall_hop,
+                            cancel_event=cancel_event,
+                            yield_empty_from_iter_content=True,
+                        )
+                    )
+                    while True:
+                        try:
+                            chunk = next(chunk_iter)
+                        except StopIteration:
+                            break
+                        except InterruptedError:
                             raise
+                        except RuntimeError:
+                            raise
+                        except TimeoutError as to_exc:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise InterruptedError("已取消下载云端媒体任务") from None
+                            if time.monotonic() >= deadline or "总时限" in str(to_exc):
+                                raise RuntimeError("下载云端媒体超过总时长上限，已中止。") from None
+                            if "空闲超时" in str(to_exc):
+                                raise RuntimeError("下载云端媒体长时间无数据响应（空闲超时），已中止。") from None
+                            if expected_len > 0 and received_this_hop < expected_len:
+                                stream_broken = True
+                                break
+                            raise
+                        except Exception:
+                            if cancel_event is not None and cancel_event.is_set():
+                                raise InterruptedError("已取消下载云端媒体任务") from None
+                            if time.monotonic() >= deadline:
+                                raise RuntimeError("下载云端媒体超过总时长上限，已中止。") from None
+                            if expected_len > 0 and received_this_hop < expected_len:
+                                stream_broken = True
+                                break
+                            raise
+
+                        if cancel_event and cancel_event.is_set():
+                            raise InterruptedError("已取消下载云端媒体任务")
+                        now_mono = time.monotonic()
+                        if now_mono >= deadline:
+                            raise RuntimeError("下载云端媒体超过总时长上限，已中止。")
+                        if not chunk:
+                            if now_mono - last_progress_mono >= eff_idle_timeout:
+                                raise RuntimeError("下载云端媒体长时间无数据响应（空闲超时），已中止。")
+                            continue
+                        last_progress_mono = now_mono
+                        slow_win_bytes += len(chunk)
+                        if eff_idle_timeout >= 5.0 and (now_mono - slow_win_start) >= slow_win_sec:
+                            if slow_win_bytes < 1024:
+                                raise RuntimeError("下载云端媒体速度过慢（疑似慢滴流），已中止。")
+                            slow_win_start = now_mono
+                            slow_win_bytes = 0
+
+                        if len(first_bytes) < 2048:
+                            first_bytes = (first_bytes + chunk)[:2048]
+                        received_this_hop += len(chunk)
+                        total += len(chunk)
+                        if total > max_bytes:
+                            raise RuntimeError(f"云端媒体体积超过 {max_bytes // (1024 * 1024)} MB 安全上限。")
+                        if byte_budget is not None:
+                            with _BUDGET_LOCK:
+                                if byte_budget[0] - len(chunk) < 0:
+                                    raise RuntimeError("下载云端媒体超出共享总字节预算上限，已中止。")
+                                byte_budget[0] -= len(chunk)
+                            budget_charged_on_tmp += len(chunk)
+
+                        # Abort early when server disguises HTML/XML/JSON/SVG as binary stream!
+                        if not skip_text_magic_check and not early_magic_checked and (len(first_bytes) >= 16):
+                            early_m = sniff_magic_bytes(first_bytes)
+                            if early_m == "svg":
+                                raise RuntimeError("出于安全考虑拒绝保存 SVG 矢量图。")
+                            if early_m in ("html", "xml", "json"):
+                                raise RuntimeError(f"云端媒体文件实际内容为错误文本（{early_m}），已拒绝保存。")
+                            if len(first_bytes) >= 2048:
+                                early_magic_checked = True
+
+                        try:
+                            fh.write(chunk)
+                        except OSError as disk_exc:
+                            raise RuntimeError(_describe_disk_write_error(disk_exc)) from disk_exc
+                        rem_sock = min(120.0, eff_idle_timeout, max(0.05, deadline - now_mono))
+                        _cloud_http._set_raw_socket_timeout(resp, rem_sock)
+                        if progress_cb:
+                            if expected_len > 0:
+                                pct = min(98, 86 + int((received_this_hop / expected_len) * 12))
+                                progress_cb(pct, 100, "正在下载云端生成文件…")
+                            else:
+                                pct = min(97, 86 + int(min(11.0, total / (1024 * 1024) * 0.8)))
+                                progress_cb(pct, 100, f"正在下载云端文件（已接收 {_format_mb(total)}）…")
+                    try:
+                        fh.flush()
+                    except OSError as disk_exc:
+                        raise RuntimeError(_describe_disk_write_error(disk_exc)) from disk_exc
 
                 if expected_range_len > 0 and received_this_hop != expected_range_len:
                     if resume_attempts < 2 and time.monotonic() < deadline:
@@ -847,22 +933,10 @@ def download_media_safely(
                     raise RuntimeError("云端图片文件头校验未通过（不是有效的图片格式），已拒绝保存。")
 
                 suggested_filename = parse_content_disposition_filename(str(resp.headers.get("Content-Disposition") or ""))
-                last_replace_err: OSError | None = None
-                for rep_attempt in range(3):
-                    try:
-                        os.replace(tmp_path, dst)
-                        last_replace_err = None
-                        break
-                    except PermissionError as exc:
-                        last_replace_err = exc
-                        if rep_attempt < 2:
-                            time.sleep(0.05 * (rep_attempt + 1))
-                            continue
-                    except OSError as exc:
-                        last_replace_err = exc
-                        break
-                if last_replace_err is not None:
-                    raise RuntimeError(f"目标媒体文件正在被其他程序占用，无法保存：{last_replace_err}") from last_replace_err
+                try:
+                    replace_file_with_retry(tmp_path, dst, retries=8, base_delay=0.04)
+                except OSError as exc:
+                    raise RuntimeError(f"目标媒体文件正在被其他程序占用，无法保存：{exc}") from exc
                 return {
                     "path": dst,
                     "bytes_size": total,
@@ -879,12 +953,8 @@ def download_media_safely(
             finally:
                 resp_cm.__exit__(*body_exc_info)
         raise RuntimeError("云端媒体下载地址跳转次数过多。")
-    except Exception:
-        try:
-            if tmp_path.exists():
-                tmp_path.unlink(missing_ok=True)
-        except OSError:
-            pass
+    except BaseException:
+        unlink_file_with_retry(tmp_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
         raise
 
 
@@ -953,30 +1023,29 @@ def decode_and_save_image_atomic(
                 im = Image.alpha_composite(bg, rgba).convert("RGB")
             elif im.mode != "RGB":
                 im = im.convert("RGB")
-            im.save(tmp_path, "PNG")
+            with open(tmp_path, "wb") as out_fh:
+                im.save(out_fh, "PNG")
+                out_fh.flush()
+                os.fsync(out_fh.fileno())
             size = im.size
     except RuntimeError:
-        tmp_path.unlink(missing_ok=True)
+        unlink_file_with_retry(tmp_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
         raise
     except Image.DecompressionBombError as exc:
-        tmp_path.unlink(missing_ok=True)
+        unlink_file_with_retry(tmp_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
         raise RuntimeError("云端返回的图片分辨率超过安全上限。") from exc
+    except OSError as exc:
+        unlink_file_with_retry(tmp_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+        if getattr(exc, "errno", None) == errno.ENOSPC or getattr(exc, "winerror", None) in _WIN_DISK_FULL_ERRORS:
+            raise RuntimeError(_describe_disk_write_error(exc)) from exc
+        raise RuntimeError(f"云端返回的图片数据损坏无法解码：{exc}") from exc
     except Exception as exc:
-        tmp_path.unlink(missing_ok=True)
+        unlink_file_with_retry(tmp_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
         raise RuntimeError(f"云端返回的图片数据损坏无法解码：{exc}") from exc
 
-    last_os_err: OSError | None = None
-    for attempt in range(3):
-        try:
-            os.replace(tmp_path, dst)
-            return size
-        except PermissionError as exc:
-            last_os_err = exc
-            if attempt < 2:
-                time.sleep(0.05 * (attempt + 1))
-                continue
-        except OSError as exc:
-            last_os_err = exc
-            break
-    tmp_path.unlink(missing_ok=True)
-    raise RuntimeError(f"目标图片文件正在被其他程序占用，无法覆盖保存，请关闭预览窗口后重试：{last_os_err}") from last_os_err
+    try:
+        replace_file_with_retry(tmp_path, dst, retries=8, base_delay=0.04)
+        return size
+    except OSError as exc:
+        unlink_file_with_retry(tmp_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+        raise RuntimeError(f"目标图片文件正在被其他程序占用，无法覆盖保存，请关闭预览窗口后重试：{exc}") from exc

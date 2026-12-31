@@ -30,6 +30,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -42,6 +43,12 @@ import requests
 from PIL import Image, ImageChops, ImageOps
 
 from app import cloud_http, cloud_image_profiles as cip, cloud_media, cloud_parsers
+from app.fs_utils import (
+    cross_drive_atomic_move,
+    get_windows_short_path,
+    replace_file_with_retry,
+    unlink_file_with_retry,
+)
 from app.logging_setup import redact_text, register_secret
 from app.presets_loader import PresetBundle
 from app.process_registry import get_global_process_registry, terminate_process_tree
@@ -232,6 +239,50 @@ def _detect_sdcpp_preferred_vulkan_backend(sdcpp: Path) -> str | None:
     return picked
 
 
+def _cleanup_file_safe(path: Path | None) -> None:
+    if path is None:
+        return
+    unlink_file_with_retry(path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+
+
+def _make_local_stage_output(tmp_dir: Path | None, output_path: Path, prefix: str) -> Path:
+    """Create a unique short ASCII staging PNG path so local CLIs never write directly to final `output_path`."""
+    if tmp_dir is not None:
+        base = Path(tmp_dir)
+        base.mkdir(parents=True, exist_ok=True)
+        return base / f"{prefix}_{uuid.uuid4().hex[:10]}.png"
+    output_path.parent.mkdir(parents=True, exist_ok=True)
+    return output_path.parent / f".{prefix}_{uuid.uuid4().hex[:10]}.tmp.png"
+
+
+def _sanitize_qil_prompt_arg(raw_prompt: str) -> str:
+    """Guard user prompts starting with `-` so qil CLI never mistakes prompt text for an option flag."""
+    safe = str(raw_prompt or "").replace("\x00", "")
+    if safe.lstrip().startswith("-"):
+        safe = f" {safe.lstrip()}"
+    return safe
+
+
+def _sdcpp_cli_path(path: str | Path) -> str:
+    """Convert existing non-ASCII Windows paths to 8.3 short paths for native ANSI `sd-cli.exe`."""
+    s = str(path)
+    if os.name != "nt" or not s or s.isascii():
+        return s
+    return get_windows_short_path(Path(s))
+
+
+def _sdcpp_cli_output_path(path: Path) -> str:
+    """Convert parent directory of an upcoming ASCII output filename to Windows 8.3 short path when needed."""
+    s = str(path)
+    if os.name != "nt" or not s or s.isascii():
+        return s
+    if path.exists():
+        return get_windows_short_path(path)
+    if path.parent.exists():
+        return str(Path(get_windows_short_path(path.parent)) / path.name)
+    return s
+
+
 def _ensure_clean_rgb_png(output_path: Path) -> tuple[int, int]:
     """Normalize non-RGB PNG outputs (e.g. RGBA with faint alpha jitter) onto white RGB atomically."""
     with Image.open(output_path) as raw:
@@ -239,12 +290,15 @@ def _ensure_clean_rgb_png(output_path: Path) -> tuple[int, int]:
         if raw.mode == "RGB":
             return size
         clean = _composite_white_rgb(raw)
-    tmp_out = output_path.with_name(f".{output_path.stem}_{uuid.uuid4().hex[:8]}.rgb.png")
+    tmp_out = output_path.with_name(f".{output_path.stem[:32]}_{uuid.uuid4().hex[:8]}.rgb.png")
     try:
-        clean.save(tmp_out, "PNG")
-        os.replace(tmp_out, output_path)
+        with open(tmp_out, "wb") as fh:
+            clean.save(fh, "PNG")
+            fh.flush()
+            os.fsync(fh.fileno())
+        replace_file_with_retry(tmp_out, output_path, retries=8, base_delay=0.04)
     finally:
-        tmp_out.unlink(missing_ok=True)
+        _cleanup_file_safe(tmp_out)
     return clean.size
 
 
@@ -541,10 +595,7 @@ def _prepare_local_reference_inputs(
         return image_inputs, tmp_files
     except Exception:
         for tf in tmp_files:
-            try:
-                tf.unlink(missing_ok=True)
-            except OSError:
-                pass
+            _cleanup_file_safe(tf)
         raise
 
 
@@ -709,12 +760,15 @@ class LocalQwenBackend:
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("已取消当前本地生图任务")
 
-            output_path.unlink(missing_ok=True)
+            if attempt > 0:
+                _cleanup_file_safe(output_path)
             attempt_t0 = time.monotonic()
 
             popen_kwargs: dict[str, Any] = {}
             if os.name == "nt":
                 popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            if qil.parent.is_dir():
+                popen_kwargs["cwd"] = str(qil.parent)
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
@@ -889,10 +943,10 @@ class LocalQwenBackend:
                         pass
 
             if cancel_event and cancel_event.is_set():
-                output_path.unlink(missing_ok=True)
+                _cleanup_file_safe(output_path)
                 raise InterruptedError("已取消当前本地生图任务")
             if timed_out:
-                output_path.unlink(missing_ok=True)
+                _cleanup_file_safe(output_path)
                 raise RuntimeError("本地千问生图超时，已中止当前进程")
 
             rc = proc.returncode if proc.returncode is not None else -1
@@ -901,7 +955,7 @@ class LocalQwenBackend:
                 _emit_pct(100, "渲染完成", force=True)
                 return verified_size
 
-            output_path.unlink(missing_ok=True)
+            _cleanup_file_safe(output_path)
             recent_blob = "\n".join(collected_logs[-20:]).lower()
             last_tail = self._sanitize_error_tail(collected_logs, qil, rc)
             _log.error(
@@ -947,16 +1001,18 @@ class LocalQwenBackend:
 
         tmp_files: list[Path] = []
         image_inputs: list[Path] = []
+        stage_out: Path | None = None
         try:
             image_inputs, tmp_files = _prepare_local_reference_inputs(task, self.tmp_dir)
             n_imgs = len(image_inputs)
 
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            safe_instruction = str(task.instruction or "").replace("\x00", "")
+            stage_out = _make_local_stage_output(self.tmp_dir, output_path, "qil_out")
+            safe_instruction = _sanitize_qil_prompt_arg(str(task.instruction or ""))
             cmd = [str(qil), "edit", safe_instruction]
             for img_p in image_inputs:
                 cmd.extend(["-i", str(img_p)])
-            cmd.extend(["--preset", qil_preset, "--seed", str(use_seed), "--out", str(output_path), "--keep-engine"])
+            cmd.extend(["--preset", qil_preset, "--seed", str(use_seed), "--out", str(stage_out), "--keep-engine"])
 
             if progress_cb:
                 progress_cb(2, 100, "正在唤醒本地千问引擎并装载参考图…")
@@ -965,13 +1021,15 @@ class LocalQwenBackend:
             w, h = self._run_qil_command(
                 qil=qil,
                 cmd=cmd,
-                output_path=output_path,
+                output_path=stage_out,
                 est_total_sec=est_sec,
                 timeout_sec=900.0,
                 progress_cb=progress_cb,
                 cancel_event=cancel_event,
                 proc_register=proc_register,
             )
+            if stage_out.is_file():
+                cross_drive_atomic_move(stage_out, output_path, retries=8)
 
             return GenerationResult(
                 output_path=output_path,
@@ -983,12 +1041,9 @@ class LocalQwenBackend:
                 reference_strategy=task.reference_strategy,
             )
         finally:
+            _cleanup_file_safe(stage_out)
             for tf in tmp_files:
-                if tf.exists():
-                    try:
-                        tf.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                _cleanup_file_safe(tf)
 
     def generate_custom_sheet(
         self,
@@ -1002,28 +1057,30 @@ class LocalQwenBackend:
         qil = self._require_qil()
         use_seed = _normalize_local_seed(seed)
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        safe_prompt = str(prompt or "").replace("\x00", "")
+        stage_out = _make_local_stage_output(self.tmp_dir, output_path, "qil_cc")
+        safe_prompt = _sanitize_qil_prompt_arg(str(prompt or ""))
         cmd = [
             str(qil), "edit", safe_prompt,
             "-i", str(base_sheet_path),
             "--preset", "draft",
             "--seed", str(use_seed),
-            "--out", str(output_path),
+            "--out", str(stage_out),
             "--keep-engine",
         ]
         try:
             self._run_qil_command(
                 qil=qil,
                 cmd=cmd,
-                output_path=output_path,
+                output_path=stage_out,
                 est_total_sec=110.0,
                 timeout_sec=360.0,
                 cancel_event=cancel_event,
                 proc_register=proc_register,
             )
-        except Exception:
-            output_path.unlink(missing_ok=True)
-            raise
+            if stage_out.is_file():
+                cross_drive_atomic_move(stage_out, output_path, retries=8)
+        finally:
+            _cleanup_file_safe(stage_out)
         return output_path
 
 
@@ -1121,11 +1178,11 @@ class LocalSDCppBackend:
         cmd = [
             str(sdcpp),
             "--diffusion-model",
-            dit_path,
+            _sdcpp_cli_path(dit_path),
             "--llm",
-            llm_path,
+            _sdcpp_cli_path(llm_path),
             "--vae",
-            vae_path,
+            _sdcpp_cli_path(vae_path),
             "--offload-to-cpu",
             "--vae-tiling",
             "--attn-type",
@@ -1146,7 +1203,7 @@ class LocalSDCppBackend:
         if sigmas:
             cmd.extend(["--sigmas", sigmas])
         for img_p in image_inputs:
-            cmd.extend(["-r", str(img_p)])
+            cmd.extend(["-r", _sdcpp_cli_path(img_p)])
         cmd.extend(
             [
                 "-W",
@@ -1156,9 +1213,9 @@ class LocalSDCppBackend:
                 "-s",
                 str(seed),
                 "--prompt-file",
-                str(prompt_file),
+                _sdcpp_cli_path(prompt_file),
                 "-o",
-                str(output_path),
+                _sdcpp_cli_output_path(output_path),
                 "-v",
             ]
         )
@@ -1183,7 +1240,6 @@ class LocalSDCppBackend:
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("已取消当前本地生图任务")
 
-        output_path.unlink(missing_ok=True)
         attempt_t0 = time.monotonic()
         popen_kwargs: dict[str, Any] = {}
         if os.name == "nt":
@@ -1433,10 +1489,10 @@ class LocalSDCppBackend:
                     pass
 
         if cancel_event and cancel_event.is_set():
-            output_path.unlink(missing_ok=True)
+            _cleanup_file_safe(output_path)
             raise InterruptedError("已取消当前本地生图任务")
         if timed_out:
-            output_path.unlink(missing_ok=True)
+            _cleanup_file_safe(output_path)
             raise RuntimeError("低显存兼容引擎生图超时，已中止当前进程")
 
         rc = proc.returncode if proc.returncode is not None else -1
@@ -1446,7 +1502,7 @@ class LocalSDCppBackend:
             _emit_pct(100, "渲染完成", force=True)
             return clean_size
 
-        output_path.unlink(missing_ok=True)
+        _cleanup_file_safe(output_path)
         last_tail = self._sanitize_error_tail(collected_logs, sdcpp, rc)
         _log.error(
             "sd-cli command failed rc=%s tail:\n%s",
@@ -1484,6 +1540,7 @@ class LocalSDCppBackend:
         _release_comfyui_vram_if_running(str(self.settings.get("local_endpoint") or "http://127.0.0.1:8188"))
 
         tmp_files: list[Path] = []
+        stage_out: Path | None = None
         try:
             image_inputs, tmp_files = _prepare_local_reference_inputs(
                 task,
@@ -1499,6 +1556,7 @@ class LocalSDCppBackend:
             tmp_files.append(prompt_file)
 
             output_path.parent.mkdir(parents=True, exist_ok=True)
+            stage_out = _make_local_stage_output(self.tmp_dir, output_path, "sd_out")
             preferred_backend = self._resolve_sdcpp_backend(sdcpp)
             cmd = self._build_sdcpp_cmd(
                 sdcpp=sdcpp,
@@ -1507,7 +1565,7 @@ class LocalSDCppBackend:
                 vae_path=str(models["vae_path"]),
                 image_inputs=image_inputs,
                 prompt_file=prompt_file,
-                output_path=output_path,
+                output_path=stage_out,
                 width=width,
                 height=height,
                 steps=steps,
@@ -1525,13 +1583,15 @@ class LocalSDCppBackend:
             w, h = self._run_sdcpp_command(
                 sdcpp=sdcpp,
                 cmd=cmd,
-                output_path=output_path,
+                output_path=stage_out,
                 est_total_sec=est_sec,
                 timeout_sec=1200.0,
                 progress_cb=progress_cb,
                 cancel_event=cancel_event,
                 proc_register=proc_register,
             )
+            if stage_out.is_file():
+                cross_drive_atomic_move(stage_out, output_path, retries=8)
             return GenerationResult(
                 output_path=output_path,
                 seed=use_seed,
@@ -1542,12 +1602,9 @@ class LocalSDCppBackend:
                 reference_strategy=task.reference_strategy,
             )
         finally:
+            _cleanup_file_safe(stage_out)
             for tf in tmp_files:
-                if tf.exists():
-                    try:
-                        tf.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                _cleanup_file_safe(tf)
 
     def generate_custom_sheet(
         self,
@@ -1565,6 +1622,7 @@ class LocalSDCppBackend:
 
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
         tmp_files: list[Path] = []
+        stage_out: Path | None = None
         prompt_file = self.tmp_dir / f"sd_cc_prompt_{uuid.uuid4().hex[:8]}.txt"
         safe_prompt = str(prompt or "").replace("\x00", "")
         prompt_file.write_text(safe_prompt, encoding="utf-8")
@@ -1578,6 +1636,7 @@ class LocalSDCppBackend:
                 sheet_input = base_sheet_path
 
             output_path.parent.mkdir(parents=True, exist_ok=True)
+            stage_out = _make_local_stage_output(self.tmp_dir, output_path, "sd_cc")
             vram_budget = self._resolve_vram_budget_gb()
             preferred_backend = self._resolve_sdcpp_backend(sdcpp)
             cmd = self._build_sdcpp_cmd(
@@ -1587,7 +1646,7 @@ class LocalSDCppBackend:
                 vae_path=str(models["vae_path"]),
                 image_inputs=[sheet_input],
                 prompt_file=prompt_file,
-                output_path=output_path,
+                output_path=stage_out,
                 width=1344,
                 height=768,
                 steps=steps,
@@ -1599,22 +1658,18 @@ class LocalSDCppBackend:
             self._run_sdcpp_command(
                 sdcpp=sdcpp,
                 cmd=cmd,
-                output_path=output_path,
+                output_path=stage_out,
                 est_total_sec=320.0 if steps > 8 else 150.0,
                 timeout_sec=900.0 if steps > 8 else 600.0,
                 cancel_event=cancel_event,
                 proc_register=proc_register,
             )
-        except Exception:
-            output_path.unlink(missing_ok=True)
-            raise
+            if stage_out.is_file():
+                cross_drive_atomic_move(stage_out, output_path, retries=8)
         finally:
+            _cleanup_file_safe(stage_out)
             for tf in tmp_files:
-                if tf.exists():
-                    try:
-                        tf.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                _cleanup_file_safe(tf)
         return output_path
 
 
@@ -1732,9 +1787,10 @@ def _safe_http_request(
     wall_timeout: float | None = None,
     allow_cf_access_env: bool = False,
     cf_access_origins: set[str] | set[tuple[str, str, int]] | list[str] | tuple[str, ...] | None = None,
+    return_stream: bool = False,
     **kwargs: Any,
 ) -> requests.Response:
-    """Send a buffered single-hop request with bounded streaming decode, pinned-IP validation & proxy-first routing."""
+    """Send a single-hop request with bounded streaming decode (or raw stream if `return_stream=True`)."""
     cloud_http.inject_system_truststore()
     kwargs["allow_redirects"] = False
     kwargs.pop("stream", None)
@@ -1753,6 +1809,8 @@ def _safe_http_request(
     )
 
     def _finalize_bounded_response(resp: requests.Response, sess_key: str) -> requests.Response:
+        if return_stream:
+            return resp
         iso_sess = getattr(resp, "_naiwa_isolated_sess", None)
         try:
             decoded = cloud_http.decode_response_content(
@@ -2033,10 +2091,7 @@ def _prepare_cloud_reference_inputs(
                     break
     except Exception:
         for tp in tmp_files:
-            try:
-                tp.unlink(missing_ok=True)
-            except OSError:
-                pass
+            _cleanup_file_safe(tp)
         raise
 
     return processed, tmp_files, did_drop_blank
@@ -2375,7 +2430,13 @@ def _parse_unknown_param_name(text: str) -> str | None:
 class CloudRefBackend:
     """Multi-protocol cloud image generation & editing backend with auto-discovery and fault tolerance."""
 
-    def __init__(self, settings: dict[str, Any], tmp_dir: Path | None = None, data_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        settings: dict[str, Any],
+        tmp_dir: Path | None = None,
+        data_dir: Path | None = None,
+        state_dir: Path | None = None,
+    ) -> None:
         self.settings = dict(settings or {})
         self.api_base, self.exact_url = cloud_http.normalize_cloud_url(
             str(settings.get("cloud_api_base") or ""),
@@ -2405,9 +2466,21 @@ class CloudRefBackend:
         self.request_timeout_sec = max(30.0, min(900.0, parsed_to)) if math.isfinite(parsed_to) else cip.DEFAULT_SYNC_IMAGE_READ_TIMEOUT
         self.tmp_dir = tmp_dir
         self.data_dir = data_dir
+        self.state_dir = state_dir
         self._active_remote_task: dict[str, Any] | None = None
         for sec in self._collect_secret_values():
             register_secret(sec)
+
+    def _audit_dir(self) -> Path | None:
+        return self.state_dir if self.state_dir is not None else self.data_dir
+
+    def _get_work_tmp_dir(self) -> Path:
+        if self.tmp_dir is not None:
+            p = Path(self.tmp_dir)
+        else:
+            p = Path(tempfile.gettempdir()) / "naiwa_cloud_tmp"
+        p.mkdir(parents=True, exist_ok=True)
+        return p
 
     def _collect_secret_values(self, *extra: str) -> tuple[str, ...]:
         """Gather raw keys, split pool keys (all delimiters), and URL query secrets for full scrubbing."""
@@ -2504,9 +2577,7 @@ class CloudRefBackend:
         keep_auth_hosts: tuple[str, ...] = (),
         api_base: str | None = None,
     ) -> bytes:
-        import tempfile as _tempfile
-
-        dst_dir = self.tmp_dir or Path(_tempfile.gettempdir())
+        dst_dir = self._get_work_tmp_dir()
         tmp_dl = dst_dir / f"cdl_{uuid.uuid4().hex[:10]}.bin"
         eff_api_base = self.api_base if api_base is None else api_base
         try:
@@ -2536,7 +2607,7 @@ class CloudRefBackend:
                 msg = msg.replace("跳转次数过多", "重定向次数过多")
             raise RuntimeError(msg) from exc
         finally:
-            tmp_dl.unlink(missing_ok=True)
+            _cleanup_file_safe(tmp_dl)
 
     def _check_and_unwrap_response(
         self,
@@ -4202,7 +4273,7 @@ class CloudRefBackend:
 
                 hb_thread = threading.Thread(target=_heartbeat, name="naiwa-cloud-heartbeat", daemon=True)
                 hb_thread.start()
-            canvas_dir = self.tmp_dir or output_path.parent
+            canvas_dir = self._get_work_tmp_dir()
             key_pool_state = cip.get_global_key_pool_state()
             self._active_remote_task = None
             prepared_sig: tuple[bool, bool, int | None, int | None, int | None] | None = None
@@ -4241,11 +4312,7 @@ class CloudRefBackend:
                     old_tmp = list(tmp_files)
                     tmp_files.clear()
                     for otp in old_tmp:
-                        if otp and otp.exists():
-                            try:
-                                otp.unlink(missing_ok=True)
-                            except OSError:
-                                pass
+                        _cleanup_file_safe(otp)
                     new_paths, new_tmp, new_dropped = _prepare_cloud_reference_inputs(
                         task,
                         canvas_dir,
@@ -4668,13 +4735,13 @@ class CloudRefBackend:
 
             fw, fh_px = _decode_safe_image_bytes(raw_img, output_path)
             if cancel_event and cancel_event.is_set():
-                output_path.unlink(missing_ok=True)
+                _cleanup_file_safe(output_path)
                 raise InterruptedError("已取消云端生图任务")
 
             audit_terminal_written = True
             pending_audit_open = False
             cloud_http.append_cloud_audit_record(
-                self.data_dir,
+                self._audit_dir(),
                 {
                     "kind": "image",
                     "protocol": used_proto,
@@ -4710,7 +4777,7 @@ class CloudRefBackend:
             audit_terminal_written = True
             pending_audit_open = False
             cloud_http.append_cloud_audit_record(
-                self.data_dir,
+                self._audit_dir(),
                 {
                     "kind": "image",
                     "protocol": used_proto if "used_proto" in locals() else protocol_init,
@@ -4734,7 +4801,7 @@ class CloudRefBackend:
             audit_terminal_written = True
             pending_audit_open = False
             cloud_http.append_cloud_audit_record(
-                self.data_dir,
+                self._audit_dir(),
                 {
                     "kind": "image",
                     "protocol": used_proto if "used_proto" in locals() else protocol_init,
@@ -4757,7 +4824,7 @@ class CloudRefBackend:
             audit_terminal_written = True
             pending_audit_open = False
             cloud_http.append_cloud_audit_record(
-                self.data_dir,
+                self._audit_dir(),
                 {
                     "kind": "image",
                     "protocol": used_proto if "used_proto" in locals() else protocol_init,
@@ -4776,7 +4843,7 @@ class CloudRefBackend:
             audit_terminal_written = True
             pending_audit_open = False
             cloud_http.append_cloud_audit_record(
-                self.data_dir,
+                self._audit_dir(),
                 {
                     "kind": "image",
                     "protocol": used_proto if "used_proto" in locals() else protocol_init,
@@ -4795,7 +4862,7 @@ class CloudRefBackend:
             audit_terminal_written = True
             pending_audit_open = False
             cloud_http.append_cloud_audit_record(
-                self.data_dir,
+                self._audit_dir(),
                 {
                     "kind": "image",
                     "protocol": used_proto if "used_proto" in locals() else protocol_init,
@@ -4832,11 +4899,7 @@ class CloudRefBackend:
             if hb_thread is not None and hb_thread.is_alive():
                 hb_thread.join(timeout=0.5)
             for tp in tmp_files:
-                if tp and tp.exists():
-                    try:
-                        tp.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                _cleanup_file_safe(tp)
 
     def generate_custom_sheet(
         self,

@@ -75,7 +75,7 @@ No prompt witchcraft · Zero background lock-in · Armless Naidan never sprouts 
 - **Mix styles, scenes, actions & outfits**: 18 original styles, each with 2–3 exclusive scenes (45 total), plus 11 independent action/expression presets and 16 outfit/prop presets (7 wearables + 9 props) usable across both Scene Art and Pure-White Stickers; free-text styles and uploaded reference images also work in Scene Art. When neither a scene nor a description is given, the app picks the style scene that best fits the chosen prop or action (e.g. a fishing rod gets a waterside scene), otherwise the style's signature scene, and the work details show which one was used.
 - **Flexible generation modes**: 1 / 2 / 4 variations per run, multi-character sets, 2–4 character group shots, and a 2-step wizard for creating your own `Nai-XX` character.
 - **Captions kept separate from generation**: 10 meme templates, up to 5 draggable text layers, vertical Chinese text, inline size/color/font styling and batch captioning—rendered locally so text never turns into gibberish, with clean originals always kept. Also burns crisp captions onto MP4 videos and looping GIFs while preserving original audio.
-- **Local works library & Trash safety**: Works and favorites stay on your machine; filter, batch-manage and export ZIP packs. Deleting works moves them into a **7-day soft-delete Trash** with restore and verified permanent purge to prevent accidental loss of paid images or videos.
+- **Two-Root storage, Trash safety & convenient exports**: Separates the user-configurable **Works Directory** from 13–17 GB local models and fixed local cache/logs. Change and safely migrate your works folder directly in **Settings → Storage & Directories** (built-in preflight checks, old folder preserved as backup, API keys and engine settings stay intact); enjoy optional **`YYYY-MM/` monthly subfolder** organization, safe readable export filename templates, desktop native **Save-As**, Python **streaming ZIP export**, and **Reveal in Explorer**. Deleting works moves them into a **7-day soft-delete Trash** with restore and verified permanent purge to prevent accidental loss of paid images or videos.
 - **Two generation routes**: Fully offline, free local `Qwen-Image-2.1` (Classic `qil.exe` for 8 GB+ NVIDIA; Low-VRAM `sd-cli.exe` for 4–6 GB NVIDIA, AMD and Intel GPUs, sharing the same ~13.3 GB weights), or **10 cloud image protocol modes** (OpenAI `/images/edits` & `/images/generations`, SiliconFlow, Volcengine Ark / BytePlus Seedream, Zhipu CogView, OpenRouter / chat-completions image wrappers, Google Gemini native & `/v1beta` reverse proxies, Alibaba Cloud DashScope / QwenCloud International, BFL Flux, Fal.ai, remote ComfyUI, and Pollinations) with unified real-time endpoint preview, read-only model list fetching, multi-key pool rotation, and paste-import. See [Engine Configuration](#-engine-configuration-guided-setup-one-click-install-or-env).
 - **Cloud Video & Meme GIF Generation**: Turn any still work into a video or create directly from text across **4 providers / 44 active 2026 models** (Alibaba Cloud Model Studio Wan 16, MiniMax Hailuo Video 14, Volcengine Ark / BytePlus Seedance 12, OpenAI `/v1/videos` compatible 2) plus **8 anatomy-safe motion presets**, covering `I2V`, `FL2V`, `R2V`, and `T2V`. **User-controlled duration (1–45s)** follows each model's native range: short clips (`≤ 8s` default) auto-output **MP4 + looping GIF**, while longer videos deliver MP4 first with an in-app **Clip to GIF** tool. Video jobs run on an independent background worker that never blocks image generation, alongside a **pending recovery jobs panel** (list, retry, or dismiss interrupted/cross-provider records) and **desktop quit confirmation** while tasks are active; core runtime dependencies stay lightweight (`Pillow`, `requests`, `PySocks`, `truststore`, `brotli`, `zstandard`—no heavy ML frameworks).
 - **Easy troubleshooting**: Redacted local logs, one-click diagnostics export in Settings, and an optional new-version prompt.
@@ -107,7 +107,7 @@ Uses lightweight `pywebview` (reusing the built-in Windows Edge WebView2 runtime
 
 ```bash
 pip install -r requirements-desktop.txt
-python desktop.py  # optional flags: --port <N>, --debug (opens WebView DevTools)
+python desktop.py  # optional flags: --port <N>, --data-dir <PATH>, --debug (opens WebView DevTools)
 ```
 
 ### Option 2: Build Turnkey Standalone Windows `.exe` & Portable ZIP (Zero-Setup PCs)
@@ -116,7 +116,7 @@ python desktop.py  # optional flags: --port <N>, --debug (opens WebView DevTools
 python build_desktop.py
 ```
 
-This embeds the Windows `PerMonitorV2` DPI manifest, automatically bundles MIT-licensed `qil.exe` (~5.2 MB) and `sd-cli.exe` (~33 MB Vulkan) into `dist/NaiwaStudio/` when found locally (with `LICENSE` and `THIRD_PARTY_LICENSES.txt` covering `qwen-image-local`, `stable-diffusion.cpp`, and `ggml`; pass `--no-bundle-qil`, `--no-bundle-sdcpp`, `--qil-path`, `--sdcpp-path`, or `--fetch-thirdparty` to customize or fetch pinned upstream binaries), and outputs `dist/NaiwaStudio/NaiwaStudio.exe`, `dist/NaiwaStudio-v<version>-Windows-Portable.zip`, and its `.sha256` checksum sidecar (git-ignored). Optional LGPL-2.1-or-later FFmpeg (for GIF conversion, segment clipping, and video captioning) is NOT bundled in the portable ZIP and can be installed on demand inside Settings. On a brand-new Windows PC, users simply unzip, launch `NaiwaStudio.exe`, and click **Settings → Generation Engine → One-Click Install**—8 GB+ NVIDIA GPUs (driver 580+) install the isolated `qil` runtime and weights, while 4–6 GB NVIDIA / AMD / Intel Vulkan GPUs download the shared ~13.3 GB weights directly for `sd-cli.exe` (resumable, with `hf-mirror` China mirror & Turbo 8-step options, no Python/CUDA/ComfyUI needed). In `.exe` mode, user creations and settings persist safely in `%LOCALAPPDATA%\NaiwaStudio\studio_data` across upgrades (or place an empty `portable.flag` next to `NaiwaStudio.exe` to keep `studio_data/` beside the executable).
+This embeds the Windows `PerMonitorV2` DPI manifest, automatically bundles MIT-licensed `qil.exe` (~5.2 MB) and `sd-cli.exe` (~33 MB Vulkan) into `dist/NaiwaStudio/` when found locally (with `LICENSE` and `THIRD_PARTY_LICENSES.txt` covering `qwen-image-local`, `stable-diffusion.cpp`, and `ggml`; pass `--no-bundle-qil`, `--no-bundle-sdcpp`, `--qil-path`, `--sdcpp-path`, or `--fetch-thirdparty` to customize or fetch pinned upstream binaries), and outputs `dist/NaiwaStudio/NaiwaStudio.exe`, `dist/NaiwaStudio-v<version>-Windows-Portable.zip`, and its `.sha256` checksum sidecar (git-ignored). Optional LGPL-2.1-or-later FFmpeg (for GIF conversion, segment clipping, and video captioning) is NOT bundled in the portable ZIP and can be installed on demand inside Settings. On a brand-new Windows PC, users simply unzip, launch `NaiwaStudio.exe`, and click **Settings → Generation Engine → One-Click Install**—8 GB+ NVIDIA GPUs (driver 580+) install the isolated `qil` runtime and weights, while 4–6 GB NVIDIA / AMD / Intel Vulkan GPUs download the shared ~13.3 GB weights directly for `sd-cli.exe` (resumable, with `hf-mirror` China mirror & Turbo 8-step options, no Python/CUDA/ComfyUI needed). In `.exe` mode, storage uses a **Two-Root layout**: fixed local app state (`storage.json` pointer, `settings.json`, `webview_cache/`, `logs/`, managed `tools/ffmpeg/`, and `tmp/`) lives in `%LOCALAPPDATA%\NaiwaStudio\`, while the default Works Directory lives in `%LOCALAPPDATA%\NaiwaStudio\studio_data` across upgrades—and can be changed or migrated anytime in **Settings → Storage & Directories**. For USB portable mode, place an empty `portable.flag` next to `NaiwaStudio.exe`: app state is kept in `<exe_dir>\studio_local\` and default works in `<exe_dir>\studio_data\`, with in-app paths stored relative inside `storage.json` so drive-letter changes keep working.
 
 ### Option 3: Minimal Browser Mode (Cross-Platform, 6 Lightweight Dependencies)
 
@@ -129,8 +129,26 @@ Or double-click `启动NaiwaStudio.bat` on Windows (auto-selects desktop window 
 
 Useful flags:
 - Custom port (`0` selects a free ephemeral port): `python start.py --port 9000` / `python start.py --port 0`
+- Custom works directory override: `python start.py --data-dir D:\NaiwaStudioData`
 - Headless start without opening browser: `python start.py --no-browser --port 8765`
-- Desktop window flags: `python desktop.py --port 19000 --debug`
+- Desktop window flags: `python desktop.py --port 19000 --data-dir D:\NaiwaStudioData --debug`
+
+### 💾 Storage Layout, Path Precedence & Export Organization
+
+- **Two-Root Isolation + Separate Local Models Directory**:
+  - **Works Directory (user-configurable)**: Stores generated images, videos, GIFs, and posters (`outputs/`), captioned outputs (`captioned/`), custom characters (`custom_chars/`, `custom_characters.json`), uploaded style references (`uploads/`), and history/Trash/video recovery metadata (`sessions.json`, `trash.json`, `cloud_video_jobs.json`). Customize it anytime in **Settings → Storage & Directories** with built-in read-only preflight checks (hard blocks for system/app/repo/overlapping/unwritable/low-space targets; soft warnings for cloud-sync folders, non-empty directories, removable/network drives, and long paths), safe migration keeping the old directory as backup (or fresh start / connect existing workspace), atomic `storage.json` update, and guided clean restart.
+  - **Local Models Directory (separate)**: Dedicated location for the 13–17 GB (~13.3 GB shared weights) local `Qwen-Image-2.1` weights and runtime—clearly separated from the Works Directory so migrating works never moves large model files.
+  - **Fixed Local App Cache & Logs (App State Root)**: Stays on a fixed local location (`%LOCALAPPDATA%\NaiwaStudio\` for frozen installs, `<exe_dir>\studio_local\` for portable mode, or the local dev app-state directory in source mode), holding the `storage.json` pointer, `settings.json`, `webview_cache/`, `logs/`, managed `tools/ffmpeg/`, and local `tmp/`. Switching works directories never loses API keys or engine configs and never hits Edge WebView2 file-lock conflicts.
+- **Deterministic Works Directory Resolution Precedence**:
+  1. `--data-dir <path>` CLI flag (`desktop.py` and `start.py`)
+  2. OS environment variable `NAIWA_DATA_DIR`
+  3. `.env` `NAIWA_DATA_DIR` — loaded **strictly before** resolving the works directory, only from `<app_dir>/.env` and (in non-portable frozen mode) `%LOCALAPPDATA%\NaiwaStudio\.env`, never probing parent directories of custom data paths; matching surrounding quotes are stripped and relative paths are always anchored to the app directory rather than the shell CWD.
+  4. `<state_dir>/storage.json` pointer (written atomically via Settings; if the target folder is missing or its external drive is unplugged on startup, Naiwa Studio prompts recovery instead of silently creating an empty library).
+  5. Mode default: portable (`portable.flag` next to `NaiwaStudio.exe`) → `<exe_dir>\studio_data`; frozen installed → `%LOCALAPPDATA%\NaiwaStudio\studio_data`; source mode → local dev data directory (git-ignored).
+- **Export & Organization Conveniences**:
+  - Desktop native **Save-As**, optional default export folder with an "Ask save location each time" toggle, and Python **streaming ZIP export** (`naiwa-pack-YYYYMMDD-HHMMSS.zip`, written directly to disk without browser Blob memory spikes or timeouts);
+  - **Reveal in Explorer** directly from work cards, stage bar, and detail lightbox (Desktop), plus Open Folder buttons (`works` / `models` / `logs` / `export`) in Settings;
+  - Optional **`YYYY-MM/` monthly subfolder layout** for newly generated `outputs/` and `captioned/` files, plus **safe export filename templates** (`naiwa_{id}`, `{date}_{char}_{id}`, `{date}_{char}_{style}_{title}_{id}`, or allowlisted custom tokens `{date}` `{time}` `{char}` `{style}` `{title}` `{caption}` `{id}`) with real extension preservation, `-orig`/`-cap` separation, and Windows filename sanitization.
 
 ---
 
@@ -163,7 +181,7 @@ NAIWA_VIDEO_MODEL=
 # Optional: local FFmpeg executable path (auto-detected if left empty)
 NAIWA_FFMPEG_PATH=
 
-# Optional runtime overrides: persistent user data dir, launcher port & update-check toggle
+# Optional runtime overrides: force Works Directory (overrides storage.json; normal users can change it in Settings), launcher port & update-check toggle
 NAIWA_DATA_DIR=D:\NaiwaStudio\studio_data
 NAIWA_PORT=8765
 NAIWA_DISABLE_UPDATE_CHECK=
@@ -177,15 +195,15 @@ See [docs/architecture/image-generation-design.md](docs/architecture/image-gener
 
 ```text
 nawa/
-├── desktop.py                   # Native frameless desktop launcher (pywebview + window & quit-confirm bridge)
+├── desktop.py                   # Native frameless desktop launcher (pywebview + window, Save-As, streaming ZIP, Reveal & clean-restart bridge)
 ├── build_desktop.py             # Turnkey Windows .exe & portable ZIP builder
-├── start.py                     # Browser/headless launcher (zero-dependency .env loader)
+├── start.py                     # Browser/headless launcher (multi-encoding .env loader, --data-dir & single-instance lock)
 ├── 启动NaiwaStudio.bat          # Windows launcher script (auto desktop window, supports --browser)
 ├── requirements.txt             # Lightweight core dependencies (Pillow, requests, PySocks, truststore, brotli, zstandard)
 ├── requirements-desktop.txt     # Desktop & packaging dependencies (pywebview, PyInstaller)
 ├── .env.example                 # Engine configuration template (no secrets)
 ├── presets/                     # V2 presets (8 JSON files: variants / styles / scenes / actions / outfits / params / image_models / video_models)
-├── app/                         # Backend services (incl. cloud_http.py, cloud_image_profiles.py, cloud_import.py, cloud_media.py, cloud_parsers.py, process_registry.py, logging_setup.py, update_check.py, video_backends.py, video_transcoder.py, 7-day Trash, recovery jobs & Range streaming), compiler, engines, captioner & modular zero-build web UI (web/js/, web/css/)
+├── app/                         # Backend services (incl. fs_utils.py, two-root runtime_paths.py/storage.py with storage.json pointer, monthly layout & streaming ZIP, preflight/migration APIs, cloud_http.py, cloud_image_profiles.py, cloud_import.py, cloud_media.py, cloud_parsers.py, process_registry.py, logging_setup.py, update_check.py, video_backends.py, video_transcoder.py, 7-day Trash, recovery jobs & Range streaming), compiler, engines, captioner & modular zero-build web UI (web/js/, web/css/)
 ├── assets/                      # Tracked character sheets, style boards, icon, showcase & screenshots
 ├── site/                        # Bilingual GitHub Pages static website source (HTML / CSS / JS)
 ├── docs/                        # Architecture, preset spec & quickstart docs (Chinese)

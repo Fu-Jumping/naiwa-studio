@@ -109,7 +109,81 @@
     }
   }
 
-  async function downloadWorksZip(workIds, filename = "naiwa-studio-pack.zip") {
+  function parseContentDispositionFilename(disp, fallback = "naiwa-download.zip") {
+    const raw = String(disp || "");
+    let extracted = "";
+    const rfc5987 = raw.match(/filename\*\s*=\s*(?:UTF-8|utf-8)?''([^;]+)/i);
+    if (rfc5987 && rfc5987[1]) {
+      const encodedVal = rfc5987[1].trim().replace(/^["']|["']$/g, "");
+      try {
+        extracted = decodeURIComponent(encodedVal);
+      } catch (_) {
+        extracted = encodedVal;
+      }
+    } else {
+      const quoted = raw.match(/filename\s*=\s*"([^"]+)"/i);
+      const bare = !quoted ? raw.match(/filename\s*=\s*([^;\s]+)/i) : null;
+      extracted = (quoted?.[1] || bare?.[1] || "").trim();
+    }
+    if (!extracted) return fallback;
+    // Strip path components & control/BiDi/illegal Windows filename chars
+    let cleaned = extracted.replace(/^.*[\\/]/, "");
+    cleaned = cleaned.replace(/[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, "");
+    cleaned = cleaned.replace(/[<>:"/\\|?*]+/g, "_").replace(/[ .]+$/g, "").trim();
+    if (!cleaned) return fallback;
+    const dotIdx = cleaned.lastIndexOf(".");
+    const rawStem = dotIdx > 0 ? cleaned.slice(0, dotIdx) : cleaned;
+    const rawExt = dotIdx > 0 ? cleaned.slice(dotIdx + 1).replace(/[^a-zA-Z0-9]/g, "").slice(0, 10) : "";
+    const safeStem = typeof sanitizeFilenameStemClient === "function"
+      ? sanitizeFilenameStemClient(rawStem, 80)
+      : rawStem.replace(/[<>:"/\\|?*]+/g, "_").replace(/[ .]+$/g, "");
+    if (!safeStem) return fallback;
+    return rawExt ? `${safeStem}.${rawExt}` : safeStem;
+  }
+
+  async function revealWorkInFolder(workId, preferOrig = false) {
+    if (!workId) return false;
+    const api = window.pywebview?.api;
+    if (!api || typeof api.reveal_work !== "function") {
+      showToast("当前浏览器模式暂不支持定位本地文件");
+      return false;
+    }
+    try {
+      const res = await api.reveal_work(workId, Boolean(preferOrig));
+      if (res && res.ok === false) {
+        showToast(res.error || "无法在文件夹中显示该作品");
+        return false;
+      }
+      return true;
+    } catch (err) {
+      showToast(`打开文件位置失败：${err?.message || "未知错误"}`);
+      return false;
+    }
+  }
+
+  function saveWorkNativeOrFallback(workId, preferOrig = false, event = null) {
+    const api = window.pywebview?.api;
+    if (!workId || !desktopCapabilities?.canSaveAs || !api || typeof api.save_work_as !== "function") {
+      return false;
+    }
+    if (event) event.preventDefault();
+    (async () => {
+      try {
+        const res = await api.save_work_as(workId, Boolean(preferOrig));
+        if (res?.cancelled) return;
+        if (res?.ok) {
+          showToast(res.savedPath ? `已保存至 ${res.savedPath}` : "作品已保存");
+        } else {
+          showToast(res?.error || "保存作品失败");
+        }
+      } catch (err) {
+        showToast(`保存作品失败：${err?.message || "未知错误"}`);
+      }
+    })();
+    return true;
+  }
+
+  async function downloadWorksZip(workIds, filename = "") {
     if (!workIds.length) {
       showToast("没有可导出的作品");
       return;
@@ -119,8 +193,43 @@
     const exportBtns = [$("#works-batch-export-btn"), $("#batch-download-all-btn")].filter(Boolean);
     const prevStates = exportBtns.map((b) => ({ btn: b, disabled: b.disabled }));
     exportBtns.forEach((b) => { b.disabled = true; });
+    const zipName = filename || (typeof buildTimestampedZipName === "function" ? buildTimestampedZipName("naiwa-pack") : "naiwa-studio-pack.zip");
+
+    // Desktop native streaming export: zero JS Blob OOM!
+    const api = window.pywebview?.api;
+    if (desktopCapabilities?.canSaveAs && api && typeof api.export_zip_as === "function") {
+      try {
+        const res = await api.export_zip_as(workIds, zipName);
+        if (res?.cancelled) return;
+        if (res?.ok) {
+          const written = Number.isFinite(Number(res.writtenCount)) ? Number(res.writtenCount) : workIds.length;
+          const skipped = Number.isFinite(Number(res.skippedCount)) ? Number(res.skippedCount) : 0;
+          const loc = res.savedPath ? `至 ${res.savedPath}` : "";
+          if (skipped > 0) {
+            showToast(`已导出 ${written} 张作品${loc}，另有 ${skipped} 张因原文件缺失已跳过`);
+          } else {
+            showToast(`已导出 ${written} 张作品${loc}`);
+          }
+        } else {
+          showToast(res?.error || "打包导出失败");
+        }
+      } catch (err) {
+        showToast(`打包导出失败：${err?.message || "未知错误"}`);
+      } finally {
+        isExportingWorksZip = false;
+        prevStates.forEach(({ btn, disabled }) => {
+          if (btn === $("#batch-download-all-btn")) {
+            btn.disabled = (getActiveRun()?.items?.length || 0) === 0;
+          } else {
+            btn.disabled = disabled;
+          }
+        });
+      }
+      return;
+    }
+
     const merged = typeof _createMergedTimeoutSignal === "function"
-      ? _createMergedTimeoutSignal(null, 60000)
+      ? _createMergedTimeoutSignal(null, 300000)
       : { signal: undefined, cleanup: () => {}, didTimeout: () => false };
     try {
       const resp = await fetch("/api/works/export-zip", {
@@ -141,12 +250,14 @@
       const skippedCount = rawSkipped !== null && rawSkipped !== "" && Number.isFinite(Number(rawSkipped))
         ? Number(rawSkipped)
         : 0;
+      const disp = resp.headers.get("Content-Disposition") || "";
+      const resolvedFilename = disp ? parseContentDispositionFilename(disp, zipName) : zipName;
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
       try {
         const a = document.createElement("a");
         a.href = url;
-        a.download = filename;
+        a.download = resolvedFilename;
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -193,9 +304,7 @@
         throw new Error(errData.error || "导出诊断信息失败");
       }
       const disp = resp.headers.get("Content-Disposition") || "";
-      const match = disp.match(/filename="([^"]+)"/i);
-      const rawName = match ? match[1].replace(/[\\/]+/g, "_").trim() : "";
-      const filename = rawName || "naiwa-diagnostics.zip";
+      const filename = parseContentDispositionFilename(disp, "naiwa-diagnostics.zip");
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
       try {
@@ -328,6 +437,7 @@
     const capOverlay = $("#work-detail-caption");
     const vidBar = $("#work-detail-video-bar");
     const vidBtn = $("#work-detail-video-btn");
+    const revealBtn = $("#work-detail-reveal-btn");
     const copyBtn = $("#work-detail-copy-btn");
     const origToggle = $("#work-detail-orig-toggle-btn");
     const dlOrigBtn = $("#work-detail-download-orig-btn");
@@ -423,10 +533,13 @@
       if (mp4Dl.href) {
         dlBtn.href = mp4Dl.href;
         dlBtn.download = mp4Dl.filename;
+        dlBtn.dataset.workId = w.id;
+        dlBtn.dataset.preferOrig = String(Boolean(showOrig));
         dlBtn.classList.remove("disabled");
         dlBtn.removeAttribute("aria-disabled");
       } else {
         dlBtn.removeAttribute("href");
+        delete dlBtn.dataset.workId;
         dlBtn.classList.add("disabled");
         dlBtn.setAttribute("aria-disabled", "true");
       }
@@ -453,9 +566,12 @@
           dlOrigBtn.hidden = false;
           dlOrigBtn.href = origDl.href;
           dlOrigBtn.download = origDl.filename;
+          dlOrigBtn.dataset.workId = w.id;
+          dlOrigBtn.dataset.preferOrig = "true";
         } else {
           dlOrigBtn.hidden = true;
           dlOrigBtn.removeAttribute("href");
+          delete dlOrigBtn.dataset.workId;
         }
       }
     } else {
@@ -488,17 +604,23 @@
           const origDl = getWorkDownloadInfo(w.item, { preferOrig: true });
           dlOrigBtn.href = origDl.href;
           dlOrigBtn.download = origDl.filename;
+          dlOrigBtn.dataset.workId = w.id;
+          dlOrigBtn.dataset.preferOrig = "true";
         } else {
           dlOrigBtn.removeAttribute("href");
+          delete dlOrigBtn.dataset.workId;
         }
       }
       if (dlInfo.href) {
         dlBtn.href = dlInfo.href;
         dlBtn.download = dlInfo.filename;
+        dlBtn.dataset.workId = w.id;
+        dlBtn.dataset.preferOrig = String(Boolean(showOrig));
         dlBtn.classList.remove("disabled");
         dlBtn.removeAttribute("aria-disabled");
       } else {
         dlBtn.removeAttribute("href");
+        delete dlBtn.dataset.workId;
         dlBtn.classList.add("disabled");
         dlBtn.setAttribute("aria-disabled", "true");
       }
@@ -516,6 +638,9 @@
     if (vidBtn) {
       vidBtn.disabled = isRerollingThisWork;
       vidBtn.title = isRerollingThisWork ? "该作品正在重抽中，完成后可操作" : "生成动态视频或 GIF";
+    }
+    if (revealBtn) {
+      revealBtn.hidden = !desktopCapabilities.canRevealWork;
     }
     if (origToggle) {
       origToggle.hidden = !hasCapMedia;

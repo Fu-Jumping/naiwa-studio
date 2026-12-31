@@ -71,15 +71,6 @@
   cursor: default;
 }
 
-.is-desktop-app #setting-data-dir-pill {
-  cursor: pointer;
-}
-
-.is-desktop-app #setting-data-dir-pill:hover {
-  border-color: var(--border-strong);
-  color: var(--text);
-}
-
 .titlebar-brand {
   display: flex;
   align-items: center;

@@ -1111,10 +1111,18 @@ def _resolve_char_sheet_path(ch: dict[str, Any], presets: PresetBundle, media_re
         resolved = media_resolver(raw_p)
         if resolved is not None:
             return resolved
-    p = presets.resolve_path(raw_p)
-    if not p.is_file():
+    norm_rel = raw_p.replace("\\", "/").lstrip("/")
+    if not norm_rel.startswith("assets/"):
+        raise ValueError(f"角色“{name}”的三视图路径无效，仅允许引用内置素材目录（assets/）。")
+    assets_root = (presets.repo_root / "assets").resolve()
+    p = presets.resolve_path(norm_rel)
+    try:
+        p_resolved = p.resolve()
+    except OSError as exc:
+        raise ValueError(f"角色“{name}”的三视图文件缺失，请重新创建或切换角色。") from exc
+    if not p_resolved.is_relative_to(assets_root) or not p_resolved.is_file():
         raise ValueError(f"角色“{name}”的三视图文件缺失，请重新创建或切换角色。")
-    return p
+    return p_resolved
 
 
 def _describe_char_refs(target_chars: list[dict[str, Any]], start_idx: int) -> str:

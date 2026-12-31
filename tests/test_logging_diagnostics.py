@@ -809,7 +809,7 @@ class TestLoggingAndDiagnostics(unittest.TestCase):
             finally:
                 h.close()
 
-        # 2. logs/ replaced by a regular file: setup_logging & emit/doRollover never crash or spam stderr, and recover once removed
+        # 2. logs/ replaced by a regular file: setup_logging attaches redacted stderr fallback, backs off OSError, and recovers once unblocked
         with tempfile.TemporaryDirectory() as tmp:
             data_dir = Path(tmp) / "data_blocked"
             data_dir.mkdir()
@@ -823,42 +823,110 @@ class TestLoggingAndDiagnostics(unittest.TestCase):
                     handler = logging_setup._ACTIVE_HANDLER
                     self.assertIsNotNone(handler)
                     assert handler is not None
+                    self.assertIsNotNone(logging_setup._FALLBACK_HANDLER)
                     with self.assertRaises(OSError):
                         handler._open()
-                    rec = logging.LogRecord("naiwa.test", logging.INFO, "", 0, "BLOCKED_MSG", (), None)
-                    handler.handle(rec)
+                    logging.getLogger("naiwa.test").info("BLOCKED_MSG secret=sk-BlockedSecret123456")
                     handler.doRollover()
-                    self.assertEqual(stderr_buf.getvalue(), "")
+                    # Fallback captures redacted log instead of losing 100% of logs
+                    fb_out = stderr_buf.getvalue()
+                    self.assertIn("BLOCKED_MSG", fb_out)
+                    self.assertNotIn("sk-BlockedSecret123456", fb_out)
+                    self.assertGreater(handler._emit_retry_after, 0.0)
 
-                    # Remove blocking file -> next emit automatically recreates logs/ and writes cleanly
+                    # Remove blocking file & expire backoff -> next emit recreates logs/, writes cleanly, and detaches fallback
                     blocker.unlink()
-                    rec_ok = logging.LogRecord("naiwa.test", logging.INFO, "", 0, "RECOVERED_AFTER_UNBLOCK", (), None)
-                    handler.handle(rec_ok)
+                    handler._emit_retry_after = 0.0
+                    logging.getLogger("naiwa.test").info("RECOVERED_AFTER_UNBLOCK")
                     self.assertTrue(lp_blk.is_file())
                     self.assertIn("RECOVERED_AFTER_UNBLOCK", lp_blk.read_text(encoding="utf-8"))
+                    self.assertIsNone(logging_setup._FALLBACK_HANDLER)
                 finally:
                     logging_setup.shutdown_logging()
 
-        # 3. Read-only logs/ directory (PermissionError on open/mkdir): emit & doRollover survive cleanly with zero stderr spam
+        # 3. Read-only logs/ directory (PermissionError on open/mkdir): emit backs off & falls back to stderr (no crash when stderr is None)
         with tempfile.TemporaryDirectory() as tmp:
             lp_ro = Path(tmp) / "logs_ro" / "naiwa.log"
             h_ro = logging_setup._SafeRotatingFileHandler(
                 str(lp_ro), maxBytes=64, backupCount=2, encoding="utf-8", delay=True
             )
             stderr_ro = io.StringIO()
+            open_calls = {"n": 0}
+
+            def _ro_open():
+                open_calls["n"] += 1
+                raise PermissionError("read-only logs")
+
             try:
-                with mock.patch("sys.stderr", stderr_ro), mock.patch.object(h_ro, "_open", side_effect=PermissionError("read-only logs")):
-                    rec_ro = logging.LogRecord("naiwa.test", logging.INFO, "", 0, "RO_DROP_CLEANLY", (), None)
-                    h_ro.handle(rec_ro)
+                with mock.patch("sys.stderr", stderr_ro), mock.patch.object(h_ro, "_open", side_effect=_ro_open):
+                    rec_ro1 = logging.LogRecord("naiwa.test", logging.INFO, "", 0, "RO_FALLBACK_1", (), None)
+                    rec_ro2 = logging.LogRecord("naiwa.test", logging.INFO, "", 0, "RO_FALLBACK_2", (), None)
+                    h_ro.handle(rec_ro1)
+                    h_ro.handle(rec_ro2)
                     h_ro.doRollover()
-                self.assertEqual(stderr_ro.getvalue(), "")
+                # Emit backoff prevented second open() attempt while still preserving both messages on stderr
+                self.assertEqual(open_calls["n"], 1)
+                self.assertIn("RO_FALLBACK_1", stderr_ro.getvalue())
+                self.assertIn("RO_FALLBACK_2", stderr_ro.getvalue())
                 self.assertIsNone(h_ro.stream)
-                # Once writable again, next emit opens & writes cleanly
+                # Windowed mode (sys.stderr is None) must never raise during fallback
+                with mock.patch("sys.stderr", None):
+                    rec_win = logging.LogRecord("naiwa.test", logging.INFO, "", 0, "RO_NO_STDERR", (), None)
+                    h_ro.handle(rec_win)
+                # Once writable again & backoff elapsed, next emit opens & writes cleanly
+                h_ro._emit_retry_after = 0.0
                 rec_rw = logging.LogRecord("naiwa.test", logging.INFO, "", 0, "RW_RECOVERED", (), None)
                 h_ro.handle(rec_rw)
                 self.assertIn("RW_RECOVERED", lp_ro.read_text(encoding="utf-8"))
             finally:
                 h_ro.close()
+
+    def test_wave1_scrub_home_boundary_short_path_excepthook_and_taskkill_fallback(self) -> None:
+        from unittest import mock
+        from app import logging_setup, process_registry
+
+        # 1. scrub_home_dir respects path boundaries (never turns C:\Users\Admin2 into ~2)
+        fake_home = Path(r"C:\Users\Admin") if os.name == "nt" else Path("/home/admin")
+        sep = "\\" if os.name == "nt" else "/"
+        with (
+            mock.patch.object(logging_setup, "safe_home_dir", return_value=fake_home),
+            mock.patch.object(logging_setup, "get_windows_short_path", return_value=r"C:\Users\ADMINI~1" if os.name == "nt" else str(fake_home)),
+        ):
+            self.assertEqual(
+                scrub_home_dir(f"ok={fake_home}{sep}work other={fake_home}2{sep}work"),
+                f"ok=~{sep}work other={fake_home}2{sep}work",
+            )
+            if os.name == "nt":
+                self.assertEqual(scrub_home_dir(r"short=C:\Users\ADMINI~1\AppData\foo"), r"short=~\AppData\foo")
+                self.assertEqual(scrub_home_dir(r"sibling=C:\Users\ADMINI~10\foo"), r"sibling=C:\Users\ADMINI~10\foo")
+
+        # 2. scrub_home_dir survives Path.home() RuntimeError cleanly
+        with mock.patch.object(logging_setup, "safe_home_dir", return_value=None):
+            self.assertEqual(scrub_home_dir("plain text"), "plain text")
+
+        # 3. _thread_excepthook delegates to _ORIG_EXCEPTHOOK after logging
+        delegated: list[object] = []
+        fake_args = mock.Mock(
+            exc_type=RuntimeError,
+            exc_value=RuntimeError("boom-thread"),
+            exc_traceback=None,
+            thread=threading.current_thread(),
+        )
+        with mock.patch.object(logging_setup, "_ORIG_EXCEPTHOOK", side_effect=lambda a: delegated.append(a)):
+            logging_setup._thread_excepthook(fake_args)
+        self.assertEqual(delegated, [fake_args])
+
+        # 4. process_registry._resolve_windows_taskkill falls back to %WINDIR%\System32\taskkill.exe
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_win = Path(tmp) / "WinDir"
+            tk = fake_win / "System32" / "taskkill.exe"
+            tk.parent.mkdir(parents=True)
+            tk.write_bytes(b"MZ")
+            with (
+                mock.patch.object(process_registry.shutil, "which", return_value=None),
+                mock.patch.dict(os.environ, {"WINDIR": str(fake_win)}, clear=False),
+            ):
+                self.assertEqual(process_registry._resolve_windows_taskkill(), str(tk))
 
 
 if __name__ == "__main__":

@@ -8,11 +8,13 @@ from __future__ import annotations
 
 import copy
 import datetime as _dt
+import errno
 import io
 import ipaddress
 import json
 import logging
 import math
+import mimetypes
 import os
 import re
 import shutil
@@ -36,9 +38,29 @@ from app.captioner import (
     render_caption_preview,
     render_captioned_image,
 )
+from app.fs_utils import (
+    atomic_write_bytes,
+    probe_dir_writable,
+    replace_file_with_retry,
+    unlink_file_with_retry,
+)
 from app.logging_setup import register_secret
 from app.presets_loader import PresetBundle
-from app.runtime_paths import get_default_data_dir
+from app.runtime_paths import (
+    VALID_FOLDER_LAYOUTS,
+    VALID_NAMING_PRESETS,
+    build_work_export_filename,
+    get_app_dir,
+    get_app_state_root,
+    get_default_data_dir,
+    get_storage_pointer_path,
+    is_extended_local_path,
+    is_portable_mode,
+    is_unc_path,
+    read_storage_pointer,
+    strip_path_quotes,
+    write_storage_pointer,
+)
 from app.video_backends import VALID_VIDEO_DIALECTS
 
 _log = logging.getLogger("naiwa.storage")
@@ -54,6 +76,19 @@ TRASH_RETENTION_SEC = 7 * 24 * 3600  # 7 days soft-delete grace window
 _MAX_TRASH_PURGE_BATCH = 100
 _ORPHAN_SWEEP_COUNT_FLOOR = 20
 _ORPHAN_SWEEP_RATIO_LIMIT = 0.50
+_MAX_CORRUPT_BACKUPS_PER_FILE = 5
+_MIN_WRITE_HEADROOM_BYTES = 2 * 1024 * 1024
+_ZIP_WRITE_HEADROOM_BYTES = 20 * 1024 * 1024
+_SAFE_CUSTOM_CHAR_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$")
+_EXPORT_MIME_MAP: dict[str, str] = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".webp": "image/webp",
+    ".gif": "image/gif",
+    ".mp4": "video/mp4",
+    ".webm": "video/webm",
+}
 _CUSTOM_HEADERS_MAX_COUNT = 32
 _CUSTOM_HEADERS_MAX_KEY_LEN = 128
 _CUSTOM_HEADERS_MAX_VAL_LEN = 4096
@@ -106,6 +141,7 @@ BOOL_SETTING_KEYS = {
     "allow_private_cloud_relay",
     "video_exact_url",
     "video_backup_exact_url",
+    "composer_deck_collapsed",
 }
 VALID_CLOUD_PROTOCOLS = {
     "auto",
@@ -623,6 +659,83 @@ def _composite_to_white_rgb(im: Image.Image) -> Image.Image:
     return im.convert("RGB")
 
 
+def _is_valid_custom_char_id(raw: Any) -> bool:
+    if not isinstance(raw, str):
+        return False
+    clean = raw.strip()
+    if not clean or clean in (".", ".."):
+        return False
+    return bool(_SAFE_CUSTOM_CHAR_ID_RE.fullmatch(clean))
+
+
+def _sanitize_display_filename(raw_name: Any, *, max_len: int = 60) -> str:
+    if not isinstance(raw_name, str):
+        return ""
+    tail = raw_name.replace("\\", "/").rsplit("/", 1)[-1]
+    cleaned = "".join(
+        ch for ch in tail
+        if ord(ch) >= 0x20 and ord(ch) != 0x7F and unicodedata.category(ch) != "Cf"
+    )
+    return cleaned.strip()[: max(1, int(max_len))]
+
+
+def _nearest_existing_dir(path: Path) -> Path | None:
+    cur = Path(path)
+    for _ in range(64):
+        try:
+            if cur.exists():
+                return cur if cur.is_dir() else cur.parent
+        except OSError:
+            return None
+        if cur.parent == cur:
+            return None
+        cur = cur.parent
+    return None
+
+
+def _check_disk_space_available(
+    target_dir: Path,
+    required_bytes: int,
+    *,
+    message: str = "磁盘空间不足，无法写入文件，请先清理空间或更换作品库目录",
+) -> None:
+    if required_bytes <= 0:
+        return
+    probe = _nearest_existing_dir(target_dir)
+    if probe is None:
+        return
+    try:
+        usage = shutil.disk_usage(probe)
+    except OSError:
+        return
+    if usage.free < required_bytes:
+        raise OSError(errno.ENOSPC, message)
+
+
+def _save_pil_png_atomic(im: Image.Image, dst: Path) -> None:
+    """Atomically write a Pillow image as PNG via sibling temp file + fsync + retry replace."""
+    dst_path = Path(dst)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(dst_path.parent),
+            prefix=f".{dst_path.name[:28]}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+            im.save(fh, format="PNG")
+            fh.flush()
+            os.fsync(fh.fileno())
+        replace_file_with_retry(tmp_path, dst_path, retries=8, base_delay=0.04)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            unlink_file_with_retry(tmp_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+
+
 def crop_square_front_thumb(sheet_path: Path, out_thumb: Path) -> Path:
     """Crop the left front view from a studio 3-view sheet into a crisp 512x512 square (C-speed Pillow)."""
     out_thumb.parent.mkdir(parents=True, exist_ok=True)
@@ -651,9 +764,10 @@ def crop_square_front_thumb(sheet_path: Path, out_thumb: Path) -> Path:
         # Fallback: center square of left third (never middle 45-deg view!)
         side = min(cw, ch)
         cx, cy = cw // 2, ch // 2
-        left_crop.crop((cx - side // 2, cy - side // 2, cx + side // 2, cy + side // 2)).resize(
+        cropped_img = left_crop.crop((cx - side // 2, cy - side // 2, cx + side // 2, cy + side // 2)).resize(
             (512, 512), Image.Resampling.LANCZOS
-        ).save(out_thumb, "PNG")
+        )
+        _save_pil_png_atomic(cropped_img, out_thumb)
         return out_thumb
 
     min_x, min_y, max_x, max_y = bbox
@@ -663,26 +777,59 @@ def crop_square_front_thumb(sheet_path: Path, out_thumb: Path) -> Path:
     tight = left_crop.crop(bbox)
     canvas = Image.new("RGB", (side, side), bg_rgb)
     canvas.paste(tight, ((side - bw) // 2, (side - bh) // 2))
-    canvas.resize((512, 512), Image.Resampling.LANCZOS).save(out_thumb, "PNG")
+    _save_pil_png_atomic(canvas.resize((512, 512), Image.Resampling.LANCZOS), out_thumb)
     return out_thumb
 
 
 class StudioStorage:
-    def __init__(self, repo_root: Path, presets: PresetBundle, data_dir: Path | None = None) -> None:
-        self.repo_root = repo_root.resolve()
+    def __init__(
+        self,
+        repo_root: Path,
+        presets: PresetBundle,
+        data_dir: Path | None = None,
+        *,
+        state_dir: Path | None = None,
+        skip_startup_prune: bool = False,
+        seed_demo: bool = True,
+    ) -> None:
+        self.repo_root = Path(repo_root).resolve()
         self.presets = presets
-        self.data_dir = (data_dir or get_default_data_dir(self.repo_root)).resolve()
+        if data_dir is not None and state_dir is None:
+            # Backwards-compat: isolated tests passing only `data_dir` stay 100% self-contained.
+            self.data_dir = Path(data_dir).resolve()
+            self.state_dir = self.data_dir
+        elif data_dir is None and state_dir is None:
+            self.state_dir = get_app_state_root(self.repo_root)
+            self.data_dir = get_default_data_dir(self.repo_root, state_root=self.state_dir)
+        elif data_dir is None and state_dir is not None:
+            self.state_dir = Path(state_dir).resolve()
+            self.data_dir = get_default_data_dir(self.repo_root, state_root=self.state_dir)
+        else:
+            assert data_dir is not None and state_dir is not None
+            self.state_dir = Path(state_dir).resolve()
+            self.data_dir = Path(data_dir).resolve()
+
+        # Works root (`self.data_dir`)
         self.outputs_dir = self.data_dir / "outputs"
         self.captioned_dir = self.data_dir / "captioned"
         self.uploads_dir = self.data_dir / "uploads"
         self.custom_chars_dir = self.data_dir / "custom_chars"
-        self.tmp_dir = self.data_dir / "tmp"
-        for d in (self.data_dir, self.outputs_dir, self.captioned_dir, self.uploads_dir, self.custom_chars_dir, self.tmp_dir):
-            d.mkdir(parents=True, exist_ok=True)
+        # App state root (`self.state_dir`)
+        self.logs_dir = self.state_dir / "logs"
+        self.tmp_dir = self.state_dir / "tmp"
+        self.tools_dir = self.state_dir / "tools"
+        self.media_roots: dict[str, Path] = {
+            "outputs": self.outputs_dir,
+            "captioned": self.captioned_dir,
+            "uploads": self.uploads_dir,
+            "custom_chars": self.custom_chars_dir,
+            "tmp": self.tmp_dir,
+        }
 
         self._sessions_file = self.data_dir / "sessions.json"
         self._custom_chars_file = self.data_dir / "custom_characters.json"
-        self._settings_file = self.data_dir / "settings.json"
+        self._settings_file = self.state_dir / "settings.json"
+        self._storage_pointer_file = get_storage_pointer_path(self.state_dir)
         self._cloud_video_jobs_file = self.data_dir / "cloud_video_jobs.json"
         self._cloud_video_jobs_quarantine_file = self.data_dir / "cloud_video_jobs_quarantine.json"
         self._trash_file = self.data_dir / "trash.json"
@@ -691,16 +838,100 @@ class StudioStorage:
         self._readonly_files: set[Path] = set()
         self._corrupt_files: set[Path] = set()
 
+        for d in (
+            self.state_dir,
+            self.tmp_dir,
+            self.data_dir,
+            self.outputs_dir,
+            self.captioned_dir,
+            self.uploads_dir,
+            self.custom_chars_dir,
+        ):
+            try:
+                d.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                _log.warning("Failed to ensure storage directory %s: %s", d.name, exc)
+                if d == self.state_dir or d.is_relative_to(self.state_dir):
+                    self._readonly_files.add(self._settings_file)
+                if d == self.data_dir or d.is_relative_to(self.data_dir):
+                    self._readonly_files.add(self._sessions_file)
+
+        self._migrate_legacy_settings_if_needed()
         self._settings = self._load_or_init_settings()
         self._custom_chars = self._load_or_init_custom_chars()
-        self._sessions = self._load_or_init_sessions()
+        self._sessions = self._load_or_init_sessions(seed_demo=seed_demo)
         self._cloud_video_jobs = self._load_cloud_video_jobs()
         self._trash = self._load_or_init_trash()
-        self._reconcile_trash_with_sessions()
-        self.prune_expired_trash()
-        self._prune_stale_tmp_files()
-        self._prune_stale_upload_files()
-        self._prune_stale_orphan_outputs()
+        if not skip_startup_prune:
+            self._reconcile_trash_with_sessions()
+            self.prune_expired_trash()
+            self._prune_stale_tmp_files()
+            self._prune_stale_upload_files()
+            self._prune_stale_orphan_outputs()
+            self._prune_stale_orphan_custom_chars()
+
+    def _migrate_legacy_settings_if_needed(self) -> None:
+        """One-time upgrade migration: copy legacy `<data_dir>/settings.json` into `<state_dir>/settings.json`."""
+        if self.state_dir == self.data_dir:
+            return
+        legacy_settings = self.data_dir / "settings.json"
+        target_settings = self._settings_file
+        try:
+            if target_settings.exists() or not legacy_settings.is_file() or _is_link_or_junction(legacy_settings):
+                return
+            raw_bytes = legacy_settings.read_bytes()
+            if not raw_bytes.strip():
+                return
+            atomic_write_bytes(target_settings, raw_bytes, fsync=True)
+            _log.info("Migrated legacy settings.json into app state directory")
+        except OSError as exc:
+            _log.warning("Failed to migrate legacy settings.json: %s", exc)
+
+    def get_storage_health(self) -> dict[str, Any]:
+        with self._lock:
+            ro = sorted({p.name for p in self._readonly_files})
+            corrupt = sorted({p.name for p in self._corrupt_files})
+            return {
+                "ok": not ro and not corrupt,
+                "readonlyFiles": ro,
+                "corruptFiles": corrupt,
+            }
+
+    def get_folder_layout(self) -> str:
+        ptr = read_storage_pointer(self.state_dir)
+        layout = str(ptr.get("folder_layout") or "flat").strip()
+        return layout if layout in VALID_FOLDER_LAYOUTS else "flat"
+
+    def allocate_media_path(self, subdir: str, filename: str) -> tuple[Path, str]:
+        """Allocate target file path & relative `data/<subdir>/...` URL honoring `flat` vs `monthly` layout."""
+        base = self.media_roots[subdir]
+        if subdir in ("outputs", "captioned") and self.get_folder_layout() == "monthly":
+            ym = _dt.datetime.now().strftime("%Y-%m")
+            target_dir = base / ym
+            target_dir.mkdir(parents=True, exist_ok=True)
+            return target_dir / filename, f"data/{subdir}/{ym}/{filename}"
+        base.mkdir(parents=True, exist_ok=True)
+        return base / filename, f"data/{subdir}/{filename}"
+
+    def _prune_old_corrupt_backups(self, path: Path) -> None:
+        try:
+            baks = [
+                p for p in path.parent.glob(f"{path.name}.corrupt.*.bak")
+                if p.is_file() and not _is_link_or_junction(p)
+            ]
+        except OSError:
+            return
+        if len(baks) <= _MAX_CORRUPT_BACKUPS_PER_FILE:
+            return
+        def _bak_key(p: Path) -> tuple[float, str]:
+            try:
+                return (p.lstat().st_mtime, p.name)
+            except OSError:
+                return (0.0, p.name)
+
+        baks.sort(key=_bak_key, reverse=True)
+        for stale in baks[_MAX_CORRUPT_BACKUPS_PER_FILE:]:
+            unlink_file_with_retry(stale, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
 
     def _backup_corrupt_file(self, path: Path, exc: BaseException | str) -> Path | None:
         ts = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
@@ -713,6 +944,7 @@ class StudioStorage:
                 backup_path.name,
                 type(exc).__name__ if isinstance(exc, BaseException) else str(exc),
             )
+            self._prune_old_corrupt_backups(path)
             return backup_path
         except OSError as bak_exc:
             _log.error("Failed to back up corrupt file %s: %s", path.name, bak_exc)
@@ -795,20 +1027,54 @@ class StudioStorage:
                         if _is_link_or_junction(p):
                             _unlink_link_or_junction(p)
                         elif not entry.is_dir(follow_symlinks=False):
-                            p.unlink(missing_ok=True)
+                            unlink_file_with_retry(p, retries=6, base_delay=0.03, missing_ok=True, ignore_errors=True)
                         else:
                             self._remove_dir_no_follow(p)
                     except OSError:
                         pass
-            target_dir.rmdir()
+            for attempt in range(4):
+                try:
+                    target_dir.rmdir()
+                    break
+                except OSError as exc:
+                    if not (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32, 33, 145)):
+                        break
+                    if attempt < 3:
+                        time.sleep(0.03 * (attempt + 1))
         except OSError:
             pass
 
-    def _prune_stale_tmp_files(self, max_age_sec: float = 24 * 3600) -> None:
+    def _iter_media_files_no_follow(self, root: Path) -> list[Path]:
+        """Recursively collect regular files under `root`, strictly skipping symlinks and junctions."""
+        out: list[Path] = []
+        if _is_link_or_junction(root) or not root.is_dir():
+            return out
+        stack: list[Path] = [root]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        p = Path(entry.path)
+                        if _is_link_or_junction(p):
+                            continue
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(p)
+                            elif entry.is_file(follow_symlinks=False):
+                                out.append(p)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return out
+
+    def _prune_stale_tmp_files(self, max_age_sec: float = 24 * 3600) -> int:
         now = time.time()
+        removed = 0
         try:
-            if _is_link_or_junction(self.tmp_dir):
-                return
+            if _is_link_or_junction(self.tmp_dir) or not self.tmp_dir.is_dir():
+                return 0
             for p in self.tmp_dir.iterdir():
                 try:
                     st = p.lstat()
@@ -818,30 +1084,32 @@ class StudioStorage:
                     if (now - st.st_mtime) > max_age_sec:
                         try:
                             _unlink_link_or_junction(p)
+                            removed += 1
                         except OSError:
                             pass
                 elif p.is_file():
                     if (now - st.st_mtime) > max_age_sec:
-                        try:
-                            p.unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                        if unlink_file_with_retry(p, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True):
+                            removed += 1
                 elif p.is_dir():
                     if (now - self._dir_newest_mtime_lstat(p)) > max_age_sec:
                         self._remove_dir_no_follow(p)
+                        removed += 1
         except OSError:
             pass
+        return removed
 
-    def _prune_stale_upload_files(self, max_age_sec: float = 24 * 3600) -> None:
+    def _prune_stale_upload_files(self, max_age_sec: float = 24 * 3600) -> int:
         if self._readonly_files or self._corrupt_files:
-            return
+            return 0
         now = time.time()
+        removed = 0
         with self._lock:
             active_refs = self._collect_referenced_data_urls_locked()
-            active_resolved = self._collect_referenced_resolved_paths_locked()
+            active_resolved = self._collect_referenced_resolved_paths_locked(active_refs)
         try:
-            if _is_link_or_junction(self.uploads_dir):
-                return
+            if _is_link_or_junction(self.uploads_dir) or not self.uploads_dir.is_dir():
+                return 0
             for p in self.uploads_dir.iterdir():
                 try:
                     st = p.lstat()
@@ -858,42 +1126,52 @@ class StudioStorage:
                 except OSError:
                     continue
                 if (now - st.st_mtime) > max_age_sec:
-                    try:
-                        p.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                    if unlink_file_with_retry(p, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True):
+                        removed += 1
         except OSError:
             pass
+        return removed
 
     def _prune_stale_orphan_outputs(self, max_age_sec: float = 24 * 3600) -> int:
-        """Protected sweep for stale unreferenced files under `outputs/` and `captioned/`."""
+        """Protected recursive sweep for stale unreferenced files under `outputs/` and `captioned/`."""
         if self._readonly_files or self._corrupt_files:
             return 0
         with self._lock:
-            if self._cloud_video_jobs:
-                # Stand aside while any remote video recovery job is pending
+            try:
+                active_refs = self._collect_referenced_data_urls_locked(fail_closed_on_provider_error=True)
+            except Exception:
                 return 0
-            active_refs = self._collect_referenced_data_urls_locked()
-            active_resolved = self._collect_referenced_resolved_paths_locked()
+            active_resolved = self._collect_referenced_resolved_paths_locked(active_refs)
         now = time.time()
         removed = 0
         for subdir_name, subdir_path in (("outputs", self.outputs_dir), ("captioned", self.captioned_dir)):
             try:
                 if _is_link_or_junction(subdir_path) or not subdir_path.is_dir():
                     continue
+                subdir_root = subdir_path.resolve()
+                all_scanned = self._iter_media_files_no_follow(subdir_root)
                 all_files: list[tuple[Path, os.stat_result]] = []
-                candidates: list[Path] = []
-                for p in subdir_path.iterdir():
+                candidates: list[tuple[Path, str]] = []
+                json_sidecars: list[Path] = []
+                for p in all_scanned:
                     try:
                         st = p.lstat()
                     except OSError:
                         continue
-                    if _is_link_or_junction(p) or not p.is_file():
+                    if _is_link_or_junction(p):
                         continue
-                    if p.suffix.lower() not in ALLOWED_MEDIA_EXTS:
+                    suf = p.suffix.lower()
+                    if subdir_name == "outputs" and suf == ".json":
+                        json_sidecars.append(p)
+                        continue
+                    if suf not in ALLOWED_MEDIA_EXTS:
                         continue
                     all_files.append((p, st))
-                    rel_url = _normalize_ref_url(f"data/{subdir_name}/{p.name}")
+                    try:
+                        rel_posix = p.relative_to(subdir_root).as_posix()
+                    except ValueError:
+                        continue
+                    rel_url = _normalize_ref_url(f"data/{subdir_name}/{rel_posix}")
                     if rel_url in active_refs:
                         continue
                     try:
@@ -902,44 +1180,225 @@ class StudioStorage:
                     except OSError:
                         continue
                     if (now - st.st_mtime) > max_age_sec:
-                        candidates.append(p)
-                if not candidates:
-                    continue
-                if (
-                    len(candidates) > _ORPHAN_SWEEP_COUNT_FLOOR
-                    and len(all_files) > 0
-                    and (len(candidates) / float(len(all_files))) > _ORPHAN_SWEEP_RATIO_LIMIT
-                ):
-                    _log.warning(
-                        "Skipping orphan sweep on %s: %d/%d files look stale (>50%% safety guard)",
-                        subdir_name,
-                        len(candidates),
-                        len(all_files),
-                    )
-                    continue
-                for cp in candidates:
-                    try:
-                        # Re-verify under lock before unlinking
-                        with self._lock:
-                            rel_check = _normalize_ref_url(f"data/{subdir_name}/{cp.name}")
-                            if rel_check in self._collect_referenced_data_urls_locked():
+                        candidates.append((p, rel_posix))
+                if candidates:
+                    if (
+                        len(candidates) > _ORPHAN_SWEEP_COUNT_FLOOR
+                        and len(all_files) > 0
+                        and (len(candidates) / float(len(all_files))) > _ORPHAN_SWEEP_RATIO_LIMIT
+                    ):
+                        _log.warning(
+                            "Skipping orphan sweep on %s: %d/%d files look stale (>50%% safety guard)",
+                            subdir_name,
+                            len(candidates),
+                            len(all_files),
+                        )
+                    else:
+                        for cp, rel_posix in candidates:
+                            try:
+                                # Re-verify under lock before unlinking
+                                with self._lock:
+                                    live_refs = self._collect_referenced_data_urls_locked(fail_closed_on_provider_error=True)
+                                    rel_check = _normalize_ref_url(f"data/{subdir_name}/{rel_posix}")
+                                    if rel_check in live_refs:
+                                        continue
+                                    if _is_link_or_junction(cp):
+                                        continue
+                                    deleted = unlink_file_with_retry(
+                                        cp,
+                                        retries=6,
+                                        base_delay=0.03,
+                                        missing_ok=True,
+                                        ignore_errors=True,
+                                    )
+                                    if not deleted:
+                                        continue
+                                    removed += 1
+                                    if (
+                                        subdir_name == "outputs"
+                                        and cp.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
+                                    ):
+                                        sidecar = cp.with_suffix(".json")
+                                        if not _is_link_or_junction(sidecar):
+                                            unlink_file_with_retry(
+                                                sidecar,
+                                                retries=4,
+                                                base_delay=0.02,
+                                                missing_ok=True,
+                                                ignore_errors=True,
+                                            )
+                            except Exception:
+                                pass
+
+                # Sweep orphaned `.json` sidecars in outputs/ whose companion image no longer exists (B-17)
+                if subdir_name == "outputs" and json_sidecars:
+                    for sc in json_sidecars:
+                        try:
+                            if _is_link_or_junction(sc) or not sc.is_file():
                                 continue
-                            if _is_link_or_junction(cp):
+                            st_sc = sc.lstat()
+                            if (now - st_sc.st_mtime) <= max_age_sec:
                                 continue
-                            cp.unlink(missing_ok=True)
-                            removed += 1
-                            if (
-                                subdir_name == "outputs"
-                                and cp.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
-                            ):
-                                sidecar = cp.with_suffix(".json")
-                                if not _is_link_or_junction(sidecar):
-                                    sidecar.unlink(missing_ok=True)
-                    except OSError:
-                        pass
+                            has_companion = any(
+                                sc.with_suffix(img_ext).exists()
+                                for img_ext in (".png", ".jpg", ".jpeg", ".webp")
+                            )
+                            if not has_companion:
+                                if unlink_file_with_retry(
+                                    sc,
+                                    retries=4,
+                                    base_delay=0.02,
+                                    missing_ok=True,
+                                    ignore_errors=True,
+                                ):
+                                    removed += 1
+                        except OSError:
+                            continue
             except OSError:
                 continue
         return removed
+
+    def _prune_stale_orphan_custom_chars(self, max_age_sec: float = 24 * 3600) -> int:
+        """Sweep unreferenced custom_chars/<cid>/ directories older than grace window (B-05)."""
+        if self._readonly_files or self._corrupt_files:
+            return 0
+        now = time.time()
+        removed = 0
+        with self._lock:
+            try:
+                active_refs = self._collect_referenced_data_urls_locked(fail_closed_on_provider_error=True)
+            except Exception:
+                return 0
+            known_cids = {str(c.get("id") or "").strip() for c in self._custom_chars if isinstance(c, dict)}
+        ref_cids: set[str] = set()
+        for u in active_refs:
+            parts = u.split("/")
+            if len(parts) >= 3 and parts[0] == "data" and parts[1] == "custom_chars":
+                ref_cids.add(parts[2])
+        try:
+            if _is_link_or_junction(self.custom_chars_dir) or not self.custom_chars_dir.is_dir():
+                return 0
+            for entry in self.custom_chars_dir.iterdir():
+                if _is_link_or_junction(entry) or not entry.is_dir():
+                    continue
+                ename = entry.name
+                ename_norm = ename.lower() if os.name == "nt" else ename
+                if ename in known_cids or ename_norm in ref_cids:
+                    continue
+                if (now - self._dir_newest_mtime_lstat(entry)) <= max_age_sec:
+                    continue
+                with self._lock:
+                    live_cids = {str(c.get("id") or "").strip() for c in self._custom_chars if isinstance(c, dict)}
+                    if ename in live_cids:
+                        continue
+                    try:
+                        live_refs = self._collect_referenced_data_urls_locked(fail_closed_on_provider_error=True)
+                    except Exception:
+                        continue
+                    if any(
+                        len(u.split("/")) >= 3 and u.split("/")[0] == "data" and u.split("/")[1] == "custom_chars" and u.split("/")[2] == ename_norm
+                        for u in live_refs
+                    ):
+                        continue
+                    self._remove_dir_no_follow(entry)
+                    removed += 1
+        except OSError:
+            pass
+        return removed
+
+    def run_periodic_cleanup(self) -> dict[str, int]:
+        """Run periodic maintenance (trash expiry, stale tmp/uploads, orphan outputs/sidecars/custom_chars)."""
+        return {
+            "expiredTrash": self.prune_expired_trash(),
+            "staleTmp": self._prune_stale_tmp_files(),
+            "staleUploads": self._prune_stale_upload_files(),
+            "orphanOutputs": self._prune_stale_orphan_outputs(),
+            "orphanCustomChars": self._prune_stale_orphan_custom_chars(),
+        }
+
+    def cleanup_tmp(self) -> dict[str, int]:
+        """Clear non-active temporary files from `self.tmp_dir` immediately and return counts & freed bytes."""
+        removed_count = 0
+        freed_bytes = 0
+        with self._lock:
+            try:
+                active_refs = self._collect_referenced_data_urls_locked(fail_closed_on_provider_error=True)
+            except Exception:
+                active_refs = set()
+        try:
+            if _is_link_or_junction(self.tmp_dir) or not self.tmp_dir.is_dir():
+                return {"removedCount": 0, "freedBytes": 0}
+            for p in list(self.tmp_dir.iterdir()):
+                rel_url = _normalize_ref_url(f"data/tmp/{p.name}")
+                if rel_url in active_refs:
+                    continue
+                if _is_link_or_junction(p):
+                    try:
+                        _unlink_link_or_junction(p)
+                        removed_count += 1
+                    except OSError:
+                        pass
+                elif p.is_file():
+                    try:
+                        sz = p.lstat().st_size
+                    except OSError:
+                        sz = 0
+                    if unlink_file_with_retry(p, retries=2, base_delay=0.02, missing_ok=True, ignore_errors=True):
+                        removed_count += 1
+                        freed_bytes += sz
+                elif p.is_dir():
+                    dir_sz = self._dir_size_no_follow(p)
+                    self._remove_dir_no_follow(p)
+                    if not p.exists():
+                        removed_count += 1
+                        freed_bytes += dir_sz
+        except OSError:
+            pass
+        return {"removedCount": removed_count, "freedBytes": freed_bytes}
+
+    def empty_trash(self) -> dict[str, int]:
+        """Permanently purge all trash items and return removed item count & freed bytes."""
+        with self._lock:
+            if not self._trash:
+                return {"removedCount": 0, "freedBytes": 0}
+            removed_count = len(self._trash)
+            media_urls: list[str] = []
+            for entry in self._trash:
+                if not isinstance(entry, dict):
+                    continue
+                raw_mu = entry.get("mediaUrls")
+                if isinstance(raw_mu, list):
+                    media_urls.extend(str(u) for u in raw_mu if isinstance(u, str) and u.strip())
+                raw_items = entry.get("items")
+                if isinstance(raw_items, list):
+                    media_urls.extend(self._collect_item_media_urls(raw_items))
+            self._atomic_write_json(self._trash_file, [])
+            self._trash = []
+            freed_bytes = self._safe_unlink_data_urls_locked(media_urls)
+            return {"removedCount": removed_count, "freedBytes": freed_bytes}
+
+    def _read_bytes_with_retry(self, path: Path) -> bytes:
+        last_err: OSError | None = None
+        for attempt in range(6):
+            try:
+                return path.read_bytes()
+            except OSError as exc:
+                if not (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32, 33)):
+                    raise
+                last_err = exc
+                if attempt < 5:
+                    time.sleep(0.02 * (attempt + 1))
+        assert last_err is not None
+        raise last_err
+
+    def _reload_sessions_and_trash_from_disk_locked(self) -> None:
+        """Reload disk state when a pair-write rollback also failed, avoiding silent memory/disk divergence."""
+        ok_s, loaded_s = self._read_json_file_safe(self._sessions_file, expected_type=list, label="sessions")
+        if ok_s and isinstance(loaded_s, list):
+            self._sessions = loaded_s
+        ok_t, loaded_t = self._read_json_file_safe(self._trash_file, expected_type=list, label="trash")
+        if ok_t and isinstance(loaded_t, list):
+            self._trash = loaded_t
 
     def _atomic_write_pair_locked(
         self,
@@ -948,52 +1407,64 @@ class StudioStorage:
         second_path: Path,
         second_payload: Any,
     ) -> None:
-        """Write two JSON files with upfront read-only check & byte-level rollback on second-write failure."""
+        """Write two JSON files with upfront space/read-only checks, locked-read retry & rollback."""
         for p in (first_path, second_path):
             if p in self._readonly_files:
                 raise OSError(
                     f"文件 {p.name} 启动读取失败，已开启只读保护拒绝覆盖，请先检查文件权限或磁盘状态。"
                 )
+        first_bytes = json.dumps(first_payload, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+        second_bytes = json.dumps(second_payload, ensure_ascii=False, indent=2, allow_nan=False).encode("utf-8")
+        needed_bytes = len(first_bytes) + len(second_bytes) + _MIN_WRITE_HEADROOM_BYTES
+        _check_disk_space_available(
+            first_path.parent,
+            needed_bytes,
+            message="磁盘空间不足，无法保存修改，请清理空间或更换作品库目录",
+        )
+        if second_path.parent != first_path.parent:
+            _check_disk_space_available(
+                second_path.parent,
+                len(second_bytes) + _MIN_WRITE_HEADROOM_BYTES,
+                message="磁盘空间不足，无法保存修改，请清理空间或更换作品库目录",
+            )
+
         first_existed = first_path.is_file()
-        first_backup: bytes | None = first_path.read_bytes() if first_existed else None
+        first_backup: bytes | None = self._read_bytes_with_retry(first_path) if first_existed else None
         self._atomic_write_json(first_path, first_payload)
         try:
             self._atomic_write_json(second_path, second_payload)
         except Exception:
             try:
                 if first_existed and first_backup is not None:
-                    tmp_path: Path | None = None
-                    try:
-                        with tempfile.NamedTemporaryFile(
-                            mode="wb",
-                            dir=str(first_path.parent),
-                            prefix=f".{first_path.name}.rollback.",
-                            suffix=".tmp",
-                            delete=False,
-                        ) as fh:
-                            tmp_path = Path(fh.name)
-                            fh.write(first_backup)
-                            fh.flush()
-                            os.fsync(fh.fileno())
-                        self._replace_with_retry(tmp_path, first_path)
-                        tmp_path = None
-                    finally:
-                        if tmp_path is not None:
-                            tmp_path.unlink(missing_ok=True)
+                    atomic_write_bytes(first_path, first_backup, fsync=True, retries=8)
                 else:
-                    first_path.unlink(missing_ok=True)
+                    unlink_file_with_retry(first_path, retries=6, base_delay=0.03, missing_ok=True, ignore_errors=False)
             except OSError as rb_exc:
-                _log.warning("Failed to roll back %s after pair write error: %s", first_path.name, rb_exc)
+                _log.error(
+                    "Failed to roll back %s after pair write error (%s); reloading disk state to prevent divergence",
+                    first_path.name,
+                    rb_exc,
+                )
+                self._reload_sessions_and_trash_from_disk_locked()
             raise
 
+    @staticmethod
+    def _item_primary_media_identity(it: dict[str, Any]) -> str:
+        for k in ("video", "image"):
+            val = str(it.get(k) or "").strip()
+            if val:
+                return _normalize_ref_url(val)
+        return ""
+
     def _reconcile_trash_with_sessions(self) -> None:
-        """Drop duplicate trash entries whose exact work items already exist in sessions (after crash recovery)."""
+        """Drop duplicate trash entries whose work ID or media URL already exists live in sessions (B-29)."""
         if self._readonly_files or self._corrupt_files:
             return
         with self._lock:
             if not self._trash:
                 return
             live_items_by_id: dict[str, list[dict[str, Any]]] = {}
+            live_data_media_urls: set[str] = set()
             live_runs_by_key: dict[tuple[str, str], dict[str, Any]] = {}
             for sess in self._sessions:
                 if not isinstance(sess, dict):
@@ -1006,8 +1477,26 @@ class StudioStorage:
                     if sess_id and run_id:
                         live_runs_by_key[(sess_id, run_id)] = run
                     for it in run.get("items") or []:
-                        if isinstance(it, dict) and it.get("id"):
+                        if not isinstance(it, dict):
+                            continue
+                        if it.get("id"):
                             live_items_by_id.setdefault(str(it["id"]), []).append(it)
+                        pm = self._item_primary_media_identity(it)
+                        if pm.startswith("data/"):
+                            live_data_media_urls.add(pm)
+
+            def _item_matches_live(it: dict[str, Any], pool_by_id: dict[str, list[dict[str, Any]]], pool_media: set[str]) -> bool:
+                wid = str(it.get("id") or "").strip()
+                pm = self._item_primary_media_identity(it)
+                if wid and wid in pool_by_id:
+                    for live_it in pool_by_id[wid]:
+                        live_pm = self._item_primary_media_identity(live_it)
+                        if (not pm and not live_pm) or (pm and pm == live_pm):
+                            return True
+                if pm.startswith("data/") and pm in pool_media:
+                    return True
+                return False
+
             kept: list[dict[str, Any]] = []
             dropped = 0
             for entry in self._trash:
@@ -1022,15 +1511,17 @@ class StudioStorage:
                         if live_run is not None
                         else []
                     )
+                    run_by_id: dict[str, list[dict[str, Any]]] = {}
+                    run_media: set[str] = set()
+                    for li in live_run_items:
+                        if li.get("id"):
+                            run_by_id.setdefault(str(li["id"]), []).append(li)
+                        lpm = self._item_primary_media_identity(li)
+                        if lpm.startswith("data/"):
+                            run_media.add(lpm)
                     if live_run is not None and (
                         (not items and not live_run_items)
-                        or (
-                            items
-                            and all(
-                                any(li == it for li in live_run_items)
-                                for it in items
-                            )
-                        )
+                        or (items and all(_item_matches_live(it, run_by_id, run_media) for it in items))
                     ):
                         dropped += 1
                         continue
@@ -1040,11 +1531,7 @@ class StudioStorage:
                     kept.append(entry)
                     continue
                 items = [it for it in (entry.get("items") or []) if isinstance(it, dict)]
-                if items and all(
-                    str(it.get("id") or "") in live_items_by_id
-                    and any(live_it == it for live_it in live_items_by_id[str(it.get("id") or "")])
-                    for it in items
-                ):
+                if items and all(_item_matches_live(it, live_items_by_id, live_data_media_urls) for it in items):
                     dropped += 1
                     continue
                 kept.append(entry)
@@ -1058,49 +1545,15 @@ class StudioStorage:
 
     @staticmethod
     def _replace_with_retry(src: Path, dst: Path) -> None:
-        last_err: OSError | None = None
-        for attempt in range(8):
-            try:
-                os.replace(src, dst)
-                return
-            except OSError as exc:
-                if not (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32, 33)):
-                    raise
-                last_err = exc
-                time.sleep(0.015 * (attempt + 1))
-        if last_err is not None:
-            raise last_err
+        replace_file_with_retry(src, dst, retries=8, base_delay=0.015)
 
     def _atomic_write_json(self, path: Path, payload: Any) -> None:
         if path in self._readonly_files:
             raise OSError(
                 f"文件 {path.name} 启动读取失败，已开启只读保护拒绝覆盖，请先检查文件权限或磁盘状态。"
             )
-        path.parent.mkdir(parents=True, exist_ok=True)
         serialized = json.dumps(payload, ensure_ascii=False, indent=2, allow_nan=False)
-        tmp_path: Path | None = None
-        try:
-            with tempfile.NamedTemporaryFile(
-                mode="w",
-                encoding="utf-8",
-                dir=str(path.parent),
-                prefix=f".{path.name}.",
-                suffix=".tmp",
-                delete=False,
-            ) as fh:
-                tmp_path = Path(fh.name)
-                fh.write(serialized)
-                fh.flush()
-                os.fsync(fh.fileno())
-
-            self._replace_with_retry(tmp_path, path)
-            tmp_path = None
-        finally:
-            if tmp_path is not None and tmp_path.exists():
-                try:
-                    tmp_path.unlink(missing_ok=True)
-                except OSError:
-                    pass
+        atomic_write_bytes(path, serialized.encode("utf-8"), fsync=True, retries=8)
 
     def _sanitize_settings_dict(self, raw: dict[str, Any], base: dict[str, Any]) -> dict[str, Any]:
         out = dict(base)
@@ -1139,6 +1592,7 @@ class StudioStorage:
                 out[bk] = raw[bk]
         for sk in (
             "local_qil_path",
+            "local_qil_runtime_dir",
             "local_sdcpp_path",
             "local_sdcpp_models_dir",
             "local_endpoint",
@@ -1153,9 +1607,14 @@ class StudioStorage:
             "video_api_key",
             "video_backup_api_key",
             "ffmpeg_path",
+            "dismissed_update_tag",
         ):
             if isinstance(raw.get(sk), str):
                 out[sk] = raw[sk].strip()
+        if out.get("dismissed_update_tag"):
+            out["dismissed_update_tag"] = "".join(
+                ch for ch in str(out["dismissed_update_tag"]) if ord(ch) >= 0x20 and ord(ch) != 0x7F
+            )[:64]
         allow_lan = bool(out.get("allow_private_cloud_relay"))
         try:
             out["local_endpoint"] = _validate_local_endpoint(str(out.get("local_endpoint") or ""))
@@ -1257,6 +1716,7 @@ class StudioStorage:
             "quality": self.presets.defaults.get("quality", "turbo"),
             "local_backend_mode": "auto",
             "local_qil_path": "",
+            "local_qil_runtime_dir": "",
             "local_sdcpp_path": "",
             "local_sdcpp_models_dir": "",
             "local_sdcpp_vram_gb": "auto",
@@ -1288,6 +1748,8 @@ class StudioStorage:
             "video_custom_body": {},
             "ffmpeg_path": "",
             "onboarding_done": False,
+            "composer_deck_collapsed": False,
+            "dismissed_update_tag": "",
         }
         # Always register query secrets and env API keys even before settings.json exists (SRV-03)
         for ukey in ("cloud_api_base", "cloud_backup_base", "video_api_base", "video_backup_base"):
@@ -1307,6 +1769,20 @@ class StudioStorage:
             return loaded
         return defaults
 
+    def _persist_sanitized_partial_corrupt(self, path: Path, cleaned_payload: Any, reason: str) -> None:
+        """Back up partial-corrupt JSON once and rewrite clean data so restarts don't loop .bak files (B-22)."""
+        self._backup_corrupt_file(path, reason)
+        if path in self._readonly_files:
+            self._corrupt_files.add(path)
+            return
+        try:
+            self._atomic_write_json(path, cleaned_payload)
+            self._corrupt_files.discard(path)
+        except OSError as exc:
+            _log.warning("Failed to persist sanitized %s after backup: %s", path.name, exc)
+            self._corrupt_files.add(path)
+            self._readonly_files.add(path)
+
     def _load_or_init_custom_chars(self) -> list[dict[str, Any]]:
         ok, saved = self._read_json_file_safe(self._custom_chars_file, expected_type=list, label="custom_characters")
         if ok:
@@ -1315,17 +1791,21 @@ class StudioStorage:
             for c in saved:
                 if (
                     isinstance(c, dict)
-                    and isinstance(c.get("id"), str)
-                    and c["id"].strip()
+                    and _is_valid_custom_char_id(c.get("id"))
                     and isinstance(c.get("name"), str)
                     and c["name"].strip()
                 ):
+                    c = dict(c)
+                    c["id"] = c["id"].strip()
                     valid.append(c)
                 else:
                     had_corrupt = True
             if had_corrupt:
-                self._corrupt_files.add(self._custom_chars_file)
-                self._backup_corrupt_file(self._custom_chars_file, "malformed_custom_char_entries")
+                self._persist_sanitized_partial_corrupt(
+                    self._custom_chars_file,
+                    valid,
+                    "malformed_custom_char_entries",
+                )
             return valid
         return []
 
@@ -1501,7 +1981,7 @@ class StudioStorage:
             },
         ]
 
-    def _load_or_init_sessions(self) -> list[dict[str, Any]]:
+    def _load_or_init_sessions(self, *, seed_demo: bool = True) -> list[dict[str, Any]]:
         ok, saved = self._read_json_file_safe(self._sessions_file, expected_type=list, label="sessions")
         if ok:
             # Respect explicit empty array `[]` instead of overwriting with demo sessions (CS-VID-03)
@@ -1551,8 +2031,11 @@ class StudioStorage:
                     sess["activeRunIndex"] = 0
                 cleaned_sessions.append(sess)
             if had_corrupt:
-                self._corrupt_files.add(self._sessions_file)
-                self._backup_corrupt_file(self._sessions_file, "malformed_session_entries")
+                self._persist_sanitized_partial_corrupt(
+                    self._sessions_file,
+                    cleaned_sessions,
+                    "malformed_session_entries",
+                )
             elif migrated:
                 try:
                     self._atomic_write_json(self._sessions_file, cleaned_sessions)
@@ -1562,8 +2045,14 @@ class StudioStorage:
         if saved in (_JSON_READ_ERROR, _JSON_CORRUPT):
             # Never overwrite an unreadable or backed-up corrupt sessions.json with demo seeds
             return []
+        if not seed_demo:
+            return []
         seeded = self._seed_default_sessions()
-        self._atomic_write_json(self._sessions_file, seeded)
+        try:
+            self._atomic_write_json(self._sessions_file, seeded)
+        except OSError as exc:
+            _log.warning("Failed to persist initial seeded sessions.json (read-only fallback): %s", exc)
+            self._readonly_files.add(self._sessions_file)
         return seeded
 
     def _load_or_init_trash(self) -> list[dict[str, Any]]:
@@ -1599,8 +2088,11 @@ class StudioStorage:
                     entry["mediaUrls"] = clean_media
                 valid.append(entry)
             if had_corrupt:
-                self._corrupt_files.add(self._trash_file)
-                self._backup_corrupt_file(self._trash_file, "malformed_trash_entries")
+                self._persist_sanitized_partial_corrupt(
+                    self._trash_file,
+                    valid,
+                    "malformed_trash_entries",
+                )
             return valid
         return []
 
@@ -1619,6 +2111,13 @@ class StudioStorage:
             val = job.get(k)
             if isinstance(val, str) and val.strip():
                 urls.append(val)
+        local_mp4 = job.get("local_mp4_path")
+        if isinstance(local_mp4, str) and local_mp4.strip():
+            clean_mp4 = local_mp4.strip().replace("\\", "/").lstrip("/")
+            if clean_mp4.startswith("data/"):
+                urls.append(clean_mp4)
+            else:
+                urls.append(f"data/outputs/{clean_mp4}")
         for lk in ("ref_img_urls", "ref_images"):
             lv = job.get(lk)
             if isinstance(lv, list):
@@ -1713,11 +2212,18 @@ class StudioStorage:
             or ":" in clean
             or not clean.startswith("data/")
             or len(parts) < 3
-            or parts[1] not in ALLOWED_DATA_MEDIA_SUBDIRS
+            or parts[1] not in self.media_roots
         ):
             return None
-        rel_parts = parts[1:]
-        cur = self.data_dir
+        subdir_raw = self.media_roots[parts[1]]
+        if _is_link_or_junction(subdir_raw):
+            return None
+        try:
+            subdir_root = subdir_raw.resolve()
+        except OSError:
+            return None
+        rel_parts = parts[2:]
+        cur = subdir_root
         for seg in rel_parts[:-1]:
             if not seg or seg == ".":
                 continue
@@ -1728,32 +2234,41 @@ class StudioStorage:
         if candidate.suffix.lower() not in ALLOWED_MEDIA_EXTS:
             return None
         try:
-            # Ensure parent chain stays lexically under data_dir
+            # Ensure parent chain stays lexically under media_roots[subdir]
             abs_parent = candidate.parent.resolve()
-            if not abs_parent.is_relative_to(self.data_dir):
+            if not abs_parent.is_relative_to(subdir_root):
                 return None
         except OSError:
             return None
         return candidate
 
-    def _safe_unlink_data_urls_locked(self, urls: list[str]) -> None:
+    def _safe_unlink_data_urls_locked(self, urls: list[str]) -> int:
         if not urls:
-            return
+            return 0
         try:
             active_refs = self._collect_referenced_data_urls_locked(fail_closed_on_provider_error=True)
         except Exception:
             _log.warning("Skipping media unlink because active-job reference provider raised an error")
-            return
+            return 0
         active_resolved = self._collect_referenced_resolved_paths_locked(active_refs)
+        outputs_root = self.outputs_dir.resolve()
+        freed_bytes = 0
         for raw_url in set(urls):
             clean = _normalize_ref_url(raw_url)
             if not clean.startswith("data/") or clean in active_refs:
+                continue
+            parts = clean.split("/")
+            if len(parts) < 3 or parts[1] not in self.media_roots:
+                continue
+            try:
+                subdir_root = self.media_roots[parts[1]].resolve()
+            except OSError:
                 continue
             raw_target = self._raw_data_path_no_follow(raw_url)
             if raw_target is None:
                 continue
             try:
-                raw_target.lstat()
+                st = raw_target.lstat()
             except OSError:
                 continue
             # Never follow symlinks or NTFS junctions when unlinking; remove only the link itself (CS-VID-05)
@@ -1767,22 +2282,70 @@ class StudioStorage:
                 resolved = raw_target.resolve()
             except OSError:
                 continue
-            if not resolved.is_relative_to(self.data_dir) or resolved in active_resolved:
+            if not resolved.is_relative_to(subdir_root) or resolved in active_resolved:
                 continue
-            try:
-                raw_target.unlink(missing_ok=True)
-            except OSError:
-                pass
+            deleted = unlink_file_with_retry(
+                raw_target,
+                retries=6,
+                base_delay=0.03,
+                missing_ok=True,
+                ignore_errors=True,
+            )
+            if not deleted:
+                # Never delete companion .json sidecar if primary media unlink failed (B-05)
+                continue
+            freed_bytes += int(st.st_size)
             if (
-                raw_target.parent.resolve() == self.outputs_dir.resolve()
+                resolved.is_relative_to(outputs_root)
                 and raw_target.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
             ):
                 sidecar = raw_target.with_suffix(".json")
                 try:
-                    if not _is_link_or_junction(sidecar):
-                        sidecar.unlink(missing_ok=True)
+                    if sidecar.exists() and not _is_link_or_junction(sidecar):
+                        sc_sz = sidecar.lstat().st_size
+                        if unlink_file_with_retry(
+                            sidecar,
+                            retries=4,
+                            base_delay=0.02,
+                            missing_ok=True,
+                            ignore_errors=True,
+                        ):
+                            freed_bytes += int(sc_sz)
                 except OSError:
                     pass
+        return freed_bytes
+
+    def _reanchor_managed_ffmpeg_path(self, raw_path: str) -> str:
+        """Resolve portable/managed FFmpeg paths cleanly when works_dir moves or USB changes drive letter (B-20)."""
+        clean = strip_path_quotes(raw_path)
+        if not clean:
+            return ""
+        p = Path(clean)
+        if not p.is_absolute():
+            cand = (self.state_dir / p).resolve()
+            if cand.is_file():
+                return str(cand)
+            cand_legacy = (self.data_dir / p).resolve()
+            if cand_legacy.is_file():
+                return str(cand_legacy)
+            return clean
+        try:
+            if p.is_file():
+                return clean
+        except OSError:
+            pass
+        # Auto-reanchor managed `<old_root>/tools/ffmpeg/<exe>` into current `state_dir/tools/ffmpeg/`
+        parts_low = [seg.lower() for seg in p.parts]
+        if len(parts_low) >= 3 and parts_low[-3] == "tools" and parts_low[-2] == "ffmpeg":
+            exe_name = p.name
+            for root in (self.state_dir, self.data_dir):
+                cand = root / "tools" / "ffmpeg" / exe_name
+                try:
+                    if cand.is_file():
+                        return str(cand.resolve())
+                except OSError:
+                    continue
+        return clean
 
     # ---- Settings ----
     def get_internal_settings(self) -> dict[str, Any]:
@@ -1821,7 +2384,9 @@ class StudioStorage:
                 norm_exp_v, norm_cur_v = expected_env_video_base.rstrip("/"), cur_video_base.rstrip("/")
             if not eff.get("video_api_key") and _same_cloud_credential_scope(norm_exp_v, norm_cur_v):
                 eff["video_api_key"] = os.environ.get("NAIWA_VIDEO_API_KEY", "").strip()
-            if not eff.get("ffmpeg_path"):
+            if eff.get("ffmpeg_path"):
+                eff["ffmpeg_path"] = self._reanchor_managed_ffmpeg_path(str(eff["ffmpeg_path"]))
+            else:
                 eff["ffmpeg_path"] = os.environ.get("NAIWA_FFMPEG_PATH", "").strip()
             return eff
 
@@ -1839,11 +2404,22 @@ class StudioStorage:
             raw_vbkey = str(pub.pop("video_backup_api_key", "") or "")
             pub["video_backup_api_key_masked"] = mask_secret(raw_vbkey)
             pub["video_backup_api_key_set"] = bool(raw_vbkey.strip())
-            # Also expose raw persisted paths separately from env fallback
-            pub["saved_local_qil_path"] = str(self._settings.get("local_qil_path") or "")
-            pub["saved_local_sdcpp_path"] = str(self._settings.get("local_sdcpp_path") or "")
-            pub["saved_local_sdcpp_models_dir"] = str(self._settings.get("local_sdcpp_models_dir") or "")
-            pub["saved_ffmpeg_path"] = str(self._settings.get("ffmpeg_path") or "")
+            # Expose raw persisted paths separately from env fallback AND explicit *_from_env flags (W-14)
+            saved_qil = str(self._settings.get("local_qil_path") or "")
+            saved_sdcpp = str(self._settings.get("local_sdcpp_path") or "")
+            saved_models = str(self._settings.get("local_sdcpp_models_dir") or "")
+            saved_ff = self._reanchor_managed_ffmpeg_path(str(self._settings.get("ffmpeg_path") or ""))
+            pub["saved_local_qil_path"] = saved_qil
+            pub["saved_local_qil_runtime_dir"] = str(self._settings.get("local_qil_runtime_dir") or "")
+            pub["saved_local_sdcpp_path"] = saved_sdcpp
+            pub["saved_local_sdcpp_models_dir"] = saved_models
+            pub["saved_ffmpeg_path"] = saved_ff
+            pub["local_qil_path_from_env"] = bool(str(pub.get("local_qil_path") or "").strip() and not saved_qil.strip())
+            pub["local_sdcpp_path_from_env"] = bool(str(pub.get("local_sdcpp_path") or "").strip() and not saved_sdcpp.strip())
+            pub["local_sdcpp_models_dir_from_env"] = bool(
+                str(pub.get("local_sdcpp_models_dir") or "").strip() and not saved_models.strip()
+            )
+            pub["ffmpeg_path_from_env"] = bool(str(pub.get("ffmpeg_path") or "").strip() and not saved_ff.strip())
             for ukey in ("cloud_api_base", "cloud_backup_base", "video_api_base", "video_backup_base"):
                 pub[ukey] = _mask_url_secret_query(str(pub.get(ukey) or ""))
             for dk in ("cloud_custom_headers", "cloud_custom_body", "video_custom_headers", "video_custom_body"):
@@ -1859,7 +2435,8 @@ class StudioStorage:
         allowed = {
             "layout", "color_scheme", "submit_key", "queue_mode", "keep_versions",
             "prevent_sleep", "auto_yield_light", "channel", "quality",
-            "local_backend_mode", "local_qil_path", "local_sdcpp_path", "local_sdcpp_models_dir",
+            "local_backend_mode", "local_qil_path", "local_qil_runtime_dir",
+            "local_sdcpp_path", "local_sdcpp_models_dir",
             "local_sdcpp_vram_gb", "local_endpoint",
             "cloud_api_base", "cloud_backup_base", "cloud_model",
             "cloud_protocol", "cloud_auth_mode", "cloud_key_pool_mode",
@@ -1873,6 +2450,7 @@ class StudioStorage:
             "video_api_key", "clear_video_api_key",
             "video_backup_api_key", "clear_video_backup_api_key",
             "ffmpeg_path", "onboarding_done", "update_check_enabled",
+            "composer_deck_collapsed", "dismissed_update_tag",
         }
         with self._lock:
             from app.cloud_import import sanitize_api_key
@@ -2087,6 +2665,13 @@ class StudioStorage:
                     err_msg = describe_ffmpeg_path_error(fpath)
                     if err_msg:
                         raise ValueError(err_msg)
+                    try:
+                        resolved_ff = Path(fpath).resolve()
+                        managed_ff_dir = (self.state_dir / "tools" / "ffmpeg").resolve()
+                        if is_portable_mode() and resolved_ff.is_relative_to(managed_ff_dir):
+                            fpath = resolved_ff.relative_to(self.state_dir.resolve()).as_posix()
+                    except OSError:
+                        pass
                 cand["ffmpeg_path"] = fpath
 
             if "local_qil_path" in patch:
@@ -2100,6 +2685,18 @@ class StudioStorage:
                     if err_msg:
                         raise ValueError(err_msg)
                 cand["local_qil_path"] = qpath
+
+            if "local_qil_runtime_dir" in patch:
+                if not isinstance(patch["local_qil_runtime_dir"], str):
+                    raise ValueError("本地千问运行环境目录必须是字符串")
+                from app.setup_manager import describe_models_dir_error, normalize_qil_path_input
+
+                rdir = normalize_qil_path_input(patch["local_qil_runtime_dir"])
+                if rdir:
+                    err_msg = describe_models_dir_error(rdir)
+                    if err_msg:
+                        raise ValueError(err_msg)
+                cand["local_qil_runtime_dir"] = rdir
 
             if "local_sdcpp_path" in patch:
                 if not isinstance(patch["local_sdcpp_path"], str):
@@ -2125,6 +2722,14 @@ class StudioStorage:
                         raise ValueError(err_msg)
                 cand["local_sdcpp_models_dir"] = mdir
 
+            if "dismissed_update_tag" in patch:
+                if not isinstance(patch["dismissed_update_tag"], str):
+                    raise ValueError("已忽略更新版本号必须是字符串")
+                clean_tag = "".join(
+                    ch for ch in patch["dismissed_update_tag"].strip() if ord(ch) >= 0x20 and ord(ch) != 0x7F
+                )[:64]
+                cand["dismissed_update_tag"] = clean_tag
+
             if "local_endpoint" in patch:
                 if not isinstance(patch["local_endpoint"], str):
                     raise ValueError("本地服务地址必须是字符串")
@@ -2138,8 +2743,10 @@ class StudioStorage:
                     "video_backup_base",
                     "ffmpeg_path",
                     "local_qil_path",
+                    "local_qil_runtime_dir",
                     "local_sdcpp_path",
                     "local_sdcpp_models_dir",
+                    "dismissed_update_tag",
                     "local_endpoint",
                     "clear_cloud_api_key",
                     "clear_video_api_key",
@@ -2462,7 +3069,12 @@ class StudioStorage:
                     img_rgb = _composite_to_white_rgb(im)
             except (UnidentifiedImageError, Image.DecompressionBombError) as img_exc:
                 raise ValueError("角色三视图预览文件已损坏或不是有效图片，请重新生成预览") from img_exc
-            img_rgb.save(sheet_dst, "PNG")
+            _check_disk_space_available(
+                cdir,
+                _MIN_WRITE_HEADROOM_BYTES,
+                message="磁盘空间不足，无法保存自创角色，请清理空间或更换作品库目录",
+            )
+            _save_pil_png_atomic(img_rgb, sheet_dst)
             crop_square_front_thumb(sheet_dst, thumb_dst)
 
             anatomy = base_char.get("anatomy", "biped")
@@ -2490,33 +3102,77 @@ class StudioStorage:
                 self._atomic_write_json(self._custom_chars_file, next_list)
                 self._custom_chars = next_list
         except Exception:
-            shutil.rmtree(cdir, ignore_errors=True)
+            self._remove_dir_no_follow(cdir)
             raise
         # Clean up consumed preview file in tmp_dir
         try:
-            if preview_sheet_path.resolve().is_relative_to(self.tmp_dir):
-                preview_sheet_path.unlink(missing_ok=True)
+            if preview_sheet_path.resolve().is_relative_to(self.tmp_dir.resolve()):
+                unlink_file_with_retry(
+                    preview_sheet_path,
+                    retries=6,
+                    base_delay=0.03,
+                    missing_ok=True,
+                    ignore_errors=True,
+                )
         except OSError:
             pass
         return record
 
     def delete_custom_character(self, char_id: str) -> bool:
+        if not _is_valid_custom_char_id(char_id):
+            return False
+        cid_clean = char_id.strip()
         with self._lock:
-            idx = next((i for i, c in enumerate(self._custom_chars) if c["id"] == char_id), -1)
+            idx = next((i for i, c in enumerate(self._custom_chars) if c["id"] == cid_clean), -1)
             if idx < 0:
                 return False
-            next_list = [c for c in self._custom_chars if c["id"] != char_id]
+            deleted_name = str(self._custom_chars[idx].get("name") or "").strip()
+            next_list = [c for c in self._custom_chars if c["id"] != cid_clean]
             self._atomic_write_json(self._custom_chars_file, next_list)
             self._custom_chars = next_list
-            raw_cdir = self.custom_chars_dir / char_id
+
+            # Preserve `charName` snapshot on existing works/trash referencing this deleted custom char (B-21)
+            if deleted_name:
+                sess_changed = False
+                cand_sessions = copy.deepcopy(self._sessions)
+                for sess in cand_sessions:
+                    for run in sess.get("runs") or []:
+                        for it in run.get("items") or []:
+                            if isinstance(it, dict) and str(it.get("charId") or "") == cid_clean and not str(it.get("charName") or "").strip():
+                                it["charName"] = deleted_name
+                                sess_changed = True
+                if sess_changed:
+                    try:
+                        self._atomic_write_json(self._sessions_file, cand_sessions)
+                        self._sessions = cand_sessions
+                    except OSError as exc:
+                        _log.warning("Failed to stamp charName snapshot onto sessions.json: %s", exc)
+                trash_changed = False
+                cand_trash = copy.deepcopy(self._trash)
+                for entry in cand_trash:
+                    if not isinstance(entry, dict):
+                        continue
+                    for it in entry.get("items") or []:
+                        if isinstance(it, dict) and str(it.get("charId") or "") == cid_clean and not str(it.get("charName") or "").strip():
+                            it["charName"] = deleted_name
+                            trash_changed = True
+                if trash_changed:
+                    try:
+                        self._atomic_write_json(self._trash_file, cand_trash)
+                        self._trash = cand_trash
+                    except OSError as exc:
+                        _log.warning("Failed to stamp charName snapshot onto trash.json: %s", exc)
+
+            raw_cdir = self.custom_chars_dir / cid_clean
             if _is_link_or_junction(raw_cdir):
                 try:
                     _unlink_link_or_junction(raw_cdir)
                 except OSError:
                     pass
             else:
+                chars_root = self.custom_chars_dir.resolve()
                 cdir = raw_cdir.resolve()
-                if cdir.is_relative_to(self.custom_chars_dir) and cdir.is_dir():
+                if cdir != chars_root and cdir.is_relative_to(chars_root) and cdir.is_dir():
                     self._remove_dir_no_follow(cdir)
             return True
 
@@ -2527,6 +3183,7 @@ class StudioStorage:
         ext = Path(filename or "ref.png").suffix.lower()
         if ext not in ALLOWED_UPLOAD_EXTS:
             raise ValueError("仅支持 PNG、JPG、JPEG、WebP 图片格式。")
+        # Phase 1: strictly separate image decoding/validation errors (ValueError -> HTTP 400, zero raw path leak)
         try:
             with Image.open(io.BytesIO(raw_bytes), formats=("PNG", "JPEG", "WEBP")) as probe:
                 if probe.format not in {"PNG", "JPEG", "WEBP"}:
@@ -2538,24 +3195,32 @@ class StudioStorage:
                 clean = _composite_to_white_rgb(img)
                 if max(clean.size) > 2048:
                     clean.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
-                uid = f"ref_{uuid.uuid4().hex[:12]}.png"
-                dst = self.uploads_dir / uid
-                clean.save(dst, "PNG")
         except ValueError:
             raise
-        except Exception as exc:
-            raise ValueError(f"无法读取上传图片文件：{exc}") from exc
+        except (UnidentifiedImageError, Image.DecompressionBombError, OSError, SyntaxError) as exc:
+            raise ValueError("无法读取上传图片文件，请确认文件为未损坏的 PNG、JPG 或 WebP 图片。") from exc
+
+        # Phase 2: disk space pre-check + atomic PNG write (OSError propagates cleanly -> HTTP 507/403/500, W-02 & W-11)
+        _check_disk_space_available(
+            self.uploads_dir,
+            max(len(raw_bytes) * 2, _MIN_WRITE_HEADROOM_BYTES),
+            message="磁盘空间不足，无法保存上传的参考图，请先清理空间或更换作品库目录",
+        )
+        uid = f"ref_{uuid.uuid4().hex[:12]}.png"
+        dst = self.uploads_dir / uid
+        _save_pil_png_atomic(clean, dst)
 
         return {
             "url": f"data/uploads/{uid}",
-            "name": Path(filename).name[:60],
+            "name": _sanitize_display_filename(filename, max_len=60) or "style_ref.png",
         }
 
-    def resolve_media_url(self, url_path: str) -> Path | None:
+    def resolve_media_url(self, url_path: str, *, already_unquoted: bool = False) -> Path | None:
         """Strictly resolve ONLY safe media images under `assets/` or allowed `data/<media_subdir>/`."""
         if not isinstance(url_path, str):
             return None
-        clean = urllib.parse.unquote(url_path).strip().replace("\\", "/").lstrip("/")
+        raw_str = url_path if already_unquoted else urllib.parse.unquote(url_path)
+        clean = raw_str.strip().replace("\\", "/").lstrip("/")
         parts = clean.split("/")
         if not clean or ".." in parts or "\x00" in clean or ":" in clean:
             return None
@@ -2579,13 +3244,11 @@ class StudioStorage:
                     and p.is_file()
                 ):
                     return p
-            elif clean.startswith("data/") and len(parts) >= 3 and parts[1] in ALLOWED_DATA_MEDIA_SUBDIRS:
-                subdir_raw = self.data_dir / parts[1]
+            elif clean.startswith("data/") and len(parts) >= 3 and parts[1] in self.media_roots:
+                subdir_raw = self.media_roots[parts[1]]
                 if _is_link_or_junction(subdir_raw):
                     return None
                 subdir_root = subdir_raw.resolve()
-                if not subdir_root.is_relative_to(self.data_dir):
-                    return None
                 cur = subdir_root
                 for seg in parts[2:]:
                     if not seg or seg == ".":
@@ -2596,7 +3259,6 @@ class StudioStorage:
                 p = cur.resolve()
                 if (
                     p.is_relative_to(subdir_root)
-                    and p.is_relative_to(self.data_dir)
                     and p.suffix.lower() in ALLOWED_MEDIA_EXTS
                     and p.is_file()
                 ):
@@ -2701,6 +3363,7 @@ class StudioStorage:
             style_ref_url = str(payload.get("styleRefUrl") or "")
             if style_ref_url and not self.resolve_media_url(style_ref_url):
                 style_ref_url = ""
+            style_ref_name = _sanitize_display_filename(payload.get("styleRefName"), max_len=60) if style_ref_url else ""
             sess = {
                 "id": sid,
                 "title": str(payload.get("title") or f"新创作 · {ch['name']}")[:40],
@@ -2712,6 +3375,7 @@ class StudioStorage:
                 "worldId": world_id,
                 "customStyleText": str(payload.get("customStyleText") or "")[:300],
                 "styleRefUrl": style_ref_url,
+                "styleRefName": style_ref_name,
                 "ratio": ratio,
                 "scenePresetId": scene_preset_id,
                 "actionPresetId": action_preset_id,
@@ -2748,10 +3412,18 @@ class StudioStorage:
             meta = dict(run_meta)
             if meta.get("styleRefUrl") and not self.resolve_media_url(str(meta["styleRefUrl"])):
                 meta["styleRefUrl"] = ""
+            if "styleRefUrl" in meta:
+                if meta["styleRefUrl"]:
+                    if "styleRefName" in meta:
+                        meta["styleRefName"] = _sanitize_display_filename(meta.get("styleRefName"), max_len=60)
+                else:
+                    meta["styleRefName"] = ""
+            elif "styleRefName" in meta:
+                meta["styleRefName"] = _sanitize_display_filename(meta.get("styleRefName"), max_len=60)
 
             run_param_keys = (
                 "creationType", "charIds", "genMode", "genCount", "styleMode", "worldId",
-                "customStyleText", "styleRefUrl", "ratio", "scenePresetId",
+                "customStyleText", "styleRefUrl", "styleRefName", "ratio", "scenePresetId",
                 "actionPresetId", "outfitPresetId", "scene",
             )
             for k in run_param_keys:
@@ -2881,7 +3553,48 @@ class StudioStorage:
         work_id: str,
         new_image_url: str,
         extra_fields: dict[str, Any] | None = None,
+        *,
+        warnings_out: list[str] | None = None,
     ) -> dict[str, Any] | None:
+        # Phase 1: snapshot caption settings under lock without blocking HTTP/polling during Pillow render (B-18)
+        with self._lock:
+            found = self.find_work(work_id)
+            if not found:
+                return None
+            _, _, snap_item = found
+            _migrate_legacy_caption_item(snap_item)
+            raw_cfg = snap_item.get("captionConfig")
+            prev_style = str(snap_item.get("captionStyle", "none"))
+            prev_text = str(snap_item.get("captionText", ""))
+            if isinstance(raw_cfg, dict):
+                eff_text = str(raw_cfg.get("text") or "") if "text" in raw_cfg else prev_text
+                prev_norm = normalize_caption_config(prev_style, eff_text, raw_cfg)
+            else:
+                prev_norm = normalize_caption_config(prev_style, prev_text, None)
+            caption_active = is_caption_active(prev_norm)
+            new_src_path = self.resolve_media_url(new_image_url) if caption_active else None
+
+        # Phase 2: render Pillow caption OUTSIDE self._lock; if caption fails, preserve clean rerolled image!
+        new_cap_path: Path | None = None
+        new_cap_url = ""
+        caption_failed = False
+        if caption_active and new_src_path is not None:
+            safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(work_id))[:32] or "work"
+            fname = f"cap_{safe_id}_{uuid.uuid4().hex[:8]}.png"
+            dst, rel_url = self.allocate_media_path("captioned", fname)
+            try:
+                render_captioned_image(new_src_path, dst, prev_norm["style"], prev_norm["text"], config=prev_norm)
+                new_cap_path = dst
+                new_cap_url = rel_url
+            except Exception as cap_exc:
+                unlink_file_with_retry(dst, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+                caption_failed = True
+                warn_msg = f"重绘后重新合成配字失败（已保留无字新图）：{cap_exc}"[:200]
+                _log.warning("Reroll caption re-render failed for %s: %s", work_id, cap_exc)
+                if warnings_out is not None:
+                    warnings_out.append(warn_msg)
+
+        # Phase 3: commit atomically under lock
         with self._lock:
             cand_sessions = copy.deepcopy(self._sessions)
             for sess in cand_sessions:
@@ -2892,7 +3605,7 @@ class StudioStorage:
                             item["image"] = new_image_url
                             item["captionedImage"] = ""
                             if extra_fields:
-                                for k in ("seed", "elapsedSec", "channel", "strategy", "charIds"):
+                                for k in ("seed", "elapsedSec", "channel", "strategy", "charIds", "charName"):
                                     if k in extra_fields and extra_fields[k] is not None:
                                         item[k] = extra_fields[k]
                                 if "autoScene" in extra_fields:
@@ -2901,27 +3614,37 @@ class StudioStorage:
                                         item["autoScene"] = copy.deepcopy(extra_fields["autoScene"])
                                     else:
                                         item.pop("autoScene", None)
-                            new_cap_path: Path | None = None
-                            _migrate_legacy_caption_item(item)
-                            raw_cfg = item.get("captionConfig")
-                            prev_style = str(item.get("captionStyle", "none"))
-                            prev_text = str(item.get("captionText", ""))
-                            if isinstance(raw_cfg, dict):
-                                eff_text = str(raw_cfg.get("text") or "") if "text" in raw_cfg else prev_text
-                                prev_norm = normalize_caption_config(prev_style, eff_text, raw_cfg)
-                            else:
-                                prev_norm = normalize_caption_config(prev_style, prev_text, None)
-                            if is_caption_active(prev_norm):
-                                new_cap_path = self._render_caption_locked(item)
+                            if caption_active and not caption_failed and new_cap_url:
+                                item["captionStyle"] = prev_norm["style"]
+                                item["captionText"] = prev_norm["text"] or (
+                                    prev_norm["subText"]
+                                    if prev_norm["style"] == "meme_duet"
+                                    else (prev_norm["extraLayers"][0]["text"] if prev_norm["extraLayers"] else "")
+                                )
+                                item["captionConfig"] = copy.deepcopy(prev_norm)
+                                item["captionedImage"] = new_cap_url
+                            elif caption_failed:
+                                item["captionStyle"] = "none"
+                                item["captionText"] = ""
+                                item["captionConfig"] = None
+                                item["captionedImage"] = ""
                             try:
                                 self._atomic_write_json(self._sessions_file, cand_sessions)
                             except Exception:
                                 if new_cap_path is not None:
-                                    new_cap_path.unlink(missing_ok=True)
+                                    unlink_file_with_retry(
+                                        new_cap_path,
+                                        retries=4,
+                                        base_delay=0.02,
+                                        missing_ok=True,
+                                        ignore_errors=True,
+                                    )
                                 raise
                             self._sessions = cand_sessions
                             self._safe_unlink_data_urls_locked(stale_urls)
                             return copy.deepcopy(item)
+            if new_cap_path is not None:
+                unlink_file_with_retry(new_cap_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             return None
 
     def find_work(self, work_id: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None:
@@ -2984,12 +3707,12 @@ class StudioStorage:
             item["captionedImage"] = ""
             return None
         safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(item["id"]))[:32] or "work"
-        fname = f"cap_{safe_id}_{uuid.uuid4().hex[:6]}.png"
-        dst = self.captioned_dir / fname
+        fname = f"cap_{safe_id}_{uuid.uuid4().hex[:8]}.png"
+        dst, rel_url = self.allocate_media_path("captioned", fname)
         try:
             render_captioned_image(src, dst, norm["style"], norm["text"], config=norm)
         except Exception:
-            dst.unlink(missing_ok=True)
+            unlink_file_with_retry(dst, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             raise
         item["captionStyle"] = norm["style"]
         item["captionText"] = norm["text"] or (
@@ -2998,7 +3721,7 @@ class StudioStorage:
             else (norm["extraLayers"][0]["text"] if norm["extraLayers"] else "")
         )
         item["captionConfig"] = copy.deepcopy(norm)
-        item["captionedImage"] = f"data/captioned/{fname}"
+        item["captionedImage"] = rel_url
         return dst
 
     def render_initial_caption_for_new_item(self, item: dict[str, Any], norm_cfg: dict[str, Any]) -> Path | None:
@@ -3047,6 +3770,7 @@ class StudioStorage:
         ffmpeg_exe = find_ffmpeg_executable(
             str(ffmpeg_path or "").strip() or None,
             data_dir=self.data_dir,
+            state_dir=self.state_dir,
         )
         if ffmpeg_exe is None:
             raise ValueError("给视频或动图逐帧加字需要本地 FFmpeg 工具，请先在「设置」中一键安装 FFmpeg")
@@ -3054,6 +3778,8 @@ class StudioStorage:
         info = probe_video_info(
             src_mp4,
             ffmpeg_path=ffmpeg_exe,
+            data_dir=self.data_dir,
+            state_dir=self.state_dir,
             cancel_event=cancel_event,
             proc_register=proc_register,
             job_id=job_id,
@@ -3061,11 +3787,12 @@ class StudioStorage:
         if cancel_event is not None and cancel_event.is_set():
             raise InterruptedError("已取消视频配字")
         safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(work_id))[:32] or "work"
-        uid = uuid.uuid4().hex[:6]
+        uid = uuid.uuid4().hex[:8]
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
         tmp_overlay = self.tmp_dir / f"vcap_ov_{safe_id}_{uid}.png"
-        dst_mp4 = self.captioned_dir / f"cap_{safe_id}_{uid}.mp4"
-        dst_gif = (self.captioned_dir / f"cap_{safe_id}_{uid}.gif") if generate_gif else None
-        dst_poster = self.captioned_dir / f"cap_{safe_id}_{uid}.png"
+        dst_mp4, _ = self.allocate_media_path("captioned", f"cap_{safe_id}_{uid}.mp4")
+        dst_gif = self.allocate_media_path("captioned", f"cap_{safe_id}_{uid}.gif")[0] if generate_gif else None
+        dst_poster, _ = self.allocate_media_path("captioned", f"cap_{safe_id}_{uid}.png")
 
         try:
             assets = render_caption_overlay_assets(
@@ -3085,6 +3812,9 @@ class StudioStorage:
                 tmp_overlay,
                 dst_mp4,
                 ffmpeg_path=ffmpeg_exe,
+                data_dir=self.data_dir,
+                state_dir=self.state_dir,
+                tmp_dir=self.tmp_dir,
                 pad_top=int(assets["pad_top"]),
                 pad_bottom=int(assets["pad_bottom"]),
                 pad_left=int(assets["pad_left"]),
@@ -3107,6 +3837,8 @@ class StudioStorage:
                     out_info = probe_video_info(
                         dst_mp4,
                         ffmpeg_path=ffmpeg_exe,
+                        data_dir=self.data_dir,
+                        state_dir=self.state_dir,
                         cancel_event=cancel_event,
                         proc_register=proc_register,
                         job_id=job_id,
@@ -3128,6 +3860,9 @@ class StudioStorage:
                                     start_sec=sf,
                                     end_sec=clip_end,
                                     ffmpeg_path=ffmpeg_exe,
+                                    data_dir=self.data_dir,
+                                    state_dir=self.state_dir,
+                                    tmp_dir=self.tmp_dir,
                                     fps=int(c_fps) if isinstance(c_fps, (int, float)) and not isinstance(c_fps, bool) else 12,
                                     width=int(c_width) if isinstance(c_width, (int, float)) and not isinstance(c_width, bool) else 480,
                                     cancel_event=cancel_event,
@@ -3138,13 +3873,16 @@ class StudioStorage:
                 except InterruptedError:
                     raise
                 except Exception:
-                    dst_gif.unlink(missing_ok=True)
+                    unlink_file_with_retry(dst_gif, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                     reclipped = False
                 if not reclipped:
                     transcode_mp4_to_gif(
                         dst_mp4,
                         dst_gif,
                         ffmpeg_path=ffmpeg_exe,
+                        data_dir=self.data_dir,
+                        state_dir=self.state_dir,
+                        tmp_dir=self.tmp_dir,
                         cancel_event=cancel_event,
                         proc_register=proc_register,
                         job_id=job_id,
@@ -3155,6 +3893,8 @@ class StudioStorage:
                 dst_mp4,
                 dst_poster,
                 ffmpeg_path=ffmpeg_exe,
+                data_dir=self.data_dir,
+                state_dir=self.state_dir,
                 timestamp_sec=0.0,
                 cancel_event=cancel_event,
                 proc_register=proc_register,
@@ -3162,13 +3902,17 @@ class StudioStorage:
             )
             return dst_mp4, dst_gif, dst_poster
         except BaseException:
-            dst_mp4.unlink(missing_ok=True)
+            unlink_file_with_retry(dst_mp4, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             if dst_gif is not None:
-                dst_gif.unlink(missing_ok=True)
-            dst_poster.unlink(missing_ok=True)
+                unlink_file_with_retry(dst_gif, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+            unlink_file_with_retry(dst_poster, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             raise
         finally:
-            tmp_overlay.unlink(missing_ok=True)
+            unlink_file_with_retry(tmp_overlay, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+
+    def _captioned_rel_url(self, file_path: Path) -> str:
+        rel = file_path.resolve().relative_to(self.captioned_dir.resolve()).as_posix()
+        return f"data/captioned/{rel}"
 
     def apply_work_caption(
         self,
@@ -3183,7 +3927,7 @@ class StudioStorage:
     ) -> dict[str, Any] | None:
         norm = normalize_caption_config(style, text, caption_config)
         active = is_caption_active(norm)
-        # Phase 1: snapshot metadata under lock
+        # Phase 1: snapshot metadata under lock (including gif & gifClipWindow for video CAS, B-19)
         with self._lock:
             found = self.find_work(work_id)
             if not found:
@@ -3192,13 +3936,11 @@ class StudioStorage:
             is_video = snap_item.get("mediaType") == "video" or bool(snap_item.get("video"))
             snap_image = str(snap_item.get("image") or "")
             snap_video = str(snap_item.get("video") or "")
-            has_gif = bool(snap_item.get("gif") or snap_item.get("captionedGif"))
+            snap_gif = str(snap_item.get("gif") or "")
             raw_clip_win = snap_item.get("gifClipWindow")
-            clip_win = (
-                copy.deepcopy(raw_clip_win)
-                if (has_gif and isinstance(raw_clip_win, dict))
-                else None
-            )
+            snap_clip_win = copy.deepcopy(raw_clip_win) if isinstance(raw_clip_win, dict) else None
+            has_gif = bool(snap_gif or snap_item.get("captionedGif"))
+            clip_win = copy.deepcopy(snap_clip_win) if has_gif else None
             ffmpeg_path = str(self.get_internal_settings().get("ffmpeg_path") or "").strip() or None
             src_path: Path | None = None
             if active:
@@ -3232,27 +3974,27 @@ class StudioStorage:
                     proc_register=proc_register,
                     job_id=job_id,
                 )
-                new_cap_video_url = f"data/captioned/{new_cap_video_path.name}"
-                new_cap_gif_url = f"data/captioned/{new_cap_gif_path.name}" if new_cap_gif_path is not None else ""
-                new_cap_url = f"data/captioned/{new_cap_path.name}"
+                new_cap_video_url = self._captioned_rel_url(new_cap_video_path)
+                new_cap_gif_url = self._captioned_rel_url(new_cap_gif_path) if new_cap_gif_path is not None else ""
+                new_cap_url = self._captioned_rel_url(new_cap_path)
             else:
                 safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(work_id))[:32] or "work"
-                fname = f"cap_{safe_id}_{uuid.uuid4().hex[:6]}.png"
-                dst = self.captioned_dir / fname
+                fname = f"cap_{safe_id}_{uuid.uuid4().hex[:8]}.png"
+                dst, rel_url = self.allocate_media_path("captioned", fname)
                 try:
                     render_captioned_image(src_path, dst, norm["style"], norm["text"], config=norm)
                 except Exception:
-                    dst.unlink(missing_ok=True)
+                    unlink_file_with_retry(dst, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                     raise
                 new_cap_path = dst
-                new_cap_url = f"data/captioned/{fname}"
+                new_cap_url = rel_url
 
         def _cleanup_new() -> None:
             for p in (new_cap_path, new_cap_video_path, new_cap_gif_path):
                 if p is not None:
-                    p.unlink(missing_ok=True)
+                    unlink_file_with_retry(p, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
 
-        # Phase 3: verify source URL unchanged and commit atomically under lock
+        # Phase 3: verify source URL & video GIF/clipWindow unchanged and commit atomically under lock
         with self._lock:
             cand_sessions = copy.deepcopy(self._sessions)
             target_item: dict[str, Any] | None = None
@@ -3269,12 +4011,19 @@ class StudioStorage:
             if target_item is None:
                 _cleanup_new()
                 return None
-            if is_video and str(target_item.get("video") or "") != snap_video:
+            if is_video:
+                cur_clip_win = target_item.get("gifClipWindow")
+                cur_clip_norm = cur_clip_win if isinstance(cur_clip_win, dict) else None
+                if (
+                    str(target_item.get("video") or "") != snap_video
+                    or str(target_item.get("gif") or "") != snap_gif
+                    or cur_clip_norm != snap_clip_win
+                ):
+                    _cleanup_new()
+                    raise WorkStateConflictError("作品原视频或动图裁切区间刚刚已更新，请重新预览后再应用配字")
+            elif str(target_item.get("image") or "") != snap_image:
                 _cleanup_new()
-                raise ValueError("作品原视频刚刚已更新，请重新预览后再应用配字")
-            if not is_video and str(target_item.get("image") or "") != snap_image:
-                _cleanup_new()
-                raise ValueError("作品原图刚刚已更新，请重新预览后再应用配字")
+                raise WorkStateConflictError("作品原图刚刚已更新，请重新预览后再应用配字")
 
             old_caps = [
                 str(target_item.get(k) or "")
@@ -3331,8 +4080,8 @@ class StudioStorage:
             return [], []
         active = is_caption_active(norm)
 
-        # Phase 1: snapshot valid targets under lock (record skipped works whose record or source file is missing)
-        snapshots: list[tuple[str, str, bool, str, Path | None, bool, str | None, dict[str, Any] | None]] = []
+        # Phase 1: snapshot valid targets under lock (including gif & gifClipWindow for video CAS, B-19)
+        snapshots: list[tuple[str, str, bool, str, Path | None, bool, str | None, dict[str, Any] | None, str, dict[str, Any] | None]] = []
         skipped_ids: list[str] = []
         with self._lock:
             target_set = set(unique_ids)
@@ -3351,34 +4100,32 @@ class StudioStorage:
                 item_label = str(it.get("label") or "").strip()
                 is_video = it.get("mediaType") == "video" or bool(it.get("video"))
                 snap_key = str(it.get("video") or "") if is_video else str(it.get("image") or "")
-                has_gif = bool(it.get("gif") or it.get("captionedGif"))
+                snap_gif = str(it.get("gif") or "")
                 raw_clip_win = it.get("gifClipWindow")
-                clip_win = (
-                    copy.deepcopy(raw_clip_win)
-                    if (has_gif and isinstance(raw_clip_win, dict))
-                    else None
-                )
+                snap_clip_win = copy.deepcopy(raw_clip_win) if isinstance(raw_clip_win, dict) else None
+                has_gif = bool(snap_gif or it.get("captionedGif"))
+                clip_win = copy.deepcopy(snap_clip_win) if has_gif else None
                 if not active:
-                    snapshots.append((wid, item_label, is_video, snap_key, None, has_gif, ffmpeg_path, None))
+                    snapshots.append((wid, item_label, is_video, snap_key, None, has_gif, ffmpeg_path, None, snap_gif, snap_clip_win))
                 else:
                     src = self.resolve_media_url(snap_key)
                     if src is None:
                         skipped_ids.append(wid)
                         continue
-                    snapshots.append((wid, item_label, is_video, snap_key, src, has_gif, ffmpeg_path, clip_win))
+                    snapshots.append((wid, item_label, is_video, snap_key, src, has_gif, ffmpeg_path, clip_win, snap_gif, snap_clip_win))
 
         if not snapshots:
             return [], skipped_ids
 
         # Phase 2: render outside _lock so concurrent reads/polls stay responsive
         created_paths: list[Path] = []
-        rendered_map: dict[str, tuple[bool, str, list[Path], dict[str, str]]] = {}
+        rendered_map: dict[str, tuple[bool, str, str, dict[str, Any] | None, list[Path], dict[str, str]]] = {}
         try:
-            for wid, item_label, is_video, snap_key, src, has_gif, ff_path, clip_win in snapshots:
+            for wid, item_label, is_video, snap_key, src, has_gif, ff_path, clip_win, snap_gif, snap_clip_win in snapshots:
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("已取消批量配字")
                 if not active:
-                    rendered_map[wid] = (is_video, snap_key, [], {"image": "", "video": "", "gif": ""})
+                    rendered_map[wid] = (is_video, snap_key, snap_gif, snap_clip_win, [], {"image": "", "video": "", "gif": ""})
                     continue
                 assert src is not None
                 try:
@@ -3399,24 +4146,26 @@ class StudioStorage:
                         rendered_map[wid] = (
                             True,
                             snap_key,
+                            snap_gif,
+                            snap_clip_win,
                             item_paths,
                             {
-                                "image": f"data/captioned/{dst_poster.name}",
-                                "video": f"data/captioned/{dst_mp4.name}",
-                                "gif": f"data/captioned/{dst_gif.name}" if dst_gif is not None else "",
+                                "image": self._captioned_rel_url(dst_poster),
+                                "video": self._captioned_rel_url(dst_mp4),
+                                "gif": self._captioned_rel_url(dst_gif) if dst_gif is not None else "",
                             },
                         )
                     else:
                         safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(wid))[:32] or "work"
-                        fname = f"cap_{safe_id}_{uuid.uuid4().hex[:6]}.png"
-                        dst = self.captioned_dir / fname
+                        fname = f"cap_{safe_id}_{uuid.uuid4().hex[:8]}.png"
+                        dst, rel_url = self.allocate_media_path("captioned", fname)
                         try:
                             render_captioned_image(src, dst, norm["style"], norm["text"], config=norm)
                         except Exception:
-                            dst.unlink(missing_ok=True)
+                            unlink_file_with_retry(dst, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                             raise
                         created_paths.append(dst)
-                        rendered_map[wid] = (False, snap_key, [dst], {"image": f"data/captioned/{fname}", "video": "", "gif": ""})
+                        rendered_map[wid] = (False, snap_key, snap_gif, snap_clip_win, [dst], {"image": rel_url, "video": "", "gif": ""})
                 except InterruptedError:
                     raise
                 except Exception as exc:
@@ -3426,13 +4175,10 @@ class StudioStorage:
                     raise RuntimeError(f"处理作品 {label_desc} 失败：{exc}") from exc
         except Exception:
             for cp in created_paths:
-                try:
-                    cp.unlink(missing_ok=True)
-                except OSError:
-                    pass
+                unlink_file_with_retry(cp, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             raise
 
-        # Phase 3: commit atomically under lock for items still present & unchanged
+        # Phase 3: commit atomically under lock for items still present & unchanged (B-19 CAS)
         unused_paths: list[Path] = []
         old_caps: list[str] = []
         updated_items: list[dict[str, Any]] = []
@@ -3451,10 +4197,16 @@ class StudioStorage:
                 if norm["style"] == "meme_duet"
                 else (norm["extraLayers"][0]["text"] if norm["extraLayers"] else "")
             )
-            for wid, (is_video, snap_key, item_paths, urls) in rendered_map.items():
+            for wid, (is_video, snap_key, snap_gif, snap_clip_win, item_paths, urls) in rendered_map.items():
                 target_item = items_by_id.get(wid)
                 cur_key = str(target_item.get("video") or "") if (target_item and is_video) else (str(target_item.get("image") or "") if target_item else "")
-                if target_item is None or cur_key != snap_key:
+                vid_cas_mismatch = False
+                if target_item is not None and is_video:
+                    cur_cw = target_item.get("gifClipWindow")
+                    cur_cw_norm = cur_cw if isinstance(cur_cw, dict) else None
+                    if str(target_item.get("gif") or "") != snap_gif or cur_cw_norm != snap_clip_win:
+                        vid_cas_mismatch = True
+                if target_item is None or cur_key != snap_key or vid_cas_mismatch:
                     unused_paths.extend(item_paths)
                     skipped_ids.append(wid)
                     continue
@@ -3486,19 +4238,13 @@ class StudioStorage:
                     self._atomic_write_json(self._sessions_file, cand_sessions)
                 except Exception:
                     for cp in created_paths:
-                        try:
-                            cp.unlink(missing_ok=True)
-                        except OSError:
-                            pass
+                        unlink_file_with_retry(cp, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                     raise
                 self._sessions = cand_sessions
                 self._safe_unlink_data_urls_locked(old_caps)
 
         for up in unused_paths:
-            try:
-                up.unlink(missing_ok=True)
-            except OSError:
-                pass
+            unlink_file_with_retry(up, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
         skipped_set = set(skipped_ids)
         skipped_ordered = [w for w in unique_ids if w in skipped_set]
         return updated_items, skipped_ordered
@@ -3901,11 +4647,23 @@ class StudioStorage:
                     if len(kept_items) < before and not kept_items and str(run["id"]) not in protected_set:
                         if len(sess["runs"]) > 1:
                             removed_run_ids.append(run["id"])
+                            prev_active = int(sess.get("activeRunIndex", 0))
                             sess["runs"].pop(ri)
-                            active = int(sess.get("activeRunIndex", 0))
-                            if ri < active:
-                                active -= 1
-                            sess["activeRunIndex"] = max(0, min(active, len(sess["runs"]) - 1))
+                            active = prev_active - 1 if ri < prev_active else prev_active
+                            active = max(0, min(active, len(sess["runs"]) - 1))
+                            sess["activeRunIndex"] = active
+                            # Sync session top-level params when active run was popped (B-29, matching delete_run)
+                            if ri == prev_active:
+                                cur_run = sess["runs"][active]
+                                cur_params = cur_run.get("params")
+                                if cur_run.get("kind") != "video" and isinstance(cur_params, dict):
+                                    for pk in (
+                                        "creationType", "charIds", "genMode", "genCount", "styleMode", "worldId",
+                                        "customStyleText", "styleRefUrl", "styleRefName", "ratio", "scenePresetId",
+                                        "actionPresetId", "outfitPresetId", "scene",
+                                    ):
+                                        if pk in cur_params:
+                                            sess[pk] = copy.deepcopy(cur_params[pk])
                         elif len(cand_sessions) > 1:
                             removed_run_ids.append(run["id"])
                             cand_sessions.pop(si)
@@ -3963,7 +4721,7 @@ class StudioStorage:
             if cur_run.get("kind") != "video" and isinstance(cur_params, dict):
                 for k in (
                     "creationType", "charIds", "genMode", "genCount", "styleMode", "worldId",
-                    "customStyleText", "styleRefUrl", "ratio", "scenePresetId",
+                    "customStyleText", "styleRefUrl", "styleRefName", "ratio", "scenePresetId",
                     "actionPresetId", "outfitPresetId", "scene",
                 ):
                     if k in cur_params:
@@ -4042,18 +4800,368 @@ class StudioStorage:
                             return copy.deepcopy(item)
             return None
 
+    # ---- Storage Usage, Preferences & Safe Export Helpers (P1 / P2) ----
+    def _dir_size_no_follow(self, root: Path) -> int:
+        total = 0
+        if _is_link_or_junction(root) or not root.is_dir():
+            return 0
+        stack: list[Path] = [root]
+        while stack:
+            cur = stack.pop()
+            try:
+                with os.scandir(cur) as it:
+                    for entry in it:
+                        p = Path(entry.path)
+                        if _is_link_or_junction(p):
+                            continue
+                        try:
+                            if entry.is_dir(follow_symlinks=False):
+                                stack.append(p)
+                            elif entry.is_file(follow_symlinks=False):
+                                total += int(entry.stat(follow_symlinks=False).st_size)
+                        except OSError:
+                            continue
+            except OSError:
+                continue
+        return total
+
+    def get_storage_usage(self) -> dict[str, int]:
+        outputs_b = self._dir_size_no_follow(self.outputs_dir)
+        captioned_b = self._dir_size_no_follow(self.captioned_dir)
+        uploads_b = self._dir_size_no_follow(self.uploads_dir)
+        custom_chars_b = self._dir_size_no_follow(self.custom_chars_dir)
+        tmp_b = self._dir_size_no_follow(self.tmp_dir)
+        trash_urls: set[str] = set()
+        with self._lock:
+            for entry in self._trash:
+                if not isinstance(entry, dict):
+                    continue
+                for u in (entry.get("mediaUrls") or []):
+                    if isinstance(u, str) and u.strip():
+                        trash_urls.add(u)
+                for it in (entry.get("items") or []):
+                    if isinstance(it, dict):
+                        for k in ITEM_MEDIA_URL_KEYS:
+                            if it.get(k):
+                                trash_urls.add(str(it[k]))
+        trash_b = 0
+        seen_paths: set[Path] = set()
+        for u in trash_urls:
+            p = self.resolve_media_url(u)
+            if p is None or _is_link_or_junction(p):
+                continue
+            try:
+                rp = p.resolve()
+                if rp in seen_paths:
+                    continue
+                seen_paths.add(rp)
+                trash_b += int(rp.stat().st_size)
+            except OSError:
+                continue
+        meta_b = 0
+        for mf in (
+            self._sessions_file,
+            self._custom_chars_file,
+            self._trash_file,
+            self._cloud_video_jobs_file,
+            self._cloud_video_jobs_quarantine_file,
+        ):
+            try:
+                if mf.is_file() and not _is_link_or_junction(mf):
+                    meta_b += int(mf.stat().st_size)
+            except OSError:
+                continue
+        drive_free = 0
+        probe = _nearest_existing_dir(self.data_dir)
+        if probe is not None:
+            try:
+                drive_free = int(shutil.disk_usage(probe).free)
+            except OSError:
+                drive_free = 0
+        total_b = outputs_b + captioned_b + uploads_b + custom_chars_b + meta_b
+        return {
+            "outputs": outputs_b,
+            "captioned": captioned_b,
+            "uploads": uploads_b,
+            "customChars": custom_chars_b,
+            "trash": trash_b,
+            "tmp": tmp_b,
+            "totalBytes": total_b,
+            "driveFreeBytes": drive_free,
+        }
+
+    def get_storage_preferences(self) -> dict[str, Any]:
+        ptr = read_storage_pointer(self.state_dir)
+        layout = str(ptr.get("folder_layout") or "flat")
+        if layout not in VALID_FOLDER_LAYOUTS:
+            layout = "flat"
+        preset = str(ptr.get("naming_preset") or "date_char_id")
+        if preset not in VALID_NAMING_PRESETS:
+            preset = "date_char_id"
+        custom_tpl = str(ptr.get("custom_naming_template") or "")
+        sample = build_work_export_filename(
+            work_id="w_a1b2c3d4",
+            ext="png",
+            preset=preset,
+            custom_template=custom_tpl,
+            date_str=_dt.datetime.now().strftime("%Y%m%d"),
+            time_str="143025",
+            char_name="大奶蛙",
+            style_name="胶片雨夜",
+            title="雨夜便利店",
+            caption="今天也很努力",
+        )
+        return {
+            "exportDir": str(ptr.get("export_dir") or ""),
+            "askSaveAs": bool(ptr.get("ask_save_as", False)),
+            "folderLayout": layout,
+            "namingPreset": preset,
+            "customNamingTemplate": custom_tpl,
+            "recentWorksDirs": list(ptr.get("recent_works_dirs") or []),
+            "sampleFilename": sample,
+        }
+
+    def update_storage_preferences(self, patch: dict[str, Any]) -> dict[str, Any]:
+        if not isinstance(patch, dict):
+            raise ValueError("存储偏好配置必须是 JSON 对象")
+        with self._lock:
+            cur = read_storage_pointer(self.state_dir)
+            merged = dict(cur)
+
+            if "folderLayout" in patch:
+                val = patch["folderLayout"]
+                if not isinstance(val, str) or val.strip() not in VALID_FOLDER_LAYOUTS:
+                    raise ValueError("无效的目录组织方式（仅支持 flat 或 monthly）")
+                merged["folder_layout"] = val.strip()
+
+            if "namingPreset" in patch:
+                val = patch["namingPreset"]
+                if not isinstance(val, str) or val.strip() not in VALID_NAMING_PRESETS:
+                    raise ValueError("无效的导出命名规则")
+                merged["naming_preset"] = val.strip()
+
+            if "customNamingTemplate" in patch:
+                val = patch["customNamingTemplate"]
+                if not isinstance(val, str):
+                    raise ValueError("自定义命名模板必须是字符串")
+                if any(ch in val for ch in ("\x00", "\r", "\n")):
+                    raise ValueError("自定义命名模板不能包含换行或非法控制字符")
+                merged["custom_naming_template"] = val.strip()[:120]
+
+            if "askSaveAs" in patch:
+                val = patch["askSaveAs"]
+                if not isinstance(val, bool):
+                    raise ValueError("askSaveAs 必须是布尔开关")
+                merged["ask_save_as"] = val
+
+            if "exportDir" in patch:
+                val = patch["exportDir"]
+                if not isinstance(val, str):
+                    raise ValueError("默认导出目录必须是字符串")
+                clean_exp = strip_path_quotes(val)
+                if not clean_exp:
+                    merged["export_dir"] = ""
+                else:
+                    if "\x00" in clean_exp or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in clean_exp):
+                        raise ValueError("默认导出目录包含非法字符")
+                    if is_unc_path(clean_exp):
+                        raise ValueError("默认导出目录暂不支持网络共享路径，请选择本机文件夹")
+                    exp_p = Path(clean_exp)
+                    if not (exp_p.is_absolute() or is_extended_local_path(clean_exp)):
+                        raise ValueError("默认导出目录必须是完整绝对路径")
+                    if _is_link_or_junction(exp_p):
+                        raise ValueError("默认导出目录不能是符号链接或目录联接")
+                    from app.setup_manager import check_dangerous_target_dir
+
+                    danger = check_dangerous_target_dir(
+                        exp_p,
+                        repo_root=self.repo_root,
+                        app_dir=get_app_dir(self.repo_root),
+                    )
+                    if danger:
+                        raise ValueError(danger)
+                    if exp_p.exists():
+                        if not exp_p.is_dir():
+                            raise ValueError("默认导出路径已存在同名文件，请选择文件夹")
+                        ok_w, w_err = probe_dir_writable(exp_p, create=False)
+                        if not ok_w:
+                            raise ValueError(f"默认导出目录不可写入：{w_err}")
+                    else:
+                        anc = _nearest_existing_dir(exp_p)
+                        if anc is None:
+                            raise ValueError("默认导出目录所在磁盘未连接或不可访问")
+                        ok_w, w_err = probe_dir_writable(anc, create=False)
+                        if not ok_w:
+                            raise ValueError(f"默认导出目录所在位置不可写入：{w_err}")
+                    merged["export_dir"] = str(exp_p.resolve()) if exp_p.exists() else str(exp_p)
+
+            write_storage_pointer(self.state_dir, merged, app_dir=get_app_dir(self.repo_root))
+            return self.get_storage_preferences()
+
+    def _resolve_work_char_name_locked(self, item: dict[str, Any]) -> str:
+        """Resolve display character name without mislabeling deleted custom characters as '大奶蛙' (B-21)."""
+        cid = str(item.get("charId") or "").strip()
+        if cid:
+            for v in self.presets.variants:
+                if str(v.get("id") or "") == cid:
+                    return str(v.get("name") or cid)
+            for c in self._custom_chars:
+                if str(c.get("id") or "") == cid:
+                    return str(c.get("name") or cid)
+        snap_name = str(item.get("charName") or "").strip()
+        if snap_name:
+            return snap_name
+        lbl = str(item.get("label") or "").strip()
+        if lbl and not lbl.startswith("方案"):
+            head = lbl.split("·", 1)[0].strip()
+            if head:
+                return head
+        return "自定义角色" if cid.startswith("custom_") else "大奶蛙"
+
+    def _resolve_style_name_locked(self, sess: dict[str, Any]) -> str:
+        if str(sess.get("styleMode") or "world") != "world":
+            return ""
+        wid = str(sess.get("worldId") or "").strip()
+        if not wid:
+            return ""
+        for st in self.presets.styles:
+            if str(st.get("id") or "") == wid:
+                return str(st.get("name") or "")
+        return ""
+
+    def _build_export_name_for_item_locked(
+        self,
+        sess: dict[str, Any],
+        run: dict[str, Any],
+        item: dict[str, Any],
+        *,
+        ext: str,
+        variant_suffix: str = "",
+        preset: str | None = None,
+        custom_template: str | None = None,
+    ) -> str:
+        if preset is None or custom_template is None:
+            ptr = read_storage_pointer(self.state_dir)
+            preset = str(ptr.get("naming_preset") or "date_char_id")
+            custom_template = str(ptr.get("custom_naming_template") or "")
+        created_ts = _safe_finite_float(run.get("createdAt"), time.time())
+        try:
+            dt = _dt.datetime.fromtimestamp(created_ts)
+        except (OSError, OverflowError, ValueError):
+            dt = _dt.datetime.now()
+        return build_work_export_filename(
+            work_id=str(item.get("id") or "work"),
+            ext=ext,
+            preset=preset,
+            custom_template=custom_template,
+            date_str=dt.strftime("%Y%m%d"),
+            time_str=dt.strftime("%H%M%S"),
+            char_name=self._resolve_work_char_name_locked(item),
+            style_name=self._resolve_style_name_locked(sess),
+            title=str(sess.get("title") or item.get("label") or ""),
+            caption=str(item.get("captionText") or ""),
+            variant_suffix=variant_suffix,
+        )
+
+    def resolve_work_file_for_export(
+        self,
+        work_id: str,
+        *,
+        prefer_orig: bool = False,
+        kind: str = "auto",
+    ) -> dict[str, Any]:
+        """Resolve a safe local media file + sanitized export filename for single-work Save-As / Reveal (P2)."""
+        wid = str(work_id or "").strip()
+        if not wid:
+            raise ValueError("缺少作品编号")
+        eff_kind = str(kind or "auto").strip().lower()
+        if eff_kind not in ("auto", "image", "video", "gif"):
+            raise ValueError("不支持的导出媒体类型")
+        with self._lock:
+            found = self.find_work(wid)
+            if not found:
+                raise ValueError("未找到该作品")
+            sess, run, item = found
+            is_video = item.get("mediaType") == "video" or bool(item.get("video"))
+            has_caption = bool(
+                str(item.get("captionedVideo") or "").strip()
+                or str(item.get("captionedGif") or "").strip()
+                or str(item.get("captionedImage") or "").strip()
+            )
+            candidates: list[tuple[str, bool]] = []
+            if eff_kind == "gif":
+                candidates = (
+                    [("gif", True), ("captionedGif", False)]
+                    if prefer_orig
+                    else [("captionedGif", False), ("gif", True)]
+                )
+            elif is_video and eff_kind in ("auto", "video"):
+                candidates = (
+                    [("video", True), ("captionedVideo", False), ("gif", True), ("captionedGif", False)]
+                    if prefer_orig
+                    else [("captionedVideo", False), ("video", True), ("captionedGif", False), ("gif", True)]
+                )
+            else:
+                candidates = (
+                    [("image", True), ("captionedImage", False)]
+                    if prefer_orig
+                    else [("captionedImage", False), ("image", True)]
+                )
+
+            chosen_path: Path | None = None
+            chosen_is_orig = True
+            for field_key, is_orig_flag in candidates:
+                raw_u = str(item.get(field_key) or "").strip()
+                if not raw_u:
+                    continue
+                p = self.resolve_media_url(raw_u)
+                if p is not None and p.is_file() and not _is_link_or_junction(p):
+                    chosen_path = p
+                    chosen_is_orig = is_orig_flag
+                    break
+
+            if chosen_path is None:
+                raise ValueError("该作品的媒体文件不存在或已被移除")
+
+            ext = chosen_path.suffix.lstrip(".").lower() or ("mp4" if is_video else "png")
+            variant_suffix = ("-orig" if chosen_is_orig else "-cap") if has_caption else ""
+            filename = self._build_export_name_for_item_locked(
+                sess,
+                run,
+                item,
+                ext=ext,
+                variant_suffix=variant_suffix,
+            )
+            mime = (
+                _EXPORT_MIME_MAP.get(chosen_path.suffix.lower())
+                or mimetypes.guess_type(str(chosen_path))[0]
+                or "application/octet-stream"
+            )
+            return {
+                "path": chosen_path,
+                "filename": filename,
+                "mime": mime,
+                "workId": wid,
+                "isOrig": chosen_is_orig,
+            }
+
     def _collect_works_zip_entries(self, work_ids: list[str]) -> tuple[list[tuple[str, list[tuple[Path, str]]]], int]:
-        safe_re = re.compile(r"[^\w\u4e00-\u9fff-]+")
         unique_ids = list(dict.fromkeys(str(w) for w in work_ids))
         if len(unique_ids) > 100:
             raise ValueError("单次打包导出最多支持 100 张作品")
         grouped: list[tuple[str, list[tuple[Path, str]]]] = []
         skipped_works = 0
+        ptr = read_storage_pointer(self.state_dir)
+        naming_preset = str(ptr.get("naming_preset") or "date_char_id")
+        custom_tpl = str(ptr.get("custom_naming_template") or "")
 
         # Snapshot valid media paths under lock, then perform disk I/O & zip outside lock
         seen_arcnames: set[str] = set()
 
-        def _unique_arcname(stem_name: str, ext_name: str) -> str:
+        def _unique_arcname(raw_name: str) -> str:
+            p_name = Path(raw_name)
+            stem_name = p_name.stem
+            ext_name = p_name.suffix
             cand = f"{stem_name}{ext_name}"
             cand_key = unicodedata.normalize("NFC", cand).casefold()
             if cand_key not in seen_arcnames:
@@ -4069,18 +5177,18 @@ class StudioStorage:
                 n += 1
 
         with self._lock:
-            idx = 0
             for wid in unique_ids:
                 found = self.find_work(wid)
                 if not found:
                     skipped_works += 1
                     continue
-                _, _, item = found
-                ch = self.presets.get_variant(item.get("charId", "naiwa"), self._custom_chars)
-                raw_label = item.get("label") or ""
-                slug = safe_re.sub("_", f"{ch['name']}_{raw_label}").strip("_")[:48].strip("_") or "naiwa"
-                tail = safe_re.sub("", wid[-6:]) or str(idx + 1)
+                sess, run, item = found
                 is_video = item.get("mediaType") == "video" or bool(item.get("video"))
+                has_caption = bool(
+                    str(item.get("captionedVideo") or "").strip()
+                    or str(item.get("captionedGif") or "").strip()
+                    or str(item.get("captionedImage") or "").strip()
+                )
                 work_files: list[tuple[Path, str]] = []
                 if is_video:
                     mp4_path = None
@@ -4091,44 +5199,160 @@ class StudioStorage:
                     if mp4_path is None and item.get("video"):
                         mp4_path = self.resolve_media_url(str(item["video"]))
                     gif_path = None
+                    used_cap_gif = False
                     if item.get("captionedGif"):
                         gif_path = self.resolve_media_url(str(item["captionedGif"]))
+                        used_cap_gif = gif_path is not None
                     if gif_path is None and not used_cap_mp4 and item.get("gif"):
                         gif_path = self.resolve_media_url(str(item["gif"]))
                     if mp4_path is None and gif_path is None:
                         skipped_works += 1
                         continue
-                    idx += 1
                     if mp4_path is not None:
-                        ext = mp4_path.suffix.lower() or ".mp4"
-                        work_files.append((mp4_path, _unique_arcname(f"{idx:02d}_{slug}_{tail}", ext)))
+                        ext = mp4_path.suffix.lstrip(".").lower() or "mp4"
+                        vsuf = ("-cap" if used_cap_mp4 else "-orig") if has_caption else ""
+                        fname = self._build_export_name_for_item_locked(
+                            sess,
+                            run,
+                            item,
+                            ext=ext,
+                            variant_suffix=vsuf,
+                            preset=naming_preset,
+                            custom_template=custom_tpl,
+                        )
+                        work_files.append((mp4_path, _unique_arcname(fname)))
                     if gif_path is not None:
-                        work_files.append((gif_path, _unique_arcname(f"{idx:02d}_{slug}_{tail}", ".gif")))
+                        vsuf = ("-cap" if used_cap_gif else "-orig") if has_caption else ""
+                        fname = self._build_export_name_for_item_locked(
+                            sess,
+                            run,
+                            item,
+                            ext="gif",
+                            variant_suffix=vsuf,
+                            preset=naming_preset,
+                            custom_template=custom_tpl,
+                        )
+                        work_files.append((gif_path, _unique_arcname(fname)))
                 else:
                     path = None
+                    used_cap = False
                     if item.get("captionedImage"):
                         path = self.resolve_media_url(str(item["captionedImage"]))
+                        used_cap = path is not None
                     if path is None and item.get("image"):
                         path = self.resolve_media_url(str(item["image"]))
                     if path is None:
                         skipped_works += 1
                         continue
-                    idx += 1
-                    ext = path.suffix.lower() or ".png"
-                    arcname = _unique_arcname(f"{idx:02d}_{slug}_{tail}", ext)
-                    work_files.append((path, arcname))
+                    ext = path.suffix.lstrip(".").lower() or "png"
+                    vsuf = ("-cap" if used_cap else "-orig") if has_caption else ""
+                    fname = self._build_export_name_for_item_locked(
+                        sess,
+                        run,
+                        item,
+                        ext=ext,
+                        variant_suffix=vsuf,
+                        preset=naming_preset,
+                        custom_template=custom_tpl,
+                    )
+                    work_files.append((path, _unique_arcname(fname)))
                 grouped.append((wid, work_files))
 
         if not grouped:
             raise ValueError("未找到可导出的有效作品")
         return grouped, skipped_works
 
-    def build_works_zip_file(self, work_ids: list[str]) -> tuple[Path, int, int]:
+    @staticmethod
+    def _estimate_zip_bytes(grouped: list[tuple[str, list[tuple[Path, str]]]]) -> int:
+        total = 0
+        for _wid, work_files in grouped:
+            for p, _arc in work_files:
+                try:
+                    if not _is_link_or_junction(p) and p.is_file():
+                        total += int(p.stat().st_size)
+                except OSError:
+                    continue
+        return total
+
+    def stream_works_zip_to_path(
+        self,
+        work_ids: list[str],
+        dest_path: Path,
+        *,
+        cancel_check: Callable[[], bool] | None = None,
+    ) -> dict[str, Any]:
+        """Stream a works ZIP directly to `dest_path` via sibling temp + atomic replace (P2 / W-11)."""
         grouped, skipped_count = self._collect_works_zip_entries(work_ids)
+        dst = Path(dest_path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        est_bytes = self._estimate_zip_bytes(grouped)
+        _check_disk_space_available(
+            dst.parent,
+            max(est_bytes + _ZIP_WRITE_HEADROOM_BYTES, int(est_bytes * 1.05)),
+            message="目标磁盘空间不足，无法打包导出，请清理空间或更换导出位置",
+        )
         tmp_path: Path | None = None
         written_count = 0
         try:
-            self.tmp_dir.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(
+                dir=str(dst.parent),
+                prefix=f".{dst.name[:24]}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = Path(fh.name)
+            with zipfile.ZipFile(tmp_path, "w", compression=zipfile.ZIP_STORED) as zf:
+                for _wid, work_files in grouped:
+                    if callable(cancel_check) and cancel_check():
+                        raise InterruptedError("已取消打包导出")
+                    wrote_any = False
+                    for path, arcname in work_files:
+                        if callable(cancel_check) and cancel_check():
+                            raise InterruptedError("已取消打包导出")
+                        try:
+                            if not _is_link_or_junction(path) and path.is_file():
+                                zf.write(path, arcname=arcname)
+                                wrote_any = True
+                        except OSError as exc:
+                            _log.warning("Skipping missing or unreadable file during ZIP export path=%s err=%s", path, exc)
+                    if wrote_any:
+                        written_count += 1
+                    else:
+                        skipped_count += 1
+            if written_count == 0:
+                raise ValueError("导出过程中作品文件已被移除，未找到可导出的有效作品")
+            try:
+                with open(tmp_path, "r+b") as sync_fh:
+                    os.fsync(sync_fh.fileno())
+            except OSError:
+                pass
+            replace_file_with_retry(tmp_path, dst, retries=8, base_delay=0.04)
+            tmp_path = None
+            bytes_size = dst.stat().st_size if dst.is_file() else 0
+            return {
+                "ok": True,
+                "path": str(dst),
+                "writtenCount": written_count,
+                "skippedCount": skipped_count,
+                "bytesSize": int(bytes_size),
+            }
+        except Exception:
+            if tmp_path is not None:
+                unlink_file_with_retry(tmp_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+            raise
+
+    def build_works_zip_file(self, work_ids: list[str]) -> tuple[Path, int, int]:
+        grouped, skipped_count = self._collect_works_zip_entries(work_ids)
+        self.tmp_dir.mkdir(parents=True, exist_ok=True)
+        est_bytes = self._estimate_zip_bytes(grouped)
+        _check_disk_space_available(
+            self.tmp_dir,
+            max(est_bytes + _ZIP_WRITE_HEADROOM_BYTES, int(est_bytes * 1.05)),
+            message="临时缓存所在磁盘空间不足，无法打包导出，请先清理空间",
+        )
+        tmp_path: Path | None = None
+        written_count = 0
+        try:
             with tempfile.NamedTemporaryFile(
                 dir=str(self.tmp_dir),
                 prefix="naiwa_export_",
@@ -4155,7 +5379,7 @@ class StudioStorage:
             return tmp_path, written_count, skipped_count
         except Exception:
             if tmp_path is not None:
-                tmp_path.unlink(missing_ok=True)
+                unlink_file_with_retry(tmp_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             raise
 
     def build_works_zip(self, work_ids: list[str]) -> bytes:
@@ -4163,4 +5387,4 @@ class StudioStorage:
         try:
             return tmp_zip.read_bytes()
         finally:
-            tmp_zip.unlink(missing_ok=True)
+            unlink_file_with_retry(tmp_zip, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)

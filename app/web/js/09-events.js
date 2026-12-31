@@ -401,13 +401,9 @@
     const syncDesktopWindowChrome = async () => {
       const api = getDesktopApi();
       document.documentElement.classList.toggle("is-desktop-app", !!api);
-      if (!api) return;
-      const dirPill = $("#setting-data-dir-pill");
-      if (dirPill) {
-        dirPill.title = "点击在资源管理器中打开本地数据目录";
-        dirPill.setAttribute("role", "button");
-        dirPill.tabIndex = 0;
-        dirPill.setAttribute("aria-label", "在资源管理器中打开本地数据目录");
+      if (!api) {
+        desktopCapabilities = { desktop: false, canSaveAs: false, canRevealWork: false, canRestart: false };
+        return;
       }
       const browseBtn = $("#browse-qil-btn");
       if (browseBtn) browseBtn.hidden = typeof api.pick_qil_file !== "function";
@@ -415,6 +411,10 @@
       if (browseSdBtn) browseSdBtn.hidden = typeof api.pick_sdcpp_file !== "function";
       const browseSdModelsBtn = $("#browse-sdcpp-models-btn");
       if (browseSdModelsBtn) browseSdModelsBtn.hidden = typeof api.pick_folder !== "function";
+      const browseInstallDirBtn = $("#browse-install-models-dir-btn");
+      if (browseInstallDirBtn) browseInstallDirBtn.hidden = typeof api.pick_folder !== "function";
+      const switchBrowseBtn = $("#storage-switch-browse-btn");
+      if (switchBrowseBtn) switchBrowseBtn.hidden = typeof api.pick_folder !== "function";
       const browseFfBtn = $("#browse-ffmpeg-btn");
       if (browseFfBtn) browseFfBtn.hidden = typeof api.pick_ffmpeg_file !== "function";
       const obBrowse = $("#onboard-browse-qil-btn");
@@ -423,7 +423,24 @@
         const st = await api.get_window_state();
         if (st && typeof st.nativeSnap === "boolean") hasNativeSnap = st.nativeSnap;
         if (st && typeof st.maximized === "boolean") updateMaxBtnIcon(st.maximized);
-      } catch (_) {}
+        desktopCapabilities = {
+          desktop: true,
+          canSaveAs: Boolean(st?.canSaveAs && typeof api.save_work_as === "function" && typeof api.export_zip_as === "function"),
+          canRevealWork: Boolean(st?.canRevealWork && typeof api.reveal_work === "function"),
+          canRestart: Boolean(st?.canRestart && typeof api.restart_app === "function"),
+        };
+      } catch (_) {
+        desktopCapabilities = {
+          desktop: true,
+          canSaveAs: typeof api.save_work_as === "function" && typeof api.export_zip_as === "function",
+          canRevealWork: typeof api.reveal_work === "function",
+          canRestart: typeof api.restart_app === "function",
+        };
+      }
+      lastMultiStageSig = "";
+      lastWorksRenderSig = "";
+      if (state.bootReady && typeof syncStudioUI === "function") syncStudioUI();
+      if ($("#work-detail-dialog")?.open && typeof syncWorkDetailDialog === "function") syncWorkDetailDialog();
     };
     window.addEventListener("pywebviewready", syncDesktopWindowChrome);
     syncDesktopWindowChrome();
@@ -504,17 +521,26 @@
         updateMaxBtnIcon(Boolean(res?.maximized));
       } catch (_) {}
     });
-    const openDataDirPill = $("#setting-data-dir-pill");
-    openDataDirPill?.addEventListener("click", () => {
-      const api = getDesktopApi();
-      if (api) api.open_data_folder();
+
+    // B-15: Global drag-and-drop navigation guard (never navigate WebView2/browser to file:///)
+    const isTextInputTarget = (el) => Boolean(el && (el.tagName === "INPUT" || el.tagName === "TEXTAREA" || el.isContentEditable));
+    window.addEventListener("dragover", (e) => {
+      const hasFiles = Boolean(e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes("Files"));
+      if (hasFiles || !isTextInputTarget(e.target)) {
+        e.preventDefault();
+        if (e.dataTransfer) {
+          e.dataTransfer.dropEffect = e.target?.closest?.(".upload-dropzone, #wb-style-ref-box") ? "copy" : "none";
+        }
+      }
     });
-    openDataDirPill?.addEventListener("keydown", (e) => {
-      if (e.key !== "Enter" && e.key !== " ") return;
-      const api = getDesktopApi();
-      if (!api) return;
-      e.preventDefault();
-      api.open_data_folder();
+    window.addEventListener("drop", (e) => {
+      const hasFiles = Boolean(
+        (e.dataTransfer?.files && e.dataTransfer.files.length > 0) ||
+        (e.dataTransfer?.types && Array.from(e.dataTransfer.types).includes("Files"))
+      );
+      if (hasFiles || !isTextInputTarget(e.target)) {
+        e.preventDefault();
+      }
     });
 
     $("#dismiss-conflict-banner-btn").addEventListener("click", () => {
@@ -631,12 +657,18 @@
       state.composerDeckCollapsed = !state.composerDeckCollapsed;
       try { localStorage.setItem("nawa-v2-composer-deck-collapsed", String(state.composerDeckCollapsed)); } catch (_) {}
       syncComposerDeckState();
+      if (state.bootReady) {
+        persistSettingPatch({ composer_deck_collapsed: state.composerDeckCollapsed });
+      }
     };
     $("#composer-deck-toggle-btn")?.addEventListener("click", toggleComposerDeck);
     $("#composer-deck-summary")?.addEventListener("click", () => {
       state.composerDeckCollapsed = false;
       try { localStorage.setItem("nawa-v2-composer-deck-collapsed", "false"); } catch (_) {}
       syncComposerDeckState();
+      if (state.bootReady) {
+        persistSettingPatch({ composer_deck_collapsed: false });
+      }
     });
     $("#composer-expand-btn")?.addEventListener("click", () => {
       state.composerInputExpanded = !state.composerInputExpanded;
@@ -719,6 +751,10 @@
       const it = getActiveRun().items[state.multiFocusIndex];
       if (it) openPostCaptionFor(it.id);
     });
+    $("#multi-focus-reveal-btn")?.addEventListener("click", () => {
+      const it = getActiveRun().items[state.multiFocusIndex];
+      if (it && typeof revealWorkInFolder === "function") revealWorkInFolder(it.id, false);
+    });
     $("#multi-focus-copy-btn")?.addEventListener("click", () => {
       const it = getActiveRun().items[state.multiFocusIndex];
       if (it) copyImageToClipboard(getWorkDisplayUrl(it));
@@ -726,6 +762,12 @@
     $("#multi-focus-reroll-btn").addEventListener("click", () => {
       const it = getActiveRun().items[state.multiFocusIndex];
       if (it) rerollSingleWorkItem(it.id);
+    });
+    $("#multi-focus-download-btn")?.addEventListener("click", (e) => {
+      const el = e.currentTarget;
+      if (el?.dataset?.workId && typeof saveWorkNativeOrFallback === "function") {
+        saveWorkNativeOrFallback(el.dataset.workId, el.dataset.preferOrig === "true", e);
+      }
     });
 
     $("#new-creation-btn").addEventListener("click", async () => {
@@ -927,9 +969,21 @@
       const item = getActiveRun().items[0];
       if (item) openPostCaptionFor(item.id);
     });
+    $("#reveal-stage-btn")?.addEventListener("click", () => {
+      const item = getActiveRun().items[0];
+      if (item && typeof revealWorkInFolder === "function") revealWorkInFolder(item.id, false);
+    });
     $("#copy-stage-btn")?.addEventListener("click", () => {
       const item = getActiveRun().items[0];
       if (item) copyImageToClipboard(getWorkDisplayUrl(item));
+    });
+    ["#download-stage-btn", "#download-orig-stage-btn"].forEach((sel) => {
+      $(sel)?.addEventListener("click", (e) => {
+        const el = e.currentTarget;
+        if (el?.dataset?.workId && typeof saveWorkNativeOrFallback === "function") {
+          saveWorkNativeOrFallback(el.dataset.workId, el.dataset.preferOrig === "true", e);
+        }
+      });
     });
 
     const openTrashPanelSafe = () => {
@@ -1121,7 +1175,8 @@
     });
     $("#batch-download-all-btn").addEventListener("click", () => {
       const run = getActiveRun();
-      downloadWorksZip(run.items.map((it) => it.id), `naiwa-batch-${run.items.length}.zip`);
+      const zipName = typeof buildTimestampedZipName === "function" ? buildTimestampedZipName("naiwa-pack") : `naiwa-batch-${run.items.length}.zip`;
+      downloadWorksZip(run.items.map((it) => it.id), zipName);
     });
     $("#batch-caption-all-btn")?.addEventListener("click", () => {
       const items = getActiveRun().items || [];
@@ -1861,7 +1916,8 @@
       flushPendingWorksSearch();
       const ids = getFilteredWorks().filter((w) => state.worksSelectedIds.has(w.id)).map((w) => w.id);
       if (!ids.length) { showToast("请先勾选作品"); return; }
-      downloadWorksZip(ids, `naiwa-selected-${ids.length}.zip`);
+      const zipName = typeof buildTimestampedZipName === "function" ? buildTimestampedZipName("naiwa-pack") : `naiwa-selected-${ids.length}.zip`;
+      downloadWorksZip(ids, zipName);
     });
     $("#works-batch-delete-btn").addEventListener("click", async () => {
       if (isBatchDeletingWorks) return;
@@ -1936,9 +1992,23 @@
     $("#work-next-btn").addEventListener("click", () => stepWorkDetail(1));
     $("#work-detail-star-btn").addEventListener("click", () => toggleWorkStar(state.activeDetailWorkId));
     $("#work-detail-caption-btn").addEventListener("click", () => openPostCaptionFor(state.activeDetailWorkId));
+    $("#work-detail-reveal-btn")?.addEventListener("click", () => {
+      const w = findWorkById(state.activeDetailWorkId);
+      if (!w || typeof revealWorkInFolder !== "function") return;
+      const hasCapMedia = isVideoWork(w.item) ? Boolean(w.item.captionedVideo) : Boolean(w.item.captionedImage);
+      revealWorkInFolder(w.id, Boolean(state.detailShowOrig && hasCapMedia));
+    });
     $("#work-detail-copy-btn")?.addEventListener("click", () => {
       const w = findWorkById(state.activeDetailWorkId);
       if (w) copyImageToClipboard(state.detailShowOrig && w.item.captionedImage ? w.item.image : getWorkDisplayUrl(w.item));
+    });
+    ["#work-detail-download-btn", "#work-detail-download-orig-btn"].forEach((sel) => {
+      $(sel)?.addEventListener("click", (e) => {
+        const el = e.currentTarget;
+        if (el?.dataset?.workId && typeof saveWorkNativeOrFallback === "function") {
+          saveWorkNativeOrFallback(el.dataset.workId, el.dataset.preferOrig === "true", e);
+        }
+      });
     });
     $("#work-detail-orig-toggle-btn")?.addEventListener("click", () => {
       state.detailShowOrig = !state.detailShowOrig;
@@ -2134,9 +2204,40 @@
     });
     styleRefDropzone?.addEventListener("drop", (e) => {
       e.preventDefault();
+      e.stopPropagation();
       state.pendingUploadReturnToStudio = false;
       const droppedFile = e.dataTransfer?.files?.[0] || null;
       if (droppedFile) uploadStyleRefFile(droppedFile, $("#style-ref-file"));
+    });
+    // B-15: Workbench style-ref drag-and-drop upload matching #style-popover
+    const wbStyleRefBox = $("#wb-style-ref-box");
+    wbStyleRefBox?.addEventListener("dragenter", (e) => {
+      e.preventDefault();
+      wbStyleRefBox.classList.add("is-dragover");
+    });
+    wbStyleRefBox?.addEventListener("dragover", (e) => {
+      e.preventDefault();
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "copy";
+      wbStyleRefBox.classList.add("is-dragover");
+    });
+    wbStyleRefBox?.addEventListener("dragleave", (e) => {
+      if (!e.relatedTarget || !wbStyleRefBox.contains(e.relatedTarget)) {
+        wbStyleRefBox.classList.remove("is-dragover");
+      }
+    });
+    wbStyleRefBox?.addEventListener("drop", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      wbStyleRefBox.classList.remove("is-dragover");
+      state.pendingUploadReturnToStudio = false;
+      const droppedFile = e.dataTransfer?.files?.[0] || null;
+      if (droppedFile) uploadStyleRefFile(droppedFile, $("#style-ref-file"));
+    });
+    $("#style-ref-clear-btn")?.addEventListener("click", () => {
+      if (typeof clearStyleRefSelection === "function") clearStyleRefSelection();
+    });
+    $("#wb-style-ref-clear-btn")?.addEventListener("click", () => {
+      if (typeof clearStyleRefSelection === "function") clearStyleRefSelection();
     });
     $("#style-ref-file").addEventListener("change", (e) => {
       uploadStyleRefFile(e.target.files?.[0] || null, e.target);
@@ -2242,6 +2343,7 @@
       snapshotSettingsFallback("all");
       openDialogModal($("#settings-dialog"));
       if (tabId === "engine") resumeLocalInstallIfRunning();
+      if (tabId === "storage" && typeof refreshStorageInfo === "function") refreshStorageInfo({ silent: true });
     };
     const resetDiscardedSettingsInputs = () => {
       if (typeof clearKeyManagerMeta === "function") clearKeyManagerMeta("all");
@@ -2325,7 +2427,174 @@
     $$(".settings-nav-item").forEach((b) => b.addEventListener("click", () => {
       switchSettingsTab(b.dataset.settingsTab);
       if (b.dataset.settingsTab === "engine") resumeLocalInstallIfRunning();
+      if (b.dataset.settingsTab === "storage" && typeof refreshStorageInfo === "function") refreshStorageInfo({ silent: true });
     }));
+
+    // P0/P1/P2 Storage & Directory Settings Controls
+    $("#storage-open-works-btn")?.addEventListener("click", () => openManagedFolderUI("works"));
+    $("#storage-copy-works-btn")?.addEventListener("click", () => {
+      copyPathToClipboard(storageInfo?.worksDir || environment?.data_dir || "", "作品库路径");
+    });
+    $("#storage-switch-open-btn")?.addEventListener("click", () => openStorageSwitchModal(""));
+    $("#storage-cleanup-tmp-btn")?.addEventListener("click", () => cleanupStorageTarget("tmp"));
+    $("#storage-cleanup-trash-btn")?.addEventListener("click", () => cleanupStorageTarget("trash"));
+    $("#storage-open-models-btn")?.addEventListener("click", () => openManagedFolderUI("models"));
+    $("#storage-jump-engine-btn")?.addEventListener("click", () => {
+      switchSettingsTab("engine");
+      resumeLocalInstallIfRunning();
+    });
+    $("#storage-open-logs-btn")?.addEventListener("click", () => openManagedFolderUI("logs"));
+
+    $("#storage-pick-export-btn")?.addEventListener("click", async () => {
+      const api = getDesktopApi();
+      if (api && typeof api.pick_folder === "function") {
+        try {
+          const picked = await api.pick_folder(String(storageInfo?.exportDir || "").trim());
+          if (picked) await updateStoragePreferences({ exportDir: picked });
+        } catch (err) {
+          showToast(err?.message || "选择导出目录失败");
+        }
+        return;
+      }
+      const editor = $("#storage-export-dir-editor");
+      const input = $("#storage-export-dir-input");
+      if (editor && input) {
+        input.value = String(storageInfo?.exportDir || "");
+        editor.hidden = false;
+        input.focus();
+      }
+    });
+    $("#storage-save-export-dir-btn")?.addEventListener("click", async () => {
+      const input = $("#storage-export-dir-input");
+      const editor = $("#storage-export-dir-editor");
+      if (!input) return;
+      const ok = await updateStoragePreferences({ exportDir: input.value.trim() });
+      if (ok && editor) editor.hidden = true;
+    });
+    $("#storage-cancel-export-dir-btn")?.addEventListener("click", () => {
+      const editor = $("#storage-export-dir-editor");
+      if (editor) editor.hidden = true;
+    });
+    $("#storage-open-export-btn")?.addEventListener("click", () => openManagedFolderUI("export"));
+    $("#storage-reset-export-btn")?.addEventListener("click", () => updateStoragePreferences({ exportDir: "" }));
+    $("#storage-ask-save-as-switch")?.addEventListener("change", (e) => {
+      updateStoragePreferences({ askSaveAs: Boolean(e.target.checked) });
+    });
+    $$("#storage-folder-layout-seg [data-folder-layout]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        updateStoragePreferences({ folderLayout: btn.dataset.folderLayout });
+      });
+    });
+    $$("#storage-naming-preset-group [data-naming-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const preset = btn.dataset.namingPreset;
+        const patch = { namingPreset: preset };
+        if (preset === "custom") {
+          const tplVal = ($("#storage-custom-template-input")?.value || "").trim();
+          if (tplVal) patch.customNamingTemplate = tplVal;
+        }
+        updateStoragePreferences(patch);
+      });
+    });
+    const saveCustomNamingTemplate = () => {
+      const tpl = ($("#storage-custom-template-input")?.value || "").trim();
+      updateStoragePreferences({ namingPreset: "custom", customNamingTemplate: tpl });
+    };
+    $("#storage-save-template-btn")?.addEventListener("click", saveCustomNamingTemplate);
+    $("#storage-custom-template-input")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        saveCustomNamingTemplate();
+      }
+    });
+    $$("#storage-token-bar [data-insert-token]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const input = $("#storage-custom-template-input");
+        if (!input) return;
+        const tok = btn.dataset.insertToken || "";
+        const start = Number.isInteger(input.selectionStart) ? input.selectionStart : input.value.length;
+        const end = Number.isInteger(input.selectionEnd) ? input.selectionEnd : input.value.length;
+        const before = input.value.slice(0, start);
+        const after = input.value.slice(end);
+        const joiner = before && !before.endsWith("_") && !before.endsWith("-") ? "_" : "";
+        input.value = `${before}${joiner}${tok}${after}`;
+        const caret = before.length + joiner.length + tok.length;
+        input.focus();
+        try { input.setSelectionRange(caret, caret); } catch (_) {}
+      });
+    });
+
+    // Storage Switch / Migration Modal Controls
+    const closeStorageSwitchModalIfIdle = () => {
+      if (_storageSwitchState.running) {
+        showToast("正在迁移作品库，请等待完成或先点击「取消迁移」");
+        return;
+      }
+      _stopStorageSwitchPoll();
+      closeDialogSmooth($("#storage-switch-modal"));
+    };
+    $("#storage-switch-close-btn")?.addEventListener("click", closeStorageSwitchModalIfIdle);
+    $("#storage-switch-footer-cancel-btn")?.addEventListener("click", closeStorageSwitchModalIfIdle);
+    $("#storage-switch-modal")?.addEventListener("cancel", (e) => {
+      if (_storageSwitchState.running) {
+        e.preventDefault();
+        showToast("正在迁移作品库，请先点击「取消迁移」");
+      }
+    });
+    $("#storage-switch-modal")?.addEventListener("close", () => {
+      _stopStorageSwitchPoll();
+    });
+    document.addEventListener("keydown", (e) => {
+      if (e.key !== "Escape") return;
+      const modal = $("#storage-switch-modal");
+      if (!modal?.open) return;
+      const topDlg = typeof getTopmostOpenDialog === "function" ? getTopmostOpenDialog() : null;
+      if (topDlg && topDlg !== modal) return;
+      e.preventDefault();
+      e.stopPropagation();
+      closeStorageSwitchModalIfIdle();
+    });
+    $("#storage-switch-browse-btn")?.addEventListener("click", async () => {
+      const api = getDesktopApi();
+      if (!api || typeof api.pick_folder !== "function") return;
+      try {
+        const initDir = ($("#storage-switch-target-input")?.value || "").trim() || storageInfo?.worksDir || "";
+        const picked = await api.pick_folder(initDir);
+        if (!picked) return;
+        const input = $("#storage-switch-target-input");
+        if (input) input.value = picked;
+        runStoragePreflight({ preserveMode: false });
+      } catch (err) {
+        showToast(err?.message || "选择目录失败");
+      }
+    });
+    $("#storage-switch-check-btn")?.addEventListener("click", () => runStoragePreflight({ preserveMode: false }));
+    $("#storage-switch-target-input")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter") {
+        e.preventDefault();
+        runStoragePreflight({ preserveMode: false });
+      }
+    });
+    $("#storage-switch-target-input")?.addEventListener("input", () => {
+      _storageSwitchState.preflight = null;
+      _storageSwitchState.warnAck = false;
+      _storageSwitchState.createSubdir = false;
+      _storageSwitchState.userTouchedSubdir = false;
+      _storageSwitchState.baseExistingWorkspace = false;
+      renderStoragePreflight();
+    });
+    $("#storage-warn-ack-checkbox")?.addEventListener("change", (e) => {
+      _storageSwitchState.warnAck = Boolean(e.target.checked);
+      _syncStorageSwitchConfirmState();
+    });
+    $("#storage-create-subdir-checkbox")?.addEventListener("change", (e) => {
+      _storageSwitchState.userTouchedSubdir = true;
+      _storageSwitchState.createSubdir = Boolean(e.target.checked);
+      runStoragePreflight({ preserveMode: true });
+    });
+    $("#storage-switch-confirm-btn")?.addEventListener("click", startStorageSwitch);
+    $("#storage-switch-cancel-btn")?.addEventListener("click", cancelStorageSwitch);
+    $("#storage-switch-restart-btn")?.addEventListener("click", triggerAppRestart);
 
     $("#settings-search").addEventListener("input", (e) => {
       const q = e.target.value.trim().toLowerCase();
@@ -2399,7 +2668,7 @@
       const btn = $("#clear-cloud-key-btn");
       btn.disabled = true;
       try {
-        serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify({ clear_cloud_api_key: true }) });
+        await enqueueSettingsPut({ clear_cloud_api_key: true });
         syncCloudReadinessInEnv();
         const cloudKey = $("#cloud-key-input");
         if (cloudKey) {
@@ -2670,7 +2939,7 @@
         local_sdcpp_vram_gb: $("#local-sdcpp-vram-select")?.value || "auto",
       };
       try {
-        serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify(patch) });
+        await enqueueSettingsPut(patch);
         environment = await apiJson("/api/setup/inspect");
         syncEnvironmentUI({ hydrateLocal: true, hydrateCloud: false, hydrateVideo: false });
         if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
@@ -2687,7 +2956,8 @@
       const api = getDesktopApi();
       if (!api || typeof api.pick_qil_file !== "function") return;
       try {
-        const picked = await api.pick_qil_file();
+        const initialDir = ($("#local-qil-path-input")?.value || "").trim();
+        const picked = await api.pick_qil_file(initialDir);
         if (!picked) return;
         $("#local-qil-path-input").value = picked;
         environment = await apiJson("/api/setup/test-engine", {
@@ -2695,32 +2965,32 @@
           body: JSON.stringify({ local_qil_path: picked }),
         });
         if (autoSave) {
-          serverSettings = await apiJson("/api/settings", {
-            method: "PUT",
-            body: JSON.stringify({ local_qil_path: picked }),
-          });
+          await enqueueSettingsPut({ local_qil_path: picked });
           if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
         }
         syncEnvironmentUI(autoSave ? { hydrateLocal: true, hydrateCloud: false, hydrateVideo: false } : false);
         showToast(
-          environment.local_ready
-            ? "已定位本地千问引擎且体检通过"
-            : environment.qil_found
-              ? "已找到 qil.exe，请继续补齐模型权重"
-              : "所选路径未能识别为有效的 qil.exe"
+          autoSave
+            ? (environment.local_ready
+              ? "已定位本地千问引擎且体检通过"
+              : environment.qil_found
+                ? "已找到 qil.exe，请继续补齐模型权重"
+                : "所选路径未能识别为有效的 qil.exe")
+            : "已选择 qil.exe 路径，请点击「仅保存本地设置」生效"
         );
       } catch (err) {
         showToast(err.message);
       }
     };
-    $("#browse-qil-btn")?.addEventListener("click", () => pickLocalQilWithNativeDialog(true));
+    $("#browse-qil-btn")?.addEventListener("click", () => pickLocalQilWithNativeDialog(false));
     $("#onboard-browse-qil-btn")?.addEventListener("click", () => pickLocalQilWithNativeDialog(true));
 
     $("#browse-sdcpp-btn")?.addEventListener("click", async () => {
       const api = getDesktopApi();
       if (!api || typeof api.pick_sdcpp_file !== "function") return;
       try {
-        const picked = await api.pick_sdcpp_file();
+        const initialDir = ($("#local-sdcpp-path-input")?.value || "").trim();
+        const picked = await api.pick_sdcpp_file(initialDir);
         if (!picked) return;
         $("#local-sdcpp-path-input").value = picked;
         const mode = getSelectedLocalEngineMode();
@@ -2733,13 +3003,8 @@
             local_sdcpp_vram_gb: $("#local-sdcpp-vram-select")?.value || "auto",
           }),
         });
-        serverSettings = await apiJson("/api/settings", {
-          method: "PUT",
-          body: JSON.stringify({ local_sdcpp_path: picked }),
-        });
-        if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
-        syncEnvironmentUI({ hydrateLocal: true, hydrateCloud: false, hydrateVideo: false });
-        showToast(environment.sdcpp_ready ? "已定位低显存兼容引擎且权重就绪" : "已定位 sd-cli.exe，请继续补齐模型权重");
+        syncEnvironmentUI(false);
+        showToast("已选择 sd-cli.exe 路径，请点击「仅保存本地设置」生效");
       } catch (err) {
         showToast(err.message);
       }
@@ -2749,14 +3014,10 @@
       const api = getDesktopApi();
       if (!api || typeof api.pick_folder !== "function") return;
       try {
-        const picked = await api.pick_folder();
+        const initialDir = ($("#local-sdcpp-models-dir-input")?.value || "").trim();
+        const picked = await api.pick_folder(initialDir);
         if (!picked) return;
         $("#local-sdcpp-models-dir-input").value = picked;
-        serverSettings = await apiJson("/api/settings", {
-          method: "PUT",
-          body: JSON.stringify({ local_sdcpp_models_dir: picked }),
-        });
-        if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
         environment = await apiJson("/api/setup/test-engine", {
           method: "POST",
           body: JSON.stringify({
@@ -2766,10 +3027,24 @@
             local_sdcpp_vram_gb: $("#local-sdcpp-vram-select")?.value || "auto",
           }),
         });
-        syncEnvironmentUI({ hydrateLocal: true, hydrateCloud: false, hydrateVideo: false });
-        showToast("已更新模型权重目录并重新检测");
+        syncEnvironmentUI(false);
+        showToast("已选择模型权重目录，请点击「仅保存本地设置」生效");
       } catch (err) {
         showToast(err.message);
+      }
+    });
+
+    $("#browse-install-models-dir-btn")?.addEventListener("click", async () => {
+      const api = getDesktopApi();
+      if (!api || typeof api.pick_folder !== "function") return;
+      try {
+        const input = $("#install-models-dir-input");
+        const initialDir = (input?.value || "").trim();
+        const picked = await api.pick_folder(initialDir);
+        if (!picked) return;
+        if (input) input.value = picked;
+      } catch (err) {
+        showToast(err?.message || "选择安装目录失败");
       }
     });
 
@@ -2830,6 +3105,7 @@
       const backupVal = ($("#cloud-backup-url-input")?.value || "").trim();
       const scopeChanged = Boolean(prevBase) && extractCredentialScope(prevBase) !== extractCredentialScope(nextBase);
       const preSaveSig = getLocalConfigSig("image");
+      const curCloudLan = Boolean($("#allow-private-relay-switch")?.checked);
       const patch = {
         cloud_api_base: nextBase,
         cloud_model: ($("#cloud-model-input").value || "").trim() || "gpt-image-1",
@@ -2837,9 +3113,11 @@
         cloud_auth_mode: $("#cloud-auth-mode-select")?.value || "auto",
         cloud_key_pool_mode: $("#cloud-key-pool-mode-select")?.value || "client_rotate",
         cloud_exact_url: Boolean($("#cloud-exact-url-switch")?.checked) || nextBase.endsWith("#"),
-        allow_private_cloud_relay: Boolean($("#allow-private-relay-switch")?.checked),
         cloud_custom_headers: headersParsed.value,
       };
+      if (curCloudLan !== Boolean(serverSettings.allow_private_cloud_relay)) {
+        patch.allow_private_cloud_relay = curCloudLan;
+      }
       // UI-01: Never send back stale backup URL when primary host scope changed unless user explicitly edited it.
       if (scopeChanged && (!cloudBackupTouched || backupVal === prevBackup)) {
         if ($("#cloud-backup-url-input")) $("#cloud-backup-url-input").value = "";
@@ -2852,7 +3130,7 @@
       btn.disabled = true;
       btn.textContent = "保存中…";
       try {
-        serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify(patch) });
+        await enqueueSettingsPut(patch);
         syncCloudReadinessInEnv();
         cloudBackupTouched = false;
         if (typeof clearKeyManagerMeta === "function") clearKeyManagerMeta("image");
@@ -2914,51 +3192,23 @@
         });
         if (mySeq !== localEngineProbeSeq || ctrl.signal.aborted) return;
         environment = freshEnv;
-        const prevSavedPath = (serverSettings.saved_local_qil_path || "").trim();
-        const prevSavedSd = (serverSettings.saved_local_sdcpp_path || "").trim();
-        const savePatch = {};
-        if (probePath && environment.qil_found && probePath !== prevSavedPath) savePatch.local_qil_path = probePath;
-        if (probeSdPath && environment.sdcpp_found && probeSdPath !== prevSavedSd) savePatch.local_sdcpp_path = probeSdPath;
-        if (Object.keys(savePatch).length > 0) {
-          const updated = await apiJson("/api/settings", {
-            method: "PUT",
-            signal: ctrl.signal,
-            body: JSON.stringify(savePatch),
-          });
-          if (mySeq !== localEngineProbeSeq || ctrl.signal.aborted) return;
-          if (savePatch.local_qil_path !== undefined) {
-            serverSettings.saved_local_qil_path = updated.saved_local_qil_path ?? savePatch.local_qil_path;
-            serverSettings.local_qil_path = updated.local_qil_path ?? savePatch.local_qil_path;
-            const qIn = $("#local-qil-path-input");
-            if (qIn) {
-              qIn.placeholder = environment?.qil_path
-                ? `自动检测到：${environment.qil_path}（留空即自动使用）`
-                : "例如：D:\\qwen-image-local\\qil.exe（留空自动查找）";
-            }
-          }
-          if (savePatch.local_sdcpp_path !== undefined) {
-            serverSettings.saved_local_sdcpp_path = updated.saved_local_sdcpp_path ?? savePatch.local_sdcpp_path;
-            serverSettings.local_sdcpp_path = updated.local_sdcpp_path ?? savePatch.local_sdcpp_path;
-            const sdIn = $("#local-sdcpp-path-input");
-            if (sdIn) {
-              sdIn.placeholder = environment?.sdcpp_path
-                ? `自动检测到：${environment.sdcpp_path}（留空即自动使用）`
-                : "例如：D:\\qwen-image-local\\sdcpp\\sd-cli.exe（留空自动查找）";
-            }
-          }
-          if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
-        }
         syncEnvironmentUI(false);
+        const hasUnsavedLocal = Boolean(
+          probePath !== (serverSettings.saved_local_qil_path || "").trim() ||
+          probeSdPath !== (serverSettings.saved_local_sdcpp_path || "").trim() ||
+          probeSdModels !== (serverSettings.saved_local_sdcpp_models_dir || "").trim()
+        );
+        const unsavedHint = hasUnsavedLocal ? "（如需保留路径请点击「仅保存本地设置」）" : "";
         if (environment.local_ready) {
           showToast(
-            environment.effective_local_engine === "sdcpp"
+            (environment.effective_local_engine === "sdcpp"
               ? "低显存兼容引擎与权重检测通过，可直接出图"
-              : "本机千问引擎与模型权重检测通过，可直接出图"
+              : "本机千问引擎与模型权重检测通过，可直接出图") + unsavedHint
           );
         } else if (environment.preferred_install_engine === "sdcpp" && environment.sdcpp_eligible) {
           showToast("当前显卡可使用低显存兼容引擎，可点击下方「一键安装」补齐程序与权重");
         } else if (environment.qil_found) {
-          showToast("已找到 qil.exe，但缺少部分运行组件或模型权重，可点击「一键安装模型」补齐");
+          showToast("已找到 qil.exe，但缺少部分运行组件或模型权重，可点击「一键安装模型」补齐" + unsavedHint);
         } else {
           showToast("未检测到可用本地引擎，可浏览指定路径、一键安装或改用云端接口");
         }
@@ -3281,12 +3531,7 @@
         const customQilPath = ($("#local-qil-path-input").value || "").trim();
         const prevSavedPath = (serverSettings.saved_local_qil_path || "").trim();
         if (customQilPath && customQilPath !== prevSavedPath) {
-          const updated = await apiJson("/api/settings", {
-            method: "PUT",
-            body: JSON.stringify({ local_qil_path: customQilPath }),
-          });
-          serverSettings.saved_local_qil_path = updated.saved_local_qil_path ?? customQilPath;
-          serverSettings.local_qil_path = updated.local_qil_path ?? customQilPath;
+          await enqueueSettingsPut({ local_qil_path: customQilPath });
           const qIn = $("#local-qil-path-input");
           if (qIn) {
             qIn.placeholder = environment?.qil_path
@@ -3626,7 +3871,7 @@
       const btn = $("#clear-video-key-btn");
       btn.disabled = true;
       try {
-        serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify({ clear_video_api_key: true }) });
+        await enqueueSettingsPut({ clear_video_api_key: true });
         syncVideoReadinessInEnv();
         const vKeyInput = $("#video-key-input");
         if (vKeyInput) {
@@ -3690,6 +3935,7 @@
       const preSaveSig = getLocalConfigSig("video");
       const nextFfmpegPath = ($("#ffmpeg-path-input")?.value || "").trim();
       const ffmpegChanged = nextFfmpegPath !== (serverSettings.saved_ffmpeg_path || "").trim();
+      const curVideoLan = Boolean($("#video-allow-private-relay-switch")?.checked);
       const patch = {
         video_provider: $("#video-provider-select")?.value || "dashscope_wan",
         video_dialect: $("#video-dialect-select")?.value || "auto",
@@ -3697,11 +3943,13 @@
         video_auth_mode: $("#video-auth-mode-select")?.value || "auto",
         video_key_pool_mode: $("#video-key-pool-mode-select")?.value || "client_rotate",
         video_exact_url: Boolean($("#video-exact-url-switch")?.checked) || nextBase.endsWith("#"),
-        allow_private_cloud_relay: Boolean($("#video-allow-private-relay-switch")?.checked ?? $("#allow-private-relay-switch")?.checked),
         video_custom_headers: headersParsed.value,
         video_model: effModel,
         ffmpeg_path: nextFfmpegPath,
       };
+      if (curVideoLan !== Boolean(serverSettings.allow_private_cloud_relay)) {
+        patch.allow_private_cloud_relay = curVideoLan;
+      }
       // UI-01: Never send back stale video backup URL when primary host scope changed unless user explicitly edited it.
       if (scopeChanged && (!videoBackupTouched || backupVal === prevBackup)) {
         if ($("#video-backup-url-input")) $("#video-backup-url-input").value = "";
@@ -3714,7 +3962,7 @@
       btn.disabled = true;
       btn.textContent = "保存中…";
       try {
-        serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify(patch) });
+        await enqueueSettingsPut(patch);
         if (ffmpegChanged) {
           environment = await apiJson("/api/setup/inspect");
         } else {
@@ -3754,16 +4002,10 @@
       }
     });
 
-    $("#allow-private-relay-switch")?.addEventListener("change", (ev) => {
-      const vSw = $("#video-allow-private-relay-switch");
-      if (vSw) vSw.checked = Boolean(ev.target?.checked);
+    $("#allow-private-relay-switch")?.addEventListener("change", () => {
       markCloudTestDirty("image");
-      markCloudTestDirty("video");
     });
-    $("#video-allow-private-relay-switch")?.addEventListener("change", (ev) => {
-      const iSw = $("#allow-private-relay-switch");
-      if (iSw) iSw.checked = Boolean(ev.target?.checked);
-      markCloudTestDirty("image");
+    $("#video-allow-private-relay-switch")?.addEventListener("change", () => {
       markCloudTestDirty("video");
     });
     $("#test-video-btn")?.addEventListener("click", async () => {
@@ -3926,10 +4168,7 @@
           const ffDirty = Boolean(ffInput && (ffInput.value || "").trim() !== (serverSettings.saved_ffmpeg_path || ""));
           if (st.ffmpegPath) {
             savedPath = ffDirty ? "" : st.ffmpegPath;
-            serverSettings = await apiJson("/api/settings", {
-              method: "PUT",
-              body: JSON.stringify({ ffmpeg_path: st.ffmpegPath }),
-            });
+            await enqueueSettingsPut({ ffmpeg_path: st.ffmpegPath });
             if (mySeq !== ffmpegPollSeq) return;
           } else {
             const freshSettings = await apiJson("/api/settings", { signal: ctrl.signal }).catch(() => null);
@@ -3965,7 +4204,8 @@
       const api = getDesktopApi();
       if (!api || typeof api.pick_ffmpeg_file !== "function") return;
       try {
-        const picked = await api.pick_ffmpeg_file();
+        const initialDir = ($("#ffmpeg-path-input")?.value || "").trim();
+        const picked = await api.pick_ffmpeg_file(initialDir);
         if (!picked) return;
         const input = $("#ffmpeg-path-input");
         if (input) input.value = picked;

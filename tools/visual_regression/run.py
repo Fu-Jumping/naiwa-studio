@@ -33,7 +33,9 @@ if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from app import APP_VERSION
+from app import runtime_paths
 from app.backends import CloudRefBackend
+from app.fs_utils import atomic_write_text, unlink_file_with_retry
 from app.presets_loader import load_presets
 from app.prompt_compiler import CompileRequest, compile_generation_tasks
 from app.runtime_paths import get_default_data_dir, get_dotenv_candidates
@@ -239,18 +241,95 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 _SAFE_CASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$")
 
 
-def _read_channel_readonly(data_dir: Path, default_channel: str) -> str:
-    settings_file = data_dir / "settings.json"
-    if not settings_file.is_file():
-        return default_channel
+def _resolve_state_dir(repo_root: Path = REPO_ROOT) -> Path | None:
+    fn = (
+        getattr(runtime_paths, "get_app_state_root", None)
+        or getattr(runtime_paths, "get_app_state_dir", None)
+        or getattr(runtime_paths, "get_state_dir", None)
+    )
+    if callable(fn):
+        try:
+            return Path(fn(repo_root)).resolve()
+        except TypeError:
+            try:
+                return Path(fn()).resolve()
+            except Exception:
+                return None
+        except Exception:
+            return None
+    return None
+
+
+def _is_link_or_junction(path: Path) -> bool:
     try:
-        raw = json.loads(settings_file.read_text(encoding="utf-8"))
-        if isinstance(raw, dict):
-            ch = str(raw.get("channel") or "").strip()
-            if ch in ("local_qwen", "cloud_ref"):
-                return ch
-    except Exception:
-        pass
+        if path.is_symlink():
+            return True
+        if hasattr(path, "is_junction") and path.is_junction():
+            return True
+    except OSError:
+        return True
+    return False
+
+
+def _validate_out_root(out_root: Path) -> Path:
+    """Reject tracked repository folders, filesystem roots, and symlink/junction ancestors for --out."""
+    abs_p = out_root if out_root.is_absolute() else (Path.cwd() / out_root)
+    parts = abs_p.parts
+    if not parts:
+        raise ValueError(f"非法的输出目录：{out_root}")
+    cur = Path(parts[0])
+    if _is_link_or_junction(cur):
+        raise ValueError(f"输出目录路径包含符号链接或目录联接，已拒绝：{cur}")
+    for part in parts[1:]:
+        if part == ".":
+            continue
+        cur = cur.parent if part == ".." else (cur / part)
+        if _is_link_or_junction(cur):
+            raise ValueError(f"输出目录路径包含符号链接或目录联接，已拒绝：{cur}")
+
+    resolved = abs_p.resolve()
+    repo_resolved = REPO_ROOT.resolve()
+    local_resolved = (REPO_ROOT / "_local").resolve()
+    forbidden = {Path(resolved.anchor).resolve(), repo_resolved}
+    if resolved in forbidden or resolved in repo_resolved.parents:
+        raise ValueError(f"拒绝写入受保护根目录或仓库根目录：{resolved}")
+    if repo_resolved in resolved.parents:
+        if not (resolved.is_relative_to(local_resolved) and resolved != local_resolved):
+            raise ValueError(f"仓库内输出目录必须位于 _local/ 子目录下，禁止写入受跟踪目录：{resolved}")
+    if resolved.exists() and not resolved.is_dir():
+        raise ValueError(f"输出路径已存在且不是目录：{resolved}")
+    return resolved
+
+
+def _read_channel_readonly(
+    data_dir: Path,
+    default_channel: str,
+    *,
+    state_dir: Path | None = None,
+) -> str:
+    candidates: list[Path] = []
+    eff_state = state_dir if state_dir is not None else _resolve_state_dir(REPO_ROOT)
+    if eff_state is not None:
+        candidates.append(eff_state / "settings.json")
+    candidates.append(data_dir / "settings.json")
+
+    seen: set[Path] = set()
+    for settings_file in candidates:
+        try:
+            key = settings_file.resolve()
+        except OSError:
+            key = settings_file
+        if key in seen or not settings_file.is_file():
+            continue
+        seen.add(key)
+        try:
+            raw = json.loads(settings_file.read_text(encoding="utf-8-sig"))
+            if isinstance(raw, dict):
+                ch = str(raw.get("channel") or "").strip()
+                if ch in ("local_qwen", "cloud_ref"):
+                    return ch
+        except Exception:
+            continue
     return default_channel
 
 
@@ -366,11 +445,12 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
     data_dir = get_default_data_dir(REPO_ROOT)
+    state_dir = _resolve_state_dir(REPO_ROOT)
     default_channel = str(presets.defaults.get("channel") or "local_qwen")
     storage = None
     settings: dict[str, Any] = {}
     if args.dry_run:
-        channel = args.channel or _read_channel_readonly(data_dir, default_channel)
+        channel = args.channel or _read_channel_readonly(data_dir, default_channel, state_dir=state_dir)
     else:
         storage = StudioStorage(REPO_ROOT, presets, data_dir=data_dir)
         settings = storage.get_internal_settings()
@@ -392,7 +472,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.limit is not None:
         selected = selected[: args.limit]
 
-    out_root = Path(args.out).resolve() if args.out else (REPO_ROOT / "_local" / "visual_regression").resolve()
+    raw_out = Path(args.out) if args.out else (REPO_ROOT / "_local" / "visual_regression")
+    try:
+        out_root = _validate_out_root(raw_out)
+    except ValueError as exc:
+        _safe_print(f"错误：{exc}", file=sys.stderr)
+        return 2
     run_id, run_dir = _allocate_run_dir(out_root)
 
     backend = None
@@ -407,7 +492,13 @@ def main(argv: list[str] | None = None) -> int:
                 tmp_dir=storage.tmp_dir,
             )
         elif channel == "cloud_ref":
-            backend = CloudRefBackend(settings, tmp_dir=storage.tmp_dir)
+            eff_state = getattr(storage, "state_dir", None) or state_dir
+            backend = CloudRefBackend(
+                settings,
+                tmp_dir=storage.tmp_dir,
+                data_dir=storage.data_dir,
+                state_dir=eff_state,
+            )
         else:
             raise ValueError(f"不支持的生图通道：{channel}")
 
@@ -481,7 +572,7 @@ def main(argv: list[str] | None = None) -> int:
                     item["elapsedSec"] = round(float(res.elapsed_sec or (time.monotonic() - t0)), 1)
                     _safe_print(f"  完成 -> {out_path.name} ({item['elapsedSec']}s)")
                 except Exception as exc:
-                    out_path.unlink(missing_ok=True)
+                    unlink_file_with_retry(out_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                     item["error"] = str(exc)
                     item["elapsedSec"] = round(time.monotonic() - t0, 1)
                     _safe_print(f"  出图失败: {exc}")
@@ -498,13 +589,17 @@ def main(argv: list[str] | None = None) -> int:
         "dryRun": bool(args.dry_run),
         "cases": results,
     }
-    (run_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    atomic_write_text(
+        run_dir / "manifest.json",
+        json.dumps(manifest, ensure_ascii=False, indent=2) + "\n",
+        encoding="utf-8",
+    )
 
     prev = _find_previous_run(out_root, run_dir)
     prev_dir, prev_manifest = prev if prev else (None, None)
     html_text = _render_compare_html(manifest, prev_dir, prev_manifest)
     html_path = run_dir / "index.html"
-    html_path.write_text(html_text, encoding="utf-8")
+    atomic_write_text(html_path, html_text, encoding="utf-8")
     _safe_print(f"已生成清单与对照页：{html_path}")
     has_errors = any(it.get("error") for entry in results for it in entry.get("items") or [])
     return 1 if has_errors else 0

@@ -1,21 +1,65 @@
 "use strict";
 
   // =========================================================================
-  // Settings & Environment Sync
+  // Settings & Environment Sync (Serialized Queue + Monotonic Sequence Guard)
   // =========================================================================
+  let _settingsWriteQueue = Promise.resolve();
+  let _settingsWriteSeq = 0;
+  let _lastAppliedSettingsSeq = 0;
+  const _settingsKeySeq = new Map();
+
+  async function enqueueSettingsPut(patch, { signal = null } = {}) {
+    const mySeq = ++_settingsWriteSeq;
+    const keys = Object.keys(patch || {});
+    keys.forEach((k) => _settingsKeySeq.set(k, mySeq));
+    const run = async () => {
+      const updated = await apiJson("/api/settings", {
+        method: "PUT",
+        body: JSON.stringify(patch),
+        ...(signal ? { signal } : {}),
+      });
+      if (mySeq >= _settingsWriteSeq) {
+        _lastAppliedSettingsSeq = mySeq;
+        serverSettings = updated;
+      } else if (mySeq >= _lastAppliedSettingsSeq) {
+        _lastAppliedSettingsSeq = mySeq;
+        const merged = { ...updated };
+        for (const [k, kSeq] of _settingsKeySeq.entries()) {
+          if (kSeq > mySeq && Object.prototype.hasOwnProperty.call(serverSettings, k)) {
+            merged[k] = serverSettings[k];
+          }
+        }
+        serverSettings = merged;
+      }
+      return { updated: serverSettings, rawUpdated: updated, seq: mySeq, isLatest: mySeq === _settingsWriteSeq };
+    };
+    const chained = _settingsWriteQueue.then(run, run);
+    _settingsWriteQueue = chained.catch(() => {});
+    return chained;
+  }
+
   async function persistSettingPatch(patch, onRollback = null) {
-    const prev = { ...serverSettings };
+    const keys = Object.keys(patch || {});
+    const prev = {};
+    keys.forEach((k) => { prev[k] = serverSettings[k]; });
     Object.assign(serverSettings, patch);
+    const mySeq = _settingsWriteSeq + 1;
     try {
-      const updated = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify(patch) });
-      serverSettings = updated;
+      await enqueueSettingsPut(patch);
       if (typeof broadcastSyncEvent === "function") {
-        broadcastSyncEvent("settings_changed", { keys: Object.keys(patch || {}) });
+        broadcastSyncEvent("settings_changed", { keys });
       }
       return true;
     } catch (err) {
-      serverSettings = prev;
-      if (onRollback) onRollback(prev);
+      let anySuperseded = false;
+      keys.forEach((k) => {
+        if ((_settingsKeySeq.get(k) || 0) > mySeq) {
+          anySuperseded = true;
+        } else {
+          serverSettings[k] = prev[k];
+        }
+      });
+      if (!anySuperseded && onRollback) onRollback(serverSettings);
       showToast(`保存设置失败：${err.message}`);
       return false;
     }
@@ -632,6 +676,19 @@
     if (typeof freshSettings.auto_yield_light === "boolean") {
       state.autoYieldLight = freshSettings.auto_yield_light;
     }
+    if (typeof freshSettings.composer_deck_collapsed === "boolean") {
+      state.composerDeckCollapsed = freshSettings.composer_deck_collapsed;
+      try { localStorage.setItem("nawa-v2-composer-deck-collapsed", String(state.composerDeckCollapsed)); } catch (_) {}
+      if (typeof syncComposerDeckState === "function") syncComposerDeckState();
+    }
+    if (typeof freshSettings.dismissed_update_tag === "string") {
+      state.dismissedUpdateTag = freshSettings.dismissed_update_tag;
+      try {
+        if (state.dismissedUpdateTag) localStorage.setItem("naiwa.dismissedUpdate", state.dismissedUpdateTag);
+        else localStorage.removeItem("naiwa.dismissedUpdate");
+      } catch (_) {}
+    }
+    if (typeof syncEnvOverrideBadges === "function") syncEnvOverrideBadges();
     if ($("#setting-keep-versions")) {
       $("#setting-keep-versions").checked = freshSettings.keep_versions !== false;
     }
@@ -1266,6 +1323,20 @@
     }
     if (sdVramSel) _setSelectValueSafe(sdVramSel, serverSettings.local_sdcpp_vram_gb || "auto", "auto");
     syncLocalEngineModeVisibility(mode);
+    syncEnvOverrideBadges();
+  }
+
+  function syncEnvOverrideBadges() {
+    const pairs = [
+      ["#env-badge-qil", Boolean(serverSettings.local_qil_path_from_env)],
+      ["#env-badge-sdcpp", Boolean(serverSettings.local_sdcpp_path_from_env)],
+      ["#env-badge-sdcpp-models", Boolean(serverSettings.local_sdcpp_models_dir_from_env)],
+      ["#env-badge-ffmpeg", Boolean(serverSettings.ffmpeg_path_from_env)],
+    ];
+    pairs.forEach(([sel, active]) => {
+      const el = $(sel);
+      if (el) el.hidden = !active;
+    });
   }
 
   function hydrateCloudEngineInputsFromSettings() {
@@ -1428,7 +1499,10 @@
           list.forEach((it) => {
             const chip = document.createElement("span");
             chip.className = `doc-chip${it.ok ? " ok" : ""}`;
-            chip.textContent = `${it.ok ? "✓" : "○"} ${it.label}`;
+            const iconSvg = it.ok
+              ? '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m3.5 8.5 3 3 6-6.5"/></svg>'
+              : '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="8" cy="8" r="4.5"/></svg>';
+            chip.innerHTML = `${iconSvg}<span>${escHtml(it.label)}</span>`;
             chkGrid.appendChild(chip);
           });
           chkGrid.hidden = false;
@@ -1468,7 +1542,8 @@
         : "留空自动探测本机 FFmpeg";
     }
 
-    $("#setting-data-dir-pill").textContent = environment.data_dir || "_local/studio_data";
+    syncEnvOverrideBadges();
+    if (typeof syncStorageSettingsUI === "function") syncStorageSettingsUI();
 
     $("#onboard-scan-gpu").textContent = primaryGpu.detected
       ? `${primaryGpu.name} · ${primaryGpu.vram_gb && !primaryGpu.vram_capped_4gb ? `${primaryGpu.vram_gb} GB` : "Vulkan 兼容"}${ramNote}`
@@ -1717,6 +1792,7 @@
       : (modelSel?.value || "");
     updateVideoDomainWarnBox($("#video-domain-warn"), provider.id, effModel, urlInput?.value || "");
     syncEndpointPreview("video");
+    syncEnvOverrideBadges();
   }
 
   function hydrateVideoSettingsInputs() {
@@ -1757,6 +1833,7 @@
         : "留空自动探测本机 FFmpeg";
     }
     syncEndpointPreview("video");
+    syncEnvOverrideBadges();
   }
 
   function isChannelConfigured(channel) {
@@ -1785,31 +1862,67 @@
     $$("[data-engine-choice]").forEach((c) => c.classList.toggle("active", c.dataset.engineChoice === state.channel));
   }
 
+  function clearStyleRefSelection() {
+    state.styleRefUrl = "";
+    state.styleRefName = "";
+    syncStyleModeControls();
+    showToast("已清除风格参考图");
+  }
+
   function syncStyleRefPreviews() {
     const hasRef = Boolean(state.styleRefUrl);
+    const safeUrl = hasRef ? safeAssetUrl(state.styleRefUrl, "") : "";
     const popImg = $("#style-ref-preview");
     const popPh = $("#style-ref-placeholder");
+    const popMissing = $("#style-ref-missing-notice");
     if (popImg && popPh) {
-      if (hasRef) {
-        popImg.src = safeAssetUrl(state.styleRefUrl);
+      if (hasRef && safeUrl) {
+        if (popMissing) popMissing.hidden = true;
+        popImg.onload = () => {
+          if (popMissing) popMissing.hidden = true;
+          popImg.hidden = false;
+        };
+        popImg.onerror = () => {
+          popImg.hidden = true;
+          if (popMissing) popMissing.hidden = false;
+          popPh.textContent = "参考图已失效，请重新选择或清除";
+        };
+        popImg.src = safeUrl;
         popImg.hidden = false;
         popPh.textContent = state.styleRefName || "已选风格参考图";
       } else {
+        popImg.onload = null;
+        popImg.onerror = null;
         popImg.hidden = true;
         popImg.removeAttribute("src");
-        popPh.textContent = "点击选择本地风格参考图";
+        if (popMissing) popMissing.hidden = !hasRef;
+        popPh.textContent = hasRef ? "参考图地址无效，请重新选择" : "点击选择本地风格参考图";
       }
     }
     const wbWrap = $("#wb-style-ref-preview-wrap");
     const wbImg = $("#wb-style-ref-preview");
     const wbName = $("#wb-style-ref-name");
+    const wbMissing = $("#wb-style-ref-missing-notice");
     if (wbWrap && wbImg && wbName) {
-      if (hasRef) {
-        wbImg.src = safeAssetUrl(state.styleRefUrl);
+      if (hasRef && safeUrl) {
+        if (wbMissing) wbMissing.hidden = true;
+        wbImg.onload = () => {
+          if (wbMissing) wbMissing.hidden = true;
+          wbWrap.hidden = false;
+        };
+        wbImg.onerror = () => {
+          wbWrap.hidden = true;
+          if (wbMissing) wbMissing.hidden = false;
+        };
+        wbImg.src = safeUrl;
         wbName.textContent = state.styleRefName || "已选风格参考图";
         wbWrap.hidden = false;
       } else {
+        wbImg.onload = null;
+        wbImg.onerror = null;
+        wbImg.removeAttribute("src");
         wbWrap.hidden = true;
+        if (wbMissing) wbMissing.hidden = !hasRef;
       }
     }
   }
@@ -1976,14 +2089,843 @@
     syncComposerDeckState();
   }
 
+  // =========================================================================
+  // Storage & Directory Settings + Migration / Switch Modal (P0 / P1 / P2)
+  // =========================================================================
+  const _storageSwitchState = {
+    preflight: null,
+    baseExistingWorkspace: false,
+    selectedMode: "migrate",
+    createSubdir: false,
+    userTouchedSubdir: false,
+    warnAck: false,
+    running: false,
+    needsRestart: false,
+    preflightSeq: 0,
+    pollSeq: 0,
+    pollTimer: null,
+  };
+
+  function _stripPathQuotesClient(raw) {
+    let s = String(raw || "").trim();
+    while (s.length >= 2 && ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'")))) {
+      s = s.slice(1, -1).trim();
+    }
+    return s;
+  }
+
+  function _normalizePathForCompare(p) {
+    return String(p || "").trim().replace(/[\\/]+$/, "").toLowerCase();
+  }
+
+  function syncStorageSettingsUI() {
+    const info = storageInfo || {};
+    const health = info.storageHealth || storageHealth || { ok: true, readonlyFiles: [], corruptFiles: [] };
+
+    // B-09: Storage Health Warning Banner
+    const healthBanner = $("#storage-health-banner");
+    const healthDetail = $("#storage-health-detail");
+    if (healthBanner && healthDetail) {
+      if (health && health.ok === false) {
+        const parts = [];
+        if (Array.isArray(health.readonlyFiles) && health.readonlyFiles.length) {
+          parts.push(`以下文件目前只读，可能无法保存修改：${health.readonlyFiles.join("、")}`);
+        }
+        if (Array.isArray(health.corruptFiles) && health.corruptFiles.length) {
+          parts.push(`以下数据文件曾损坏并已自动备份恢复：${health.corruptFiles.join("、")}`);
+        }
+        healthDetail.textContent = parts.join("；") || "检测到作品库文件读写异常，请检查文件夹权限或磁盘空间。";
+        healthBanner.hidden = false;
+      } else {
+        healthBanner.hidden = true;
+        healthDetail.textContent = "";
+      }
+    }
+
+    // Works Directory
+    const worksDir = String(info.worksDir || environment?.data_dir || "").trim();
+    const worksPill = $("#setting-data-dir-pill");
+    if (worksPill) {
+      worksPill.textContent = worksDir || "读取中…";
+      worksPill.title = worksDir;
+    }
+    const envBadge = $("#storage-env-managed-badge");
+    if (envBadge) envBadge.hidden = !info.managedByEnv;
+    const switchBtn = $("#storage-switch-open-btn");
+    if (switchBtn) {
+      switchBtn.disabled = Boolean(info.managedByEnv);
+      switchBtn.title = info.managedByEnv ? "当前由环境变量或启动参数接管，无法在页内迁移" : "更改作品库存放目录";
+    }
+
+    // Usage Summary & Breakdown
+    const usage = info.usage || null;
+    const sumEl = $("#storage-usage-summary");
+    const brkEl = $("#storage-usage-breakdown");
+    if (sumEl && brkEl) {
+      if (usage) {
+        sumEl.textContent = `总计 ${formatBytes(usage.totalBytes)} · 所在盘剩余 ${formatBytes(usage.driveFreeBytes)}`;
+        brkEl.textContent = `作品 ${formatBytes(usage.outputs)} · 配字 ${formatBytes(usage.captioned)} · 回收站 ${formatBytes(usage.trash)} · 缓存 ${formatBytes(usage.tmp)}`;
+      } else {
+        sumEl.textContent = "总计 -- · 所在盘剩余 --";
+        brkEl.textContent = "作品 -- · 配字 -- · 回收站 -- · 缓存 --";
+      }
+    }
+
+    // Recent Workspaces
+    const recentWrap = $("#storage-recent-wrap");
+    const recentList = $("#storage-recent-list");
+    if (recentWrap && recentList) {
+      const curNorm = _normalizePathForCompare(worksDir);
+      const recents = (Array.isArray(info.recentWorksDirs) ? info.recentWorksDirs : [])
+        .map((d) => String(d || "").trim())
+        .filter((d) => d && _normalizePathForCompare(d) !== curNorm);
+      recentList.textContent = "";
+      if (recents.length > 0) {
+        recents.forEach((dirPath) => {
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = "storage-recent-chip";
+          chip.textContent = dirPath;
+          chip.title = `切换到 ${dirPath}`;
+          chip.disabled = Boolean(info.managedByEnv);
+          chip.addEventListener("click", () => openStorageSwitchModal(dirPath));
+          recentList.appendChild(chip);
+        });
+        recentWrap.hidden = false;
+      } else {
+        recentWrap.hidden = true;
+      }
+    }
+
+    // Local Models Directory
+    const modelsDir = String(
+      info.modelsDir || environment?.sdcpp_models?.models_dir || environment?.qil_doctor?.models_dir || ""
+    ).trim();
+    const modelsPill = $("#storage-models-dir-pill");
+    if (modelsPill) {
+      modelsPill.textContent = modelsDir || "未配置本地模型目录";
+      modelsPill.title = modelsDir || "未配置本地模型目录";
+    }
+    const openModelsBtn = $("#storage-open-models-btn");
+    if (openModelsBtn) openModelsBtn.disabled = !modelsDir;
+
+    // Export Directory & Preferences (P2)
+    const exportDir = String(info.exportDir || "").trim();
+    const exportReadout = $("#storage-export-dir-readout");
+    if (exportReadout) {
+      exportReadout.textContent = exportDir || "系统默认下载目录";
+      exportReadout.title = exportDir || "系统默认下载目录";
+    }
+    const openExportBtn = $("#storage-open-export-btn");
+    if (openExportBtn) openExportBtn.hidden = !exportDir;
+    const resetExportBtn = $("#storage-reset-export-btn");
+    if (resetExportBtn) resetExportBtn.hidden = !exportDir;
+
+    const askSw = $("#storage-ask-save-as-switch");
+    if (askSw) askSw.checked = Boolean(info.askSaveAs);
+
+    const layoutVal = info.folderLayout === "monthly" ? "monthly" : "flat";
+    $$("#storage-folder-layout-seg [data-folder-layout]").forEach((b) => {
+      const act = b.dataset.folderLayout === layoutVal;
+      b.classList.toggle("active", act);
+      b.setAttribute("aria-checked", String(act));
+    });
+
+    const presetVal = VALID_CLIENT_NAMING_PRESETS.has(info.namingPreset) ? info.namingPreset : "date_char_id";
+    $$("#storage-naming-preset-group [data-naming-preset]").forEach((b) => {
+      const act = b.dataset.namingPreset === presetVal;
+      b.classList.toggle("active", act);
+      b.setAttribute("aria-checked", String(act));
+    });
+    const customWrap = $("#storage-custom-template-wrap");
+    if (customWrap) customWrap.hidden = presetVal !== "custom";
+    const customInput = $("#storage-custom-template-input");
+    if (customInput && document.activeElement !== customInput) {
+      customInput.value = String(info.customNamingTemplate || "");
+    }
+    const sampleEl = $("#storage-sample-filename");
+    if (sampleEl) {
+      sampleEl.textContent = info.sampleFilename || "--";
+      sampleEl.title = info.sampleFilename || "";
+    }
+
+    // State & Logs Directory
+    const stateDir = String(info.stateDir || "").trim();
+    const statePill = $("#storage-state-dir-pill");
+    if (statePill) {
+      statePill.textContent = stateDir || "读取中…";
+      statePill.title = stateDir;
+    }
+  }
+
+  async function refreshStorageInfo({ silent = true } = {}) {
+    try {
+      const fresh = await apiJson("/api/storage/info", { timeoutMs: 15000 });
+      storageInfo = fresh;
+      storageHealth = fresh.storageHealth || storageHealth;
+      syncStorageSettingsUI();
+      return fresh;
+    } catch (err) {
+      if (!silent) showToast(`读取存储信息失败：${err.message}`);
+      return null;
+    }
+  }
+
+  async function updateStoragePreferences(patch, { silentToast = false } = {}) {
+    try {
+      const updated = await apiJson("/api/storage/preferences", {
+        method: "PUT",
+        body: JSON.stringify(patch),
+        timeoutMs: 15000,
+      });
+      storageInfo = updated;
+      storageHealth = updated.storageHealth || storageHealth;
+      syncStorageSettingsUI();
+      lastWorksRenderSig = "";
+      lastMultiStageSig = "";
+      if (typeof syncStudioUI === "function") syncStudioUI();
+      if ($("#work-detail-dialog")?.open && typeof syncWorkDetailDialog === "function") syncWorkDetailDialog();
+      if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", { storagePrefs: true });
+      if (!silentToast) showToast("已保存导出与文件整理设置");
+      return true;
+    } catch (err) {
+      syncStorageSettingsUI();
+      showToast(err.message);
+      return false;
+    }
+  }
+
+  async function openManagedFolderUI(target = "works") {
+    const api = window.pywebview?.api;
+    if (api && (typeof api.open_managed_folder === "function" || typeof api.open_data_folder === "function")) {
+      try {
+        if (typeof api.open_managed_folder === "function") {
+          const res = await api.open_managed_folder(target);
+          if (res && res.ok === false) {
+            showToast(res.error || "无法打开目标文件夹");
+            return false;
+          }
+          return true;
+        }
+        const ok = await api.open_data_folder(target);
+        if (ok === false) {
+          showToast("无法打开目标文件夹");
+          return false;
+        }
+        return true;
+      } catch (err) {
+        showToast(`打开文件夹失败：${err?.message || "未知错误"}`);
+        return false;
+      }
+    }
+    try {
+      const res = await apiJson("/api/system/open-folder", {
+        method: "POST",
+        body: JSON.stringify({ target }),
+        timeoutMs: 10000,
+      });
+      if (res && res.ok === false) {
+        showToast(res.error || "无法打开目标文件夹");
+        return false;
+      }
+      showToast("已在系统文件管理器中打开目录");
+      return true;
+    } catch (err) {
+      showToast(err.message);
+      return false;
+    }
+  }
+
+  async function copyPathToClipboard(pathStr, label = "路径") {
+    const clean = String(pathStr || "").trim();
+    if (!clean) {
+      showToast(`当前没有可复制的${label}`);
+      return false;
+    }
+    try {
+      if (navigator.clipboard?.writeText) {
+        await navigator.clipboard.writeText(clean);
+      } else {
+        const ta = document.createElement("textarea");
+        ta.value = clean;
+        ta.style.cssText = "position:fixed;opacity:0;pointer-events:none;";
+        document.body.appendChild(ta);
+        ta.select();
+        document.execCommand("copy");
+        ta.remove();
+      }
+      showToast(`已复制${label}`);
+      return true;
+    } catch (_) {
+      showToast(`当前环境不支持自动复制，请手动复制${label}`);
+      return false;
+    }
+  }
+
+  async function cleanupStorageTarget(target) {
+    if (target === "trash") {
+      if (!window.confirm("确定永久清空回收站中的所有作品吗？清空后无法恢复。")) return false;
+    }
+    const btn = target === "tmp" ? $("#storage-cleanup-tmp-btn") : $("#storage-cleanup-trash-btn");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiJson("/api/storage/cleanup", {
+        method: "POST",
+        body: JSON.stringify({ target }),
+        timeoutMs: 30000,
+      });
+      if (storageInfo && res.usage) {
+        storageInfo.usage = res.usage;
+        syncStorageSettingsUI();
+      } else {
+        await refreshStorageInfo({ silent: true });
+      }
+      if (target === "trash") {
+        if (typeof refreshTrashPanelIfOpen === "function") refreshTrashPanelIfOpen();
+        if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("trash_changed", {});
+      }
+      if (res.removedCount > 0) {
+        showToast(`已清理 ${res.removedCount} 项，释放 ${formatBytes(res.freedBytes)}`);
+      } else {
+        showToast(target === "tmp" ? "当前没有可清理的临时缓存" : "回收站已经是空的");
+      }
+      return true;
+    } catch (err) {
+      showToast(err.message);
+      return false;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function _stopStorageSwitchPoll() {
+    _storageSwitchState.pollSeq += 1;
+    clearTimeout(_storageSwitchState.pollTimer);
+    _storageSwitchState.pollTimer = null;
+  }
+
+  function _setSwitchModalView(phase) {
+    const setupView = $("#storage-switch-setup-view");
+    const progView = $("#storage-switch-progress-view");
+    const doneView = $("#storage-switch-done-view");
+    const closeBtn = $("#storage-switch-close-btn");
+    const cancelBtn = $("#storage-switch-footer-cancel-btn");
+    const confirmBtn = $("#storage-switch-confirm-btn");
+    const restartBtn = $("#storage-switch-restart-btn");
+
+    if (setupView) setupView.hidden = phase !== "setup";
+    if (progView) progView.hidden = phase !== "running";
+    if (doneView) doneView.hidden = phase !== "done";
+
+    if (phase === "running") {
+      if (closeBtn) closeBtn.disabled = true;
+      if (cancelBtn) cancelBtn.hidden = true;
+      if (confirmBtn) confirmBtn.hidden = true;
+      if (restartBtn) restartBtn.hidden = true;
+    } else if (phase === "done") {
+      if (closeBtn) closeBtn.disabled = false;
+      const canRestart = Boolean(desktopCapabilities.canRestart && typeof window.pywebview?.api?.restart_app === "function");
+      const browserNote = $("#storage-switch-browser-restart-note");
+      if (browserNote) browserNote.hidden = canRestart;
+      if (confirmBtn) confirmBtn.hidden = true;
+      if (restartBtn) restartBtn.hidden = !canRestart;
+      if (cancelBtn) {
+        cancelBtn.hidden = false;
+        cancelBtn.textContent = canRestart ? "稍后重启" : "关闭";
+      }
+    } else {
+      if (closeBtn) closeBtn.disabled = false;
+      if (cancelBtn) {
+        cancelBtn.hidden = false;
+        cancelBtn.textContent = "取消";
+      }
+      if (confirmBtn) confirmBtn.hidden = false;
+      if (restartBtn) restartBtn.hidden = true;
+    }
+  }
+
+  function _syncStorageSwitchConfirmState() {
+    const confirmBtn = $("#storage-switch-confirm-btn");
+    if (!confirmBtn) return;
+    const pf = _storageSwitchState.preflight;
+    const hasBlocks = Boolean(
+      !pf ||
+      !pf.ok ||
+      (Array.isArray(pf.hardBlocks) && pf.hardBlocks.length > 0) ||
+      pf.hasActiveTasks ||
+      pf.managedByEnv
+    );
+    const hasWarns = Boolean(pf && Array.isArray(pf.warnings) && pf.warnings.length > 0);
+    confirmBtn.disabled = hasBlocks || (hasWarns && !_storageSwitchState.warnAck) || _storageSwitchState.running;
+  }
+
+  function renderStoragePreflight() {
+    const pf = _storageSwitchState.preflight;
+    const panel = $("#storage-preflight-panel");
+    if (!panel) return;
+    if (!pf) {
+      panel.hidden = true;
+      [
+        "#storage-preflight-blocks",
+        "#storage-preflight-warnings-wrap",
+        "#storage-create-subdir-wrap",
+        "#storage-mode-group",
+        "#storage-preflight-effective",
+      ].forEach((sel) => {
+        const el = $(sel);
+        if (el) el.hidden = true;
+      });
+      _syncStorageSwitchConfirmState();
+      return;
+    }
+    panel.hidden = false;
+
+    // Space summary & effective path
+    const spaceEl = $("#storage-preflight-space");
+    if (spaceEl) {
+      const freeStr = pf.driveFreeBytes !== null && pf.driveFreeBytes !== undefined
+        ? formatBytes(pf.driveFreeBytes)
+        : "未知";
+      spaceEl.textContent = `当前作品库 ${formatBytes(pf.currentWorksBytes)} · 目标盘剩余 ${freeStr}`;
+    }
+    const effEl = $("#storage-preflight-effective");
+    if (effEl) {
+      const showEff = Boolean(pf.effectiveDir && pf.effectiveDir !== pf.targetDir);
+      effEl.hidden = !showEff;
+      effEl.textContent = showEff ? `实际写入位置：${pf.effectiveDir}` : "";
+    }
+
+    // Hard Blocks
+    const blocksEl = $("#storage-preflight-blocks");
+    if (blocksEl) {
+      const blocks = Array.isArray(pf.hardBlocks) ? [...pf.hardBlocks] : [];
+      if (pf.hasActiveTasks) {
+        blocks.push({ code: "active_tasks", message: "当前有正在进行的生成、转码或安装任务，请等待完成后再更改作品库目录。" });
+      }
+      if (pf.managedByEnv) {
+        blocks.push({ code: "managed_by_env", message: "当前作品库路径由环境变量 NAIWA_DATA_DIR 或启动参数接管，无法在界面中修改。" });
+      }
+      blocksEl.textContent = "";
+      if (blocks.length > 0) {
+        blocks.forEach((b) => {
+          const item = document.createElement("div");
+          item.className = "storage-alert-item storage-alert-item-block";
+          item.innerHTML = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M5.8 5.8 10.2 10.2M10.2 5.8 5.8 10.2"/></svg><span>${escHtml(b.message)}</span>`;
+          blocksEl.appendChild(item);
+        });
+        blocksEl.hidden = false;
+      } else {
+        blocksEl.hidden = true;
+      }
+    }
+
+    // Warnings + Ack Checkbox
+    const warnWrap = $("#storage-preflight-warnings-wrap");
+    const warnList = $("#storage-preflight-warnings");
+    const warnAckCb = $("#storage-warn-ack-checkbox");
+    if (warnWrap && warnList) {
+      const warns = Array.isArray(pf.warnings) ? pf.warnings : [];
+      warnList.textContent = "";
+      if (warns.length > 0) {
+        warns.forEach((w) => {
+          const item = document.createElement("div");
+          item.className = "storage-alert-item storage-alert-item-warn";
+          item.innerHTML = `<svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 14.2 13H1.8L8 2.2Z"/><path d="M8 6.2v3.3"/><circle cx="8" cy="11.4" r="0.6" fill="currentColor" stroke="none"/></svg><span>${escHtml(w.message)}</span>`;
+          warnList.appendChild(item);
+        });
+        if (warnAckCb) warnAckCb.checked = _storageSwitchState.warnAck;
+        warnWrap.hidden = false;
+      } else {
+        warnWrap.hidden = true;
+        _storageSwitchState.warnAck = false;
+        if (warnAckCb) warnAckCb.checked = false;
+      }
+    }
+
+    // Auto-create NaiwaStudioData subfolder option (only when NO hard blocks and non-empty non-workspace)
+    const hasHardBlocks = Array.isArray(pf.hardBlocks) && pf.hardBlocks.length > 0;
+    const subdirWrap = $("#storage-create-subdir-wrap");
+    const subdirCb = $("#storage-create-subdir-checkbox");
+    if (subdirWrap && subdirCb) {
+      const showSubdir = Boolean(!hasHardBlocks && !_storageSwitchState.baseExistingWorkspace && (pf.isNonEmpty || _storageSwitchState.createSubdir));
+      subdirWrap.hidden = !showSubdir;
+      subdirCb.checked = _storageSwitchState.createSubdir;
+    }
+
+    // Mode Radio Options (hide when hard blocks cannot be solved by switching mode)
+    const modeGroup = $("#storage-mode-group");
+    const modeRadios = $("#storage-mode-radios");
+    if (modeGroup && modeRadios) {
+      const unrecoverableBlock = Array.isArray(pf.hardBlocks) && pf.hardBlocks.some((b) => b.code !== "insufficient_space");
+      if (unrecoverableBlock) {
+        modeGroup.hidden = true;
+        modeRadios.textContent = "";
+      } else {
+        modeGroup.hidden = false;
+        modeRadios.textContent = "";
+        const options = _storageSwitchState.baseExistingWorkspace
+          ? [
+              { id: "connect_existing", label: "直接打开已有作品库" },
+              { id: "migrate_subdir", label: "在新建子文件夹迁移当前作品" },
+            ]
+          : [
+              { id: "migrate", label: "迁移现有作品与历史（保留旧目录备份）" },
+              { id: "fresh", label: "在新目录全新开始（旧目录保留不动）" },
+            ];
+        options.forEach((opt) => {
+          const lbl = document.createElement("label");
+          lbl.className = "storage-mode-option";
+          const radio = document.createElement("input");
+          radio.type = "radio";
+          radio.name = "storage-switch-mode";
+          radio.value = opt.id;
+          radio.checked = _storageSwitchState.selectedMode === opt.id;
+          radio.addEventListener("change", () => {
+            if (!radio.checked) return;
+            _storageSwitchState.selectedMode = opt.id;
+            if (opt.id === "migrate_subdir") {
+              _storageSwitchState.createSubdir = true;
+            } else if (opt.id === "connect_existing") {
+              _storageSwitchState.createSubdir = false;
+            }
+            runStoragePreflight({ preserveMode: true });
+          });
+          const textSpan = document.createElement("span");
+          textSpan.textContent = opt.label;
+          lbl.append(radio, textSpan);
+          modeRadios.appendChild(lbl);
+        });
+      }
+    }
+
+    _syncStorageSwitchConfirmState();
+  }
+
+  async function runStoragePreflight({ preserveMode = false } = {}) {
+    const inputEl = $("#storage-switch-target-input");
+    const checkBtn = $("#storage-switch-check-btn");
+    if (!inputEl) return null;
+    const rawTarget = _stripPathQuotesClient(inputEl.value);
+    if (inputEl.value !== rawTarget) inputEl.value = rawTarget;
+    if (!rawTarget) {
+      showToast("请先输入或选择目标文件夹路径");
+      inputEl.focus();
+      return null;
+    }
+
+    const mySeq = ++_storageSwitchState.preflightSeq;
+    if (!preserveMode) {
+      _storageSwitchState.userTouchedSubdir = false;
+      _storageSwitchState.createSubdir = false;
+      _storageSwitchState.baseExistingWorkspace = false;
+      _storageSwitchState.selectedMode = "migrate";
+      _storageSwitchState.warnAck = false;
+    }
+
+    const apiMode = _storageSwitchState.selectedMode === "migrate_subdir"
+      ? "migrate"
+      : _storageSwitchState.selectedMode;
+    const reqCreateSubdir = _storageSwitchState.selectedMode === "migrate_subdir"
+      ? true
+      : _storageSwitchState.createSubdir;
+
+    if (checkBtn) checkBtn.disabled = true;
+    try {
+      let pf = await apiJson("/api/storage/preflight", {
+        method: "POST",
+        body: JSON.stringify({
+          targetDir: rawTarget,
+          mode: apiMode,
+          createSubdir: reqCreateSubdir,
+        }),
+        timeoutMs: 20000,
+      });
+      if (mySeq !== _storageSwitchState.preflightSeq) return null;
+
+      if (!preserveMode) {
+        const hasHardBlocks = Array.isArray(pf.hardBlocks) && pf.hardBlocks.length > 0;
+        _storageSwitchState.baseExistingWorkspace = Boolean(pf.existingWorkspace);
+        if (hasHardBlocks) {
+          _storageSwitchState.createSubdir = false;
+        } else if (pf.existingWorkspace) {
+          _storageSwitchState.selectedMode = "connect_existing";
+          _storageSwitchState.createSubdir = false;
+          if (pf.mode !== "connect_existing") {
+            pf = await apiJson("/api/storage/preflight", {
+              method: "POST",
+              body: JSON.stringify({ targetDir: rawTarget, mode: "connect_existing", createSubdir: false }),
+              timeoutMs: 20000,
+            });
+            if (mySeq !== _storageSwitchState.preflightSeq) return null;
+          }
+        } else if (pf.isNonEmpty && !pf.existingWorkspace && !_storageSwitchState.userTouchedSubdir) {
+          // Default-check auto-create NaiwaStudioData subfolder ONLY on non-blocked non-empty non-workspace directories
+          _storageSwitchState.createSubdir = true;
+          pf = await apiJson("/api/storage/preflight", {
+            method: "POST",
+            body: JSON.stringify({ targetDir: rawTarget, mode: "migrate", createSubdir: true }),
+            timeoutMs: 20000,
+          });
+          if (mySeq !== _storageSwitchState.preflightSeq) return null;
+        }
+      }
+
+      _storageSwitchState.preflight = pf;
+      _storageSwitchState.warnAck = false;
+      renderStoragePreflight();
+      return pf;
+    } catch (err) {
+      if (mySeq !== _storageSwitchState.preflightSeq) return null;
+      showToast(err.message);
+      return null;
+    } finally {
+      if (checkBtn && mySeq === _storageSwitchState.preflightSeq) checkBtn.disabled = false;
+    }
+  }
+
+  function _renderStorageSwitchStatus(st) {
+    if (!st) return;
+    const stageEl = $("#storage-switch-stage-text");
+    const pctEl = $("#storage-switch-pct");
+    const barEl = $("#storage-switch-bar-fill");
+    const countsEl = $("#storage-switch-counts");
+    const cancelBtn = $("#storage-switch-cancel-btn");
+    const errEl = $("#storage-switch-error");
+    const pct = Math.max(0, Math.min(100, Math.round(Number(st.progressPct) || 0)));
+
+    if (stageEl) stageEl.textContent = st.stageText || "正在迁移作品库…";
+    if (pctEl) pctEl.textContent = `${pct}%`;
+    if (barEl) barEl.style.inlineSize = `${pct}%`;
+    if (countsEl) {
+      countsEl.textContent = `已处理 ${st.filesDone || 0} / ${st.filesTotal || 0} 个文件 · ${formatBytes(st.bytesDone || 0)} / ${formatBytes(st.bytesTotal || 0)}`;
+    }
+    if (cancelBtn) cancelBtn.hidden = !st.running;
+
+    if (st.status === "completed" && st.needsRestart) {
+      _storageSwitchState.running = false;
+      _storageSwitchState.needsRestart = true;
+      const donePath = $("#storage-switch-done-path");
+      if (donePath) {
+        const eff = st.effectiveDir || st.targetDir || "";
+        donePath.textContent = eff;
+        donePath.title = eff;
+      }
+      _setSwitchModalView("done");
+      refreshStorageInfo({ silent: true });
+      return;
+    }
+
+    if (st.status === "failed" || st.status === "cancelled") {
+      _storageSwitchState.running = false;
+      if (errEl) {
+        errEl.textContent = st.error || (st.status === "cancelled" ? "已取消迁移，原有作品库未受影响。" : "迁移未完成，原有作品库保持不变。");
+        errEl.hidden = false;
+      }
+      const closeBtn = $("#storage-switch-close-btn");
+      const footerCancel = $("#storage-switch-footer-cancel-btn");
+      if (closeBtn) closeBtn.disabled = false;
+      if (footerCancel) {
+        footerCancel.hidden = false;
+        footerCancel.textContent = "关闭";
+      }
+      return;
+    }
+
+    if (errEl) {
+      errEl.hidden = true;
+      errEl.textContent = "";
+    }
+  }
+
+  function pollStorageSwitchStatus() {
+    _stopStorageSwitchPoll();
+    const mySeq = _storageSwitchState.pollSeq;
+    const tick = async () => {
+      if (mySeq !== _storageSwitchState.pollSeq) return;
+      try {
+        const st = await apiJson("/api/storage/switch-status", { timeoutMs: 12000 });
+        if (mySeq !== _storageSwitchState.pollSeq) return;
+        _renderStorageSwitchStatus(st);
+        if (st.running) {
+          _storageSwitchState.pollTimer = setTimeout(tick, 450);
+        } else {
+          _storageSwitchState.running = false;
+          if (typeof releaseWakeLockIfIdle === "function") releaseWakeLockIfIdle();
+        }
+      } catch (err) {
+        if (mySeq !== _storageSwitchState.pollSeq) return;
+        _storageSwitchState.pollTimer = setTimeout(tick, 1000);
+      }
+    };
+    tick();
+  }
+
+  async function startStorageSwitch() {
+    const pf = _storageSwitchState.preflight;
+    if (!pf || !pf.ok || _storageSwitchState.running) return;
+    const apiMode = _storageSwitchState.selectedMode === "migrate_subdir"
+      ? "migrate"
+      : _storageSwitchState.selectedMode;
+    const createSubdir = _storageSwitchState.selectedMode === "migrate_subdir"
+      ? true
+      : _storageSwitchState.createSubdir;
+
+    _storageSwitchState.running = true;
+    _setSwitchModalView("running");
+    const errEl = $("#storage-switch-error");
+    if (errEl) { errEl.hidden = true; errEl.textContent = ""; }
+    if (typeof acquireWakeLockIfEnabled === "function") acquireWakeLockIfEnabled();
+
+    try {
+      const st = await apiJson("/api/storage/switch", {
+        method: "POST",
+        body: JSON.stringify({
+          targetDir: pf.targetDir,
+          mode: apiMode,
+          createSubdir,
+        }),
+        timeoutMs: 20000,
+      });
+      _renderStorageSwitchStatus(st);
+      if (st.running) {
+        pollStorageSwitchStatus();
+      } else if (typeof releaseWakeLockIfIdle === "function") {
+        releaseWakeLockIfIdle();
+      }
+    } catch (err) {
+      _storageSwitchState.running = false;
+      _setSwitchModalView("setup");
+      _syncStorageSwitchConfirmState();
+      if (typeof releaseWakeLockIfIdle === "function") releaseWakeLockIfIdle();
+      showToast(err.message);
+    }
+  }
+
+  async function cancelStorageSwitch() {
+    const btn = $("#storage-switch-cancel-btn");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiJson("/api/storage/switch-cancel", { method: "POST", body: "{}", timeoutMs: 12000 });
+      if (res?.status) _renderStorageSwitchStatus(res.status);
+      showToast("已请求取消迁移，正在安全回滚临时文件…");
+    } catch (err) {
+      showToast(err.message);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function triggerAppRestart() {
+    const api = window.pywebview?.api;
+    if (!api || typeof api.restart_app !== "function") {
+      showToast("请手动重启服务进程以应用新作品库路径");
+      return;
+    }
+    const btn = $("#storage-switch-restart-btn");
+    if (btn) btn.disabled = true;
+    try {
+      const res = await api.restart_app();
+      if (res?.cancelled) {
+        if (btn) btn.disabled = false;
+        return;
+      }
+      if (!res?.ok) {
+        showToast(res?.error || "自动重启失败，请手动关闭并重新打开软件");
+        if (btn) btn.disabled = false;
+      }
+    } catch (err) {
+      showToast(`重启失败：${err?.message || "请手动重新打开软件"}`);
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  async function openStorageSwitchModal(initialPath = "") {
+    if (storageInfo?.managedByEnv) {
+      showToast("当前作品库路径由环境变量或启动参数接管，无法在界面中更改");
+      return;
+    }
+    _stopStorageSwitchPoll();
+    _storageSwitchState.preflight = null;
+    _storageSwitchState.baseExistingWorkspace = false;
+    _storageSwitchState.selectedMode = "migrate";
+    _storageSwitchState.createSubdir = false;
+    _storageSwitchState.userTouchedSubdir = false;
+    _storageSwitchState.warnAck = false;
+    _storageSwitchState.running = false;
+    _storageSwitchState.needsRestart = false;
+
+    const browseBtn = $("#storage-switch-browse-btn");
+    if (browseBtn) browseBtn.hidden = typeof window.pywebview?.api?.pick_folder !== "function";
+
+    const inputEl = $("#storage-switch-target-input");
+    if (inputEl) inputEl.value = String(initialPath || "").trim();
+
+    // Quick-suggestion drive chips
+    const chipsEl = $("#storage-switch-drive-chips");
+    if (chipsEl) {
+      chipsEl.textContent = "";
+      const drives = Array.isArray(storageInfo?.drives) ? storageInfo.drives : [];
+      if (drives.length > 0) {
+        drives.forEach((d) => {
+          const drv = String(d.drive || "").trim();
+          if (!drv) return;
+          const sep = drv.includes("\\") ? "\\" : "/";
+          const cleanBase = drv.replace(/[\\/]+$/, "");
+          const suggested = `${cleanBase}${sep}NaiwaStudioData`;
+          const freeGb = Number.isFinite(Number(d.free_gb)) ? `${Number(d.free_gb).toFixed(1)} GB` : "";
+          const chip = document.createElement("button");
+          chip.type = "button";
+          chip.className = "storage-drive-chip";
+          chip.textContent = freeGb ? `${suggested}（剩余 ${freeGb}）` : suggested;
+          chip.addEventListener("click", () => {
+            if (inputEl) inputEl.value = suggested;
+            runStoragePreflight({ preserveMode: false });
+          });
+          chipsEl.appendChild(chip);
+        });
+        chipsEl.hidden = false;
+      } else {
+        chipsEl.hidden = true;
+      }
+    }
+
+    _setSwitchModalView("setup");
+    renderStoragePreflight();
+    openDialogModal($("#storage-switch-modal"));
+
+    // Check if a background switch is already running or waiting for restart
+    try {
+      const st = await apiJson("/api/storage/switch-status", { timeoutMs: 8000 });
+      if (st?.running) {
+        _storageSwitchState.running = true;
+        _setSwitchModalView("running");
+        _renderStorageSwitchStatus(st);
+        pollStorageSwitchStatus();
+        return;
+      }
+      if (st?.status === "completed" && st?.needsRestart) {
+        _renderStorageSwitchStatus(st);
+        return;
+      }
+    } catch (_) {}
+
+    if (initialPath) {
+      runStoragePreflight({ preserveMode: false });
+    } else if (inputEl) {
+      inputEl.focus();
+    }
+  }
+
   async function checkForUpdates() {
     if (serverSettings.update_check_enabled === false) return;
     try {
       const info = await apiJson("/api/update-check");
       const safeReleaseUrl = safeHttpUrl(info?.url);
       if (!info || !info.enabled || !info.hasUpdate || !info.latest || !safeReleaseUrl) return;
-      let dismissed = "";
-      try { dismissed = localStorage.getItem("naiwa.dismissedUpdate") || ""; } catch (_) {}
+      let dismissed = String(state.dismissedUpdateTag || serverSettings.dismissed_update_tag || "");
+      if (!dismissed) {
+        try { dismissed = localStorage.getItem("naiwa.dismissedUpdate") || ""; } catch (_) {}
+      }
       if (dismissed === info.latest) return;
 
       const banner = $("#update-banner");
@@ -2001,8 +2943,10 @@
         }
       };
       dismissBtn.onclick = () => {
+        state.dismissedUpdateTag = info.latest;
         try { localStorage.setItem("naiwa.dismissedUpdate", info.latest); } catch (_) {}
         banner.hidden = true;
+        persistSettingPatch({ dismissed_update_tag: info.latest });
       };
       banner.hidden = false;
     } catch (_) {

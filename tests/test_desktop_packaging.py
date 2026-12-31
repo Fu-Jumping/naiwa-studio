@@ -68,15 +68,21 @@ class TestDesktopPackaging(unittest.TestCase):
                 dd_std = runtime_paths.get_default_data_dir()
                 self.assertEqual(dd_std, (local_app / "NaiwaStudio" / "studio_data").resolve())
 
-                # Portable flag next to exe switches data dir to <exe_dir>/studio_data
+                # Frozen non-portable dotenv checks [app_dir/.env, state_root/.env] and never scans arbitrary dd.parent/.env
+                arbitrary_dd = tmp_path / "external_parent" / "studio_data"
+                envs_std = runtime_paths.get_dotenv_candidates(data_dir=arbitrary_dd)
+                self.assertEqual(
+                    envs_std,
+                    [(exe_dir / ".env").resolve(), (local_app / "NaiwaStudio" / ".env").resolve()],
+                )
+                self.assertNotIn((arbitrary_dd.parent / ".env").resolve(), envs_std)
+
+                # Portable flag next to exe switches data dir to <exe_dir>/studio_data and reads only [app_dir/.env]
                 (exe_dir / "portable.flag").write_text("", encoding="utf-8")
                 dd_port = runtime_paths.get_default_data_dir()
                 self.assertEqual(dd_port, (exe_dir / "studio_data").resolve())
-
-                # dotenv checks exe_dir/.env before data_dir.parent/.env
-                envs = runtime_paths.get_dotenv_candidates(data_dir=dd_std)
-                self.assertEqual(envs[0], (exe_dir / ".env").resolve())
-                self.assertEqual(envs[1], (local_app / "NaiwaStudio" / ".env").resolve())
+                envs_port = runtime_paths.get_dotenv_candidates(data_dir=dd_std)
+                self.assertEqual(envs_port, [(exe_dir / ".env").resolve()])
 
     def test_desktop_window_api_controls(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -115,9 +121,11 @@ class TestDesktopPackaging(unittest.TestCase):
             seen_ports: list[int] = []
 
             def _fake_create_server(host: str = "127.0.0.1", port: int = 8765, repo_root: Path | None = None, data_dir: Path | None = None):
+                import errno
+
                 seen_ports.append(port)
                 if port == desktop.PREFERRED_DESKTOP_PORT:
-                    raise OSError("preferred desktop port busy")
+                    raise OSError(errno.EADDRINUSE, "preferred desktop port busy")
                 return real_create(host=host, port=port, repo_root=repo_root, data_dir=data_dir)
 
             with mock.patch.object(desktop, "create_server", side_effect=_fake_create_server):
@@ -401,7 +409,7 @@ class TestDesktopPackaging(unittest.TestCase):
                 mock.patch("ctypes.windll", fake_windll, create=True),
             ):
                 desktop._report_fatal_error("port busy", title="Err", data_dir=dd)
-            log_text = (dd / "desktop_error.log").read_text(encoding="utf-8")
+            log_text = (dd / "logs" / "desktop_error.log").read_text(encoding="utf-8")
             self.assertIn("port busy", log_text)
             if os.name == "nt":
                 fake_windll.user32.MessageBoxW.assert_called_once()
@@ -409,13 +417,23 @@ class TestDesktopPackaging(unittest.TestCase):
             # Explicit busy --port returns 1 instead of crashing unhandled
             app_root = Path(tmp) / "app"
             app_root.mkdir()
+            state_dir = Path(tmp) / "state"
             fake_webview = types.ModuleType("webview")
             fake_webview.settings = {}
+            fake_info = {
+                "works_dir": dd,
+                "state_root": state_dir,
+                "source": "default",
+                "managed_by_env": False,
+                "pointer_missing": False,
+                "configured_raw": "",
+            }
             with (
                 mock.patch.dict(sys.modules, {"webview": fake_webview}),
                 mock.patch.object(desktop, "get_resource_root", return_value=app_root),
                 mock.patch.object(desktop, "get_app_dir", return_value=app_root),
-                mock.patch.object(desktop, "get_default_data_dir", return_value=dd),
+                mock.patch.object(desktop, "get_app_state_root", return_value=state_dir),
+                mock.patch.object(desktop, "resolve_works_dir_info", return_value=fake_info),
                 mock.patch.object(desktop, "get_dotenv_candidates", return_value=[]),
                 mock.patch.object(desktop, "_create_desktop_server", side_effect=OSError("in use")),
                 mock.patch.object(desktop, "_report_fatal_error") as mock_rep,
@@ -446,7 +464,8 @@ class TestDesktopPackaging(unittest.TestCase):
                 mock.patch.dict(sys.modules, {"webview": fake_webview}),
                 mock.patch.object(desktop, "get_resource_root", return_value=app_root),
                 mock.patch.object(desktop, "get_app_dir", return_value=app_root),
-                mock.patch.object(desktop, "get_default_data_dir", return_value=dd),
+                mock.patch.object(desktop, "get_app_state_root", return_value=state_dir),
+                mock.patch.object(desktop, "resolve_works_dir_info", return_value=fake_info),
                 mock.patch.object(desktop, "get_dotenv_candidates", return_value=[]),
                 mock.patch.object(desktop, "_create_desktop_server", return_value=_FailingServer()),
                 mock.patch.object(desktop, "_report_fatal_error") as mock_rep2,
@@ -988,12 +1007,22 @@ class TestDesktopPackaging(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             app_root = Path(tmp) / "app"
             dd = Path(tmp) / "data"
+            state_dir = Path(tmp) / "state"
             app_root.mkdir()
+            fake_info = {
+                "works_dir": dd,
+                "state_root": state_dir,
+                "source": "default",
+                "managed_by_env": False,
+                "pointer_missing": False,
+                "configured_raw": "",
+            }
             with (
                 mock.patch.dict(sys.modules, {"webview": fake_webview}),
                 mock.patch.object(desktop, "get_resource_root", return_value=app_root),
                 mock.patch.object(desktop, "get_app_dir", return_value=app_root),
-                mock.patch.object(desktop, "get_default_data_dir", return_value=dd),
+                mock.patch.object(desktop, "get_app_state_root", return_value=state_dir),
+                mock.patch.object(desktop, "resolve_works_dir_info", return_value=fake_info),
                 mock.patch.object(desktop, "get_dotenv_candidates", return_value=[]),
                 mock.patch.object(desktop, "_create_desktop_server", return_value=live_srv),
                 mock.patch.object(desktop, "_report_fatal_error"),
@@ -1143,11 +1172,21 @@ class TestDesktopPackaging(unittest.TestCase):
                     # desktop.main() notifies existing instance and exits 0 without starting a server
                     fake_webview = types.ModuleType("webview")
                     fake_webview.settings = {}
+                    state_dir = Path(tmp1) / "state"
+                    fake_info = {
+                        "works_dir": d1,
+                        "state_root": state_dir,
+                        "source": "default",
+                        "managed_by_env": False,
+                        "pointer_missing": False,
+                        "configured_raw": "",
+                    }
                     with (
                         mock.patch.dict(sys.modules, {"webview": fake_webview}),
                         mock.patch.object(desktop, "get_resource_root", return_value=REPO_ROOT),
                         mock.patch.object(desktop, "get_app_dir", return_value=REPO_ROOT),
-                        mock.patch.object(desktop, "get_default_data_dir", return_value=d1),
+                        mock.patch.object(desktop, "get_app_state_root", return_value=state_dir),
+                        mock.patch.object(desktop, "resolve_works_dir_info", return_value=fake_info),
                         mock.patch.object(desktop, "get_dotenv_candidates", return_value=[]),
                         mock.patch.object(desktop, "_notify_already_running") as m_notify,
                         mock.patch.object(desktop, "_create_desktop_server") as m_srv,
@@ -1513,9 +1552,16 @@ class TestDesktopPackaging(unittest.TestCase):
                     self.assertTrue(api.open_release_page(good_url), f"Should allow URL: {good_url!r}")
                 self.assertEqual(m_open.call_count, 3)
 
-            # open_data_folder catches mkdir OSError instead of raising across JS bridge
-            with mock.patch.object(Path, "mkdir", side_effect=OSError("disk gone")):
-                self.assertFalse(api.open_data_folder())
+            # open_data_folder never silently creates missing dirs and catches OS explorer errors cleanly
+            missing_api = desktop.DesktopWindowAPI(data_dir=Path(tmp) / "missing_dir")
+            self.assertFalse(missing_api.open_data_folder())
+            self.assertFalse((Path(tmp) / "missing_dir").exists())
+            if os.name == "nt":
+                with mock.patch("desktop.os.startfile", side_effect=OSError("disk gone")):
+                    self.assertFalse(api.open_data_folder())
+            else:
+                with mock.patch("desktop.subprocess.Popen", side_effect=OSError("disk gone")):
+                    self.assertFalse(api.open_data_folder())
 
         # 2. start.parse_dotenv_text strips BOM, comment-only unquoted values, and whitespace keys
         parsed = launcher.parse_dotenv_text(
@@ -1564,12 +1610,22 @@ class TestDesktopPackaging(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             app_root = Path(tmp) / "app"
             dd = Path(tmp) / "data"
+            state_dir = Path(tmp) / "state"
             app_root.mkdir()
+            fake_info = {
+                "works_dir": dd,
+                "state_root": state_dir,
+                "source": "default",
+                "managed_by_env": False,
+                "pointer_missing": False,
+                "configured_raw": "",
+            }
             with (
                 mock.patch.dict(sys.modules, {"webview": fake_webview}),
                 mock.patch.object(desktop, "get_resource_root", return_value=app_root),
                 mock.patch.object(desktop, "get_app_dir", return_value=app_root),
-                mock.patch.object(desktop, "get_default_data_dir", return_value=dd),
+                mock.patch.object(desktop, "get_app_state_root", return_value=state_dir),
+                mock.patch.object(desktop, "resolve_works_dir_info", return_value=fake_info),
                 mock.patch.object(desktop, "get_dotenv_candidates", return_value=[]),
                 mock.patch.object(desktop, "_create_desktop_server", return_value=srv),
                 mock.patch.object(desktop, "_report_fatal_error") as m_rep,
@@ -1809,16 +1865,21 @@ class TestDesktopPackaging(unittest.TestCase):
                 exposed,
                 [
                     "close",
+                    "export_zip_as",
                     "get_active_tasks",
                     "get_window_state",
                     "is_desktop",
                     "minimize",
                     "open_data_folder",
+                    "open_managed_folder",
                     "open_release_page",
                     "pick_ffmpeg_file",
                     "pick_folder",
                     "pick_qil_file",
                     "pick_sdcpp_file",
+                    "restart_app",
+                    "reveal_work",
+                    "save_work_as",
                     "start_drag",
                     "start_resize",
                     "toggle_maximize",
@@ -1900,12 +1961,22 @@ class TestDesktopPackaging(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             app_root = Path(tmp) / "app"
             dd = Path(tmp) / "data"
+            state_dir = Path(tmp) / "state"
             app_root.mkdir()
+            fake_info = {
+                "works_dir": dd,
+                "state_root": state_dir,
+                "source": "default",
+                "managed_by_env": False,
+                "pointer_missing": False,
+                "configured_raw": "",
+            }
             with (
                 mock.patch.dict(sys.modules, {"webview": fake_webview}),
                 mock.patch.object(desktop, "get_resource_root", return_value=app_root),
                 mock.patch.object(desktop, "get_app_dir", return_value=app_root),
-                mock.patch.object(desktop, "get_default_data_dir", return_value=dd),
+                mock.patch.object(desktop, "get_app_state_root", return_value=state_dir),
+                mock.patch.object(desktop, "resolve_works_dir_info", return_value=fake_info),
                 mock.patch.object(desktop, "get_dotenv_candidates", return_value=[]),
                 mock.patch.object(desktop, "_create_desktop_server", return_value=_QuickServer()),
             ):
@@ -2137,16 +2208,21 @@ class TestDesktopPackaging(unittest.TestCase):
                     exported,
                     [
                         ("close", []),
+                        ("export_zip_as", ["work_ids", "default_name"]),
                         ("get_active_tasks", []),
                         ("get_window_state", []),
                         ("is_desktop", []),
                         ("minimize", []),
-                        ("open_data_folder", []),
+                        ("open_data_folder", ["target"]),
+                        ("open_managed_folder", ["target"]),
                         ("open_release_page", ["url"]),
-                        ("pick_ffmpeg_file", []),
-                        ("pick_folder", []),
-                        ("pick_qil_file", []),
-                        ("pick_sdcpp_file", []),
+                        ("pick_ffmpeg_file", ["initial_dir"]),
+                        ("pick_folder", ["initial_dir"]),
+                        ("pick_qil_file", ["initial_dir"]),
+                        ("pick_sdcpp_file", ["initial_dir"]),
+                        ("restart_app", []),
+                        ("reveal_work", ["work_id", "prefer_orig"]),
+                        ("save_work_as", ["work_id", "prefer_orig"]),
                         ("start_drag", []),
                         ("start_resize", ["edge"]),
                         ("toggle_maximize", []),
@@ -2236,6 +2312,98 @@ class TestDesktopPackaging(unittest.TestCase):
             ["orig", "apply_min_size", "set_window_pos", "refresh_layout"],
         )
         self.assertEqual(events_log[1], ("apply_min_size", 144))
+
+    def test_wave1_build_desktop_w06_w16_w20_n07(self) -> None:
+        import hashlib
+        import build_desktop
+
+        # 1. W-06: ensure_app_icon does NOT overwrite Git-tracked assets/naiwa_studio.ico even if front.png is newer
+        orig_ico_bytes = build_desktop.ICON_OUT.read_bytes()
+        with mock.patch("PIL.Image.Image.save", side_effect=AssertionError("Must not rewrite tracked icon without regenerate=True")):
+            got_ico = build_desktop.ensure_app_icon()
+        self.assertEqual(got_ico.resolve(), build_desktop.ICON_OUT.resolve())
+        self.assertEqual(build_desktop.ICON_OUT.read_bytes(), orig_ico_bytes)
+
+        # 2. W-06: _bundle_qil_if_available / _bundle_sdcpp_if_available skip host scan unless explicitly opted in
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_dist = Path(tmp) / "dist_app"
+            fake_exe = Path(tmp) / "qil.exe"
+            fake_exe.write_bytes(b"MZ")
+            with (
+                mock.patch.object(build_desktop, "DIST_APP_DIR", fake_dist),
+                mock.patch.dict(os.environ, {}, clear=False),
+                mock.patch.object(build_desktop, "find_qil_executable", return_value=fake_exe) as m_fq,
+                mock.patch.object(build_desktop, "find_sdcpp_executable", return_value=fake_exe) as m_fs,
+            ):
+                os.environ.pop("NAIWA_BUNDLE_HOST_BINARIES", None)
+                self.assertFalse(build_desktop._bundle_qil_if_available())
+                self.assertFalse(build_desktop._bundle_sdcpp_if_available())
+                m_fq.assert_not_called()
+                m_fs.assert_not_called()
+
+            # 3. W-16: _download_verified_zip verifies expected_sha256 (pass on match, fail on mismatch/bad format)
+            payload = b"PK-verified-payload"
+            good_sha = hashlib.sha256(payload).hexdigest()
+
+            class _ZipResp:
+                url = "https://github.com/example/pkg.zip"
+                history: list[object] = []
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return None
+
+                def raise_for_status(self) -> None:
+                    return None
+
+                def iter_content(self, chunk_size: int = 65536):
+                    yield payload
+
+            with mock.patch.object(build_desktop.requests, "get", return_value=_ZipResp()):
+                d_ok = build_desktop._download_verified_zip(
+                    "https://github.com/example/pkg.zip",
+                    Path(tmp) / "ok_sha.zip",
+                    len(payload),
+                    "pkg",
+                    expected_sha256=good_sha,
+                )
+            self.assertEqual(d_ok, good_sha)
+
+            with (
+                mock.patch.object(build_desktop.requests, "get", return_value=_ZipResp()),
+                self.assertRaisesRegex(ValueError, "SHA-256"),
+            ):
+                build_desktop._download_verified_zip(
+                    "https://github.com/example/pkg.zip",
+                    Path(tmp) / "bad_sha.zip",
+                    len(payload),
+                    "pkg",
+                    expected_sha256="0" * 64,
+                )
+
+            with self.assertRaisesRegex(ValueError, "SHA-256"):
+                build_desktop._download_verified_zip(
+                    "https://github.com/example/pkg.zip",
+                    Path(tmp) / "bad_fmt.zip",
+                    len(payload),
+                    "pkg",
+                    expected_sha256="not-hex",
+                )
+
+            # 4. N-07: _validate_pyinstaller_add_data_paths rejects `;` on Windows
+            with self.assertRaisesRegex(ValueError, "分隔符"):
+                build_desktop._validate_pyinstaller_add_data_paths([Path(r"D:\bad;dir\presets")], ";")
+            build_desktop._validate_pyinstaller_add_data_paths([Path(r"D:\clean_dir\presets")], ";")
+
+            # 5. W-20: _write_sha256_sidecar uses atomic_write_text
+            sample_f = Path(tmp) / "sample.zip"
+            sample_f.write_bytes(payload)
+            with mock.patch.object(build_desktop, "atomic_write_text", wraps=build_desktop.atomic_write_text) as m_at:
+                sha_p = build_desktop._write_sha256_sidecar(sample_f)
+            m_at.assert_called_once()
+            self.assertEqual(sha_p.read_text(encoding="utf-8"), f"{good_sha}  sample.zip\n")
 
 
 if __name__ == "__main__":
