@@ -1357,6 +1357,7 @@ class TestCloudUniversalCompat44(unittest.TestCase):
                 "import pathlib; from app.cloud_media import decode_and_save_image_atomic; "
                 f"print(decode_and_save_image_atomic(pathlib.Path(r'{avif_in}').read_bytes(), pathlib.Path(r'{avif_out}')))",
             ],
+            cwd=str(REPO_ROOT),
             capture_output=True,
             text=True,
             check=True,
@@ -1889,6 +1890,345 @@ class TestCloudUniversalCompat44(unittest.TestCase):
             stream_opener=_lan_302_opener,
         )
         self.assertEqual(dl_lan["final_url"], "http://192.168.1.5/end")
+
+    def test_cloud_media_security_audit_regressions(self) -> None:
+        from unittest.mock import MagicMock
+
+        # 1. DNS_FAILED MUST NOT bypass SSRF via proxy even when custom ip_resolver returns []
+        with (
+            patch("app.cloud_media.should_use_proxy", return_value=True),
+            patch("app.cloud_http.should_use_proxy", return_value=True),
+            patch("app.cloud_http.resolve_proxy_config", return_value={"https": "http://127.0.0.1:7890"}),
+            patch("app.cloud_http.socket.getaddrinfo", side_effect=OSError("nxdomain")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "安全校验|解析失败|内网"):
+                cloud_media.download_media_safely(
+                    "https://internal-only.corp.example/secret.png",
+                    self.tmp_dir / "dns_fail_proxy.png",
+                    media_kind="image",
+                    ip_resolver=lambda *a, **k: [],
+                    stream_opener=lambda *a, **k: self.fail("stream_opener must not run on DNS_FAILED"),
+                )
+
+        # 2. Patched app.cloud_media.resolve_safe_public_ips returning [] MUST block (not fall through to real DNS)
+        pub_dns = [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))]
+        with (
+            patch("app.cloud_media.resolve_safe_public_ips", return_value=[]),
+            patch("app.cloud_http.should_use_proxy", return_value=True),
+            patch("app.cloud_http.resolve_proxy_config", return_value={"https": "http://127.0.0.1:7890"}),
+            patch("app.cloud_http.socket.getaddrinfo", return_value=pub_dns),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "安全校验|已拦截"):
+                cloud_media.download_media_safely(
+                    "https://blocked-by-patch.example/out.png",
+                    self.tmp_dir / "blocked_patch.png",
+                    media_kind="image",
+                    stream_opener=lambda *a, **k: self.fail("stream_opener must not run when resolver returns []"),
+                )
+
+        # 3. Dual-stack Fake-IP (198.18.x.x + 2001:2::x) STILL works via proxy for media downloads
+        dual_fake_dns = [
+            (socket.AF_INET, socket.SOCK_STREAM, 6, "", ("198.18.3.141", 443)),
+            (socket.AF_INET6, socket.SOCK_STREAM, 6, "", ("2001:2::286", 443, 0, 0)),
+        ]
+        ok_resp = MagicMock(
+            status_code=200,
+            headers={"Content-Type": "image/png", "Content-Length": str(len(self.png_bytes))},
+        )
+        ok_resp.iter_content.return_value = iter([self.png_bytes])
+        ok_ctx = MagicMock()
+        ok_ctx.__enter__.return_value = ok_resp
+        ok_ctx.__exit__.return_value = False
+        with (
+            patch.dict(os.environ, {"HTTPS_PROXY": "http://127.0.0.1:7890", "NO_PROXY": ""}, clear=False),
+            patch("app.cloud_http._read_windows_registry_proxies", return_value={}),
+            patch("app.cloud_http.socket.getaddrinfo", return_value=dual_fake_dns),
+        ):
+            dst_v6 = self.tmp_dir / "fakeip_v6.png"
+            cloud_media.download_media_safely(
+                "https://cdn.dual-fakeip.example/out.png",
+                dst_v6,
+                media_kind="image",
+                stream_opener=lambda *a, **k: ok_ctx,
+            )
+            self.assertEqual(dst_v6.read_bytes(), self.png_bytes)
+
+    def test_wave2_parsers_and_media_regressions(self) -> None:
+        from unittest.mock import MagicMock
+
+        # 1. cloud_parsers tolerates malformed IPv6 URLs, non-string fields, uppercase DATA: URI, and bool/dict task_id
+        bl = cloud_parsers.InputFingerprintBlacklist(urls={"https://ok.example/ref.png"})
+        r_bad_u = cloud_parsers.extract_media_candidates(
+            b'{"id": true, "data": [{"url": "https://[bad/img.png"}, {"url": 123, "b64_json": {"x": 1}}]}',
+            "application/json",
+            blacklist=bl,
+        )
+        self.assertEqual(r_bad_u["task_id"], "")
+        self.assertEqual(len(r_bad_u["items"]), 1)
+        self.assertEqual(r_bad_u["items"][0]["url"], "https://[bad/img.png")
+
+        b64_png = base64.b64encode(self.png_bytes).decode("ascii")
+        r_upper_data = cloud_parsers.extract_media_candidates(
+            json.dumps({"data": [{"url": f"DATA:image/png;base64,{b64_png}"}]}).encode("utf-8"),
+            "application/json",
+        )
+        self.assertIn("data_uri", r_upper_data["items"][0])
+
+        # 2. Video mode demotes choices.images / SSE images to auxiliary so <video> / .mp4 wins as primary
+        vid_chat = {
+            "choices": [
+                {
+                    "message": {
+                        "images": [{"url": "https://cdn.example.com/cover.jpg"}],
+                        "content": '<video src="https://cdn.example.com/result.mp4"></video>',
+                    }
+                }
+            ]
+        }
+        r_vchat = cloud_parsers.extract_media_candidates(json.dumps(vid_chat).encode("utf-8"), "application/json", media_kind="video")
+        self.assertEqual([it["url"] for it in r_vchat["items"]], ["https://cdn.example.com/result.mp4"])
+        self.assertEqual([it["url"] for it in r_vchat["auxiliary"]], ["https://cdn.example.com/cover.jpg"])
+
+        sse_vid = (
+            b'data: {"choices":[{"delta":{"images":[{"url":"https://cdn.example.com/thumb.png"}],"content":"https://cdn.example.com/clip.mp4"}}]}\n\n'
+            b"data: [DONE]\n\n"
+        )
+        r_vsse = cloud_parsers.extract_media_candidates(sse_vid, "text/event-stream", media_kind="video")
+        self.assertEqual([it["url"] for it in r_vsse["items"]], ["https://cdn.example.com/clip.mp4"])
+        self.assertEqual([it["url"] for it in r_vsse["auxiliary"]], ["https://cdn.example.com/thumb.png"])
+
+        # 3. 16-bit PNG with tRNS scales accurately (~32) instead of clamping to white (255), while tRNS pixels become white
+        im16 = Image.new("I;16", (8, 8), 8192)
+        im16.putpixel((0, 0), 0)
+        b16 = io.BytesIO()
+        im16.save(b16, format="PNG", transparency=0)
+        raw16 = b16.getvalue()
+        q16 = cloud_parsers.inspect_image_quality(raw16)
+        self.assertTrue(q16["ok"])
+        dst16 = self.tmp_dir / "i16_trns.png"
+        cloud_media.decode_and_save_image_atomic(raw16, dst16)
+        with Image.open(dst16) as out16:
+            self.assertEqual(out16.getpixel((0, 0)), (255, 255, 255))
+            self.assertEqual(out16.getpixel((4, 4)), (32, 32, 32))
+
+        # 4. download_media_safely raises RuntimeError on malformed URL & passes exc_info to stream_opener.__exit__
+        with self.assertRaisesRegex(RuntimeError, "格式无效"):
+            cloud_media.download_media_safely("http://[::bad/img.png", self.tmp_dir / "bad_u.png", media_kind="image")
+
+        seen_exit_types: list[Any] = []
+        ev_cancel = threading.Event()
+        bad_resp = MagicMock(status_code=200, headers={"Content-Type": "image/png", "Content-Length": "100"})
+
+        def _abort_iter(chunk_size: int = 65536):
+            del chunk_size
+            ev_cancel.set()
+            yield self.png_bytes[:16]
+
+        bad_resp.iter_content.side_effect = _abort_iter
+
+        class _SpyCtx:
+            def __enter__(self) -> Any:
+                return bad_resp
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+                seen_exit_types.append(exc_type)
+                return False
+
+        with self.assertRaises(InterruptedError):
+            cloud_media.download_media_safely(
+                "https://cdn.example.com/a.png",
+                self.tmp_dir / "cancel_exit.png",
+                media_kind="image",
+                cancel_event=ev_cancel,
+                ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                stream_opener=lambda *a, **k: _SpyCtx(),
+            )
+        self.assertEqual(seen_exit_types, [InterruptedError])
+
+        # 5. download_media_safely retries os.replace on transient Windows PermissionError
+        orig_replace = os.replace
+        rep_calls = {"n": 0}
+
+        def _flaky_replace(src: Any, dst: Any) -> None:
+            rep_calls["n"] += 1
+            if rep_calls["n"] == 1:
+                raise PermissionError("file briefly locked by AV")
+            orig_replace(src, dst)
+
+        ok_r2 = MagicMock(status_code=200, headers={"Content-Type": "image/png", "Content-Length": str(len(self.png_bytes))})
+        ok_r2.iter_content.return_value = iter([self.png_bytes])
+        ok_c2 = MagicMock()
+        ok_c2.__enter__.return_value = ok_r2
+        ok_c2.__exit__.return_value = False
+        dst_rep = self.tmp_dir / "retry_replace.png"
+        with patch("app.cloud_media.os.replace", side_effect=_flaky_replace):
+            cloud_media.download_media_safely(
+                "https://cdn.example.com/ok.png",
+                dst_rep,
+                media_kind="image",
+                ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                stream_opener=lambda *a, **k: ok_c2,
+            )
+        self.assertEqual(rep_calls["n"], 2)
+        self.assertEqual(dst_rep.read_bytes(), self.png_bytes)
+
+        # 6. normalize_status_text: explicit terminal failure/cancel/moderation beats payload done=True (r2-video #75)
+        self.assertEqual(
+            cloud_parsers.normalize_status_text("failed", {"done": True, "status": "failed"}),
+            "failed",
+        )
+        self.assertEqual(
+            cloud_parsers.normalize_status_text("cancelled", {"done": True, "status": "cancelled"}),
+            "cancelled",
+        )
+        self.assertEqual(
+            cloud_parsers.normalize_status_text("content_moderated", {"done": True, "status": "content_moderated"}),
+            "moderated",
+        )
+        self.assertEqual(
+            cloud_parsers.normalize_status_text(2, {"done": True, "status": 2}, numeric_domain="duomiapi"),
+            "failed",
+        )
+        self.assertEqual(
+            cloud_parsers.normalize_status_text(None, {"done": True, "response": {"ok": True}}),
+            "succeeded",
+        )
+        self.assertEqual(
+            cloud_parsers.normalize_status_text("done", {"done": True, "error": {"message": "upstream err"}}),
+            "failed",
+        )
+
+    def test_wave3_sse_nested_status_and_exotic_image_regressions(self) -> None:
+        from unittest.mock import MagicMock
+
+        # 1. SSE: multi-line `event: error` data joining, leading empty `data:`, bare `\r`, pretty-printed reset-key JSON, split UTF-8 byte chunks
+        err_ml = cloud_parsers.parse_sse_stream("event: error\ndata: first error line\ndata: second error line\n\n")
+        self.assertEqual(err_ml["errors"], ["first error line\nsecond error line"])
+
+        lead_empty = cloud_parsers.parse_sse_stream('event: error\ndata: \ndata: {"error":"after empty"}\n\n')
+        self.assertEqual(lead_empty["errors"], ["after empty"])
+
+        cr_only = cloud_parsers.parse_sse_stream(
+            'data: {"choices":[{"delta":{"content":"https://cdn.example.com/cr.png"}}]}\r\rdata: [DONE]\r\r'
+        )
+        self.assertEqual(cr_only["content_text"], "https://cdn.example.com/cr.png")
+        self.assertTrue(cr_only["done"])
+
+        pretty_reset = (
+            "data: {\n"
+            'data:   "choices": [\n'
+            'data:     {"delta": {"content": "https://cdn.example.com/pretty.png"}, "output": 1}\n'
+            "data:   ]\n"
+            "data: }\n\n"
+        )
+        self.assertEqual(cloud_parsers.parse_sse_stream(pretty_reset)["content_text"], "https://cdn.example.com/pretty.png")
+
+        utf8_sse = 'data: {"choices":[{"delta":{"content":"奶蛙图 https://cdn.example.com/u8.png"}}]}\n\n'.encode("utf-8")
+        split_at = utf8_sse.index("奶".encode("utf-8")) + 1
+        split_res = cloud_parsers.parse_sse_stream([utf8_sse[:split_at], utf8_sse[split_at:]])
+        self.assertEqual(split_res["content_text"], "奶蛙图 https://cdn.example.com/u8.png")
+
+        # 2. normalize_status_text respects nested data.status / task.status / output.task_status & nested errors
+        self.assertEqual(cloud_parsers.normalize_status_text(None, {"data": {"status": "failed"}}), "failed")
+        self.assertEqual(cloud_parsers.normalize_status_text(None, {"task": {"status": "succeeded"}}), "succeeded")
+        self.assertEqual(cloud_parsers.normalize_status_text(None, {"done": True, "data": {"status": "failed"}}), "failed")
+        self.assertEqual(cloud_parsers.normalize_status_text(None, {"done": True, "task": {"status": "cancelled"}}), "cancelled")
+        self.assertEqual(cloud_parsers.normalize_status_text(None, {"done": True, "output": {"task_status": "FAILED"}}), "failed")
+        self.assertEqual(cloud_parsers.normalize_status_text("done", {"done": True, "data": {"status": "failed"}}), "failed")
+        self.assertEqual(cloud_parsers.normalize_status_text(None, {"done": True, "data": {"error": "boom"}}), "failed")
+
+        # 3. I;16L vs I;16B 2-byte tRNS byte-order + F ([0..1] & >255 with NaN) + La/RGBa/PA
+        # Test via patched Image.open returning in-memory exotic modes cleanly
+        im_l16 = Image.new("I;16L", (8, 8), 8192)
+        im_l16.putpixel((0, 0), 258)
+        im_l16.putpixel((1, 0), 513)
+        im_l16.info["transparency"] = b"\x02\x01"  # little-endian 258
+        with patch("app.cloud_media.Image.open", side_effect=[MagicMock(__enter__=lambda s: im_l16, __exit__=lambda *a: False), MagicMock(__enter__=lambda s: im_l16, __exit__=lambda *a: False)]):
+            dst_l16 = self.tmp_dir / "i16l_trns.png"
+            cloud_media.decode_and_save_image_atomic(self.png_bytes, dst_l16)
+        with Image.open(dst_l16) as o_l16:
+            self.assertEqual(o_l16.getpixel((0, 0)), (255, 255, 255))
+            self.assertEqual(o_l16.getpixel((1, 0)), (2, 2, 2))
+
+        im_b16 = Image.new("I;16B", (8, 8), 8192)
+        im_b16.putpixel((0, 0), 258)
+        im_b16.putpixel((1, 0), 513)
+        im_b16.info["transparency"] = b"\x01\x02"  # big-endian 258
+        with patch("app.cloud_media.Image.open", side_effect=[MagicMock(__enter__=lambda s: im_b16, __exit__=lambda *a: False), MagicMock(__enter__=lambda s: im_b16, __exit__=lambda *a: False)]):
+            dst_b16 = self.tmp_dir / "i16b_trns.png"
+            cloud_media.decode_and_save_image_atomic(self.png_bytes, dst_b16)
+        with Image.open(dst_b16) as o_b16:
+            self.assertEqual(o_b16.getpixel((0, 0)), (255, 255, 255))
+            self.assertEqual(o_b16.getpixel((1, 0)), (2, 2, 2))
+
+        # Float [0..1] image (including leading NaN or Inf pixels) must NOT collapse to black_frame in inspect_image_quality
+        im_f = Image.new("F", (8, 8), 0.5)
+        with patch("app.cloud_parsers.Image.open", return_value=MagicMock(__enter__=lambda s: im_f, __exit__=lambda *a: False)):
+            self.assertTrue(cloud_parsers.inspect_image_quality(self.png_bytes)["ok"])
+
+        im_f_nan = Image.new("F", (4, 4), 0.5)
+        im_f_nan.putpixel((0, 0), float("nan"))
+        with patch("app.cloud_parsers.Image.open", return_value=MagicMock(__enter__=lambda s: im_f_nan, __exit__=lambda *a: False)):
+            self.assertTrue(cloud_parsers.inspect_image_quality(self.png_bytes)["ok"])
+        im_f_inf = Image.new("F", (4, 4), 0.5)
+        im_f_inf.putpixel((0, 0), float("inf"))
+        out_f_inf = cloud_parsers.normalize_float_image_to_l(im_f_inf)
+        self.assertGreater(out_f_inf.getpixel((1, 1)), 100)
+
+        # Premultiplied La must NOT crash with ValueError in inspect_image_quality or decode_and_save_image_atomic
+        im_la = Image.new("LA", (8, 8), (0, 0)).convert("La")
+        with patch("app.cloud_parsers.Image.open", return_value=MagicMock(__enter__=lambda s: im_la, __exit__=lambda *a: False)):
+            self.assertTrue(cloud_parsers.inspect_image_quality(self.png_bytes)["ok"])
+        with patch("app.cloud_media.Image.open", side_effect=[MagicMock(__enter__=lambda s: im_la, __exit__=lambda *a: False), MagicMock(__enter__=lambda s: im_la, __exit__=lambda *a: False)]):
+            dst_la = self.tmp_dir / "la_out.png"
+            cloud_media.decode_and_save_image_atomic(self.png_bytes, dst_la)
+        with Image.open(dst_la) as o_la:
+            self.assertEqual(o_la.getpixel((0, 0)), (255, 255, 255))
+
+    def test_wave4_sse_caps_multibyte_multijson_and_envelope_status_redteam(self) -> None:
+        # 1. Multi-byte UTF-8 `max_event_bytes` enforced accurately (cannot bypass with 3-byte CJK chars)
+        cn_sse = "\n".join(["data: 汉"] * 30) + "\n\n"
+        with self.assertRaises(ValueError):
+            cloud_parsers.parse_sse_stream(cn_sse, max_event_bytes=100)
+
+        # 2. Giant single NDJSON line enforces `max_event_bytes`
+        big_ndjson = '{"a":"' + ("x" * 200) + '"}\n'
+        with self.assertRaises(ValueError):
+            cloud_parsers.parse_sse_stream(big_ndjson, max_total_bytes=1000, max_event_bytes=100)
+
+        # 3. Oversized list[bytes] / list[str] rejected before joining
+        with self.assertRaises(ValueError):
+            cloud_parsers.parse_sse_stream([b"a" * 80, b"b" * 80], max_total_bytes=100)
+        with self.assertRaises(ValueError):
+            cloud_parsers.parse_sse_stream(["汉" * 30, "汉" * 30], max_total_bytes=100)
+
+        # 4. list[bytes] splitting multi-byte UTF-8 across chunks WITHOUT newline preserves UTF-8 cleanly,
+        #    while non-UTF-8 (GB18030) line lists keep newline separation instead of gluing `data:` frames
+        split_no_nl = [b'data: {"choices":[{"delta":{"content":"\xe5', b'\xa5\xb6"}}]}']
+        self.assertEqual(cloud_parsers.parse_sse_stream(split_no_nl)["content_text"], "奶")
+        gb_lines = [
+            'data: {"choices":[{"delta":{"content":"奶"}}]}'.encode("gb18030"),
+            'data: {"choices":[{"delta":{"content":"蛙"}}]}'.encode("gb18030"),
+        ]
+        self.assertEqual(
+            cloud_parsers.parse_sse_stream(gb_lines, content_type="text/event-stream; charset=gb18030")["content_text"],
+            "奶蛙",
+        )
+        self.assertEqual(cloud_parsers.parse_sse_stream(gb_lines)["content_text"], "奶蛙")
+
+        # 5. Multiple concatenated JSON objects on one `data:` or NDJSON line are all ingested
+        multi_data = 'data: {"choices":[{"delta":{"content":"A"}}]}{"choices":[{"delta":{"content":"B"}}]}\n\n'
+        self.assertEqual(cloud_parsers.parse_sse_stream(multi_data)["content_text"], "AB")
+        multi_ndjson = '{"choices":[{"delta":{"content":"X"}}]}{"choices":[{"delta":{"content":"Y"}}]}\n'
+        self.assertEqual(cloud_parsers.parse_sse_stream(multi_ndjson)["content_text"], "XY")
+
+        # 6. normalize_status_text: inner task status beats outer HTTP envelope `status=ok`/`success`
+        self.assertEqual(cloud_parsers.normalize_status_text("ok", {"status": "ok", "data": {"status": "failed"}}), "failed")
+        self.assertEqual(cloud_parsers.normalize_status_text("success", {"status": "success", "data": {"status": "failed"}}), "failed")
+        self.assertEqual(cloud_parsers.normalize_status_text("success", {"status": "success", "data": {"status": "running"}}), "running")
+        self.assertEqual(cloud_parsers.normalize_status_text("success", {"status": "success", "data": {"status": "queued"}}), "queued")
+        self.assertEqual(cloud_parsers.normalize_status_text(None, {"status": "success", "output": {"task_status": "PENDING"}}), "queued")
+        self.assertEqual(cloud_parsers.normalize_status_text("ok", {"status": "ok", "data": {"task": {"status": "failed"}}}), "failed")
 
 
 if __name__ == "__main__":

@@ -11,6 +11,7 @@ import base64
 import codecs
 import contextlib
 import email.utils
+import errno
 import fnmatch
 import hashlib
 import hmac
@@ -23,7 +24,10 @@ import math
 import os
 import random
 import re
+import select
 import socket
+import ssl
+import sys
 import threading
 import time
 import unicodedata
@@ -38,6 +42,7 @@ from typing import Any, Callable
 import requests
 import urllib3.connection as _urllib3_conn
 import urllib3.exceptions as _urllib3_exc
+import urllib3.util.connection as _urllib3_util_conn
 from requests.adapters import HTTPAdapter
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 
@@ -146,6 +151,7 @@ _RFC1918_NETS = (
 )
 _THIS_NET_V4 = ipaddress.IPv4Network("0.0.0.0/8")
 _FAKE_IP_V4 = ipaddress.IPv4Network("198.18.0.0/15")
+_FAKE_IP_V6 = ipaddress.IPv6Network("2001:2::/48")
 _LINK_LOCAL_V4 = ipaddress.IPv4Network("169.254.0.0/16")
 _LINK_LOCAL_V6 = ipaddress.IPv6Network("fe80::/10")
 _SITE_LOCAL_V6 = ipaddress.IPv6Network("fec0::/10")
@@ -265,6 +271,8 @@ def _disable_session_cookies(sess: requests.Session) -> None:
 def inject_system_truststore() -> bool:
     """Idempotently inject OS root certificate store (Windows/macOS/Linux) into Python SSL."""
     global _TRUSTSTORE_INJECTED
+    if _TRUSTSTORE_INJECTED:
+        return True
     with _TRUSTSTORE_LOCK:
         if _TRUSTSTORE_INJECTED:
             return True
@@ -978,6 +986,24 @@ def should_use_proxy(url: str) -> bool:
         return False
 
 
+_ORIG_SHOULD_USE_PROXY = should_use_proxy
+
+
+def _resolve_proxy_decision(url: str) -> tuple[bool, dict[str, str]]:
+    """Resolve `(use_proxy, proxies)` with a single config/PAC lookup while honoring `should_use_proxy` patches."""
+    if should_use_proxy is not _ORIG_SHOULD_USE_PROXY:
+        use_px = bool(should_use_proxy(url))
+        return use_px, (resolve_proxy_config(url) if use_px else {})
+    try:
+        proxies = resolve_proxy_config(url)
+        if not proxies:
+            return False, {}
+        selected = requests.utils.select_proxy(url, proxies)
+        return (True, proxies) if selected else (False, {})
+    except Exception:
+        return False, {}
+
+
 def _parse_literal_ip_strict(host: str) -> ipaddress.IPv4Address | ipaddress.IPv6Address | None:
     """Parse standard IPv4/IPv6 plus legacy non-standard IPv4 forms (hex, octal, decimal, shorthand, fullwidth)."""
     raw = (host or "").strip().strip("[]")
@@ -1053,7 +1079,7 @@ def is_private_lan_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
         if ip_obj in _CGNAT_NET:
             return True
         return any(ip_obj in net for net in _RFC1918_NETS)
-    if ip_obj in _BLOCKED_METADATA_IPS_V6 or ip_obj in _LINK_LOCAL_V6 or ip_obj in _SITE_LOCAL_V6:
+    if ip_obj in _BLOCKED_METADATA_IPS_V6 or ip_obj in _LINK_LOCAL_V6 or ip_obj in _SITE_LOCAL_V6 or ip_obj in _FAKE_IP_V6:
         return False
     if ip_obj.sixtofour is not None or ip_obj.teredo is not None:
         return False
@@ -1071,7 +1097,7 @@ def _is_ip_allowed(
         ip_obj = mapped
 
     if isinstance(ip_obj, ipaddress.IPv6Address):
-        if ip_obj in _BLOCKED_METADATA_IPS_V6:
+        if ip_obj in _BLOCKED_METADATA_IPS_V6 or ip_obj in _FAKE_IP_V6:
             return False
         if ip_obj in _NAT64_NET or ip_obj in _NAT64_LOCAL_NET:
             embedded_v4 = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
@@ -1211,7 +1237,9 @@ def resolve_url_safety(
         except ValueError:
             return UrlResolutionResult(status="BLOCKED", reason="域名解析返回非法 IP。")
         unwrapped = _unwrap_ipv4_embedded(ip_obj)
-        if isinstance(unwrapped, ipaddress.IPv4Address) and unwrapped in _FAKE_IP_V4:
+        if (isinstance(unwrapped, ipaddress.IPv4Address) and unwrapped in _FAKE_IP_V4) or (
+            isinstance(ip_obj, ipaddress.IPv6Address) and ip_obj in _FAKE_IP_V6
+        ):
             continue
         all_fake_ip = False
         if not _is_ip_allowed(ip_obj, allow_loopback=allow_loopback, allow_private_lan=allow_private_lan):
@@ -1225,7 +1253,7 @@ def resolve_url_safety(
     if all_fake_ip:
         return UrlResolutionResult(
             status="FAKE_IP_PROXY_ONLY",
-            reason="检测到代理虚拟网卡 Fake-IP（198.18.0.0/15），仅允许经代理转发。",
+            reason="检测到代理虚拟网卡 Fake-IP（198.18.0.0/15 或 2001:2::/48），仅允许经代理转发。",
         )
     return UrlResolutionResult(status="ALLOWED_IPS", ips=v4_list + v6_list)
 
@@ -1274,19 +1302,19 @@ def _call_ip_resolver_compat(
         return resolver_fn(url, allow_loopback=allow_loopback)
 
 
-def resolve_request_targets(
+def _resolve_request_targets_with_proxies(
     url: str,
     *,
     allow_loopback: bool = False,
     allow_private_lan: bool = False,
     getaddrinfo_fn: Callable[..., Any] | None = None,
     ip_resolver: Callable[..., list[str]] | None = None,
-) -> tuple[bool, list[str], str]:
-    """Decide `(use_proxy, candidate_ips, block_reason)` with single DNS lookup (no TOCTOU) & strict SSRF gate."""
+) -> tuple[bool, dict[str, str], list[str], str]:
+    """Internal helper returning `(use_proxy, proxies, candidate_ips, block_reason)` with single proxy/DNS lookup."""
     ok, reason = validate_target_url(url, allow_loopback=allow_loopback, allow_private_lan=allow_private_lan)
     if not ok:
-        return False, [], reason
-    use_proxy = should_use_proxy(url)
+        return False, {}, [], reason
+    use_proxy, proxies = _resolve_proxy_decision(url)
 
     # Support custom ip_resolver or test patches on resolve_safe_public_ips without double-DNS on normal path
     if getaddrinfo_fn is None and (
@@ -1300,7 +1328,18 @@ def resolve_request_targets(
             allow_private_lan=allow_private_lan,
         )
         if direct_ips:
-            return use_proxy, direct_ips, ""
+            return use_proxy, proxies, direct_ips, ""
+        if not use_proxy:
+            return False, {}, [], "云端接口地址未通过安全校验（已拦截非法或内网地址）。"
+        # Under proxy mode, only allow Fake-IP proxy-only fallback; never override custom-resolver block with real DNS IPs.
+        probe_res = resolve_url_safety(
+            url,
+            allow_loopback=allow_loopback,
+            allow_private_lan=allow_private_lan,
+        )
+        if probe_res.status == "FAKE_IP_PROXY_ONLY":
+            return True, proxies, [""], ""
+        return False, {}, [], probe_res.reason or "云端接口地址未通过安全校验（已拦截非法或内网地址）。"
 
     # Single DNS resolution eliminates double-DNS latency and TOCTOU flipping
     res = resolve_url_safety(
@@ -1310,15 +1349,34 @@ def resolve_request_targets(
         getaddrinfo_fn=getaddrinfo_fn,
     )
     if res.status == "BLOCKED":
-        return False, [], res.reason or "云端接口地址未通过安全校验（已拦截非法或内网地址）。"
+        return False, {}, [], res.reason or "云端接口地址未通过安全校验（已拦截非法或内网地址）。"
     if res.status == "FAKE_IP_PROXY_ONLY":
         if use_proxy:
-            return True, [""], ""
-        return False, [], res.reason or "检测到 Fake-IP 且未配置代理。"
+            return True, proxies, [""], ""
+        return False, {}, [], res.reason or "检测到 Fake-IP 且未配置代理。"
     if res.status == "DNS_FAILED":
         # Never blindly treat DNS_FAILED as safe to forward through a proxy
-        return False, [], res.reason or "域名解析失败。"
-    return use_proxy, res.ips, ""
+        return False, {}, [], res.reason or "域名解析失败。"
+    return use_proxy, proxies, res.ips, ""
+
+
+def resolve_request_targets(
+    url: str,
+    *,
+    allow_loopback: bool = False,
+    allow_private_lan: bool = False,
+    getaddrinfo_fn: Callable[..., Any] | None = None,
+    ip_resolver: Callable[..., list[str]] | None = None,
+) -> tuple[bool, list[str], str]:
+    """Decide `(use_proxy, candidate_ips, block_reason)` with single DNS lookup (no TOCTOU) & strict SSRF gate."""
+    use_proxy, _proxies, ips, block_reason = _resolve_request_targets_with_proxies(
+        url,
+        allow_loopback=allow_loopback,
+        allow_private_lan=allow_private_lan,
+        getaddrinfo_fn=getaddrinfo_fn,
+        ip_resolver=ip_resolver,
+    )
+    return use_proxy, ips, block_reason
 
 
 def is_loopback_host(url: str) -> bool:
@@ -1340,7 +1398,10 @@ def is_loopback_host(url: str) -> bool:
 
 def normalized_origin_key(url: str) -> tuple[str, str, int]:
     """Normalize `(scheme, hostname, effective_port)` so explicit `:443`/`:80`/trailing `.` match default origins."""
-    parsed = urllib.parse.urlsplit(url)
+    try:
+        parsed = urllib.parse.urlsplit(url)
+    except ValueError:
+        return ("", "", 0)
     scheme = parsed.scheme.lower()
     host = _normalize_hostname(parsed.hostname or "")
     try:
@@ -1762,9 +1823,9 @@ def resolve_default_auth_mode(protocol: str, api_base: str = "", auth_mode: str 
 
 
 URL_SECRET_QUERY_KEYS: frozenset[str] = frozenset(
-    {"key", "api_key", "apikey", "token", "access_token", "sig", "signature"}
+    {"key", "api_key", "apikey", "api-key", "token", "access_token", "sig", "signature"}
 )
-QUERY_CREDENTIAL_KEYS: frozenset[str] = frozenset({"key", "api_key", "apikey"})
+QUERY_CREDENTIAL_KEYS: frozenset[str] = frozenset({"key", "api_key", "apikey", "api-key"})
 
 
 def extract_url_query_secrets(*urls: str) -> tuple[list[str], bool]:
@@ -1897,7 +1958,10 @@ def apply_tunnel_headers(
 ) -> dict[str, str]:
     """Attach tunnel anti-interstitial headers and origin-scoped Cloudflare Access credentials."""
     out = dict(headers) if headers else {}
-    host = _normalize_hostname(urllib.parse.urlsplit(url).hostname or "")
+    try:
+        host = _normalize_hostname(urllib.parse.urlsplit(url).hostname or "")
+    except ValueError:
+        return out
     if host.endswith(".ngrok-free.app") or host.endswith(".ngrok.io") or host.endswith(".ngrok-free.dev"):
         out.setdefault("ngrok-skip-browser-warning", "true")
     if host.endswith(".loca.lt"):
@@ -1953,22 +2017,30 @@ def apply_tunnel_headers(
 
 
 def _force_abort_socket(sock: Any) -> None:
-    if sock is None:
-        return
-    try:
-        sock.shutdown(socket.SHUT_RDWR)
-    except OSError:
-        pass
-    try:
-        sock.close()
-    except OSError:
-        pass
-    # On Windows, http.client's makefile wrapper retains _io_refs so close() alone may not unblock recv()
-    try:
-        if hasattr(sock, "fileno") and sock.fileno() != -1 and hasattr(sock, "_real_close"):
-            sock._real_close()
-    except Exception:
-        pass
+    seen: set[int] = set()
+    cur = sock
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        nxt = getattr(cur, "socket", None)
+        try:
+            shutdown_fn = getattr(cur, "shutdown", None)
+            if callable(shutdown_fn):
+                shutdown_fn(socket.SHUT_RDWR)
+        except (OSError, AttributeError, ValueError):
+            pass
+        try:
+            close_fn = getattr(cur, "close", None)
+            if callable(close_fn):
+                close_fn()
+        except (OSError, AttributeError, ValueError):
+            pass
+        # On Windows, http.client's makefile wrapper retains _io_refs so close() alone may not unblock recv()
+        try:
+            if hasattr(cur, "fileno") and cur.fileno() != -1 and hasattr(cur, "_real_close"):
+                cur._real_close()
+        except Exception:
+            pass
+        cur = nxt if (nxt is not None and nxt is not cur) else None
 
 
 class _CancelHub:
@@ -1983,13 +2055,15 @@ class _CancelHub:
 
     def register(self, cancel_event: threading.Event, callback: Callable[[], None]) -> int:
         with self._cond:
+            was_empty = not self._entries
             eid = self._next_id
             self._next_id += 1
             self._entries[eid] = (cancel_event, callback)
             if self._thread is None or not self._thread.is_alive():
                 self._thread = threading.Thread(target=self._run, name="naiwa-http-cancel-hub", daemon=True)
                 self._thread.start()
-            self._cond.notify()
+            if was_empty or cancel_event.is_set():
+                self._cond.notify()
             return eid
 
     def unregister(self, eid: int) -> None:
@@ -2109,71 +2183,634 @@ class PinnedIPAdapter(HTTPAdapter):
 
 
 class _SocketTracker:
-    """Tracks live sockets created by an isolated Session so cancellation can abort blocked recv/connect."""
+    """Sticky thread-safe socket tracker so cancellation aborts in-flight connect/recv/reused sockets."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._socks: list[Any] = []
+        self._aborted = False
 
     def add(self, sock: Any) -> None:
         if sock is None:
             return
+        abort_now = False
         with self._lock:
-            self._socks.append(sock)
+            if self._aborted:
+                abort_now = True
+            elif sock not in self._socks:
+                self._socks.append(sock)
+        if abort_now:
+            _force_abort_socket(sock)
+
+    def is_aborted(self) -> bool:
+        with self._lock:
+            return self._aborted
 
     def abort_all(self) -> None:
         with self._lock:
+            self._aborted = True
             socks = list(self._socks)
             self._socks.clear()
         for s in socks:
-            _force_abort_socket(s)
+            try:
+                _force_abort_socket(s)
+            except Exception:
+                pass
+
+
+@contextlib.contextmanager
+def _bind_socket_tracker(tracker: _SocketTracker | None):
+    prev = getattr(_THREAD_LOCAL, "active_socket_tracker", None)
+    setattr(_THREAD_LOCAL, "active_socket_tracker", tracker)
+    try:
+        yield
+    finally:
+        setattr(_THREAD_LOCAL, "active_socket_tracker", prev)
+
+
+def _win_oserror(code: int) -> OSError:
+    """Build a native Windows OSError subclass (e.g. ConnectionRefusedError/TimeoutError) from a Winsock error code."""
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            msg = ctypes.FormatError(code)
+        except Exception:
+            msg = os.strerror(code)
+        return OSError(0, msg, None, code)
+    return OSError(code, os.strerror(code))
+
+
+_WIN_CONNECT_IN_PROGRESS: frozenset[int] = frozenset(
+    {
+        getattr(errno, "WSAEWOULDBLOCK", 10035),
+        getattr(errno, "WSAEINPROGRESS", 10036),
+        errno.EINPROGRESS,
+        errno.EWOULDBLOCK,
+    }
+)
+_WIN_CONNECT_ALREADY_CONNECTED: int = getattr(errno, "WSAEISCONN", 10056)
+
+
+def _create_tracked_connection(
+    address: tuple[str, int],
+    timeout: Any,
+    source_address: tuple[str, int] | None,
+    socket_options: Any,
+    tracker: _SocketTracker | None,
+) -> socket.socket:
+    """Establish a TCP socket, registering with `tracker` before connect and avoiding Windows SO_ERROR stalls."""
+    host, port = address
+    if host.startswith("["):
+        host = host.strip("[]")
+    err: OSError | None = None
+
+    # Short-circuit canonical IP literals (such as pinned IPs) to avoid redundant idna/getaddrinfo work.
+    addr_list: list[Any] | None = None
+    if "%" not in host:
+        try:
+            lit_ip = ipaddress.ip_address(host)
+        except ValueError:
+            lit_ip = None
+        if lit_ip is not None:
+            if lit_ip.version == 4:
+                addr_list = [(socket.AF_INET, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (str(lit_ip), port))]
+            elif lit_ip.version == 6 and _urllib3_util_conn.HAS_IPV6:
+                addr_list = [(socket.AF_INET6, socket.SOCK_STREAM, socket.IPPROTO_TCP, "", (str(lit_ip), port, 0, 0))]
+
+    if addr_list is None:
+        family = _urllib3_util_conn.allowed_gai_family()
+        try:
+            host.encode("idna")
+        except UnicodeError:
+            raise _urllib3_exc.LocationParseError(f"'{host}', label empty or too long") from None
+        addr_list = socket.getaddrinfo(host, port, family, socket.SOCK_STREAM)
+
+    eff_timeout = socket.getdefaulttimeout() if timeout is socket._GLOBAL_DEFAULT_TIMEOUT else timeout
+    use_win_select = (
+        os.name == "nt"
+        and not isinstance(eff_timeout, bool)
+        and isinstance(eff_timeout, (int, float))
+        and math.isfinite(eff_timeout)
+        and 0 < eff_timeout <= 2_147_483.0
+    )
+
+    for res in addr_list:
+        if tracker is not None and tracker.is_aborted():
+            raise OSError(errno.EBADF, "connection aborted")
+        af, socktype, proto, _canonname, sa = res
+        sock: socket.socket | None = None
+        try:
+            sock = socket.socket(af, socktype, proto)
+            if socket_options is not None:
+                for opt in socket_options:
+                    sock.setsockopt(*opt)
+            if source_address:
+                sock.bind(source_address)
+            if tracker is not None:
+                tracker.add(sock)
+            if use_win_select:
+                # On Windows, CPython's timed socket.connect() unconditionally calls
+                # getsockopt(SOL_SOCKET, SO_ERROR) after select(), which stalls for 15-25ms
+                # per connection under WFP/TUN drivers. Per Winsock2 select() semantics,
+                # writefds signals connect success and exceptfds signals connect failure.
+                sock.setblocking(False)
+                rc = sock.connect_ex(sa)
+                if rc in _WIN_CONNECT_IN_PROGRESS:
+                    try:
+                        if sock.fileno() < 0:
+                            raise OSError(errno.EBADF, "socket closed")
+                        _, writable, exceptional = select.select([], [sock], [sock], float(eff_timeout))
+                    except ValueError as exc:
+                        raise OSError(errno.EBADF, "socket closed") from exc
+                    if not writable and not exceptional:
+                        raise socket.timeout("timed out")
+                    if exceptional:
+                        so_err = int(sock.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR))
+                        if so_err:
+                            raise _win_oserror(so_err)
+                        if not writable:
+                            raise _win_oserror(int(getattr(errno, "WSAECONNREFUSED", 10061)))
+                elif rc != 0 and rc != _WIN_CONNECT_ALREADY_CONNECTED:
+                    raise _win_oserror(int(rc))
+                if tracker is not None and tracker.is_aborted():
+                    raise OSError(errno.EBADF, "connection aborted")
+                sock.settimeout(eff_timeout)
+            else:
+                if timeout is not socket._GLOBAL_DEFAULT_TIMEOUT:
+                    sock.settimeout(timeout)
+                sock.connect(sa)
+                if tracker is not None and tracker.is_aborted():
+                    raise OSError(errno.EBADF, "connection aborted")
+            err = None
+            return sock
+        except OSError as exc:
+            err = exc
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+        except BaseException:
+            if sock is not None:
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            raise
+    if err is not None:
+        try:
+            raise err
+        finally:
+            err = None
+    raise OSError("getaddrinfo returns an empty list")
+
+
+def _new_conn_with_optional_tracker(conn_self: Any, super_new_conn: Callable[[], socket.socket]) -> socket.socket:
+    tracker = getattr(_THREAD_LOCAL, "active_socket_tracker", None)
+    if tracker is None and os.name != "nt":
+        return super_new_conn()
+    try:
+        sock = _create_tracked_connection(
+            (conn_self._dns_host, conn_self.port),
+            conn_self.timeout,
+            conn_self.source_address,
+            conn_self.socket_options,
+            tracker,
+        )
+    except socket.gaierror as e:
+        raise _urllib3_exc.NameResolutionError(conn_self.host, conn_self, e) from e
+    except socket.timeout as e:
+        raise _urllib3_exc.ConnectTimeoutError(
+            conn_self,
+            f"Connection to {conn_self.host} timed out. (connect timeout={conn_self.timeout})",
+        ) from e
+    except OSError as e:
+        raise _urllib3_exc.NewConnectionError(
+            conn_self, f"Failed to establish a new connection: {e}"
+        ) from e
+    sys.audit("http.client.connect", conn_self, conn_self.host, conn_self.port)
+    return sock
+
+
+class _TrackingHTTPConnection(_urllib3_conn.HTTPConnection):
+    def _new_conn(self) -> socket.socket:
+        return _new_conn_with_optional_tracker(self, super()._new_conn)
+
+    def connect(self) -> None:
+        super().connect()
+        tracker = getattr(_THREAD_LOCAL, "active_socket_tracker", None)
+        if tracker is not None and self.sock is not None:
+            tracker.add(self.sock)
+
+    def putrequest(self, *args: Any, **kwargs: Any) -> Any:
+        tracker = getattr(_THREAD_LOCAL, "active_socket_tracker", None)
+        if tracker is not None and self.sock is not None:
+            tracker.add(self.sock)
+        return super().putrequest(*args, **kwargs)
+
+
+_SSL_SOCKET_TRACKER_LOCK = threading.Lock()
+_DEFAULT_TRACKED_SSL_SOCKET: type | None = None
+
+
+def _make_tracked_ssl_socket_cls(base_cls: type) -> type:
+    class _TrackedSSLSocket(base_cls):  # type: ignore[valid-type,misc]
+        _naiwa_tracked_ssl = True
+
+        @classmethod
+        def _create(cls, *args: Any, **kwargs: Any) -> Any:
+            ssl_sock = super()._create(*args, **kwargs)
+            tracker = getattr(_THREAD_LOCAL, "active_socket_tracker", None)
+            if tracker is not None:
+                tracker.add(ssl_sock)
+                if tracker.is_aborted():
+                    _force_abort_socket(ssl_sock)
+                    raise OSError(errno.EBADF, "connection aborted")
+            return ssl_sock
+
+        def do_handshake(self, *args: Any, **kwargs: Any) -> Any:
+            tracker = getattr(_THREAD_LOCAL, "active_socket_tracker", None)
+            if tracker is not None:
+                tracker.add(self)
+                if tracker.is_aborted():
+                    _force_abort_socket(self)
+                    raise OSError(errno.EBADF, "connection aborted")
+            try:
+                return super().do_handshake(*args, **kwargs)
+            except AttributeError as exc:
+                if tracker is not None and tracker.is_aborted():
+                    raise OSError(errno.EBADF, "connection aborted") from exc
+                raise
+
+    return _TrackedSSLSocket
+
+
+def _attach_ssl_socket_tracker(ctx: Any) -> None:
+    """Install an idempotent SSLSocket subclass registering with `_THREAD_LOCAL.active_socket_tracker` before handshake."""
+    global _DEFAULT_TRACKED_SSL_SOCKET
+    if ctx is None:
+        return
+    real_ctx = getattr(ctx, "_ctx", ctx)
+    with _SSL_SOCKET_TRACKER_LOCK:
+        base_cls = getattr(real_ctx, "sslsocket_class", None)
+        if not (isinstance(base_cls, type) and issubclass(base_cls, ssl.SSLSocket)):
+            return
+        if getattr(base_cls, "_naiwa_tracked_ssl", False):
+            return
+        if base_cls is ssl.SSLSocket:
+            if _DEFAULT_TRACKED_SSL_SOCKET is None:
+                _DEFAULT_TRACKED_SSL_SOCKET = _make_tracked_ssl_socket_cls(ssl.SSLSocket)
+            sub_cls = _DEFAULT_TRACKED_SSL_SOCKET
+        else:
+            # Dynamic per-context subclasses (e.g. truststore.SSLContext's local TruststoreSSLSocket)
+            # must NOT be retained in a global dict or every HTTPS context leaks two classes + an RLock forever.
+            sub_cls = _make_tracked_ssl_socket_cls(base_cls)
+        try:
+            real_ctx.sslsocket_class = sub_cls
+        except Exception:
+            pass
+
+
+def _prepare_tracking_ssl_context(conn_self: Any) -> list[tuple[str, Any]]:
+    """Ensure `ssl_context` (and HTTPS proxy `proxy_ssl_context`) uses tracked SSLSocket so TLS stalls cancel immediately."""
+    restorations: list[tuple[str, Any]] = []
+    tracker = getattr(_THREAD_LOCAL, "active_socket_tracker", None)
+    if tracker is None:
+        return restorations
+    try:
+        import urllib3.util.ssl_ as _u_ssl
+    except Exception:
+        return restorations
+
+    orig_ctx = getattr(conn_self, "ssl_context", None)
+    if orig_ctx is None:
+        try:
+            ctx = _u_ssl.create_urllib3_context(
+                ssl_version=_u_ssl.resolve_ssl_version(getattr(conn_self, "ssl_version", None)),
+                ssl_minimum_version=getattr(conn_self, "ssl_minimum_version", None),
+                ssl_maximum_version=getattr(conn_self, "ssl_maximum_version", None),
+                cert_reqs=_u_ssl.resolve_cert_reqs(getattr(conn_self, "cert_reqs", None)),
+            )
+            if (
+                not getattr(conn_self, "ca_certs", None)
+                and not getattr(conn_self, "ca_cert_dir", None)
+                and not getattr(conn_self, "ca_cert_data", None)
+                and hasattr(ctx, "load_default_certs")
+            ):
+                ctx.load_default_certs()
+            _attach_ssl_socket_tracker(ctx)
+            conn_self.ssl_context = ctx
+            restorations.append(("ssl_context", None))
+        except Exception:
+            pass
+    else:
+        _attach_ssl_socket_tracker(orig_ctx)
+
+    # Also track TLS handshake to an HTTPS forward/tunneling proxy (including default `proxy_config.ssl_context is None`)
+    if getattr(conn_self, "_tunnel_host", None) and getattr(conn_self, "_tunnel_scheme", "") == "https":
+        px_cfg = getattr(conn_self, "proxy_config", None)
+        px_ctx = getattr(px_cfg, "ssl_context", None) if px_cfg is not None else None
+        if px_ctx is not None:
+            _attach_ssl_socket_tracker(px_ctx)
+        elif px_cfg is not None and hasattr(px_cfg, "_replace"):
+            try:
+                px_ctx = _u_ssl.create_urllib3_context(
+                    ssl_version=_u_ssl.resolve_ssl_version(getattr(conn_self, "ssl_version", None)),
+                    ssl_minimum_version=getattr(conn_self, "ssl_minimum_version", None),
+                    ssl_maximum_version=getattr(conn_self, "ssl_maximum_version", None),
+                    cert_reqs=_u_ssl.resolve_cert_reqs(getattr(conn_self, "cert_reqs", None)),
+                )
+                ca_certs = getattr(conn_self, "ca_certs", None)
+                ca_cert_dir = getattr(conn_self, "ca_cert_dir", None)
+                ca_cert_data = getattr(conn_self, "ca_cert_data", None)
+                if ca_certs or ca_cert_dir or ca_cert_data:
+                    px_ctx.load_verify_locations(ca_certs, ca_cert_dir, ca_cert_data)
+                elif hasattr(px_ctx, "load_default_certs"):
+                    px_ctx.load_default_certs()
+                _attach_ssl_socket_tracker(px_ctx)
+                conn_self.proxy_config = px_cfg._replace(ssl_context=px_ctx)
+                restorations.append(("proxy_config", px_cfg))
+            except Exception:
+                pass
+    return restorations
+
+
+class _TrackingHTTPSConnection(_urllib3_conn.HTTPSConnection):
+    def _new_conn(self) -> socket.socket:
+        return _new_conn_with_optional_tracker(self, super()._new_conn)
+
+    def connect(self) -> None:
+        restorations = _prepare_tracking_ssl_context(self)
+        try:
+            super().connect()
+        finally:
+            for attr_name, orig_val in restorations:
+                try:
+                    setattr(self, attr_name, orig_val)
+                except Exception:
+                    pass
+        tracker = getattr(_THREAD_LOCAL, "active_socket_tracker", None)
+        if tracker is not None and self.sock is not None:
+            tracker.add(self.sock)
+
+    def putrequest(self, *args: Any, **kwargs: Any) -> Any:
+        tracker = getattr(_THREAD_LOCAL, "active_socket_tracker", None)
+        if tracker is not None and self.sock is not None:
+            tracker.add(self.sock)
+        return super().putrequest(*args, **kwargs)
+
+
+class _TrackingHTTPConnectionPool(HTTPConnectionPool):
+    ConnectionCls = _TrackingHTTPConnection
+
+
+class _TrackingHTTPSConnectionPool(HTTPSConnectionPool):
+    ConnectionCls = _TrackingHTTPSConnection
+
+
+_TRACKING_SOCKS_POOLS_LOCK = threading.Lock()
+_TRACKING_SOCKS_POOLS: tuple[Any, Any, Any, Any] | None = None
+
+
+def _create_tracked_socks_connection(conn_self: Any, tracker: _SocketTracker, socks_mod: Any) -> Any:
+    """Establish a SOCKS-proxied socket while registering with `tracker` before handshake so cancel aborts immediately."""
+    opts = conn_self._socks_options
+    remote_host = str(conn_self.host or "")
+    remote_port = conn_self.port
+    if remote_host.startswith("["):
+        remote_host = remote_host.strip("[]")
+    proxy_addr = str(opts.get("proxy_host") or "")
+    if proxy_addr.startswith("["):
+        proxy_addr = proxy_addr.strip("[]")
+    proxy_port = opts.get("proxy_port")
+    eff_timeout = socket.getdefaulttimeout() if conn_self.timeout is socket._GLOBAL_DEFAULT_TIMEOUT else conn_self.timeout
+    socks_secrets: list[str] = []
+    for raw_cred in (opts.get("username"), opts.get("password")):
+        if isinstance(raw_cred, str) and len(raw_cred) >= 4:
+            socks_secrets.append(raw_cred)
+            dec_c = urllib.parse.unquote(raw_cred)
+            if dec_c and dec_c != raw_cred and len(dec_c) >= 4:
+                socks_secrets.append(dec_c)
+    socks_secret_tuple = tuple(dict.fromkeys(socks_secrets))
+
+    def _safe_socks_err(val: Any) -> str:
+        raw_s = str(val)
+        return redact_text(raw_s, extra_secrets=socks_secret_tuple) if socks_secret_tuple else redact_text(raw_s)
+
+    try:
+        err: Exception | None = None
+        for af, socktype, proto, _canon, sa in socket.getaddrinfo(proxy_addr, proxy_port, 0, socket.SOCK_STREAM):
+            if tracker.is_aborted():
+                raise OSError(errno.EBADF, "connection aborted")
+            sock = None
+            try:
+                sock = socks_mod.socksocket(af, socktype, proto)
+                if conn_self.socket_options:
+                    for opt in conn_self.socket_options:
+                        sock.setsockopt(*opt)
+                if eff_timeout is None or (
+                    not isinstance(eff_timeout, bool) and isinstance(eff_timeout, (int, float))
+                ):
+                    sock.settimeout(eff_timeout)
+                if opts.get("socks_version"):
+                    # Bind resolved proxy IP matching `af` so dual-stack hostnames never mismatch socket family
+                    resolved_proxy_ip = str(sa[0]) if sa else proxy_addr
+                    sock.set_proxy(
+                        opts["socks_version"],
+                        resolved_proxy_ip,
+                        proxy_port,
+                        opts.get("rdns", True),
+                        opts.get("username"),
+                        opts.get("password"),
+                    )
+                if conn_self.source_address:
+                    sock.bind(conn_self.source_address)
+                tracker.add(sock)
+                sock.connect((remote_host, remote_port))
+                if tracker.is_aborted():
+                    raise OSError(errno.EBADF, "connection aborted")
+                return sock
+            except (OSError, socks_mod.ProxyError) as exc:
+                err = exc
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+            except BaseException:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except OSError:
+                        pass
+                raise
+        if err is not None:
+            raise err
+        raise OSError("getaddrinfo returns an empty list")
+    except socket.timeout as e:
+        raise _urllib3_exc.ConnectTimeoutError(
+            conn_self,
+            f"Connection to {conn_self.host} timed out. (connect timeout={conn_self.timeout})",
+        ) from e
+    except socks_mod.ProxyError as e:
+        sock_err = getattr(e, "socket_err", None)
+        if sock_err is not None:
+            if isinstance(sock_err, socket.timeout):
+                raise _urllib3_exc.ConnectTimeoutError(
+                    conn_self,
+                    f"Connection to {conn_self.host} timed out. (connect timeout={conn_self.timeout})",
+                ) from e
+            raise _urllib3_exc.NewConnectionError(
+                conn_self, f"Failed to establish a new connection: {_safe_socks_err(sock_err)}"
+            ) from e
+        raise _urllib3_exc.NewConnectionError(
+            conn_self, f"Failed to establish a new connection: {_safe_socks_err(e)}"
+        ) from e
+    except OSError as e:
+        raise _urllib3_exc.NewConnectionError(
+            conn_self, f"Failed to establish a new connection: {_safe_socks_err(e)}"
+        ) from e
+
+
+def _get_tracking_socks_pools() -> tuple[Any, Any, Any, Any] | None:
+    """Lazily construct tracking SOCKS pool subclasses without importing PySocks unless a SOCKS proxy is used."""
+    global _TRACKING_SOCKS_POOLS
+    if _TRACKING_SOCKS_POOLS is not None:
+        return _TRACKING_SOCKS_POOLS
+    with _TRACKING_SOCKS_POOLS_LOCK:
+        if _TRACKING_SOCKS_POOLS is not None:
+            return _TRACKING_SOCKS_POOLS
+        try:
+            import socks as _socks_mod  # type: ignore[import-not-found]
+            import urllib3.contrib.socks as _u_socks
+        except Exception:
+            return None
+
+        class _TrackingSOCKSConnection(_u_socks.SOCKSConnection):
+            def _new_conn(self) -> Any:
+                tracker = getattr(_THREAD_LOCAL, "active_socket_tracker", None)
+                if tracker is None:
+                    return super()._new_conn()
+                return _create_tracked_socks_connection(self, tracker, _socks_mod)
+
+            def connect(self) -> None:
+                super().connect()
+                tracker = getattr(_THREAD_LOCAL, "active_socket_tracker", None)
+                if tracker is not None and self.sock is not None:
+                    tracker.add(self.sock)
+
+            def putrequest(self, *args: Any, **kwargs: Any) -> Any:
+                tracker = getattr(_THREAD_LOCAL, "active_socket_tracker", None)
+                if tracker is not None and self.sock is not None:
+                    tracker.add(self.sock)
+                return super().putrequest(*args, **kwargs)
+
+        class _TrackingSOCKSHTTPSConnection(_u_socks.SOCKSHTTPSConnection):
+            def _new_conn(self) -> Any:
+                tracker = getattr(_THREAD_LOCAL, "active_socket_tracker", None)
+                if tracker is None:
+                    return super()._new_conn()
+                return _create_tracked_socks_connection(self, tracker, _socks_mod)
+
+            def connect(self) -> None:
+                restorations = _prepare_tracking_ssl_context(self)
+                try:
+                    super().connect()
+                finally:
+                    for attr_name, orig_val in restorations:
+                        try:
+                            setattr(self, attr_name, orig_val)
+                        except Exception:
+                            pass
+                tracker = getattr(_THREAD_LOCAL, "active_socket_tracker", None)
+                if tracker is not None and self.sock is not None:
+                    tracker.add(self.sock)
+
+            def putrequest(self, *args: Any, **kwargs: Any) -> Any:
+                tracker = getattr(_THREAD_LOCAL, "active_socket_tracker", None)
+                if tracker is not None and self.sock is not None:
+                    tracker.add(self.sock)
+                return super().putrequest(*args, **kwargs)
+
+        class _TrackingSOCKSHTTPConnectionPool(_u_socks.SOCKSHTTPConnectionPool):
+            ConnectionCls = _TrackingSOCKSConnection
+
+        class _TrackingSOCKSHTTPSConnectionPool(_u_socks.SOCKSHTTPSConnectionPool):
+            ConnectionCls = _TrackingSOCKSHTTPSConnection
+
+        _TRACKING_SOCKS_POOLS = (
+            _u_socks.SOCKSHTTPConnectionPool,
+            _u_socks.SOCKSHTTPSConnectionPool,
+            _TrackingSOCKSHTTPConnectionPool,
+            _TrackingSOCKSHTTPSConnectionPool,
+        )
+        return _TRACKING_SOCKS_POOLS
+
+
+def _patch_tracking_pool_classes(manager: Any) -> None:
+    """Install tracking HTTP/HTTPS and SOCKS pools so cancellation aborts in-flight sockets across all proxy types."""
+    if manager is None or not hasattr(manager, "pool_classes_by_scheme"):
+        return
+    pcs = dict(manager.pool_classes_by_scheme)
+    changed = False
+    http_cls = pcs.get("http")
+    https_cls = pcs.get("https")
+    if http_cls is HTTPConnectionPool:
+        pcs["http"] = _TrackingHTTPConnectionPool
+        changed = True
+    if https_cls is HTTPSConnectionPool:
+        pcs["https"] = _TrackingHTTPSConnectionPool
+        changed = True
+    if (
+        (http_cls is not None and getattr(http_cls, "__name__", "") == "SOCKSHTTPConnectionPool")
+        or (https_cls is not None and getattr(https_cls, "__name__", "") == "SOCKSHTTPSConnectionPool")
+    ):
+        socks_pools = _get_tracking_socks_pools()
+        if socks_pools is not None:
+            orig_sh, orig_shs, trk_sh, trk_shs = socks_pools
+            if http_cls is orig_sh:
+                pcs["http"] = trk_sh
+                changed = True
+            if https_cls is orig_shs:
+                pcs["https"] = trk_shs
+                changed = True
+    if changed:
+        manager.pool_classes_by_scheme = pcs
+
+
+class _TrackingHTTPAdapter(HTTPAdapter):
+    def init_poolmanager(self, connections: int, maxsize: int, block: bool = False, **kw: Any) -> None:
+        super().init_poolmanager(connections, maxsize, block=block, **kw)
+        _patch_tracking_pool_classes(self.poolmanager)
+
+    def proxy_manager_for(self, proxy: Any, **proxy_kwargs: Any) -> Any:
+        pm = super().proxy_manager_for(proxy, **proxy_kwargs)
+        _patch_tracking_pool_classes(pm)
+        return pm
+
+
+class _TrackingPinnedIPAdapter(PinnedIPAdapter):
+    def init_poolmanager(self, connections: int, maxsize: int, block: bool = False, **kw: Any) -> None:
+        super().init_poolmanager(connections, maxsize, block=block, **kw)
+        _patch_tracking_pool_classes(self.poolmanager)
+
+    def proxy_manager_for(self, proxy: Any, **proxy_kwargs: Any) -> Any:
+        pm = super().proxy_manager_for(proxy, **proxy_kwargs)
+        _patch_tracking_pool_classes(pm)
+        return pm
 
 
 def _make_tracking_adapter(
-    tracker: _SocketTracker,
+    tracker: _SocketTracker | None = None,
     *,
     orig_host: str = "",
     is_https: bool = False,
 ) -> HTTPAdapter:
-    class _TrackHTTPConn(_urllib3_conn.HTTPConnection):
-        def connect(self) -> None:
-            super().connect()
-            tracker.add(self.sock)
-
-    class _TrackHTTPSConn(_urllib3_conn.HTTPSConnection):
-        def connect(self) -> None:
-            super().connect()
-            tracker.add(self.sock)
-
-    class _TrackHTTPPool(HTTPConnectionPool):
-        ConnectionCls = _TrackHTTPConn
-
-    class _TrackHTTPSPool(HTTPSConnectionPool):
-        ConnectionCls = _TrackHTTPSConn
-
-    base_cls = PinnedIPAdapter if orig_host else HTTPAdapter
-
-    class _TrackingAdapter(base_cls):  # type: ignore[valid-type,misc]
-        def _patch_pool_classes(self, manager: Any) -> None:
-            if manager is None:
-                return
-            pcs = dict(manager.pool_classes_by_scheme)
-            pcs["http"] = _TrackHTTPPool
-            pcs["https"] = _TrackHTTPSPool
-            manager.pool_classes_by_scheme = pcs
-
-        def init_poolmanager(self, connections: int, maxsize: int, block: bool = False, **kw: Any) -> None:
-            super().init_poolmanager(connections, maxsize, block=block, **kw)
-            self._patch_pool_classes(self.poolmanager)
-
-        def proxy_manager_for(self, proxy: Any, **proxy_kwargs: Any) -> Any:
-            pm = super().proxy_manager_for(proxy, **proxy_kwargs)
-            self._patch_pool_classes(pm)
-            return pm
-
+    del tracker  # tracking is bound per-call via _bind_socket_tracker on the pooled adapter
     if orig_host:
-        return _TrackingAdapter(orig_host, is_https=is_https, pool_connections=4, pool_maxsize=4)
-    return _TrackingAdapter(pool_connections=4, pool_maxsize=4)
+        return _TrackingPinnedIPAdapter(orig_host, is_https=is_https, pool_connections=8, pool_maxsize=16)
+    return _TrackingHTTPAdapter(pool_connections=8, pool_maxsize=16)
 
 
 def prepare_pinned_url_and_headers(
@@ -2258,9 +2895,9 @@ def _get_thread_session(
     _disable_session_cookies(sess)
     if orig_host:
         scheme_key = "https://" if is_https else "http://"
-        sess.mount(scheme_key, PinnedIPAdapter(orig_host, is_https=is_https))
+        sess.mount(scheme_key, _TrackingPinnedIPAdapter(orig_host, is_https=is_https))
     else:
-        adapter = HTTPAdapter(pool_connections=8, pool_maxsize=16)
+        adapter = _TrackingHTTPAdapter(pool_connections=8, pool_maxsize=16)
         sess.mount("https://", adapter)
         sess.mount("http://", adapter)
     pool[key] = sess
@@ -2327,81 +2964,63 @@ def execute_cancellable_request(
     trust_env: bool = False,
     **kwargs: Any,
 ) -> requests.Response:
-    """Execute an HTTP request on an isolated Session with socket-level abort on `cancel_event`."""
+    """Execute an HTTP request on a pooled cookie-less Session with instant socket-level abort on `cancel_event`."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("已取消云端请求")
+    if orig_host:
+        try:
+            pinned_host = urllib.parse.urlsplit(url).hostname or ""
+        except ValueError:
+            pinned_host = ""
+        sess_key = f"direct:{'https' if is_https else 'http'}:{orig_host}:{pinned_host}"
+        px_fp = ""
+    elif proxies:
+        px_fp = _proxy_fingerprint(proxies)
+        sess_key = f"proxy:{px_fp}"
+    else:
+        sess_key = "direct:plain"
+        px_fp = ""
+    if trust_env:
+        sess_key = f"{sess_key}:env"
+
+    sess = _get_thread_session(
+        key=sess_key,
+        orig_host=orig_host,
+        is_https=is_https,
+        trust_env=trust_env,
+        proxy_fingerprint=px_fp,
+    )
     if cancel_event is None:
-        sess = _make_isolated_session(orig_host=orig_host, is_https=is_https, trust_env=trust_env)
         try:
             return sess.request(method, url, headers=headers, proxies=proxies, **kwargs)
-        finally:
-            if not kwargs.get("stream"):
-                _close_session_safely(sess)
-    if cancel_event.is_set():
-        raise InterruptedError("已取消云端请求")
+        except _RETRYABLE_NET_ERRORS:
+            reset_thread_session(sess_key)
+            raise
+
     tracker = _SocketTracker()
-    sess = _make_isolated_session(
-        orig_host=orig_host, is_https=is_https, trust_env=trust_env, tracker=tracker
-    )
-    req_box: dict[str, Any] = {}
-    req_done = threading.Event()
     aborted = threading.Event()
 
     def _abort_now() -> None:
         aborted.set()
         tracker.abort_all()
-        try:
-            for adapter in list(sess.adapters.values()):
-                pm = getattr(adapter, "poolmanager", None)
-                if pm is not None:
-                    pm.clear()
-                pms = getattr(adapter, "proxy_manager", None)
-                if isinstance(pms, dict):
-                    for p_mgr in list(pms.values()):
-                        try:
-                            p_mgr.clear()
-                        except Exception:
-                            pass
-        except Exception:
-            pass
 
-    def _do_req() -> None:
+    with CancellableRequestScope(cancel_event) as scope:
+        scope.attach_aborter(_abort_now)
         try:
-            r = sess.request(method, url, headers=headers, proxies=proxies, **kwargs)
-            if aborted.is_set() or cancel_event.is_set():
-                CancellableRequestScope._force_close(r)
-            else:
-                req_box["resp"] = r
+            with _bind_socket_tracker(tracker):
+                resp = sess.request(method, url, headers=headers, proxies=proxies, **kwargs)
         except BaseException as exc:
-            req_box["exc"] = exc
-        finally:
-            if aborted.is_set() or cancel_event.is_set():
-                _close_session_safely(sess)
-            req_done.set()
-
-    req_th = threading.Thread(target=_do_req, name="naiwa-http-req", daemon=True)
-    req_th.start()
-    while not req_done.wait(timeout=0.02):
-        if cancel_event.is_set():
-            _abort_now()
-            req_th.join(timeout=0.5)
-            raise InterruptedError("已取消云端请求")
-    if "exc" in req_box:
-        _close_session_safely(sess)
+            if cancel_event.is_set() or aborted.is_set():
+                reset_thread_session(sess_key)
+                raise InterruptedError("已取消云端请求") from exc
+            if isinstance(exc, _RETRYABLE_NET_ERRORS):
+                reset_thread_session(sess_key)
+            raise
         if cancel_event.is_set() or aborted.is_set():
-            raise InterruptedError("已取消云端请求") from req_box["exc"]
-        raise req_box["exc"]
-    # Cancellation may land after the request thread has already finished (or was aborted
-    # mid-flight by `_abort_now`), in which case `_do_req` closes the response without
-    # storing it in `req_box`. Treat that as cancellation instead of raising KeyError.
-    if "resp" not in req_box or cancel_event.is_set() or aborted.is_set():
-        _close_session_safely(sess)
-        raise InterruptedError("已取消云端请求")
-    resp = req_box["resp"]
-    if kwargs.get("stream"):
-        # Attach cleanup hook so closing the streamed response releases the isolated session cleanly
-        setattr(resp, "_naiwa_isolated_sess", sess)
-    else:
-        _close_session_safely(sess)
-    return resp
+            CancellableRequestScope._force_close(resp)
+            reset_thread_session(sess_key)
+            raise InterruptedError("已取消云端请求")
+        return resp
 
 
 def _set_raw_socket_timeout(resp: requests.Response, timeout_sec: float) -> None:
@@ -2470,6 +3089,8 @@ def _iter_raw_chunks(
             if isinstance(first, (bytes, bytearray)):
                 use_raw_read = True
                 if not first:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("已取消云端请求")
                     return
                 last_t = time.monotonic()
                 if wall_deadline is not None and last_t >= wall_deadline:
@@ -2492,6 +3113,8 @@ def _iter_raw_chunks(
                     except TypeError:
                         chunk = _raw_fn(chunk_size)
                     if not chunk:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise InterruptedError("已取消云端请求")
                         break
                     last_t = time.monotonic()
                     if wall_deadline is not None and last_t >= wall_deadline:
@@ -2749,7 +3372,7 @@ def _decompress_brotli(raw_iter: Any, max_bytes: int) -> bytes:
         if not decomp.is_finished():
             raise RuntimeError("响应 Brotli 解压数据不完整或已损坏。")
         return b"".join(out_chunks)
-    except RuntimeError:
+    except (RuntimeError, InterruptedError, TimeoutError, requests.RequestException, _urllib3_exc.HTTPError, OSError):
         raise
     except Exception as exc:
         raise RuntimeError(f"响应 Brotli 解压失败：{exc}") from exc
@@ -2958,7 +3581,7 @@ def _decompress_zstd(raw_iter: Any, max_bytes: int) -> bytes:
         if src.has_unread_data() or not src.tracker.is_clean_eof():
             raise RuntimeError("响应 Zstd 解压数据不完整或已损坏。")
         return b"".join(out_chunks)
-    except RuntimeError:
+    except (RuntimeError, InterruptedError, TimeoutError, requests.RequestException, _urllib3_exc.HTTPError, OSError):
         raise
     except Exception as exc:
         raise RuntimeError(f"响应 Zstd 解压失败：{exc}") from exc
@@ -3036,8 +3659,10 @@ def decode_response_content(
         for enc in reversed(encodings):
             cur = _decompress_bytes_single(cur, enc, limit)
         return cur
-    except (RuntimeError, TimeoutError, InterruptedError):
+    except (RuntimeError, TimeoutError, InterruptedError) as exc:
         CancellableRequestScope._force_close(resp)
+        if not isinstance(exc, InterruptedError) and cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("已取消云端请求") from exc
         raise
 
 
@@ -3076,16 +3701,16 @@ def extract_trace_ids(headers: Any = None, body: Any = None) -> dict[str, str]:
     if isinstance(body, dict):
         for key in ("request_id", "task_id", "id", "generation_id", "trace_id"):
             val = body.get(key)
-            if isinstance(val, (str, int)) and str(val).strip():
+            if isinstance(val, (str, int)) and not isinstance(val, bool) and str(val).strip():
                 out[f"body_{key}"] = str(val).strip()
         if isinstance(body.get("output"), dict):
             tid = body["output"].get("task_id")
-            if tid:
+            if isinstance(tid, (str, int)) and not isinstance(tid, bool) and str(tid).strip():
                 out["body_task_id"] = str(tid).strip()
         if isinstance(body.get("data"), dict):
             for key in ("task_id", "id", "request_id"):
                 val = body["data"].get(key)
-                if val:
+                if isinstance(val, (str, int)) and not isinstance(val, bool) and str(val).strip():
                     out.setdefault(f"body_{key}", str(val).strip())
     return out
 
@@ -3133,6 +3758,18 @@ def _extract_nested_error_msg(payload: Any, *, _depth: int = 0) -> str:
                 v = err.get(k)
                 if isinstance(v, str) and v.strip():
                     return v.strip()
+                if isinstance(v, (dict, list)):
+                    nested_v = _extract_nested_error_msg(v, _depth=_depth + 1)
+                    if nested_v:
+                        return nested_v
+            if err.get("error"):
+                nested_err = _extract_nested_error_msg(err["error"], _depth=_depth + 1)
+                if nested_err:
+                    return nested_err
+        elif isinstance(err, list) and err:
+            extracted = _extract_nested_error_msg(err, _depth=_depth + 1)
+            if extracted:
+                return extracted
         elif isinstance(err, str) and err.strip():
             return err.strip()
         errs = payload.get("errors")
@@ -3373,7 +4010,7 @@ def detect_embedded_error(
             if str(raw_bcode).strip() != "":
                 try:
                     bcode = int(raw_bcode)
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     bcode = -1
                 if bcode != 0:
                     msg = str(base_resp.get("status_msg") or f"MiniMax 错误码 {bcode}")
@@ -3402,7 +4039,7 @@ def detect_embedded_error(
             try:
                 num_code = int(code_val)
                 is_neg_num = num_code < 0
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 num_code = None
 
             semantic_err_code = any(
@@ -3484,11 +4121,73 @@ def _strip_url_query(url: str) -> str:
     return redact_text(str(url or ""))
 
 
-def _translate_request_exception(exc: Exception, url: str) -> str:
+_PROXY_SINGLE_USERINFO_RE = re.compile(
+    r"((?:https?|socks(?:4a?|5h?)?)://)([^/\s,;\"'<>()\[\]{}]+)@",
+    re.IGNORECASE,
+)
+
+
+def _collect_request_secrets(
+    url: str,
+    headers: dict[str, str] | None = None,
+    params: dict[str, Any] | None = None,
+    proxies: dict[str, str] | None = None,
+) -> tuple[str, ...]:
+    """Collect ephemeral credentials from URL query, `params`, sensitive headers, and proxy URLs for redaction."""
+    secrets: list[str] = []
+    q_secs, _ = extract_url_query_secrets(url)
+    secrets.extend(q_secs)
+    if isinstance(params, dict):
+        for pk, pv in params.items():
+            if str(pk).lower() in URL_SECRET_QUERY_KEYS and pv is not None:
+                val = str(pv).strip()
+                if len(val) >= 4 and val != "***" and not val.startswith("****"):
+                    secrets.append(val)
+    if isinstance(headers, dict):
+        for hk, hv in headers.items():
+            hl = str(hk).lower()
+            if hl in ("referer", "origin", "model"):
+                continue
+            if hl in SENSITIVE_HEADERS_LOWER or hl.endswith(_SENSITIVE_HEADER_SUFFIXES):
+                raw_v = str(hv or "").strip()
+                if not raw_v:
+                    continue
+                if hl in ("authorization", "proxy-authorization"):
+                    parts = raw_v.split(None, 1)
+                    token = parts[1].strip() if len(parts) == 2 else raw_v
+                    if len(token) >= 4:
+                        secrets.append(token)
+                elif len(raw_v) >= 4:
+                    secrets.append(raw_v)
+    if isinstance(proxies, dict):
+        for px_url in proxies.values():
+            if not isinstance(px_url, str) or "@" not in px_url:
+                continue
+            try:
+                pp = urllib.parse.urlsplit(px_url)
+            except ValueError:
+                continue
+            for raw_cred in (pp.username, pp.password):
+                if not raw_cred:
+                    continue
+                if len(raw_cred) >= 4:
+                    secrets.append(raw_cred)
+                dec_cred = urllib.parse.unquote(raw_cred)
+                if dec_cred and dec_cred != raw_cred and len(dec_cred) >= 4:
+                    secrets.append(dec_cred)
+    return tuple(dict.fromkeys(secrets))
+
+
+def _translate_request_exception(
+    exc: Exception,
+    url: str,
+    *,
+    extra_secrets: tuple[str, ...] = (),
+) -> str:
     msg = str(exc)
     low = msg.lower()
-    safe_url = redact_text(_strip_url_query(url))
-    safe_msg = redact_text(msg)
+    safe_url = _PROXY_SINGLE_USERINFO_RE.sub(r"\1***@", redact_text(_strip_url_query(url), extra_secrets=extra_secrets))
+    safe_msg = _PROXY_SINGLE_USERINFO_RE.sub(r"\1***@", redact_text(msg, extra_secrets=extra_secrets))
     if isinstance(exc, UnicodeEncodeError) or "latin-1" in low and "can't encode" in low:
         return "请求头或 API Key 包含不支持的中文或非英文字符，请核对后重试。"
     if isinstance(exc, requests.exceptions.InvalidSchema) and "socks" in low:
@@ -3520,6 +4219,8 @@ def safe_http_stream(
 ):
     """Send a single-hop streaming request, honoring proxy-first order, cookie isolation & origin-scoped tunnel headers."""
     inject_system_truststore()
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("已取消云端请求")
     kwargs["allow_redirects"] = False
     merged_hdrs = dict(headers) if headers else {}
     merged_hdrs.setdefault("User-Agent", DEFAULT_USER_AGENT)
@@ -3536,7 +4237,7 @@ def safe_http_stream(
             read_to = min(read_to, max(0.05, float(wall_timeout)))
         kwargs["timeout"] = (min(12.0, read_to), read_to)
 
-    use_proxy, safe_cands, block_reason = resolve_request_targets(
+    use_proxy, proxies, safe_cands, block_reason = _resolve_request_targets_with_proxies(
         url,
         allow_loopback=allow_loopback,
         allow_private_lan=allow_private_lan,
@@ -3545,39 +4246,54 @@ def safe_http_stream(
         raise RuntimeError(block_reason or "接口地址未通过安全校验（已拦截非法或内网地址）。")
 
     if use_proxy:
-        proxies = resolve_proxy_config(url)
         px_fp = _proxy_fingerprint(proxies)
-        sess = _get_thread_session(key="proxy", trust_env=False, proxy_fingerprint=px_fp)
-        with CancellableRequestScope(cancel_event) as scope:
-            try:
-                with sess.request(
-                    method, url, headers=merged_hdrs, proxies=proxies, stream=True, **kwargs
-                ) as resp:
-                    scope.attach_response(resp)
-                    yield resp
-            except _RETRYABLE_NET_ERRORS:
-                reset_thread_session("proxy")
-                raise
-        return
-
-    ip_to_use = pinned_ip
-    if not ip_to_use:
-        ip_to_use = safe_cands[0]
+        sess_key = f"proxy:{px_fp}"
+        sess = _get_thread_session(key=sess_key, trust_env=False, proxy_fingerprint=px_fp)
+        req_url = url
+        req_hdrs = merged_hdrs
+        req_proxies: dict[str, str] | None = proxies
     else:
-        lit = _parse_literal_ip_strict(ip_to_use)
-        if lit is None or not _is_ip_allowed(lit, allow_loopback=allow_loopback, allow_private_lan=allow_private_lan):
-            raise RuntimeError("接口地址未通过安全校验（已拦截非法或内网地址）。")
+        ip_to_use = pinned_ip
+        if not ip_to_use:
+            ip_to_use = safe_cands[0]
+        else:
+            lit = _parse_literal_ip_strict(ip_to_use)
+            if lit is None or not _is_ip_allowed(lit, allow_loopback=allow_loopback, allow_private_lan=allow_private_lan):
+                raise RuntimeError("接口地址未通过安全校验（已拦截非法或内网地址）。")
+        req_url, orig_host, is_https, req_hdrs = prepare_pinned_url_and_headers(url, ip_to_use, merged_hdrs)
+        sess_key = f"direct:{'https' if is_https else 'http'}:{orig_host}:{ip_to_use}"
+        sess = _get_thread_session(key=sess_key, orig_host=orig_host, is_https=is_https, trust_env=False)
+        req_proxies = None
 
-    pinned_url, orig_host, is_https, pinned_hdrs = prepare_pinned_url_and_headers(url, ip_to_use, merged_hdrs)
-    sess_key = f"direct:{'https' if is_https else 'http'}:{orig_host}:{ip_to_use}"
-    sess = _get_thread_session(key=sess_key, orig_host=orig_host, is_https=is_https, trust_env=False)
+    tracker = _SocketTracker() if cancel_event is not None else None
+    aborted = threading.Event()
     with CancellableRequestScope(cancel_event) as scope:
+        if tracker is not None:
+            def _abort_stream() -> None:
+                aborted.set()
+                tracker.abort_all()
+
+            scope.attach_aborter(_abort_stream)
         try:
-            with sess.request(method, pinned_url, headers=pinned_hdrs, stream=True, **kwargs) as resp:
+            with _bind_socket_tracker(tracker):
+                resp_cm = sess.request(
+                    method, req_url, headers=req_hdrs, proxies=req_proxies, stream=True, **kwargs
+                )
+            with resp_cm as resp:
                 scope.attach_response(resp)
+                if cancel_event is not None and (cancel_event.is_set() or aborted.is_set()):
+                    CancellableRequestScope._force_close(resp)
+                    reset_thread_session(sess_key)
+                    raise InterruptedError("已取消云端请求")
                 yield resp
-        except _RETRYABLE_NET_ERRORS:
-            reset_thread_session(sess_key)
+        except BaseException as exc:
+            if cancel_event is not None and (cancel_event.is_set() or aborted.is_set()):
+                reset_thread_session(sess_key)
+                if isinstance(exc, InterruptedError):
+                    raise
+                raise InterruptedError("已取消云端请求") from exc
+            if isinstance(exc, _RETRYABLE_NET_ERRORS):
+                reset_thread_session(sess_key)
             raise
 
 
@@ -3624,12 +4340,12 @@ def request_with_policy(
         allowed_origins=cf_access_origins,
         allow_cf_access_env=allow_cf_access_env,
     )
-    use_proxy, candidates, block_reason = resolve_request_targets(
+    use_proxy, proxies, candidates, block_reason = _resolve_request_targets_with_proxies(
         url,
         allow_loopback=allow_loopback,
         allow_private_lan=allow_private_lan,
     )
-    proxies = resolve_proxy_config(url) if use_proxy else {}
+    req_secrets = _collect_request_secrets(url, merged_hdrs, params, proxies=proxies)
     px_fp = _proxy_fingerprint(proxies) if use_proxy else ""
     if not candidates:
         raise RuntimeError(block_reason or "云端接口地址未通过安全校验（已拦截非法或内网地址）。")
@@ -3670,7 +4386,9 @@ def request_with_policy(
             return base_timeout
         rem = deadline - time.time()
         if rem <= 0:
-            raise RuntimeError(_translate_request_exception(TimeoutError("deadline exceeded"), url))
+            raise RuntimeError(
+                _translate_request_exception(TimeoutError("deadline exceeded"), url, extra_secrets=req_secrets)
+            )
         return (max(0.05, min(base_timeout[0], rem)), max(0.05, min(base_timeout[1], rem)))
 
     attempts = 0
@@ -3686,44 +4404,37 @@ def request_with_policy(
         attempt_timeout = _clamped_timeout()
         attempts += 1
         pinned_ip = candidates[min(ip_idx, len(candidates) - 1)]
-        try:
-            with CancellableRequestScope(cancel_event) as scope:
+        if use_proxy:
+            req_url = url
+            req_hdrs = merged_hdrs
+            req_proxies: dict[str, str] | None = proxies
+            orig_host = ""
+            is_https = False
+            sess_key = f"proxy:{px_fp}"
+        else:
+            req_url, orig_host, is_https, req_hdrs = prepare_pinned_url_and_headers(
+                url, pinned_ip, merged_hdrs
+            )
+            sess_key = f"direct:{'https' if is_https else 'http'}:{orig_host}:{pinned_ip}"
+            req_proxies = None
+
+        tracker = _SocketTracker() if cancel_event is not None else None
+        aborted = threading.Event()
+        with CancellableRequestScope(cancel_event) as scope:
+            if tracker is not None:
+                def _abort_attempt() -> None:
+                    aborted.set()
+                    tracker.abort_all()
+
+                scope.attach_aborter(_abort_attempt)
+            try:
                 if use_proxy:
-                    req_url = url
-                    req_hdrs = merged_hdrs
-                    req_proxies: dict[str, str] | None = proxies
-                    orig_host = ""
-                    is_https = False
-                    sess_key = "proxy"
+                    sess = _get_thread_session(key=sess_key, trust_env=False, proxy_fingerprint=px_fp)
                 else:
-                    req_url, orig_host, is_https, req_hdrs = prepare_pinned_url_and_headers(
-                        url, pinned_ip, merged_hdrs
+                    sess = _get_thread_session(
+                        key=sess_key, orig_host=orig_host, is_https=is_https, trust_env=False
                     )
-                    sess_key = f"direct:{'https' if is_https else 'http'}:{orig_host}:{pinned_ip}"
-                    req_proxies = None
-                if cancel_event is not None:
-                    resp = execute_cancellable_request(
-                        method_up,
-                        req_url,
-                        headers=req_hdrs,
-                        params=params,
-                        proxies=req_proxies,
-                        orig_host="" if use_proxy else orig_host,
-                        is_https=False if use_proxy else is_https,
-                        timeout=attempt_timeout,
-                        allow_redirects=False,
-                        cancel_event=cancel_event,
-                        trust_env=False,
-                        stream=True,
-                        **kwargs,
-                    )
-                else:
-                    if use_proxy:
-                        sess = _get_thread_session(key="proxy", trust_env=False, proxy_fingerprint=px_fp)
-                    else:
-                        sess = _get_thread_session(
-                            key=sess_key, orig_host=orig_host, is_https=is_https, trust_env=False
-                        )
+                with _bind_socket_tracker(tracker):
                     resp = sess.request(
                         method_up,
                         req_url,
@@ -3736,164 +4447,197 @@ def request_with_policy(
                         **kwargs,
                     )
                 scope.attach_response(resp)
-        except requests.exceptions.ConnectTimeout as exc:
-            if not use_proxy and ip_idx + 1 < len(candidates) and ip_idx < 2:
-                ip_idx += 1
-                _rewind_files()
-                continue
-            if is_get_like and attempts <= eff_retries:
-                delay = _RETRY_BACKOFF_SCHEDULE[min(attempts - 1, len(_RETRY_BACKOFF_SCHEDULE) - 1)]
-                delay += random.uniform(0.0, 0.25)
-                if deadline is not None and time.time() + delay >= deadline:
-                    raise RuntimeError(_translate_request_exception(exc, url)) from exc
-                _sleep_cancel(delay)
-                continue
-            raise RuntimeError(_translate_request_exception(exc, url)) from exc
-        except requests.exceptions.ReadTimeout as exc:
-            if cancel_event and cancel_event.is_set():
-                raise InterruptedError("已取消云端请求") from exc
-            if not is_get_like:
-                raise RuntimeError(
-                    "云端提交请求读取超时（结果未知，为避免重复扣费未自动重发，请先核对中转站调用记录）。"
-                ) from exc
-            if attempts <= eff_retries:
-                delay = _RETRY_BACKOFF_SCHEDULE[min(attempts - 1, len(_RETRY_BACKOFF_SCHEDULE) - 1)]
-                delay += random.uniform(0.0, 0.25)
-                if deadline is not None and time.time() + delay >= deadline:
-                    raise RuntimeError(_translate_request_exception(exc, url)) from exc
-                _sleep_cancel(delay)
-                continue
-            raise RuntimeError(_translate_request_exception(exc, url)) from exc
-        except requests.exceptions.InvalidSchema as exc:
-            raise RuntimeError(_translate_request_exception(exc, url)) from exc
-        except _RETRYABLE_NET_ERRORS as exc:
-            if cancel_event and cancel_event.is_set():
-                raise InterruptedError("已取消云端请求") from exc
-            reset_thread_session(
-                "proxy"
-                if use_proxy
-                else f"direct:{'https' if url.lower().startswith('https') else 'http'}:{urllib.parse.urlsplit(url).hostname or ''}:{pinned_ip}"
-            )
-            exc_low = str(exc).lower()
-            pre_send = "newconnectionerror" in exc_low or "connection refused" in exc_low or "failed to establish" in exc_low
-            if not use_proxy and pre_send and ip_idx + 1 < len(candidates) and ip_idx < 2:
-                ip_idx += 1
-                _rewind_files()
-                continue
-            if is_get_like and attempts <= eff_retries:
-                delay = _RETRY_BACKOFF_SCHEDULE[min(attempts - 1, len(_RETRY_BACKOFF_SCHEDULE) - 1)]
-                delay += random.uniform(0.0, 0.25)
-                if deadline is not None and time.time() + delay >= deadline:
-                    raise RuntimeError(_translate_request_exception(exc, url)) from exc
-                _sleep_cancel(delay)
-                continue
-            raise RuntimeError(_translate_request_exception(exc, url)) from exc
-        except requests.RequestException as exc:
-            if cancel_event and cancel_event.is_set():
-                raise InterruptedError("已取消云端请求") from exc
-            raise RuntimeError(_translate_request_exception(exc, url)) from exc
-
-        code = resp.status_code
-        iso_sess = getattr(resp, "_naiwa_isolated_sess", None)
-
-        def _release_resp() -> None:
-            try:
-                resp.close()
-            except Exception:
-                pass
-            _close_session_safely(iso_sess)
-
-        # Retry explicit 429 respecting Retry-After (POST strictly capped at min(2, max_retries))
-        if code == 429:
-            retry_after = parse_retry_after(resp.headers.get("Retry-After"))
-            if is_get_like and attempts <= eff_retries:
-                delay = retry_after if retry_after is not None else _RETRY_BACKOFF_SCHEDULE[min(attempts - 1, len(_RETRY_BACKOFF_SCHEDULE) - 1)]
-                delay = min(15.0, delay + random.uniform(0.0, 0.3))
-                if deadline is None or time.time() + delay < deadline:
-                    _release_resp()
-                    _sleep_cancel(delay)
-                    continue
-            elif (not is_get_like) and post_429_used < max_429_for_post:
-                post_429_used += 1
-                delay = retry_after if retry_after is not None else _RETRY_BACKOFF_SCHEDULE[post_429_used - 1]
-                delay = min(10.0, delay + random.uniform(0.0, 0.3))
-                if deadline is None or time.time() + delay < deadline:
-                    _release_resp()
+                if cancel_event is not None and (cancel_event.is_set() or aborted.is_set()):
+                    CancellableRequestScope._force_close(resp)
+                    reset_thread_session(sess_key)
+                    raise InterruptedError("已取消云端请求")
+            except InterruptedError:
+                reset_thread_session(sess_key)
+                raise
+            except requests.exceptions.ConnectTimeout as exc:
+                if cancel_event and (cancel_event.is_set() or aborted.is_set()):
+                    reset_thread_session(sess_key)
+                    raise InterruptedError("已取消云端请求") from exc
+                if not use_proxy and ip_idx + 1 < len(candidates) and ip_idx < 2:
+                    ip_idx += 1
                     _rewind_files()
+                    continue
+                if is_get_like and attempts <= eff_retries:
+                    delay = _RETRY_BACKOFF_SCHEDULE[min(attempts - 1, len(_RETRY_BACKOFF_SCHEDULE) - 1)]
+                    delay += random.uniform(0.0, 0.25)
+                    if deadline is not None and time.time() + delay >= deadline:
+                        raise RuntimeError(
+                            _translate_request_exception(exc, url, extra_secrets=req_secrets)
+                        ) from exc
+                    _sleep_cancel(delay)
+                    continue
+                raise RuntimeError(_translate_request_exception(exc, url, extra_secrets=req_secrets)) from exc
+            except requests.exceptions.ReadTimeout as exc:
+                if cancel_event and (cancel_event.is_set() or aborted.is_set()):
+                    reset_thread_session(sess_key)
+                    raise InterruptedError("已取消云端请求") from exc
+                if not is_get_like:
+                    raise RuntimeError(
+                        "云端提交请求读取超时（结果未知，为避免重复扣费未自动重发，请先核对中转站调用记录）。"
+                    ) from exc
+                if attempts <= eff_retries:
+                    delay = _RETRY_BACKOFF_SCHEDULE[min(attempts - 1, len(_RETRY_BACKOFF_SCHEDULE) - 1)]
+                    delay += random.uniform(0.0, 0.25)
+                    if deadline is not None and time.time() + delay >= deadline:
+                        raise RuntimeError(
+                            _translate_request_exception(exc, url, extra_secrets=req_secrets)
+                        ) from exc
+                    _sleep_cancel(delay)
+                    continue
+                raise RuntimeError(_translate_request_exception(exc, url, extra_secrets=req_secrets)) from exc
+            except requests.exceptions.InvalidSchema as exc:
+                raise RuntimeError(_translate_request_exception(exc, url, extra_secrets=req_secrets)) from exc
+            except _RETRYABLE_NET_ERRORS as exc:
+                reset_thread_session(sess_key)
+                if cancel_event and (cancel_event.is_set() or aborted.is_set()):
+                    raise InterruptedError("已取消云端请求") from exc
+                exc_low = str(exc).lower()
+                pre_send = "newconnectionerror" in exc_low or "connection refused" in exc_low or "failed to establish" in exc_low
+                if not use_proxy and pre_send and ip_idx + 1 < len(candidates) and ip_idx < 2:
+                    ip_idx += 1
+                    _rewind_files()
+                    continue
+                if is_get_like and attempts <= eff_retries:
+                    delay = _RETRY_BACKOFF_SCHEDULE[min(attempts - 1, len(_RETRY_BACKOFF_SCHEDULE) - 1)]
+                    delay += random.uniform(0.0, 0.25)
+                    if deadline is not None and time.time() + delay >= deadline:
+                        raise RuntimeError(
+                            _translate_request_exception(exc, url, extra_secrets=req_secrets)
+                        ) from exc
+                    _sleep_cancel(delay)
+                    continue
+                raise RuntimeError(_translate_request_exception(exc, url, extra_secrets=req_secrets)) from exc
+            except requests.RequestException as exc:
+                if cancel_event and (cancel_event.is_set() or aborted.is_set()):
+                    reset_thread_session(sess_key)
+                    raise InterruptedError("已取消云端请求") from exc
+                raise RuntimeError(_translate_request_exception(exc, url, extra_secrets=req_secrets)) from exc
+            except OSError as exc:
+                reset_thread_session(sess_key)
+                if cancel_event and (cancel_event.is_set() or aborted.is_set()):
+                    raise InterruptedError("已取消云端请求") from exc
+                raise
+
+            code = resp.status_code
+            iso_sess = getattr(resp, "_naiwa_isolated_sess", None)
+
+            def _release_resp() -> None:
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                _close_session_safely(iso_sess)
+
+            # Retry explicit 429 respecting Retry-After (POST strictly capped at min(2, max_retries))
+            if code == 429:
+                retry_after = parse_retry_after(resp.headers.get("Retry-After"))
+                if is_get_like and attempts <= eff_retries:
+                    delay = retry_after if retry_after is not None else _RETRY_BACKOFF_SCHEDULE[min(attempts - 1, len(_RETRY_BACKOFF_SCHEDULE) - 1)]
+                    delay = min(15.0, delay + random.uniform(0.0, 0.3))
+                    if deadline is None or time.time() + delay < deadline:
+                        _release_resp()
+                        _sleep_cancel(delay)
+                        continue
+                elif (not is_get_like) and post_429_used < max_429_for_post:
+                    post_429_used += 1
+                    delay = retry_after if retry_after is not None else _RETRY_BACKOFF_SCHEDULE[post_429_used - 1]
+                    delay = min(10.0, delay + random.uniform(0.0, 0.3))
+                    if deadline is None or time.time() + delay < deadline:
+                        _release_resp()
+                        _rewind_files()
+                        _sleep_cancel(delay)
+                        continue
+
+            if is_get_like and code in RETRYABLE_GET_STATUSES and attempts <= eff_retries:
+                delay = _RETRY_BACKOFF_SCHEDULE[min(attempts - 1, len(_RETRY_BACKOFF_SCHEDULE) - 1)]
+                delay += random.uniform(0.0, 0.25)
+                if deadline is None or time.time() + delay < deadline:
+                    _release_resp()
                     _sleep_cancel(delay)
                     continue
 
-        if is_get_like and code in RETRYABLE_GET_STATUSES and attempts <= eff_retries:
-            delay = _RETRY_BACKOFF_SCHEDULE[min(attempts - 1, len(_RETRY_BACKOFF_SCHEDULE) - 1)]
-            delay += random.uniform(0.0, 0.25)
-            if deadline is None or time.time() + delay < deadline:
+            if (
+                is_get_like
+                and code == 404
+                and allow_404_grace_sec > 0
+                and grace_404_count < 4
+                and (time.time() - t_origin) < allow_404_grace_sec
+                and attempts <= eff_retries
+            ):
+                grace_404_count += 1
+                delay = min(2.0, 0.6 * grace_404_count)
+                if deadline is None or time.time() + delay < deadline:
+                    _release_resp()
+                    _sleep_cancel(delay)
+                    continue
+
+            # Stream mode: do NOT consume body; collect header trace IDs only
+            if caller_stream:
+                traces = extract_trace_ids(resp.headers, None)
+                return HttpAttemptResult(
+                    response=resp,
+                    trace_ids=traces,
+                    attempts=attempts,
+                    used_proxy=use_proxy,
+                    pinned_ip=pinned_ip,
+                )
+
+            # Non-streaming mode: strictly decode bounded raw wire stream (`decode_content=False`)
+            # while CancellableRequestScope stays active to abort stalled response bodies promptly.
+            wall_rem = (max(0.05, deadline - time.time()) if deadline is not None else None)
+            if deadline is not None and time.time() >= deadline:
                 _release_resp()
-                _sleep_cancel(delay)
-                continue
-
-        if (
-            is_get_like
-            and code == 404
-            and allow_404_grace_sec > 0
-            and grace_404_count < 4
-            and (time.time() - t_origin) < allow_404_grace_sec
-            and attempts <= eff_retries
-        ):
-            grace_404_count += 1
-            delay = min(2.0, 0.6 * grace_404_count)
-            if deadline is None or time.time() + delay < deadline:
-                _release_resp()
-                _sleep_cancel(delay)
-                continue
-
-        # Stream mode: do NOT consume body; collect header trace IDs only
-        if caller_stream:
-            traces = extract_trace_ids(resp.headers, None)
-            return HttpAttemptResult(
-                response=resp,
-                trace_ids=traces,
-                attempts=attempts,
-                used_proxy=use_proxy,
-                pinned_ip=pinned_ip,
-            )
-
-        # Non-streaming mode: strictly decode bounded raw wire stream (`decode_content=False`)
-        wall_rem = (max(0.05, deadline - time.time()) if deadline is not None else None)
-        if deadline is not None and time.time() >= deadline:
-            _release_resp()
-            raise RuntimeError(_translate_request_exception(TimeoutError("deadline exceeded"), url))
-        try:
-            decoded_bytes = decode_response_content(
-                resp,
-                max_decompressed_bytes=max_decompressed_bytes,
-                idle_timeout=min(eff_idle, attempt_timeout[1]),
-                wall_timeout=wall_rem,
-                cancel_event=cancel_event,
-            )
-            # Populate cached body so downstream resp.content / resp.text / resp.json() stay compatible
-            resp._content = decoded_bytes
-            resp._content_consumed = True
-            setattr(resp, "_naiwa_decoded", True)
-        except InterruptedError:
-            _release_resp()
-            raise
-        except TimeoutError as exc:
-            _release_resp()
-            if not is_get_like:
                 raise RuntimeError(
-                    "云端提交请求读取超时（结果未知，为避免重复扣费未自动重发，请先核对中转站调用记录）。"
-                ) from exc
-            raise RuntimeError(_translate_request_exception(exc, url)) from exc
-        except RuntimeError:
-            _release_resp()
-            raise
-        finally:
-            if iso_sess is not None:
-                _close_session_safely(iso_sess)
+                    _translate_request_exception(TimeoutError("deadline exceeded"), url, extra_secrets=req_secrets)
+                )
             try:
-                resp.close()
-            except Exception:
-                pass
+                decoded_bytes = decode_response_content(
+                    resp,
+                    max_decompressed_bytes=max_decompressed_bytes,
+                    idle_timeout=min(eff_idle, attempt_timeout[1]),
+                    wall_timeout=wall_rem,
+                    cancel_event=cancel_event,
+                )
+                # Populate cached body so downstream resp.content / resp.text / resp.json() stay compatible
+                resp._content = decoded_bytes
+                resp._content_consumed = True
+                setattr(resp, "_naiwa_decoded", True)
+            except InterruptedError:
+                _release_resp()
+                reset_thread_session(sess_key)
+                raise
+            except TimeoutError as exc:
+                _release_resp()
+                if not is_get_like:
+                    raise RuntimeError(
+                        "云端提交请求读取超时（结果未知，为避免重复扣费未自动重发，请先核对中转站调用记录）。"
+                    ) from exc
+                raise RuntimeError(_translate_request_exception(exc, url, extra_secrets=req_secrets)) from exc
+            except RuntimeError:
+                _release_resp()
+                raise
+            except Exception as exc:
+                _release_resp()
+                reset_thread_session(sess_key)
+                if cancel_event and (cancel_event.is_set() or aborted.is_set()):
+                    raise InterruptedError("已取消云端请求") from exc
+                if isinstance(exc, (requests.RequestException, _urllib3_exc.HTTPError, OSError)):
+                    raise RuntimeError(
+                        _translate_request_exception(exc, url, extra_secrets=req_secrets)
+                    ) from exc
+                raise
+            finally:
+                if iso_sess is not None:
+                    _close_session_safely(iso_sess)
+                try:
+                    resp.close()
+                except Exception:
+                    pass
 
         parsed_body: Any = None
         ctype = str((resp.headers or {}).get("Content-Type") or "")

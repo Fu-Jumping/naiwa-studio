@@ -11,8 +11,10 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import math
 import random
 import re
+import sys
 import threading
 import time
 import urllib.parse
@@ -21,9 +23,10 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any
 
-from PIL import Image, ImageOps, ImageStat
+from PIL import Image, ImageChops, ImageOps, ImageStat
 
 from app import cloud_http
+from app.cloud_parsers import normalize_float_image_to_l
 
 MIN_REF_IMAGE_EDGE = 15
 MIN_PROTECTED_SHORT_EDGE = 768
@@ -476,7 +479,7 @@ def is_siliconflow_host(api_base: str) -> bool:
 
 def is_volc_ark_host(api_base: str) -> bool:
     host = _host_of(api_base)
-    return host.startswith("ark.") or host == "volces.com" or host.endswith(".volces.com") or host == "bytepluses.com" or host.endswith(".bytepluses.com")
+    return host == "volces.com" or host.endswith(".volces.com") or host == "bytepluses.com" or host.endswith(".bytepluses.com")
 
 
 def is_aihubmix_host(api_base: str) -> bool:
@@ -818,6 +821,12 @@ def image_has_real_transparency(im: Image.Image) -> bool:
         alpha = im.getchannel("A")
         lo, _hi = alpha.getextrema()
         return int(lo) < 255
+    if im.mode == "La":
+        lo, _hi = im.convert("LA").getchannel("A").getextrema()
+        return int(lo) < 255
+    if im.mode in ("PA", "RGBa"):
+        lo, _hi = im.convert("RGBA").getchannel("A").getextrema()
+        return int(lo) < 255
     if im.mode == "P" and "transparency" in im.info:
         rgba = im.convert("RGBA")
         lo, _hi = rgba.getchannel("A").getextrema()
@@ -970,6 +979,7 @@ def _encode_ref_bytes(
 ) -> PreparedRefImage:
     with Image.open(io.BytesIO(src_bytes)) as raw_im:
         orig_format = (raw_im.format or "").upper()
+        orig_mode = raw_im.mode
         n_frames = int(getattr(raw_im, "n_frames", 1) or 1)
         is_mpo = orig_format == "MPO" or (orig_format == "JPEG" and n_frames > 1)
         try:
@@ -978,8 +988,33 @@ def _encode_ref_bytes(
             exif_orient = 1
         has_alpha = image_has_real_transparency(raw_im)
         im = ImageOps.exif_transpose(raw_im)
-        if im.mode not in ("RGB", "RGBA"):
-            im = im.convert("RGBA" if has_alpha else "RGB")
+        was_int_mode = im.mode in ("I;16", "I;16L", "I;16B", "I;16N", "I", "F")
+        if im.mode in ("I;16", "I;16L", "I;16B", "I;16N", "I"):
+            trans_val = im.info.get("transparency")
+            if isinstance(trans_val, bytes) and len(trans_val) == 2:
+                byte_order = "little" if im.mode == "I;16L" else (sys.byteorder if im.mode == "I;16N" else "big")
+                trans_val = int.from_bytes(trans_val, byte_order)
+            im_i = im.convert("I") if im.mode != "I" else im
+            _lo, hi = im_i.getextrema()
+            scale = (1.0 / 256.0) if hi > 255 else 1.0
+            im_l = im_i.point(lambda v, sc=scale: v * sc).convert("L")
+            if isinstance(trans_val, int) and not isinstance(trans_val, bool):
+                pos = im_i.point(lambda v, tv=trans_val: v - tv).convert("L")
+                neg = im_i.point(lambda v, tv=trans_val: tv - v).convert("L")
+                alpha_mask = ImageChops.lighter(pos, neg).point(lambda d: 0 if d == 0 else 255)
+                im_l = Image.composite(im_l, Image.new("L", im_l.size, 255), alpha_mask)
+            im_l.info.pop("transparency", None)
+            im = im_l.convert("RGB")
+            has_alpha = False
+        elif im.mode == "F":
+            im = normalize_float_image_to_l(im).convert("RGB")
+            has_alpha = False
+        elif im.mode == "La":
+            im = im.convert("LA").convert("RGBA" if has_alpha else "RGB")
+        elif has_alpha and im.mode != "RGBA":
+            im = im.convert("RGBA")
+        elif not has_alpha and im.mode != "RGB":
+            im = im.convert("RGB")
         orig_w, orig_h = im.size
 
         resized = False
@@ -1035,7 +1070,10 @@ def _encode_ref_bytes(
             not resized
             and not padded
             and not is_mpo
+            and not was_int_mode
+            and not has_alpha
             and not keep_png_alpha
+            and orig_mode not in ("CMYK", "La", "RGBa", "PA")
             and exif_orient == 1
             and orig_format in ("JPEG", "PNG")
             and len(out_bytes) >= len(src_bytes)
@@ -1342,67 +1380,94 @@ def convert_comfyui_ui_to_api(
     """
     if not isinstance(workflow, dict):
         raise ValueError("ComfyUI 工作流必须是 JSON 对象。")
-    # Already API prompt format
-    if "nodes" not in workflow or not isinstance(workflow.get("nodes"), list):
+    # Reject corrupt `"nodes"` field rather than treating it as an API prompt graph
+    if "nodes" in workflow:
+        if not isinstance(workflow.get("nodes"), list):
+            raise ValueError("ComfyUI UI 工作流的 nodes 字段必须是列表。")
+    else:
         return json.loads(json.dumps(workflow))
 
     nodes_raw = workflow.get("nodes") or []
-    links_raw = workflow.get("links") or []
+    links_raw = workflow.get("links") if isinstance(workflow.get("links"), list) else []
     nodes_by_id: dict[str, dict[str, Any]] = {}
     for nd in nodes_raw:
         if isinstance(nd, dict) and nd.get("id") is not None:
             nodes_by_id[str(nd["id"])] = nd
 
-    # link_id -> (src_node_id, src_slot_idx)
+    def _safe_int(val: Any, default: int = 0) -> int:
+        try:
+            return int(val) if val is not None and not isinstance(val, bool) else default
+        except (TypeError, ValueError):
+            return default
+
+    # link_id -> (src_node_id, src_slot_idx); reject unhashable link IDs from corrupt JSON
     links_map: dict[Any, tuple[str, int]] = {}
     for lk in links_raw:
         if isinstance(lk, list) and len(lk) >= 3:
-            links_map[lk[0]] = (str(lk[1]), int(lk[2]))
+            lid_key = lk[0]
+            if isinstance(lid_key, (int, str)) and not isinstance(lid_key, bool):
+                links_map[lid_key] = (str(lk[1]), _safe_int(lk[2], 0))
         elif isinstance(lk, dict) and "id" in lk and "origin_id" in lk:
-            links_map[lk["id"]] = (str(lk["origin_id"]), int(lk.get("origin_slot") or 0))
+            lid_key = lk["id"]
+            if isinstance(lid_key, (int, str)) and not isinstance(lid_key, bool):
+                links_map[lid_key] = (str(lk["origin_id"]), _safe_int(lk.get("origin_slot"), 0))
 
-    def _resolve_link(src_id: str, src_slot: int, _seen: set[str] | None = None) -> tuple[str, int] | Any:
-        seen = set() if _seen is None else _seen
-        if src_id in seen:
-            return None
-        seen.add(src_id)
-        nd = nodes_by_id.get(src_id)
-        if not nd:
-            return None
-        mode = int(nd.get("mode") or 0)
-        ntype = str(nd.get("type") or "")
-        # Muted nodes produce no usable output
-        if mode == 2:
-            return None
-        # PrimitiveNode expands directly to its literal widget value
-        if ntype == "PrimitiveNode":
-            wvals = nd.get("widgets_values")
-            if isinstance(wvals, list) and wvals:
-                return wvals[0]
-            return None
-        # Bypassed node (`mode == 4`) passes through the first matching input link
-        if mode == 4:
-            for inp in nd.get("inputs") or []:
-                if isinstance(inp, dict) and inp.get("link") is not None and inp["link"] in links_map:
-                    up_id, up_slot = links_map[inp["link"]]
-                    return _resolve_link(up_id, up_slot, seen)
-            return None
-        return (src_id, src_slot)
+    def _is_valid_link_key(val: Any) -> bool:
+        return isinstance(val, (int, str)) and not isinstance(val, bool) and val in links_map
+
+    def _resolve_link(src_id: str, src_slot: int) -> tuple[str, int] | Any:
+        # Iterative DFS with shared `visited` set runs in O(V+E), avoiding RecursionError and diamond DAG blowup
+        visited: set[str] = set()
+        stack: list[tuple[str, int]] = [(src_id, src_slot)]
+        while stack:
+            cur_id, cur_slot = stack.pop()
+            if cur_id in visited:
+                continue
+            visited.add(cur_id)
+            nd = nodes_by_id.get(cur_id)
+            if not nd:
+                continue
+            mode = _safe_int(nd.get("mode"), 0)
+            ntype = str(nd.get("type") or "").strip()
+            # Muted nodes produce no usable output
+            if mode == 2:
+                continue
+            # PrimitiveNode expands directly to its literal widget value
+            if ntype == "PrimitiveNode":
+                wvals = nd.get("widgets_values")
+                if isinstance(wvals, list) and wvals:
+                    return wvals[0]
+                continue
+            # Bypassed (`mode == 4`) and `Reroute` nodes pass through connected upstream links
+            if mode == 4 or ntype == "Reroute":
+                nd_inputs = nd.get("inputs") if isinstance(nd.get("inputs"), list) else []
+                connected: list[tuple[str, int]] = []
+                for inp in nd_inputs:
+                    if isinstance(inp, dict) and _is_valid_link_key(inp.get("link")):
+                        connected.append(links_map[inp["link"]])
+                # Push in reverse order so the first connected input is tried first, falling back if muted/cyclic
+                for up_id, up_slot in reversed(connected):
+                    if up_id not in visited:
+                        stack.append((up_id, up_slot))
+                continue
+            return (cur_id, cur_slot)
+        return None
 
     api_prompt: dict[str, Any] = {}
     for nid, nd in nodes_by_id.items():
-        mode = int(nd.get("mode") or 0)
+        mode = _safe_int(nd.get("mode"), 0)
         ntype = str(nd.get("type") or "").strip()
         if not ntype or mode in (2, 4) or ntype in ("PrimitiveNode", "Note", "Reroute"):
             continue
         inputs_out: dict[str, Any] = {}
         linked_names: set[str] = set()
-        for inp in nd.get("inputs") or []:
+        nd_inputs_list = nd.get("inputs") if isinstance(nd.get("inputs"), list) else []
+        for inp in nd_inputs_list:
             if not isinstance(inp, dict):
                 continue
             iname = str(inp.get("name") or "").strip()
             lid = inp.get("link")
-            if iname and lid is not None and lid in links_map:
+            if iname and _is_valid_link_key(lid):
                 up_id, up_slot = links_map[lid]
                 resolved = _resolve_link(up_id, up_slot)
                 if isinstance(resolved, tuple):
@@ -1433,7 +1498,7 @@ def convert_comfyui_ui_to_api(
             control_modes = ("randomize", "fixed", "increment", "decrement")
             widget_meta_names = {
                 str(inp.get("name")).strip()
-                for inp in (nd.get("inputs") or [])
+                for inp in nd_inputs_list
                 if isinstance(inp, dict) and inp.get("widget") and str(inp.get("name") or "").strip()
             }
 
@@ -1482,7 +1547,7 @@ def convert_comfyui_ui_to_api(
                 # and trailing `randomize`/`fixed`/`increment`/`decrement` placeholders after seed widgets.
                 all_widget_keys = [
                     str(inp.get("name")).strip()
-                    for inp in (nd.get("inputs") or [])
+                    for inp in nd_inputs_list
                     if isinstance(inp, dict) and inp.get("widget") and str(inp.get("name") or "").strip()
                 ]
                 w_idx = 0
@@ -1530,28 +1595,54 @@ def inject_comfyui_prompt_and_refs(
         inps = node.get("inputs")
         if not isinstance(inps, dict):
             continue
-        if "Sampler" in ctype and isinstance(inps.get("positive"), list) and inps["positive"]:
-            pos_nodes.append(str(inps["positive"][0]))
+        if "Sampler" in ctype:
+            if isinstance(inps.get("positive"), list) and inps["positive"]:
+                pos_nodes.append(str(inps["positive"][0]))
+            elif isinstance(inps.get("guider"), list) and inps["guider"]:
+                pos_nodes.append(str(inps["guider"][0]))
         if seed is not None:
-            if "seed" in inps and isinstance(inps["seed"], (int, float)):
+            if "seed" in inps and isinstance(inps["seed"], (int, float)) and not isinstance(inps["seed"], bool):
                 inps["seed"] = int(seed)
-            if "noise_seed" in inps and isinstance(inps["noise_seed"], (int, float)):
+            if "noise_seed" in inps and isinstance(inps["noise_seed"], (int, float)) and not isinstance(inps["noise_seed"], bool):
                 inps["noise_seed"] = int(seed)
         if width > 0 and height > 0 and ctype in ("EmptyLatentImage", "EmptySD3LatentImage"):
             inps["width"] = max(64, (int(width) // 64) * 64)
             inps["height"] = max(64, (int(height) // 64) * 64)
 
-    if pos_nodes:
-        for pn in pos_nodes:
-            target = graph.get(pn)
-            if isinstance(target, dict) and isinstance(target.get("inputs"), dict):
-                if "text" in target["inputs"]:
-                    target["inputs"]["text"] = instruction
-    else:
+    def _patch_upstream_prompt(start_id: str, visited: set[str]) -> bool:
+        if not start_id or start_id in visited or len(visited) > 64:
+            return False
+        visited.add(start_id)
+        target = graph.get(start_id)
+        if not isinstance(target, dict):
+            return False
+        t_inps = target.get("inputs")
+        if not isinstance(t_inps, dict):
+            return False
+        if "text" in t_inps:
+            if isinstance(t_inps["text"], str):
+                t_inps["text"] = instruction
+                return True
+        elif str(target.get("class_type") or "") == "CLIPTextEncode":
+            t_inps["text"] = instruction
+            return True
+        # Walk upstream through intermediate conditioning/guidance/text nodes (e.g. FluxGuidance, BasicGuider, ControlNetApply)
+        for link_key in ("conditioning", "positive", "guider", "conditioning_1", "cond", "text"):
+            link_val = t_inps.get(link_key)
+            if isinstance(link_val, list) and link_val:
+                if _patch_upstream_prompt(str(link_val[0]), visited):
+                    return True
+        return False
+
+    patched_prompt = False
+    for pn in pos_nodes:
+        if _patch_upstream_prompt(pn, set()):
+            patched_prompt = True
+    if not patched_prompt:
         for node in graph.values():
             if isinstance(node, dict) and str(node.get("class_type") or "") == "CLIPTextEncode":
                 inps = node.get("inputs")
-                if isinstance(inps, dict) and "text" in inps:
+                if isinstance(inps, dict) and ("text" not in inps or isinstance(inps["text"], str)):
                     inps["text"] = instruction
                     break
 

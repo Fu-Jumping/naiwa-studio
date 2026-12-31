@@ -95,7 +95,13 @@ _CURL_SKIP_VALUE_FLAGS = frozenset(
     }
 )
 _MAX_IMPORT_JSON_BYTES = 256 * 1024
+_MAX_IMPORT_DEEPLINK_BYTES = 512 * 1024
+_MAX_IMPORT_RAW_BYTES = 2 * 1024 * 1024
 _MAX_IMPORT_JSON_DEPTH = 64
+
+
+def _sanitize_model_name(raw_model: str) -> str:
+    return _CTRL_CHAR_RE.sub("", str(raw_model or "")).strip()
 
 
 def _exceeds_json_depth(text: str, max_depth: int = _MAX_IMPORT_JSON_DEPTH) -> bool:
@@ -264,6 +270,51 @@ def sanitize_api_key(raw: str) -> dict[str, Any]:
     }
 
 
+def _redact_url_for_warning(url: str) -> str:
+    """Mask embedded credentials and sensitive query tokens before echoing a normalized URL in warnings."""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        netloc = parsed.netloc
+        if "@" in netloc:
+            netloc = "***@" + netloc.rsplit("@", 1)[1]
+        if parsed.query:
+            red_q = [
+                (
+                    qk,
+                    "***"
+                    if (qk.lower() in _SENSITIVE_QUERY_KEYS or qk.lower() in ("sig", "signature"))
+                    else qv,
+                )
+                for qk, qv in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
+            ]
+            query = urllib.parse.urlencode(red_q, safe="*")
+        else:
+            query = ""
+        return urllib.parse.urlunsplit((parsed.scheme, netloc, parsed.path, query, parsed.fragment))
+    except ValueError:
+        return ""
+
+
+def _trim_plain_url_tail(raw_url: str) -> str:
+    """Strip trailing prose punctuation and unmatched closing brackets while preserving trailing `#` exact-URL marker."""
+    u = (raw_url or "").strip()
+    while u and u[-1] in ".,;:!?'\"`":
+        u = u[:-1]
+    while u:
+        if u.endswith(")") and u.count(")") > u.count("("):
+            u = u[:-1]
+        elif u.endswith("]") and u.count("]") > u.count("["):
+            u = u[:-1]
+        elif u[-1] in ".,;:!?'\"`":
+            u = u[:-1]
+        else:
+            break
+    return u
+
+
 def sanitize_base_url(raw: str, *, exact_url: bool = False) -> dict[str, Any]:
     """Fix capitalized schemes, strip web admin paths, collapse `//` and deduplicate `/v1/v1`."""
     raw_str = str(raw or "")
@@ -276,7 +327,8 @@ def sanitize_base_url(raw: str, *, exact_url: bool = False) -> dict[str, Any]:
         if orig.endswith("#"):
             warnings.append("已识别末尾 # 号，将严格按原样直连，不自动拼接后缀。")
         else:
-            warnings.append(f"已自动修正接口地址为：{norm}")
+            safe_disp = _redact_url_for_warning(norm) or norm
+            warnings.append(f"已自动修正接口地址为：{safe_disp}")
     return {"url": norm, "exact_url": is_exact, "warnings": warnings}
 
 
@@ -334,24 +386,87 @@ def _infer_protocol_and_auth(url: str, model: str, auth_hint: str = "") -> tuple
 
 
 def _decode_bash_ansi_c_quotes(text: str) -> str:
+    hex_digits = "0123456789abcdefABCDEF"
+    oct_digits = "01234567"
+    esc_map = {
+        "a": "\a",
+        "b": "\b",
+        "e": "\x1b",
+        "E": "\x1b",
+        "f": "\f",
+        "n": "\n",
+        "r": "\r",
+        "t": "\t",
+        "v": "\v",
+        "\\": "\\",
+        "'": "'",
+        '"': '"',
+        "?": "?",
+    }
+
+    def _flush_raw_bytes(buf: bytearray, out: list[str]) -> None:
+        if not buf:
+            return
+        try:
+            out.append(bytes(buf).decode("utf-8"))
+        except UnicodeDecodeError:
+            out.append(bytes(buf).decode("latin-1"))
+        buf.clear()
+
     def _repl(m: re.Match[str]) -> str:
         inner = m.group(1)
         out: list[str] = []
+        raw_byte_buf = bytearray()
         i = 0
-        esc_map = {"n": "\n", "r": "\r", "t": "\t", "\\": "\\", "'": "'", '"': '"'}
-        while i < len(inner):
+        n = len(inner)
+        while i < n:
             ch = inner[i]
-            if ch == "\\" and i + 1 < len(inner) and inner[i + 1] in esc_map:
-                out.append(esc_map[inner[i + 1]])
-                i += 2
-                continue
+            if ch == "\\" and i + 1 < n:
+                nxt = inner[i + 1]
+                if nxt == "x":
+                    j = i + 2
+                    while j < n and j < i + 4 and inner[j] in hex_digits:
+                        j += 1
+                    if j > i + 2:
+                        raw_byte_buf.append(int(inner[i + 2 : j], 16))
+                        i = j
+                        continue
+                elif nxt in ("u", "U"):
+                    max_len = 4 if nxt == "u" else 8
+                    j = i + 2
+                    while j < n and j < i + 2 + max_len and inner[j] in hex_digits:
+                        j += 1
+                    if j > i + 2:
+                        cp = int(inner[i + 2 : j], 16)
+                        if 0 <= cp <= 0x10FFFF and not (0xD800 <= cp <= 0xDFFF):
+                            _flush_raw_bytes(raw_byte_buf, out)
+                            out.append(chr(cp))
+                            i = j
+                            continue
+                elif nxt in oct_digits:
+                    # Support both standard bash `\NNN` (1-3 octal digits) and `\0NNN` (leading 0 + up to 3 octal digits)
+                    start_oct = i + 2 if (nxt == "0" and i + 2 < n and inner[i + 2] in oct_digits) else i + 1
+                    j = start_oct
+                    while j < n and j < start_oct + 3 and inner[j] in oct_digits:
+                        j += 1
+                    val = int(inner[start_oct:j], 8) & 0xFF
+                    raw_byte_buf.append(val)
+                    i = j
+                    continue
+                elif nxt in esc_map:
+                    _flush_raw_bytes(raw_byte_buf, out)
+                    out.append(esc_map[nxt])
+                    i += 2
+                    continue
+            _flush_raw_bytes(raw_byte_buf, out)
             out.append(ch)
             i += 1
+        _flush_raw_bytes(raw_byte_buf, out)
         decoded = "".join(out)
         # Re-quote safely as POSIX single-quoted literal for shlex.split
         return "'" + decoded.replace("'", "'\"'\"'") + "'"
 
-    return re.sub(r"\$'((?:\\.|[^'])*)'", _repl, text)
+    return re.sub(r"\$'((?:\\.|[^'\\])*)'", _repl, text)
 
 
 def _unescape_powershell_quotes(text: str) -> str:
@@ -363,11 +478,14 @@ def _unescape_powershell_quotes(text: str) -> str:
     while i < n:
         ch = text[i]
         if ch == "`" and i + 1 < n:
-            nxt = text[i + 1]
-            if nxt in ("\r", "\n"):
+            j = i + 1
+            while j < n and text[j] in (" ", "\t"):
+                j += 1
+            if j < n and text[j] in ("\r", "\n"):
                 out.append(" ")
-                i += 3 if (nxt == "\r" and i + 2 < n and text[i + 2] == "\n") else 2
+                i = j + (2 if (text[j] == "\r" and j + 1 < n and text[j + 1] == "\n") else 1)
                 continue
+            nxt = text[i + 1]
             if nxt == '"':
                 out.append(r'\"' if in_dq else '"')
                 i += 2
@@ -394,22 +512,20 @@ def _normalize_curl_shell_syntax(text: str) -> str:
     cleaned = "\n".join(lines).strip()
     cleaned = re.sub(r"^\$\s+", "", cleaned)
 
-    is_powershell = bool(re.search(r"`(?:\r?\n|\"|'|`)", cleaned))
-    is_cmd = bool(
-        re.search(r"\^\r?\n", cleaned)
-        or re.search(r"\^[\"'{}\\]", cleaned)
-        or re.match(r"^curl\.exe\s+", cleaned, flags=re.IGNORECASE)
-        and "^" in cleaned
+    is_powershell = bool(re.search(r"`(?:[ \t]*\r?\n|\"|'|`)", cleaned))
+    is_cmd = (not is_powershell) and bool(
+        re.search(r"\^[ \t]*\r?\n", cleaned)
+        or re.search(r"\^[\"'{}&|<>%\\^]", cleaned)
     )
 
     if is_powershell:
         cleaned = _unescape_powershell_quotes(cleaned)
     if is_cmd:
-        cleaned = cleaned.replace("^\r\n", " ").replace("^\n", " ")
+        cleaned = re.sub(r"\^[ \t]*\r?\n", " ", cleaned)
         # Replace CMD caret escapes (`^^` -> `^`, `^X` -> `X`)
         cleaned = re.sub(r"\^(.)", lambda m: m.group(1), cleaned)
 
-    cleaned = cleaned.replace("\\\r\n", " ").replace("\\\n", " ")
+    cleaned = re.sub(r"\\[ \t]*\r?\n", " ", cleaned)
     cleaned = _decode_bash_ansi_c_quotes(cleaned)
     return cleaned
 
@@ -458,12 +574,62 @@ def _extract_model_from_body_str(body_str: str, existing_model: str, existing_ke
     return model, api_key
 
 
+def _fallback_split_curl_tokens(cleaned: str) -> list[str]:
+    """Fallback tokenizer preserving balanced & empty quoted tokens when a cURL command has a trailing unclosed quote."""
+    tokens: list[str] = []
+    buf: list[str] = []
+    in_token = False
+    quote: str | None = None
+    i = 0
+    n = len(cleaned)
+    while i < n:
+        ch = cleaned[i]
+        if quote is not None:
+            if ch == "\\" and quote == '"' and i + 1 < n:
+                nxt = cleaned[i + 1]
+                # Match POSIX shlex double-quote rules: only unescape `\"` and `\\` so JSON `\n`/`\u` stays intact
+                if nxt in ('"', "\\"):
+                    buf.append(nxt)
+                    i += 2
+                    continue
+            if ch == quote:
+                quote = None
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            in_token = True
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            buf.append(cleaned[i + 1])
+            in_token = True
+            i += 2
+            continue
+        if ch.isspace():
+            if in_token:
+                tokens.append("".join(buf))
+                buf = []
+                in_token = False
+            i += 1
+            continue
+        buf.append(ch)
+        in_token = True
+        i += 1
+    if in_token:
+        tokens.append("".join(buf))
+    return tokens
+
+
 def _parse_curl(text: str) -> dict[str, Any]:
     cleaned = _normalize_curl_shell_syntax(text)
     try:
         raw_tokens = shlex.split(cleaned)
     except ValueError:
-        raw_tokens = cleaned.split()
+        raw_tokens = _fallback_split_curl_tokens(cleaned)
     tokens = _expand_compact_curl_tokens(raw_tokens)
 
     url = ""
@@ -491,14 +657,17 @@ def _parse_curl(text: str) -> dict[str, Any]:
             i += 1
             continue
 
+        saw_hdr = False
         hdr = ""
         if tok in ("-H", "--header") and i + 1 < len(tokens):
             hdr = tokens[i + 1]
             i += 2
+            saw_hdr = True
         elif tok.startswith("--header="):
             hdr = tok[len("--header=") :]
             i += 1
-        if hdr:
+            saw_hdr = True
+        if saw_hdr:
             if ":" in hdr:
                 hk, hv = hdr.split(":", 1)
                 hk_l, hv_s = hk.strip().lower(), hv.strip()
@@ -542,11 +711,16 @@ def _parse_curl(text: str) -> dict[str, Any]:
                 model = fval.split("=", 1)[1].strip().strip('"').strip("'")
             continue
         if tok in ("-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--json") and i + 1 < len(tokens):
-            bodies.append(tokens[i + 1])
+            bval = tokens[i + 1]
+            # Never read local disk files or misparse `@/path/to/file` references as form-encoded fields
+            if tok == "--data-raw" or not bval.startswith("@"):
+                bodies.append(bval)
             i += 2
             continue
         if tok.startswith(("--data=", "--data-raw=", "--data-binary=", "--data-urlencode=", "--json=")):
-            bodies.append(tok.split("=", 1)[1])
+            flag_name, bval = tok.split("=", 1)
+            if flag_name == "--data-raw" or not bval.startswith("@"):
+                bodies.append(bval)
             i += 1
             continue
         if tok in ("--url",) and i + 1 < len(tokens):
@@ -593,10 +767,11 @@ def _parse_curl(text: str) -> dict[str, Any]:
     base_info = sanitize_base_url(clean_base)
     safe_u, url_warn = _validate_imported_url(base_info["url"])
     key_info = sanitize_api_key(api_key)
+    model = _sanitize_model_name(model)
     # Never infer protocol from an unsafe/blocked URL!
     infer_url = (raw_url_for_infer if safe_u else "") or safe_u
     proto, eff_auth = _infer_protocol_and_auth(infer_url, model, auth_mode)
-    warns = base_info["warnings"] + ([url_warn] if url_warn else []) + key_info["warnings"]
+    warns = (base_info["warnings"] if safe_u else []) + ([url_warn] if url_warn else []) + key_info["warnings"]
     return {
         "source_type": "curl",
         "api_base": safe_u,
@@ -609,10 +784,10 @@ def _parse_curl(text: str) -> dict[str, Any]:
     }
 
 
-def _decode_json_param(val: str) -> dict[str, Any] | None:
+def _decode_json_param(val: str, *, already_unquoted: bool = False) -> dict[str, Any] | None:
     if not val or len(val) > _MAX_IMPORT_JSON_BYTES:
         return None
-    raw = urllib.parse.unquote(val).strip()
+    raw = val.strip() if already_unquoted else urllib.parse.unquote(val).strip()
     if raw.startswith("{"):
         if _exceeds_json_depth(raw):
             return None
@@ -621,12 +796,15 @@ def _decode_json_param(val: str) -> dict[str, Any] | None:
             return obj if isinstance(obj, dict) else None
         except (ValueError, RecursionError):
             return None
-    padded = raw.replace(" ", "+").replace("-", "+").replace("_", "/")
+    padded = re.sub(r"[\r\n\t]+", "", raw).replace(" ", "+").replace("-", "+").replace("_", "/")
+    padded = padded.rstrip("=")
+    if not padded or len(padded) % 4 == 1:
+        return None
     rem = len(padded) % 4
     if rem:
         padded += "=" * (4 - rem)
     try:
-        decoded = base64.b64decode(padded).decode("utf-8", errors="strict")
+        decoded = base64.b64decode(padded, validate=True).decode("utf-8", errors="strict")
         if _exceeds_json_depth(decoded):
             return None
         obj = json.loads(decoded)
@@ -660,12 +838,13 @@ def _extract_from_json_dict(source_type: str, obj: dict[str, Any]) -> dict[str, 
         elif isinstance(first_m, str):
             raw_model = first_m.strip()
 
+    raw_model = _sanitize_model_name(raw_model)
     stripped_base, raw_key, auth_hint = _extract_and_strip_query_secrets(raw_base, raw_key, "auto")
     base_info = sanitize_base_url(stripped_base)
     safe_u, url_warn = _validate_imported_url(base_info["url"])
     key_info = sanitize_api_key(raw_key)
     proto, auth_mode = _infer_protocol_and_auth(safe_u, raw_model, auth_hint)
-    warns = base_info["warnings"] + ([url_warn] if url_warn else []) + key_info["warnings"]
+    warns = (base_info["warnings"] if safe_u else []) + ([url_warn] if url_warn else []) + key_info["warnings"]
     return {
         "source_type": source_type,
         "api_base": safe_u,
@@ -680,7 +859,10 @@ def _extract_from_json_dict(source_type: str, obj: dict[str, Any]) -> dict[str, 
 
 def parse_cloud_import_text(raw_text: str) -> dict[str, Any]:
     """Parse pasted config in any of the 5 formats without third-party/WASM parsers."""
-    text = (raw_text or "").strip()
+    raw_s = str(raw_text or "")
+    if len(raw_s) > _MAX_IMPORT_RAW_BYTES:
+        raise ValueError("导入文本体积过大，请仅粘贴服务商配置片段。")
+    text = raw_s.strip()
     if not text:
         raise ValueError("请先粘贴 cURL、一键导入链接、JSON 或网址与密钥文本。")
 
@@ -692,24 +874,34 @@ def parse_cloud_import_text(raw_text: str) -> dict[str, Any]:
     if re.match(r"^(?:\$\s+)?curl(?:\.exe)?\s+", first_active, flags=re.IGNORECASE):
         return _parse_curl(unfenced)
 
-    low = unfenced.lower()
+    head_low = unfenced[:32].lower()
 
     # 2. cherrystudio://providers/api-keys?v=1&data=...
-    if low.startswith("cherrystudio://"):
-        parsed = urllib.parse.urlsplit(unfenced)
+    if head_low.startswith("cherrystudio://"):
+        if len(unfenced) > _MAX_IMPORT_DEEPLINK_BYTES:
+            raise ValueError("cherrystudio:// 导入链接体积过大，已拒绝解析。")
+        try:
+            parsed = urllib.parse.urlsplit(unfenced)
+        except ValueError as exc:
+            raise ValueError("无法解析 cherrystudio:// 导入链接格式。") from exc
         qs = urllib.parse.parse_qs(parsed.query)
         data_param = (qs.get("data") or [""])[0]
-        obj = _decode_json_param(data_param)
+        obj = _decode_json_param(data_param, already_unquoted=True)
         if not obj:
             raise ValueError("无法解析 cherrystudio:// 导入链接中的 data 参数。")
         return _extract_from_json_dict("cherrystudio_deeplink", obj)
 
     # 3. chatbox:// deep link
-    if low.startswith("chatbox://"):
-        parsed = urllib.parse.urlsplit(unfenced)
+    if head_low.startswith("chatbox://"):
+        if len(unfenced) > _MAX_IMPORT_DEEPLINK_BYTES:
+            raise ValueError("chatbox:// 导入链接体积过大，已拒绝解析。")
+        try:
+            parsed = urllib.parse.urlsplit(unfenced)
+        except ValueError as exc:
+            raise ValueError("无法解析 chatbox:// 导入链接格式。") from exc
         qs = urllib.parse.parse_qs(parsed.query)
         data_param = (qs.get("config") or qs.get("data") or [""])[0]
-        obj = _decode_json_param(data_param)
+        obj = _decode_json_param(data_param, already_unquoted=True)
         if not obj:
             flat_obj: dict[str, Any] = {}
             for qk in ("apiHost", "openaiApiHost", "baseUrl", "apiKey", "openaiKey", "key", "model"):
@@ -723,10 +915,12 @@ def parse_cloud_import_text(raw_text: str) -> dict[str, Any]:
 
     # 4. NextChat `#/?settings=...`
     if "settings=" in unfenced:
+        if len(unfenced) > _MAX_IMPORT_DEEPLINK_BYTES:
+            raise ValueError("导入链接体积过大，已拒绝解析。")
         frag = unfenced.split("#", 1)[1] if "#" in unfenced else unfenced
         qstr = frag.split("?", 1)[1] if "?" in frag else frag
         qs = urllib.parse.parse_qs(qstr)
-        obj = _decode_json_param((qs.get("settings") or [""])[0])
+        obj = _decode_json_param((qs.get("settings") or [""])[0], already_unquoted=True)
         if obj:
             return _extract_from_json_dict("nextchat_deeplink", obj)
 
@@ -830,12 +1024,13 @@ def parse_cloud_import_text(raw_text: str) -> dict[str, Any]:
             or env_map.get("NAIWA_VIDEO_MODEL")
             or ""
         )
+        raw_model = _sanitize_model_name(raw_model)
         stripped_base, raw_key, auth_hint = _extract_and_strip_query_secrets(raw_base, raw_key, "auto")
         base_info = sanitize_base_url(stripped_base)
         safe_u, url_warn = _validate_imported_url(base_info["url"])
         key_info = sanitize_api_key(raw_key)
         proto, auth_mode = _infer_protocol_and_auth(safe_u, raw_model, auth_hint)
-        warns = base_info["warnings"] + ([url_warn] if url_warn else []) + key_info["warnings"]
+        warns = (base_info["warnings"] if safe_u else []) + ([url_warn] if url_warn else []) + key_info["warnings"]
         return {
             "source_type": "env",
             "api_base": safe_u,
@@ -855,7 +1050,7 @@ def parse_cloud_import_text(raw_text: str) -> dict[str, Any]:
             cleaned_lines.append(s)
     joined_plain = "\n".join(cleaned_lines)
     url_match = _URL_IN_TEXT_RE.search(joined_plain)
-    raw_base = url_match.group(0) if url_match else ""
+    raw_base = _trim_plain_url_tail(url_match.group(0)) if url_match else ""
     if not raw_base and re.search(r"(?:javascript|file|data):", joined_plain, flags=re.IGNORECASE):
         bad_m = re.search(r"(?:javascript|file|data):[^\s'\"<>]+", joined_plain, flags=re.IGNORECASE)
         if bad_m:
@@ -889,7 +1084,7 @@ def parse_cloud_import_text(raw_text: str) -> dict[str, Any]:
     safe_u, url_warn = _validate_imported_url(base_info["url"])
     key_info = sanitize_api_key(raw_key)
     proto, auth_mode = _infer_protocol_and_auth(safe_u, "", auth_hint)
-    warns = base_info["warnings"] + ([url_warn] if url_warn else []) + key_info["warnings"]
+    warns = (base_info["warnings"] if safe_u else []) + ([url_warn] if url_warn else []) + key_info["warnings"]
     return {
         "source_type": "plain_text",
         "api_base": safe_u,

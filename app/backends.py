@@ -29,6 +29,7 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 import threading
 import time
 import urllib.parse
@@ -38,7 +39,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import requests
-from PIL import Image, ImageOps
+from PIL import Image, ImageChops, ImageOps
 
 from app import cloud_http, cloud_image_profiles as cip, cloud_media, cloud_parsers
 from app.logging_setup import redact_text, register_secret
@@ -285,7 +286,29 @@ class CloudAPIError(RuntimeError):
 
 def _composite_white_rgb(im: Image.Image) -> Image.Image:
     im = ImageOps.exif_transpose(im)
-    if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+    if im.mode in ("I;16", "I;16L", "I;16B", "I;16N", "I"):
+        trans_val = im.info.get("transparency")
+        if isinstance(trans_val, bytes) and len(trans_val) == 2:
+            byte_order = "little" if im.mode == "I;16L" else (sys.byteorder if im.mode == "I;16N" else "big")
+            trans_val = int.from_bytes(trans_val, byte_order)
+        im_i = im.convert("I") if im.mode != "I" else im
+        _lo, hi = im_i.getextrema()
+        scale = (1.0 / 256.0) if hi > 255 else 1.0
+        im_l = im_i.point(lambda v, sc=scale: v * sc).convert("L")
+        if isinstance(trans_val, int) and not isinstance(trans_val, bool):
+            pos = im_i.point(lambda v, tv=trans_val: v - tv).convert("L")
+            neg = im_i.point(lambda v, tv=trans_val: tv - v).convert("L")
+            alpha_mask = ImageChops.lighter(pos, neg).point(lambda d: 0 if d == 0 else 255)
+            im_l = Image.composite(im_l, Image.new("L", im_l.size, 255), alpha_mask)
+        im_l.info.pop("transparency", None)
+        return im_l.convert("RGB")
+    if im.mode == "F":
+        return cloud_parsers.normalize_float_image_to_l(im).convert("RGB")
+    if im.mode == "La":
+        rgba = im.convert("LA").convert("RGBA")
+        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+        return Image.alpha_composite(bg, rgba).convert("RGB")
+    if im.mode in ("RGBA", "LA", "PA", "RGBa") or "transparency" in im.info:
         rgba = im.convert("RGBA")
         bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
         return Image.alpha_composite(bg, rgba).convert("RGB")
@@ -306,9 +329,10 @@ def _prepare_scaled_ref(tmp_dir: Path, src_path: Path, max_long_edge: int) -> Pa
             orientation = int(raw.getexif().get(0x0112, 1))
         except Exception:
             orientation = 1
+        has_trns = "transparency" in raw.info
         im = _composite_white_rgb(raw)
         w, h = im.size
-        if max(w, h) <= max_long_edge and raw.mode == "RGB" and orientation == 1:
+        if max(w, h) <= max_long_edge and raw.mode == "RGB" and not has_trns and orientation == 1:
             return None
         if max(w, h) > max_long_edge:
             im.thumbnail((max_long_edge, max_long_edge), Image.Resampling.LANCZOS)
@@ -463,78 +487,92 @@ def _prepare_local_reference_inputs(
     """Prepare scaled/cropped local reference images and return `(image_inputs, temp_files_to_cleanup)`."""
     tmp_files: list[Path] = []
     image_inputs: list[Path] = []
-    if task.reference_strategy == "direct_style_embed":
-        raw_inputs = list(task.reference_images)
-    else:
-        tmp_canvas = _create_blank_canvas(tmp_dir, task.canvas_size, task.canvas_color)
-        tmp_files.append(tmp_canvas)
-        raw_inputs = [tmp_canvas, *task.reference_images]
-
-    n_imgs = len(raw_inputs)
-    # Tune auxiliary reference cap tightly for 8 GB / 4 GB / 6-image VRAM stability
-    aux_cap = 320 if n_imgs >= 6 else (384 if n_imgs == 5 else (448 if n_imgs == 4 else (512 if n_imgs == 3 else 640)))
-    board_swatch_cap = 288 if n_imgs >= 6 else (320 if n_imgs == 5 else 384)
-    char_ref_count = len(task.target_char_ids)
-    char_start_idx = 1
-    style_board_idx = (
-        char_start_idx + char_ref_count
-        if (task.reference_strategy == "blank_canvas_first" and n_imgs > char_start_idx + char_ref_count)
-        else -1
-    )
-
-    for idx, img_p in enumerate(raw_inputs):
-        if idx == 0:
-            image_inputs.append(img_p)
-        elif idx == style_board_idx and (
-            task.style_ref_is_board or (crop_user_style_ref and "style_ref" in task.slots_used)
-        ):
-            swatch = _prepare_style_texture_swatch(tmp_dir, img_p, task.canvas_size, board_swatch_cap)
-            tmp_files.append(swatch)
-            image_inputs.append(swatch)
-        elif char_start_idx <= idx < char_start_idx + char_ref_count and _use_single_pose_char_ref(
-            task, task.target_char_ids[idx - char_start_idx]
-        ):
-            char_id = task.target_char_ids[idx - char_start_idx]
-            cropped = _prepare_single_pose_char_ref(
-                tmp_dir,
-                img_p,
-                aux_cap,
-                prefer_front=(char_id in FRONT_REF_PREFERRED_CHAR_IDS),
-            )
-            if cropped is not None:
-                tmp_files.append(cropped)
-                image_inputs.append(cropped)
-            else:
-                image_inputs.append(img_p)
+    try:
+        if task.reference_strategy == "direct_style_embed":
+            raw_inputs = list(task.reference_images)
         else:
-            scaled = _prepare_scaled_ref(tmp_dir, img_p, aux_cap)
-            if scaled is not None:
-                tmp_files.append(scaled)
-                image_inputs.append(scaled)
-            else:
+            tmp_canvas = _create_blank_canvas(tmp_dir, task.canvas_size, task.canvas_color)
+            tmp_files.append(tmp_canvas)
+            raw_inputs = [tmp_canvas, *task.reference_images]
+
+        n_imgs = len(raw_inputs)
+        # Tune auxiliary reference cap tightly for 8 GB / 4 GB / 6-image VRAM stability
+        aux_cap = 320 if n_imgs >= 6 else (384 if n_imgs == 5 else (448 if n_imgs == 4 else (512 if n_imgs == 3 else 640)))
+        board_swatch_cap = 288 if n_imgs >= 6 else (320 if n_imgs == 5 else 384)
+        char_ref_count = len(task.target_char_ids)
+        char_start_idx = 1
+        style_board_idx = (
+            char_start_idx + char_ref_count
+            if (task.reference_strategy == "blank_canvas_first" and n_imgs > char_start_idx + char_ref_count)
+            else -1
+        )
+
+        for idx, img_p in enumerate(raw_inputs):
+            if idx == 0:
                 image_inputs.append(img_p)
-    return image_inputs, tmp_files
+            elif idx == style_board_idx and (
+                task.style_ref_is_board or (crop_user_style_ref and "style_ref" in task.slots_used)
+            ):
+                swatch = _prepare_style_texture_swatch(tmp_dir, img_p, task.canvas_size, board_swatch_cap)
+                tmp_files.append(swatch)
+                image_inputs.append(swatch)
+            elif char_start_idx <= idx < char_start_idx + char_ref_count and _use_single_pose_char_ref(
+                task, task.target_char_ids[idx - char_start_idx]
+            ):
+                char_id = task.target_char_ids[idx - char_start_idx]
+                cropped = _prepare_single_pose_char_ref(
+                    tmp_dir,
+                    img_p,
+                    aux_cap,
+                    prefer_front=(char_id in FRONT_REF_PREFERRED_CHAR_IDS),
+                )
+                if cropped is not None:
+                    tmp_files.append(cropped)
+                    image_inputs.append(cropped)
+                else:
+                    image_inputs.append(img_p)
+            else:
+                scaled = _prepare_scaled_ref(tmp_dir, img_p, aux_cap)
+                if scaled is not None:
+                    tmp_files.append(scaled)
+                    image_inputs.append(scaled)
+                else:
+                    image_inputs.append(img_p)
+        return image_inputs, tmp_files
+    except Exception:
+        for tf in tmp_files:
+            try:
+                tf.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
 
 
 def _release_comfyui_vram_if_running(endpoint: str) -> None:
     """Stop a live local ComfyUI server on `endpoint` before launching `sd-cli.exe` so VRAM is free."""
     clean_ep = (endpoint or "http://127.0.0.1:8188").strip() or "http://127.0.0.1:8188"
+    if not cloud_http.is_loopback_host(clean_ep):
+        return
     if not _probe_comfyui(clean_ep):
         return
     try:
         parsed = urllib.parse.urlparse(clean_ep)
-        port = int(parsed.port or 8188)
+        port = int(parsed.port) if parsed.port is not None else 8188
     except ValueError:
         port = 8188
     if platform.system() == "Windows":
         if not (1 <= port <= 65535):
             return
-        pwsh = shutil.which("pwsh")
+        pwsh = shutil.which("pwsh") or shutil.which("powershell")
         if pwsh:
             port_re = rf"(?:--port(?:\s+|=)){port}(?:\s|$)"
+            if port == 8188:
+                port_clause = f"($_.CommandLine -match '{port_re}' -or $_.CommandLine -notmatch '--port(?:\\s+|=)')"
+            else:
+                port_clause = f"$_.CommandLine -match '{port_re}'"
             ps_cmd = (
                 "Get-CimInstance Win32_Process | "
-                f"Where-Object {{ $_.ProcessId -ne $PID -and $_.Name -like 'python*' -and $_.CommandLine -match 'ComfyUI' -and $_.CommandLine -match '{port_re}' }} | "
+                f"Where-Object {{ $_.ProcessId -ne $PID -and $_.Name -like 'python*' -and $_.CommandLine -match 'ComfyUI' -and {port_clause} }} | "
                 "ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }"
             )
             try:
@@ -554,6 +592,50 @@ def _release_comfyui_vram_if_running(endpoint: str) -> None:
         time.sleep(0.25)
 
 
+def _trim_subprocess_buf(buf: bytes, keep_bytes: int = 8192) -> bytes:
+    """Keep trailing bytes of an oversized unterminated line without slicing inside a UTF-8 character."""
+    if len(buf) <= keep_bytes:
+        return buf
+    tail = buf[-keep_bytes:]
+    for skip in range(1, min(4, len(tail))):
+        if not (0x80 <= tail[skip - 1] <= 0xBF):
+            break
+        # Incremental UTF-8 decode with final=False tolerates an incomplete multi-byte sequence at the tail end
+        # while verifying that skipping `skip` leading continuation bytes restores valid UTF-8.
+        probe = tail[skip : min(len(tail), skip + 256)]
+        try:
+            codecs.getincrementaldecoder("utf-8")(errors="strict").decode(probe, final=False)
+            return tail[skip:]
+        except UnicodeDecodeError:
+            continue
+    return tail
+
+
+def _normalize_local_seed(seed: int | None) -> int:
+    if seed is not None and not isinstance(seed, bool):
+        try:
+            return int(seed)
+        except (TypeError, ValueError):
+            pass
+    return random.randint(100000, 999999999)
+
+
+def _decode_subprocess_line(raw_line: bytes) -> str:
+    """Decode one subprocess output line preferring UTF-8, falling back to Windows GB18030/GBK."""
+    if not raw_line:
+        return ""
+    try:
+        return raw_line.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        if os.name == "nt":
+            for enc in ("gb18030", "gbk"):
+                try:
+                    return raw_line.decode(enc, errors="strict")
+                except UnicodeDecodeError:
+                    continue
+        return raw_line.decode("utf-8", errors="replace")
+
+
 def _pipe_bytes_available(fd: int) -> int | None:
     if os.name == "nt":
         if _PEEK_NAMED_PIPE is None:
@@ -569,8 +651,16 @@ def _pipe_bytes_available(fd: int) -> int | None:
         return int(avail.value)
     import select
 
-    rlist, _, _ = select.select([fd], [], [], 0.05)
-    return 4096 if rlist else 0
+    try:
+        if hasattr(select, "poll"):
+            poller = select.poll()
+            poller.register(fd, select.POLLIN | select.POLLHUP | select.POLLERR)
+            events = poller.poll(50)
+            return 4096 if events else 0
+        rlist, _, _ = select.select([fd], [], [], 0.05)
+        return 4096 if rlist else 0
+    except (OSError, ValueError):
+        return None
 
 
 def _terminate_subproc(proc: subprocess.Popen[Any]) -> None:
@@ -620,7 +710,7 @@ class LocalQwenBackend:
                 raise InterruptedError("已取消当前本地生图任务")
 
             output_path.unlink(missing_ok=True)
-            attempt_t0 = time.time()
+            attempt_t0 = time.monotonic()
 
             popen_kwargs: dict[str, Any] = {}
             if os.name == "nt":
@@ -634,12 +724,12 @@ class LocalQwenBackend:
                 **popen_kwargs,
             )
             if not get_global_process_registry().register(proc, kind="local_qwen"):
+                if proc.stdout is not None:
+                    try:
+                        proc.stdout.close()
+                    except OSError:
+                        pass
                 raise InterruptedError("软件正在关闭，已取消当前本地生图任务")
-            if proc_register is not None:
-                try:
-                    proc_register(proc)
-                except Exception:
-                    pass
 
             stop_helpers = threading.Event()
             seen_explicit_step = threading.Event()
@@ -647,6 +737,9 @@ class LocalQwenBackend:
             max_reported_pct = [0]
             step_base_pct = [0]
             collected_logs: list[str] = []
+            reader_thread: threading.Thread | None = None
+            hb_thread: threading.Thread | None = None
+            timed_out = False
 
             def _emit_pct(pct: int, text: str, force: bool = False) -> None:
                 if progress_cb is None:
@@ -664,32 +757,11 @@ class LocalQwenBackend:
             def _terminate_proc() -> None:
                 terminate_process_tree(proc)
 
-            def _pipe_bytes_available(fd: int) -> int | None:
-                if os.name == "nt":
-                    if _PEEK_NAMED_PIPE is None:
-                        return None
-                    try:
-                        handle = _msvcrt.get_osfhandle(fd)
-                    except OSError:
-                        return None
-                    avail = _wintypes.DWORD(0)
-                    ok = _PEEK_NAMED_PIPE(_wintypes.HANDLE(handle), None, 0, None, ctypes.byref(avail), None)
-                    if not ok:
-                        return None
-                    return int(avail.value)
-                import select
-
-                rlist, _, _ = select.select([fd], [], [], 0.05)
-                return 4096 if rlist else 0
-
-            def _reader_loop() -> None:
-                assert proc.stdout is not None
-                fd = proc.stdout.fileno()
-                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-                buf = ""
+            def _reader_loop(read_fd: int) -> None:
+                buf = b""
                 try:
                     while True:
-                        avail = _pipe_bytes_available(fd)
+                        avail = _pipe_bytes_available(read_fd)
                         if avail is None:
                             break
                         if avail == 0:
@@ -697,17 +769,16 @@ class LocalQwenBackend:
                                 break
                             stop_helpers.wait(timeout=0.05)
                             continue
-                        chunk = os.read(fd, min(4096, avail))
+                        chunk = os.read(read_fd, min(4096, avail))
                         if not chunk:
                             break
-                        text_chunk = decoder.decode(chunk, final=False)
-                        buf += text_chunk
-                        if len(buf) > 16384:
-                            buf = buf[-8192:]
-                        parts = re.split(r"[\r\n]+", buf)
+                        buf += chunk
+                        parts = re.split(rb"[\r\n]+", buf)
                         buf = parts[-1]
+                        if len(buf) > 16384:
+                            buf = _trim_subprocess_buf(buf, 8192)
                         for raw_line in parts[:-1]:
-                            text_line = raw_line.strip()
+                            text_line = _decode_subprocess_line(raw_line).strip()
                             if not text_line:
                                 continue
                             collected_logs.append(text_line[:400])
@@ -737,37 +808,58 @@ class LocalQwenBackend:
                 except OSError:
                     pass
                 finally:
-                    buf += decoder.decode(b"", final=True)
-                    if buf.strip():
-                        collected_logs.append(buf.strip()[:400])
+                    try:
+                        os.close(read_fd)
+                    except OSError:
+                        pass
+                    if buf:
+                        tail_line = _decode_subprocess_line(buf).strip()
+                        if tail_line:
+                            collected_logs.append(tail_line[:400])
 
-            reader_thread = threading.Thread(target=_reader_loop, daemon=True)
-            reader_thread.start()
-
-            hb_thread: threading.Thread | None = None
-            if progress_cb is not None:
-                def _heartbeat() -> None:
-                    while not stop_helpers.wait(timeout=1.5):
-                        if proc.poll() is not None or seen_explicit_step.is_set():
-                            continue
-                        elapsed = max(1, int(time.time() - attempt_t0))
-                        # Asymptotic smooth progress capped at 88% when qil emits no step ticks
-                        est_pct = min(88, max(3, int(88 * (1.0 - 1.0 / (1.0 + elapsed / (est_total_sec * 0.45))))))
-                        phase = "正在装载模型与参考图" if elapsed < 12 else "本地千问正在渲染画面"
-                        _emit_pct(est_pct, f"{phase}（已耗时 {elapsed} 秒）…")
-
-                hb_thread = threading.Thread(target=_heartbeat, daemon=True)
-                hb_thread.start()
-
-            timed_out = False
             try:
+                if proc_register is not None:
+                    try:
+                        proc_register(proc)
+                    except Exception:
+                        pass
+
+                assert proc.stdout is not None
+                reader_fd = os.dup(proc.stdout.fileno())
+                try:
+                    reader_thread = threading.Thread(target=_reader_loop, args=(reader_fd,), daemon=True)
+                    reader_thread.start()
+                except Exception:
+                    try:
+                        os.close(reader_fd)
+                    except OSError:
+                        pass
+                    reader_thread = None
+                    raise
+
+                if progress_cb is not None:
+                    def _heartbeat() -> None:
+                        while not stop_helpers.wait(timeout=1.5):
+                            if proc.poll() is not None or seen_explicit_step.is_set():
+                                continue
+                            elapsed = max(1, int(time.monotonic() - attempt_t0))
+                            # Asymptotic smooth progress capped at 88% when qil emits no step ticks
+                            est_pct = min(88, max(3, int(88 * (1.0 - 1.0 / (1.0 + elapsed / (est_total_sec * 0.45))))))
+                            phase = "正在装载模型与参考图" if elapsed < 12 else "本地千问正在渲染画面"
+                            _emit_pct(est_pct, f"{phase}（已耗时 {elapsed} 秒）…")
+
+                    hb_thread = threading.Thread(target=_heartbeat, daemon=True)
+                    hb_thread.start()
+
                 deadline = attempt_t0 + timeout_sec
                 while True:
                     if cancel_event and cancel_event.is_set():
+                        stop_helpers.set()
                         _terminate_proc()
                         break
-                    if time.time() > deadline:
+                    if time.monotonic() > deadline:
                         timed_out = True
+                        stop_helpers.set()
                         _terminate_proc()
                         break
                     try:
@@ -777,10 +869,13 @@ class LocalQwenBackend:
                         continue
             finally:
                 stop_helpers.set()
+                if proc.poll() is None:
+                    _terminate_proc()
                 if hb_thread is not None:
                     hb_thread.join(timeout=1.0)
                 # Drain reader briefly, then close stdout to prevent --keep-engine inherited-handle hang
-                reader_thread.join(timeout=1.5)
+                if reader_thread is not None:
+                    reader_thread.join(timeout=1.5)
                 if proc.stdout is not None:
                     try:
                         proc.stdout.close()
@@ -843,7 +938,7 @@ class LocalQwenBackend:
         preserve_full_ref: bool = False,
     ) -> GenerationResult:
         qil = self._require_qil()
-        use_seed = seed if seed is not None else random.randint(100000, 999999999)
+        use_seed = _normalize_local_seed(seed)
         if self.presets is not None:
             qil_preset = str(self.presets.get_quality(quality).get("qil_preset") or "draft")
         else:
@@ -857,7 +952,8 @@ class LocalQwenBackend:
             n_imgs = len(image_inputs)
 
             output_path.parent.mkdir(parents=True, exist_ok=True)
-            cmd = [str(qil), "edit", task.instruction]
+            safe_instruction = str(task.instruction or "").replace("\x00", "")
+            cmd = [str(qil), "edit", safe_instruction]
             for img_p in image_inputs:
                 cmd.extend(["-i", str(img_p)])
             cmd.extend(["--preset", qil_preset, "--seed", str(use_seed), "--out", str(output_path), "--keep-engine"])
@@ -904,10 +1000,11 @@ class LocalQwenBackend:
         proc_register: ProcRegisterCallback | None = None,
     ) -> Path:
         qil = self._require_qil()
-        use_seed = seed if seed is not None else random.randint(100000, 999999999)
+        use_seed = _normalize_local_seed(seed)
         output_path.parent.mkdir(parents=True, exist_ok=True)
+        safe_prompt = str(prompt or "").replace("\x00", "")
         cmd = [
-            str(qil), "edit", prompt,
+            str(qil), "edit", safe_prompt,
             "-i", str(base_sheet_path),
             "--preset", "draft",
             "--seed", str(use_seed),
@@ -1087,7 +1184,7 @@ class LocalSDCppBackend:
             raise InterruptedError("已取消当前本地生图任务")
 
         output_path.unlink(missing_ok=True)
-        attempt_t0 = time.time()
+        attempt_t0 = time.monotonic()
         popen_kwargs: dict[str, Any] = {}
         if os.name == "nt":
             popen_kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -1100,12 +1197,12 @@ class LocalSDCppBackend:
             **popen_kwargs,
         )
         if not get_global_process_registry().register(proc, kind="local_sdcpp"):
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
             raise InterruptedError("软件正在关闭，已取消当前本地生图任务")
-        if proc_register is not None:
-            try:
-                proc_register(proc)
-            except Exception:
-                pass
 
         stop_helpers = threading.Event()
         drain_done = threading.Event()
@@ -1116,6 +1213,9 @@ class LocalSDCppBackend:
         phase_label = ["正在装载低显存模型与参考图"]
         last_reader_emit_t = [0.0]
         collected_logs: list[str] = []
+        reader_thread: threading.Thread | None = None
+        hb_thread: threading.Thread | None = None
+        timed_out = False
 
         def _advance_phase(target: str, label: str) -> bool:
             with prog_lock:
@@ -1144,14 +1244,11 @@ class LocalSDCppBackend:
                     max_reported_pct[0] = clamped
                 progress_cb(clamped, 100, text)
 
-        def _reader_loop() -> None:
-            assert proc.stdout is not None
-            fd = proc.stdout.fileno()
-            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
-            buf = ""
+        def _reader_loop(read_fd: int) -> None:
+            buf = b""
             try:
                 while True:
-                    avail = _pipe_bytes_available(fd)
+                    avail = _pipe_bytes_available(read_fd)
                     if avail is None:
                         break
                     if avail == 0:
@@ -1159,16 +1256,16 @@ class LocalSDCppBackend:
                             break
                         stop_helpers.wait(timeout=0.05)
                         continue
-                    chunk = os.read(fd, min(4096, avail))
+                    chunk = os.read(read_fd, min(4096, avail))
                     if not chunk:
                         break
-                    buf += decoder.decode(chunk, final=False)
-                    if len(buf) > 16384:
-                        buf = buf[-8192:]
-                    parts = re.split(r"[\r\n]+", buf)
+                    buf += chunk
+                    parts = re.split(rb"[\r\n]+", buf)
                     buf = parts[-1]
+                    if len(buf) > 16384:
+                        buf = _trim_subprocess_buf(buf, 8192)
                     for raw_line in parts[:-1]:
-                        text_line = raw_line.strip()
+                        text_line = _decode_subprocess_line(raw_line).strip()
                         if not text_line:
                             continue
                         collected_logs.append(text_line[:400])
@@ -1246,46 +1343,67 @@ class LocalSDCppBackend:
             except OSError:
                 pass
             finally:
-                buf += decoder.decode(b"", final=True)
-                if buf.strip():
-                    collected_logs.append(buf.strip()[:400])
+                try:
+                    os.close(read_fd)
+                except OSError:
+                    pass
+                if buf:
+                    tail_line = _decode_subprocess_line(buf).strip()
+                    if tail_line:
+                        collected_logs.append(tail_line[:400])
 
-        reader_thread = threading.Thread(target=_reader_loop, daemon=True)
-        reader_thread.start()
-
-        hb_thread: threading.Thread | None = None
-        if progress_cb is not None:
-            def _heartbeat() -> None:
-                while not stop_helpers.wait(timeout=1.5):
-                    if stop_helpers.is_set() or proc.poll() is not None or seen_sampling_step.is_set():
-                        return
-                    with prog_lock:
-                        cur_phase = phase_state[0]
-                        cur_label = phase_label[0]
-                        cur_pct = max_reported_pct[0]
-                        since_reader = time.monotonic() - last_reader_emit_t[0]
-                    if cur_phase == "vae_decode":
-                        return
-                    if cur_phase == "vae_encode" and since_reader < 3.0:
-                        continue
-                    elapsed = max(1, int(time.time() - attempt_t0))
-                    # Pre-sampling heartbeat stays capped at <= 16% and never flips stage wording backwards
-                    raw_est = max(3, int(16 * (1.0 - 1.0 / (1.0 + elapsed / max(8.0, est_total_sec * 0.12)))))
-                    est_pct = min(16, max(cur_pct, raw_est))
-                    _emit_pct(est_pct, f"{cur_label}（已耗时 {elapsed} 秒）…")
-
-            hb_thread = threading.Thread(target=_heartbeat, daemon=True)
-            hb_thread.start()
-
-        timed_out = False
         try:
+            if proc_register is not None:
+                try:
+                    proc_register(proc)
+                except Exception:
+                    pass
+
+            assert proc.stdout is not None
+            reader_fd = os.dup(proc.stdout.fileno())
+            try:
+                reader_thread = threading.Thread(target=_reader_loop, args=(reader_fd,), daemon=True)
+                reader_thread.start()
+            except Exception:
+                try:
+                    os.close(reader_fd)
+                except OSError:
+                    pass
+                reader_thread = None
+                raise
+
+            if progress_cb is not None:
+                def _heartbeat() -> None:
+                    while not stop_helpers.wait(timeout=1.5):
+                        if stop_helpers.is_set() or proc.poll() is not None or seen_sampling_step.is_set():
+                            return
+                        with prog_lock:
+                            cur_phase = phase_state[0]
+                            cur_label = phase_label[0]
+                            cur_pct = max_reported_pct[0]
+                            since_reader = time.monotonic() - last_reader_emit_t[0]
+                        if cur_phase == "vae_decode":
+                            return
+                        if cur_phase == "vae_encode" and since_reader < 3.0:
+                            continue
+                        elapsed = max(1, int(time.monotonic() - attempt_t0))
+                        # Pre-sampling heartbeat stays capped at <= 16% and never flips stage wording backwards
+                        raw_est = max(3, int(16 * (1.0 - 1.0 / (1.0 + elapsed / max(8.0, est_total_sec * 0.12)))))
+                        est_pct = min(16, max(cur_pct, raw_est))
+                        _emit_pct(est_pct, f"{cur_label}（已耗时 {elapsed} 秒）…")
+
+                hb_thread = threading.Thread(target=_heartbeat, daemon=True)
+                hb_thread.start()
+
             deadline = attempt_t0 + timeout_sec
             while True:
                 if cancel_event and cancel_event.is_set():
+                    stop_helpers.set()
                     _terminate_subproc(proc)
                     break
-                if time.time() > deadline:
+                if time.monotonic() > deadline:
                     timed_out = True
+                    stop_helpers.set()
                     _terminate_subproc(proc)
                     break
                 try:
@@ -1295,9 +1413,12 @@ class LocalSDCppBackend:
                     continue
         finally:
             stop_helpers.set()
+            if proc.poll() is None:
+                _terminate_subproc(proc)
             if hb_thread is not None:
                 hb_thread.join(timeout=1.0)
-            reader_thread.join(timeout=1.5)
+            if reader_thread is not None:
+                reader_thread.join(timeout=1.5)
             drain_done.set()
             if proc.stdout is not None:
                 try:
@@ -1357,7 +1478,7 @@ class LocalSDCppBackend:
             raise ValueError(preflight_err)
 
         dit_path, steps, sigmas = self._select_dit_and_schedule(models, quality)
-        use_seed = seed if seed is not None else random.randint(100000, 999999999)
+        use_seed = _normalize_local_seed(seed)
         t0 = time.time()
 
         _release_comfyui_vram_if_running(str(self.settings.get("local_endpoint") or "http://127.0.0.1:8188"))
@@ -1373,7 +1494,8 @@ class LocalSDCppBackend:
 
             self.tmp_dir.mkdir(parents=True, exist_ok=True)
             prompt_file = self.tmp_dir / f"sd_prompt_{uuid.uuid4().hex[:8]}.txt"
-            prompt_file.write_text(task.instruction, encoding="utf-8")
+            safe_instruction = str(task.instruction or "").replace("\x00", "")
+            prompt_file.write_text(safe_instruction, encoding="utf-8")
             tmp_files.append(prompt_file)
 
             output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1438,13 +1560,14 @@ class LocalSDCppBackend:
     ) -> Path:
         sdcpp, models = self._require_sdcpp_and_models()
         dit_path, steps, sigmas = self._select_dit_and_schedule(models, "base")
-        use_seed = seed if seed is not None else random.randint(100000, 999999999)
+        use_seed = _normalize_local_seed(seed)
         _release_comfyui_vram_if_running(str(self.settings.get("local_endpoint") or "http://127.0.0.1:8188"))
 
         self.tmp_dir.mkdir(parents=True, exist_ok=True)
         tmp_files: list[Path] = []
         prompt_file = self.tmp_dir / f"sd_cc_prompt_{uuid.uuid4().hex[:8]}.txt"
-        prompt_file.write_text(prompt, encoding="utf-8")
+        safe_prompt = str(prompt or "").replace("\x00", "")
+        prompt_file.write_text(safe_prompt, encoding="utf-8")
         tmp_files.append(prompt_file)
         try:
             scaled_sheet = _prepare_scaled_ref(self.tmp_dir, base_sheet_path, max_long_edge=1024)
@@ -1496,28 +1619,8 @@ class LocalSDCppBackend:
 
 
 def _is_loopback_host(url: str) -> bool:
-    try:
-        parsed = urllib.parse.urlparse(url)
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
-    except ValueError:
-        return False
-    if not parsed.hostname:
-        return False
-    try:
-        infos = socket.getaddrinfo(parsed.hostname, port, type=socket.SOCK_STREAM)
-    except (OSError, ValueError):
-        return False
-    if not infos:
-        return False
-    for info in infos:
-        try:
-            ip_obj = ipaddress.ip_address(info[4][0])
-        except ValueError:
-            return False
-        ip_obj = getattr(ip_obj, "ipv4_mapped", None) or ip_obj
-        if not ip_obj.is_loopback:
-            return False
-    return True
+    """Return True strictly for literal loopback IPs or `localhost`/`*.localhost` (no spoofable DNS lookup)."""
+    return cloud_http.is_loopback_host(url)
 
 
 _NAT64_NET = ipaddress.IPv6Network("64:ff9b::/96")
@@ -1557,6 +1660,9 @@ def _resolve_safe_public_ips(
         allow_private_lan=allow_private_lan,
         getaddrinfo_fn=socket.getaddrinfo,
     )
+
+
+_ORIG_RESOLVE_SAFE_PUBLIC_IPS = _resolve_safe_public_ips
 
 
 def _is_safe_public_url(url: str, allow_loopback: bool = False) -> bool:
@@ -1646,7 +1752,8 @@ def _safe_http_request(
         allow_cf_access_env=allow_cf_access_env,
     )
 
-    def _finalize_bounded_response(resp: requests.Response) -> requests.Response:
+    def _finalize_bounded_response(resp: requests.Response, sess_key: str) -> requests.Response:
+        iso_sess = getattr(resp, "_naiwa_isolated_sess", None)
         try:
             decoded = cloud_http.decode_response_content(
                 resp,
@@ -1659,9 +1766,51 @@ def _safe_http_request(
             resp._content_consumed = True
             setattr(resp, "_naiwa_decoded", True)
             return resp
-        except Exception:
+        except InterruptedError:
             cloud_http.CancellableRequestScope._force_close(resp)
+            cloud_http.reset_thread_session(sess_key)
             raise
+        except Exception as exc:
+            cloud_http.CancellableRequestScope._force_close(resp)
+            if cancel_event is not None and cancel_event.is_set():
+                cloud_http.reset_thread_session(sess_key)
+                raise InterruptedError("已取消云端请求") from exc
+            if isinstance(exc, (*cloud_http._RETRYABLE_NET_ERRORS, OSError, TimeoutError)):
+                cloud_http.reset_thread_session(sess_key)
+            raise
+        finally:
+            if iso_sess is not None:
+                cloud_http._close_session_safely(iso_sess)
+            try:
+                resp.close()
+            except Exception:
+                pass
+
+    try:
+        parsed_target_url = urllib.parse.urlsplit(url)
+    except ValueError as exc:
+        raise RuntimeError("接口地址格式或端口无效。") from exc
+    url_host = cloud_http._normalize_hostname(parsed_target_url.hostname or "")
+    url_lit_ip = cloud_http._parse_literal_ip_strict(url_host)
+    if allow_loopback is None:
+        eff_allow_loop = cloud_http._is_localhost_name(url_host) or bool(
+            url_lit_ip is not None and cloud_http._unwrap_ipv4_embedded(url_lit_ip).is_loopback
+        )
+    else:
+        eff_allow_loop = bool(allow_loopback)
+    if allow_private_lan is None:
+        eff_allow_lan = bool(
+            url_lit_ip is not None and cloud_http.is_private_lan_ip(url_lit_ip)
+        ) or cloud_http.is_valid_private_lan_hostname(url_host)
+    else:
+        eff_allow_lan = bool(allow_private_lan)
+
+    # Always validate the target URL itself (blocks literal metadata/private/fragment SSRF even with proxy + pinned_ip="").
+    ok_url, bad_url_reason = cloud_http.validate_target_url(
+        url, allow_loopback=eff_allow_loop, allow_private_lan=eff_allow_lan
+    )
+    if not ok_url:
+        raise RuntimeError(bad_url_reason or "接口地址未通过安全校验（已拦截非法或内网地址）。")
 
     use_proxy = _should_use_proxy(url)
     # Defense-in-depth validation of `pinned_ip` BEFORE proxy or direct connect (CS-NET-05).
@@ -1670,20 +1819,6 @@ def _safe_http_request(
         lit_ip = cloud_http._parse_literal_ip_strict(pinned_ip)
         if lit_ip is None:
             raise RuntimeError("接口地址未通过安全校验（已拦截非法或内网地址）。")
-        url_host = cloud_http._normalize_hostname(urllib.parse.urlsplit(url).hostname or "")
-        url_lit_ip = cloud_http._parse_literal_ip_strict(url_host)
-        if allow_loopback is None:
-            eff_allow_loop = cloud_http._is_localhost_name(url_host) or bool(
-                url_lit_ip is not None and cloud_http._unwrap_ipv4_embedded(url_lit_ip).is_loopback
-            )
-        else:
-            eff_allow_loop = bool(allow_loopback)
-        if allow_private_lan is None:
-            eff_allow_lan = bool(
-                url_lit_ip is not None and cloud_http.is_private_lan_ip(url_lit_ip)
-            ) or cloud_http.is_valid_private_lan_hostname(url_host)
-        else:
-            eff_allow_lan = bool(allow_private_lan)
         if not cloud_http._is_ip_allowed(lit_ip, allow_loopback=eff_allow_loop, allow_private_lan=eff_allow_lan):
             raise RuntimeError("接口地址未通过安全校验（已拦截非法或内网地址）。")
 
@@ -1691,6 +1826,7 @@ def _safe_http_request(
         if use_proxy:
             proxies = cloud_http.resolve_proxy_config(url)
             px_fp = cloud_http._proxy_fingerprint(proxies)
+            px_sess_key = f"proxy:{px_fp}"
             if cancel_event is not None:
                 resp = cloud_http.execute_cancellable_request(
                     method,
@@ -1703,17 +1839,18 @@ def _safe_http_request(
                     **kwargs,
                 )
                 scope.attach_response(resp)
-                return _finalize_bounded_response(resp)
-            sess = cloud_http._get_thread_session(key="proxy", trust_env=False, proxy_fingerprint=px_fp)
+                return _finalize_bounded_response(resp, px_sess_key)
+            sess = cloud_http._get_thread_session(key=px_sess_key, trust_env=False, proxy_fingerprint=px_fp)
             try:
                 resp = sess.request(method, url, headers=merged_headers, proxies=proxies, stream=True, **kwargs)
                 scope.attach_response(resp)
-                return _finalize_bounded_response(resp)
+                return _finalize_bounded_response(resp, px_sess_key)
             except cloud_http._RETRYABLE_NET_ERRORS:
-                cloud_http.reset_thread_session("proxy")
+                cloud_http.reset_thread_session(px_sess_key)
                 raise
 
         pinned_url, orig_host, is_https, pinned_hdrs = _prepare_pinned_url_and_headers(url, pinned_ip, merged_headers)
+        sess_key = f"direct:{'https' if is_https else 'http'}:{orig_host}:{pinned_ip}"
         if cancel_event is not None:
             resp = cloud_http.execute_cancellable_request(
                 method,
@@ -1727,13 +1864,12 @@ def _safe_http_request(
                 **kwargs,
             )
             scope.attach_response(resp)
-            return _finalize_bounded_response(resp)
-        sess_key = f"direct:{'https' if is_https else 'http'}:{orig_host}:{pinned_ip}"
+            return _finalize_bounded_response(resp, sess_key)
         sess = cloud_http._get_thread_session(key=sess_key, orig_host=orig_host, is_https=is_https, trust_env=False)
         try:
             resp = sess.request(method, pinned_url, headers=pinned_hdrs, stream=True, **kwargs)
             scope.attach_response(resp)
-            return _finalize_bounded_response(resp)
+            return _finalize_bounded_response(resp, sess_key)
         except cloud_http._RETRYABLE_NET_ERRORS:
             cloud_http.reset_thread_session(sess_key)
             raise
@@ -2270,13 +2406,26 @@ class CloudRefBackend:
         self.tmp_dir = tmp_dir
         self.data_dir = data_dir
         self._active_remote_task: dict[str, Any] | None = None
-        if self.api_key:
-            register_secret(self.api_key)
-        if self.backup_api_key:
-            register_secret(self.backup_api_key)
+        for sec in self._collect_secret_values():
+            register_secret(sec)
+
+    def _collect_secret_values(self, *extra: str) -> tuple[str, ...]:
+        """Gather raw keys, split pool keys (all delimiters), and URL query secrets for full scrubbing."""
+        items: list[str] = []
+        for raw_k in (self.api_key, self.backup_api_key, *extra):
+            clean = str(raw_k or "").strip()
+            if not clean:
+                continue
+            items.append(clean)
+            for part in cloud_http.split_key_pool(clean, self.key_pool_mode):
+                if part and part != clean:
+                    items.append(part)
+        url_secs, _ = cloud_http.extract_url_query_secrets(self.api_base, self.backup_base)
+        items.extend(url_secs)
+        return tuple(dict.fromkeys(items))
 
     def _safe_error(self, msg: str) -> str:
-        return redact_text(msg, extra_secrets=(self.api_key, self.backup_api_key))
+        return redact_text(msg, extra_secrets=self._collect_secret_values())
 
     def _build_edits_url(self, base: str | None = None, *, exact_url: bool | None = None) -> str:
         target = base if base is not None else self.api_base
@@ -2353,17 +2502,19 @@ class CloudRefBackend:
         *,
         extra_headers: dict[str, str] | None = None,
         keep_auth_hosts: tuple[str, ...] = (),
+        api_base: str | None = None,
     ) -> bytes:
         import tempfile as _tempfile
 
         dst_dir = self.tmp_dir or Path(_tempfile.gettempdir())
         tmp_dl = dst_dir / f"cdl_{uuid.uuid4().hex[:10]}.bin"
+        eff_api_base = self.api_base if api_base is None else api_base
         try:
             info = cloud_media.download_media_safely(
                 img_url,
                 tmp_dl,
                 media_kind="image",
-                api_base=self.api_base,
+                api_base=eff_api_base,
                 allow_loopback=allow_loopback,
                 allow_private_lan=self.allow_private_lan,
                 headers=extra_headers,
@@ -2478,12 +2629,20 @@ class CloudRefBackend:
         timeout: tuple[float, float] | float = (12.0, 300.0),
         **kwargs: Any,
     ) -> Any:
-        _use_proxy, safe_cands, block_reason = cloud_http.resolve_request_targets(
-            url,
-            allow_loopback=allow_loopback,
-            allow_private_lan=self.allow_private_lan,
-            ip_resolver=_resolve_safe_public_ips,
-        )
+        if _resolve_safe_public_ips is not _ORIG_RESOLVE_SAFE_PUBLIC_IPS:
+            _use_proxy, safe_cands, block_reason = cloud_http.resolve_request_targets(
+                url,
+                allow_loopback=allow_loopback,
+                allow_private_lan=self.allow_private_lan,
+                ip_resolver=_resolve_safe_public_ips,
+            )
+        else:
+            _use_proxy, safe_cands, block_reason = cloud_http.resolve_request_targets(
+                url,
+                allow_loopback=allow_loopback,
+                allow_private_lan=self.allow_private_lan,
+                getaddrinfo_fn=socket.getaddrinfo,
+            )
         if not safe_cands:
             raise CloudAPIError(
                 block_reason or "云端接口地址未通过安全校验（已拦截非法或内网地址）。",
@@ -2542,9 +2701,18 @@ class CloudRefBackend:
             if not isinstance(payload, dict):
                 raise CloudAPIError("异步生图轮询未返回有效 JSON。", category="relay", trace_ids=traces)
 
+            out_dict = payload.get("output") if isinstance(payload.get("output"), dict) else {}
+            data_dict = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+            task_dict = payload.get("task") if isinstance(payload.get("task"), dict) else {}
             raw_status = (
-                payload.get("status")
-                or (payload.get("output") or {}).get("task_status")
+                out_dict.get("task_status")
+                or out_dict.get("status")
+                or data_dict.get("task_status")
+                or data_dict.get("status")
+                or task_dict.get("task_status")
+                or task_dict.get("status")
+                or payload.get("task_status")
+                or payload.get("status")
                 or payload.get("state")
             )
             norm = cloud_parsers.normalize_status_text(raw_status, payload=payload)
@@ -2552,7 +2720,12 @@ class CloudRefBackend:
                 return {"bytes": raw_b, "ctype": ctype, "payload": payload, "headers": dict(resp.headers), "traces": traces}
             if norm in ("failed", "moderated", "cancelled"):
                 msg = str(
-                    (payload.get("output") or {}).get("message")
+                    out_dict.get("message")
+                    or out_dict.get("error")
+                    or data_dict.get("message")
+                    or data_dict.get("error")
+                    or task_dict.get("message")
+                    or task_dict.get("error")
                     or payload.get("error")
                     or payload.get("message")
                     or f"异步生图任务失败（{raw_status}）"
@@ -3341,7 +3514,8 @@ class CloudRefBackend:
         raw_b, ctype, payload, traces = self._check_and_unwrap_response(resp, protocol="dashscope_image")
         tid = ""
         if isinstance(payload, dict):
-            tid = str((payload.get("output") or {}).get("task_id") or payload.get("task_id") or "").strip()
+            ds_out = payload.get("output") if isinstance(payload.get("output"), dict) else {}
+            tid = str(ds_out.get("task_id") or payload.get("task_id") or "").strip()
         if tid:
             self._active_remote_task = {
                 "protocol": "dashscope_image",
@@ -3691,6 +3865,8 @@ class CloudRefBackend:
                 loaded_wf = json.loads(custom_wf_raw)
                 if isinstance(loaded_wf, dict):
                     custom_wf = loaded_wf
+                elif warnings_out is not None:
+                    warnings_out.append("自定义 ComfyUI 工作流必须是 JSON 对象，已回退默认模板。")
             except ValueError:
                 if warnings_out is not None:
                     warnings_out.append("自定义 ComfyUI 工作流 JSON 解析失败，已回退默认模板。")
@@ -3728,7 +3904,12 @@ class CloudRefBackend:
             for nd in custom_wf.get("nodes") or []:
                 if not isinstance(nd, dict):
                     continue
-                if int(nd.get("mode") or 0) in (2, 4):
+                raw_mode = nd.get("mode")
+                try:
+                    nd_mode = int(raw_mode) if raw_mode is not None and not isinstance(raw_mode, bool) else 0
+                except (TypeError, ValueError):
+                    nd_mode = 0
+                if nd_mode in (2, 4):
                     continue
                 ntype = str(nd.get("type") or "").strip()
                 if not ntype or ntype in ("PrimitiveNode", "Note", "Reroute") or ntype in seen_types:
@@ -3767,7 +3948,18 @@ class CloudRefBackend:
         h = max(64, (int(task.canvas_size[1]) // 64) * 64)
 
         if custom_wf is not None:
-            api_graph = cip.convert_comfyui_ui_to_api(custom_wf, object_info=object_info or None, seed=int(seed))
+            try:
+                api_graph = cip.convert_comfyui_ui_to_api(custom_wf, object_info=object_info or None, seed=int(seed))
+            except ValueError as exc:
+                raise CloudAPIError(
+                    f"自定义 ComfyUI 工作流格式无效：{exc}",
+                    category="payload",
+                ) from exc
+            if not api_graph or not any(isinstance(n, dict) and n.get("class_type") for n in api_graph.values()):
+                raise CloudAPIError(
+                    "自定义 ComfyUI 工作流为空或缺少有效节点，请检查工作流 JSON 后重试。",
+                    category="payload",
+                )
             has_load_image = any(
                 isinstance(n, dict) and str(n.get("class_type") or "") == "LoadImage"
                 for n in api_graph.values()
@@ -3841,7 +4033,7 @@ class CloudRefBackend:
                 json=workflow,
                 timeout=(12.0, submit_timeout),
             )
-        except (requests.exceptions.Timeout, InterruptedError):
+        except (requests.exceptions.Timeout, TimeoutError, InterruptedError):
             self.cancel_remote_task("comfyui", client_prompt_id, base=root_base, api_key=api_key, allow_loopback=allow_loopback)
             raise
         raw_b, ctype, payload, traces = self._check_and_unwrap_response(resp, protocol="comfyui", dialect="comfyui")
@@ -3901,17 +4093,30 @@ class CloudRefBackend:
                 outputs = entry.get("outputs") or {}
                 if isinstance(outputs, dict):
                     for node_out in outputs.values():
-                        imgs = (node_out or {}).get("images") or []
-                        if imgs and isinstance(imgs[0], dict) and imgs[0].get("filename"):
+                        if not isinstance(node_out, dict):
+                            continue
+                        imgs = node_out.get("images")
+                        if isinstance(imgs, list) and imgs and isinstance(imgs[0], dict) and isinstance(imgs[0].get("filename"), str) and imgs[0]["filename"].strip():
+                            clean_fname = re.sub(r"[\x00-\x1f\x7f]+", "", imgs[0]["filename"]).strip()
+                            if not clean_fname:
+                                continue
+                            raw_sub = imgs[0].get("subfolder")
+                            raw_typ = imgs[0].get("type")
                             view_query: dict[str, str] = {
-                                "filename": str(imgs[0]["filename"]),
-                                "subfolder": str(imgs[0].get("subfolder") or ""),
-                                "type": str(imgs[0].get("type") or "output"),
+                                "filename": clean_fname,
+                                "subfolder": re.sub(r"[\x00-\x1f\x7f]+", "", raw_sub).strip() if isinstance(raw_sub, str) else "",
+                                "type": re.sub(r"[\x00-\x1f\x7f]+", "", raw_typ).strip() if isinstance(raw_typ, str) and raw_typ.strip() else "output",
                             }
                             if qparams:
                                 view_query.update(qparams)
                             view_url = cip.build_comfyui_url(root_base, "/view", view_query)
-                            v_bytes = self._download_cloud_image(view_url, allow_loopback, cancel_event, extra_headers=headers)
+                            v_bytes = self._download_cloud_image(
+                                view_url,
+                                allow_loopback,
+                                cancel_event,
+                                extra_headers=headers,
+                                api_base=root_base,
+                            )
                             v_magic = cloud_parsers.sniff_magic_bytes(v_bytes)
                             v_mime = f"image/{v_magic}" if v_magic in ("png", "jpeg", "webp", "gif", "avif", "bmp", "heic") else "application/octet-stream"
                             return v_bytes, v_mime, h_payload, dict(getattr(h_resp, "headers", {}) or {}), h_traces
@@ -3957,30 +4162,6 @@ class CloudRefBackend:
 
         t0 = time.time()
         use_seed = seed if seed is not None else random.randint(100000, 999999999)
-        if progress_cb:
-            progress_cb(20, 100, "正在准备参考图并请求云端生图接口…")
-
-        # Heartbeat thread advances progress smoothly 20% -> 82% during long cloud wait (IMG-29)
-        hb_stop = threading.Event()
-        hb_thread: threading.Thread | None = None
-        if progress_cb is not None:
-            def _heartbeat() -> None:
-                while not hb_stop.wait(timeout=2.0):
-                    if cancel_event and cancel_event.is_set():
-                        return
-                    elapsed = time.time() - t0
-                    pct = min(82, 20 + int(62 * (1.0 - math.exp(-elapsed / 45.0))))
-                    _safe_progress(pct, 100, f"云端正在绘制中（已等待 {int(elapsed)} 秒）…")
-
-            hb_thread = threading.Thread(target=_heartbeat, name="naiwa-cloud-heartbeat", daemon=True)
-            hb_thread.start()
-
-        tmp_files: list[Path] = []
-        bases: list[tuple[str, bool]] = [(self.api_base, self.exact_url)]
-        if self.backup_base and self.backup_base != self.api_base:
-            bases.append((self.backup_base, self.backup_exact_url))
-        keys = cloud_http.split_key_pool(self.api_key, self.key_pool_mode) or [""]
-        warnings: list[str] = []
         # Serialize progress updates monotonically so heartbeat never regresses polling milestones
         prog_lock = threading.Lock()
         max_pct = [0]
@@ -3995,7 +4176,32 @@ class CloudRefBackend:
                     max_pct[0] = pct
             progress_cb(pct, tot, text)
 
+        if progress_cb:
+            _safe_progress(20, 100, "正在准备参考图并请求云端生图接口…")
+
+        # Heartbeat thread advances progress smoothly 20% -> 82% during long cloud wait (IMG-29)
+        hb_stop = threading.Event()
+        hb_thread: threading.Thread | None = None
+
+        tmp_files: list[Path] = []
+        bases: list[tuple[str, bool]] = [(self.api_base, self.exact_url)]
+        if self.backup_base and self.backup_base != self.api_base:
+            bases.append((self.backup_base, self.backup_exact_url))
+        keys = cloud_http.split_key_pool(self.api_key, self.key_pool_mode) or [""]
+        warnings: list[str] = []
+
         try:
+            if progress_cb is not None:
+                def _heartbeat() -> None:
+                    while not hb_stop.wait(timeout=2.0):
+                        if cancel_event and cancel_event.is_set():
+                            return
+                        elapsed = time.time() - t0
+                        pct = min(82, 20 + int(62 * (1.0 - math.exp(-elapsed / 45.0))))
+                        _safe_progress(pct, 100, f"云端正在绘制中（已等待 {int(elapsed)} 秒）…")
+
+                hb_thread = threading.Thread(target=_heartbeat, name="naiwa-cloud-heartbeat", daemon=True)
+                hb_thread.start()
             canvas_dir = self.tmp_dir or output_path.parent
             key_pool_state = cip.get_global_key_pool_state()
             self._active_remote_task = None
@@ -4108,7 +4314,7 @@ class CloudRefBackend:
             pending_audit_open = False
             audit_terminal_written = False
             last_key_receipt: dict[str, Any] | None = None
-            last_secret_tuple: tuple[str, ...] = (self.api_key, self.backup_api_key)
+            last_secret_tuple: tuple[str, ...] = self._collect_secret_values()
 
             def _write_cancelled_audit() -> None:
                 nonlocal audit_terminal_written, pending_audit_open
@@ -4126,7 +4332,7 @@ class CloudRefBackend:
                             "category": "cancelled",
                             "key_receipt": last_key_receipt if "last_key_receipt" in locals() else None,
                         },
-                        extra_secrets=last_secret_tuple if "last_secret_tuple" in locals() else (self.api_key, self.backup_api_key),
+                        extra_secrets=last_secret_tuple if "last_secret_tuple" in locals() else self._collect_secret_values(),
                     )
 
             for b_idx, (cur_base, cur_exact) in enumerate(bases):
@@ -4161,17 +4367,24 @@ class CloudRefBackend:
                     if task.reference_images and not supports_refs_cur:
                         warnings.append("备用线路不支持附带参考图，已自动切换为纯文字描述生成。")
 
-                parsed_base = urllib.parse.urlparse(cur_base)
-                allow_loopback = parsed_base.hostname in ("127.0.0.1", "localhost", "::1")
+                allow_loopback = _is_loopback_host(cur_base)
                 allow_loopback_final = allow_loopback
 
                 # Pre-proxy strict SSRF validation + Fake-IP proxy classification
-                _use_proxy, safe_cands, block_reason = cloud_http.resolve_request_targets(
-                    cur_base,
-                    allow_loopback=allow_loopback,
-                    allow_private_lan=self.allow_private_lan,
-                    ip_resolver=_resolve_safe_public_ips,
-                )
+                if _resolve_safe_public_ips is not _ORIG_RESOLVE_SAFE_PUBLIC_IPS:
+                    _use_proxy, safe_cands, block_reason = cloud_http.resolve_request_targets(
+                        cur_base,
+                        allow_loopback=allow_loopback,
+                        allow_private_lan=self.allow_private_lan,
+                        ip_resolver=_resolve_safe_public_ips,
+                    )
+                else:
+                    _use_proxy, safe_cands, block_reason = cloud_http.resolve_request_targets(
+                        cur_base,
+                        allow_loopback=allow_loopback,
+                        allow_private_lan=self.allow_private_lan,
+                        getaddrinfo_fn=socket.getaddrinfo,
+                    )
                 if not safe_cands:
                     is_dns_only = (
                         block_reason
@@ -4197,7 +4410,7 @@ class CloudRefBackend:
                     payload_retries = 0
                     receipt = key_pool_state.build_receipt(orig_k_idx, cur_key).to_audit_dict()
                     last_key_receipt = receipt
-                    last_secret_tuple = (cur_key, self.api_key, self.backup_api_key)
+                    last_secret_tuple = self._collect_secret_values(cur_key)
                     while True:
                         try:
                             # Pre-write pending billing intent before unbilled submit POST
@@ -4404,6 +4617,7 @@ class CloudRefBackend:
                                 allow_loopback_final,
                                 cancel_event,
                                 extra_headers=None,
+                                api_base=used_base,
                             )
                     if raw_img and blacklist.is_blocked_bytes(raw_img):
                         echo_skipped += 1
@@ -4508,10 +4722,10 @@ class CloudRefBackend:
                     "error": self._safe_error(str(exc)),
                     "trace_ids": exc.trace_ids,
                 },
-                extra_secrets=last_secret_tuple if "last_secret_tuple" in locals() else (self.api_key, self.backup_api_key),
+                extra_secrets=last_secret_tuple if "last_secret_tuple" in locals() else self._collect_secret_values(),
             )
             raise
-        except requests.exceptions.Timeout as exc:
+        except (requests.exceptions.Timeout, TimeoutError) as exc:
             if cancel_event and cancel_event.is_set():
                 if "_write_cancelled_audit" in locals():
                     _write_cancelled_audit()
@@ -4531,7 +4745,7 @@ class CloudRefBackend:
                     "key_receipt": last_key_receipt if "last_key_receipt" in locals() else None,
                     "error": msg,
                 },
-                extra_secrets=last_secret_tuple if "last_secret_tuple" in locals() else (self.api_key, self.backup_api_key),
+                extra_secrets=last_secret_tuple if "last_secret_tuple" in locals() else self._collect_secret_values(),
             )
             raise CloudAPIError(msg, category="timeout") from exc
         except requests.RequestException as exc:
@@ -4554,7 +4768,7 @@ class CloudRefBackend:
                     "key_receipt": last_key_receipt if "last_key_receipt" in locals() else None,
                     "error": msg,
                 },
-                extra_secrets=last_secret_tuple if "last_secret_tuple" in locals() else (self.api_key, self.backup_api_key),
+                extra_secrets=last_secret_tuple if "last_secret_tuple" in locals() else self._collect_secret_values(),
             )
             raise CloudAPIError(msg, category="network") from exc
         except RuntimeError as exc:
@@ -4573,7 +4787,7 @@ class CloudRefBackend:
                     "key_receipt": last_key_receipt if "last_key_receipt" in locals() else None,
                     "error": msg,
                 },
-                extra_secrets=last_secret_tuple if "last_secret_tuple" in locals() else (self.api_key, self.backup_api_key),
+                extra_secrets=last_secret_tuple if "last_secret_tuple" in locals() else self._collect_secret_values(),
             )
             raise CloudAPIError(msg, category="relay") from exc
         except Exception as exc:
@@ -4592,7 +4806,7 @@ class CloudRefBackend:
                     "key_receipt": last_key_receipt if "last_key_receipt" in locals() else None,
                     "error": msg,
                 },
-                extra_secrets=last_secret_tuple if "last_secret_tuple" in locals() else (self.api_key, self.backup_api_key),
+                extra_secrets=last_secret_tuple if "last_secret_tuple" in locals() else self._collect_secret_values(),
             )
             raise CloudAPIError(msg, category="relay") from exc
         finally:
@@ -4611,7 +4825,7 @@ class CloudRefBackend:
                             "category": "relay",
                             "error": "云端生图任务异常中断",
                         },
-                        extra_secrets=(self.api_key, self.backup_api_key),
+                        extra_secrets=last_secret_tuple if "last_secret_tuple" in locals() else self._collect_secret_values(),
                     )
             self._active_remote_task = None
             hb_stop.set()
