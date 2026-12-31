@@ -66,6 +66,9 @@
       if (valid === "light dark") localStorage.removeItem("nawa-v2-color-scheme");
       else localStorage.setItem("nawa-v2-color-scheme", valid);
     } catch (_) {}
+    if (!save && serverSettings && typeof serverSettings === "object") {
+      serverSettings.color_scheme = valid;
+    }
     $$("#setting-scheme-seg .mini-seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.scheme === valid));
     if (broadcast && typeof broadcastSyncEvent === "function") {
       broadcastSyncEvent("scheme_changed", { scheme: valid });
@@ -94,6 +97,10 @@
 
   function resetCustomCreator() {
     ccPreviewSeq += 1;
+    if (ccPreviewAbort) {
+      try { ccPreviewAbort.abort(); } catch (_) {}
+      ccPreviewAbort = null;
+    }
     state.ccBaseChar = "naiwa";
     state.ccPendingName = "";
     state.ccPendingTrait = "";

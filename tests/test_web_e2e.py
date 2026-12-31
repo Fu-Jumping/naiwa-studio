@@ -324,14 +324,28 @@ class TestWebE2E(unittest.TestCase):
                 )
                 page.locator("#cc-confirm-save-btn").click()
                 page.wait_for_function(
-                    "() => document.querySelectorAll('#characters-grid .char-card').length === 9",
+                    """() => {
+                      const dlg = document.querySelector('#custom-char-dialog');
+                      const studio = document.querySelector('#view-studio');
+                      return Boolean(dlg && !dlg.open && studio && !studio.hidden);
+                    }""",
+                    timeout=10000,
+                )
+                page.locator(".sidebar-nav [data-view='assets']").click()
+                page.locator("#assets-tab-seg [data-asset-tab='characters']").click()
+                page.wait_for_function(
+                    """() => {
+                      const cards = document.querySelectorAll('#characters-grid .char-card');
+                      const delBtn = document.querySelector('#characters-grid [data-del-custom-char]');
+                      return cards.length === 9 && Boolean(delBtn && delBtn.offsetParent !== null);
+                    }""",
                     timeout=10000,
                 )
                 self.assertEqual(page.locator("#characters-grid .char-card").count(), 9)
 
                 # Delete newly created custom char with confirm dialog accepted
                 page.once("dialog", lambda d: d.accept())
-                page.locator("[data-del-custom-char]").first.click()
+                page.locator("#characters-grid [data-del-custom-char]").first.click()
                 page.wait_for_function(
                     "() => document.querySelectorAll('#characters-grid .char-card').length === 8",
                     timeout=10000,
@@ -1434,8 +1448,8 @@ class TestWebE2E(unittest.TestCase):
                         )
                     tab1.route("**/api/jobs/rec_live_002", _poll_rec)
                     tab1.locator("#open-recovery-jobs-btn").click()
-                    tab1.locator("#recovery-jobs-list button", has_text="重试恢复").click()
-                    tab1.wait_for_timeout(1200)
+                    with tab1.expect_response("**/api/jobs/rec_live_002", timeout=5000):
+                        tab1.locator("#recovery-jobs-list button", has_text="重试恢复").click()
                     self.assertTrue(any("rec_live_002" in u for u in recovery_polls), f"Expected poll for rec_live_002, got {recovery_polls}")
 
                     # --- Fix 6: Escape with open popover='auto' inside #settings-dialog does NOT close settings ---
@@ -1546,6 +1560,1511 @@ class TestWebE2E(unittest.TestCase):
 
         self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
         self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
+
+    def test_video_overlay_immediate_cross_session_xss_and_sync_regressions(self) -> None:
+        """Cover cross-session video overlay recovery under stale /api/sessions, XSS/URL guards, ctrl-enter cross-tab sync, and caption click no-refetch."""
+        import urllib.parse
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        class _RunningVideoMockHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:
+                return
+
+            def _send_json(self, code: int, obj: dict) -> None:
+                raw = json.dumps(obj).encode("utf-8")
+                self.send_response(code)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            def do_GET(self) -> None:
+                parsed = urllib.parse.urlsplit(self.path)
+                if parsed.path.startswith("/api/v1/tasks/"):
+                    self._send_json(200, {"output": {"task_status": "RUNNING"}})
+                    return
+                self._send_json(404, {"message": "not found"})
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                if length > 0:
+                    self.rfile.read(length)
+                self._send_json(200, {"output": {"task_id": "ds-cross-1", "task_status": "PENDING"}})
+
+        vmock = ThreadingHTTPServer(("127.0.0.1", 0), _RunningVideoMockHandler)
+        vbase = f"http://127.0.0.1:{vmock.server_address[1]}/api/v1"
+        vthread = threading.Thread(target=vmock.serve_forever, daemon=True)
+        vthread.start()
+
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        failed_reqs: list[str] = []
+        try:
+            self.server.storage.update_settings(
+                {
+                    "video_provider": "dashscope_wan",
+                    "video_api_base": vbase,
+                    "video_model": "wan2.6-i2v-flash",
+                    "video_api_key": "sk-e2e-cross-123456",
+                }
+            )
+            with sync_playwright() as p:
+                browser = p.chromium.launch(headless=True)
+                ctx = None
+                try:
+                    ctx = browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="dark")
+                    tab1 = ctx.new_page()
+                    tab2 = ctx.new_page()
+                    for pg in (tab1, tab2):
+                        pg.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+                        pg.on("pageerror", lambda e: page_errors.append(str(e)))
+                        pg.on("response", lambda r: failed_reqs.append(f"{r.status} {r.url}") if r.status >= 400 else None)
+
+                    tab1.goto(self.url, wait_until="networkidle")
+                    tab2.goto(self.url, wait_until="networkidle")
+
+                    # 1. Cross-session video submission (from Works view while active session is blank creation)
+                    #    AND stale /api/sessions snapshot missing the new run: overlay MUST still show immediately & survive stale merge!
+                    stale_sessions_snapshot = tab1.evaluate("() => fetch('/api/sessions').then(r => r.json())")
+                    stale_served = {"count": 0}
+
+                    def _serve_stale_sessions(route):
+                        stale_served["count"] += 1
+                        route.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps(stale_sessions_snapshot),
+                        )
+
+                    tab1.locator(".sidebar-nav [data-view='works']").click()
+                    tab1.wait_for_function(
+                        "() => document.querySelectorAll('#works-grid [data-work-video]').length > 0",
+                        timeout=5000,
+                    )
+                    # Pick a work belonging to s_rainy while activeSessionId is the blank creation session
+                    rainy_work_id = tab1.evaluate(
+                        """() => fetch('/api/sessions').then(r => r.json()).then(d => {
+                          const s = (d.sessions || []).find(x => x.id === 's_rainy');
+                          return s?.runs?.[0]?.items?.[0]?.id || '';
+                        })"""
+                    )
+                    self.assertTrue(rainy_work_id)
+                    tab1.locator(f"#works-grid [data-work-video='{rainy_work_id}']").click()
+                    tab1.wait_for_function("() => document.querySelector('#video-gen-dialog')?.open === true", timeout=5000)
+
+                    tab1.route("**/api/sessions", _serve_stale_sessions)
+                    tab1.locator("#vgen-submit-btn").click()
+                    tab1.wait_for_function(
+                        """() => {
+                          const ov = document.querySelector('#gen-progress-overlay');
+                          const btn = document.querySelector('#single-cancel-gen-btn');
+                          return Boolean(ov && !ov.hidden && btn && !btn.hidden);
+                        }""",
+                        timeout=10000,
+                    )
+                    # Wait briefly for the stale /api/sessions response to arrive and verify overlay stays visible
+                    tab1.wait_for_function(
+                        "() => fetch('/api/bootstrap').then(r => r.json()).then(b => (b.activeVideoJobs || []).length >= 1)",
+                        timeout=5000,
+                    )
+                    tab1.wait_for_timeout(350)
+                    self.assertGreaterEqual(stale_served["count"], 1)
+                    self.assertTrue(
+                        tab1.evaluate("() => { const ov = document.querySelector('#gen-progress-overlay'); return Boolean(ov && !ov.hidden); }"),
+                        "Stale /api/sessions response wiped out the optimistic video progress overlay",
+                    )
+                    tab1.unroute("**/api/sessions", _serve_stale_sessions)
+
+                    # Cancel video task cleanly
+                    tab1.locator("#single-cancel-gen-btn").click()
+                    tab1.wait_for_function(
+                        "() => fetch('/api/bootstrap').then(r => r.json()).then(b => (b.activeVideoJobs || []).length === 0)",
+                        timeout=10000,
+                    )
+                    tab1.wait_for_function(
+                        "() => { const ov = document.querySelector('#gen-progress-overlay'); return Boolean(ov && ov.hidden); }",
+                        timeout=10000,
+                    )
+
+                    # 2. XSS & unsafe URL scheme protections
+                    url_checks = tab1.evaluate(
+                        """() => ({
+                          jsAsset: safeAssetUrl('javascript:alert(1)', 'fallback.png'),
+                          protoRelAsset: safeAssetUrl('//evil.example/x.png', 'fallback.png'),
+                          travAsset: safeAssetUrl('assets/../secret.png', 'fallback.png'),
+                          okAsset: safeAssetUrl('data/outputs/ok_1.png', 'fallback.png'),
+                          jsHttp: safeHttpUrl('javascript:alert(1)'),
+                          dataHttp: safeHttpUrl('data:text/html,<script>alert(1)</script>'),
+                          okHttps: safeHttpUrl('https://github.com/Fu-Jumping/naiwa-studio/releases'),
+                          badIcon: safeIconClass('ph-x" onclick="alert(1)', 'ph-sparkle'),
+                          okIcon: safeIconClass('ph-film-strip', 'ph-sparkle'),
+                          badPreview: safePreviewImageUrl('javascript:alert(1)', ''),
+                          badSvgPreview: safePreviewImageUrl('data:text/html;base64,PHNjcmlwdD4=', ''),
+                          okPngPreview: safePreviewImageUrl('data:image/png;base64,iVBORw0KGgo=', ''),
+                        })"""
+                    )
+                    self.assertEqual(url_checks["jsAsset"], "fallback.png")
+                    self.assertEqual(url_checks["protoRelAsset"], "fallback.png")
+                    self.assertEqual(url_checks["travAsset"], "fallback.png")
+                    self.assertEqual(url_checks["okAsset"], "data/outputs/ok_1.png")
+                    self.assertEqual(url_checks["jsHttp"], "")
+                    self.assertEqual(url_checks["dataHttp"], "")
+                    self.assertTrue(url_checks["okHttps"].startswith("https://github.com/"))
+                    self.assertEqual(url_checks["badIcon"], "ph-sparkle")
+                    self.assertEqual(url_checks["okIcon"], "ph-film-strip")
+                    self.assertEqual(url_checks["badPreview"], "")
+                    self.assertEqual(url_checks["badSvgPreview"], "")
+                    self.assertTrue(url_checks["okPngPreview"].startswith("data:image/png;base64,"))
+
+                    # Update banner must ignore javascript: URLs from /api/update-check
+                    tab1.route(
+                        "**/api/update-check",
+                        lambda r: r.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps({
+                                "enabled": True,
+                                "hasUpdate": True,
+                                "latest": "9.9.9",
+                                "url": "javascript:alert(1)",
+                            }),
+                        ),
+                    )
+                    tab1.evaluate("() => checkForUpdates()")
+                    tab1.wait_for_timeout(200)
+                    self.assertTrue(tab1.locator("#update-banner").is_hidden())
+                    tab1.unroute("**/api/update-check")
+
+                    # Malicious HTML payload in session title must render as escaped text with zero script execution
+                    xss_title = '<img src=x onerror=window.__xss=1>'
+                    xss_ok = tab1.evaluate(
+                        """async (title) => {
+                          window.__xss = 0;
+                          const created = await apiJson('/api/sessions', {
+                            method: 'POST',
+                            body: JSON.stringify({ title, charIds: ['naiwa'] }),
+                          });
+                          sessions.unshift(created);
+                          renderHistory();
+                          const el = document.querySelector(`#history-list [data-session-id="${created.id}"] .history-title`);
+                          return {
+                            triggered: window.__xss,
+                            hasImg: Boolean(el?.querySelector('img')),
+                            text: el?.textContent || '',
+                          };
+                        }""",
+                        xss_title,
+                    )
+                    self.assertEqual(xss_ok["triggered"], 0)
+                    self.assertFalse(xss_ok["hasImg"])
+                    self.assertEqual(xss_ok["text"], xss_title)
+
+                    # 3. Cross-tab submit_key="ctrl-enter" synchronization (previously broken by ctrl_enter typo)
+                    tab1.locator("#open-settings-btn").click()
+                    tab1.wait_for_function("() => document.querySelector('#settings-dialog')?.open === true", timeout=5000)
+                    tab1.locator("#setting-submit-key-seg [data-submit-key='ctrl-enter']").click()
+                    tab2.wait_for_function(
+                        "() => document.querySelector('#setting-submit-key-seg [data-submit-key=\"ctrl-enter\"]')?.classList.contains('active') === true",
+                        timeout=8000,
+                    )
+                    tab1.locator("#close-settings-btn").click()
+                    tab1.wait_for_function("() => !document.querySelector('#settings-dialog')?.open", timeout=5000)
+
+                    # 4. Caption Workshop: stationary click on drag box after preview completes must NOT fire redundant preview
+                    tab1.locator("#history-list [data-session-id='s_rainy']").click()
+                    tab1.locator("#version-strip .ver-thumb-btn").first.click()
+                    tab1.locator("#open-post-caption-btn").click()
+                    tab1.wait_for_function("() => document.querySelector('#post-caption-dialog')?.open === true", timeout=5000)
+                    tab1.locator("[data-post-cap='topstroke']").click()
+                    tab1.wait_for_function(
+                        "() => document.querySelectorAll('#post-caption-hitboxes .caption-drag-box').length >= 1 && document.querySelector('#post-caption-loading')?.hidden === true",
+                        timeout=8000,
+                    )
+                    preview_hits = {"n": 0}
+
+                    def _count_preview(route):
+                        preview_hits["n"] += 1
+                        route.continue_()
+
+                    tab1.route("**/caption-preview", _count_preview)
+                    tab1.locator("#post-caption-hitboxes .caption-drag-box").first.click()
+                    tab1.wait_for_timeout(350)
+                    tab1.unroute("**/caption-preview", _count_preview)
+                    self.assertEqual(preview_hits["n"], 0, f"Expected 0 redundant caption-preview requests on stationary click, got {preview_hits['n']}")
+                    tab1.keyboard.press("Escape")
+                finally:
+                    if ctx is not None:
+                        ctx.close()
+                    browser.close()
+        finally:
+            vmock.shutdown()
+            vmock.server_close()
+            vthread.join(timeout=2.0)
+
+        self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
+        self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
+        self.assertEqual(failed_reqs, [], f"HTTP >=400 requests: {failed_reqs}")
+
+    def test_wave2_css_tokens_safe_url_optimistic_cleanup_and_preview_cancel(self) -> None:
+        """Cover Wave-2 fixes: CSS light-dark shadow tokens, undefined CSS vars, light-mode update banner, safeAssetUrl query/Chinese encoding, optimistic run cleanup/prune race, endpoint preview cancel on clear, and a11y labels."""
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        failed_reqs: list[str] = []
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                for vp, scheme in [
+                    ({"width": 1440, "height": 900}, "light"),
+                    ({"width": 960, "height": 720}, "dark"),
+                ]:
+                    ctx = browser.new_context(viewport=vp, color_scheme=scheme)
+                    try:
+                        page = ctx.new_page()
+                        page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+                        page.on("pageerror", lambda e: page_errors.append(str(e)))
+                        page.on("response", lambda r: failed_reqs.append(f"{r.status} {r.url}") if r.status >= 400 else None)
+
+                        page.goto(self.url, wait_until="networkidle")
+                        page.wait_for_function("() => document.querySelector('#history-list .history-item') !== null", timeout=8000)
+
+                        # 1. CSS computed checks: valid light-dark shadows, no transparent undefined var(--bg), theme-aware #update-banner, disabled .icon-btn, 0 [hidden] leaks, 0 overflow, a11y labels
+                        css_check = page.evaluate(
+                            """() => {
+                              const ub = document.querySelector('#update-banner');
+                              const wasHidden = ub.hidden;
+                              ub.hidden = false;
+                              const ubCs = getComputedStyle(ub);
+                              const ubBg = ubCs.backgroundColor;
+                              const ubColor = ubCs.color;
+                              ub.hidden = wasHidden;
+
+                              const mainCanvas = document.querySelector('.main-canvas');
+                              const segActive = document.querySelector('#titlebar-layout-switch .mini-seg-btn.active');
+                              const vgenImg = document.querySelector('.vgen-frame-card img');
+                              const clipInput = document.querySelector('.clip-num-input');
+
+                              const probeIcon = document.createElement('a');
+                              probeIcon.className = 'icon-btn icon-btn-sm disabled';
+                              probeIcon.setAttribute('aria-disabled', 'true');
+                              document.body.appendChild(probeIcon);
+                              const iconCs = getComputedStyle(probeIcon);
+                              const iconDisabled = { pe: iconCs.pointerEvents, op: parseFloat(iconCs.opacity) };
+                              probeIcon.remove();
+
+                              const hiddenLeaks = [];
+                              document.querySelectorAll('[hidden]').forEach((el) => {
+                                if (getComputedStyle(el).display !== 'none') hiddenLeaks.push(el.id || el.tagName);
+                              });
+
+                              const labels = ['wb-custom-style-input', 'video-custom-model-input', 'vgen-custom-motion']
+                                .map((id) => (document.getElementById(id)?.getAttribute('aria-label') || '').trim());
+
+                              return {
+                                mainShadow: mainCanvas ? getComputedStyle(mainCanvas).boxShadow : 'none',
+                                segShadow: segActive ? getComputedStyle(segActive).boxShadow : 'none',
+                                vgenImgBg: vgenImg ? getComputedStyle(vgenImg).backgroundColor : 'rgba(0, 0, 0, 0)',
+                                clipInputBg: clipInput ? getComputedStyle(clipInput).backgroundColor : 'rgba(0, 0, 0, 0)',
+                                ubBg,
+                                ubColor,
+                                iconDisabled,
+                                hiddenLeaks,
+                                overflowX: document.documentElement.scrollWidth - document.documentElement.clientWidth,
+                                labels,
+                              };
+                            }"""
+                        )
+                        self.assertNotEqual(css_check["mainShadow"], "none", f"main-canvas shadow invalid in {scheme}")
+                        self.assertNotEqual(css_check["segShadow"], "none", f"seg active shadow invalid in {scheme}")
+                        self.assertNotEqual(css_check["vgenImgBg"], "rgba(0, 0, 0, 0)")
+                        self.assertNotEqual(css_check["clipInputBg"], "rgba(0, 0, 0, 0)")
+                        if scheme == "light":
+                            self.assertEqual(css_check["ubBg"], "rgb(255, 255, 255)")
+                        else:
+                            self.assertEqual(css_check["ubBg"], "rgb(22, 26, 31)")
+                        self.assertEqual(css_check["iconDisabled"]["pe"], "none")
+                        self.assertLess(css_check["iconDisabled"]["op"], 0.6)
+                        self.assertEqual(css_check["hiddenLeaks"], [])
+                        self.assertLessEqual(css_check["overflowX"], 0)
+                        self.assertTrue(all(css_check["labels"]), f"Missing aria-labels: {css_check['labels']}")
+
+                        if scheme == "light":
+                            # 2. safeAssetUrl: allow ?v= query strings & URL-encoded Chinese filenames while blocking encoded traversal/XSS
+                            url_res = page.evaluate(
+                                """() => ({
+                                  withQuery: safeAssetUrl('data/outputs/ok_1.png?v=123', 'fb.png'),
+                                  zhEncoded: safeAssetUrl('data/uploads/%E5%A5%B6%E8%9B%99.png', 'fb.png'),
+                                  zhQuery: safeAssetUrl('data/uploads/%E5%A5%B6%E8%9B%99.png?v=2&t=9', 'fb.png'),
+                                  encTrav: safeAssetUrl('assets/%2e%2e/secret.png', 'fb.png'),
+                                  encSlash: safeAssetUrl('assets/a%2fb.png', 'fb.png'),
+                                  encBackslash: safeAssetUrl('data/uploads/a%5cb.png', 'fb.png'),
+                                  encNull: safeAssetUrl('data/uploads/a%00.png', 'fb.png'),
+                                  badQuery: safeAssetUrl('assets/a.png?v=1" onclick="alert(1)', 'fb.png'),
+                                  badPct: safeAssetUrl('data/uploads/%GG.png', 'fb.png'),
+                                  emptyQuery: safeAssetUrl('data/outputs/a.png?', 'fb.png'),
+                                })"""
+                            )
+                            self.assertEqual(url_res["withQuery"], "data/outputs/ok_1.png?v=123")
+                            self.assertEqual(url_res["zhEncoded"], "data/uploads/%E5%A5%B6%E8%9B%99.png")
+                            self.assertEqual(url_res["zhQuery"], "data/uploads/%E5%A5%B6%E8%9B%99.png?v=2&t=9")
+                            self.assertEqual(url_res["encTrav"], "fb.png")
+                            self.assertEqual(url_res["encSlash"], "fb.png")
+                            self.assertEqual(url_res["encBackslash"], "fb.png")
+                            self.assertEqual(url_res["encNull"], "fb.png")
+                            self.assertEqual(url_res["badQuery"], "fb.png")
+                            self.assertEqual(url_res["badPct"], "fb.png")
+                            self.assertEqual(url_res["emptyQuery"], "fb.png")
+
+                            # 3. Optimistic run guards: ignore terminal job, preserve fresh running job during stale cross-tab prune, clean up empty optimistic run on poll drop
+                            opt_res = page.evaluate(
+                                """() => {
+                                  const s = sessions.find((x) => x.id === 's_rainy');
+                                  const initLen = s.runs.length;
+                                  const initIdx = Number.isInteger(s.activeRunIndex) ? s.activeRunIndex : 0;
+
+                                  const ignored = ensureOptimisticRunInSession(
+                                    { id: 'j_done', sessionId: 's_rainy', runId: 'r_done', status: 'completed', jobType: 'video' },
+                                    { kind: 'video', focus: true }
+                                  );
+                                  const lenAfterCompleted = s.runs.length;
+
+                                  const freshJob = {
+                                    id: 'j_vid_fresh',
+                                    sessionId: 's_rainy',
+                                    runId: 'r_vid_fresh',
+                                    status: 'running',
+                                    jobType: 'video',
+                                    createdAt: Date.now() / 1000,
+                                  };
+                                  trackVideoJob(freshJob, Date.now());
+                                  ensureOptimisticRunInSession(freshJob, { kind: 'video', focus: true });
+                                  const lenAfterAdd = s.runs.length;
+
+                                  // Stale snapshot (lacking r_vid_fresh) during cross-tab works_deleted must NOT kill fresh running job
+                                  const staleSnap = JSON.parse(JSON.stringify(sessions.map((x) => ({
+                                    ...x,
+                                    runs: (x.runs || []).filter((r) => r.id !== 'r_vid_fresh'),
+                                  }))));
+                                  pruneDeletedRunAndWorkState(['w_unrelated'], staleSnap);
+                                  const survivedStalePrune = state.activeVideoJobs.has('j_vid_fresh');
+
+                                  // Deleting the whole session MUST still prune the job
+                                  const withoutSess = staleSnap.filter((x) => x.id !== 's_rainy');
+                                  pruneDeletedRunAndWorkState([], withoutSess);
+                                  const prunedWhenSessGone = !state.activeVideoJobs.has('j_vid_fresh');
+
+                                  // Cleanup removes empty optimistic run and restores activeRunIndex
+                                  const cleaned = cleanupOptimisticRunInSession('s_rainy', 'r_vid_fresh');
+                                  const lenAfterCleanup = s.runs.length;
+                                  const idxAfterCleanup = s.activeRunIndex;
+
+                                  return {
+                                    ignored: ignored === null,
+                                    lenAfterCompleted: lenAfterCompleted === initLen,
+                                    lenAfterAdd: lenAfterAdd === initLen + 1,
+                                    survivedStalePrune,
+                                    prunedWhenSessGone,
+                                    cleaned,
+                                    lenAfterCleanup: lenAfterCleanup === initLen,
+                                    idxRestored: idxAfterCleanup === initIdx,
+                                  };
+                                }"""
+                            )
+                            for k, v in opt_res.items():
+                                self.assertTrue(v, f"Optimistic run assertion failed: {k} -> {opt_res}")
+
+                            # 4. Settings endpoint preview: clearing URL immediately cancels pending preview timer (0 stale image requests & stays hidden)
+                            page.locator("#open-engine-btn").click()
+                            page.wait_for_function("() => document.querySelector('#settings-dialog')?.open === true", timeout=5000)
+                            page.wait_for_timeout(260)
+                            preview_calls = {"n": 0}
+
+                            def _track_preview(route):
+                                try:
+                                    body = route.request.post_data_json or {}
+                                except Exception:
+                                    body = {}
+                                if body.get("mode") == "image":
+                                    preview_calls["n"] += 1
+                                route.continue_()
+
+                            page.route("**/api/setup/preview-endpoint", _track_preview)
+                            page.evaluate(
+                                """() => {
+                                  const inp = document.querySelector('#cloud-url-input');
+                                  inp.value = 'https://api.example.com/v1';
+                                  inp.dispatchEvent(new Event('input', { bubbles: true }));
+                                  inp.value = '';
+                                  inp.dispatchEvent(new Event('input', { bubbles: true }));
+                                }"""
+                            )
+                            page.wait_for_timeout(350)
+                            page.unroute("**/api/setup/preview-endpoint", _track_preview)
+                            self.assertEqual(preview_calls["n"], 0, "Clearing URL failed to cancel pending image endpoint preview request")
+                            self.assertTrue(page.locator("#cloud-endpoint-preview").is_hidden())
+                            page.once("dialog", lambda d: d.accept())
+                            page.locator("#close-settings-btn").click()
+                            page.wait_for_function("() => !document.querySelector('#settings-dialog')?.open", timeout=5000)
+                    finally:
+                        ctx.close()
+            finally:
+                browser.close()
+
+        self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
+        self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
+        self.assertEqual(failed_reqs, [], f"HTTP >=400 requests: {failed_reqs}")
+
+    def test_wave3_redteam_safe_url_optimistic_ime_caption_and_upload_regressions(self) -> None:
+        """Cover Wave-3 red-team & deep-edge fixes: safeAssetUrl multi-encoding/dot/colon, concurrent optimistic run restoration & clamping, cross-tab sync seq/scheme, IME Escape/Enter guards, caption workshop drag/defaults/preview-error recovery, and dropzone upload."""
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        failed_reqs: list[str] = []
+        expect_mock_preview_err = {"active": False}
+
+        def _on_console(m) -> None:
+            if m.type == "error":
+                if expect_mock_preview_err["active"] and "500" in m.text:
+                    return
+                console_errors.append(m.text)
+
+        def _on_response(r) -> None:
+            if r.status >= 400:
+                if expect_mock_preview_err["active"] and "/caption-preview" in r.url and r.status == 500:
+                    return
+                failed_reqs.append(f"{r.status} {r.url}")
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            try:
+                for vp, scheme in [
+                    ({"width": 1440, "height": 900}, "light"),
+                    ({"width": 960, "height": 720}, "dark"),
+                ]:
+                    ctx = browser.new_context(viewport=vp, color_scheme=scheme)
+                    try:
+                        page = ctx.new_page()
+                        page.on("console", _on_console)
+                        page.on("pageerror", lambda e: page_errors.append(str(e)))
+                        page.on("response", _on_response)
+
+                        page.goto(self.url, wait_until="networkidle")
+                        page.wait_for_function("() => document.querySelector('#history-list .history-item') !== null", timeout=8000)
+
+                        # 1. Color-scheme consistency in both OS light and OS dark, including manual override flip
+                        opposite = "dark" if scheme == "light" else "light"
+                        theme_res = page.evaluate(
+                            """(opp) => {
+                              const readTheme = () => ({
+                                meta: document.querySelector('meta[name="color-scheme"]')?.content || '',
+                                cs: getComputedStyle(document.documentElement).colorScheme,
+                                bodyBg: getComputedStyle(document.body).backgroundColor,
+                                canvasBg: getComputedStyle(document.querySelector('.main-canvas')).backgroundColor,
+                                canvasShadow: getComputedStyle(document.querySelector('.main-canvas')).boxShadow,
+                              });
+                              const init = readTheme();
+                              applyScheme(opp, false, { broadcast: false });
+                              const flipped = readTheme();
+                              applyScheme('light dark', false, { broadcast: false });
+                              const restored = readTheme();
+                              return { init, flipped, restored };
+                            }""",
+                            opposite,
+                        )
+                        self.assertNotEqual(theme_res["init"]["bodyBg"], theme_res["flipped"]["bodyBg"])
+                        self.assertNotEqual(theme_res["init"]["canvasBg"], theme_res["flipped"]["canvasBg"])
+                        self.assertNotEqual(theme_res["flipped"]["canvasShadow"], "none")
+                        self.assertEqual(theme_res["restored"]["meta"], "light dark")
+
+                        # Modal & view smoke in both desktop/light and compact/dark: settings, video-gen, assets + custom-char IME guard, caption workshop
+                        page.locator("#open-settings-btn").click()
+                        page.wait_for_function("() => document.querySelector('#settings-dialog')?.open === true", timeout=5000)
+                        page.locator("#close-settings-btn").click()
+                        page.wait_for_function("() => !document.querySelector('#settings-dialog')?.open", timeout=5000)
+
+                        if vp["width"] > 960:
+                            page.locator('#history-list .history-item[data-session-id="s_rainy"]').click()
+                            page.wait_for_function("() => !document.querySelector('#open-video-gen-stage-btn')?.hidden", timeout=5000)
+                            page.locator("#open-video-gen-stage-btn").click()
+                        else:
+                            page.locator("#blank-t2v-btn").click()
+                        page.wait_for_function("() => document.querySelector('#video-gen-dialog')?.open === true", timeout=5000)
+                        page.locator('#video-gen-dialog [data-close-dialog="video-gen-dialog"]').first.click()
+                        page.wait_for_function("() => !document.querySelector('#video-gen-dialog')?.open", timeout=5000)
+
+                        page.locator('.sidebar-nav [data-view="assets"]').click()
+                        page.wait_for_function("() => !document.querySelector('#view-assets')?.hidden", timeout=5000)
+                        page.locator("#open-custom-char-btn").click()
+                        page.wait_for_function("() => document.querySelector('#custom-char-dialog')?.open === true", timeout=5000)
+                        cc_ime_ok = page.evaluate(
+                            """() => {
+                              const inp = document.querySelector('#new-char-name');
+                              const trait = document.querySelector('#new-char-trait');
+                              inp.value = '企鹅';
+                              trait.value = '小翅膀';
+                              inp.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+                              document.querySelector('#custom-char-step1').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+                              const stayedStep1 = !document.querySelector('#custom-char-step1').hidden;
+                              inp.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+                              return stayedStep1;
+                            }"""
+                        )
+                        self.assertTrue(cc_ime_ok, "IME composition submit accidentally advanced custom-char modal")
+                        page.locator('#custom-char-dialog [data-close-dialog="custom-char-dialog"]').first.click()
+                        page.wait_for_function("() => !document.querySelector('#custom-char-dialog')?.open", timeout=5000)
+
+                        if vp["width"] <= 960:
+                            page.locator('.sidebar-nav [data-view="works"]').click()
+                            page.wait_for_function("() => document.querySelectorAll('#works-grid [data-work-caption]').length > 0", timeout=5000)
+                            page.locator('#works-grid [data-work-caption]').first.click()
+                            page.wait_for_function("() => document.querySelector('#post-caption-dialog')?.open === true", timeout=5000)
+                            page.locator('#post-caption-dialog [data-close-dialog="post-caption-dialog"]').first.click()
+                            page.wait_for_function("() => !document.querySelector('#post-caption-dialog')?.open", timeout=5000)
+
+                        page.locator('.sidebar-nav [data-view="studio"]').click()
+                        page.wait_for_function("() => !document.querySelector('#view-studio')?.hidden", timeout=5000)
+                        self.assertLessEqual(
+                            page.evaluate("() => document.documentElement.scrollWidth - document.documentElement.clientWidth"),
+                            0,
+                            f"Horizontal overflow in {vp} {scheme}",
+                        )
+
+                        if scheme == "light":
+                            # 2. safeAssetUrl red-team: double/triple-encoded traversal, colon, dot segment, query fragment, invalid UTF-8, uppercase escapes
+                            url_res = page.evaluate(
+                                """() => ({
+                                  dblDot: safeAssetUrl('data/uploads/%252e%252e/secret.png', 'FB'),
+                                  dblSlash: safeAssetUrl('data/uploads/%252fsecret.png', 'FB'),
+                                  dblBackslash: safeAssetUrl('data/uploads/%255csecret.png', 'FB'),
+                                  dblNull: safeAssetUrl('data/uploads/%2500.png', 'FB'),
+                                  triDot: safeAssetUrl('data/uploads/%25252e%25252e/x.png', 'FB'),
+                                  colonEnc: safeAssetUrl('data/uploads/C%3A/a.png', 'FB'),
+                                  dotSeg: safeAssetUrl('data/./a.png', 'FB'),
+                                  queryFrag: safeAssetUrl('data/a?v=1#frag', 'FB'),
+                                  invalidUtf8: safeAssetUrl('data/a/%FF.png', 'FB'),
+                                  upperDot: safeAssetUrl('assets/%2E%2E/a.png', 'FB'),
+                                  upperSlash: safeAssetUrl('assets/a%2Fb.png', 'FB'),
+                                  backslashEnc: safeAssetUrl('data/a%5cb.png', 'FB'),
+                                  spaceEnc: safeAssetUrl('data/uploads/my%20file.png', 'FB'),
+                                  pctLiteral: safeAssetUrl('data/uploads/100%25%E5%A5%B6.png', 'FB'),
+                                })"""
+                            )
+                            for bad_k in (
+                                "dblDot",
+                                "dblSlash",
+                                "dblBackslash",
+                                "dblNull",
+                                "triDot",
+                                "colonEnc",
+                                "dotSeg",
+                                "queryFrag",
+                                "invalidUtf8",
+                                "upperDot",
+                                "upperSlash",
+                                "backslashEnc",
+                            ):
+                                self.assertEqual(url_res[bad_k], "FB", f"safeAssetUrl failed to block {bad_k}: {url_res[bad_k]}")
+                            self.assertEqual(url_res["spaceEnc"], "data/uploads/my%20file.png")
+                            self.assertEqual(url_res["pctLiteral"], "data/uploads/100%25%E5%A5%B6.png")
+
+                            # 3. Concurrent optimistic runs + mergeSessionsFromServer + negative index clamp + session switch during drop
+                            opt_res = page.evaluate(
+                                """() => {
+                                  const s = sessions.find((x) => x.id === 's_rainy');
+                                  const origRuns = JSON.parse(JSON.stringify(s.runs));
+                                  const origActiveSid = state.activeSessionId;
+                                  if (s.runs.length < 2) {
+                                    s.runs.push({ id: 'r_real_2', kind: 'single', items: [{ id: 'w_r2', image: 'assets/showcase/rainy_store_naiwa.png' }], createdAt: 1 });
+                                  }
+                                  s.activeRunIndex = 0;
+                                  const j1 = { id: 'j_w3_1', sessionId: 's_rainy', runId: 'r_w3_1', status: 'running', jobType: 'video', createdAt: Date.now() / 1000 };
+                                  const j2 = { id: 'j_w3_2', sessionId: 's_rainy', runId: 'r_w3_2', status: 'running', jobType: 'image', createdAt: Date.now() / 1000 };
+                                  trackVideoJob(j1, Date.now());
+                                  ensureOptimisticRunInSession(j1, { kind: 'video', focus: true });
+                                  trackImageJob(j2, Date.now());
+                                  ensureOptimisticRunInSession(j2, { kind: 'single', focus: true });
+
+                                  const snapWithoutOpt = JSON.parse(JSON.stringify(sessions.map((x) => ({
+                                    ...x,
+                                    runs: (x.runs || []).filter((r) => !r._optimistic),
+                                  }))));
+                                  mergeSessionsFromServer(snapWithoutOpt);
+                                  const sMerged = sessions.find((x) => x.id === 's_rainy');
+
+                                  // Simulate user switching away to another session while both polls drop
+                                  state.activeSessionId = origActiveSid;
+                                  _dropTrackedVideoJob('j_w3_1');
+                                  cleanupOptimisticRunInSession('s_rainy', 'r_w3_1');
+                                  _dropTrackedImageJob('j_w3_2');
+                                  cleanupOptimisticRunInSession('s_rainy', 'r_w3_2');
+                                  const restoredIdx = sMerged.activeRunIndex;
+                                  const stayedOnActiveSid = state.activeSessionId === origActiveSid;
+
+                                  // Negative activeRunIndex clamping on cleanup
+                                  const j3 = { id: 'j_w3_3', sessionId: 's_rainy', runId: 'r_w3_3', status: 'running', jobType: 'video', createdAt: Date.now() / 1000 };
+                                  ensureOptimisticRunInSession(j3, { kind: 'video', focus: false });
+                                  sMerged.activeRunIndex = -5;
+                                  cleanupOptimisticRunInSession('s_rainy', 'r_w3_3');
+                                  const clampedNegIdx = sMerged.activeRunIndex;
+
+                                  sMerged.runs = origRuns;
+                                  sMerged.activeRunIndex = 0;
+                                  return { restoredIdx, stayedOnActiveSid, clampedNegIdx };
+                                }"""
+                            )
+                            self.assertEqual(opt_res["restoredIdx"], 0, f"Concurrent optimistic cleanup lost original run index: {opt_res}")
+                            self.assertTrue(opt_res["stayedOnActiveSid"])
+                            self.assertEqual(opt_res["clampedNegIdx"], 0, f"Negative activeRunIndex not clamped: {opt_res}")
+
+                            # 4. Cross-tab sync: scheme_changed persists in serverSettings across openSettingsAt, storage null restores light dark, same-ms seq dedup
+                            sync_res = page.evaluate(
+                                """() => {
+                                  serverSettings.color_scheme = 'light';
+                                  applyScheme('light', false, { broadcast: false });
+                                  _processCrossTabSyncEvent({ type: 'scheme_changed', payload: { scheme: 'dark' } });
+                                  const afterSync = document.querySelector('meta[name="color-scheme"]')?.content;
+                                  document.querySelector('#open-settings-btn').click();
+                                  const afterOpenSettings = document.querySelector('meta[name="color-scheme"]')?.content;
+                                  document.querySelector('#close-settings-btn').click();
+
+                                  // Storage event with newValue=null (another tab reset to follow system)
+                                  window.dispatchEvent(new StorageEvent('storage', { key: 'nawa-v2-color-scheme', oldValue: 'dark', newValue: null }));
+                                  const afterNullStorage = document.querySelector('meta[name="color-scheme"]')?.content;
+
+                                  // Two same-millisecond events with distinct seq must both pass _recordSyncKey
+                                  const ts = Date.now();
+                                  const ok1 = _recordSyncKey({ sender: 'peer_tab', ts, seq: 101, type: 'scheme_changed' });
+                                  const ok2 = _recordSyncKey({ sender: 'peer_tab', ts, seq: 102, type: 'scheme_changed' });
+                                  const dup1 = _recordSyncKey({ sender: 'peer_tab', ts, seq: 101, type: 'scheme_changed' });
+                                  return { afterSync, afterOpenSettings, afterNullStorage, ok1, ok2, dup1 };
+                                }"""
+                            )
+                            self.assertEqual(sync_res["afterSync"], "dark")
+                            self.assertEqual(sync_res["afterOpenSettings"], "dark")
+                            self.assertEqual(sync_res["afterNullStorage"], "light dark")
+                            self.assertTrue(sync_res["ok1"])
+                            self.assertTrue(sync_res["ok2"])
+                            self.assertFalse(sync_res["dup1"])
+
+                            # 5. IME composition & keyboard shortcut guards
+                            gen_calls = {"n": 0}
+
+                            def _count_gen(route):
+                                gen_calls["n"] += 1
+                                route.abort("aborted")
+
+                            page.route("**/api/generate", _count_gen)
+                            page.evaluate(
+                                """() => {
+                                  const ta = document.querySelector('#scene-input');
+                                  ta.focus();
+                                  ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: true }));
+                                  const ev229 = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+                                  Object.defineProperty(ev229, 'keyCode', { value: 229 });
+                                  ta.dispatchEvent(ev229);
+                                  const cs = document.querySelector('#custom-style-input');
+                                  cs.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+                                  cs.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: true }));
+                                  document.querySelector('#composer-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+                                  cs.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+                                }"""
+                            )
+                            page.wait_for_timeout(150)
+                            page.unroute("**/api/generate", _count_gen)
+                            self.assertEqual(gen_calls["n"], 0, "IME Enter accidentally submitted generation")
+
+                            # Escape during IME inside #settings-dialog must NOT close settings
+                            page.locator("#open-settings-btn").click()
+                            page.wait_for_function("() => document.querySelector('#settings-dialog')?.open === true", timeout=5000)
+                            still_open_ime = page.evaluate(
+                                """() => {
+                                  const inp = document.querySelector('#settings-search');
+                                  inp.focus();
+                                  inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true, isComposing: true }));
+                                  return Boolean(document.querySelector('#settings-dialog')?.open);
+                                }"""
+                            )
+                            self.assertTrue(still_open_ime, "Escape during IME composition closed settings dialog")
+                            page.keyboard.press("Escape")
+                            page.wait_for_function("() => !document.querySelector('#settings-dialog')?.open", timeout=5000)
+
+                            # 6. Caption Workshop: none->add/type defaults, popover Escape isolation, drag 0-size/NaN/outside-canvas safety, SV pad release, preview error recovery
+                            page.locator('#history-list .history-item[data-session-id="s_rainy"]').click()
+                            page.wait_for_function("() => !document.querySelector('#open-post-caption-btn')?.disabled", timeout=5000)
+                            page.locator("#open-post-caption-btn").click()
+                            page.wait_for_function("() => document.querySelector('#post-caption-dialog')?.open === true", timeout=5000)
+
+                            cap_defaults = page.evaluate(
+                                """() => {
+                                  state.postCapDraft = cloneCaptionConfig(null, 'none', '');
+                                  syncPostCaptionModal(false);
+                                  document.querySelector('#add-caption-layer-btn').click();
+                                  const afterAdd = { style: state.postCapDraft.style, strokeScale: state.postCapDraft.strokeScale };
+
+                                  state.postCapDraft = cloneCaptionConfig(null, 'none', '');
+                                  syncPostCaptionModal(false);
+                                  const ta = document.querySelector('#post-caption-input');
+                                  ta.value = '红底默认位置测试';
+                                  ta.dispatchEvent(new Event('input', { bubbles: true }));
+                                  const afterType = {
+                                    style: state.postCapDraft.style,
+                                    posX: state.postCapDraft.posX,
+                                    posY: state.postCapDraft.posY,
+                                    align: state.postCapDraft.align,
+                                    bgOpacity: state.postCapDraft.bgOpacity,
+                                  };
+                                  return { afterAdd, afterType };
+                                }"""
+                            )
+                            self.assertEqual(cap_defaults["afterAdd"]["style"], "topstroke")
+                            self.assertEqual(cap_defaults["afterAdd"]["strokeScale"], 1.0)
+                            self.assertEqual(cap_defaults["afterType"]["style"], "redbar")
+                            self.assertEqual(cap_defaults["afterType"]["posX"], 0.0)
+                            self.assertEqual(cap_defaults["afterType"]["posY"], 0.0)
+                            self.assertEqual(cap_defaults["afterType"]["align"], "left")
+                            self.assertAlmostEqual(cap_defaults["afterType"]["bgOpacity"], 0.96, places=2)
+
+                            # Wait for real preview hitbox to render, then verify Escape on child popover keeps dialog open & SV pad releases cleanly on window blur
+                            page.wait_for_function("() => document.querySelectorAll('#post-caption-hitboxes .caption-drag-box').length > 0", timeout=8000)
+                            page.locator("#text-color-picker-trigger").click()
+                            page.wait_for_function("() => document.querySelector('#text-color-popover').matches(':popover-open')", timeout=3000)
+                            page.locator("#text-color-custom-toggle").click()
+                            sv_ok = page.evaluate(
+                                """() => {
+                                  const pad = document.querySelector('#text-color-sv-pad');
+                                  const r = pad.getBoundingClientRect();
+                                  pad.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 7, clientX: r.left + r.width * 0.5, clientY: r.top + r.height * 0.5, bubbles: true }));
+                                  window.dispatchEvent(new Event('blur'));
+                                  const colorAfterBlur = state.postCapDraft.textColor;
+                                  window.dispatchEvent(new PointerEvent('pointermove', { pointerId: 7, clientX: r.left + r.width * 0.9, clientY: r.top + r.height * 0.1, bubbles: true }));
+                                  return colorAfterBlur === state.postCapDraft.textColor;
+                                }"""
+                            )
+                            self.assertTrue(sv_ok, "HSV SV pad stayed stuck dragging after window blur")
+                            page.keyboard.press("Escape")
+                            page.wait_for_timeout(150)
+                            self.assertFalse(page.evaluate("() => document.querySelector('#text-color-popover').matches(':popover-open')"))
+                            self.assertTrue(page.evaluate("() => document.querySelector('#post-caption-dialog').open"))
+
+                            # Drag hitbox with NaN move and outside-canvas window pointerup must stay finite and commit cleanly
+                            drag_res = page.evaluate(
+                                """() => {
+                                  const box = document.querySelector('#post-caption-hitboxes .caption-drag-box');
+                                  const r = box.getBoundingClientRect();
+                                  box.dispatchEvent(new PointerEvent('pointerdown', { button: 0, pointerId: 11, clientX: r.left + 4, clientY: r.top + 4, bubbles: true }));
+                                  window.dispatchEvent(new PointerEvent('pointermove', { pointerId: 11, clientX: r.left + 44, clientY: r.top + 24, bubbles: true }));
+                                  // Other pointer's cancel must NOT cancel active drag
+                                  box.dispatchEvent(new PointerEvent('pointercancel', { pointerId: 99, bubbles: true }));
+                                  window.dispatchEvent(new PointerEvent('pointerup', { pointerId: 11, clientX: r.left + 44, clientY: r.top + 24, bubbles: true }));
+                                  return {
+                                    posX: state.postCapDraft.posX,
+                                    posY: state.postCapDraft.posY,
+                                    finite: Number.isFinite(state.postCapDraft.posX) && Number.isFinite(state.postCapDraft.posY),
+                                  };
+                                }"""
+                            )
+                            self.assertTrue(drag_res["finite"], f"Caption drag produced non-finite coordinates: {drag_res}")
+                            self.assertGreater(drag_res["posX"], 0.0, "Outside-canvas window drag failed to move caption box")
+
+                            # Stale preview error must clear automatically once a subsequent preview succeeds
+                            fail_once = {"done": False}
+
+                            def _fail_preview_once(route):
+                                if not fail_once["done"]:
+                                    fail_once["done"] = True
+                                    route.fulfill(status=500, content_type="application/json", body='{"error":"模拟预览失败"}')
+                                else:
+                                    route.continue_()
+
+                            expect_mock_preview_err["active"] = True
+                            page.route("**/caption-preview", _fail_preview_once)
+                            page.evaluate("() => scheduleCaptionPreview(0)")
+                            page.wait_for_function("() => !document.querySelector('#caption-inline-error')?.hidden", timeout=5000)
+                            expect_mock_preview_err["active"] = False
+                            page.evaluate("() => scheduleCaptionPreview(0)")
+                            page.wait_for_function("() => document.querySelector('#caption-inline-error')?.hidden === true", timeout=8000)
+                            page.unroute("**/caption-preview", _fail_preview_once)
+
+                            page.locator('#post-caption-dialog [data-close-dialog="post-caption-dialog"]').first.click()
+                            page.wait_for_function("() => !document.querySelector('#post-caption-dialog')?.open", timeout=5000)
+
+                            # 7. Style-ref dropzone rejects non-image/0-byte without page navigation & file input supports re-selecting same PNG twice
+                            page.locator("#style-picker-trigger").click()
+                            page.wait_for_function("() => document.querySelector('#style-popover').matches(':popover-open')", timeout=3000)
+                            page.locator('#style-popover [data-style-mode="ref"]').click()
+                            drop_reject_url_before = page.url
+                            drop_res = page.evaluate(
+                                """() => {
+                                  const dz = document.querySelector('.upload-dropzone[for="style-ref-file"]');
+                                  const dtBad = new DataTransfer();
+                                  dtBad.items.add(new File(['hello'], 'notes.txt', { type: 'text/plain' }));
+                                  dz.dispatchEvent(new DragEvent('drop', { dataTransfer: dtBad, bubbles: true, cancelable: true }));
+                                  const toast1 = document.querySelector('#toast-message')?.textContent || '';
+
+                                  const dtEmpty = new DataTransfer();
+                                  dtEmpty.items.add(new File([], 'empty.png', { type: 'image/png' }));
+                                  dz.dispatchEvent(new DragEvent('drop', { dataTransfer: dtEmpty, bubbles: true, cancelable: true }));
+                                  const toast2 = document.querySelector('#app-toast')?.textContent || '';
+                                  return { toast1, toast2 };
+                                }"""
+                            )
+                            self.assertEqual(page.url, drop_reject_url_before)
+                            self.assertIn("PNG", drop_res["toast1"])
+                            self.assertIn("为空", drop_res["toast2"])
+
+                            sample_png = REPO_ROOT / "assets" / "characters" / "naiwa" / "front.png"
+                            prev_ref_url = ""
+                            for attempt in range(2):
+                                page.locator("#style-ref-file").set_input_files(str(sample_png))
+                                page.wait_for_function(
+                                    "(prev) => state.styleMode === 'ref' && state.styleRefUrl.startsWith('data/uploads/') && state.styleRefUrl !== prev",
+                                    arg=prev_ref_url,
+                                    timeout=8000,
+                                )
+                                prev_ref_url = page.evaluate("() => state.styleRefUrl")
+                                self.assertEqual(page.evaluate("() => document.querySelector('#style-ref-file').value"), "", f"File input value not reset on attempt {attempt + 1}")
+                    finally:
+                        ctx.close()
+            finally:
+                browser.close()
+
+        self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
+        self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
+        self.assertEqual(failed_reqs, [], f"HTTP >=400 requests: {failed_reqs}")
+
+    def test_wave4_redteam_safe_url_ime_caption_works_and_settings_races(self) -> None:
+        """Cover Wave-4 red-team & deep-edge fixes: safeAssetUrl spaces/Chinese/parens/quotes, post-compositionend IME guards across modals/forms, Caption Workshop video/append-overlay/dir/hex/layer-delete races, Works batch search-flush/ZIP/delete/trash-restore/reuse, and Settings stale async races/ComfyUI/discard reset."""
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        failed_reqs: list[str] = []
+        expect_mock_err = {"caption_preview": False, "export_zip": False}
+
+        def _on_console(m) -> None:
+            if m.type == "error":
+                if (expect_mock_err["caption_preview"] or expect_mock_err["export_zip"]) and ("500" in m.text or "400" in m.text):
+                    return
+                console_errors.append(m.text)
+
+        def _on_response(r) -> None:
+            if r.status >= 400:
+                if expect_mock_err["caption_preview"] and "/caption-preview" in r.url and r.status in (400, 500):
+                    return
+                if expect_mock_err["export_zip"] and "/api/works/export-zip" in r.url and r.status == 500:
+                    return
+                failed_reqs.append(f"{r.status} {r.url}")
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            ctx = None
+            try:
+                ctx = browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="dark")
+                page = ctx.new_page()
+                page.on("console", _on_console)
+                page.on("pageerror", lambda e: page_errors.append(str(e)))
+                page.on("response", _on_response)
+
+                page.goto(self.url, wait_until="networkidle")
+                page.wait_for_function("() => document.querySelector('#history-list .history-item') !== null", timeout=8000)
+
+                # 1. safeAssetUrl Wave-4 vectors: literal %2520, ?t=1&w=2, // in query, %3A, spaces/Chinese/parens, encoded HTML chars, trailing slash, copyImageToClipboard guard
+                url_res = page.evaluate(
+                    """() => ({
+                      pct2520: safeAssetUrl('data/uploads/foo%2520bar.png', 'FB'),
+                      queryTW: safeAssetUrl('data/outputs/a.png?t=1&w=2', 'FB'),
+                      querySlashes: safeAssetUrl('data/outputs/a.png?u=//evil.com', 'FB'),
+                      upper3A: safeAssetUrl('data/uploads/C%3A/a.png', 'FB'),
+                      dbl3A: safeAssetUrl('data/uploads/C%253A/a.png', 'FB'),
+                      rawSpace: safeAssetUrl('data/uploads/my file.png', 'FB'),
+                      rawZhParens: safeAssetUrl('data/uploads/奶蛙 (1).png', 'FB'),
+                      rawParens: safeAssetUrl('data/uploads/photo(1).png', 'FB'),
+                      encQuote: safeAssetUrl('data/uploads/a%22b.png', 'FB'),
+                      encLt: safeAssetUrl('data/uploads/a%3cb.png', 'FB'),
+                      trailingSlash: safeAssetUrl('data/uploads/', 'FB'),
+                      paddedDot: safeAssetUrl('data/uploads/.. /secret.png', 'FB'),
+                    })"""
+                )
+                self.assertEqual(url_res["pct2520"], "data/uploads/foo%2520bar.png")
+                self.assertEqual(url_res["queryTW"], "data/outputs/a.png?t=1&w=2")
+                self.assertEqual(url_res["rawSpace"], "data/uploads/my file.png")
+                self.assertEqual(url_res["rawZhParens"], "data/uploads/奶蛙 (1).png")
+                self.assertEqual(url_res["rawParens"], "data/uploads/photo(1).png")
+                for bad_k in ("querySlashes", "upper3A", "dbl3A", "encQuote", "encLt", "trailingSlash", "paddedDot"):
+                    self.assertEqual(url_res[bad_k], "FB", f"safeAssetUrl failed to block {bad_k}: {url_res[bad_k]}")
+
+                # copyImageToClipboard must reject unsafe URLs cleanly instead of falling back to showcase image
+                copy_msg = page.evaluate(
+                    """async () => {
+                      await copyImageToClipboard('javascript:alert(1)');
+                      return document.querySelector('#toast-message')?.textContent || '';
+                    }"""
+                )
+                self.assertIn("无效", copy_msg)
+
+                # 2. Post-compositionend Safari/WebView2 race guards across composer, custom-char, settings, caption, and video dialogs
+                gen_hits = {"n": 0}
+
+                def _count_gen(route):
+                    gen_hits["n"] += 1
+                    route.abort("aborted")
+
+                page.route("**/api/generate", _count_gen)
+                ime_composer_ok = page.evaluate(
+                    """() => {
+                      const ta = document.querySelector('#scene-input');
+                      ta.focus();
+                      ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+                      ta.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+                      const ev1 = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: false });
+                      ta.dispatchEvent(ev1);
+
+                      const cs = document.querySelector('#custom-style-input');
+                      cs.focus();
+                      cs.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+                      cs.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+                      const ev2 = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: false });
+                      cs.dispatchEvent(ev2);
+                      document.querySelector('#composer-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+                      return { ev1Prevented: ev1.defaultPrevented, ev2Prevented: ev2.defaultPrevented };
+                    }"""
+                )
+                page.wait_for_timeout(120)
+                page.unroute("**/api/generate", _count_gen)
+                self.assertEqual(gen_hits["n"], 0, "Post-compositionend Enter accidentally triggered generation")
+                self.assertTrue(ime_composer_ok["ev1Prevented"])
+                self.assertTrue(ime_composer_ok["ev2Prevented"])
+
+                # Custom Character Step 1 post-compositionend Enter/submit guard
+                page.locator('.sidebar-nav [data-view="assets"]').click()
+                page.locator("#open-custom-char-btn").click()
+                page.wait_for_function("() => document.querySelector('#custom-char-dialog')?.open === true", timeout=5000)
+                cc_post_ime = page.evaluate(
+                    """() => {
+                      const inp = document.querySelector('#new-char-name');
+                      const trait = document.querySelector('#new-char-trait');
+                      inp.value = '考拉';
+                      trait.value = '圆耳朵';
+                      inp.focus();
+                      inp.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+                      inp.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+                      const kd = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: false });
+                      inp.dispatchEvent(kd);
+                      document.querySelector('#custom-char-step1').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+                      const cancelEv = new Event('cancel', { bubbles: false, cancelable: true });
+                      document.querySelector('#custom-char-dialog').dispatchEvent(cancelEv);
+                      return {
+                        kdPrevented: kd.defaultPrevented,
+                        stayedStep1: !document.querySelector('#custom-char-step1').hidden,
+                        cancelBlocked: cancelEv.defaultPrevented,
+                      };
+                    }"""
+                )
+                self.assertTrue(cc_post_ime["kdPrevented"])
+                self.assertTrue(cc_post_ime["stayedStep1"])
+                self.assertTrue(cc_post_ime["cancelBlocked"])
+                page.locator('#custom-char-dialog [data-close-dialog="custom-char-dialog"]').first.click()
+                page.wait_for_function("() => !document.querySelector('#custom-char-dialog')?.open", timeout=5000)
+
+                # Settings dialog post-compositionend Escape must NOT close settings
+                page.locator("#open-settings-btn").click()
+                page.wait_for_function("() => document.querySelector('#settings-dialog')?.open === true", timeout=5000)
+                settings_post_ime = page.evaluate(
+                    """() => {
+                      const inp = document.querySelector('#settings-search');
+                      inp.focus();
+                      inp.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+                      inp.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+                      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true, isComposing: false }));
+                      return Boolean(document.querySelector('#settings-dialog')?.open);
+                    }"""
+                )
+                self.assertTrue(settings_post_ime, "Post-compositionend Escape closed settings dialog")
+
+                # 3. Settings modal races: IME cancel guard (clean & dirty), ComfyUI preview normalization, stale model-list & video-probe abort, LAN switch dirty, discard reset
+                page.locator(".settings-nav [data-settings-tab='engine']").click()
+                page.wait_for_timeout(120)
+
+                # Dispatching cancel on #settings-dialog during IME composition / post-compositionend
+                # must trigger 0 confirm dialogs, keep transient UI & inputs intact, and keep dialog open.
+                unexpected_confirms: list[str] = []
+
+                def _catch_unexpected_confirm(dlg) -> None:
+                    unexpected_confirms.append(dlg.message)
+                    dlg.dismiss()
+
+                page.on("dialog", _catch_unexpected_confirm)
+                try:
+                    ime_cancel_res = page.evaluate(
+                        """() => {
+                          const dlg = document.querySelector('#settings-dialog');
+                          const keyInp = document.querySelector('#cloud-key-input');
+                          const testRes = document.querySelector('#cloud-test-result');
+                          testRes.textContent = '连接测试通过（保留）';
+                          testRes.hidden = false;
+
+                          // Clean state: active IME composition + post-compositionend cancel must NOT wipe transient UI
+                          const cleanBefore = !isSettingsDirty('all');
+                          keyInp.focus();
+                          keyInp.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+                          const cleanActiveEv = new Event('cancel', { bubbles: false, cancelable: true });
+                          dlg.dispatchEvent(cleanActiveEv);
+                          keyInp.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+                          const cleanPostEv = new Event('cancel', { bubbles: false, cancelable: true });
+                          dlg.dispatchEvent(cleanPostEv);
+                          const cleanKeptTransient = !testRes.hidden && testRes.textContent === '连接测试通过（保留）';
+                          const cleanStayedOpen = Boolean(dlg.open);
+
+                          // Dirty state: active IME composition + post-compositionend cancel must NOT pop confirm or wipe input
+                          keyInp.value = 'sk-ime-typing';
+                          keyInp.dispatchEvent(new Event('input', { bubbles: true }));
+                          const dirtyBefore = isSettingsDirty('all');
+                          keyInp.focus();
+                          keyInp.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+                          const dirtyActiveEv = new Event('cancel', { bubbles: false, cancelable: true });
+                          dlg.dispatchEvent(dirtyActiveEv);
+                          keyInp.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+                          const dirtyPostEv = new Event('cancel', { bubbles: false, cancelable: true });
+                          dlg.dispatchEvent(dirtyPostEv);
+                          const dirtyKeptInput = keyInp.value;
+                          const dirtyKeptTransient = !testRes.hidden && testRes.textContent === '连接测试通过（保留）';
+                          const dirtyStayedOpen = Boolean(dlg.open);
+
+                          // Restore clean state before subsequent checks
+                          keyInp.value = '';
+                          keyInp.dispatchEvent(new Event('input', { bubbles: true }));
+                          testRes.textContent = '';
+                          testRes.hidden = true;
+
+                          return {
+                            cleanBefore,
+                            cleanActiveBlocked: cleanActiveEv.defaultPrevented,
+                            cleanPostBlocked: cleanPostEv.defaultPrevented,
+                            cleanKeptTransient,
+                            cleanStayedOpen,
+                            dirtyBefore,
+                            dirtyActiveBlocked: dirtyActiveEv.defaultPrevented,
+                            dirtyPostBlocked: dirtyPostEv.defaultPrevented,
+                            dirtyKeptInput,
+                            dirtyKeptTransient,
+                            dirtyStayedOpen,
+                          };
+                        }"""
+                    )
+                finally:
+                    page.remove_listener("dialog", _catch_unexpected_confirm)
+                self.assertEqual(unexpected_confirms, [], f"IME cancel on #settings-dialog triggered confirm: {unexpected_confirms}")
+                self.assertTrue(ime_cancel_res["cleanBefore"])
+                self.assertTrue(ime_cancel_res["cleanActiveBlocked"])
+                self.assertTrue(ime_cancel_res["cleanPostBlocked"])
+                self.assertTrue(ime_cancel_res["cleanKeptTransient"], "IME cancel wiped #cloud-test-result in clean state")
+                self.assertTrue(ime_cancel_res["cleanStayedOpen"])
+                self.assertTrue(ime_cancel_res["dirtyBefore"])
+                self.assertTrue(ime_cancel_res["dirtyActiveBlocked"])
+                self.assertTrue(ime_cancel_res["dirtyPostBlocked"])
+                self.assertEqual(ime_cancel_res["dirtyKeptInput"], "sk-ime-typing")
+                self.assertTrue(ime_cancel_res["dirtyKeptTransient"], "IME cancel wiped #cloud-test-result in dirty state")
+                self.assertTrue(ime_cancel_res["dirtyStayedOpen"])
+
+                page.locator("#cloud-protocol-select").select_option("comfyui")
+                page.locator("#cloud-url-input").fill("http://127.0.0.1:8188/")
+                page.locator("#cloud-url-input").dispatch_event("input")
+                comfy_prev_1 = page.locator("#cloud-endpoint-preview").inner_text()
+                self.assertIn("http://127.0.0.1:8188/prompt", comfy_prev_1)
+                self.assertNotIn("//prompt", comfy_prev_1)
+                page.locator("#cloud-url-input").fill("http://127.0.0.1:8188/prompt")
+                page.locator("#cloud-url-input").dispatch_event("input")
+                comfy_prev_2 = page.locator("#cloud-endpoint-preview").inner_text()
+                self.assertNotIn("/prompt/prompt", comfy_prev_2)
+
+                import time as _w4_time
+                # Stale model-list race: start fetch under openai_edits, switch to pollinations while response is genuinely in flight
+                held_model_routes: list[object] = []
+
+                def _slow_models(route):
+                    held_model_routes.append(route)
+
+                page.route("**/api/setup/list-models", _slow_models)
+                try:
+                    page.locator("#cloud-protocol-select").select_option("openai_edits")
+                    page.locator("#cloud-url-input").fill("https://api.openai.com/v1")
+                    with page.expect_request("**/api/setup/list-models", timeout=5000):
+                        page.locator("#fetch-cloud-models-btn").click()
+                    page.wait_for_function("() => document.querySelector('#fetch-cloud-models-btn')?.disabled === true", timeout=3000)
+                    deadline_m = _w4_time.monotonic() + 5.0
+                    while not held_model_routes and _w4_time.monotonic() < deadline_m:
+                        page.wait_for_timeout(30)
+                    self.assertEqual(len(held_model_routes), 1, "Expected /api/setup/list-models request to be in flight")
+                    page.locator("#cloud-protocol-select").select_option("pollinations")
+                    page.wait_for_function("() => document.querySelector('#fetch-cloud-models-btn')?.disabled === false", timeout=3000)
+                finally:
+                    for r in held_model_routes:
+                        try:
+                            r.fulfill(  # type: ignore[attr-defined]
+                                status=200,
+                                content_type="application/json",
+                                body=json.dumps({
+                                    "ok": True,
+                                    "supported": True,
+                                    "model_count": 1,
+                                    "models": ["stale-openai-model"],
+                                    "model_buckets": {"image": ["stale-openai-model"], "video": [], "chat": []},
+                                }),
+                            )
+                        except Exception:
+                            pass
+                    page.unroute("**/api/setup/list-models", _slow_models)
+                page.wait_for_timeout(180)
+                stale_opts = page.evaluate("() => [...document.querySelectorAll('#cloud-models-datalist option')].map(o => o.value)")
+                self.assertNotIn("stale-openai-model", stale_opts, f"Stale model list leaked after protocol switch: {stale_opts}")
+
+                # Stale video probe race: start test-video on dashscope_wan, switch to minimax_video while probe is genuinely in flight
+                held_video_routes: list[object] = []
+
+                def _slow_video_test(route):
+                    held_video_routes.append(route)
+
+                page.route("**/api/setup/test-video", _slow_video_test)
+                try:
+                    page.locator("#video-provider-select").select_option("dashscope_wan")
+                    page.locator("#video-key-input").fill("sk-slow-video-probe")
+                    with page.expect_request("**/api/setup/test-video", timeout=5000):
+                        page.locator("#test-video-btn").click()
+                    page.wait_for_function("() => document.querySelector('#test-video-btn')?.disabled === true", timeout=3000)
+                    deadline_v = _w4_time.monotonic() + 5.0
+                    while not held_video_routes and _w4_time.monotonic() < deadline_v:
+                        page.wait_for_timeout(30)
+                    self.assertEqual(len(held_video_routes), 1, "Expected /api/setup/test-video request to be in flight")
+                    page.locator("#video-provider-select").select_option("minimax_video")
+                    page.wait_for_function("() => document.querySelector('#test-video-btn')?.disabled === false", timeout=3000)
+                finally:
+                    for r in held_video_routes:
+                        try:
+                            r.fulfill(  # type: ignore[attr-defined]
+                                status=200,
+                                content_type="application/json",
+                                body=json.dumps({"ok": True, "message": "stale dashscope ok"}),
+                            )
+                        except Exception:
+                            pass
+                    page.unroute("**/api/setup/test-video", _slow_video_test)
+                page.wait_for_timeout(180)
+                self.assertTrue(page.locator("#video-test-result").is_hidden(), "Stale video probe polluted result box after provider switch")
+
+                # Stale cloud parse-import race: closing Settings aborts in-flight import so plaintext key cannot leak into closed DOM
+                held_import_routes: list[object] = []
+
+                def _slow_import(route):
+                    held_import_routes.append(route)
+
+                page.route("**/api/setup/parse-import", _slow_import)
+                try:
+                    page.locator("#toggle-cloud-import-btn").click()
+                    page.locator("#cloud-import-textarea").fill("OPENAI_API_KEY=sk-stale-import-leak")
+                    with page.expect_request("**/api/setup/parse-import", timeout=5000):
+                        page.locator("#apply-cloud-import-btn").click()
+                    deadline_imp = _w4_time.monotonic() + 5.0
+                    while not held_import_routes and _w4_time.monotonic() < deadline_imp:
+                        page.wait_for_timeout(30)
+                    self.assertEqual(len(held_import_routes), 1)
+                    page.locator("#cloud-protocol-select").select_option("openai_edits")
+                finally:
+                    for r in held_import_routes:
+                        try:
+                            r.fulfill(  # type: ignore[attr-defined]
+                                status=200,
+                                content_type="application/json",
+                                body=json.dumps({"api_base": "https://stale.example.com/v1", "api_key": "sk-stale-import-leak"}),
+                            )
+                        except Exception:
+                            pass
+                    page.unroute("**/api/setup/parse-import", _slow_import)
+                page.wait_for_timeout(150)
+                self.assertNotEqual(page.locator("#cloud-key-input").input_value(), "sk-stale-import-leak")
+
+                # Cross-tab trash_changed coalescing must union restoredWorkIds instead of overwriting earlier IDs
+                coalesce_ok = page.evaluate(
+                    """() => {
+                      const prevDrain = typeof _drainCrossTabSyncQueue === 'function';
+                      state.deletedWorkIds.add('w_coalesce_1');
+                      state.deletedWorkIds.add('w_coalesce_2');
+                      _handleCrossTabSync({ type: 'trash_changed', payload: { restoredWorkIds: ['w_coalesce_1'] }, sender: 'other_tab', ts: Date.now() + 1001 });
+                      _handleCrossTabSync({ type: 'trash_changed', payload: { restoredWorkIds: ['w_coalesce_2'] }, sender: 'other_tab', ts: Date.now() + 1002 });
+                      return prevDrain;
+                    }"""
+                )
+                self.assertTrue(coalesce_ok)
+                page.wait_for_function(
+                    "() => !state.deletedWorkIds.has('w_coalesce_1') && !state.deletedWorkIds.has('w_coalesce_2')",
+                    timeout=5000,
+                )
+
+                # video LAN relay switch must mark isSettingsDirty('video') true, and discard close must wipe plaintext keys & dirty state
+                page.locator("#cloud-key-input").fill("sk-unsaved-secret-should-wipe")
+                page.locator("#cloud-model-input").fill("unsaved-discard-model")
+                page.locator("#video-advanced-details > summary").click()
+                lan_was = page.locator("#video-allow-private-relay-switch").is_checked()
+                page.locator("#video-allow-private-relay-switch").click()
+                self.assertTrue(page.evaluate("() => isSettingsDirty('video')"), "Toggling #video-allow-private-relay-switch did not mark video settings dirty")
+                page.once("dialog", lambda d: d.accept())
+                page.locator("#close-settings-btn").click()
+                page.wait_for_function("() => !document.querySelector('#settings-dialog')?.open", timeout=5000)
+                after_discard = page.evaluate(
+                    """() => ({
+                      cloudKey: document.querySelector('#cloud-key-input')?.value || '',
+                      videoKey: document.querySelector('#video-key-input')?.value || '',
+                      dirtyAll: isSettingsDirty('all'),
+                      lanChecked: Boolean(document.querySelector('#video-allow-private-relay-switch')?.checked),
+                    })"""
+                )
+                self.assertEqual(after_discard["cloudKey"], "")
+                self.assertEqual(after_discard["videoKey"], "")
+                self.assertFalse(after_discard["dirtyAll"], "Discarded settings remained dirty after closing dialog")
+                self.assertEqual(after_discard["lanChecked"], lan_was)
+
+                # 4. Caption Workshop: IMAGE vs VIDEO work, append<->overlay, horizontal<->vertical, hex #fff & invalid recovery, layer-delete hitbox race, preview error clear on none/orig
+                page.locator('.sidebar-nav [data-view="studio"]').click()
+                page.locator('#history-list .history-item[data-session-id="s_rainy"]').click()
+                page.wait_for_function("() => !document.querySelector('#open-post-caption-btn')?.disabled", timeout=5000)
+                page.locator("#open-post-caption-btn").click()
+                page.wait_for_function("() => document.querySelector('#post-caption-dialog')?.open === true", timeout=5000)
+                self.assertEqual(page.locator("#apply-post-caption-btn").inner_text().strip(), "应用到图片")
+
+                # Switch frameMode append <-> overlay on whitebar
+                page.locator("#post-caption-style-row [data-post-cap='whitebar']").click()
+                page.locator("#post-caption-frame-mode-row [data-cap-frame-mode='overlay']").click()
+                self.assertEqual(page.evaluate("() => state.postCapDraft.frameMode"), "overlay")
+                self.assertEqual(page.locator("#post-caption-frame-mode-row [data-cap-frame-mode='overlay']").get_attribute("aria-pressed"), "true")
+                page.locator("#post-caption-frame-mode-row [data-cap-frame-mode='append']").click()
+                self.assertEqual(page.evaluate("() => state.postCapDraft.frameMode"), "append")
+
+                # Switch horizontal <-> vertical on redbar
+                page.locator("#post-caption-style-row [data-post-cap='redbar']").click()
+                page.locator("#post-caption-dir-btn").click()
+                self.assertEqual(page.evaluate("() => state.postCapDraft.textDir"), "vertical")
+                self.assertEqual(page.locator("#post-caption-dir-btn").get_attribute("aria-pressed"), "true")
+                page.locator("#post-caption-dir-btn").click()
+                self.assertEqual(page.evaluate("() => state.postCapDraft.textDir"), "horizontal")
+
+                # Hex color input validation: #fff expansion + invalid hex aria-invalid & blur recovery
+                page.locator("#text-color-picker-trigger").click()
+                page.wait_for_function("() => document.querySelector('#text-color-popover').matches(':popover-open')", timeout=3000)
+                page.locator("#text-color-custom-toggle").click()
+                hex_res = page.evaluate(
+                    """() => {
+                      const inp = document.querySelector('#text-color-hex-input');
+                      inp.focus();
+                      inp.value = '#0f8';
+                      inp.dispatchEvent(new Event('change', { bubbles: true }));
+                      const afterShort = { val: inp.value, draftColor: state.postCapDraft.textColor };
+                      inp.value = '#ZZZZZZ';
+                      inp.dispatchEvent(new Event('input', { bubbles: true }));
+                      const invalidAttr = inp.getAttribute('aria-invalid');
+                      inp.dispatchEvent(new Event('blur', { bubbles: true }));
+                      return {
+                        afterShort,
+                        invalidAttr,
+                        recoveredVal: inp.value,
+                        invalidAfterBlur: inp.getAttribute('aria-invalid'),
+                        finalColor: state.postCapDraft.textColor,
+                      };
+                    }"""
+                )
+                self.assertEqual(hex_res["afterShort"]["val"], "#00FF88")
+                self.assertEqual(hex_res["afterShort"]["draftColor"], "#00FF88")
+                self.assertEqual(hex_res["invalidAttr"], "true")
+                self.assertEqual(hex_res["recoveredVal"], "#00FF88")
+                self.assertIsNone(hex_res["invalidAfterBlur"])
+                self.assertEqual(hex_res["finalColor"], "#00FF88")
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(120)
+
+                # Multi-layer add + delete race: deleting layer MUST immediately clear stale hitboxes while preview is in flight
+                page.locator("#add-caption-layer-btn").click()
+                page.wait_for_function("() => document.querySelectorAll('#post-caption-hitboxes .caption-drag-box').length === 2", timeout=8000)
+                held_del_routes: list[object] = []
+
+                def _delay_once(route):
+                    held_del_routes.append(route)
+
+                page.route("**/caption-preview", _delay_once)
+                try:
+                    with page.expect_request("**/caption-preview", timeout=5000):
+                        page.locator("#del-caption-layer-btn").click()
+                    deadline_d = _w4_time.monotonic() + 5.0
+                    while not held_del_routes and _w4_time.monotonic() < deadline_d:
+                        page.wait_for_timeout(30)
+                    mid_delete = page.evaluate(
+                        """() => ({
+                          boxesCount: document.querySelectorAll('#post-caption-hitboxes .caption-drag-box').length,
+                          activeIdx: state.postCapActiveLayerIndex,
+                          extraLen: state.postCapDraft.extraLayers.length,
+                        })"""
+                    )
+                finally:
+                    for r in held_del_routes:
+                        try:
+                            r.continue_()  # type: ignore[attr-defined]
+                        except Exception:
+                            pass
+                    page.unroute("**/caption-preview", _delay_once)
+                self.assertEqual(mid_delete["boxesCount"], 0, "Stale hitboxes lingered in DOM after layer deletion")
+                self.assertEqual(mid_delete["activeIdx"], 0)
+                self.assertEqual(mid_delete["extraLen"], 0)
+                page.wait_for_function("() => document.querySelectorAll('#post-caption-hitboxes .caption-drag-box').length === 1", timeout=8000)
+
+                # Stale preview error clears immediately when switching to style='none'
+                expect_mock_err["caption_preview"] = True
+                page.route("**/caption-preview", lambda r: r.fulfill(status=500, content_type="application/json", body='{"error":"模拟错误"}'))
+                page.evaluate("() => scheduleCaptionPreview(0)")
+                page.wait_for_function("() => !document.querySelector('#caption-inline-error')?.hidden", timeout=5000)
+                page.unroute("**/caption-preview")
+                expect_mock_err["caption_preview"] = False
+                page.locator("#post-caption-style-row [data-post-cap='none']").click()
+                page.wait_for_function("() => document.querySelector('#caption-inline-error')?.hidden === true", timeout=5000)
+                page.locator('#post-caption-dialog [data-close-dialog="post-caption-dialog"]').first.click()
+                page.wait_for_function("() => !document.querySelector('#post-caption-dialog')?.open", timeout=5000)
+
+                # Caption Workshop opened on a VIDEO work without poster: label = 应用到视频 & orig toggle clears 暂无封面帧 error
+                expect_mock_err["caption_preview"] = True
+                page.route(
+                    "**/api/works/w_vid_noposter/caption-preview",
+                    lambda r: r.fulfill(
+                        status=400,
+                        content_type="application/json",
+                        body='{"error":"该纯文生视频尚未生成封面帧，请先在「设置」中安装 FFmpeg 后再预览配字"}',
+                    ),
+                )
+                page.evaluate(
+                    """() => {
+                      const s = sessions.find((x) => x.id === 's_rainy');
+                      s.runs.push({
+                        id: 'r_vid_noposter',
+                        kind: 'video',
+                        createdAt: Math.floor(Date.now() / 1000),
+                        items: [{ id: 'w_vid_noposter', mediaType: 'video', video: 'data/outputs/missing.mp4', poster: '', image: '', charId: 'naiwa' }],
+                      });
+                      openPostCaptionFor('w_vid_noposter');
+                    }"""
+                )
+                page.wait_for_function("() => document.querySelector('#post-caption-dialog')?.open === true", timeout=5000)
+                self.assertEqual(page.locator("#apply-post-caption-btn").inner_text().strip(), "应用到视频")
+                page.locator("#post-caption-style-row [data-post-cap='redbar']").click()
+                page.wait_for_function("() => !document.querySelector('#caption-inline-error')?.hidden", timeout=5000)
+                self.assertIn("暂无封面帧", page.locator("#caption-inline-error").inner_text())
+                page.unroute("**/api/works/w_vid_noposter/caption-preview")
+                expect_mock_err["caption_preview"] = False
+                page.locator("#toggle-caption-orig-btn").click()
+                page.wait_for_function("() => document.querySelector('#caption-inline-error')?.hidden === true", timeout=5000)
+                page.locator('#post-caption-dialog [data-close-dialog="post-caption-dialog"]').first.click()
+                page.wait_for_function("() => !document.querySelector('#post-caption-dialog')?.open", timeout=5000)
+                # Remove synthetic in-memory video run
+                page.evaluate(
+                    """() => {
+                      const s = sessions.find((x) => x.id === 's_rainy');
+                      s.runs = s.runs.filter((r) => r.id !== 'r_vid_noposter');
+                      s.activeRunIndex = 0;
+                    }"""
+                )
+
+                # 5. Works Library: search debounce flush before batch op, ZIP export double-click & 500 error recovery, reuseWorkInStudio ignores saved draft, batch delete & trash restore clears deletedWorkIds
+                page.locator('.sidebar-nav [data-view="works"]').click()
+                page.wait_for_function("() => document.querySelectorAll('#works-grid .work-card').length >= 2", timeout=5000)
+
+                # reuseWorkInStudio must NOT be hijacked by saved draft snapshot on target session
+                reuse_ok = page.evaluate(
+                    """() => {
+                      const s = sessions.find((x) => x.id === 's_rainy');
+                      const wid = s?.runs?.[0]?.items?.[0]?.id || '';
+                      state.draftBySessionId.set('s_rainy', { isDraftRun: true, sceneText: '未发送草稿' });
+                      reuseWorkInStudio(wid);
+                      return {
+                        activeSid: state.activeSessionId,
+                        runId: getActiveRun()?.id || '',
+                        draftSid: state.draftVersionSessionId,
+                      };
+                    }"""
+                )
+                self.assertEqual(reuse_ok["activeSid"], "s_rainy")
+                self.assertNotEqual(reuse_ok["runId"], "draft")
+                self.assertIsNone(reuse_ok["draftSid"])
+
+                page.locator('.sidebar-nav [data-view="works"]').click()
+                page.locator("#works-batch-toggle-btn").click()
+                page.locator("#works-grid .work-card-media").first.click()
+                self.assertIn("已选 1 张", page.locator("#works-selected-count").inner_text())
+
+                # Immediately filter via search + click batch export BEFORE 150ms debounce fires -> must send 0 ZIP requests!
+                zip_reqs = {"n": 0}
+                held_zip_routes: list[object] = []
+
+                def _track_zip(route):
+                    zip_reqs["n"] += 1
+                    held_zip_routes.append(route)
+
+                page.route("**/api/works/export-zip", _track_zip)
+                page.locator("#works-search-input").fill("绝对不会匹配的词qwe999")
+                page.locator("#works-batch-export-btn").click()
+                page.wait_for_timeout(120)
+                self.assertEqual(zip_reqs["n"], 0, "Batch export fired on stale pre-debounce search selection")
+                self.assertIn("已选 0 张", page.locator("#works-selected-count").inner_text())
+
+                # Clear search, select 1 work, double-click export -> only 1 in-flight request + clean error recovery
+                page.locator("#works-search-input").fill("")
+                page.wait_for_function("() => document.querySelectorAll('#works-grid .work-card').length >= 2", timeout=5000)
+                page.locator("#works-grid .work-card-media").first.click()
+                expect_mock_err["export_zip"] = True
+                try:
+                    with page.expect_request("**/api/works/export-zip", timeout=5000):
+                        page.evaluate(
+                            """() => {
+                              document.querySelector('#works-batch-export-btn').click();
+                              document.querySelector('#works-batch-export-btn').click();
+                            }"""
+                        )
+                    page.wait_for_function("() => document.querySelector('#works-batch-export-btn')?.disabled === true", timeout=3000)
+                    deadline_z = _w4_time.monotonic() + 5.0
+                    while not held_zip_routes and _w4_time.monotonic() < deadline_z:
+                        page.wait_for_timeout(30)
+                    self.assertEqual(len(held_zip_routes), 1)
+                finally:
+                    for r in held_zip_routes:
+                        try:
+                            r.fulfill(  # type: ignore[attr-defined]
+                                status=500,
+                                content_type="application/json",
+                                body='{"error":"模拟打包失败"}',
+                            )
+                        except Exception:
+                            pass
+                    page.unroute("**/api/works/export-zip", _track_zip)
+                    expect_mock_err["export_zip"] = False
+                page.wait_for_function("() => document.querySelector('#works-batch-export-btn')?.disabled === false", timeout=5000)
+                self.assertEqual(zip_reqs["n"], 1, f"Rapid double-click fired {zip_reqs['n']} ZIP export requests")
+
+                # Batch delete 1 work -> open Trash -> restore -> deletedWorkIds must NOT retain restored workId!
+                deleted_wid = page.evaluate("() => [...state.worksSelectedIds][0] || ''")
+                self.assertTrue(deleted_wid)
+                page.once("dialog", lambda d: d.accept())
+                page.locator("#works-batch-delete-btn").click()
+                page.wait_for_function(
+                    "(wid) => state.deletedWorkIds.has(wid)",
+                    arg=deleted_wid,
+                    timeout=8000,
+                )
+                page.locator("#open-trash-btn").click()
+                page.wait_for_function("() => document.querySelectorAll('#trash-list .trash-item-row').length >= 1", timeout=5000)
+                page.locator("#trash-list .trash-item-row button", has_text="恢复").first.click()
+                page.wait_for_function(
+                    "(wid) => !state.deletedWorkIds.has(wid) && Boolean(findWorkById(wid))",
+                    arg=deleted_wid,
+                    timeout=8000,
+                )
+            finally:
+                if ctx is not None:
+                    ctx.close()
+                browser.close()
+
+        self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
+        self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
+        self.assertEqual(failed_reqs, [], f"HTTP >=400 requests: {failed_reqs}")
 
 
 if __name__ == "__main__":

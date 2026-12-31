@@ -1129,7 +1129,7 @@ dialog.app-dialog[open] {
   block-size: 90px;
   object-fit: cover;
   border-radius: 7px;
-  background: var(--bg);
+  background: var(--shell-bg);
 }
 
 .vgen-frame-card[hidden],
@@ -1204,7 +1204,7 @@ dialog.app-dialog[open] {
   border: 1px solid var(--border);
   background: var(--surface);
   font-size: 12.5px;
-  color: var(--text-secondary, var(--text-muted));
+  color: var(--text-muted);
 }
 
 .vgen-cost-bar.warn {
@@ -1244,7 +1244,7 @@ dialog.app-dialog[open] {
   block-size: 28px;
   object-fit: cover;
   border-radius: 5px;
-  background: var(--bg);
+  background: var(--shell-bg);
 }
 
 .detail-video-bar {
@@ -1281,7 +1281,7 @@ dialog.app-dialog[open] {
   padding: 4px 7px;
   border-radius: 7px;
   border: 1px solid var(--border);
-  background: var(--bg);
+  background: var(--canvas-bg);
   color: var(--text);
   font-size: 12.5px;
 }

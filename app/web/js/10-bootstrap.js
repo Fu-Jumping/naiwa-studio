@@ -139,6 +139,47 @@
         ? sessions.find((s) => s.id === recoveredTerminalJob.sessionId)
         : null;
 
+      // Register active image/video jobs and align each active session's activeRunIndex BEFORE first loadSessionIntoState()
+      const extraActivePollIds = [];
+      if (hasActiveJobs) {
+        const firstJob = activeImgJobs[0];
+        if (firstJob?.cancelRequested === true && firstJob?.id) {
+          state.cancellingJobIds.add(firstJob.id);
+        }
+        state.activeJob = firstJob;
+        if (state.activeImageJobs instanceof Map) state.activeImageJobs.set(firstJob.id, firstJob);
+        state.jobStartedAt = Number(firstJob.createdAt) > 0 ? Math.round(Number(firstJob.createdAt) * 1000) : Date.now();
+        if (!firstJob.rerollWorkId && typeof ensureOptimisticRunInSession === "function") {
+          ensureOptimisticRunInSession(firstJob, { kind: firstJob.totalCount > 1 ? "multi" : "single", focus: true });
+        }
+        for (const extraJob of activeImgJobs.slice(1)) {
+          if (!extraJob?.id) continue;
+          if (extraJob.cancelRequested === true) state.cancellingJobIds.add(extraJob.id);
+          if ((extraJob.channel === "cloud_ref" || extraJob.status === "running") && state.activeImageJobs instanceof Map) {
+            state.activeImageJobs.set(extraJob.id, extraJob);
+            extraActivePollIds.push(extraJob.id);
+            if (!extraJob.rerollWorkId && typeof ensureOptimisticRunInSession === "function") {
+              ensureOptimisticRunInSession(extraJob, { kind: extraJob.totalCount > 1 ? "multi" : "single", focus: true });
+            }
+          } else {
+            state.queuedJobIds.push(extraJob.id);
+            if (extraJob.runId) queuedJobRunIds.set(extraJob.id, extraJob.runId);
+            if (extraJob.sessionId) queuedJobSessionIds.set(extraJob.id, extraJob.sessionId);
+          }
+        }
+      }
+      if (hasActiveVideoJobs) {
+        activeVidJobs.forEach((vj) => {
+          if (vj?.cancelRequested === true && vj?.id) {
+            state.cancellingJobIds.add(vj.id);
+          }
+          trackVideoJob(vj);
+          if (typeof ensureOptimisticRunInSession === "function") {
+            ensureOptimisticRunInSession(vj, { kind: "video", focus: true });
+          }
+        });
+      }
+
       // Remember and restore active session with running image OR video job, or pre-reload session (CS-UX-04 / UP-40)
       if (targetActiveSess) {
         const targetRunIdx = firstActiveAny.runId
@@ -188,38 +229,12 @@
       }
 
       if (hasActiveJobs) {
-        const firstJob = activeImgJobs[0];
-        if (firstJob?.cancelRequested === true && firstJob?.id) {
-          state.cancellingJobIds.add(firstJob.id);
-        }
-        state.activeJob = firstJob;
-        if (state.activeImageJobs instanceof Map) state.activeImageJobs.set(firstJob.id, firstJob);
-        state.jobStartedAt = Number(firstJob.createdAt) > 0 ? Math.round(Number(firstJob.createdAt) * 1000) : Date.now();
-        const extraActivePollIds = [];
-        for (const extraJob of activeImgJobs.slice(1)) {
-          if (!extraJob?.id) continue;
-          if (extraJob.cancelRequested === true) state.cancellingJobIds.add(extraJob.id);
-          if ((extraJob.channel === "cloud_ref" || extraJob.status === "running") && state.activeImageJobs instanceof Map) {
-            state.activeImageJobs.set(extraJob.id, extraJob);
-            extraActivePollIds.push(extraJob.id);
-          } else {
-            state.queuedJobIds.push(extraJob.id);
-            if (extraJob.runId) queuedJobRunIds.set(extraJob.id, extraJob.runId);
-            if (extraJob.sessionId) queuedJobSessionIds.set(extraJob.id, extraJob.sessionId);
-          }
-        }
         acquireWakeLockIfEnabled();
         syncStudioUI();
-        startPollingJob(firstJob.id);
+        startPollingJob(activeImgJobs[0].id);
         extraActivePollIds.forEach((jid) => startPollingJob(jid));
       }
       if (hasActiveVideoJobs) {
-        activeVidJobs.forEach((vj) => {
-          if (vj?.cancelRequested === true && vj?.id) {
-            state.cancellingJobIds.add(vj.id);
-          }
-          trackVideoJob(vj);
-        });
         acquireWakeLockIfEnabled();
         syncStudioUI();
         ensureVideoPolling();

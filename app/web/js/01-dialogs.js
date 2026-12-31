@@ -134,6 +134,18 @@
     } catch (_) {}
   }
 
+  function _scheduleToastDismiss(item, delayMs) {
+    clearTimeout(item.timer);
+    item.timer = setTimeout(() => {
+      const toast = $("#app-toast");
+      if (toast && toast.contains(document.activeElement)) {
+        _scheduleToastDismiss(item, 2500);
+        return;
+      }
+      _dismissToastById(item.id);
+    }, delayMs);
+  }
+
   function showToast(msg, actionLabel, onAction, options = {}) {
     const cleanMsg = String(msg || "").trim();
     if (!cleanMsg) return;
@@ -155,9 +167,8 @@
     // De-duplicate exact active message by refreshing its timer
     const existing = toastItems.find((t) => t.msg === cleanMsg && t.actionLabel === (actionLabel || ""));
     if (existing) {
-      clearTimeout(existing.timer);
       existing.duration = actionLabel ? 8000 : (options.durationMs || 4400);
-      existing.timer = setTimeout(() => _dismissToastById(existing.id), existing.duration);
+      _scheduleToastDismiss(existing, existing.duration);
       _renderToastStack();
       return;
     }
@@ -185,14 +196,7 @@
     }
 
     toastItems.push(item);
-    item.timer = setTimeout(() => {
-      const toast = $("#app-toast");
-      if (toast && toast.contains(document.activeElement)) {
-        item.timer = setTimeout(() => _dismissToastById(item.id), 2500);
-        return;
-      }
-      _dismissToastById(item.id);
-    }, item.duration);
+    _scheduleToastDismiss(item, item.duration);
 
     _renderToastStack();
     if (typeof document.ariaNotify === "function") document.ariaNotify(cleanMsg);
@@ -302,6 +306,12 @@
 
   function setupDialogsAndPopovers() {
     $$("dialog.app-dialog").forEach((dialog) => {
+      dialog.addEventListener("cancel", (e) => {
+        if (typeof isImeConfirmGuardActive === "function" && isImeConfirmGuardActive(e, document.activeElement)) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+        }
+      });
       dialog.addEventListener("close", () => {
         const idx = openDialogStack.indexOf(dialog);
         if (idx >= 0) openDialogStack.splice(idx, 1);

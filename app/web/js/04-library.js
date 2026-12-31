@@ -72,7 +72,7 @@
     sessions.forEach((sess) => {
       const activeRun = sess.runs[sess.activeRunIndex] || sess.runs[0] || { items: [] };
       const fallbackChar = getChar(sess.charIds?.[0] || "naiwa");
-      const cover = activeRun.items[0] ? getWorkDisplayUrl(activeRun.items[0]) : fallbackChar.thumb_path;
+      const cover = activeRun.items[0] ? getWorkDisplayUrl(activeRun.items[0]) : safeAssetUrl(fallbackChar.thumb_path);
       const totalImgs = sess.runs.reduce((acc, r) => acc + (r.items?.length || 0), 0);
       const btn = document.createElement("button");
       btn.type = "button";
@@ -271,7 +271,7 @@
         btn.type = "button";
         btn.className = `pop-world-btn${state.scenePresetId === p.id ? " active" : ""}`;
         btn.dataset.presetId = p.id;
-        btn.innerHTML = `<span class="pop-preset-icon-box"><i class="ph ${escHtml(p.icon || "ph-pencil-simple")}" aria-hidden="true"></i></span><span>${escHtml(p.label)}</span>`;
+        btn.innerHTML = `<span class="pop-preset-icon-box"><i class="ph ${safeIconClass(p.icon, "ph-pencil-simple")}" aria-hidden="true"></i></span><span>${escHtml(p.label)}</span>`;
         btn.addEventListener("click", () => {
           applyScenePreset(p.id);
           pop.hidePopover?.();
@@ -300,7 +300,7 @@
         btn.type = "button";
         btn.className = `pop-world-btn${state.actionPresetId === act.id ? " active" : ""}`;
         btn.dataset.actionId = act.id;
-        btn.innerHTML = `<span class="pop-preset-icon-box"><i class="ph ${escHtml(act.icon || "ph-user")}" aria-hidden="true"></i></span><span>${escHtml(act.label)}</span>`;
+        btn.innerHTML = `<span class="pop-preset-icon-box"><i class="ph ${safeIconClass(act.icon, "ph-user")}" aria-hidden="true"></i></span><span>${escHtml(act.label)}</span>`;
         btn.addEventListener("click", () => {
           applyActionPreset(act.id);
           pop.hidePopover?.();
@@ -327,7 +327,7 @@
         btn.type = "button";
         btn.className = `pop-world-btn${state.outfitPresetId === "none" ? " active" : ""}`;
         btn.dataset.outfitId = "none";
-        btn.innerHTML = `<span class="pop-preset-icon-box"><i class="ph ${escHtml(noneItem.icon || "ph-prohibit")}" aria-hidden="true"></i></span><span>${escHtml(noneItem.label)}</span>`;
+        btn.innerHTML = `<span class="pop-preset-icon-box"><i class="ph ${safeIconClass(noneItem.icon, "ph-prohibit")}" aria-hidden="true"></i></span><span>${escHtml(noneItem.label)}</span>`;
         btn.addEventListener("click", () => {
           applyOutfitPreset("none");
           pop.hidePopover?.();
@@ -353,7 +353,7 @@
           btn.type = "button";
           btn.className = `pop-world-btn${state.outfitPresetId === item.id ? " active" : ""}`;
           btn.dataset.outfitId = item.id;
-          btn.innerHTML = `<span class="pop-preset-icon-box"><i class="ph ${escHtml(item.icon || "ph-t-shirt")}" aria-hidden="true"></i></span><span>${escHtml(item.label)}</span>`;
+          btn.innerHTML = `<span class="pop-preset-icon-box"><i class="ph ${safeIconClass(item.icon, "ph-t-shirt")}" aria-hidden="true"></i></span><span>${escHtml(item.label)}</span>`;
           btn.addEventListener("click", () => {
             applyOutfitPreset(item.id);
             pop.hidePopover?.();
@@ -461,11 +461,12 @@
     characters.forEach((ch) => {
       const selected = state.selectedCharIds.includes(ch.id);
 
+      const thumbSrc = safeAssetUrl(ch.thumb_path);
       const pBtn = document.createElement("button");
       pBtn.type = "button";
       pBtn.className = "pop-char-btn";
       pBtn.setAttribute("aria-pressed", String(selected));
-      pBtn.innerHTML = `<img class="chip-thumb" src="${escHtml(ch.thumb_path)}" alt="" /><span>${escHtml(ch.name)}</span>`;
+      pBtn.innerHTML = `<img class="chip-thumb" src="${escHtml(thumbSrc)}" alt="" /><span>${escHtml(ch.name)}</span>`;
       pBtn.addEventListener("click", () => toggleChar(ch.id));
       popGrid.appendChild(pBtn);
 
@@ -474,7 +475,7 @@
       wBtn.className = "wb-char-btn";
       wBtn.setAttribute("aria-pressed", String(selected));
       wBtn.title = ch.name;
-      wBtn.innerHTML = `<img src="${escHtml(ch.thumb_path)}" alt="" /><span>${escHtml(ch.name)}</span>`;
+      wBtn.innerHTML = `<img src="${escHtml(thumbSrc)}" alt="" /><span>${escHtml(ch.name)}</span>`;
       wBtn.addEventListener("click", () => toggleChar(ch.id));
       wbGrid.appendChild(wBtn);
     });
@@ -503,11 +504,12 @@
 
     styleWorlds.forEach((w) => {
       const active = state.styleMode === "world" && state.worldId === w.id;
+      const boardSrc = safeAssetUrl(w.board_path);
       const pBtn = document.createElement("button");
       pBtn.type = "button";
       pBtn.className = `pop-world-btn${active ? " active" : ""}`;
       pBtn.dataset.worldId = w.id;
-      pBtn.innerHTML = `<img class="pop-world-thumb" src="${escHtml(w.board_path)}" alt="" /><span>${escHtml(w.name)}</span>`;
+      pBtn.innerHTML = `<img class="pop-world-thumb" src="${escHtml(boardSrc)}" alt="" /><span>${escHtml(w.name)}</span>`;
       pBtn.addEventListener("click", () => {
         state.styleMode = "world";
         state.worldId = w.id;
@@ -521,7 +523,7 @@
       wBtn.className = `wb-world-btn${active ? " active" : ""}`;
       wBtn.dataset.worldId = w.id;
       wBtn.title = w.name;
-      wBtn.innerHTML = `<img src="${escHtml(w.board_path)}" alt="" /><span>${escHtml(w.name)}</span>`;
+      wBtn.innerHTML = `<img src="${escHtml(boardSrc)}" alt="" /><span>${escHtml(w.name)}</span>`;
       wBtn.addEventListener("click", () => {
         state.styleMode = "world";
         state.worldId = w.id;
@@ -558,9 +560,10 @@
       const delBtnHtml = ch.is_custom
         ? `<button type="button" class="icon-btn icon-btn-sm" data-del-custom-char="${escHtml(ch.id)}" title="删除自创角色" aria-label="删除 ${escHtml(ch.name)}"><i class="ph ph-trash" aria-hidden="true"></i></button>`
         : "";
+      const sheetSrc = safeAssetUrl(ch.sheet_path);
       card.innerHTML = `
         <div class="char-card-media" data-inspect-sheet="${escHtml(ch.id)}">
-          <img src="${escHtml(ch.sheet_path)}" alt="${escHtml(ch.name)}" loading="lazy" />
+          <img src="${escHtml(sheetSrc)}" alt="${escHtml(ch.name)}" loading="lazy" />
           <button type="button" class="corner-zoom-btn" data-inspect-sheet="${escHtml(ch.id)}" aria-label="放大查看 ${escHtml(ch.name)} 三视图" title="放大查看三视图">
             <i class="ph ph-magnifying-glass-plus" aria-hidden="true"></i>
           </button>
@@ -588,9 +591,11 @@
 
     $$("[data-del-custom-char]").forEach((btn) => {
       btn.addEventListener("click", async () => {
+        if (btn.disabled) return;
         const cid = btn.dataset.delCustomChar;
         const ch = getChar(cid);
         if (!window.confirm(`确定要删除自创角色“${ch.name}”吗？`)) return;
+        btn.disabled = true;
         try {
           await apiJson(`/api/custom-characters/${encodeURIComponent(cid)}`, { method: "DELETE" });
           characters = characters.filter((c) => c.id !== cid);
@@ -605,6 +610,7 @@
           syncStudioUI();
           showToast(`已删除自创角色“${ch.name}”`);
         } catch (err) {
+          btn.disabled = false;
           showToast(err.message);
         }
       });
@@ -627,9 +633,10 @@
     filteredWorlds.forEach((w) => {
       const card = document.createElement("article");
       card.className = "world-card";
+      const boardSrc = safeAssetUrl(w.board_path);
       card.innerHTML = `
         <div class="world-card-media" data-inspect-style="${escHtml(w.id)}">
-          <img src="${escHtml(w.board_path)}" alt="${escHtml(w.name)}" loading="lazy" />
+          <img src="${escHtml(boardSrc)}" alt="${escHtml(w.name)}" loading="lazy" />
           <button type="button" class="corner-zoom-btn" data-inspect-style="${escHtml(w.id)}" aria-label="放大查看 ${escHtml(w.name)} 风格板" title="放大查看风格参考板">
             <i class="ph ph-magnifying-glass-plus" aria-hidden="true"></i>
           </button>
@@ -771,7 +778,7 @@
             <button type="button" class="icon-btn icon-btn-sm" data-work-reuse="${escHtml(w.id)}" title="同款再创作" aria-label="同款再创作">
               <i class="ph ph-sparkle" aria-hidden="true"></i>
             </button>
-            <a class="icon-btn icon-btn-sm" href="${escHtml(dlInfo.href)}" download="${escHtml(dlInfo.filename)}" title="${escHtml(dlInfo.label)}" aria-label="${escHtml(dlInfo.label)}">
+            <a class="icon-btn icon-btn-sm${dlInfo.href ? "" : " disabled"}" ${dlInfo.href ? `href="${escHtml(dlInfo.href)}" download="${escHtml(dlInfo.filename)}"` : 'aria-disabled="true"'} title="${escHtml(dlInfo.label)}" aria-label="${escHtml(dlInfo.label)}">
               <i class="ph ph-download-simple" aria-hidden="true"></i>
             </a>
             <button type="button" class="icon-btn icon-btn-sm" data-work-del="${escHtml(w.id)}" title="删除" aria-label="删除">

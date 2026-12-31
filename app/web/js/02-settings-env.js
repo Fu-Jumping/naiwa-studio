@@ -63,10 +63,26 @@
   }
 
   const _endpointPreviewTimers = { image: null, video: null };
+  const _endpointPreviewAborts = { image: null, video: null };
   const _endpointPreviewSeqs = { image: 0, video: 0 };
   const _endpointPreviewCache = { image: "", video: "" };
   const _keyManagerMeta = { image: [], video: [] };
   let _keySlotUidSeq = 1;
+  let _recoveryLoadSeq = 0;
+  let _trashLoadSeq = 0;
+
+  function cancelEndpointPreviews(mode = "all") {
+    const modes = mode === "all" ? ["image", "video"] : [mode];
+    modes.forEach((m) => {
+      clearTimeout(_endpointPreviewTimers[m]);
+      _endpointPreviewTimers[m] = null;
+      _endpointPreviewSeqs[m] += 1;
+      if (_endpointPreviewAborts[m]) {
+        try { _endpointPreviewAborts[m].abort(); } catch (_) {}
+        _endpointPreviewAborts[m] = null;
+      }
+    });
+  }
 
   function clearKeyManagerMeta(mode = "all") {
     const modes = mode === "all" ? ["image", "video"] : [mode];
@@ -345,6 +361,7 @@
     _updateSchemeWarn(warnId, raw);
     if (!previewEl) return;
     if (!raw) {
+      cancelEndpointPreviews(mode);
       _endpointPreviewCache[mode] = "";
       previewEl.hidden = true;
       previewEl.textContent = "";
@@ -363,8 +380,11 @@
 
     // Suppress static preview for protocols whose final route depends dynamically on runtime workflow (CS-UX-16)
     if (!isVideo && !isExact && effProto === "comfyui") {
-      _endpointPreviewCache[mode] = raw.replace(/#+$/, "");
-      previewEl.textContent = `实际请求预览：${_endpointPreviewCache[mode]}/prompt（ComfyUI 将按本地工作流动态提交）`;
+      cancelEndpointPreviews(mode);
+      const comfyBase = raw.replace(/#+$/, "").replace(/\/+$/, "");
+      const comfyUrl = /\/prompt$/i.test(comfyBase) ? comfyBase : `${comfyBase}/prompt`;
+      _endpointPreviewCache[mode] = comfyUrl;
+      previewEl.textContent = `实际请求预览：${comfyUrl}（ComfyUI 将按本地工作流动态提交）`;
       previewEl.hidden = false;
       return;
     }
@@ -380,8 +400,15 @@
 
     // Debounced authoritative preview from backend POST /api/setup/preview-endpoint (UI-03)
     clearTimeout(_endpointPreviewTimers[mode]);
+    if (_endpointPreviewAborts[mode]) {
+      try { _endpointPreviewAborts[mode].abort(); } catch (_) {}
+      _endpointPreviewAborts[mode] = null;
+    }
     const mySeq = ++_endpointPreviewSeqs[mode];
     _endpointPreviewTimers[mode] = setTimeout(async () => {
+      _endpointPreviewTimers[mode] = null;
+      const ac = new AbortController();
+      _endpointPreviewAborts[mode] = ac;
       try {
         const body = isVideo
           ? { mode: "video", base_url: raw, provider: providerVal, dialect: dialectVal, model: modelVal, exact_url: isExact }
@@ -389,6 +416,7 @@
         const res = await apiJson("/api/setup/preview-endpoint", {
           method: "POST",
           body: JSON.stringify(body),
+          signal: ac.signal,
           timeoutMs: 8000,
         });
         if (mySeq !== _endpointPreviewSeqs[mode] || !res?.url) return;
@@ -398,6 +426,8 @@
         previewEl.hidden = false;
       } catch (_) {
         // Keep exact local mirror fallback silently if backend preview endpoint is busy
+      } finally {
+        if (_endpointPreviewAborts[mode] === ac) _endpointPreviewAborts[mode] = null;
       }
     }, 180);
   }
@@ -528,10 +558,11 @@
       }
     }
     if (checkVideo) {
-      if ($("#video-provider-select") && ($("#video-provider-select").value || "") !== (serverSettings.video_provider || $("#video-provider-select").value || "")) return true;
-      if ($("#video-url-input") && ($("#video-url-input").value || "").trim() !== (serverSettings.video_api_base || (getVideoProviderMeta($("#video-provider-select")?.value || "")?.default_api_base || ""))) return true;
+      const savedProvId = serverSettings.video_provider || getDefaultVideoProviderMeta()?.id || $("#video-provider-select")?.value || "";
+      if ($("#video-provider-select") && ($("#video-provider-select").value || "") !== savedProvId) return true;
+      const savedProvMeta = getVideoProviderMeta(savedProvId);
+      if ($("#video-url-input") && ($("#video-url-input").value || "").trim() !== (serverSettings.video_api_base || (savedProvMeta?.default_api_base || ""))) return true;
       const curVm = _getSettingsVideoModelVal();
-      const savedProvMeta = getVideoProviderMeta(serverSettings.video_provider || $("#video-provider-select")?.value || "");
       const baselineVm = serverSettings.video_model || savedProvMeta?.default_model || "";
       if ($("#video-model-select") && curVm !== baselineVm) return true;
       if ($("#video-dialect-select") && $("#video-provider-select")?.value === "openai_video" && ($("#video-dialect-select").value || "auto") !== (serverSettings.video_dialect || "auto")) return true;
@@ -539,6 +570,7 @@
       if ($("#video-key-pool-mode-select") && ($("#video-key-pool-mode-select").value || "client_rotate") !== (serverSettings.video_key_pool_mode || "client_rotate")) return true;
       if ($("#video-backup-url-input") && ($("#video-backup-url-input").value || "").trim() !== (serverSettings.video_backup_base || "")) return true;
       if ($("#video-exact-url-switch") && Boolean($("#video-exact-url-switch").checked) !== Boolean(serverSettings.video_exact_url)) return true;
+      if ($("#video-allow-private-relay-switch") && Boolean($("#video-allow-private-relay-switch").checked) !== Boolean(serverSettings.allow_private_cloud_relay)) return true;
       if ($("#video-key-input") && ($("#video-key-input").value || "").trim() !== "") return true;
       if ($("#ffmpeg-path-input") && ($("#ffmpeg-path-input").value || "").trim() !== (serverSettings.saved_ffmpeg_path || "")) return true;
       if ($("#video-custom-headers-input")) {
@@ -594,7 +626,7 @@
     if (freshSettings.quality === "turbo" || freshSettings.quality === "base") {
       state.speed = freshSettings.quality;
     }
-    if (freshSettings.submit_key === "enter" || freshSettings.submit_key === "ctrl_enter") {
+    if (freshSettings.submit_key === "enter" || freshSettings.submit_key === "ctrl-enter") {
       state.submitKey = freshSettings.submit_key;
     }
     if (typeof freshSettings.auto_yield_light === "boolean") {
@@ -842,7 +874,15 @@
       probeResults.forEach((pr, idx) => {
         const line = document.createElement("div");
         line.style.cssText = "display:flex;align-items:center;gap:8px;padding:4px 0;font-size:12px;";
-        line.innerHTML = `<span class="status-pill ${pr.ok ? "ok" : "warn"}">${pr.ok ? "可用" : "异常"}</span><span>#${idx + 1} ${escHtml(pr.key_masked || pr.masked || "密钥")}</span><span style="color:var(--text-muted)">${escHtml(pr.latency_ms ? `${pr.latency_ms}ms` : "")} ${escHtml(pr.message || pr.error || "")}</span>`;
+        const pill = document.createElement("span");
+        pill.className = `status-pill ${pr.ok ? "ok" : "warn"}`;
+        pill.textContent = pr.ok ? "可用" : "异常";
+        const keySpan = document.createElement("span");
+        keySpan.textContent = `#${idx + 1} ${String(pr.key_masked || pr.masked || "密钥")}`;
+        const detailSpan = document.createElement("span");
+        detailSpan.style.color = "var(--text-muted)";
+        detailSpan.textContent = `${pr.latency_ms ? `${pr.latency_ms}ms ` : ""}${String(pr.message || pr.error || "")}`.trim();
+        line.append(pill, keySpan, detailSpan);
         panel.appendChild(line);
       });
     } else if (rows.length === 0) {
@@ -954,8 +994,10 @@
   async function loadRecoveryJobs({ silent = false } = {}) {
     const listEl = $("#recovery-jobs-list");
     const badgeBtn = $("#open-recovery-jobs-btn");
+    const mySeq = ++_recoveryLoadSeq;
     try {
       const res = await apiJson("/api/video/recovery-jobs", { timeoutMs: 15000 });
+      if (mySeq !== _recoveryLoadSeq) return [];
       const jobs = Array.isArray(res?.jobs) ? res.jobs : [];
       if (badgeBtn) {
         const count = jobs.length;
@@ -965,7 +1007,10 @@
       if (!listEl) return jobs;
       listEl.textContent = "";
       if (!jobs.length) {
-        listEl.innerHTML = '<div class="empty-state">当前没有待恢复的云端视频任务。</div>';
+        const empty = document.createElement("div");
+        empty.className = "empty-state";
+        empty.textContent = "当前没有待恢复的云端视频任务。";
+        listEl.appendChild(empty);
         return jobs;
       }
       jobs.forEach((job) => {
@@ -985,7 +1030,12 @@
           isUnrecoverable && !job.expired ? "暂不可恢复" : "",
           job.pausedReason === "shutdown" ? "退出前暂停" : "",
         ].filter(Boolean).join(" · ");
-        meta.innerHTML = `<strong>${escHtml(job.label || "云端视频")} · ${escHtml(job.model || job.provider || "")}</strong><span style="font-size:12px;color:var(--text-muted)">${escHtml(tsStr)} · ${escHtml(job.resolution || "")}${tags ? ` · ${escHtml(tags)}` : ""}${job.skipReason ? ` · ${escHtml(job.skipReason)}` : ""}</span>`;
+        const titleEl = document.createElement("strong");
+        titleEl.textContent = `${job.label || "云端视频"} · ${job.model || job.provider || ""}`;
+        const subEl = document.createElement("span");
+        subEl.style.cssText = "font-size:12px;color:var(--text-muted)";
+        subEl.textContent = `${tsStr} · ${job.resolution || ""}${tags ? ` · ${tags}` : ""}${job.skipReason ? ` · ${job.skipReason}` : ""}`;
+        meta.append(titleEl, subEl);
 
         const acts = document.createElement("div");
         acts.style.cssText = "display:flex;gap:6px;";
@@ -1001,6 +1051,9 @@
             const jobObj = ret?.job || (ret?.id ? ret : null);
             if (jobObj) {
               trackVideoJob(jobObj, Date.now());
+              if (typeof ensureOptimisticRunInSession === "function") {
+                ensureOptimisticRunInSession(jobObj, { kind: "video", focus: state.activeSessionId === jobObj.sessionId });
+              }
               acquireWakeLockIfEnabled();
               if (typeof syncStudioUI === "function") syncStudioUI();
               ensureVideoPolling();
@@ -1019,10 +1072,12 @@
         delBtn.className = "pill-btn";
         delBtn.textContent = "放弃";
         delBtn.addEventListener("click", async () => {
+          if (delBtn.disabled) return;
           if (!window.confirm(`确定放弃并移除待恢复任务“${job.label || job.jobId}”吗？`)) return;
           delBtn.disabled = true;
           try {
             await apiJson(`/api/video/recovery-jobs/${encodeURIComponent(job.jobId)}`, { method: "DELETE" });
+            const tracked = state.activeVideoJobs instanceof Map ? state.activeVideoJobs.get(job.jobId) : null;
             if (typeof _dropTrackedVideoJob === "function") _dropTrackedVideoJob(job.jobId);
             const resSess = await apiJson("/api/sessions", { timeoutMs: 15000 }).catch(() => null);
             if (resSess && Array.isArray(resSess.sessions)) {
@@ -1032,6 +1087,10 @@
               if (typeof renderHistory === "function") renderHistory();
               if (typeof syncStudioUI === "function") syncStudioUI();
               broadcastSyncEvent("sessions_changed", {});
+            } else if (typeof cleanupOptimisticRunInSession === "function") {
+              cleanupOptimisticRunInSession(tracked?.sessionId || job.sessionId, tracked?.runId || job.runId);
+              if (typeof renderHistory === "function") renderHistory();
+              if (typeof syncStudioUI === "function") syncStudioUI();
             }
             showToast("已移除待恢复视频任务");
             broadcastSyncEvent("recovery_changed", {});
@@ -1073,12 +1132,17 @@
   async function loadTrashItems({ silent = false } = {}) {
     const listEl = $("#trash-list");
     if (!listEl) return [];
+    const mySeq = ++_trashLoadSeq;
     try {
       const res = await apiJson("/api/trash", { timeoutMs: 15000 });
+      if (mySeq !== _trashLoadSeq) return [];
       const items = Array.isArray(res?.items) ? res.items : [];
       listEl.textContent = "";
       if (!items.length) {
-        listEl.innerHTML = '<div class="empty-state">回收站是空的（删除的作品会在这里保留 7 天）。</div>';
+        const empty = document.createElement("div");
+        empty.className = "empty-state";
+        empty.textContent = "回收站是空的（删除的作品会在这里保留 7 天）。";
+        listEl.appendChild(empty);
         return items;
       }
       const nowSec = Date.now() / 1000;
@@ -1095,7 +1159,19 @@
         const isMultiRun = entry.kind === "run" && itemCount > 1;
         const kindNote = isMultiRun ? ` · 整组版本 · 共 ${itemCount} 张` : "";
         const label = firstWork?.label || entry.sessionTitle || (entry.kind === "run" ? "已删除版本" : "已删除作品");
-        meta.innerHTML = `<img src="${escHtml(thumbUrl)}" alt="" style="width:42px;height:42px;border-radius:8px;object-fit:cover;flex-shrink:0;" /><div style="display:flex;flex-direction:column;gap:2px;min-inline-size:0;"><strong>${escHtml(label)}</strong><span style="font-size:12px;color:var(--text-muted)">来自「${escHtml(entry.sessionTitle || "创作会话")}」${escHtml(kindNote)} · 约剩 ${remainDays} 天</span></div>`;
+        const img = document.createElement("img");
+        img.src = thumbUrl;
+        img.alt = "";
+        img.style.cssText = "width:42px;height:42px;border-radius:8px;object-fit:cover;flex-shrink:0;";
+        const textWrap = document.createElement("div");
+        textWrap.style.cssText = "display:flex;flex-direction:column;gap:2px;min-inline-size:0;";
+        const strongEl = document.createElement("strong");
+        strongEl.textContent = String(label);
+        const subEl = document.createElement("span");
+        subEl.style.cssText = "font-size:12px;color:var(--text-muted)";
+        subEl.textContent = `来自「${entry.sessionTitle || "创作会话"}」${kindNote} · 约剩 ${remainDays} 天`;
+        textWrap.append(strongEl, subEl);
+        meta.append(img, textWrap);
 
         const acts = document.createElement("div");
         acts.style.cssText = "display:flex;gap:6px;";
@@ -1107,6 +1183,8 @@
           restoreBtn.disabled = true;
           try {
             const ret = await apiJson(`/api/trash/${encodeURIComponent(entry.id)}/restore`, { method: "POST", body: "{}" });
+            const restoredWorkIds = (Array.isArray(entry.items) ? entry.items : []).map((it) => it?.id).filter(Boolean);
+            restoredWorkIds.forEach((id) => state.deletedWorkIds.delete(id));
             if (Array.isArray(ret?.sessions)) {
               mergeSessionsFromServer(ret.sessions);
               lastMultiStageSig = "";
@@ -1114,7 +1192,7 @@
               renderHistory();
               syncStudioUI();
             }
-            broadcastSyncEvent("trash_changed", {});
+            broadcastSyncEvent("trash_changed", { restoredWorkIds });
             showToast("已恢复到原创作会话");
             loadTrashItems({ silent: true });
           } catch (err) {
@@ -1127,13 +1205,16 @@
         purgeBtn.className = "pill-btn";
         purgeBtn.textContent = "永久删除";
         purgeBtn.addEventListener("click", async () => {
+          if (purgeBtn.disabled) return;
           if (!window.confirm(`确定永久删除“${label}”吗？删除后无法恢复。`)) return;
+          purgeBtn.disabled = true;
           try {
             await apiJson(`/api/trash/${encodeURIComponent(entry.id)}`, { method: "DELETE" });
             broadcastSyncEvent("trash_changed", {});
             showToast("已永久删除");
             loadTrashItems({ silent: true });
           } catch (err) {
+            purgeBtn.disabled = false;
             showToast(err.message);
           }
         });
@@ -1846,7 +1927,7 @@
     const styleThumb = $("#chip-style-thumb");
     const styleLabel = $("#chip-style-label");
     if (state.styleMode === "world") {
-      styleThumb.src = world.board_path;
+      styleThumb.src = safeAssetUrl(world.board_path);
       styleThumb.hidden = false;
       styleLabel.textContent = world.name;
       $("#custom-style-inline").hidden = true;
@@ -1899,7 +1980,8 @@
     if (serverSettings.update_check_enabled === false) return;
     try {
       const info = await apiJson("/api/update-check");
-      if (!info || !info.enabled || !info.hasUpdate || !info.latest || !info.url) return;
+      const safeReleaseUrl = safeHttpUrl(info?.url);
+      if (!info || !info.enabled || !info.hasUpdate || !info.latest || !safeReleaseUrl) return;
       let dismissed = "";
       try { dismissed = localStorage.getItem("naiwa.dismissedUpdate") || ""; } catch (_) {}
       if (dismissed === info.latest) return;
@@ -1913,9 +1995,9 @@
       label.textContent = `发现新版本 v${info.latest}`;
       openBtn.onclick = () => {
         if (window.pywebview?.api?.open_release_page) {
-          window.pywebview.api.open_release_page(info.url);
+          window.pywebview.api.open_release_page(safeReleaseUrl);
         } else {
-          window.open(info.url, "_blank", "noopener");
+          window.open(safeReleaseUrl, "_blank", "noopener,noreferrer");
         }
       };
       dismissBtn.onclick = () => {
