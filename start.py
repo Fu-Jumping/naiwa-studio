@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import re
 import sys
@@ -46,6 +47,8 @@ def _strip_unquoted_comment(raw: str) -> str:
         if end != -1:
             return val[1:end]
         return val[1:]
+    if val.startswith("#"):
+        return ""
     # Strip unquoted inline comment (` # ...` or `\t# ...`)
     m = _UNQUOTED_INLINE_COMMENT_RE.search(val)
     if m is not None:
@@ -53,11 +56,27 @@ def _strip_unquoted_comment(raw: str) -> str:
     return val
 
 
+def _warn_startup(message: str) -> None:
+    logging.getLogger("naiwa.startup").warning("%s", message)
+    try:
+        if sys.stderr is not None:
+            print(message, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+
+
+def _open_browser_safe(url: str) -> None:
+    try:
+        webbrowser.open(url)
+    except Exception as exc:
+        _warn_startup(f"[警告] 自动打开浏览器失败（可手动访问 {url}）：{type(exc).__name__}")
+
+
 def _read_dotenv_text(dotenv_path: Path) -> str | None:
     try:
         raw = dotenv_path.read_bytes()
     except OSError as exc:
-        print(f"[警告] 无法读取环境变量文件 {dotenv_path.name}：{type(exc).__name__}", file=sys.stderr, flush=True)
+        _warn_startup(f"[警告] 无法读取环境变量文件 {dotenv_path.name}：{type(exc).__name__}")
         return None
 
     encodings: tuple[str, ...]
@@ -73,13 +92,15 @@ def _read_dotenv_text(dotenv_path: Path) -> str | None:
             return raw.decode(enc)
         except UnicodeDecodeError:
             continue
-    print(f"[警告] 无法按 UTF-8 / UTF-16 / GB18030 解码环境变量文件 {dotenv_path.name}，已跳过。", file=sys.stderr, flush=True)
+    _warn_startup(f"[警告] 无法按 UTF-8 / UTF-16 / GB18030 解码环境变量文件 {dotenv_path.name}，已跳过。")
     return None
 
 
 def parse_dotenv_text(text: str) -> dict[str, str]:
     """Parse `.env` text cleanly without modifying `os.environ`."""
     parsed: dict[str, str] = {}
+    if text.startswith("\ufeff"):
+        text = text.lstrip("\ufeff")
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -91,7 +112,7 @@ def parse_dotenv_text(text: str) -> dict[str, str]:
             continue
         key, raw_value = line.split("=", 1)
         key = key.strip()
-        if not key or key.startswith("#"):
+        if not key or key.startswith("#") or any(ch.isspace() for ch in key):
             continue
         value = _strip_unquoted_comment(raw_value)
         if not value:
@@ -186,7 +207,7 @@ def main(argv: list[str] | None = None) -> int:
 
     timer: threading.Timer | None = None
     if not args.no_browser:
-        timer = threading.Timer(0.3, webbrowser.open, args=[url])
+        timer = threading.Timer(0.3, _open_browser_safe, args=[url])
         timer.daemon = True
         timer.start()
 

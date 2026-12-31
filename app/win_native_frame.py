@@ -45,6 +45,16 @@ SM_CXSIZEFRAME = 32
 SM_CYSIZEFRAME = 33
 SM_CXPADDEDBORDER = 92
 MONITOR_DEFAULTTONEAREST = 2
+MONITORINFOF_PRIMARY = 0x00000001
+
+ABM_GETSTATE = 0x00000004
+ABM_GETAUTOHIDEBAR = 0x00000007
+ABM_GETAUTOHIDEBAREX = 0x0000000B
+ABS_AUTOHIDE = 0x00000001
+ABE_LEFT = 0
+ABE_TOP = 1
+ABE_RIGHT = 2
+ABE_BOTTOM = 3
 
 DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
@@ -95,6 +105,17 @@ class _POINT(ctypes.Structure):
     _fields_ = [("x", wt.LONG), ("y", wt.LONG)]
 
 
+class _APPBARDATA(ctypes.Structure):
+    _fields_ = [
+        ("cbSize", wt.DWORD),
+        ("hWnd", wt.HWND),
+        ("uCallbackMessage", wt.UINT),
+        ("uEdge", wt.UINT),
+        ("rc", _RECT),
+        ("lParam", ctypes.c_ssize_t),
+    ]
+
+
 # Keep references to installed WndProc callbacks so GC never collects active delegates
 _ACTIVE_HOOKS: dict[int, dict[str, Any]] = {}
 
@@ -128,7 +149,10 @@ def enable_per_monitor_dpi_awareness() -> str:
                 mode = "per_monitor"
         except Exception:
             try:
-                ctypes.windll.user32.SetProcessDPIAware()
+                user32 = ctypes.windll.user32
+                user32.SetProcessDPIAware.argtypes = []
+                user32.SetProcessDPIAware.restype = wt.BOOL
+                user32.SetProcessDPIAware()
                 mode = "system"
             except Exception:
                 pass
@@ -144,6 +168,7 @@ def query_process_dpi_awareness() -> str:
         return "non_windows"
     try:
         user32 = ctypes.windll.user32
+        user32.GetThreadDpiAwarenessContext.argtypes = []
         user32.GetThreadDpiAwarenessContext.restype = ctypes.c_void_p
         user32.AreDpiAwarenessContextsEqual.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
         user32.AreDpiAwarenessContextsEqual.restype = wt.BOOL
@@ -185,6 +210,9 @@ def _configure_win32_apis() -> tuple[Any, Any]:
     if ctypes.sizeof(ctypes.c_void_p) == 8 and hasattr(user32, "SetWindowLongPtrW"):
         user32.SetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int, ctypes.c_void_p]
         user32.SetWindowLongPtrW.restype = ctypes.c_void_p
+    if ctypes.sizeof(ctypes.c_void_p) == 8 and hasattr(user32, "GetWindowLongPtrW"):
+        user32.GetWindowLongPtrW.argtypes = [wt.HWND, ctypes.c_int]
+        user32.GetWindowLongPtrW.restype = ctypes.c_void_p
     user32.GetWindowLongW.argtypes = [wt.HWND, ctypes.c_int]
     user32.GetWindowLongW.restype = wt.LONG
     user32.SetWindowLongW.argtypes = [wt.HWND, ctypes.c_int, wt.LONG]
@@ -205,6 +233,10 @@ def _configure_win32_apis() -> tuple[Any, Any]:
         get_metrics_dpi_fn.restype = ctypes.c_int
     user32.MonitorFromWindow.argtypes = [wt.HWND, wt.DWORD]
     user32.MonitorFromWindow.restype = wt.HMONITOR
+    mon_from_rect = getattr(user32, "MonitorFromRect", None)
+    if mon_from_rect is not None:
+        mon_from_rect.argtypes = [ctypes.POINTER(_RECT), wt.DWORD]
+        mon_from_rect.restype = wt.HMONITOR
     user32.GetMonitorInfoW.argtypes = [wt.HMONITOR, ctypes.POINTER(_MONITORINFO)]
     user32.GetMonitorInfoW.restype = wt.BOOL
     user32.ReleaseCapture.argtypes = []
@@ -221,12 +253,94 @@ def _configure_win32_apis() -> tuple[Any, Any]:
     return user32, dwmapi
 
 
+def _get_wndproc(user32: Any, hwnd: int) -> int:
+    if ctypes.sizeof(ctypes.c_void_p) == 8 and hasattr(user32, "GetWindowLongPtrW"):
+        cur = user32.GetWindowLongPtrW(hwnd, GWLP_WNDPROC)
+        return int(cur or 0)
+    cur = user32.GetWindowLongW(hwnd, GWLP_WNDPROC)
+    return int(cur or 0) & 0xFFFFFFFF
+
+
 def _set_wndproc(user32: Any, hwnd: int, new_proc: int) -> int:
     if ctypes.sizeof(ctypes.c_void_p) == 8 and hasattr(user32, "SetWindowLongPtrW"):
         prev = user32.SetWindowLongPtrW(hwnd, GWLP_WNDPROC, new_proc)
         return int(prev or 0)
     prev = user32.SetWindowLongW(hwnd, GWLP_WNDPROC, ctypes.c_int32(new_proc).value)
-    return int(prev or 0)
+    return int(prev or 0) & 0xFFFFFFFF
+
+
+def _get_autohide_taskbar_edges(monitor_info: _MONITORINFO, shell32: Any | None = None) -> set[int]:
+    """Return ABE_* screen edges with an active auto-hide taskbar on this monitor."""
+    edges: set[int] = set()
+    try:
+        sh = shell32
+        if sh is None:
+            if os.name != "nt":
+                return edges
+            sh = ctypes.windll.shell32
+            sh.SHAppBarMessage.argtypes = [wt.DWORD, ctypes.POINTER(_APPBARDATA)]
+            sh.SHAppBarMessage.restype = ctypes.c_size_t
+        state_abd = _APPBARDATA()
+        state_abd.cbSize = ctypes.sizeof(_APPBARDATA)
+        if not (int(sh.SHAppBarMessage(ABM_GETSTATE, ctypes.byref(state_abd)) or 0) & ABS_AUTOHIDE):
+            return edges
+        for edge in (ABE_BOTTOM, ABE_TOP, ABE_LEFT, ABE_RIGHT):
+            abd = _APPBARDATA()
+            abd.cbSize = ctypes.sizeof(_APPBARDATA)
+            abd.uEdge = edge
+            abd.rc = monitor_info.rcMonitor
+            bar_hwnd = int(sh.SHAppBarMessage(ABM_GETAUTOHIDEBAREX, ctypes.byref(abd)) or 0)
+            if not bar_hwnd and (int(monitor_info.dwFlags) & MONITORINFOF_PRIMARY):
+                bar_hwnd = int(sh.SHAppBarMessage(ABM_GETAUTOHIDEBAR, ctypes.byref(abd)) or 0)
+            if bar_hwnd:
+                edges.add(edge)
+    except Exception:
+        pass
+    return edges
+
+
+def _compute_maximized_work_rect(
+    user32: Any,
+    hwnd: int,
+    proposed_rect: _RECT,
+    *,
+    shell32: Any | None = None,
+) -> tuple[int, int, int, int] | None:
+    """Resolve destination monitor work rect for a maximized frameless window, keeping auto-hide taskbar reachable."""
+    mon = None
+    mon_from_rect = getattr(user32, "MonitorFromRect", None)
+    if mon_from_rect is not None:
+        mon = mon_from_rect(ctypes.byref(proposed_rect), MONITOR_DEFAULTTONEAREST)
+    if not mon:
+        mon = user32.MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)
+    if not mon:
+        return None
+    mi = _MONITORINFO()
+    mi.cbSize = ctypes.sizeof(_MONITORINFO)
+    if not user32.GetMonitorInfoW(mon, ctypes.byref(mi)):
+        return None
+    left = int(mi.rcWork.left)
+    top = int(mi.rcWork.top)
+    right = int(mi.rcWork.right)
+    bottom = int(mi.rcWork.bottom)
+    # When taskbar auto-hide is enabled, its screen edge is flush with rcMonitor; leave a 1px reveal trigger
+    # Check edge-by-edge so a docked toolbar/AppBar on another edge never hides an auto-hide taskbar
+    if (
+        left == int(mi.rcMonitor.left)
+        or top == int(mi.rcMonitor.top)
+        or right == int(mi.rcMonitor.right)
+        or bottom == int(mi.rcMonitor.bottom)
+    ):
+        autohide_edges = _get_autohide_taskbar_edges(mi, shell32=shell32)
+        if ABE_LEFT in autohide_edges and left == int(mi.rcMonitor.left) and right - left > 1:
+            left += 1
+        if ABE_TOP in autohide_edges and top == int(mi.rcMonitor.top) and bottom - top > 1:
+            top += 1
+        if ABE_RIGHT in autohide_edges and right == int(mi.rcMonitor.right) and right - left > 1:
+            right -= 1
+        if ABE_BOTTOM in autohide_edges and bottom == int(mi.rcMonitor.bottom) and bottom - top > 1:
+            bottom -= 1
+    return left, top, right, bottom
 
 
 def _call_orig_wndproc(user32: Any, orig_proc: int, hwnd: int, msg: int, wp: int, lp: int) -> int:
@@ -246,6 +360,54 @@ def _get_resize_frame_metrics(user32: Any, hwnd: int) -> tuple[int, int]:
         return fx, fy
     pad = int(user32.GetSystemMetrics(SM_CXPADDEDBORDER))
     return int(user32.GetSystemMetrics(SM_CXSIZEFRAME)) + pad, int(user32.GetSystemMetrics(SM_CYSIZEFRAME)) + pad
+
+
+def _scale_min_size_for_dpi(min_w: int, min_h: int, dpi: int) -> tuple[int, int]:
+    """Scale logical 96-DPI minimum dimensions to physical pixels for the target monitor DPI."""
+    scale = max(0.5, float(dpi or 96) / 96.0)
+    return int(min_w * scale), int(min_h * scale)
+
+
+def _handle_dpi_changed(
+    user32: Any,
+    orig_proc: int,
+    hwnd: int,
+    msg: int,
+    wp: int,
+    lp: int,
+    *,
+    apply_min_size: Any,
+    refresh_layout: Any,
+) -> int:
+    """Process WM_DPICHANGED: update MinimumSize BEFORE SetWindowPos so WM_GETMINMAXINFO won't clamp."""
+    new_dpi = int(wp & 0xFFFF) or 96
+    _call_orig_wndproc(user32, orig_proc, hwnd, msg, wp, lp)
+    apply_min_size(new_dpi)
+    if user32.IsZoomed(hwnd):
+        user32.SetWindowPos(
+            hwnd,
+            0,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+    elif lp:
+        suggested = ctypes.cast(lp, ctypes.POINTER(_RECT)).contents
+        w = max(320, int(suggested.right - suggested.left))
+        ht = max(240, int(suggested.bottom - suggested.top))
+        user32.SetWindowPos(
+            hwnd,
+            0,
+            int(suggested.left),
+            int(suggested.top),
+            w,
+            ht,
+            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        )
+    refresh_layout()
+    return 0
 
 
 def _pack_lparam(x: int, y: int) -> int:
@@ -317,15 +479,18 @@ def install_native_frameless_snap(pywebview_window: Any) -> bool:
             "min_h": int(logical_min[1]),
         }
 
-        def _sync_webview_dpi_layout(new_dpi: int) -> None:
-            """Rescale WinForms minimum size and refresh WebView2 client bounds after a monitor DPI switch."""
+        def _apply_minimum_size(new_dpi: int) -> None:
+            """Rescale WinForms minimum size before SetWindowPos so WM_GETMINMAXINFO uses target DPI."""
             try:
                 from System.Drawing import Size  # type: ignore[import-not-found]
 
-                scale = max(0.5, float(new_dpi or 96) / 96.0)
-                form.MinimumSize = Size(int(state["min_w"] * scale), int(state["min_h"] * scale))
+                phys_w, phys_h = _scale_min_size_for_dpi(state["min_w"], state["min_h"], new_dpi)
+                form.MinimumSize = Size(phys_w, phys_h)
             except Exception:
                 pass
+
+        def _refresh_webview_layout() -> None:
+            """Refresh WinForms & WebView2 client bounds after a monitor DPI switch."""
             try:
                 form.PerformLayout()
                 wv = getattr(form, "webview", None)
@@ -338,63 +503,60 @@ def install_native_frameless_snap(pywebview_window: Any) -> bool:
 
         def _wndproc(h: int, msg: int, wp: int, lp: int) -> int:
             try:
-                if msg == WM_NCCALCSIZE and wp:
+                if msg == WM_NCCALCSIZE and wp and lp:
                     params = ctypes.cast(lp, ctypes.POINTER(_NCCALCSIZE_PARAMS)).contents
                     if user32.IsZoomed(h):
-                        # Align maximized client area exactly to monitor work area (never bleeds behind taskbar!)
-                        mon = user32.MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)
-                        mi = _MONITORINFO()
-                        mi.cbSize = ctypes.sizeof(_MONITORINFO)
-                        if user32.GetMonitorInfoW(mon, ctypes.byref(mi)):
-                            params.rgrc[0].left = mi.rcWork.left
-                            params.rgrc[0].top = mi.rcWork.top
-                            params.rgrc[0].right = mi.rcWork.right
-                            params.rgrc[0].bottom = mi.rcWork.bottom
+                        # Align maximized client area to target monitor work area (preserving auto-hide taskbar reveal)
+                        work = _compute_maximized_work_rect(user32, h, params.rgrc[0])
+                        if work is not None:
+                            params.rgrc[0].left, params.rgrc[0].top, params.rgrc[0].right, params.rgrc[0].bottom = work
                             return 0
                     else:
                         # Keep native left/right/bottom resize border while removing ONLY the OS top titlebar
                         fx, fy = _get_resize_frame_metrics(user32, h)
-                        params.rgrc[0].left += fx
-                        params.rgrc[0].right -= fx
-                        params.rgrc[0].bottom -= fy
+                        if params.rgrc[0].right - params.rgrc[0].left > fx * 2:
+                            params.rgrc[0].left += fx
+                            params.rgrc[0].right -= fx
+                        if params.rgrc[0].bottom - params.rgrc[0].top > fy:
+                            params.rgrc[0].bottom -= fy
                         return 0
                 elif msg == WM_DPICHANGED:
-                    new_dpi = int(wp & 0xFFFF) or 96
-                    _call_orig_wndproc(user32, state["orig"], h, msg, wp, lp)
-                    if user32.IsZoomed(h):
-                        user32.SetWindowPos(
-                            h, 0, 0, 0, 0, 0,
-                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                        )
-                    elif lp:
-                        suggested = ctypes.cast(lp, ctypes.POINTER(_RECT)).contents
-                        w = max(320, int(suggested.right - suggested.left))
-                        ht = max(240, int(suggested.bottom - suggested.top))
-                        user32.SetWindowPos(
-                            h, 0,
-                            int(suggested.left), int(suggested.top),
-                            w, ht,
-                            SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                        )
-                    _sync_webview_dpi_layout(new_dpi)
-                    return 0
+                    return _handle_dpi_changed(
+                        user32,
+                        state["orig"],
+                        h,
+                        msg,
+                        wp,
+                        lp,
+                        apply_min_size=_apply_minimum_size,
+                        refresh_layout=_refresh_webview_layout,
+                    )
                 elif msg == WM_NCDESTROY:
                     orig_proc = state["orig"]
-                    if orig_proc:
-                        _set_wndproc(user32, h, orig_proc)
-                    _ACTIVE_HOOKS.pop(h, None)
-                    return _call_orig_wndproc(user32, orig_proc, h, msg, wp, lp)
+                    cb_ptr = int(state.get("cb_ptr") or 0)
+                    try:
+                        # Only restore WndProc if we are still at the head of the subclass chain
+                        if orig_proc and (not cb_ptr or _get_wndproc(user32, h) == cb_ptr):
+                            _set_wndproc(user32, h, orig_proc)
+                        return _call_orig_wndproc(user32, orig_proc, h, msg, wp, lp)
+                    finally:
+                        _ACTIVE_HOOKS.pop(h, None)
             except Exception:
                 pass
             return _call_orig_wndproc(user32, state["orig"], h, msg, wp, lp)
 
         cb = wndproc_type(_wndproc)
-        orig = _set_wndproc(user32, hwnd, int(ctypes.cast(cb, ctypes.c_void_p).value or 0))
+        cb_ptr = int(ctypes.cast(cb, ctypes.c_void_p).value or 0)
+        if not cb_ptr:
+            result[0] = False
+            return
+        state["cb"] = cb
+        state["cb_ptr"] = cb_ptr
+        orig = _set_wndproc(user32, hwnd, cb_ptr)
         if not orig:
             result[0] = False
             return
         state["orig"] = orig
-        state["cb"] = cb
         _ACTIVE_HOOKS[hwnd] = state
 
         # Enable crisp Windows 11 native rounded corners + subtle 1px DWM drop shadow
@@ -418,16 +580,22 @@ def begin_native_drag(pywebview_window: Any) -> bool:
     if form is None:
         return False
 
+    triggered = [False]
+
     def _trigger() -> None:
         user32, _ = _configure_win32_apis()
         hwnd = int(form.Handle.ToInt64())
+        if not hwnd:
+            return
         pt = _POINT()
-        user32.GetCursorPos(ctypes.byref(pt))
+        if not user32.GetCursorPos(ctypes.byref(pt)):
+            return
         lparam = _pack_lparam(pt.x, pt.y)
         user32.ReleaseCapture()
         user32.PostMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, lparam)
+        triggered[0] = True
 
-    return _invoke_on_ui_thread(form, _trigger)
+    return _invoke_on_ui_thread(form, _trigger) and triggered[0]
 
 
 def begin_native_resize(pywebview_window: Any, edge: str) -> bool:
@@ -439,16 +607,22 @@ def begin_native_resize(pywebview_window: Any, edge: str) -> bool:
     if form is None:
         return False
 
+    triggered = [False]
+
     def _trigger() -> None:
         user32, _ = _configure_win32_apis()
         hwnd = int(form.Handle.ToInt64())
+        if not hwnd:
+            return
         pt = _POINT()
-        user32.GetCursorPos(ctypes.byref(pt))
+        if not user32.GetCursorPos(ctypes.byref(pt)):
+            return
         lparam = _pack_lparam(pt.x, pt.y)
         user32.ReleaseCapture()
         user32.PostMessageW(hwnd, WM_NCLBUTTONDOWN, hit_code, lparam)
+        triggered[0] = True
 
-    return _invoke_on_ui_thread(form, _trigger)
+    return _invoke_on_ui_thread(form, _trigger) and triggered[0]
 
 
 def get_window_hwnd(pywebview_window: Any) -> int:

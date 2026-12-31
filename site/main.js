@@ -165,7 +165,7 @@
       "features.f3Title": "Crisp local captions",
       "features.f3Desc": "10 meme templates with draggable text layers and vertical CJK layout rendered by local fonts, keeping clean originals intact.",
       "features.f4Title": "Offline free or cloud ready",
-      "features.f4Desc": "Run free local inference including low-VRAM compatibility mode, or connect any OpenAI-compatible image endpoint.",
+      "features.f4Desc": "Run free local inference including low-VRAM mode, or connect 10 cloud image API protocols.",
       "gallery.title": "Unretouched local sample renders",
       "gallery.desc": "Generated directly from built-in turnaround sheets and original style boards. Click any image to inspect full size.",
       "gallery.g0Name": "Big Naiwa",
@@ -301,7 +301,9 @@
     lastTriggerEl = triggerEl || document.activeElement;
     currentGalleryIndex = ((index % GALLERY.length) + GALLERY.length) % GALLERY.length;
     updateLightboxContent();
-    lightbox.showModal();
+    if (!lightbox.open) {
+      lightbox.showModal();
+    }
   }
 
   function stepLightbox(delta) {
@@ -355,8 +357,16 @@
       });
     });
 
+    galleryButtons.forEach(function (btn) {
+      const idx = parseInt(btn.getAttribute("data-gallery-index") || "0", 10);
+      const img = btn.querySelector("img");
+      if (img && !isNaN(idx)) {
+        img.alt = formatGalleryLabel(idx);
+      }
+    });
+
     setPreview(currentPreviewIndex, false);
-    if (lightbox && lightbox.open) {
+    if (lightbox && (lightbox.open || (lightboxCaption && lightboxCaption.textContent))) {
       updateLightboxContent();
     }
 
@@ -433,13 +443,36 @@
       }
       lastTriggerEl = null;
     });
+    const lightboxFocusable = [lightboxClose, lightboxPrev, lightboxNext].filter(Boolean);
     lightbox.addEventListener("keydown", function (ev) {
-      if (ev.key === "ArrowRight") {
+      if (ev.key === "Tab" && lightboxFocusable.length > 0) {
+        const first = lightboxFocusable[0];
+        const last = lightboxFocusable[lightboxFocusable.length - 1];
+        const active = document.activeElement;
+        const outsideFocusable = lightboxFocusable.indexOf(active) === -1;
+        if (ev.shiftKey) {
+          if (active === first || outsideFocusable) {
+            ev.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || outsideFocusable) {
+          ev.preventDefault();
+          first.focus();
+        }
+      } else if (ev.key === "ArrowRight") {
         ev.preventDefault();
         stepLightbox(1);
       } else if (ev.key === "ArrowLeft") {
         ev.preventDefault();
         stepLightbox(-1);
+      } else if (ev.key === "Home") {
+        ev.preventDefault();
+        currentGalleryIndex = 0;
+        updateLightboxContent();
+      } else if (ev.key === "End") {
+        ev.preventDefault();
+        currentGalleryIndex = GALLERY.length - 1;
+        updateLightboxContent();
       } else if (ev.key === "Escape") {
         ev.preventDefault();
         closeLightbox();

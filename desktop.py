@@ -10,6 +10,8 @@ import subprocess
 import sys
 import threading
 import time
+import types
+import urllib.parse
 import webbrowser
 from pathlib import Path
 from typing import Any, Callable
@@ -596,8 +598,12 @@ def _report_fatal_error(message: str, *, title: str = "Naiwa Studio 启动失败
     if os.name == "nt" and (is_frozen() or sys.stderr is None):
         try:
             import ctypes
+            import ctypes.wintypes as wt
 
-            ctypes.windll.user32.MessageBoxW(None, message, title, 0x10)
+            user32 = ctypes.windll.user32
+            user32.MessageBoxW.argtypes = [wt.HWND, wt.LPCWSTR, wt.LPCWSTR, wt.UINT]
+            user32.MessageBoxW.restype = ctypes.c_int
+            user32.MessageBoxW(None, message, title, 0x10)
         except Exception:
             pass
 
@@ -793,28 +799,35 @@ class DesktopWindowAPI:
             return False
         return win_native_frame.begin_native_drag(self._window)
 
-    def start_resize(self, edge: str) -> bool:
+    def start_resize(self, edge: Any = "") -> bool:
         """Hand top-edge / top-corner resize straight to Windows native resize loop."""
-        if self._window is None:
+        if self._window is None or not isinstance(edge, str):
             return False
-        return win_native_frame.begin_native_resize(self._window, str(edge or ""))
+        return win_native_frame.begin_native_resize(self._window, edge)
 
     def minimize(self) -> bool:
         if self._window is None:
             return False
-        self._window.minimize()
-        return True
+        try:
+            self._window.minimize()
+            return True
+        except Exception as exc:
+            logging.getLogger("naiwa.desktop").warning("最小化桌面窗口失败：%s", exc)
+            return False
 
     def toggle_maximize(self) -> dict[str, bool]:
         if self._window is None:
             return {"maximized": False}
         currently_max = self._query_native_maximized()
-        if currently_max:
-            self._window.restore()
-            self._maximized = False
-        else:
-            self._window.maximize()
-            self._maximized = True
+        try:
+            if currently_max:
+                self._window.restore()
+                self._maximized = False
+            else:
+                self._window.maximize()
+                self._maximized = True
+        except Exception as exc:
+            logging.getLogger("naiwa.desktop").warning("切换桌面窗口最大化状态失败：%s", exc)
         return {"maximized": self._maximized}
 
     def close(self) -> bool:
@@ -828,8 +841,8 @@ class DesktopWindowAPI:
     def open_data_folder(self) -> bool:
         """Open the persistent user creations/data directory in the OS file explorer."""
         target = self._data_dir
-        target.mkdir(parents=True, exist_ok=True)
         try:
+            target.mkdir(parents=True, exist_ok=True)
             if os.name == "nt":
                 os.startfile(str(target))  # type: ignore[attr-defined]
             elif sys.platform == "darwin":
@@ -840,10 +853,31 @@ class DesktopWindowAPI:
         except OSError:
             return False
 
-    def open_release_page(self, url: str) -> bool:
+    def open_release_page(self, url: Any = "") -> bool:
         """Open an official Naiwa Studio GitHub Release page in the system browser."""
-        clean = str(url or "").strip()
-        if not clean.startswith("https://github.com/Fu-Jumping/naiwa-studio/releases"):
+        if not isinstance(url, str):
+            return False
+        clean = url.strip()
+        if not clean or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+            return False
+        if "\\" in clean:
+            return False
+        decoded_full = urllib.parse.unquote(clean)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded_full):
+            return False
+        parsed = urllib.parse.urlsplit(clean)
+        if parsed.scheme != "https" or parsed.netloc != "github.com":
+            return False
+        decoded_path = urllib.parse.unquote(parsed.path)
+        if (
+            "\\" in decoded_path
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded_path)
+            or any(seg in (".", "..") for seg in decoded_path.split("/"))
+        ):
+            return False
+        if decoded_path != "/Fu-Jumping/naiwa-studio/releases" and not decoded_path.startswith(
+            "/Fu-Jumping/naiwa-studio/releases/"
+        ):
             return False
         try:
             return bool(webbrowser.open(clean, new=2))
@@ -883,7 +917,7 @@ class DesktopWindowAPI:
             if isinstance(selected, str):
                 return selected
         except Exception as exc:
-            print(f"打开文件选择框失败：{exc}", file=sys.stderr, flush=True)
+            logging.getLogger("naiwa.desktop").warning("打开文件选择框失败：%s", exc)
         return ""
 
     def pick_folder(self) -> str:
@@ -902,8 +936,220 @@ class DesktopWindowAPI:
             if isinstance(selected, str):
                 return selected
         except Exception as exc:
-            print(f"打开文件夹选择框失败：{exc}", file=sys.stderr, flush=True)
+            logging.getLogger("naiwa.desktop").warning("打开文件夹选择框失败：%s", exc)
         return ""
+
+
+_JS_BRIDGE_ALLOWED_METHODS: frozenset[str] = frozenset(
+    {
+        "is_desktop",
+        "get_window_state",
+        "get_active_tasks",
+        "start_drag",
+        "start_resize",
+        "minimize",
+        "toggle_maximize",
+        "close",
+        "open_data_folder",
+        "open_release_page",
+        "pick_qil_file",
+        "pick_sdcpp_file",
+        "pick_ffmpeg_file",
+        "pick_folder",
+    }
+)
+
+
+class _LockedEmptyGlobals(dict):
+    """Empty dict subclass whose attributes are inaccessible via getattr traversal."""
+
+    def __getattribute__(self, name: str) -> Any:
+        raise AttributeError(name)
+
+
+def _isolate_bridge_method(fn: Callable[..., Any]) -> types.FunctionType:
+    """Rebind a bridge method against an empty, attribute-locked globals & builtins namespace."""
+    locked_globals = _LockedEmptyGlobals()
+    dict.__setitem__(locked_globals, "__builtins__", _LockedEmptyGlobals())
+    return types.FunctionType(
+        fn.__code__,
+        locked_globals,
+        fn.__name__,
+        fn.__defaults__,
+        fn.__closure__,
+    )
+
+
+def _create_js_bridge(api: DesktopWindowAPI) -> Any:
+    """Return a minimal closure-backed facade exposing ONLY allowlisted methods to `window.pywebview.api`.
+
+    Prevents WebView JS from calling internal lifecycle hooks (`attach`, `attach_server`, `handle_closing`),
+    traversing private attributes (`_server`, `_window`, `_data_dir`), or reaching `desktop.__dict__` /
+    `builtins.__dict__` via pywebview's dotted `getattr` resolution (`js_bridge_call`).
+    """
+
+    def is_desktop(self: Any) -> bool:
+        return api.is_desktop()
+
+    def get_window_state(self: Any) -> dict[str, Any]:
+        return api.get_window_state()
+
+    def get_active_tasks(self: Any) -> dict[str, Any]:
+        return api.get_active_tasks()
+
+    def start_drag(self: Any) -> bool:
+        return api.start_drag()
+
+    def start_resize(self: Any, edge: Any = "") -> bool:
+        return api.start_resize(edge)
+
+    def minimize(self: Any) -> bool:
+        return api.minimize()
+
+    def toggle_maximize(self: Any) -> dict[str, bool]:
+        return api.toggle_maximize()
+
+    def close(self: Any) -> bool:
+        return api.close()
+
+    def open_data_folder(self: Any) -> bool:
+        return api.open_data_folder()
+
+    def open_release_page(self: Any, url: Any = "") -> bool:
+        return api.open_release_page(url)
+
+    def pick_qil_file(self: Any) -> str:
+        return api.pick_qil_file()
+
+    def pick_sdcpp_file(self: Any) -> str:
+        return api.pick_sdcpp_file()
+
+    def pick_ffmpeg_file(self: Any) -> str:
+        return api.pick_ffmpeg_file()
+
+    def pick_folder(self: Any) -> str:
+        return api.pick_folder()
+
+    def _bridge_dir(self: Any) -> list[str]:
+        return sorted(_JS_BRIDGE_ALLOWED_METHODS)
+
+    def _bridge_getattribute(self: Any, name: str) -> Any:
+        if name in _JS_BRIDGE_ALLOWED_METHODS:
+            return object.__getattribute__(self, name)
+        raise AttributeError(name)
+
+    namespace: dict[str, Any] = {
+        "__slots__": (),
+        "__dir__": _bridge_dir,
+        "__getattribute__": _bridge_getattribute,
+    }
+    for fn in (
+        is_desktop,
+        get_window_state,
+        get_active_tasks,
+        start_drag,
+        start_resize,
+        minimize,
+        toggle_maximize,
+        close,
+        open_data_folder,
+        open_release_page,
+        pick_qil_file,
+        pick_sdcpp_file,
+        pick_ffmpeg_file,
+        pick_folder,
+    ):
+        namespace[fn.__name__] = _isolate_bridge_method(fn)
+
+    bridge_cls = type("_DesktopJSBridge", (), namespace)
+    return bridge_cls()
+
+
+class _LockedEmptyJSAPI:
+    """Completely empty `js_api` object rejecting all attribute lookups via dotted `getattr` traversal."""
+
+    __slots__ = ()
+
+    def __dir__(self) -> list[str]:
+        return []
+
+    def __getattribute__(self, name: str) -> Any:
+        raise AttributeError(name)
+
+
+def _create_js_bridge_functions(api: DesktopWindowAPI) -> tuple[Callable[..., Any], ...]:
+    """Return isolated plain functions for `window.expose(...)` (exact dict dispatch, zero dotted traversal)."""
+
+    def is_desktop() -> bool:
+        return api.is_desktop()
+
+    def get_window_state() -> dict[str, Any]:
+        return api.get_window_state()
+
+    def get_active_tasks() -> dict[str, Any]:
+        return api.get_active_tasks()
+
+    def start_drag() -> bool:
+        return api.start_drag()
+
+    def start_resize(edge: Any = "") -> bool:
+        return api.start_resize(edge)
+
+    def minimize() -> bool:
+        return api.minimize()
+
+    def toggle_maximize() -> dict[str, bool]:
+        return api.toggle_maximize()
+
+    def close() -> bool:
+        return api.close()
+
+    def open_data_folder() -> bool:
+        return api.open_data_folder()
+
+    def open_release_page(url: Any = "") -> bool:
+        return api.open_release_page(url)
+
+    def pick_qil_file() -> str:
+        return api.pick_qil_file()
+
+    def pick_sdcpp_file() -> str:
+        return api.pick_sdcpp_file()
+
+    def pick_ffmpeg_file() -> str:
+        return api.pick_ffmpeg_file()
+
+    def pick_folder() -> str:
+        return api.pick_folder()
+
+    return tuple(
+        _isolate_bridge_method(fn)
+        for fn in (
+            is_desktop,
+            get_window_state,
+            get_active_tasks,
+            start_drag,
+            start_resize,
+            minimize,
+            toggle_maximize,
+            close,
+            open_data_folder,
+            open_release_page,
+            pick_qil_file,
+            pick_sdcpp_file,
+            pick_ffmpeg_file,
+            pick_folder,
+        )
+    )
+
+
+def _expose_js_bridge(window: Any, api: DesktopWindowAPI) -> bool:
+    """Register the 14 isolated allowlisted API functions on `window` via exact-match `window.expose()`."""
+    expose_fn = getattr(window, "expose", None)
+    if callable(expose_fn):
+        expose_fn(*_create_js_bridge_functions(api))
+        return True
+    return False
 
 
 def _create_desktop_server(repo_root: Path, data_dir: Path, requested_port: int | None) -> NaiwaServer:
@@ -1026,48 +1272,49 @@ def main(argv: list[str] | None = None) -> int:
                 pass
             return 1
 
-        # On Windows, use real Win32 WS_THICKFRAME + WM_NCCALCSIZE frameless hook so native Aero Snap
-        # (drag to edge half/quarter snap, top maximize, Win+Arrow, Snap Layouts) works 100% natively!
-        use_win_native_snap = os.name == "nt"
-        webview.settings["ALLOW_DOWNLOADS"] = True
-        webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
-        webview.settings["DRAG_REGION_SELECTOR"] = (
-            ".__naiwa_native_win32_drag__" if use_win_native_snap else ".pywebview-drag-region"
-        )
-        webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = True
-
         api = DesktopWindowAPI(data_dir=data_dir, server=server)
-        window = webview.create_window(
-            title=_WINDOW_TITLE,
-            url=url,
-            js_api=api,
-            width=1380,
-            height=880,
-            min_size=(820, 620),
-            resizable=True,
-            frameless=not use_win_native_snap,
-            easy_drag=False,
-            shadow=True,
-            text_select=True,
-            zoomable=False,
-            background_color="#121417",
-        )
-        api.attach(window)
-        events = getattr(window, "events", None)
-        if events is not None and hasattr(events, "closing"):
-            events.closing += api.handle_closing
-
-        if use_win_native_snap:
-            window.events.before_show += lambda: win_native_frame.install_native_frameless_snap(window)
-            window.events.shown += lambda: win_native_frame.install_native_frameless_snap(window)
-
-        ico_path = repo_root / "assets" / "naiwa_studio.ico"
-        icon_arg = str(ico_path) if ico_path.is_file() else None
-        storage_dir = data_dir / "webview_cache"
-        storage_dir.mkdir(parents=True, exist_ok=True)
-
         exit_code = 0
         try:
+            # On Windows, use real Win32 WS_THICKFRAME + WM_NCCALCSIZE frameless hook so native Aero Snap
+            # (drag to edge half/quarter snap, top maximize, Win+Arrow, Snap Layouts) works 100% natively!
+            use_win_native_snap = os.name == "nt"
+            webview.settings["ALLOW_DOWNLOADS"] = True
+            webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
+            webview.settings["DRAG_REGION_SELECTOR"] = (
+                ".__naiwa_native_win32_drag__" if use_win_native_snap else ".pywebview-drag-region"
+            )
+            webview.settings["DRAG_REGION_DIRECT_TARGET_ONLY"] = True
+
+            window = webview.create_window(
+                title=_WINDOW_TITLE,
+                url=url,
+                js_api=_LockedEmptyJSAPI(),
+                width=1380,
+                height=880,
+                min_size=(820, 620),
+                resizable=True,
+                frameless=not use_win_native_snap,
+                easy_drag=False,
+                shadow=True,
+                text_select=True,
+                zoomable=False,
+                background_color="#121417",
+            )
+            _expose_js_bridge(window, api)
+            api.attach(window)
+            events = getattr(window, "events", None)
+            if events is not None and hasattr(events, "closing"):
+                events.closing += api.handle_closing
+
+            if use_win_native_snap:
+                window.events.before_show += lambda: win_native_frame.install_native_frameless_snap(window)
+                window.events.shown += lambda: win_native_frame.install_native_frameless_snap(window)
+
+            ico_path = repo_root / "assets" / "naiwa_studio.ico"
+            icon_arg = str(ico_path) if ico_path.is_file() else None
+            storage_dir = data_dir / "webview_cache"
+            storage_dir.mkdir(parents=True, exist_ok=True)
+
             webview.start(
                 debug=args.debug,
                 private_mode=False,

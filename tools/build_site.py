@@ -56,6 +56,8 @@ _JS_ASSET_RE = re.compile(r'"(assets/[^"]+)"')
 
 
 def _safe_prepare_out_dir(out_dir: Path) -> Path:
+    if out_dir.is_symlink() or (hasattr(out_dir, "is_junction") and out_dir.is_junction()):
+        raise ValueError(f"Refusing symlink/junction output directory: {out_dir}")
     resolved = out_dir.resolve()
     repo_resolved = REPO_ROOT.resolve()
     local_resolved = (REPO_ROOT / "_local").resolve()
@@ -76,6 +78,8 @@ def _safe_prepare_out_dir(out_dir: Path) -> Path:
                 f"Output directory inside repo must be under _local/ or be _site: {resolved}"
             )
     if resolved.exists():
+        if not resolved.is_dir():
+            raise ValueError(f"Output path exists and is not a directory: {resolved}")
         shutil.rmtree(resolved)
     resolved.mkdir(parents=True, exist_ok=True)
     return resolved
@@ -243,6 +247,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--host", default="127.0.0.1", help="Host to bind when using --serve.")
     parser.add_argument("--port", type=int, default=4173, help="Port to bind when using --serve.")
     args = parser.parse_args(argv)
+
+    if args.port < 0 or args.port > 65535:
+        parser.error("port must be between 0 and 65535")
 
     summary = build_site(args.out)
     mb = float(summary["total_bytes"]) / (1024 * 1024)

@@ -1047,6 +1047,7 @@ class TestDesktopPackaging(unittest.TestCase):
                 "app.process_registry",
                 "app.cloud_image_profiles",
                 "socks",
+                "urllib3.contrib.socks",
                 "truststore",
                 "brotli",
                 "zstandard",
@@ -1377,6 +1378,864 @@ class TestDesktopPackaging(unittest.TestCase):
             self.assertEqual(reentrant_results, [False])
             self.assertEqual(close_results, [True])
             self.assertEqual(spy.destroy_calls, 1)
+
+    def test_launcher_bat_checks_all_requirements_and_venv_and_encoding(self) -> None:
+        import re
+        import subprocess
+
+        bat_path = REPO_ROOT / "启动NaiwaStudio.bat"
+        raw = bat_path.read_bytes()
+        # Must be UTF-8 without BOM and strictly CRLF (enforced across Windows/Linux/ZIP via .gitattributes)
+        self.assertFalse(raw.startswith(b"\xef\xbb\xbf"), "BAT file must not start with UTF-8 BOM")
+        self.assertEqual(raw.count(b"\n") - raw.count(b"\r\n"), 0, "BAT file must use CRLF line endings")
+        gitattributes = (REPO_ROOT / ".gitattributes").read_text(encoding="utf-8")
+        self.assertRegex(gitattributes, r"(?m)^\*\.bat\s+text\s+eol=crlf\s*$")
+
+        text = raw.decode("utf-8")
+        self.assertIn(r".venv\Scripts\python.exe", text)
+        self.assertNotIn("if not errorlevel 1", text.lower(), "Use && instead of 'if not errorlevel 1' to catch negative crash codes")
+        self.assertNotIn("if errorlevel 1", text.lower(), "Use || / flag instead of 'if errorlevel 1' to catch negative crash codes")
+        for mod in ("PIL", "requests", "socks", "truststore", "brotli", "zstandard"):
+            self.assertIn(mod, text, f"Launcher BAT missing runtime dependency check for {mod}")
+
+        # Execute the exact embedded Python dependency check snippet from the BAT script
+        m = re.search(r'-c "(import importlib\.metadata[^"]+)"', text)
+        self.assertIsNotNone(m, "Could not locate embedded dependency check in 启动NaiwaStudio.bat")
+        assert m is not None
+        res = subprocess.run([sys.executable, "-c", m.group(1)], capture_output=True, text=True, check=False)
+        self.assertEqual(res.returncode, 0, f"Embedded BAT dep check failed: {res.stderr}")
+
+        # On Windows, execute the actual BAT script via cmd.exe inside a folder containing spaces & parens
+        if sys.platform == "win32":
+            import shutil
+
+            with tempfile.TemporaryDirectory(prefix="naiwa space (bat) ") as tmp:
+                tdir = Path(tmp)
+                shutil.copy2(bat_path, tdir / "启动NaiwaStudio.bat")
+                shutil.copy2(REPO_ROOT / "requirements.txt", tdir / "requirements.txt")
+                (tdir / "start.py").write_text(
+                    "import sys; print('START_OK', sys.argv[1:]); raise SystemExit(42)\n",
+                    encoding="utf-8",
+                )
+                (tdir / "desktop.py").write_text(
+                    "import sys; print('DESKTOP_OK', sys.argv[1:]); raise SystemExit(43)\n",
+                    encoding="utf-8",
+                )
+                env = os.environ.copy()
+                env["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{env.get('PATH', '')}"
+                r_browser = subprocess.run(
+                    ["cmd.exe", "/c", str(tdir / "启动NaiwaStudio.bat"), "--browser", "--port", "9000", "--no-browser"],
+                    input="\r\n",
+                    text=True,
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                    cwd=str(tdir),
+                    check=False,
+                )
+                self.assertEqual(r_browser.returncode, 42, f"BAT --browser failed: {r_browser.stdout}\n{r_browser.stderr}")
+                self.assertIn("START_OK ['--port', '9000', '--no-browser']", r_browser.stdout)
+
+                r_default = subprocess.run(
+                    ["cmd.exe", "/c", str(tdir / "启动NaiwaStudio.bat")],
+                    input="\r\n",
+                    text=True,
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                    cwd=str(tdir),
+                    check=False,
+                )
+                import importlib.util
+
+                if importlib.util.find_spec("webview") is not None:
+                    self.assertEqual(r_default.returncode, 43, f"BAT default failed: {r_default.stdout}\n{r_default.stderr}")
+                    self.assertIn("DESKTOP_OK []", r_default.stdout)
+                    # Non-zero desktop.py exit must NEVER fall through to start.py
+                    self.assertNotIn("START_OK", r_default.stdout)
+                else:
+                    self.assertEqual(r_default.returncode, 42, f"BAT default failed: {r_default.stdout}\n{r_default.stderr}")
+                    self.assertIn("START_OK []", r_default.stdout)
+
+                # Negative Windows NTSTATUS crash code from `import webview` must fall back to start.py
+                bat_neg = tdir / "neg_crash.bat"
+                bat_neg.write_bytes(
+                    raw.replace(b'import webview', b'import sys; sys.exit(-1073741819)')
+                )
+                r_neg = subprocess.run(
+                    ["cmd.exe", "/d", "/c", str(bat_neg)],
+                    input="\r\n",
+                    text=True,
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                    cwd=str(tdir),
+                    check=False,
+                )
+                self.assertEqual(r_neg.returncode, 42, f"Negative crash exit should fall back to start.py: {r_neg.stdout}\n{r_neg.stderr}")
+                self.assertIn("START_OK []", r_neg.stdout)
+                self.assertNotIn("DESKTOP_OK", r_neg.stdout)
+
+    def test_security_hardening_release_url_dotenv_comments_and_lifecycle_cleanup(self) -> None:
+        import threading
+        import types
+        import build_desktop
+        import start as launcher
+        from app.process_registry import get_global_process_registry
+
+        registry = get_global_process_registry()
+        self.addCleanup(registry.reset_for_testing)
+
+        # 1. open_release_page rejects path traversal, prefix spoofing, backslashes, and control chars
+        with tempfile.TemporaryDirectory() as tmp:
+            api = desktop.DesktopWindowAPI(data_dir=Path(tmp))
+            with mock.patch("desktop.webbrowser.open", return_value=True) as m_open:
+                for bad_url in (
+                    "https://github.com/Fu-Jumping/naiwa-studio/releases/../../evil/repo",
+                    "https://github.com/Fu-Jumping/naiwa-studio/releases/%2e%2e/evil",
+                    "https://github.com/Fu-Jumping/naiwa-studio/releases-evil/tag/v1",
+                    "https://github.com/Fu-Jumping/naiwa-studio/releases\\tag\\v1",
+                    "https://github.com/Fu-Jumping/naiwa-studio/releases/latest\nfoo",
+                    "https://user@github.com/Fu-Jumping/naiwa-studio/releases/latest",
+                    "http://github.com/Fu-Jumping/naiwa-studio/releases/latest",
+                ):
+                    self.assertFalse(api.open_release_page(bad_url), f"Should reject URL: {bad_url!r}")
+                m_open.assert_not_called()
+
+                for good_url in (
+                    "https://github.com/Fu-Jumping/naiwa-studio/releases",
+                    "https://github.com/Fu-Jumping/naiwa-studio/releases/latest",
+                    "https://github.com/Fu-Jumping/naiwa-studio/releases/tag/v0.1.3",
+                ):
+                    self.assertTrue(api.open_release_page(good_url), f"Should allow URL: {good_url!r}")
+                self.assertEqual(m_open.call_count, 3)
+
+            # open_data_folder catches mkdir OSError instead of raising across JS bridge
+            with mock.patch.object(Path, "mkdir", side_effect=OSError("disk gone")):
+                self.assertFalse(api.open_data_folder())
+
+        # 2. start.parse_dotenv_text strips BOM, comment-only unquoted values, and whitespace keys
+        parsed = launcher.parse_dotenv_text(
+            "\ufeffNAIWA_PORT= # optional port\n"
+            "NAIWA_CLOUD_API_KEY=# fill me in\n"
+            "BAD KEY=ignored\n"
+            'QUOTED_HASH="#ffaa00"\n'
+            "KEEP_INLINE=abc#def # trailing\n"
+        )
+        self.assertNotIn("NAIWA_PORT", parsed)
+        self.assertNotIn("NAIWA_CLOUD_API_KEY", parsed)
+        self.assertNotIn("BAD KEY", parsed)
+        self.assertEqual(parsed["QUOTED_HASH"], "#ffaa00")
+        self.assertEqual(parsed["KEEP_INLINE"], "abc#def")
+
+        # 3. desktop.main() cleans up server & seals registry even if webview.create_window raises
+        registry.reset_for_testing()
+
+        class _CleanupServer:
+            server_address = ("127.0.0.1", 18799)
+
+            def __init__(self) -> None:
+                self._stop = threading.Event()
+                self.shutdown_workers_calls = 0
+                self.shutdown_calls = 0
+                self.closed = False
+
+            def serve_forever(self) -> None:
+                self._stop.wait(timeout=2.0)
+
+            def shutdown(self) -> None:
+                self.shutdown_calls += 1
+                self._stop.set()
+
+            def shutdown_workers(self, timeout: float = 3.0) -> None:
+                self.shutdown_workers_calls += 1
+
+            def server_close(self) -> None:
+                self.closed = True
+                self._stop.set()
+
+        fake_webview = types.ModuleType("webview")
+        fake_webview.settings = {}
+        fake_webview.create_window = mock.Mock(side_effect=RuntimeError("webview2 init failed"))
+        srv = _CleanupServer()
+        with tempfile.TemporaryDirectory() as tmp:
+            app_root = Path(tmp) / "app"
+            dd = Path(tmp) / "data"
+            app_root.mkdir()
+            with (
+                mock.patch.dict(sys.modules, {"webview": fake_webview}),
+                mock.patch.object(desktop, "get_resource_root", return_value=app_root),
+                mock.patch.object(desktop, "get_app_dir", return_value=app_root),
+                mock.patch.object(desktop, "get_default_data_dir", return_value=dd),
+                mock.patch.object(desktop, "get_dotenv_candidates", return_value=[]),
+                mock.patch.object(desktop, "_create_desktop_server", return_value=srv),
+                mock.patch.object(desktop, "_report_fatal_error") as m_rep,
+            ):
+                rc = desktop.main([])
+        self.assertEqual(rc, 1)
+        m_rep.assert_called_once()
+        self.assertEqual(srv.shutdown_workers_calls, 1)
+        self.assertEqual(srv.shutdown_calls, 1)
+        self.assertTrue(srv.closed)
+        self.assertTrue(registry.is_sealed())
+
+        # 4. build_desktop._download_verified_zip blocks HTTPS->HTTP downgrade & aborts oversized stream early
+        class _DowngradeResp:
+            url = "http://insecure.example/file.zip"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def iter_content(self, chunk_size: int = 65536):
+                yield b"1234"
+
+        chunks_read = [0]
+
+        class _OversizedResp:
+            url = "https://github.com/example/file.zip"
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def iter_content(self, chunk_size: int = 65536):
+                for _ in range(10):
+                    chunks_read[0] += 1
+                    yield b"x" * 100
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.object(build_desktop.requests, "get", return_value=_DowngradeResp()),
+                self.assertRaises(ValueError),
+            ):
+                build_desktop._download_verified_zip("https://github.com/a/b.zip", Path(tmp) / "a.zip", 4, "test")
+
+            with (
+                mock.patch.object(build_desktop.requests, "get", return_value=_OversizedResp()),
+                self.assertRaises(ValueError),
+            ):
+                build_desktop._download_verified_zip("https://github.com/a/b.zip", Path(tmp) / "b.zip", 150, "test")
+            self.assertEqual(chunks_read[0], 2, "Oversized download should abort as soon as limit is exceeded")
+
+            with (
+                mock.patch.object(build_desktop, "DIST_APP_DIR", Path(tmp) / "nonexistent_dist"),
+                self.assertRaises(FileNotFoundError),
+            ):
+                build_desktop.create_portable_zip()
+
+        # 5. win_native_frame guards zero HWND and failed GetCursorPos in drag/resize helpers
+        class _ZeroHandle:
+            def ToInt64(self) -> int:
+                return 0
+
+        class _ZeroForm:
+            Handle = _ZeroHandle()
+            IsDisposed = False
+            Disposing = False
+            InvokeRequired = False
+
+        fake_user32 = mock.Mock()
+        with (
+            mock.patch.object(os, "name", "nt"),
+            mock.patch.object(win_native_frame, "get_winforms_instance", return_value=_ZeroForm()),
+            mock.patch.object(win_native_frame, "_configure_win32_apis", return_value=(fake_user32, mock.Mock())),
+        ):
+            self.assertFalse(win_native_frame.begin_native_drag(_FakeWindow()))
+            self.assertFalse(win_native_frame.begin_native_resize(_FakeWindow(), "top"))
+            fake_user32.PostMessageW.assert_not_called()
+
+    def test_wave2_win_native_frame_autohide_taskbar_monitor_rect_and_32bit_wndproc(self) -> None:
+        import ctypes
+        import build_desktop
+
+        # 1. _compute_maximized_work_rect queries MonitorFromRect (destination monitor) and insets auto-hide taskbar edge
+        class _MockUser32:
+            def __init__(self, work: tuple[int, int, int, int], mon: tuple[int, int, int, int], flags: int = 1) -> None:
+                self._work = work
+                self._mon = mon
+                self._flags = flags
+                self.mon_from_rect_calls = 0
+                self.mon_from_win_calls = 0
+
+            def MonitorFromRect(self, _rect_ptr, _flags: int) -> int:
+                self.mon_from_rect_calls += 1
+                return 0x2222
+
+            def MonitorFromWindow(self, _hwnd: int, _flags: int) -> int:
+                self.mon_from_win_calls += 1
+                return 0x1111
+
+            def GetMonitorInfoW(self, hmon: int, mi_ptr) -> int:
+                if hmon != 0x2222:
+                    return 0
+                mi = ctypes.cast(mi_ptr, ctypes.POINTER(win_native_frame._MONITORINFO)).contents
+                mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom = self._mon
+                mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom = self._work
+                mi.dwFlags = self._flags
+                return 1
+
+        class _MockShell32:
+            def __init__(self, autohide: bool, active_edges: set[int]) -> None:
+                self._autohide = autohide
+                self._active_edges = active_edges
+
+            def SHAppBarMessage(self, msg: int, abd_ptr) -> int:
+                if msg == win_native_frame.ABM_GETSTATE:
+                    return win_native_frame.ABS_AUTOHIDE if self._autohide else 0
+                abd = ctypes.cast(abd_ptr, ctypes.POINTER(win_native_frame._APPBARDATA)).contents
+                if msg == win_native_frame.ABM_GETAUTOHIDEBAREX and int(abd.uEdge) in self._active_edges:
+                    return 0x9999
+                return 0
+
+        proposed = win_native_frame._RECT(1920, 0, 4480, 1440)
+        # Auto-hide taskbar on bottom edge: rcWork == rcMonitor -> bottom inset by 1px
+        u32_ah = _MockUser32((1920, 0, 4480, 1440), (1920, 0, 4480, 1440))
+        sh_bottom = _MockShell32(autohide=True, active_edges={win_native_frame.ABE_BOTTOM})
+        rect_bottom = win_native_frame._compute_maximized_work_rect(u32_ah, 0x100, proposed, shell32=sh_bottom)
+        self.assertEqual(rect_bottom, (1920, 0, 4480, 1439))
+        self.assertEqual(u32_ah.mon_from_rect_calls, 1)
+        self.assertEqual(u32_ah.mon_from_win_calls, 0)
+
+        # Auto-hide taskbar on left edge -> left inset by 1px
+        sh_left = _MockShell32(autohide=True, active_edges={win_native_frame.ABE_LEFT})
+        rect_left = win_native_frame._compute_maximized_work_rect(u32_ah, 0x100, proposed, shell32=sh_left)
+        self.assertEqual(rect_left, (1921, 0, 4480, 1440))
+
+        # Secondary monitor without taskbar when auto-hide enabled -> no inset
+        u32_sec = _MockUser32((1920, 0, 4480, 1440), (1920, 0, 4480, 1440), flags=0)
+        sh_none = _MockShell32(autohide=True, active_edges=set())
+        rect_sec = win_native_frame._compute_maximized_work_rect(u32_sec, 0x100, proposed, shell32=sh_none)
+        self.assertEqual(rect_sec, (1920, 0, 4480, 1440))
+
+        # Normal docked taskbar (rcWork != rcMonitor) -> exact rcWork, no extra inset
+        u32_docked = _MockUser32((0, 0, 1920, 1040), (0, 0, 1920, 1080))
+        rect_docked = win_native_frame._compute_maximized_work_rect(u32_docked, 0x100, proposed, shell32=sh_bottom)
+        self.assertEqual(rect_docked, (0, 0, 1920, 1040))
+
+        # 2. 32-bit _get_wndproc / _set_wndproc return unsigned 32-bit addresses matching c_void_p.value
+        class _User32x86:
+            def GetWindowLongW(self, _hwnd: int, _idx: int) -> int:
+                return -0x7EDCBA99  # signed 32-bit representation of 0x81234567
+
+            def SetWindowLongW(self, _hwnd: int, _idx: int, _val: int) -> int:
+                return -0x7EDCBA99
+
+        with mock.patch.object(win_native_frame.ctypes, "sizeof", return_value=4):
+            self.assertEqual(win_native_frame._get_wndproc(_User32x86(), 1), 0x81234567)
+            self.assertEqual(win_native_frame._set_wndproc(_User32x86(), 1, 0x81234567), 0x81234567)
+
+        # 3. _download_verified_zip blocks intermediate HTTPS -> HTTP -> HTTPS redirect downgrade
+        class _Hop:
+            def __init__(self, url: str, location: str = "") -> None:
+                self.url = url
+                self.headers = {"Location": location} if location else {}
+
+        class _MidDowngradeResp:
+            url = "https://cdn.example/final.zip"
+            history = [_Hop("https://github.com/a/b.zip", "http://insecure.example/hop"), _Hop("http://insecure.example/hop", "https://cdn.example/final.zip")]
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def iter_content(self, chunk_size: int = 65536):
+                yield b"1234"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with (
+                mock.patch.object(build_desktop.requests, "get", return_value=_MidDowngradeResp()),
+                self.assertRaises(ValueError),
+            ):
+                build_desktop._download_verified_zip("https://github.com/a/b.zip", Path(tmp) / "mid.zip", 4, "mid-test")
+
+            # 4. File/folder pickers log warnings cleanly in --windowed builds where sys.stderr is None
+            api = desktop.DesktopWindowAPI(data_dir=Path(tmp))
+            bad_win = _FakeWindow()
+            bad_win.create_file_dialog = mock.Mock(side_effect=RuntimeError("dialog fail"))
+            api.attach(bad_win)
+            with mock.patch.object(sys, "stderr", None), self.assertLogs("naiwa.desktop", level="WARNING") as cm:
+                self.assertEqual(api.pick_qil_file(), "")
+                self.assertEqual(api.pick_folder(), "")
+            self.assertGreaterEqual(len(cm.output), 2)
+
+    def test_wave3_js_bridge_isolation_and_edge_hardening(self) -> None:
+        import ctypes
+        import inspect
+        import io
+        import shutil
+        import subprocess
+        import threading
+        import types
+        import build_desktop
+        import start as launcher
+        from app.process_registry import get_global_process_registry
+
+        registry = get_global_process_registry()
+        self.addCleanup(registry.reset_for_testing)
+
+        # 1. JS bridge exposes ONLY the 14 allowlisted methods and blocks internal/private traversal
+        with tempfile.TemporaryDirectory() as tmp:
+            api = desktop.DesktopWindowAPI(data_dir=Path(tmp))
+            win = _FakeWindow()
+            api.attach(win)
+            bridge = desktop._create_js_bridge(api)
+
+            exposed = sorted(
+                name
+                for name in dir(bridge)
+                if not name.startswith("_")
+                and (inspect.ismethod(getattr(bridge, name)) or inspect.isfunction(getattr(bridge, name)))
+            )
+            self.assertEqual(
+                exposed,
+                [
+                    "close",
+                    "get_active_tasks",
+                    "get_window_state",
+                    "is_desktop",
+                    "minimize",
+                    "open_data_folder",
+                    "open_release_page",
+                    "pick_ffmpeg_file",
+                    "pick_folder",
+                    "pick_qil_file",
+                    "pick_sdcpp_file",
+                    "start_drag",
+                    "start_resize",
+                    "toggle_maximize",
+                ],
+            )
+            for forbidden_attr in (
+                "attach",
+                "attach_server",
+                "handle_closing",
+                "_window",
+                "_server",
+                "_data_dir",
+                "_run_graceful_shutdown_once",
+                "_destroy_window_once",
+            ):
+                self.assertFalse(hasattr(bridge, forbidden_attr), f"JS bridge must not expose {forbidden_attr}")
+            self.assertTrue(bridge.is_desktop())
+            self.assertTrue(bridge.minimize())
+            self.assertTrue(win.minimized)
+
+            # Non-string args and percent-encoded control chars are rejected safely
+            with mock.patch("desktop.webbrowser.open", return_value=True) as m_open:
+                for bad_arg in (
+                    None,
+                    123,
+                    ["https://github.com/Fu-Jumping/naiwa-studio/releases/latest"],
+                    "https://github.com/Fu-Jumping/naiwa-studio/releases/tag/v0.1.3%00",
+                    "https://github.com/Fu-Jumping/naiwa-studio/releases/latest?a=%0d%0a",
+                ):
+                    self.assertFalse(api.open_release_page(bad_arg), f"Should reject {bad_arg!r}")
+                m_open.assert_not_called()
+            self.assertFalse(api.start_resize(None))
+            self.assertFalse(api.start_resize(123))
+            self.assertFalse(api.start_resize(["top"]))
+
+        # Verify desktop.main() hands the isolated bridge (not raw DesktopWindowAPI) to webview.create_window
+        captured_js_apis: list[object] = []
+
+        class _FakeEvent:
+            def __iadd__(self, _fn):
+                return self
+
+        class _FakeEvents:
+            closing = _FakeEvent()
+            before_show = _FakeEvent()
+            shown = _FakeEvent()
+
+        class _SpyWindow(_FakeWindow):
+            events = _FakeEvents()
+
+        class _QuickServer:
+            server_address = ("127.0.0.1", 18791)
+
+            def __init__(self) -> None:
+                self._stop = threading.Event()
+
+            def serve_forever(self) -> None:
+                self._stop.wait(timeout=2.0)
+
+            def shutdown(self) -> None:
+                self._stop.set()
+
+            def shutdown_workers(self, timeout: float = 3.0) -> None:
+                return None
+
+            def server_close(self) -> None:
+                self._stop.set()
+
+        fake_webview = types.ModuleType("webview")
+        fake_webview.settings = {}
+
+        def _capture_create_window(**kw):
+            captured_js_apis.append(kw.get("js_api"))
+            return _SpyWindow()
+
+        fake_webview.create_window = _capture_create_window
+        fake_webview.start = lambda **_kw: None
+        registry.reset_for_testing()
+        with tempfile.TemporaryDirectory() as tmp:
+            app_root = Path(tmp) / "app"
+            dd = Path(tmp) / "data"
+            app_root.mkdir()
+            with (
+                mock.patch.dict(sys.modules, {"webview": fake_webview}),
+                mock.patch.object(desktop, "get_resource_root", return_value=app_root),
+                mock.patch.object(desktop, "get_app_dir", return_value=app_root),
+                mock.patch.object(desktop, "get_default_data_dir", return_value=dd),
+                mock.patch.object(desktop, "get_dotenv_candidates", return_value=[]),
+                mock.patch.object(desktop, "_create_desktop_server", return_value=_QuickServer()),
+            ):
+                rc = desktop.main([])
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(captured_js_apis), 1)
+        self.assertNotIsInstance(captured_js_apis[0], desktop.DesktopWindowAPI)
+        self.assertFalse(hasattr(captured_js_apis[0], "attach_server"))
+        self.assertFalse(hasattr(captured_js_apis[0], "_server"))
+
+        # 2. win_native_frame negative-coordinate secondary monitor & mixed docked-toolbar + auto-hide taskbar
+        class _NegUser32:
+            def __init__(self, work: tuple[int, int, int, int], mon: tuple[int, int, int, int]) -> None:
+                self._work = work
+                self._mon = mon
+
+            def MonitorFromRect(self, _rect_ptr, _flags: int) -> int:
+                return 0x3333
+
+            def MonitorFromWindow(self, _hwnd: int, _flags: int) -> int:
+                return 0x3333
+
+            def GetMonitorInfoW(self, _hmon: int, mi_ptr) -> int:
+                mi = ctypes.cast(mi_ptr, ctypes.POINTER(win_native_frame._MONITORINFO)).contents
+                mi.rcMonitor.left, mi.rcMonitor.top, mi.rcMonitor.right, mi.rcMonitor.bottom = self._mon
+                mi.rcWork.left, mi.rcWork.top, mi.rcWork.right, mi.rcWork.bottom = self._work
+                mi.dwFlags = 0
+                return 1
+
+        class _EdgeShell32:
+            def __init__(self, edges: set[int]) -> None:
+                self._edges = edges
+
+            def SHAppBarMessage(self, msg: int, abd_ptr) -> int:
+                if msg == win_native_frame.ABM_GETSTATE:
+                    return win_native_frame.ABS_AUTOHIDE
+                abd = ctypes.cast(abd_ptr, ctypes.POINTER(win_native_frame._APPBARDATA)).contents
+                if msg == win_native_frame.ABM_GETAUTOHIDEBAREX and int(abd.uEdge) in self._edges:
+                    return 0x7777
+                return 0
+
+        neg_proposed = win_native_frame._RECT(-1928, -1088, 8, 8)
+        u32_neg = _NegUser32((-1920, -1080, 0, 0), (-1920, -1080, 0, 0))
+        self.assertEqual(
+            win_native_frame._compute_maximized_work_rect(u32_neg, 1, neg_proposed, shell32=_EdgeShell32({win_native_frame.ABE_LEFT})),
+            (-1919, -1080, 0, 0),
+        )
+        self.assertEqual(
+            win_native_frame._compute_maximized_work_rect(u32_neg, 1, neg_proposed, shell32=_EdgeShell32({win_native_frame.ABE_TOP})),
+            (-1920, -1079, 0, 0),
+        )
+        self.assertEqual(
+            win_native_frame._compute_maximized_work_rect(u32_neg, 1, neg_proposed, shell32=_EdgeShell32({win_native_frame.ABE_RIGHT})),
+            (-1920, -1080, -1, 0),
+        )
+        self.assertEqual(
+            win_native_frame._compute_maximized_work_rect(u32_neg, 1, neg_proposed, shell32=_EdgeShell32({win_native_frame.ABE_BOTTOM})),
+            (-1920, -1080, 0, -1),
+        )
+        # Docked top bar (top=32) + auto-hide bottom taskbar (bottom==mon.bottom): bottom still gets 1px inset
+        u32_mixed = _NegUser32((0, 32, 1920, 1080), (0, 0, 1920, 1080))
+        self.assertEqual(
+            win_native_frame._compute_maximized_work_rect(u32_mixed, 1, win_native_frame._RECT(0, 0, 1920, 1080), shell32=_EdgeShell32({win_native_frame.ABE_BOTTOM})),
+            (0, 32, 1920, 1079),
+        )
+
+        # 3. build_desktop._download_verified_zip blocks ftp://, file://, whitespace-padded & lowercase location headers
+        class _BadHop:
+            def __init__(self, url: str, headers: dict[str, str]) -> None:
+                self.url = url
+                self.headers = headers
+
+        class _RedirectResp:
+            def __init__(self, history: list[_BadHop], final_url: str = "https://cdn.example/f.zip") -> None:
+                self.history = history
+                self.url = final_url
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def raise_for_status(self) -> None:
+                return None
+
+            def iter_content(self, chunk_size: int = 65536):
+                yield b"1234"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for bad_headers in (
+                {"location": "  http://evil.example/hop"},
+                {"Location": "ftp://evil.example/file.zip"},
+                {"Location": "file:///etc/passwd"},
+            ):
+                resp = _RedirectResp([_BadHop("https://github.com/a/b.zip", bad_headers)])
+                with (
+                    mock.patch.object(build_desktop.requests, "get", return_value=resp),
+                    self.assertRaises(ValueError, msg=f"Should reject headers={bad_headers}"),
+                ):
+                    build_desktop._download_verified_zip("https://github.com/a/b.zip", Path(tmp) / "x.zip", 4, "bad-loc")
+
+            # Valid relative redirect on HTTPS stays allowed
+            rel_resp = _RedirectResp([_BadHop("https://github.com/a/b.zip", {"location": "/releases/c.zip"})])
+            with mock.patch.object(build_desktop.requests, "get", return_value=rel_resp):
+                digest = build_desktop._download_verified_zip("https://github.com/a/b.zip", Path(tmp) / "ok.zip", 4, "ok-rel")
+            self.assertEqual(len(digest), 64)
+
+        # 4. start.py: stderr=None never leaks dotenv warnings to stdout, and _open_browser_safe handles exceptions
+        with tempfile.TemporaryDirectory() as tmp:
+            bad_env = Path(tmp) / "bad.env"
+            bad_env.write_bytes(b"BAD=\xff\xfe\x80\x81\n")
+            out_buf = io.StringIO()
+            with (
+                mock.patch.object(sys, "stdout", out_buf),
+                mock.patch.object(sys, "stderr", None),
+                self.assertLogs("naiwa.startup", level="WARNING") as cm_env,
+            ):
+                launcher.load_dotenv(bad_env)
+            self.assertEqual(out_buf.getvalue(), "")
+            self.assertGreaterEqual(len(cm_env.output), 1)
+
+            with (
+                mock.patch.object(launcher.webbrowser, "open", side_effect=RuntimeError("no browser")),
+                mock.patch.object(sys, "stderr", None),
+                self.assertLogs("naiwa.startup", level="WARNING") as cm_br,
+            ):
+                launcher._open_browser_safe("http://127.0.0.1:8765")
+            self.assertGreaterEqual(len(cm_br.output), 1)
+
+        # 5. On Windows, BAT executes cleanly inside a folder containing Chinese, spaces, parens, &, and !
+        if sys.platform == "win32":
+            bat_path = REPO_ROOT / "启动NaiwaStudio.bat"
+            with tempfile.TemporaryDirectory(prefix="naiwa_edge_") as tmp:
+                special_dir = Path(tmp) / "奶蛙 & Studio (v2) ! test"
+                special_dir.mkdir()
+                shutil.copy2(bat_path, special_dir / "启动NaiwaStudio.bat")
+                shutil.copy2(REPO_ROOT / "requirements.txt", special_dir / "requirements.txt")
+                (special_dir / "start.py").write_text(
+                    "import sys; print('SPECIAL_OK', sys.argv[1:]); raise SystemExit(42)\n",
+                    encoding="utf-8",
+                )
+                env = os.environ.copy()
+                env["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{env.get('PATH', '')}"
+                cmdline = f'cmd.exe /d /c ""{special_dir / "启动NaiwaStudio.bat"}" --browser --port 9007"'
+                r_sp = subprocess.run(
+                    cmdline,
+                    input="\r\n",
+                    text=True,
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                    cwd=str(Path(tmp)),
+                    check=False,
+                )
+                self.assertEqual(r_sp.returncode, 42, f"Special path BAT failed: {r_sp.stdout}\n{r_sp.stderr}")
+                self.assertIn("SPECIAL_OK ['--port', '9007']", r_sp.stdout)
+
+    def test_wave4_live_pywebview_bridge_isolation_and_dpi_ordering(self) -> None:
+        import ctypes
+        import json
+        import re
+        import threading
+
+        # 1. Verify _create_js_bridge blocks dunder/__globals__/__builtins__/__class__ traversal
+        with tempfile.TemporaryDirectory() as tmp:
+            api = desktop.DesktopWindowAPI(data_dir=Path(tmp))
+            bridge = desktop._create_js_bridge(api)
+
+            def _resolve_nested(obj: object, path: str) -> object:
+                cur: object = obj
+                for part in path.split("."):
+                    cur = getattr(cur, part, None)
+                    if cur is None:
+                        return None
+                return cur
+
+            traversal_attacks = (
+                "attach",
+                "attach_server",
+                "handle_closing",
+                "_server",
+                "_window",
+                "_data_dir",
+                "__class__",
+                "__class__.__base__.__subclasses__",
+                "is_desktop.__globals__.get",
+                "is_desktop.__globals__.update",
+                "is_desktop.__globals__.pop",
+                "is_desktop.__globals__.clear",
+                "is_desktop.__builtins__.get",
+                "is_desktop.__builtins__.update",
+                "is_desktop.__builtins__.clear",
+                "is_desktop.__func__.__globals__.get",
+                "is_desktop.__func__.__builtins__.get",
+                "is_desktop.__self__._server",
+                "is_desktop.__self__.__class__",
+            )
+            for attack in traversal_attacks:
+                self.assertIsNone(_resolve_nested(bridge, attack), f"Bridge must block traversal: {attack}")
+
+            # When real pywebview is installed (Windows & Ubuntu CI), verify live inject_pywebview & js_bridge_call
+            try:
+                import webview.util as wu  # type: ignore[import-not-found]
+                from webview.window import Window  # type: ignore[import-not-found]
+            except ImportError:
+                wu = None
+                Window = None
+
+            if wu is not None and Window is not None:
+                win = Window(uid="master", title="test", url="http://127.0.0.1:18765/", js_api=desktop._LockedEmptyJSAPI())
+                self.assertTrue(desktop._expose_js_bridge(win, api))
+                win.js_api_endpoint = None
+                run_js_calls: list[str] = []
+                eval_js_calls: list[str] = []
+                eval_ev = threading.Event()
+                win.run_js = lambda code: run_js_calls.append(code)
+                win.evaluate_js = lambda code: (eval_js_calls.append(code), eval_ev.set())
+
+                wu.inject_pywebview("edgechromium", win)
+                self.assertTrue(win.events.loaded.wait(3.0), "Real pywebview inject_pywebview timed out")
+                finish_call = run_js_calls[-1]
+                m = re.search(r"_createApi\(JSON\.parse\('(.*?)'\)\)", finish_call)
+                self.assertIsNotNone(m, f"Expected _createApi payload in inject_pywebview: {finish_call[:240]}")
+                assert m is not None
+                exported = sorted((item["func"], item["params"]) for item in json.loads(m.group(1)))
+                self.assertEqual(
+                    exported,
+                    [
+                        ("close", []),
+                        ("get_active_tasks", []),
+                        ("get_window_state", []),
+                        ("is_desktop", []),
+                        ("minimize", []),
+                        ("open_data_folder", []),
+                        ("open_release_page", ["url"]),
+                        ("pick_ffmpeg_file", []),
+                        ("pick_folder", []),
+                        ("pick_qil_file", []),
+                        ("pick_sdcpp_file", []),
+                        ("start_drag", []),
+                        ("start_resize", ["edge"]),
+                        ("toggle_maximize", []),
+                    ],
+                )
+
+                # Legitimate js_bridge_call works end-to-end
+                wu.js_bridge_call(win, "is_desktop", [], "ok1")
+                self.assertTrue(eval_ev.wait(2.0))
+                self.assertIn("true", eval_js_calls[-1])
+
+                # Live traversal exploit attempts (including bound-function __dict__/__func__/__code__/__closure__)
+                # must never execute, disclose paths, or mutate bridge functions / desktop globals
+                orig_cb = desktop._confirm_quit_cb
+                live_attacks = traversal_attacks + (
+                    "is_desktop.__dict__.update",
+                    "open_release_page.__func__.__setattr__",
+                    "is_desktop.__code__.co_filename.__str__",
+                    "is_desktop.__closure__.__repr__",
+                    "is_desktop.__class__.__base__.__subclasses__",
+                )
+                for attack in live_attacks:
+                    eval_ev.clear()
+                    wu.js_bridge_call(win, attack, [{"_confirm_quit_cb": "PWNED", "_serializable": False}], "atk")
+                    self.assertFalse(eval_ev.wait(0.03), f"Live js_bridge_call executed attack: {attack}")
+                self.assertIs(desktop._confirm_quit_cb, orig_cb)
+                self.assertNotIn("_serializable", win._functions["is_desktop"].__dict__)
+
+        # 2. Verify WM_DPICHANGED scales MinimumSize BEFORE SetWindowPos and refreshes layout AFTER
+        self.assertEqual(win_native_frame._scale_min_size_for_dpi(820, 620, 192), (1640, 1240))
+        self.assertEqual(win_native_frame._scale_min_size_for_dpi(820, 620, 96), (820, 620))
+        self.assertEqual(win_native_frame._scale_min_size_for_dpi(820, 620, 0), (820, 620))
+
+        events_log: list[tuple[str, object]] = []
+
+        class _DpiUser32:
+            def __init__(self, zoomed: bool = False) -> None:
+                self._zoomed = zoomed
+
+            def CallWindowProcW(self, _orig: int, _hwnd: int, _msg: int, _wp: int, _lp: int) -> int:
+                events_log.append(("orig", _wp))
+                return 0
+
+            def IsZoomed(self, _hwnd: int) -> int:
+                return 1 if self._zoomed else 0
+
+            def SetWindowPos(self, _hwnd: int, _after: int, x: int, y: int, w: int, h: int, flags: int) -> int:
+                events_log.append(("set_window_pos", (x, y, w, h, flags)))
+                return 1
+
+        # High-DPI (192) -> Low-DPI (96) non-zoomed drag: apply_min_size(96) must precede SetWindowPos
+        suggested = win_native_frame._RECT(100, 120, 1060, 800)
+        lp_suggested = ctypes.addressof(suggested)
+        rc = win_native_frame._handle_dpi_changed(
+            _DpiUser32(zoomed=False),
+            0x5555,
+            0x100,
+            win_native_frame.WM_DPICHANGED,
+            (96 << 16) | 96,
+            lp_suggested,
+            apply_min_size=lambda dpi: events_log.append(("apply_min_size", dpi)),
+            refresh_layout=lambda: events_log.append(("refresh_layout", True)),
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            [name for name, _ in events_log],
+            ["orig", "apply_min_size", "set_window_pos", "refresh_layout"],
+        )
+        self.assertEqual(events_log[1], ("apply_min_size", 96))
+        self.assertEqual(events_log[2][1][:4], (100, 120, 960, 680))
+
+        # Zoomed monitor DPI change: apply_min_size still precedes SetWindowPos(SWP_FRAMECHANGED)
+        events_log.clear()
+        rc_z = win_native_frame._handle_dpi_changed(
+            _DpiUser32(zoomed=True),
+            0x5555,
+            0x100,
+            win_native_frame.WM_DPICHANGED,
+            (144 << 16) | 144,
+            0,
+            apply_min_size=lambda dpi: events_log.append(("apply_min_size", dpi)),
+            refresh_layout=lambda: events_log.append(("refresh_layout", True)),
+        )
+        self.assertEqual(rc_z, 0)
+        self.assertEqual(
+            [name for name, _ in events_log],
+            ["orig", "apply_min_size", "set_window_pos", "refresh_layout"],
+        )
+        self.assertEqual(events_log[1], ("apply_min_size", 144))
 
 
 if __name__ == "__main__":

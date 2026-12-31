@@ -20,8 +20,9 @@
 
 ## 二、仓库结构与可参与方向
 
-- `presets/`：V2 预设配置——8 位角色（`variants.json`）、18 套原创风格（`styles.json`）、风格专属场景（`scenes.json`）、独立动作预设（`actions.json`）与画幅/数量/通道参数（`params.json`）。适合新增角色三视图、补充原创艺术风格或趣味场景模板。
-- `app/`、`start.py`、`desktop.py` 与 `build_desktop.py`：本地 Web 应用服务端、原生桌面窗口入口、Windows 独立 `.exe` 打包脚本、后端适配器（本地 / 云端）与零基础友好前端页面（依赖清单见 `requirements.txt` 与 `requirements-desktop.txt`）。
+- `presets/`：V2 预设配置（共 8 个 JSON）——8 位角色（`variants.json`）、18 套原创风格（`styles.json`）、45 个风格专属场景（`scenes.json`，含 `free` 共 46 项）、11 项独立动作与表情（`actions.json`，含 `none` 共 12 项）、16 项独立装扮与道具（`outfits.json`，含 `none` 共 17 项）、画幅/数量/配字/通道参数（`params.json`）、10 种云端生图协议目录（`image_models.json`）与 4 家云端视频平台/44 款模型能力表（`video_models.json`）。适合新增角色三视图、补充原创艺术风格或趣味场景模板。
+- `app/`、`start.py`、`desktop.py` 与 `build_desktop.py`：本地 Web 应用服务端、原生桌面窗口入口、Windows 独立 `.exe` 打包脚本、后端适配器（本地 / 云端生图与视频）与零基础友好前端页面（依赖清单见 `requirements.txt` 与 `requirements-desktop.txt`）。
+- `site/` 与 `tools/`：中英双语 GitHub Pages 静态产品官网源码、静态构建脚本（`tools/build_site.py`）以及视觉回归对照工具（`tools/visual_regression/`）。
 - `CHANGELOG.md` 与 `THIRD_PARTY_LICENSES.txt`：版本更新日志与第三方组件授权声明。
 - `docs/`：生图方案设计、新手快速上手指南、预设与提示词规范文档。
 - `assets/`：受版本控制的项目展示图与界面预览截图。
@@ -33,9 +34,9 @@
 ## 三、开发与验证流程
 
 1. **准备环境**
-   - 推荐使用 Python 3.12+，安装最小运行依赖：`pip install -r requirements.txt`（仅需 `Pillow` 与 `requests`）。
+   - 推荐使用 Python 3.12+，安装核心运行依赖：`pip install -r requirements.txt`（共 6 个轻量依赖：`Pillow`、`requests`、`PySocks`、`truststore`、`brotli`、`zstandard`）；如需调试原生桌面窗口或打包 `.exe`，改为安装 `pip install -r requirements-desktop.txt`（附带 `pywebview` 与 `PyInstaller`）。如需运行完整浏览器端到端测试，另需安装 `playwright` 与 Chromium 浏览器。
 2. **本地启动预览**
-   - 运行 `python start.py`，按控制台输出的 `http://127.0.0.1:8765` 地址在浏览器中打开验证交互流程。
+   - 运行 `python start.py`，按控制台输出的 `http://127.0.0.1:8765` 地址在浏览器中打开验证交互流程；或在已安装桌面依赖时运行 `python desktop.py` 验证原生桌面窗口。
 3. **运行项目验证**
    - 提交 Pull Request 前，请运行自动化检查确认目录边界、预设格式、接口行为与页面交互均无异常：
      ```bash

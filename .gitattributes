@@ -1,0 +1,3 @@
+# Keep Windows batch launchers strictly CRLF across GitHub Download ZIP,
+# Linux checkouts, and Windows checkouts with core.autocrlf=false.
+*.bat text eol=crlf

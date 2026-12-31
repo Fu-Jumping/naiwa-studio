@@ -162,7 +162,7 @@ python start.py --no-browser --port 8765
 
 你可以直接在 **「配置向导」** 或 **「设置 → 生图引擎」** 中可视化完成全部配置：
 - **本地模型（经典引擎 + 低显存兼容引擎）**：
-  - 在 **「本地引擎设置 → 运行引擎」** 中可选 **「自动推荐 / 经典引擎 / 低显存兼容」**，顶层仍保持简洁的三通道入口。
+  - 在 **「本地引擎设置 → 运行引擎」** 中可选 **「自动推荐 / 经典引擎 / 低显存兼容」**，顶层仍保持简洁的双通道入口。
   - **经典引擎（`qil.exe`）**：自动运行 `qil doctor` 逐项核对 7 个运行组件与模型权重、检测 NVIDIA 显卡显存/驱动版本（需 580+）与硬盘剩余空间；支持一键将运行环境与权重安装到非 C 盘目录。
   - **低显存兼容引擎（`sd-cli.exe`）**：自动识别 AMD / Intel Vulkan 显卡、4–6 GB 或旧驱动 N 卡以及系统内存容量，支持手动指定或自动复用经典引擎的模型目录、手动调节显存上限（自动估算 / 3.5 / 4 / 5 / 6 / 8 GB），并提供纯 Python 断点续传一键安装（约 13.3 GB，支持 `hf-mirror` 国内镜像，不占 C 盘，免装 Python/CUDA/ComfyUI）。
 - **云端接口**：内置 **10 种协议模式**（自动识别、OpenAI 多图编辑与通用文生图、硅基流动、火山方舟 / BytePlus Seedream、智谱 CogView、OpenRouter / 聊天包装出图、Google Gemini 原生与 `/v1beta` 反代、阿里云百炼 / QwenCloud 国际版新旧图像接口、BFL Flux、Fal.ai、远端 ComfyUI、Pollinations），支持粘贴导入（cURL / `.env` / JSON）、统一端点实时预览（含复制与恢复默认）、只读拉取模型列表、多密钥轮换池以及零费用 **「测试云端连通」** 按钮（校验接口地址、模型可用性与 API Key 有效性；`Pollinations` 等免密配置可直接测试）。
@@ -245,8 +245,9 @@ nawa/
 │   ├── presets_loader.py        # 预设加载与索引器
 │   └── web/                     # 零编译原生前端（index.html + js/ 11 模块 + css/ 9 模块 + 离线图标库）
 ├── assets/                      # 受版本控制的 8 角色三视图、18 风格板、应用图标、实拍样图与界面截图
+├── site/                        # 中英双语 GitHub Pages 静态产品官网源码（HTML / CSS / JS）
 ├── docs/                        # 中文架构设计、预设规范与快速上手指南
-├── tools/visual_regression/     # 24 例固定种子提示词快照用例与真实出图对照脚本（不随 CI 运行）
+├── tools/                       # 静态官网构建脚本（build_site.py）与 24 例固定种子提示词快照/出图对照工具（visual_regression/）
 ├── tests/                       # 自动化校验（仓规边界、编译器、快照 fixtures/、云端多协议/视频回归、日志诊断、更新检查、桌面打包、浏览器全流程）
 ├── .agents/skills/nawa-collab/  # 项目协作规范 Skill
 ├── CHANGELOG.md
