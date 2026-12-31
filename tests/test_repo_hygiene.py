@@ -51,6 +51,10 @@ DISALLOWED_TERM_DIGESTS = frozenset(
 )
 
 
+_SAFE_CHUNK_CACHE: set[str] = set()
+_DISALLOWED_CHUNK_CACHE: dict[str, str] = {}
+
+
 def _has_disallowed_term(text: str) -> str | None:
     low = text.lower()
     n = len(low)
@@ -59,15 +63,25 @@ def _has_disallowed_term(text: str) -> str | None:
             continue
         for i in range(0, n - size + 1):
             chunk = low[i : i + size]
-            digest = hashlib.sha256(chunk.encode("utf-8")).hexdigest()[:16]
-            if digest in DISALLOWED_TERM_DIGESTS:
-                # For 3-char ASCII token, ensure word boundary so normal substrings don't false-match
-                if size == 3 and chunk.isascii():
-                    prev_ok = i == 0 or not low[i - 1].isalnum()
-                    next_ok = (i + size) == n or not low[i + size].isalnum()
-                    if not (prev_ok and next_ok):
-                        continue
-                return digest
+            if chunk in _SAFE_CHUNK_CACHE:
+                continue
+            digest = _DISALLOWED_CHUNK_CACHE.get(chunk)
+            if digest is None:
+                cand = hashlib.sha256(chunk.encode("utf-8")).hexdigest()[:16]
+                if cand in DISALLOWED_TERM_DIGESTS:
+                    _DISALLOWED_CHUNK_CACHE[chunk] = cand
+                    digest = cand
+                else:
+                    if len(_SAFE_CHUNK_CACHE) < 250_000:
+                        _SAFE_CHUNK_CACHE.add(chunk)
+                    continue
+            # For 3-char ASCII token, ensure word boundary so normal substrings don't false-match
+            if size == 3 and chunk.isascii():
+                prev_ok = i == 0 or not low[i - 1].isalnum()
+                next_ok = (i + size) == n or not low[i + size].isalnum()
+                if not (prev_ok and next_ok):
+                    continue
+            return digest
     return None
 
 
@@ -199,7 +213,14 @@ def _extract_readme_images(md_text: str) -> list[str]:
 
 class TestRepoHygiene(unittest.TestCase):
     def test_git_initialized_and_local_strictly_ignored(self) -> None:
-        self.assertTrue((REPO_ROOT / ".git").is_dir())
+        git_entry = REPO_ROOT / ".git"
+        self.assertTrue(
+            git_entry.is_dir() or git_entry.is_file(),
+            "Expected .git directory or git worktree file",
+        )
+        wt_res = _run_git("rev-parse", "--is-inside-work-tree")
+        self.assertEqual(wt_res.returncode, 0)
+        self.assertEqual(wt_res.stdout.strip(), "true")
         gitignore_text = (REPO_ROOT / ".gitignore").read_text(encoding="utf-8")
         self.assertIn("_local", gitignore_text)
         self.assertIn(".env", gitignore_text)

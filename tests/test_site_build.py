@@ -67,6 +67,78 @@ class TestSiteBuild(unittest.TestCase):
         res = subprocess.run([node, "--check", str(js_path)], capture_output=True, text=True, check=False)
         self.assertEqual(res.returncode, 0, f"JS syntax error: {res.stderr}")
 
+    def test_site_i18n_keys_complete_and_out_dir_safety(self) -> None:
+        import re
+
+        html = (REPO_ROOT / "site" / "index.html").read_text(encoding="utf-8")
+        js = (REPO_ROOT / "site" / "main.js").read_text(encoding="utf-8")
+
+        html_keys = set(re.findall(r'data-i18n="([^"]+)"', html))
+        for attr_spec in re.findall(r'data-i18n-attr="([^"]+)"', html):
+            for pair in attr_spec.split(","):
+                html_keys.add(pair.split(":")[1].strip())
+
+        zh_block = js.split("zh: {", 1)[1].split("    },\n    en: {", 1)[0]
+        en_block = js.split("    en: {", 1)[1].split("    },\n  };", 1)[0]
+        zh_keys = set(re.findall(r'"([^"]+)":', zh_block))
+        en_keys = set(re.findall(r'"([^"]+)":', en_block))
+
+        self.assertEqual(html_keys - zh_keys, set(), f"Missing zh i18n keys: {html_keys - zh_keys}")
+        self.assertEqual(html_keys - en_keys, set(), f"Missing en i18n keys: {html_keys - en_keys}")
+        self.assertEqual(zh_keys, en_keys, "zh and en i18n key sets diverged")
+
+        # _safe_prepare_out_dir must refuse repo root, tracked subdirs, and existing regular files
+        with self.assertRaises(ValueError):
+            site_builder._safe_prepare_out_dir(REPO_ROOT)
+        with self.assertRaises(ValueError):
+            site_builder._safe_prepare_out_dir(REPO_ROOT / "site")
+        with tempfile.TemporaryDirectory() as tmp:
+            file_target = Path(tmp) / "not_a_dir"
+            file_target.write_text("x", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                site_builder._safe_prepare_out_dir(file_target)
+            real_dir = Path(tmp) / "real_target"
+            real_dir.mkdir()
+            (real_dir / "keep.txt").write_text("important", encoding="utf-8")
+            link_dir = Path(tmp) / "link_out"
+            linked = False
+            try:
+                link_dir.symlink_to(real_dir, target_is_directory=True)
+                linked = True
+            except OSError:
+                if shutil.which("cmd.exe"):
+                    res_j = subprocess.run(
+                        ["cmd.exe", "/c", "mklink", "/J", str(link_dir), str(real_dir)],
+                        capture_output=True,
+                        check=False,
+                    )
+                    linked = res_j.returncode == 0
+            if linked:
+                try:
+                    with self.assertRaises(ValueError):
+                        site_builder._safe_prepare_out_dir(link_dir)
+                    self.assertTrue((real_dir / "keep.txt").is_file(), "Target directory must remain untouched")
+                finally:
+                    if link_dir.is_symlink():
+                        link_dir.unlink()
+                    elif shutil.which("cmd.exe"):
+                        subprocess.run(["cmd.exe", "/c", "rmdir", str(link_dir)], capture_output=True, check=False)
+
+        # Header GitHub icon link hides its label text on mobile (<=767px), so it must carry an aria-label
+        self.assertRegex(
+            html,
+            r'class="btn btn-outline btn-header-repo"[^>]*aria-label="GitHub"',
+            "Mobile header repo button must declare aria-label for screen readers",
+        )
+        # Lightbox DOM must stay language-synced even after closing and toggling language,
+        # and keyboard navigation must trap Tab inside the dialog and support Home/End
+        self.assertIn("lightbox.open || (lightboxCaption && lightboxCaption.textContent)", js)
+        self.assertIn('ev.key === "Tab"', js)
+        self.assertIn("lightboxFocusable.indexOf(active) === -1", js)
+        self.assertIn('ev.key === "Home"', js)
+        self.assertIn('ev.key === "End"', js)
+
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -217,6 +217,13 @@
   color: var(--text);
 }
 
+.icon-btn[aria-disabled="true"],
+.icon-btn.disabled {
+  opacity: 0.45;
+  pointer-events: none;
+  cursor: not-allowed;
+}
+
 .icon-btn-bordered {
   border-color: var(--border-strong);
   background: var(--surface);

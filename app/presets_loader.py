@@ -13,6 +13,8 @@ VALID_ANATOMIES = frozenset({"biped", "quadruped", "armless"})
 VALID_VIDEO_MODES = frozenset({"i2v", "fl2v", "r2v", "t2v"})
 VALID_VIDEO_HAND_USES = frozenset({"none", "one", "two"})
 VALID_VIDEO_PRICE_UNITS = frozenset({"sec", "clip"})
+VALID_GEN_MODES = frozenset({"single", "batch", "group"})
+VALID_CAPTION_MODES = frozenset({"none", "overlay", "frame"})
 # Kept in sync with app.storage to avoid circular imports during startup validation
 VALID_CLOUD_PROTOCOLS = frozenset({
     "auto",
@@ -74,6 +76,21 @@ def _require_list(val: Any, label: str, allow_empty: bool = False) -> list[Any]:
     return val
 
 
+def _require_non_empty_str(val: Any, label: str) -> str:
+    if not isinstance(val, str) or not val.strip():
+        raise ValueError(f"{label} 必须是非空字符串")
+    return val
+
+
+def _load_json_dict(path: Path, label: str) -> dict[str, Any]:
+    text = path.read_text(encoding="utf-8")
+    try:
+        data = json.loads(text)
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"预设文件 {label} JSON 格式错误：{exc}") from exc
+    return _require_dict(data, label)
+
+
 def _check_unique_ids(items: list[Any], label: str) -> set[str]:
     seen: set[str] = set()
     for item in items:
@@ -133,7 +150,7 @@ class PresetBundle:
                 return copy.deepcopy(item)
         if custom_chars:
             for item in custom_chars:
-                if item["id"] == variant_id:
+                if isinstance(item, dict) and item.get("id") == variant_id:
                     return copy.deepcopy(item)
         if strict:
             raise ValueError(f"未知的角色标识：{variant_id}")
@@ -240,6 +257,8 @@ class PresetBundle:
         ])
 
     def resolve_path(self, rel_or_abs: str | Path) -> Path:
+        if not isinstance(rel_or_abs, (str, Path)) or not str(rel_or_abs).strip():
+            raise ValueError("预设资源路径不能为空")
         p = Path(rel_or_abs)
         resolved = p.resolve() if p.is_absolute() else (self.repo_root / p).resolve()
         if not resolved.is_relative_to(self.repo_root):
@@ -272,20 +291,14 @@ class PresetBundle:
 def load_presets(repo_root: Path) -> PresetBundle:
     root = repo_root.resolve()
     presets_dir = root / "presets"
-    variants_raw = _require_dict(json.loads((presets_dir / "variants.json").read_text(encoding="utf-8")), "variants.json")
-    styles_raw = _require_dict(json.loads((presets_dir / "styles.json").read_text(encoding="utf-8")), "styles.json")
-    scenes_raw = _require_dict(json.loads((presets_dir / "scenes.json").read_text(encoding="utf-8")), "scenes.json")
-    actions_raw = _require_dict(json.loads((presets_dir / "actions.json").read_text(encoding="utf-8")), "actions.json")
-    outfits_raw = _require_dict(json.loads((presets_dir / "outfits.json").read_text(encoding="utf-8")), "outfits.json")
-    params_raw = _require_dict(json.loads((presets_dir / "params.json").read_text(encoding="utf-8")), "params.json")
-    video_models_raw = _require_dict(
-        json.loads((presets_dir / "video_models.json").read_text(encoding="utf-8")),
-        "video_models.json",
-    )
-    image_models_raw = _require_dict(
-        json.loads((presets_dir / "image_models.json").read_text(encoding="utf-8")),
-        "image_models.json",
-    )
+    variants_raw = _load_json_dict(presets_dir / "variants.json", "variants.json")
+    styles_raw = _load_json_dict(presets_dir / "styles.json", "styles.json")
+    scenes_raw = _load_json_dict(presets_dir / "scenes.json", "scenes.json")
+    actions_raw = _load_json_dict(presets_dir / "actions.json", "actions.json")
+    outfits_raw = _load_json_dict(presets_dir / "outfits.json", "outfits.json")
+    params_raw = _load_json_dict(presets_dir / "params.json", "params.json")
+    video_models_raw = _load_json_dict(presets_dir / "video_models.json", "video_models.json")
+    image_models_raw = _load_json_dict(presets_dir / "image_models.json", "image_models.json")
 
     for fname, raw in (
         ("variants.json", variants_raw),
@@ -369,18 +382,16 @@ def load_presets(repo_root: Path) -> PresetBundle:
     channels = copy.deepcopy(_require_list(params_raw.get("channels"), "params.json.channels"))
     defaults = copy.deepcopy(_require_dict(params_raw.get("defaults"), "params.json.defaults"))
 
-    _check_unique_ids(variants, "variants.json.variants")
+    variant_ids = _check_unique_ids(variants, "variants.json.variants")
     style_cat_ids = _check_unique_ids(style_categories, "styles.json.categories")
     style_ids = _check_unique_ids(styles, "styles.json.styles")
     scene_ids = _check_unique_ids(scenes, "scenes.json.scenes")
-    if action_categories:
-        _check_unique_ids(action_categories, "actions.json.categories")
+    action_cat_ids = _check_unique_ids(action_categories, "actions.json.categories") if action_categories else set()
     _check_unique_ids(actions, "actions.json.actions")
-    if outfit_categories:
-        _check_unique_ids(outfit_categories, "outfits.json.categories")
+    outfit_cat_ids = _check_unique_ids(outfit_categories, "outfits.json.categories") if outfit_categories else set()
     _check_unique_ids(outfits, "outfits.json.outfits")
     creation_type_ids = _check_unique_ids(creation_types, "params.json.creation_types")
-    _check_unique_ids(ratios, "params.json.aspect_ratios")
+    ratio_ids = _check_unique_ids(ratios, "params.json.aspect_ratios")
     _check_unique_ids(qualities, "params.json.quality_presets")
     _check_unique_ids(caption_styles, "params.json.caption_styles")
     channel_ids = _check_unique_ids(channels, "params.json.channels")
@@ -535,14 +546,20 @@ def load_presets(repo_root: Path) -> PresetBundle:
     # Startup invariant verification (L21 cross-reference validation)
     valid_style_cats = style_cat_ids - {"all"}
     for st in styles:
+        sid = st.get("id")
+        _require_non_empty_str(st.get("name"), f"风格 {sid} 的 name")
+        _require_non_empty_str(st.get("board_path"), f"风格 {sid} 的 board_path")
+        rec_ratio = st.get("recommended_ratio")
+        if rec_ratio is not None and rec_ratio not in ratio_ids:
+            raise ValueError(f"风格 {sid} 的 recommended_ratio 无效：{rec_ratio!r}")
         slots = st.get("slots")
         if not isinstance(slots, dict):
-            raise ValueError(f"风格 {st.get('id')} 缺少 slots 定义")
+            raise ValueError(f"风格 {sid} 缺少 slots 定义")
         for slot_key in ("lighting", "palette", "texture", "composition"):
             if not str(slots.get(slot_key) or "").strip():
-                raise ValueError(f"风格 {st.get('id')} 的 slots.{slot_key} 不能为空")
+                raise ValueError(f"风格 {sid} 的 slots.{slot_key} 不能为空")
         if valid_style_cats and st.get("category") not in valid_style_cats:
-            raise ValueError(f"风格 {st.get('id')} 的 category 无效：{st.get('category')}")
+            raise ValueError(f"风格 {sid} 的 category 无效：{st.get('category')}")
 
     if scenes[0].get("id") != "free":
         raise ValueError("scenes.json 第一项必须为 'free'")
@@ -564,43 +581,85 @@ def load_presets(repo_root: Path) -> PresetBundle:
         if not isinstance(def_sc, str) or scene_style_map.get(def_sc) != st.get("id"):
             raise ValueError(f"风格 {st.get('id')} 的 default_scene_id 必须指向本风格自带的场景：{def_sc!r}")
 
+    valid_action_cats = action_cat_ids - {"all"}
     if actions[0].get("id") != "none":
         raise ValueError("actions.json 第一项必须为 'none'")
     for ac in actions[1:]:
+        aid = ac.get("id")
         if "style_id" in ac:
-            raise ValueError(f"动作 {ac.get('id')} 不得绑定 style_id")
+            raise ValueError(f"动作 {aid} 不得绑定 style_id")
         if "char_id" in ac:
-            raise ValueError(f"动作 {ac.get('id')} 不得绑定 char_id")
+            raise ValueError(f"动作 {aid} 不得绑定 char_id")
         ac_text = ac.get("text")
         if not isinstance(ac_text, str) or not ac_text.strip():
-            raise ValueError(f"动作 {ac.get('id')} 的 text 不能为空")
-        _check_scene_tags(ac.get("scene_tags"), f"动作 {ac.get('id')} 的 scene_tags", required=False)
+            raise ValueError(f"动作 {aid} 的 text 不能为空")
+        if valid_action_cats and "category" in ac and ac.get("category") not in valid_action_cats:
+            raise ValueError(f"动作 {aid} 的 category 无效：{ac.get('category')!r}")
+        hand_use = ac.get("hand_use", "none")
+        if hand_use not in VALID_VIDEO_HAND_USES:
+            raise ValueError(f"动作 {aid} 的 hand_use 无效：{hand_use!r}")
+        if hand_use != "none":
+            for alt_key in ("armless_text", "quadruped_text"):
+                _require_non_empty_str(ac.get(alt_key), f"动作 {aid} 的 {alt_key}")
+        _check_scene_tags(ac.get("scene_tags"), f"动作 {aid} 的 scene_tags", required=False)
 
+    valid_outfit_cats = outfit_cat_ids - {"all"}
     if outfits[0].get("id") != "none":
         raise ValueError("outfits.json 第一项必须为 'none'")
     for of in outfits[1:]:
+        oid = of.get("id")
         if "style_id" in of:
-            raise ValueError(f"装扮与道具 {of.get('id')} 不得绑定 style_id")
+            raise ValueError(f"装扮与道具 {oid} 不得绑定 style_id")
         if "char_id" in of:
-            raise ValueError(f"装扮与道具 {of.get('id')} 不得绑定 char_id")
+            raise ValueError(f"装扮与道具 {oid} 不得绑定 char_id")
         of_text = of.get("text")
         if not isinstance(of_text, str) or not of_text.strip():
-            raise ValueError(f"装扮与道具 {of.get('id')} 的 text 不能为空")
-        if of.get("needs_hands", "none") not in ("none", "one", "two"):
-            raise ValueError(f"装扮与道具 {of.get('id')} 的 needs_hands 无效")
-        _check_scene_tags(of.get("scene_tags"), f"装扮与道具 {of.get('id')} 的 scene_tags", required=False)
+            raise ValueError(f"装扮与道具 {oid} 的 text 不能为空")
+        if valid_outfit_cats and "category" in of and of.get("category") not in valid_outfit_cats:
+            raise ValueError(f"装扮与道具 {oid} 的 category 无效：{of.get('category')!r}")
+        needs_hands = of.get("needs_hands", "none")
+        if needs_hands not in ("none", "one", "two"):
+            raise ValueError(f"装扮与道具 {oid} 的 needs_hands 无效")
+        if needs_hands != "none":
+            for alt_key in ("placed_text", "armless_text", "quadruped_text"):
+                _require_non_empty_str(of.get(alt_key), f"装扮与道具 {oid} 的 {alt_key}")
+        _check_scene_tags(of.get("scene_tags"), f"装扮与道具 {oid} 的 scene_tags", required=False)
 
     for v in variants:
+        vid = v.get("id")
+        _require_non_empty_str(v.get("name"), f"角色 {vid} 的 name")
+        _require_non_empty_str(v.get("sheet_path"), f"角色 {vid} 的 sheet_path")
+        _require_non_empty_str(v.get("identity_anchor"), f"角色 {vid} 的 identity_anchor")
         anatomy = v.get("anatomy")
         if anatomy not in VALID_ANATOMIES:
-            raise ValueError(f"角色 {v.get('id')} 的 anatomy 无效：{anatomy}")
+            raise ValueError(f"角色 {vid} 的 anatomy 无效：{anatomy}")
         def_style = v.get("default_style")
         if not def_style or def_style not in style_ids:
-            raise ValueError(f"角色 {v.get('id')} 的 default_style 无效：{def_style}")
+            raise ValueError(f"角色 {vid} 的 default_style 无效：{def_style}")
+
+    _require_non_empty_str(custom_template.get("prefix_zh"), "variants.json.custom_template.prefix_zh")
+    base_opts = _require_list(custom_template.get("base_options"), "variants.json.custom_template.base_options")
+    for bid in base_opts:
+        if not isinstance(bid, str) or bid not in variant_ids:
+            raise ValueError(f"variants.json.custom_template.base_options 包含未知角色：{bid!r}")
+    tpl_pat = _require_non_empty_str(
+        custom_template.get("sheet_prompt_pattern"), "variants.json.custom_template.sheet_prompt_pattern"
+    )
+    if "{name}" not in tpl_pat or "{trait}" not in tpl_pat:
+        raise ValueError("variants.json.custom_template.sheet_prompt_pattern 必须包含 {name} 与 {trait} 占位符")
 
     for r in ratios:
         if not _is_pos_int(r.get("width")) or not _is_pos_int(r.get("height")):
             raise ValueError(f"构图比例 {r.get('id')} 的宽高必须为正整数")
+
+    for ct in creation_types:
+        def_ratio = ct.get("default_ratio")
+        if def_ratio is not None and def_ratio not in ratio_ids:
+            raise ValueError(f"创作类型 {ct.get('id')} 的 default_ratio 无效：{def_ratio!r}")
+
+    for cs in caption_styles:
+        if "mode" in cs and cs.get("mode") not in VALID_CAPTION_MODES:
+            raise ValueError(f"后期配字样式 {cs.get('id')} 的 mode 无效：{cs.get('mode')!r}")
 
     bundle = PresetBundle(
         repo_root=root,
@@ -631,6 +690,10 @@ def load_presets(repo_root: Path) -> PresetBundle:
     def_scene = defaults.get("scene_id", "free")
     if def_scene not in scene_ids:
         raise ValueError(f"默认场景 defaults.scene_id 无效：{def_scene}")
+    if def_scene != "free" and scene_style_map.get(def_scene) != defaults["style_id"]:
+        raise ValueError(f"默认场景 defaults.scene_id ({def_scene}) 不属于默认风格 {defaults['style_id']}")
+    if "gen_mode" in defaults and defaults["gen_mode"] not in VALID_GEN_MODES:
+        raise ValueError(f"默认生成模式 defaults.gen_mode 无效：{defaults['gen_mode']!r}")
     if "gen_count" in defaults:
         def_count = defaults["gen_count"]
         if not _is_pos_int(def_count) or def_count not in gen_counts:

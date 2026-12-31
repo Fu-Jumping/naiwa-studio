@@ -136,13 +136,13 @@
 
 自动挑选的场景文字会像用户输入一样经过体态适配等后续层，但：不走 `direct_style_embed`；不触发 `lighting_yielded` 让位提示；结果写入 `CompiledTask.auto_scene`（`id` / `label` / `reason`），由服务端保存到作品的 `autoScene` 字段并在作品详情展示。多人同框与角色套图共用同一个背景。自定义画风与风格参考图模式没有自带场景，空描述时改用简约氛围底（`CUSTOM_MINIMAL_BACKDROP` / `REF_MINIMAL_BACKDROP`：只铺与风格协调的光线、色调、材质与一片简单地面，不画具体场所）。纯白表情包不受影响。
 
-### 3.3 多角色编译与上限
+### 3.5 多角色编译与上限
 
 - **单图（`single`）**：编译 1 条单角色任务（可搭配 `genCount` = 1 / 2 / 4 生成多张候选）。
 - **角色套图（`batch`）**：为每位选中角色各编译 1 条独立任务（最多 8 位角色），共享同一套风格与场景描述。
 - **多人同框（`group`）**：将最多 4 位角色三视图合并进同 1 条任务，并在指令中逐一按 `<imageK>` 锚定身份与防串色约束。
 
-### 3.4 后期配字隔离与配字工作坊接口
+### 3.6 后期配字隔离与配字工作坊接口
 
 生图前预设的 `postCaption` 与后期传入的 `captionStyle` / `captionText` / `captionConfig` 均**绝不传入** `CompileRequest` 或 `app/prompt_compiler.py`，确保送入生图模型的指令与原图 100% 纯净无字；后期配字仅由 `app/captioner.py` 使用本机中文字体在成品原图上清晰绘制，无字原图始终完整保留在 `item["image"]`，带字成图单独保存为 `item["captionedImage"]`。
 

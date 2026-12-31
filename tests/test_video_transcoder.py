@@ -579,11 +579,14 @@ class TestVideoTranscoder(unittest.TestCase):
         # Cancel terminates grandchild process tree
         with tempfile.TemporaryDirectory() as tmp:
             pid_file = Path(tmp) / "grandchild.pid"
+            pid_tmp = Path(tmp) / "grandchild.pid.tmp"
             tree_code = (
-                f"import subprocess, sys, time; "
-                f"gp = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
-                f"open(r'{pid_file}', 'w').write(str(gp.pid)); "
-                f"print('ready', flush=True); time.sleep(30)"
+                "import os, subprocess, sys, time; "
+                "gp = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)']); "
+                f"tmp_p = {str(pid_tmp)!r}; dst_p = {str(pid_file)!r}; "
+                "fh = open(tmp_p, 'w'); fh.write(str(gp.pid)); fh.flush(); fh.close(); "
+                "os.replace(tmp_p, dst_p); "
+                "print('ready', flush=True); time.sleep(30)"
             )
             cancel_ev = threading.Event()
 
@@ -600,30 +603,53 @@ class TestVideoTranscoder(unittest.TestCase):
             canceller.join(timeout=2.0)
             self.assertTrue(pid_file.is_file())
             gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
-            time.sleep(0.25)
             import os
+            import signal
 
-            alive = False
-            if os.name == "nt":
-                chk = subprocess.run(
-                    ["tasklist", "/FI", f"PID eq {gc_pid}", "/FO", "CSV", "/NH"],
-                    capture_output=True,
-                    text=True,
-                    check=False,
-                )
-                alive = any(
-                    len(parts) >= 2 and parts[1].strip('"') == str(gc_pid)
-                    for ln in (chk.stdout or "").splitlines()
-                    if (parts := ln.split(","))
-                )
-            else:
+            def _is_gc_alive() -> bool:
+                if os.name == "nt":
+                    chk = subprocess.run(
+                        ["tasklist", "/FI", f"PID eq {gc_pid}", "/FO", "CSV", "/NH"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    return any(
+                        len(parts) >= 2 and parts[1].strip('"') == str(gc_pid)
+                        for ln in (chk.stdout or "").splitlines()
+                        if (parts := ln.split(","))
+                    )
                 try:
                     os.kill(gc_pid, 0)
-                    alive = True
                 except OSError:
-                    alive = False
+                    return False
+                # On Linux, ignore already-exited zombies awaiting init reaping
+                stat_p = Path(f"/proc/{gc_pid}/stat")
+                try:
+                    if stat_p.is_file():
+                        st = stat_p.read_text(encoding="utf-8", errors="ignore")
+                        rparen = st.rfind(")")
+                        if rparen != -1 and st[rparen + 2 : rparen + 3] == "Z":
+                            return False
+                except OSError:
+                    return False
+                return True
+
+            alive = True
+            poll_end = time.monotonic() + 1.5
+            while time.monotonic() < poll_end:
+                alive = _is_gc_alive()
+                if not alive:
+                    break
+                time.sleep(0.05)
             if alive:
-                subprocess.run(["taskkill", "/F", "/T", "/PID", str(gc_pid)], capture_output=True, check=False)
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/F", "/T", "/PID", str(gc_pid)], capture_output=True, check=False)
+                else:
+                    try:
+                        os.kill(gc_pid, signal.SIGKILL)
+                    except OSError:
+                        pass
             self.assertFalse(alive, f"Grandchild PID {gc_pid} should be terminated on cancel")
 
     def test_param_validation_probe_fake_mp4_tiny_and_short_poster(self) -> None:
@@ -838,6 +864,857 @@ class TestVideoTranscoder(unittest.TestCase):
             self.assertTrue(local_m3u8.is_file())
             self.assertEqual((dl_dir / "key_1.key").read_bytes(), key_json_magic)
             self.assertEqual((dl_dir / "key_2.key").read_bytes(), key_arr_magic)
+
+    def test_ffmpeg9_poster_png_format_dash_paths_and_percent_filename(self) -> None:
+        import os
+
+        exe = find_ffmpeg_executable()
+        if exe is None:
+            self.skipTest("Local ffmpeg executable not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            # Limited-range mpeg4 video (previously triggered FFmpeg 9 MJPEG strict_std_compliance error)
+            limited_mp4 = tdir / "limited.mp4"
+            subprocess.run(
+                [
+                    str(exe), "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "color=c=blue:s=64x64:d=0.4",
+                    "-c:v", "mpeg4", str(limited_mp4),
+                ],
+                check=True,
+            )
+            poster = extract_poster_png(limited_mp4, tdir / "real_poster.png", ffmpeg_path=exe, timestamp_sec=0.0)
+            self.assertTrue(poster.read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+            with Image.open(poster) as im:
+                self.assertEqual(im.format, "PNG")
+                self.assertEqual(im.size, (64, 64))
+
+            # Output filename containing `%d` must not be interpreted as image2 sequence pattern
+            pct_poster = extract_poster_png(limited_mp4, tdir / "frame_100%d_ok.png", ffmpeg_path=exe, timestamp_sec=0.0)
+            self.assertTrue(pct_poster.is_file())
+            with Image.open(pct_poster) as pim:
+                self.assertEqual(pim.format, "PNG")
+
+            # Relative paths starting with `-` must not trigger FFmpeg option-injection errors
+            dash_src = tdir / "-dash_in.mp4"
+            _synthesize_test_mp4(exe, dash_src)
+            orig_cwd = os.getcwd()
+            try:
+                os.chdir(tdir)
+                info = probe_video_info(Path("-dash_in.mp4"), ffmpeg_path=exe)
+                self.assertEqual((info["width"], info["height"]), (320, 240))
+                d_poster = extract_poster_png(Path("-dash_in.mp4"), Path("-dash_out.png"), ffmpeg_path=exe, timestamp_sec=0.2)
+                self.assertTrue(d_poster.is_file())
+                with Image.open(d_poster) as dim:
+                    self.assertEqual(dim.format, "PNG")
+                d_gif = transcode_mp4_to_gif(Path("-dash_in.mp4"), Path("-dash_out.gif"), ffmpeg_path=exe, fps=8, width=200)
+                self.assertTrue(d_gif.is_file())
+                with Image.open(d_gif) as dgim:
+                    self.assertEqual(dgim.format, "GIF")
+            finally:
+                os.chdir(orig_cwd)
+
+    def test_security_guards_1px_scale_encrypted_hls_and_subprocess_cleanup(self) -> None:
+        import threading
+        from unittest.mock import MagicMock, patch
+        from app.video_transcoder import (
+            _run_ffmpeg,
+            _validate_local_m3u8_safety,
+            download_hls_to_local_dir,
+            ensure_webview_playable_mp4,
+            remux_hls_to_mp4,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            # Disguised playlist files rejected by single-file helpers
+            fake_hls = tdir / "disguised_hls.mp4"
+            fake_hls.write_text("#EXTM3U\n#EXT-X-TARGETDURATION:10\nhttp://127.0.0.1/a.ts\n", encoding="utf-8")
+            fake_concat = tdir / "disguised_concat.mp4"
+            fake_concat.write_text("ffconcat version 1.0\nfile '/etc/passwd'\n", encoding="utf-8")
+            for p in (fake_hls, fake_concat):
+                with self.assertRaisesRegex(RuntimeError, "播放列表"):
+                    probe_video_info(p)
+                with self.assertRaisesRegex(RuntimeError, "播放列表"):
+                    extract_poster_png(p, tdir / "out.png")
+
+            # remux_hls_to_mp4 blocks concat:/crypto:/pipe: prefixes before touching Path.is_file
+            with patch.object(Path, "is_file", side_effect=AssertionError("is_file must not be called for protocol URI")):
+                for proto_src in ("concat:a.ts|b.ts", "crypto:a.ts", "pipe:0", "subfile:a.ts"):
+                    with self.assertRaises(ValueError, msg=proto_src):
+                        remux_hls_to_mp4(proto_src, tdir / "out.mp4")
+
+            # Local m3u8 rejects query / fragment characters
+            q_m3u8 = tdir / "query.m3u8"
+            q_m3u8.write_text("#EXTM3U\nseg_0.ts?token=1\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                _validate_local_m3u8_safety(q_m3u8)
+
+            # probe_video_info rejects absurdly huge dimensions and prefers non-attached-pic video stream
+            fake_ok = tdir / "stub.mp4"
+            fake_ok.write_bytes(b"\x00\x00\x00\x18ftypisom")
+            huge_stderr = "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'stub.mp4':\n  Duration: 00:00:01.00\n  Stream #0:0: Video: h264, yuv420p, 30000x30000, 30 fps\n"
+            with (
+                patch("app.video_transcoder._require_ffmpeg", return_value=Path("ffmpeg")),
+                patch("app.video_transcoder._run_ffmpeg", return_value=subprocess.CompletedProcess(["ffmpeg"], 1, stdout="", stderr=huge_stderr)),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "分辨率超出安全上限"):
+                    probe_video_info(fake_ok)
+
+            cover_first_stderr = (
+                "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'stub.mp4':\n"
+                "  Duration: 00:00:02.00\n"
+                "  Stream #0:0: Video: mjpeg, yuvj420p, 100x100, 90k tbr (attached pic)\n"
+                "  Stream #0:1: Video: h264 (High), yuv420p, 640x480, 24 fps\n"
+            )
+            with (
+                patch("app.video_transcoder._require_ffmpeg", return_value=Path("ffmpeg")),
+                patch("app.video_transcoder._run_ffmpeg", return_value=subprocess.CompletedProcess(["ffmpeg"], 1, stdout="", stderr=cover_first_stderr)),
+            ):
+                pinfo = probe_video_info(fake_ok)
+                self.assertEqual((pinfo["width"], pinfo["height"]), (640, 480))
+                self.assertEqual(pinfo["video_codec"], "h264")
+
+            # Encrypted HLS segment starting with `{` ciphertext byte succeeds, while JSON Content-Type is still rejected
+            enc_m3u8 = tdir / "enc_seg.m3u8"
+            enc_m3u8.write_text(
+                '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="https://cdn.example/k.key"\n'
+                "#EXTINF:2.0,\nhttps://cdn.example/enc_seg.ts\n#EXT-X-ENDLIST\n",
+                encoding="utf-8",
+            )
+            enc_payloads = {
+                "https://cdn.example/k.key": ("application/octet-stream", b"\x11" * 16),
+                "https://cdn.example/enc_seg.ts": ("video/mp2t", b"{" + b"\x99" * 187),
+            }
+
+            class _FakeCtx:
+                def __init__(self, ctype: str, data: bytes) -> None:
+                    self._ctype = ctype
+                    self._data = data
+
+                def __enter__(self) -> MagicMock:
+                    r = MagicMock(
+                        status_code=200,
+                        headers={"Content-Type": self._ctype, "Content-Length": str(len(self._data))},
+                    )
+                    r.iter_content.return_value = iter([self._data])
+                    return r
+
+                def __exit__(self, *a: object) -> bool:
+                    return False
+
+            with (
+                patch("app.cloud_media.safe_http_stream", side_effect=lambda _m, u, **_k: _FakeCtx(*enc_payloads[u])),
+                patch("app.cloud_media.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            ):
+                local_enc, has_crypto = download_hls_to_local_dir(enc_m3u8, "https://cdn.example/enc_seg.m3u8", tdir / "dl_enc")
+                self.assertTrue(has_crypto)
+                self.assertEqual((tdir / "dl_enc" / "seg_00001.ts").read_bytes(), enc_payloads["https://cdn.example/enc_seg.ts"][1])
+
+            # Cancelled download_hls_to_local_dir aborts immediately without making network requests
+            ev_cancel = threading.Event()
+            ev_cancel.set()
+            with self.assertRaises(InterruptedError):
+                download_hls_to_local_dir(enc_m3u8, "https://cdn.example/enc_seg.m3u8", tdir / "dl_cancel", cancel_event=ev_cancel)
+            self.assertFalse((tdir / "dl_cancel").exists())
+
+            # _run_ffmpeg terminates subprocess in finally if proc_register raises unexpectedly
+            spawned: list[subprocess.Popen[bytes]] = []
+
+            def _bad_reg(proc: subprocess.Popen[bytes] | None) -> None:
+                if proc is not None:
+                    spawned.append(proc)
+                    raise RuntimeError("register failed")
+
+            with self.assertRaisesRegex(RuntimeError, "register failed"):
+                _run_ffmpeg([sys.executable, "-c", "import time; time.sleep(30)"], timeout=5.0, proc_register=_bad_reg)
+            self.assertEqual(len(spawned), 1)
+            self.assertIsNotNone(spawned[0].poll())
+
+            # Real FFmpeg: 1px odd-width video transcodes cleanly via ensure_webview_playable_mp4 & huge pad rejected
+            exe = find_ffmpeg_executable()
+            if exe is not None:
+                tiny1 = tdir / "odd_1x100.mkv"
+                subprocess.run(
+                    [
+                        str(exe), "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "color=c=red:s=2x100:d=0.2,format=rgb24,crop=1:100:0:0",
+                        "-c:v", "png", "-f", "matroska", str(tiny1),
+                    ],
+                    check=True,
+                )
+                did_tx, _ = ensure_webview_playable_mp4(tiny1, ffmpeg_path=exe)
+                self.assertTrue(did_tx)
+                after = probe_video_info(tiny1, ffmpeg_path=exe)
+                self.assertEqual((after["width"], after["height"]), (2, 100))
+                self.assertEqual(after["video_codec"], "h264")
+
+                ov_p = tdir / "ov.png"
+                Image.new("RGBA", (10, 10), (0, 0, 0, 0)).save(ov_p, "PNG")
+                with self.assertRaisesRegex(ValueError, "超出安全上限"):
+                    burn_caption_onto_video(tiny1, ov_p, tdir / "huge.mp4", ffmpeg_path=exe, pad_bottom=20000)
+
+    def test_wave2_rotation_attached_pic_hls_guards_and_fd_cleanup(self) -> None:
+        import time
+        from unittest.mock import patch
+        from app.process_registry import get_global_process_registry
+        from app.video_transcoder import (
+            _run_ffmpeg,
+            _validate_local_m3u8_safety,
+            download_hls_to_local_dir,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+
+            # 1. HLS #EXTINF title with apostrophe & comments with quotes must not crash attribute parsing,
+            #    and AVERAGE-BANDWIDTH must not shadow BANDWIDTH when picking highest-bandwidth variant.
+            master = tdir / "master_bw.m3u8"
+            master.write_text(
+                "#EXTM3U\n"
+                "# Note: don't strip valid comments\n"
+                "#EXT-X-STREAM-INF:AVERAGE-BANDWIDTH=500000,BANDWIDTH=3000000\n"
+                "high.m3u8\n"
+                "#EXT-X-STREAM-INF:BANDWIDTH=1000000\n"
+                "low.m3u8\n",
+                encoding="utf-8",
+            )
+            fetched_urls: list[str] = []
+
+            def _fake_bw_dl(url: str, out_path: Path, **kw: object) -> dict[str, int]:
+                fetched_urls.append(url)
+                if url.endswith("high.m3u8"):
+                    out_path.write_text(
+                        "#EXTM3U\n"
+                        "#EXTINF:2.0,Bob's clip\n"
+                        "seg_hi.ts\n"
+                        "#EXT-X-ENDLIST\n",
+                        encoding="utf-8",
+                    )
+                else:
+                    out_path.write_bytes(b"\x47" * 188)
+                return {"bytes_size": 188}
+
+            with patch("app.cloud_media.download_media_safely", side_effect=_fake_bw_dl):
+                local_m3u8, _ = download_hls_to_local_dir(master, "https://cdn.example/master.m3u8", tdir / "dl_bw")
+            self.assertEqual(fetched_urls, ["https://cdn.example/high.m3u8", "https://cdn.example/seg_hi.ts"])
+            self.assertFalse(_validate_local_m3u8_safety(local_m3u8))
+
+            # 2. HLS shared wall_timeout bounds cumulative segment download time
+            slow_m3u8 = tdir / "slow.m3u8"
+            slow_m3u8.write_text("#EXTM3U\nseg1.ts\nseg2.ts\n#EXT-X-ENDLIST\n", encoding="utf-8")
+
+            def _slow_dl(url: str, out_path: Path, **kw: object) -> dict[str, int]:
+                time.sleep(0.18)
+                out_path.write_bytes(b"TS")
+                return {"bytes_size": 2}
+
+            with patch("app.cloud_media.download_media_safely", side_effect=_slow_dl):
+                with self.assertRaisesRegex(RuntimeError, "总时长上限"):
+                    download_hls_to_local_dir(
+                        slow_m3u8,
+                        "https://cdn.example/slow.m3u8",
+                        tdir / "dl_slow",
+                        wall_timeout=0.12,
+                    )
+            self.assertFalse((tdir / "dl_slow").exists())
+
+            # 3. _validate_local_m3u8_safety resolves relative URIs against resolved m3u8 parent (symlink bypass guard)
+            outside_secret = tdir / "outside_secret.ts"
+            outside_secret.write_bytes(b"SECRET")
+            iso = tdir / "iso_sym"
+            sub = iso / "sub"
+            sub.mkdir(parents=True)
+            real_m3u8 = iso / "real.m3u8"
+            real_m3u8.write_text("#EXTM3U\nseg.ts\n", encoding="utf-8")
+            try:
+                (iso / "seg.ts").symlink_to(outside_secret)
+                link_m3u8 = sub / "link.m3u8"
+                link_m3u8.symlink_to(real_m3u8)
+                with self.assertRaises(ValueError):
+                    _validate_local_m3u8_safety(link_m3u8)
+            except OSError:
+                pass
+
+            # 4. Sealed process registry closes stdout/stderr pipes before raising InterruptedError
+            reg = get_global_process_registry()
+            created_procs: list[subprocess.Popen[bytes]] = []
+            real_popen = subprocess.Popen
+
+            def _spy_popen(*args: object, **kwargs: object) -> subprocess.Popen[bytes]:
+                p = real_popen(*args, **kwargs)  # type: ignore[arg-type]
+                cmd_arg = args[0] if args else kwargs.get("args")
+                if isinstance(cmd_arg, list) and cmd_arg and cmd_arg[0] == sys.executable:
+                    created_procs.append(p)
+                return p
+
+            try:
+                reg.seal_and_terminate_all(grace_sec=0.5)
+                with patch("app.video_transcoder.subprocess.Popen", side_effect=_spy_popen):
+                    with self.assertRaises(InterruptedError):
+                        _run_ffmpeg([sys.executable, "-c", "print('x')"], timeout=5.0)
+                self.assertEqual(len(created_procs), 1)
+                self.assertTrue(created_procs[0].stdout is not None and created_procs[0].stdout.closed)
+                self.assertTrue(created_procs[0].stderr is not None and created_procs[0].stderr.closed)
+            finally:
+                reg.reset_for_testing()
+
+            # 5. Real FFmpeg 9.0.1: rotated video probe+burn, MP3 album art rejection, extreme aspect GIF
+            exe = find_ffmpeg_executable()
+            if exe is not None:
+                base_mp4 = tdir / "base_320x180.mp4"
+                subprocess.run(
+                    [
+                        str(exe), "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15",
+                        "-t", "0.6", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(base_mp4),
+                    ],
+                    check=True,
+                )
+                rot90 = tdir / "rot90.mp4"
+                subprocess.run(
+                    [
+                        str(exe), "-y", "-hide_banner", "-loglevel", "error",
+                        "-display_rotation:v:0", "90", "-i", str(base_mp4),
+                        "-c", "copy", str(rot90),
+                    ],
+                    check=True,
+                )
+                rot180 = tdir / "rot180.mp4"
+                subprocess.run(
+                    [
+                        str(exe), "-y", "-hide_banner", "-loglevel", "error",
+                        "-display_rotation:v:0", "180", "-i", str(base_mp4),
+                        "-c", "copy", str(rot180),
+                    ],
+                    check=True,
+                )
+                r90_info = probe_video_info(rot90, ffmpeg_path=exe)
+                self.assertEqual((r90_info["width"], r90_info["height"]), (180, 320))
+                r180_info = probe_video_info(rot180, ffmpeg_path=exe)
+                self.assertEqual((r180_info["width"], r180_info["height"]), (320, 180))
+
+                ov_rot = tdir / "ov_180x320.png"
+                Image.new("RGBA", (180, 320), (255, 0, 0, 128)).save(ov_rot, "PNG")
+                burned_rot = burn_caption_onto_video(rot90, ov_rot, tdir / "rot90_burned.mp4", ffmpeg_path=exe)
+                b_info = probe_video_info(burned_rot["mp4"], ffmpeg_path=exe)
+                self.assertEqual((b_info["width"], b_info["height"]), (180, 320))
+
+                # MP3 audio file with album art (attached pic only) must be rejected as non-video
+                cover_jpg = tdir / "album_cover.jpg"
+                Image.new("RGB", (128, 128), (200, 50, 50)).save(cover_jpg, "JPEG")
+                mp3_cov = tdir / "audio_cover.mp3"
+                subprocess.run(
+                    [
+                        str(exe), "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=0.5",
+                        "-i", str(cover_jpg), "-map", "0:a", "-map", "1:v",
+                        "-c:a", "libmp3lame", "-c:v", "copy", "-id3v2_version", "3",
+                        "-disposition:v:0", "attached_pic", str(mp3_cov),
+                    ],
+                    check=True,
+                )
+                with self.assertRaisesRegex(RuntimeError, "无法读取视频画面尺寸"):
+                    probe_video_info(mp3_cov, ffmpeg_path=exe)
+
+                # Extreme aspect ratio 2000x2 transcodes cleanly to GIF without 0px scale crash
+                strip_mkv = tdir / "strip_2000x2.mkv"
+                subprocess.run(
+                    [
+                        str(exe), "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "color=c=red:s=2000x2:d=0.4",
+                        "-c:v", "png", str(strip_mkv),
+                    ],
+                    check=True,
+                )
+                strip_gif = transcode_mp4_to_gif(strip_mkv, tdir / "strip.gif", ffmpeg_path=exe, fps=8, width=200)
+                with Image.open(strip_gif) as sgim:
+                    self.assertEqual(sgim.format, "GIF")
+                    self.assertEqual(sgim.size, (200, 1))
+
+    def test_wave3_rotation_side_data_hls_bom_dup_attrs_and_gif_bounds(self) -> None:
+        from unittest.mock import patch
+        from app.video_transcoder import (
+            _validate_local_m3u8_safety,
+            download_hls_to_local_dir,
+            ensure_audio_track,
+            ensure_webview_playable_mp4,
+            remux_hls_to_mp4,
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+
+            # 1. Spoofed Metadata displaymatrix text must NOT swap dims; `(timed thumbnails)` must be skipped like 0:V:0
+            fake_vid = tdir / "stub.mp4"
+            fake_vid.write_bytes(b"\x00\x00\x00\x18ftypisom")
+            spoof_stderr = (
+                "Input #0, matroska,webm, from 'stub.mkv':\n"
+                "  Duration: 00:00:02.00\n"
+                "  Stream #0:0: Video: h264, yuv420p, 320x180, 15 fps\n"
+                "    Metadata:\n"
+                "      ROTATE          : 90\n"
+                "      comment         : display matrix: rotation of 90.00 degrees\n"
+            )
+            with (
+                patch("app.video_transcoder._require_ffmpeg", return_value=Path("ffmpeg")),
+                patch("app.video_transcoder._run_ffmpeg", return_value=subprocess.CompletedProcess(["ffmpeg"], 1, stdout="", stderr=spoof_stderr)),
+            ):
+                p_spoof = probe_video_info(fake_vid)
+                self.assertEqual((p_spoof["width"], p_spoof["height"]), (320, 180))
+
+            thumb_stderr = (
+                "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'stub.mp4':\n"
+                "  Duration: 00:00:02.00\n"
+                "  Stream #0:0: Video: mjpeg, yuvj420p, 96x96, 1 fps (timed thumbnails)\n"
+                "  Stream #0:1: Video: h264 (High), yuv420p, 640x360, 24 fps\n"
+            )
+            with (
+                patch("app.video_transcoder._require_ffmpeg", return_value=Path("ffmpeg")),
+                patch("app.video_transcoder._run_ffmpeg", return_value=subprocess.CompletedProcess(["ffmpeg"], 1, stdout="", stderr=thumb_stderr)),
+            ):
+                p_thumb = probe_video_info(fake_vid)
+                self.assertEqual((p_thumb["width"], p_thumb["height"]), (640, 360))
+
+            # 2. HLS UTF-8 BOM playlists work cleanly in BOTH download_hls_to_local_dir & _validate_local_m3u8_safety
+            bom_m3u8 = tdir / "bom.m3u8"
+            bom_m3u8.write_bytes(b"\xef\xbb\xbf#EXTM3U\n#EXTINF:1.0,\nseg1.ts\n#EXT-X-ENDLIST\n")
+            bom_urls: list[str] = []
+
+            def _fake_bom_dl(url: str, out_path: Path, **kw: object) -> dict[str, object]:
+                bom_urls.append(url)
+                out_path.write_bytes(b"\x47" * 188)
+                return {"bytes_size": 188, "final_url": url}
+
+            with patch("app.cloud_media.download_media_safely", side_effect=_fake_bom_dl):
+                local_bom, has_c = download_hls_to_local_dir(bom_m3u8, "https://cdn.example/bom.m3u8", tdir / "dl_bom")
+            self.assertFalse(has_c)
+            self.assertEqual(bom_urls, ["https://cdn.example/seg1.ts"])
+            self.assertFalse(_validate_local_m3u8_safety(local_bom))
+            # Direct BOM local m3u8 validation also succeeds
+            bom_local_dir = tdir / "bom_local"
+            bom_local_dir.mkdir()
+            (bom_local_dir / "seg1.ts").write_bytes(b"\x47" * 188)
+            bom_local = bom_local_dir / "local.m3u8"
+            bom_local.write_bytes(b"\xef\xbb\xbf#EXTM3U\n#EXTINF:1.0,\nseg1.ts\n#EXT-X-ENDLIST\n")
+            self.assertFalse(_validate_local_m3u8_safety(bom_local))
+
+            # 3. Duplicate empty-first URI, explicit empty URI, and duplicate METHOD must be blocked in remote & local HLS
+            bad_remote_hls = [
+                '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="",URI="file:///C:/Windows/win.ini"\nseg.ts\n#EXT-X-ENDLIST\n',
+                '#EXTM3U\n#EXT-X-MAP:URI="",URI="file:///C:/Windows/win.ini"\nseg.m4s\n#EXT-X-ENDLIST\n',
+                '#EXTM3U\n#EXT-X-KEY:METHOD=NONE,METHOD=AES-128,URI="https://cdn.example/k.key"\nseg.ts\n#EXT-X-ENDLIST\n',
+                '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=""\nseg.ts\n#EXT-X-ENDLIST\n',
+                '#EXTM3U\n#EXT-X-MAP:URI=""\nseg.m4s\n#EXT-X-ENDLIST\n',
+            ]
+            for idx, body in enumerate(bad_remote_hls):
+                p = tdir / f"bad_rem_{idx}.m3u8"
+                p.write_text(body, encoding="utf-8")
+                with patch("app.cloud_media.download_media_safely", side_effect=_fake_bom_dl):
+                    with self.assertRaises(ValueError, msg=f"Remote HLS case #{idx} should fail"):
+                        download_hls_to_local_dir(p, "https://cdn.example/list.m3u8", tdir / f"dl_bad_{idx}")
+                self.assertFalse((tdir / f"dl_bad_{idx}").exists())
+
+            bad_local_hls = [
+                '#EXTM3U\n#EXT-X-KEY:METHOD=NONE,METHOD=AES-128,URI="k.key"\nseg.ts\n',
+                '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="",URI="k.key"\nseg.ts\n',
+                '#EXTM3U\n#EXT-X-MAP:URI="a.mp4",URI="b.mp4"\nseg.m4s\n',
+            ]
+            for idx, body in enumerate(bad_local_hls):
+                p = tdir / f"bad_loc_{idx}.m3u8"
+                p.write_text(body, encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"Local HLS case #{idx} should fail"):
+                    _validate_local_m3u8_safety(p)
+
+            # 4. Redirected variant playlist resolves relative segments against final_url while pinning api_base to origin_url
+            redir_master = tdir / "redir_master.m3u8"
+            redir_master.write_text("#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1500000\nvariant.m3u8\n", encoding="utf-8")
+            seen_calls: list[tuple[str, str]] = []
+
+            def _fake_redir_dl(url: str, out_path: Path, **kw: object) -> dict[str, object]:
+                seen_calls.append((url, str(kw.get("api_base") or "")))
+                if url == "https://api.example/variant.m3u8":
+                    out_path.write_text("#EXTM3U\n#EXTINF:1.0,\nseg0.ts\n#EXT-X-ENDLIST\n", encoding="utf-8")
+                    return {"bytes_size": 40, "final_url": "https://cdn.example/edge/v2/variant.m3u8"}
+                out_path.write_bytes(b"\x47" * 188)
+                return {"bytes_size": 188, "final_url": url}
+
+            with patch("app.cloud_media.download_media_safely", side_effect=_fake_redir_dl):
+                lm_redir, _ = download_hls_to_local_dir(redir_master, "https://api.example/master.m3u8", tdir / "dl_redir")
+            self.assertTrue(lm_redir.is_file())
+            self.assertEqual(
+                seen_calls,
+                [
+                    ("https://api.example/variant.m3u8", "https://api.example/master.m3u8"),
+                    ("https://cdn.example/edge/v2/seg0.ts", "https://api.example/master.m3u8"),
+                ],
+            )
+
+            # 5. Huge finite max_mb / start_sec / timestamp_sec raise clean ValueError (never OverflowError or FFmpeg crash)
+            with self.assertRaises(ValueError):
+                transcode_mp4_to_gif(fake_vid, tdir / "ovf.gif", max_mb=1e308)
+            with self.assertRaises(ValueError):
+                transcode_mp4_to_gif(fake_vid, tdir / "big_s.gif", start_sec=1e300)
+            with self.assertRaises(ValueError):
+                extract_poster_png(fake_vid, tdir / "big_ts.png", timestamp_sec=1e300)
+
+            # 6. Real FFmpeg 9.0.1: MKV metadata ROTATE=90 vs Display Matrix, rotated helpers, audio-first WebM, AES/fMP4/BYTERANGE/DISCONTINUITY HLS
+            exe = find_ffmpeg_executable()
+            if exe is not None:
+                base_mp4 = tdir / "base_320x180.mp4"
+                subprocess.run(
+                    [
+                        str(exe), "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15",
+                        "-t", "0.6", "-c:v", "libx264", "-pix_fmt", "yuv420p", str(base_mp4),
+                    ],
+                    check=True,
+                )
+                # MKV with Metadata ROTATE=90 (no Display Matrix) is NOT rotated by FFmpeg -> burn must succeed cleanly
+                mkv_meta_rot = tdir / "mkv_meta_rot90.mkv"
+                subprocess.run(
+                    [
+                        str(exe), "-y", "-hide_banner", "-loglevel", "error",
+                        "-i", str(base_mp4), "-metadata:s:v:0", "rotate=90", "-c", "copy", str(mkv_meta_rot),
+                    ],
+                    check=True,
+                )
+                mkv_info = probe_video_info(mkv_meta_rot, ffmpeg_path=exe)
+                self.assertEqual((mkv_info["width"], mkv_info["height"]), (320, 180))
+                ov_320 = tdir / "ov_320x180.png"
+                Image.new("RGBA", (320, 180), (0, 200, 50, 128)).save(ov_320, "PNG")
+                burned_mkv = burn_caption_onto_video(mkv_meta_rot, ov_320, tdir / "mkv_meta_burned.mp4", ffmpeg_path=exe)
+                b_mkv_info = probe_video_info(burned_mkv["mp4"], ffmpeg_path=exe)
+                self.assertEqual((b_mkv_info["width"], b_mkv_info["height"]), (320, 180))
+
+                # MKV with true Display Matrix rotation IS auto-rotated by FFmpeg
+                mkv_dm_rot = tdir / "mkv_dm_rot90.mkv"
+                subprocess.run(
+                    [
+                        str(exe), "-y", "-hide_banner", "-loglevel", "error",
+                        "-display_rotation:v:0", "90", "-i", str(base_mp4), "-c", "copy", str(mkv_dm_rot),
+                    ],
+                    check=True,
+                )
+                dm_info = probe_video_info(mkv_dm_rot, ffmpeg_path=exe)
+                self.assertEqual((dm_info["width"], dm_info["height"]), (180, 320))
+                dm_poster = extract_poster_png(mkv_dm_rot, tdir / "mkv_dm_poster.png", ffmpeg_path=exe)
+                with Image.open(dm_poster) as pim:
+                    self.assertEqual(pim.size, (180, 320))
+
+                # Rotated MP4 through ensure_audio_track + ensure_webview_playable_mp4 (mpeg4 transcode) + GIF
+                rot90_m4 = tdir / "rot90_m4.mp4"
+                m4_raw = tdir / "m4_raw.mp4"
+                subprocess.run(
+                    [
+                        str(exe), "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=15",
+                        "-t", "0.5", "-c:v", "mpeg4", str(m4_raw),
+                    ],
+                    check=True,
+                )
+                subprocess.run(
+                    [
+                        str(exe), "-y", "-hide_banner", "-loglevel", "error",
+                        "-display_rotation:v:0", "90", "-i", str(m4_raw), "-c", "copy", str(rot90_m4),
+                    ],
+                    check=True,
+                )
+                self.assertTrue(ensure_audio_track(rot90_m4, ffmpeg_path=exe))
+                did_tx, _ = ensure_webview_playable_mp4(rot90_m4, ffmpeg_path=exe)
+                self.assertTrue(did_tx)
+                tx_info = probe_video_info(rot90_m4, ffmpeg_path=exe)
+                self.assertEqual((tx_info["width"], tx_info["height"]), (180, 320))
+                self.assertTrue(tx_info["has_audio"])
+
+                # Audio-first WebM (0:0 opus audio, 0:1 vp8 video) works across probe/poster/gif/webview
+                af_webm = tdir / "audio_first.webm"
+                subprocess.run(
+                    [
+                        str(exe), "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "sine=frequency=440:duration=0.5",
+                        "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=15",
+                        "-t", "0.5", "-map", "0:a:0", "-map", "1:v:0",
+                        "-c:a", "libopus", "-c:v", "libvpx", "-pix_fmt", "yuv420p", str(af_webm),
+                    ],
+                    check=True,
+                )
+                af_info = probe_video_info(af_webm, ffmpeg_path=exe)
+                self.assertEqual((af_info["width"], af_info["height"]), (160, 120))
+                self.assertTrue(af_info["has_audio"])
+                af_gif = transcode_mp4_to_gif(af_webm, tdir / "af.gif", ffmpeg_path=exe, fps=8, width=160)
+                with Image.open(af_gif) as gim:
+                    self.assertEqual(gim.size, (160, 120))
+
+                # Real AES-128 + fMP4 (#EXT-X-MAP) + BYTERANGE fMP4 HLS remuxes
+                hls_aes = tdir / "hls_aes"
+                hls_aes.mkdir()
+                kpath = hls_aes / "key_1.key"
+                kpath.write_bytes(b"0123456789abcdef")
+                kinfo = hls_aes / "keyinfo.txt"
+                kinfo.write_text(f"key_1.key\n{kpath}\n00000000000000000000000000000001\n", encoding="utf-8")
+                subprocess.run(
+                    [
+                        str(exe), "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=15", "-t", "0.8",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        "-hls_time", "0.5", "-hls_playlist_type", "vod",
+                        "-hls_key_info_file", str(kinfo),
+                        "-hls_segment_filename", "seg_%03d.ts", "local.m3u8",
+                    ],
+                    cwd=str(hls_aes),
+                    check=True,
+                )
+                out_aes = remux_hls_to_mp4(hls_aes / "local.m3u8", tdir / "out_aes.mp4", ffmpeg_path=exe)
+                self.assertEqual(probe_video_info(out_aes, ffmpeg_path=exe)["width"], 160)
+
+                hls_fmp4 = tdir / "hls_fmp4"
+                hls_fmp4.mkdir()
+                subprocess.run(
+                    [
+                        str(exe), "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=15", "-t", "0.8",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        "-hls_time", "0.5", "-hls_playlist_type", "vod",
+                        "-hls_segment_type", "fmp4", "-hls_flags", "single_file",
+                        "-hls_segment_filename", "single.mp4", "local.m3u8",
+                    ],
+                    cwd=str(hls_fmp4),
+                    check=True,
+                )
+                out_fmp4 = remux_hls_to_mp4(hls_fmp4 / "local.m3u8", tdir / "out_fmp4.mp4", ffmpeg_path=exe)
+                self.assertEqual(probe_video_info(out_fmp4, ffmpeg_path=exe)["width"], 160)
+
+    def test_wave4_hls_parser_bypasses_separate_audio_and_probe_isolation(self) -> None:
+        from unittest.mock import patch
+        from app.video_transcoder import (
+            _parse_hls_attr_uri,
+            _validate_local_m3u8_safety,
+            download_hls_to_local_dir,
+            remux_hls_to_mp4,
+        )
+
+        # 1. Quoted comma inside URI preserved cleanly
+        self.assertEqual(
+            _parse_hls_attr_uri('#EXT-X-KEY:METHOD=AES-128,URI="https://cdn.example/k?a=1,2&b=3"'),
+            "https://cdn.example/k?a=1,2&b=3",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            secret = tdir / "secret.key"
+            secret.write_bytes(b"0123456789abcdef")
+            iso = tdir / "iso"
+            iso.mkdir()
+            (iso / "seg.ts").write_bytes(b"\x47" * 188)
+
+            # 2. FFmpeg ff_parse_key_value parser-differential bypasses MUST ALL be rejected locally & remotely
+            local_bypass_lines = [
+                '#EXT-X-KEY:METHOD=AES-128,KEYFORMAT="a\\"b",URI="../secret.key",Z="c\\"d"',
+                '#EXT-X-KEY:METHOD=AES-128 URI="../secret.key"',
+                '#EXT-X-KEY:METHOD=AES-128\tURI="../secret.key"',
+                '#EXT-X-KEY:METHOD=AES-128\x0cURI="../secret.key"',
+                '#EXT-X-KEY:METHOD=AES-128\x0bURI="../secret.key"',
+                "#EXT-X-KEY:METHOD=AES-128,KEYFORMAT='a,URI=\"../secret.key\",Z='b",
+                "#EXT-X-KEY:METHOD=AES-128,KEYFORMAT='a,URI=\"../secret.key\",Z=1'",
+                '#EXT-X-KEY:METHOD=AES-128,KEYFORMAT="a"URI="../secret.key"',
+                '#EXT-X-KEY:METHOD=AES-128,KEYFORMAT=a"b,URI="../secret.key"',
+                '#EXT-X-KEY:METHOD=AES-128,URI="\\.\\./secret.key"',
+                '#EXT-X-KEY:METHOD=AES-128,URI="seg.key",Z="abc\\',
+            ]
+            for idx, key_ln in enumerate(local_bypass_lines):
+                p = iso / f"atk_{idx}.m3u8"
+                p.write_text(f"#EXTM3U\n{key_ln}\nseg.ts\n#EXT-X-ENDLIST\n", encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"Local HLS bypass #{idx} must be blocked: {key_ln!r}"):
+                    _validate_local_m3u8_safety(p)
+
+            remote_bypass_lines = [
+                '#EXT-X-KEY:METHOD=AES-128,KEYFORMAT="a\\"b",URI="file:///C:/secret.key",Z="c\\"d"',
+                '#EXT-X-KEY:METHOD=AES-128 URI="file:///C:/secret.key"',
+                "#EXT-X-KEY:METHOD=AES-128,KEYFORMAT='a,URI=\"file:///C:/secret.key\",Z=1'",
+                '#EXT-X-KEY:METHOD=AES-128,KEYFORMAT="a"URI="file:///C:/secret.key"',
+                '#EXT-X-MAP:CUSTOM="x\\"y",URI="file:///C:/init.mp4",Z="p\\"q"',
+            ]
+            for idx, key_ln in enumerate(remote_bypass_lines):
+                p = tdir / f"rem_atk_{idx}.m3u8"
+                p.write_text(f"#EXTM3U\n{key_ln}\nhttps://cdn.example/seg.ts\n#EXT-X-ENDLIST\n", encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"Remote HLS bypass #{idx} must be blocked: {key_ln!r}"):
+                    download_hls_to_local_dir(p, "https://cdn.example/list.m3u8", tdir / f"dl_atk_{idx}")
+                self.assertFalse((tdir / f"dl_atk_{idx}").exists())
+
+            # 3. Quoted commas in remote URI + redirected variant preserving query tokens + separate #EXT-X-MEDIA audio rendition
+            master = tdir / "master_av.m3u8"
+            master.write_text(
+                "#EXTM3U\n"
+                '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Main",DEFAULT=YES,URI="audio/eng.m3u8?at=1,2"\n'
+                '#EXT-X-STREAM-INF:BANDWIDTH=2500000,AUDIO="aud"\n'
+                "video/hi.m3u8?vt=99\n",
+                encoding="utf-8",
+            )
+            dl_seen: list[str] = []
+
+            def _fake_av_dl(url: str, out_path: Path, **kw: object) -> dict[str, object]:
+                dl_seen.append(url)
+                if url == "https://api.example/hls/video/hi.m3u8?vt=99":
+                    out_path.write_text(
+                        '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="k.key?a=1,2"\n#EXTINF:1,\nv0.ts?sv=1\n#EXT-X-ENDLIST\n',
+                        encoding="utf-8",
+                    )
+                    return {"bytes_size": 80, "final_url": "https://cdn.example/v2/hi.m3u8?vt=99&edge=1"}
+                if url == "https://api.example/hls/audio/eng.m3u8?at=1,2":
+                    out_path.write_text("#EXTM3U\n#EXTINF:1,\na0.aac?sa=2\n#EXT-X-ENDLIST\n", encoding="utf-8")
+                    return {"bytes_size": 40, "final_url": "https://cdn.example/a2/eng.m3u8?at=1,2"}
+                out_path.write_bytes(b"\x47" * 188)
+                return {"bytes_size": 188, "final_url": url}
+
+            with patch("app.cloud_media.download_media_safely", side_effect=_fake_av_dl):
+                lm, has_c = download_hls_to_local_dir(master, "https://api.example/hls/master.m3u8", tdir / "dl_av")
+            self.assertTrue(has_c)
+            self.assertEqual(
+                dl_seen,
+                [
+                    "https://api.example/hls/video/hi.m3u8?vt=99",
+                    "https://cdn.example/v2/k.key?a=1,2",
+                    "https://cdn.example/v2/v0.ts?sv=1",
+                    "https://api.example/hls/audio/eng.m3u8?at=1,2",
+                    "https://cdn.example/a2/a0.aac?sa=2",
+                ],
+            )
+            self.assertTrue(_validate_local_m3u8_safety(lm))
+            self.assertIn('URI="audio.m3u8"', lm.read_text(encoding="utf-8"))
+            self.assertIn("video.m3u8", lm.read_text(encoding="utf-8"))
+
+            # 4. probe_video_info: integer rotation, -270.00 degrees, multi-video/audio/subtitle/Stream-group isolation,
+            #    and spoofed audio line inside stream Metadata comment
+            fake_vid = tdir / "stub.mp4"
+            fake_vid.write_bytes(b"\x00\x00\x00\x18ftypisom")
+            cases_probe = [
+                (
+                    "int_90",
+                    "Input #0, mov,mp4, from 's.mp4':\n  Duration: 00:00:01.00\n"
+                    "  Stream #0:0: Video: h264, yuv420p, 320x180, 15 fps\n"
+                    "    Side data:\n      displaymatrix: rotation of 90 degrees\n",
+                    (180, 320),
+                    False,
+                ),
+                (
+                    "neg_270",
+                    "Input #0, mov,mp4, from 's.mp4':\n  Duration: 00:00:01.00\n"
+                    "  Stream #0:0: Video: h264, yuv420p, 320x180, 15 fps\n"
+                    "    Side data:\n      Display Matrix: rotation of -270.00 degrees\n",
+                    (180, 320),
+                    False,
+                ),
+                (
+                    "stream1_bleed_and_stream_group",
+                    "Input #0, mov,mp4, from 's.mp4':\n  Duration: 00:00:01.00\n"
+                    "  Stream #0:0: Video: h264, yuv420p, 320x180, 15 fps\n"
+                    "    Metadata:\n      comment : hello\n              :   Stream #0:9: Audio: aac, 44100 Hz\n"
+                    "  Stream group #0:0:\n"
+                    "    Side data:\n      displaymatrix: rotation of 90.00 degrees\n"
+                    "  Stream #0:1: Video: h264, yuv420p, 320x180, 15 fps\n"
+                    "    Side data:\n      displaymatrix: rotation of 90.00 degrees\n"
+                    "  Stream #0:2: Subtitle: mov_text\n"
+                    "    Side data:\n      displaymatrix: rotation of 90.00 degrees\n",
+                    (320, 180),
+                    False,
+                ),
+            ]
+            for label, stderr_txt, exp_dims, exp_audio in cases_probe:
+                with (
+                    patch("app.video_transcoder._require_ffmpeg", return_value=Path("ffmpeg")),
+                    patch(
+                        "app.video_transcoder._run_ffmpeg",
+                        return_value=subprocess.CompletedProcess(["ffmpeg"], 1, stdout="", stderr=stderr_txt),
+                    ),
+                ):
+                    info = probe_video_info(fake_vid)
+                self.assertEqual((info["width"], info["height"]), exp_dims, label)
+                self.assertEqual(info["has_audio"], exp_audio, label)
+
+            # 5. Real FFmpeg: silent MKV with spoofed Stream Audio in COMMENT + end-to-end separate audio HLS download & remux
+            exe = find_ffmpeg_executable()
+            if exe is not None:
+                spoof_mkv = tdir / "spoof_meta.mkv"
+                subprocess.run(
+                    [
+                        str(exe), "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=15", "-t", "0.4",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        "-metadata:s:v:0", "comment=note\n  Stream #0:1: Audio: aac, 44100 Hz",
+                        str(spoof_mkv),
+                    ],
+                    check=True,
+                )
+                s_info = probe_video_info(spoof_mkv, ffmpeg_path=exe)
+                self.assertEqual((s_info["width"], s_info["height"]), (160, 120))
+                self.assertFalse(s_info["has_audio"])
+
+                # Build real separate video + audio HLS playlists and remux through download_hls_to_local_dir -> remux_hls_to_mp4
+                src_hls = tdir / "src_sep_hls"
+                src_hls.mkdir()
+                subprocess.run(
+                    [
+                        str(exe), "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=15", "-t", "0.6",
+                        "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                        "-hls_time", "0.5", "-hls_playlist_type", "vod",
+                        "-hls_segment_filename", "v_%03d.ts", "vid.m3u8",
+                    ],
+                    cwd=str(src_hls),
+                    check=True,
+                )
+                subprocess.run(
+                    [
+                        str(exe), "-y", "-hide_banner", "-loglevel", "error",
+                        "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100", "-t", "0.6",
+                        "-c:a", "aac", "-b:a", "64k",
+                        "-hls_time", "0.5", "-hls_playlist_type", "vod",
+                        "-hls_segment_filename", "a_%03d.ts", "aud.m3u8",
+                    ],
+                    cwd=str(src_hls),
+                    check=True,
+                )
+                src_master = src_hls / "master.m3u8"
+                src_master.write_text(
+                    "#EXTM3U\n"
+                    '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="g1",NAME="A",DEFAULT=YES,URI="aud.m3u8"\n'
+                    '#EXT-X-STREAM-INF:BANDWIDTH=1000000,AUDIO="g1"\n'
+                    "vid.m3u8\n",
+                    encoding="utf-8",
+                )
+
+                def _local_serve(url: str, out_path: Path, **kw: object) -> dict[str, object]:
+                    fname = Path(urllib.parse.urlsplit(url).path).name
+                    data = (src_hls / fname).read_bytes()
+                    out_path.write_bytes(data)
+                    return {"bytes_size": len(data), "final_url": url}
+
+                import urllib.parse
+
+                with patch("app.cloud_media.download_media_safely", side_effect=_local_serve):
+                    dl_master, _ = download_hls_to_local_dir(src_master, "https://cdn.example/master.m3u8", tdir / "dl_real_sep")
+                out_sep = remux_hls_to_mp4(dl_master, tdir / "real_sep.mp4", ffmpeg_path=exe)
+                sep_info = probe_video_info(out_sep, ffmpeg_path=exe)
+                self.assertEqual((sep_info["width"], sep_info["height"]), (160, 120))
+                self.assertTrue(sep_info["has_audio"])
+
+            # 6. Leading space / line-2 BOM before `#` and quoted whitespace/single-quote URI differentials MUST be blocked
+            for idx_b, bad_m3u8 in enumerate(
+                (
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:1,\n #/../../outside.mp4\n#EXT-X-ENDLIST\n",
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:1,\n\ufeff#/../../outside.mp4\n#EXT-X-ENDLIST\n",
+                    "#EXTM3U\n#EXT-X-TARGETDURATION:10\n#EXTINF:1,\n seg0.ts\n#EXT-X-ENDLIST\n",
+                    "#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI='seg.key'\n#EXTINF:1,\nseg0.ts\n#EXT-X-ENDLIST\n",
+                    '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI=" seg.key"\n#EXTINF:1,\nseg0.ts\n#EXT-X-ENDLIST\n',
+                    '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="\x0bseg.key"\n#EXTINF:1,\nseg0.ts\n#EXT-X-ENDLIST\n',
+                )
+            ):
+                p_bad = tdir / f"bad_ws_{idx_b}.m3u8"
+                p_bad.write_text(bad_m3u8, encoding="utf-8")
+                with self.assertRaises(ValueError, msg=f"Expected rejection for case {idx_b}: {bad_m3u8!r}"):
+                    _validate_local_m3u8_safety(p_bad)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ import inspect
 import io
 import os
 import re
+import sys
 import threading
 import time
 import urllib.parse
@@ -13,7 +14,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from PIL import Image, ImageOps
+from PIL import Image, ImageChops, ImageOps
 
 from app import cloud_http as _cloud_http
 from app.cloud_http import (
@@ -28,7 +29,9 @@ from app.cloud_http import (
     strip_sensitive_headers,
     validate_target_url,
 )
-from app.cloud_parsers import _unescape_url_entities, sniff_magic_bytes
+from app.cloud_parsers import _unescape_url_entities, normalize_float_image_to_l, sniff_magic_bytes
+
+_ORIG_RESOLVE_SAFE_PUBLIC_IPS = resolve_safe_public_ips
 
 MAX_CLOUD_IMAGE_BYTES = 30 * 1024 * 1024
 MAX_CLOUD_VIDEO_BYTES = 300 * 1024 * 1024
@@ -255,7 +258,10 @@ def _ensure_pillow_image_decoders() -> None:
 
 
 def _origin_str(url: str) -> str:
-    p = urllib.parse.urlsplit(url)
+    try:
+        p = urllib.parse.urlsplit(url)
+    except ValueError:
+        return ""
     host = (p.hostname or "").strip()
     if not p.scheme or not host:
         return ""
@@ -391,11 +397,21 @@ def download_media_safely(
     dst.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dst.with_name(f".{dst.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.part")
     origin_src_url = api_base if api_base else cur_url
-    origin_0 = normalized_origin_key(origin_src_url)
-    origin_0_parsed = urllib.parse.urlsplit(origin_src_url)
+    try:
+        origin_0 = normalized_origin_key(origin_src_url)
+        origin_0_parsed = urllib.parse.urlsplit(origin_src_url)
+        prev_scheme = urllib.parse.urlsplit(cur_url).scheme.lower()
+    except ValueError as exc:
+        raise RuntimeError("云端媒体下载地址格式无效，已拦截。") from exc
     origin_0_scheme = origin_0_parsed.scheme.lower()
     origin_0_port = _effective_port(origin_0_parsed)
-    keep_origins_norm = {normalized_origin_key(o) for o in (keep_auth_origins or ()) if (o or "").strip()}
+    keep_origins_norm = set()
+    for o in (keep_auth_origins or ()):
+        if (o or "").strip():
+            try:
+                keep_origins_norm.add(normalized_origin_key(o))
+            except ValueError:
+                pass
     origin_is_lan = _host_is_private_lan_hint(origin_src_url)
     # Only allow private-LAN media fetches when `allow_private_lan` is on AND either no api_base was given
     # or `api_base` itself lives on private LAN (prevents a public API from returning or redirecting into LAN).
@@ -403,7 +419,6 @@ def download_media_safely(
     base_headers = dict(headers) if headers else {}
     base_headers.setdefault("User-Agent", DEFAULT_USER_AGENT)
     cur_allow_loopback = bool(allow_loopback)
-    prev_scheme = urllib.parse.urlparse(cur_url).scheme.lower()
     open_fn = stream_opener if stream_opener is not None else safe_http_stream
     resolve_fn = ip_resolver if ip_resolver is not None else resolve_safe_public_ips
     loopback_fn = loopback_checker if loopback_checker is not None else is_loopback_host
@@ -454,7 +469,10 @@ def download_media_safely(
             rem_wall = deadline - time.monotonic()
             if rem_wall <= 0:
                 raise RuntimeError("下载云端媒体超过总时长上限，已中止。")
-            parsed_cur = urllib.parse.urlsplit(cur_url)
+            try:
+                parsed_cur = urllib.parse.urlsplit(cur_url)
+            except ValueError as exc:
+                raise RuntimeError("云端媒体下载地址格式无效，已拦截。") from exc
             cur_scheme = parsed_cur.scheme.lower()
             if cur_scheme not in ("http", "https"):
                 raise RuntimeError("云端媒体下载地址只允许 http 或 https 链接。")
@@ -489,15 +507,21 @@ def download_media_safely(
                         allow_loopback=cur_allow_loopback,
                         allow_private_lan=hop_allow_lan,
                     )
-                    if probe_res.status in ("FAKE_IP_PROXY_ONLY", "DNS_FAILED") and should_use_proxy(cur_url):
+                    if probe_res.status == "FAKE_IP_PROXY_ONLY" and should_use_proxy(cur_url):
                         safe_ips = [""]
                     else:
                         raise RuntimeError("云端媒体下载地址未通过安全校验（已拦截内网或非法地址）。")
             else:
+                patched_resolver = (
+                    resolve_safe_public_ips
+                    if resolve_safe_public_ips is not _ORIG_RESOLVE_SAFE_PUBLIC_IPS
+                    else None
+                )
                 _use_proxy, safe_ips, block_reason = resolve_request_targets(
                     cur_url,
                     allow_loopback=cur_allow_loopback,
                     allow_private_lan=hop_allow_lan,
+                    ip_resolver=patched_resolver,
                 )
                 if not safe_ips:
                     raise RuntimeError(block_reason or "云端媒体下载地址未通过安全校验（已拦截内网或非法地址）。")
@@ -569,6 +593,7 @@ def download_media_safely(
                     continue
                 raise
 
+            body_exc_info: tuple[Any, Any, Any] = (None, None, None)
             try:
                 resp = resp_entered
                 status = resp.status_code
@@ -576,7 +601,11 @@ def download_media_safely(
                     loc = resp.headers.get("Location")
                     if not loc:
                         raise RuntimeError(f"云端媒体地址返回重定向（HTTP {status}）但缺少目标地址。")
-                    cur_url = sanitize_download_url(urllib.parse.urljoin(cur_url, loc), api_base=api_base)
+                    try:
+                        joined_loc = urllib.parse.urljoin(cur_url, loc)
+                    except ValueError as exc:
+                        raise RuntimeError("云端媒体重定向地址格式无效，已拦截。") from exc
+                    cur_url = sanitize_download_url(joined_loc, api_base=api_base)
                     # Reset Referer probe candidates for the new redirected origin
                     referer_idx = 0
                     referer_cands = _build_referer_candidates(cur_url, api_base)
@@ -753,6 +782,8 @@ def download_media_safely(
                                     early_magic_checked = True
 
                             fh.write(chunk)
+                            rem_sock = min(120.0, eff_idle_timeout, max(0.05, deadline - now_mono))
+                            _cloud_http._set_raw_socket_timeout(resp, rem_sock)
                             if progress_cb:
                                 if expected_len > 0:
                                     pct = min(98, 86 + int((received_this_hop / expected_len) * 12))
@@ -816,7 +847,22 @@ def download_media_safely(
                     raise RuntimeError("云端图片文件头校验未通过（不是有效的图片格式），已拒绝保存。")
 
                 suggested_filename = parse_content_disposition_filename(str(resp.headers.get("Content-Disposition") or ""))
-                os.replace(tmp_path, dst)
+                last_replace_err: OSError | None = None
+                for rep_attempt in range(3):
+                    try:
+                        os.replace(tmp_path, dst)
+                        last_replace_err = None
+                        break
+                    except PermissionError as exc:
+                        last_replace_err = exc
+                        if rep_attempt < 2:
+                            time.sleep(0.05 * (rep_attempt + 1))
+                            continue
+                    except OSError as exc:
+                        last_replace_err = exc
+                        break
+                if last_replace_err is not None:
+                    raise RuntimeError(f"目标媒体文件正在被其他程序占用，无法保存：{last_replace_err}") from last_replace_err
                 return {
                     "path": dst,
                     "bytes_size": total,
@@ -827,8 +873,11 @@ def download_media_safely(
                     "truncated": truncated,
                     "suggested_filename": suggested_filename,
                 }
+            except BaseException:
+                body_exc_info = sys.exc_info()
+                raise
             finally:
-                resp_cm.__exit__(None, None, None)
+                resp_cm.__exit__(*body_exc_info)
         raise RuntimeError("云端媒体下载地址跳转次数过多。")
     except Exception:
         try:
@@ -876,15 +925,32 @@ def decode_and_save_image_atomic(
             im = ImageOps.exif_transpose(im)
             if im.mode == "CMYK":
                 im = im.convert("RGB")
-            elif im.mode in ("RGBA", "LA") or "transparency" in im.info:
-                rgba = im.convert("RGBA")
-                bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-                im = Image.alpha_composite(bg, rgba).convert("RGB")
             elif im.mode in ("I;16", "I;16L", "I;16B", "I;16N", "I"):
+                trans_val = im.info.get("transparency")
+                if isinstance(trans_val, bytes) and len(trans_val) == 2:
+                    byte_order = "little" if im.mode == "I;16L" else (sys.byteorder if im.mode == "I;16N" else "big")
+                    trans_val = int.from_bytes(trans_val, byte_order)
                 im_i = im.convert("I") if im.mode != "I" else im
                 _lo, hi = im_i.getextrema()
                 scale = (1.0 / 256.0) if hi > 255 else 1.0
-                im = im_i.point(lambda v: v * scale).convert("L").convert("RGB")
+                im_l = im_i.point(lambda v, sc=scale: v * sc).convert("L")
+                if isinstance(trans_val, int) and not isinstance(trans_val, bool):
+                    pos = im_i.point(lambda v, tv=trans_val: v - tv).convert("L")
+                    neg = im_i.point(lambda v, tv=trans_val: tv - v).convert("L")
+                    alpha_mask = ImageChops.lighter(pos, neg).point(lambda d: 0 if d == 0 else 255)
+                    im_l = Image.composite(im_l, Image.new("L", im_l.size, 255), alpha_mask)
+                im_l.info.pop("transparency", None)
+                im = im_l.convert("RGB")
+            elif im.mode == "F":
+                im = normalize_float_image_to_l(im).convert("RGB")
+            elif im.mode == "La":
+                rgba = im.convert("LA").convert("RGBA")
+                bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                im = Image.alpha_composite(bg, rgba).convert("RGB")
+            elif im.mode in ("RGBA", "LA", "PA", "RGBa") or "transparency" in im.info:
+                rgba = im.convert("RGBA")
+                bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                im = Image.alpha_composite(bg, rgba).convert("RGB")
             elif im.mode != "RGB":
                 im = im.convert("RGB")
             im.save(tmp_path, "PNG")

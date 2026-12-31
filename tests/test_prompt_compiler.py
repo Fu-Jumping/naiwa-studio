@@ -1963,6 +1963,521 @@ class TestPromptCompiler(unittest.TestCase):
             _expect_vm_fail(lambda d: d["providers"][0]["models"][1].pop("max_ref_images"))
             _expect_vm_fail(lambda d: d["providers"][0]["models"][1]["pricing"]["rates"].pop("720P_silent"))
 
+    def test_presets_loader_hardened_schema_and_path_validation(self) -> None:
+        # resolve_path rejects empty/whitespace and out-of-repo paths; get_variant ignores malformed custom entries
+        with self.assertRaises(ValueError):
+            self.presets.resolve_path("")
+        with self.assertRaises(ValueError):
+            self.presets.resolve_path("   ")
+        with self.assertRaises(ValueError):
+            self.presets.resolve_path("../outside.png")
+        self.assertEqual(
+            self.presets.get_variant("naiwa", custom_chars=["bad_entry", {"no_id": 1}])["id"],  # type: ignore[list-item]
+            "naiwa",
+        )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            shutil.copytree(REPO_ROOT / "presets", tmp_root / "presets")
+
+            # Malformed JSON includes filename in ValueError
+            bad_p = tmp_root / "presets" / "styles.json"
+            orig_styles = bad_p.read_text(encoding="utf-8")
+            try:
+                bad_p.write_text("{broken json", encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "styles\\.json"):
+                    load_presets(tmp_root)
+            finally:
+                bad_p.write_text(orig_styles, encoding="utf-8")
+
+            def _expect_fail(fname: str, mutator) -> None:
+                p = tmp_root / "presets" / fname
+                orig = p.read_text(encoding="utf-8")
+                try:
+                    data = json.loads(orig)
+                    mutator(data)
+                    p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                    with self.assertRaises(ValueError, msg=f"Expected ValueError for {fname}"):
+                        load_presets(tmp_root)
+                finally:
+                    p.write_text(orig, encoding="utf-8")
+
+            _expect_fail("variants.json", lambda d: d["variants"][0].__setitem__("sheet_path", "   "))
+            _expect_fail("variants.json", lambda d: d["custom_template"].__setitem__("base_options", ["ghost_char"]))
+            _expect_fail("variants.json", lambda d: d["custom_template"].__setitem__("sheet_prompt_pattern", "missing placeholders"))
+            _expect_fail("styles.json", lambda d: d["styles"][0].__setitem__("board_path", ""))
+            _expect_fail("styles.json", lambda d: d["styles"][0].__setitem__("recommended_ratio", "99:1"))
+            _expect_fail("actions.json", lambda d: d["actions"][1].__setitem__("hand_use", "three"))
+            _expect_fail("actions.json", lambda d: d["actions"][1].pop("armless_text"))
+            _expect_fail("actions.json", lambda d: d["actions"][1].pop("quadruped_text"))
+            _expect_fail("actions.json", lambda d: d["actions"][1].__setitem__("category", "bad_cat"))
+            _expect_fail("outfits.json", lambda d: next(o for o in d["outfits"] if o.get("needs_hands") != "none").pop("placed_text"))
+            _expect_fail("outfits.json", lambda d: next(o for o in d["outfits"] if o.get("needs_hands") != "none").pop("armless_text"))
+            _expect_fail("outfits.json", lambda d: d["outfits"][1].__setitem__("category", "bad_cat"))
+            _expect_fail("params.json", lambda d: d["creation_types"][0].__setitem__("default_ratio", "7:7"))
+            _expect_fail("params.json", lambda d: d["caption_styles"][1].__setitem__("mode", "bogus"))
+            _expect_fail("params.json", lambda d: d["defaults"].__setitem__("gen_mode", "bogus"))
+            _expect_fail("params.json", lambda d: d["defaults"].__setitem__("scene_id", "azure_lake"))
+
+    def test_compiler_input_robustness_video_prompt_and_visual_regression_cli(self) -> None:
+        from PIL import Image
+        from app.prompt_compiler import compile_cloud_instruction, compile_video_prompt
+        from tools.visual_regression import run as vr_run
+
+        # 1. custom_style_text=None falls back cleanly instead of AttributeError
+        t_none_custom = compile_generation_tasks(
+            CompileRequest(char_ids=["naiwa"], style_mode="custom", custom_style_text=None),  # type: ignore[arg-type]
+            self.presets,
+        )[0]
+        self.assertEqual(t_none_custom.reference_strategy, "custom_single_canvas")
+        self.assertIn("自然高清摄影质感", t_none_custom.instruction)
+
+        # 2. Non-string request fields and bare-string/non-list char_ids raise clean ValueError (not AttributeError/TypeError)
+        for bad_req in (
+            CompileRequest(char_ids="naiwa"),  # type: ignore[arg-type]
+            CompileRequest(char_ids=123),  # type: ignore[arg-type]
+            CompileRequest(char_ids=[123]),  # type: ignore[list-item]
+            CompileRequest(char_ids=["naiwa"], scene_text=123),  # type: ignore[arg-type]
+            CompileRequest(char_ids=["naiwa"], style_id=123),  # type: ignore[arg-type]
+            CompileRequest(char_ids=["naiwa"], action_preset_id=123),  # type: ignore[arg-type]
+            CompileRequest(char_ids=["naiwa"], outfit_preset_id=123),  # type: ignore[arg-type]
+            CompileRequest(char_ids=["naiwa"], scene_preset_id=123),  # type: ignore[arg-type]
+            CompileRequest(char_ids=["naiwa"], ratio=123),  # type: ignore[arg-type]
+            CompileRequest(char_ids=["naiwa"], quality=123),  # type: ignore[arg-type]
+        ):
+            with self.assertRaises(ValueError):
+                compile_generation_tasks(bad_req, self.presets)
+
+        # 3. enhance_scene_prompt punctuation-only input has no leading comma and stays idempotent; non-str raises ValueError
+        for punct in ("...!", "！？", "，，。"):
+            e1 = enhance_scene_prompt(punct)
+            self.assertFalse(e1.startswith("，"), f"Leading comma for {punct!r}: {e1!r}")
+            self.assertEqual(e1, enhance_scene_prompt(e1))
+        with self.assertRaises(ValueError):
+            enhance_scene_prompt(123)  # type: ignore[arg-type]
+
+        # 4. compile_video_prompt skips None (no accidental "None" -> naiwa injection), rejects bare str & non-str args
+        v_none = compile_video_prompt(self.presets, ["naidan", None], strict=False)  # type: ignore[list-item]
+        self.assertIn("无手臂光滑圆润体态", v_none["prompt"])
+        self.assertIn("hands", v_none["negative_prompt"])  # pure armless, NOT polluted by fallback biped naiwa!
+        with self.assertRaises(ValueError):
+            compile_video_prompt(self.presets, ["naidan", None], strict=True)  # type: ignore[list-item]
+        with self.assertRaises(ValueError):
+            compile_video_prompt(self.presets, "naidan", strict=False)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            compile_video_prompt(self.presets, ["naiwa"], mode=123)  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            compile_video_prompt(self.presets, ["naiwa"], custom_motion=123)  # type: ignore[arg-type]
+
+        # 5. compile_cloud_instruction supports_refs=False strips ref-mode "绝对不要照搬 ... 的构图或原有景物"
+        t_ref = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                style_mode="ref",
+                style_ref_path=REPO_ROOT / "assets" / "styles" / "shuimo_ink.jpg",
+                scene_text="竹林品茶",
+                ratio="4:3",
+            ),
+            self.presets,
+        )[0]
+        noref_txt = compile_cloud_instruction(t_ref, protocol="openai_generations", dropped_blank_canvas=True, supports_refs=False)
+        self.assertNotIn("绝对不要照搬", noref_txt)
+
+        # 6. _describe_style_ref_visual_cues scales 16-bit grayscale ref accurately (dark gray != bright white)
+        with tempfile.TemporaryDirectory() as tmp:
+            p16 = Path(tmp) / "ref16.png"
+            Image.new("I;16", (64, 64), 16000).save(p16)
+            t16 = compile_generation_tasks(
+                CompileRequest(char_ids=["naiwa"], style_mode="ref", style_ref_path=p16, scene_text="散步"),
+                self.presets,
+            )[0]
+            self.assertIn("黑白灰单色", t16.slots_used.get("style_cues", ""))
+            self.assertNotIn("留白浅底", t16.slots_used.get("style_cues", ""))
+
+            # 7. visual_regression/run.py CLI validation, non-colliding dry-run, and error exit codes
+            out_root = Path(tmp) / "vr_out"
+            rc1 = vr_run.main(["--dry-run", "--limit", "2", "--out", str(out_root)])
+            rc2 = vr_run.main(["--dry-run", "--limit", "1", "--out", str(out_root)])
+            self.assertEqual(rc1, 0)
+            self.assertEqual(rc2, 0)
+            run_dirs = sorted(p for p in out_root.iterdir() if p.is_dir())
+            self.assertEqual(len(run_dirs), 2, "Back-to-back dry runs should not collide")
+            self.assertTrue((run_dirs[0] / "manifest.json").is_file())
+            self.assertTrue((run_dirs[0] / "index.html").is_file())
+            self.assertEqual(vr_run.main(["--dry-run", "--cases", "does_not_exist", "--out", str(out_root)]), 2)
+            self.assertEqual(vr_run.main(["--dry-run", "--limit", "-1", "--out", str(out_root)]), 2)
+            self.assertEqual(vr_run.main(["--dry-run", "--quality", "bogus", "--out", str(out_root)]), 2)
+
+            # Dry-run must not initialize StudioStorage, and compile errors must return non-zero exit code 1
+            from unittest import mock
+
+            with mock.patch.object(vr_run, "StudioStorage", side_effect=AssertionError("dry-run touched StudioStorage")):
+                self.assertEqual(vr_run.main(["--dry-run", "--limit", "1", "--out", str(out_root)]), 0)
+            with mock.patch.object(vr_run, "compile_generation_tasks", side_effect=ValueError("simulated compile error")):
+                self.assertEqual(vr_run.main(["--dry-run", "--limit", "1", "--out", str(out_root)]), 1)
+
+    def test_wave2_ref_modes_legacy_custom_char_and_vr_regressions(self) -> None:
+        from unittest import mock
+        from PIL import Image
+        from app.prompt_compiler import _describe_style_ref_visual_cues
+        from tools.visual_regression import run as vr_run
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+
+            # 1. _describe_style_ref_visual_cues scales 32-bit int (I), 32-bit float (F), and La accurately
+            p_i32 = td / "ref_i32.tiff"
+            Image.new("I", (32, 32), 32768).save(p_i32)
+            cues_i32 = _describe_style_ref_visual_cues(p_i32)
+            self.assertIn("黑白灰单色", cues_i32)
+            self.assertNotIn("留白浅底", cues_i32)
+
+            p_f32 = td / "ref_f32_bright.tiff"
+            Image.new("F", (32, 32), 0.9).save(p_f32)
+            cues_f32 = _describe_style_ref_visual_cues(p_f32)
+            self.assertIn("留白浅底", cues_f32)
+
+            im_la = Image.new("LA", (32, 32), (100, 128)).convert("La")
+            with mock.patch("PIL.Image.open", return_value=im_la):
+                cues_la = _describe_style_ref_visual_cues(td / "fake_la.png")
+                self.assertTrue(bool(cues_la), "La premultiplied grayscale ref should produce visual cues")
+
+            # 2. Non-str/non-Path style_ref_path raises ValueError (not TypeError)
+            with self.assertRaises(ValueError):
+                compile_generation_tasks(
+                    CompileRequest(char_ids=["naiwa"], style_mode="ref", style_ref_path=123),  # type: ignore[arg-type]
+                    self.presets,
+                )
+
+            # 3. Legacy custom character dict without identity_anchor compiles cleanly; missing sheet_path raises ValueError
+            legacy_ok = [{"id": "custom_legacy", "name": "奶旧版", "sheet_path": "assets/characters/naiwa/sheet.png"}]
+            t_leg = compile_generation_tasks(
+                CompileRequest(char_ids=["custom_legacy"], scene_text="海边散步"),
+                self.presets,
+                custom_chars=legacy_ok,
+            )[0]
+            self.assertIn("奶旧版", t_leg.instruction)
+            legacy_no_sheet = [{"id": "custom_nosheet", "name": "奶缺图"}]
+            with self.assertRaises(ValueError):
+                compile_generation_tasks(
+                    CompileRequest(char_ids=["custom_nosheet"], scene_text="海边散步"),
+                    self.presets,
+                    custom_chars=legacy_no_sheet,
+                )
+
+            # 4. visual_regression/run.py numeric suffix ordering, empty --cases rejection, seed=0 & backslash URL fix
+            ord_root = td / "vr_ord"
+            for name in ("20261231-004410", "20261231-004410_1", "20261231-004410_2", "20261231-004410_10"):
+                d = ord_root / name
+                d.mkdir(parents=True)
+                (d / "manifest.json").write_text('{"cases": []}', encoding="utf-8")
+            cur_d = ord_root / "20261231-004410_11"
+            cur_d.mkdir()
+            prev = vr_run._find_previous_run(ord_root, cur_d)
+            self.assertIsNotNone(prev)
+            self.assertEqual(prev[0].name, "20261231-004410_10")
+
+            self.assertEqual(vr_run.main(["--dry-run", "--cases", "", "--out", str(td / "vr_empty")]), 2)
+            self.assertEqual(vr_run.main(["--dry-run", "--cases", " , , ", "--out", str(td / "vr_commas")]), 2)
+
+            bad_cases = td / "bad_cases.json"
+            bad_cases.write_text("{broken", encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "cases\\.json"):
+                vr_run._load_cases(bad_cases)
+
+            html_text = vr_run._render_compare_html(
+                {
+                    "runId": "r0",
+                    "version": "1.0",
+                    "gitHead": "abc",
+                    "channel": "local_qwen",
+                    "quality": "turbo",
+                    "dryRun": False,
+                    "cases": [
+                        {
+                            "id": "c0",
+                            "desc": "seed zero",
+                            "seed": 0,
+                            "items": [
+                                {
+                                    "label": "t",
+                                    "instruction": "hi",
+                                    "image": "sub\\c0_0.png",
+                                    "elapsedSec": 0.5,
+                                    "error": None,
+                                }
+                            ],
+                        }
+                    ],
+                },
+                None,
+                None,
+            )
+            self.assertIn("种子 0 ", html_text)
+            self.assertIn('src="sub/c0_0.png"', html_text)
+
+    def test_wave3_control_chars_legacy_char_vr_ordering_and_cases_validation(self) -> None:
+        import struct
+        from unittest import mock
+        from PIL import Image
+        from app.prompt_compiler import _describe_style_ref_visual_cues, compile_video_prompt, resolve_auto_scene
+        from tools.visual_regression import run as vr_run
+
+        # 1. Control chars (NUL/ESC/BEL) & raw newlines are sanitized across image, video, enhance, and auto_scene
+        t_ctrl = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                style_mode="custom",
+                scene_text="海边\x00散步\r\n看日落\x1b[31m",
+                custom_style_text="水彩\x00\n油画\x07",
+            ),
+            self.presets,
+        )[0]
+        for bad_ch in ("\x00", "\r", "\n", "\x1b", "\x07"):
+            self.assertNotIn(bad_ch, t_ctrl.instruction)
+            self.assertNotIn(bad_ch, t_ctrl.style_name)
+        self.assertIn("海边散步 看日落[31m", t_ctrl.instruction)
+        self.assertIn("水彩 油画", t_ctrl.style_name)
+
+        _, auto_ctrl = resolve_auto_scene(
+            CompileRequest(char_ids=["naiwa"], style_id="azure_horizon", scene_text="\x00\r\n\x07"),
+            self.presets,
+        )
+        self.assertIsNotNone(auto_ctrl)
+        self.assertEqual(auto_ctrl["id"], "azure_lake")
+
+        v_ctrl = compile_video_prompt(self.presets, ["naiwa"], custom_motion="微笑\x00\r\n挥手\x1b")
+        for bad_ch in ("\x00", "\r", "\n", "\x1b"):
+            self.assertNotIn(bad_ch, v_ctrl["prompt"])
+        enh_ctrl = enhance_scene_prompt("吃火锅\x00\r\n")
+        self.assertNotIn("\x00", enh_ctrl)
+        self.assertNotIn("\n", enh_ctrl)
+        self.assertIn("川味火锅店", enh_ctrl)
+
+        # 2. Legacy custom char missing `name` compiles cleanly in single, group, batch, ref-mono, and video modes
+        legacy_no_name = [{"id": "custom_nn", "sheet_path": "assets/characters/naiwa/sheet.png"}]
+        t_s = compile_generation_tasks(
+            CompileRequest(char_ids=["custom_nn"], scene_text="海边拿着杯子"),
+            self.presets,
+            custom_chars=legacy_no_name,
+        )[0]
+        self.assertIn("custom_nn", t_s.instruction)
+        t_g = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa", "custom_nn", "naidan", "naigou"],
+                gen_mode="group",
+                scene_text="在公园拿着奶茶",
+                action_preset_id="wave_hello",
+                outfit_preset_id="milk_tea",
+            ),
+            self.presets,
+            custom_chars=legacy_no_name,
+        )[0]
+        self.assertIn("custom_nn", t_g.instruction)
+        v_nn = compile_video_prompt(self.presets, ["custom_nn"], mode="t2v", custom_chars=legacy_no_name)
+        self.assertIn("custom_nn", v_nn["prompt"])
+
+        # 3. Duplicate char_ids deduplicated cleanly; 5 unique chars rejected in group; mixed anatomy keeps non-bipeds safe
+        t_dup = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa", "naiwa", "naidan", "naigou", "naimao"],
+                gen_mode="group",
+                action_preset_id="happy_cheer",
+                outfit_preset_id="gift_box",
+            ),
+            self.presets,
+        )
+        self.assertEqual(t_dup[0].target_char_ids, ["naiwa", "naidan", "naigou", "naimao"])
+        with self.assertRaises(ValueError):
+            compile_generation_tasks(
+                CompileRequest(char_ids=["naiwa", "xiaonaiwa", "naidan", "naigou", "naimao"], gen_mode="group"),
+                self.presets,
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+
+            # 4. _describe_style_ref_visual_cues handles I;16B+2-byte tRNS, F+NaN/Inf, CMYK, P+tRNS, 1x1, and corrupt
+            im_16b = Image.frombytes("I;16B", (16, 16), struct.pack(">H", 0x0102) * 128 + struct.pack(">H", 0x4000) * 128)
+            im_16b.info["transparency"] = struct.pack(">H", 0x0102)
+            with mock.patch("PIL.Image.open", return_value=im_16b):
+                cues_16b = _describe_style_ref_visual_cues(td / "fake_16b.png")
+                self.assertTrue(bool(cues_16b))
+
+            p_f_nan = td / "ref_f_nan.tiff"
+            im_fn = Image.new("F", (16, 16), float("nan"))
+            im_fn.putpixel((0, 0), float("inf"))
+            im_fn.save(p_f_nan)
+            self.assertTrue(bool(_describe_style_ref_visual_cues(p_f_nan)))
+
+            p_cmyk = td / "ref_cmyk.jpg"
+            Image.new("CMYK", (16, 16), (0, 255, 255, 0)).save(p_cmyk)
+            self.assertTrue(bool(_describe_style_ref_visual_cues(p_cmyk)))
+
+            p_ptrns = td / "ref_p_trns.png"
+            im_p = Image.new("P", (16, 16), 0)
+            im_p.putpalette([255, 0, 0, 0, 60, 180] + [0] * (768 - 6))
+            im_p.save(p_ptrns, transparency=0)
+            self.assertTrue(bool(_describe_style_ref_visual_cues(p_ptrns)))
+
+            p_tiny = td / "ref_1x1.png"
+            Image.new("RGB", (1, 1), (0, 50, 120)).save(p_tiny)
+            self.assertTrue(bool(_describe_style_ref_visual_cues(p_tiny)))
+
+            p_corrupt = td / "ref_corrupt.png"
+            p_corrupt.write_bytes(b"not-a-valid-image")
+            self.assertEqual(_describe_style_ref_visual_cues(p_corrupt), "")
+
+            # 5. visual_regression _find_previous_run prioritizes timestamp runs over custom/non-numeric dirs
+            mix_root = td / "vr_mix"
+            for name in ("20261231-004410", "20261231-004410_2", "20261231-004410_10", "baseline", "notes_2026", "z_old_backup"):
+                d = mix_root / name
+                d.mkdir(parents=True)
+                (d / "manifest.json").write_text('{"cases": []}', encoding="utf-8")
+            cur_mix = mix_root / "20261231-004411"
+            cur_mix.mkdir()
+            prev_mix = vr_run._find_previous_run(mix_root, cur_mix)
+            self.assertIsNotNone(prev_mix)
+            self.assertEqual(prev_mix[0].name, "20261231-004410_10")
+
+            # 6. cases.json validation rejects non-str char_ids, case-insensitive dup IDs, bad optional types; null optional fields work cleanly
+            for bad_payload in (
+                '[{"id": "c1", "seed": 1, "char_ids": [123]}]',
+                '[{"id": "c1", "seed": 1, "char_ids": [""]}]',
+                '[{"id": "CaseA", "seed": 1, "char_ids": ["naiwa"]}, {"id": "casea", "seed": 2, "char_ids": ["naiwa"]}]',
+                '[{"id": "c1", "seed": 1, "char_ids": ["naiwa"], "scene_text": 123}]',
+            ):
+                p_bad = td / "bad_c.json"
+                p_bad.write_text(bad_payload, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    vr_run._load_cases(p_bad)
+
+            null_cases = td / "null_opt_cases.json"
+            null_cases.write_text(
+                '[{"id": "c_null", "seed": 0, "char_ids": ["naiwa"], "scene_text": null, "gen_mode": null, "creation_type": null, "style_mode": null, "ratio": null}]',
+                encoding="utf-8",
+            )
+            out_null = td / "vr_null_out"
+            with mock.patch.object(vr_run, "CASES_PATH", null_cases):
+                self.assertEqual(vr_run.main(["--dry-run", "--out", str(out_null)]), 0)
+            manifests = list(out_null.glob("*/manifest.json"))
+            self.assertEqual(len(manifests), 1)
+            inst_null = manifests[0].read_text(encoding="utf-8")
+            self.assertNotIn("None", inst_null)
+
+    def test_wave4_bidi_zerowidth_nel_sanitization_and_vr_bool_validation(self) -> None:
+        from unittest import mock
+        from app.prompt_compiler import _sanitize_prompt_text, compile_video_prompt, resolve_auto_scene
+        from tools.visual_regression import run as vr_run
+
+        # 1. Bidi overrides/isolates, zero-width chars, soft hyphens stripped; line breaks (incl. NEL \x85) -> single space
+        self.assertEqual(_sanitize_prompt_text("a\nb"), "a b")
+        self.assertEqual(_sanitize_prompt_text("a \n b"), "a b")
+        self.assertEqual(_sanitize_prompt_text("a\x85b"), "a b")
+        self.assertEqual(_sanitize_prompt_text("海边\u202e散步\u2066看日落\u2069\u200b\ufeff\u2060\u00ad"), "海边散步看日落")
+
+        # Zero-width/Bidi-only inputs act as empty so auto-scene triggers instead of emitting invisible text
+        for empty_like in ("\u200b", "\u202e", "\ufeff", "\u2066\u2069", "\u200e\u200f\u061c"):
+            _, auto = resolve_auto_scene(
+                CompileRequest(char_ids=["naiwa"], style_id="azure_horizon", scene_text=empty_like),
+                self.presets,
+            )
+            self.assertIsNotNone(auto, f"Expected auto-scene for {empty_like!r}")
+            self.assertEqual(auto["id"], "azure_lake")
+
+        # Zero-width chars embedded inside keywords cannot bypass lighting-yield or anatomy guardrails
+        t_night = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                style_id="azure_horizon",
+                scene_text="深\u200b夜海边\u202e散步\u2066看星\u2069",
+            ),
+            self.presets,
+        )[0]
+        self.assertTrue(any(c["type"] == "lighting_yielded" for c in t_night.conflicts_resolved))
+        for bad_c in ("\u200b", "\u202e", "\u2066", "\u2069"):
+            self.assertNotIn(bad_c, t_night.instruction)
+
+        t_arm = compile_generation_tasks(
+            CompileRequest(char_ids=["naidan"], style_id="pastel_mist", scene_text="拿\u200b着咖啡杯"),
+            self.presets,
+        )[0]
+        self.assertTrue(any(c["type"] == "anatomy_action_adapted" for c in t_arm.conflicts_resolved))
+        self.assertNotIn("拿着", t_arm.instruction)
+
+        # Custom char name/identity_anchor and video custom_motion also strip Bidi/zero-width/NEL
+        dirty_custom = [{
+            "id": "custom_dirty",
+            "name": "奶\u202e蛙\x00\n怪",
+            "sheet_path": "assets/characters/naiwa/sheet.png",
+            "identity_anchor": "圆润\u200b奶蛙\x85角色",
+        }]
+        t_dirty = compile_generation_tasks(
+            CompileRequest(char_ids=["custom_dirty"], scene_text="a\x85b"),
+            self.presets,
+            custom_chars=dirty_custom,
+        )[0]
+        self.assertIn("奶蛙 怪", t_dirty.instruction)
+        self.assertIn("圆润奶蛙 角色", t_dirty.instruction)
+        self.assertIn("a b", t_dirty.instruction)
+        for bad_c in ("\u202e", "\u200b", "\x00", "\n", "\x85"):
+            self.assertNotIn(bad_c, t_dirty.instruction)
+
+        v_bidi = compile_video_prompt(self.presets, ["naiwa"], custom_motion="微笑\u202e\x85挥手\u2066")
+        self.assertIn("微笑 挥手", v_bidi["prompt"])
+        for bad_c in ("\u202e", "\u2066", "\x85"):
+            self.assertNotIn(bad_c, v_bidi["prompt"])
+
+        # Group anchor, anatomy_hint, and video t2v/r2v anchor paths MUST also strip control/Bidi/zero-width chars
+        dirty_quad = [
+            {
+                "id": "custom_quad_dirty",
+                "name": "奶猫\u202e甲",
+                "anatomy": "quadruped",
+                "identity_anchor": "奶猫\u200b锚点\x00\x85\n细节",
+                "anatomy_hint": "四足\u202e趴着\u200b\x00\n不穿鞋",
+                "sheet_path": "assets/characters/naiwa/sheet.png",
+            }
+        ]
+        t_grp_dirty = compile_generation_tasks(
+            CompileRequest(char_ids=["naiwa", "custom_quad_dirty"], gen_mode="group", scene_text="草坪"),
+            self.presets,
+            custom_chars=dirty_quad,
+        )[0]
+        t_quad_dirty = compile_generation_tasks(
+            CompileRequest(char_ids=["custom_quad_dirty"], gen_mode="single", scene_text="草坪"),
+            self.presets,
+            custom_chars=dirty_quad,
+        )[0]
+        v_t2v_dirty = compile_video_prompt(self.presets, ["custom_quad_dirty"], mode="t2v", custom_chars=dirty_quad)
+        for txt in (t_grp_dirty.instruction, t_quad_dirty.instruction, v_t2v_dirty["prompt"]):
+            for bad_c in ("\u202e", "\u200b", "\x00", "\n", "\x85", "\ufeff"):
+                self.assertNotIn(bad_c, txt)
+
+        # 2. visual_regression _load_cases validates bool fields and preserves default=True when auto_yield_light is null
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            for bad_bool_json in (
+                '[{"id": "c1", "seed": 1, "char_ids": ["naiwa"], "force_preset_lighting": "false"}]',
+                '[{"id": "c1", "seed": 1, "char_ids": ["naiwa"], "auto_yield_light": 1}]',
+            ):
+                p_bad = td / "bad_bool.json"
+                p_bad.write_text(bad_bool_json, encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    vr_run._load_cases(p_bad)
+
+            null_bool_cases = td / "null_bool_cases.json"
+            null_bool_cases.write_text(
+                '[{"id": "c_nb", "seed": 1, "char_ids": ["naiwa"], "style_id": "azure_horizon", '
+                '"scene_text": "深夜海边", "auto_yield_light": null, "force_preset_lighting": null}]',
+                encoding="utf-8",
+            )
+            out_nb = td / "vr_nb_out"
+            with mock.patch.object(vr_run, "CASES_PATH", null_bool_cases):
+                self.assertEqual(vr_run.main(["--dry-run", "--out", str(out_nb)]), 0)
+            manifest = json.loads(next(out_nb.glob("*/manifest.json")).read_text(encoding="utf-8"))
+            self.assertEqual(manifest["cases"][0]["items"][0]["referenceStrategy"], "custom_single_canvas")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -216,14 +216,14 @@
     --seg-track-bg: light-dark(var(--seg-track-bg-light), var(--seg-track-bg-dark));
     --seg-active-bg: light-dark(var(--seg-active-bg-light), var(--seg-active-bg-dark));
     --seg-active-fg: light-dark(var(--seg-active-fg-light), var(--seg-active-fg-dark));
-    --seg-active-shadow: light-dark(var(--seg-active-shadow-light), var(--seg-active-shadow-dark));
+    --seg-active-shadow: 0 1px 3px light-dark(rgba(15, 23, 42, 0.16), rgba(0, 0, 0, 0.3));
     --seg-sub-bg: light-dark(var(--seg-sub-bg-light), var(--seg-sub-bg-dark));
     --seg-sub-fg: light-dark(var(--seg-sub-fg-light), var(--seg-sub-fg-dark));
     --switch-on: light-dark(var(--switch-on-light), var(--switch-on-dark));
     --ok: light-dark(var(--ok-light), var(--ok-dark));
     --amber: light-dark(var(--amber-light), var(--amber-dark));
     --danger: light-dark(var(--danger-light), var(--danger-dark));
-    --canvas-shadow: light-dark(var(--shadow-light), var(--shadow-dark));
+    --canvas-shadow: 0 1px 3px light-dark(rgba(15, 23, 42, 0.06), rgba(0, 0, 0, 0.34)), 0 12px 32px light-dark(rgba(15, 23, 42, 0.05), rgba(0, 0, 0, 0.34));
     --scrollbar-thumb: light-dark(#9aa3b2, #4b5565);
     --composer-tray-bg: light-dark(var(--composer-tray-bg-light), var(--composer-tray-bg-dark));
     --composer-slot-bg: light-dark(var(--composer-slot-bg-light), var(--composer-slot-bg-dark));

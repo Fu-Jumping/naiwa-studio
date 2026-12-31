@@ -8,12 +8,14 @@ import ctypes
 import hashlib
 import json
 import logging
+import math
 import os
 import platform
 import re
 import shutil
 import string
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -612,6 +614,7 @@ def inspect_qil_doctor(qil_path: Path) -> dict[str, Any]:
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         res = subprocess.run(
             [str(qil_path), "doctor"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -643,9 +646,10 @@ def inspect_qil_doctor(qil_path: Path) -> dict[str, Any]:
 def _parse_float_safe(raw: str) -> float:
     clean = (raw or "").strip().replace(",", ".")
     try:
-        return float(clean)
+        val = float(clean)
     except ValueError:
         return 0.0
+    return val if (math.isfinite(val) and val >= 0.0) else 0.0
 
 
 def _detect_system_ram_gb() -> float:
@@ -692,28 +696,36 @@ def _detect_non_nvidia_gpus() -> list[dict[str, Any]]:
     """Detect AMD / Intel / other Vulkan-capable GPUs via Windows WMI (`Win32_VideoController`)."""
     if platform.system() != "Windows":
         return []
-    pwsh = shutil.which("pwsh")
-    if not pwsh:
+    shell_exe = shutil.which("pwsh") or shutil.which("powershell")
+    if not shell_exe:
+        win_dir = os.environ.get("WINDIR", r"C:\Windows")
+        cand_ps = Path(win_dir) / "System32" / "WindowsPowerShell" / "v1.0" / "powershell.exe"
+        if cand_ps.is_file():
+            shell_exe = str(cand_ps)
+    if not shell_exe:
         return []
     try:
         res = subprocess.run(
             [
-                pwsh,
+                shell_exe,
                 "-NoProfile",
                 "-Command",
+                "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false); "
                 "Get-CimInstance Win32_VideoController | Select-Object Name,AdapterRAM,DriverVersion | ConvertTo-Json -Compress",
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
             errors="replace",
-            timeout=3,
+            timeout=5,
             check=False,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
-        if res.returncode != 0 or not res.stdout.strip():
+        raw_out = (res.stdout or "").lstrip("\ufeff").strip()
+        if res.returncode != 0 or not raw_out:
             return []
-        parsed = json.loads(res.stdout.strip())
+        parsed = json.loads(raw_out)
         items = parsed if isinstance(parsed, list) else ([parsed] if isinstance(parsed, dict) else [])
     except (OSError, ValueError, subprocess.TimeoutExpired):
         return []
@@ -737,10 +749,17 @@ def _detect_non_nvidia_gpus() -> list[dict[str, Any]]:
         else:
             vendor = "other"
         raw_ram = item.get("AdapterRAM")
-        ram_bytes = int(raw_ram) if isinstance(raw_ram, (int, float)) and raw_ram > 0 else 0
+        ram_bytes = (
+            int(raw_ram)
+            if isinstance(raw_ram, (int, float))
+            and not isinstance(raw_ram, bool)
+            and math.isfinite(raw_ram)
+            and raw_ram > 0
+            else 0
+        )
         vram_gb = round(ram_bytes / (1024**3), 1) if ram_bytes > 0 else 0.0
-        # WMI AdapterRAM is a 32-bit unsigned int capped at ~4.0 GiB on Windows
-        vram_capped = ram_bytes >= 0xFFFF0000
+        # WMI AdapterRAM is a 32-bit unsigned int capped near 4.0 GiB (commonly 0xFFF00000 or 0xFFFFFFFF)
+        vram_capped = ram_bytes >= 0xFFE00000
         intel_igpu_name = (
             any(tok in low for tok in ("uhd", "hd graphics", "raptorlake", "alderlake", "tigerlake", "meteorlake"))
             or ("iris" in low and "arc" not in low)
@@ -854,6 +873,7 @@ def _detect_gpu() -> dict[str, Any]:
                 "--query-gpu=name,memory.total,memory.free,driver_version",
                 "--format=csv,noheader,nounits",
             ],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -924,8 +944,11 @@ def _detect_disk_recommendation(repo_root: Path) -> dict[str, Any]:
             except OSError:
                 continue
     else:
-        usage = shutil.disk_usage(repo_root)
-        drives.append({"drive": str(repo_root), "free_gb": round(usage.free / (1024**3), 1), "is_system": True})
+        try:
+            usage = shutil.disk_usage(repo_root)
+            drives.append({"drive": str(repo_root), "free_gb": round(usage.free / (1024**3), 1), "is_system": True})
+        except OSError:
+            pass
 
     non_sys = [d for d in drives if not d["is_system"]]
     best = max(non_sys, key=lambda d: d["free_gb"]) if non_sys else (drives[0] if drives else {"drive": str(repo_root), "free_gb": 0.0})
@@ -1116,14 +1139,17 @@ def _clean_upstream_snippet(raw_text: str, *, max_len: int = 120) -> str:
 
 _BFL_ID_WORD_RE = re.compile(r"\b(?:task|request|job)?_?id\b", re.IGNORECASE)
 _WIN_RESERVED_DEVICE_NAMES: frozenset[str] = frozenset(
-    {"con", "prn", "aux", "nul"}
-    | {f"com{i}" for i in range(1, 10)}
-    | {f"lpt{i}" for i in range(1, 10)}
+    {"con", "prn", "aux", "nul", "conin$", "conout$"}
+    | {f"com{i}" for i in range(0, 10)}
+    | {f"lpt{i}" for i in range(0, 10)}
 )
+_WIN_ILLEGAL_NAME_CHARS = set('<>:"/\\|?*')
 
 
 def _is_unsafe_win_filename(name: str) -> bool:
     if not name or name.endswith((" ", ".")):
+        return True
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in _WIN_ILLEGAL_NAME_CHARS for ch in name):
         return True
     stem = name.split(".", 1)[0].rstrip(" .").casefold()
     return stem in _WIN_RESERVED_DEVICE_NAMES
@@ -2086,7 +2112,23 @@ _MAX_SDCPP_ZIP_ENTRIES = 200
 _MAX_SDCPP_ZIP_FILE_BYTES = 256 * 1024 * 1024
 _MAX_SDCPP_ZIP_TOTAL_BYTES = 512 * 1024 * 1024
 _MAX_SDCPP_ZIP_RATIO = 100.0
-_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+|\*)/(\d+|\*)$", re.IGNORECASE)
+_MAX_UNKNOWN_DOWNLOAD_BYTES = 512 * 1024 * 1024
+_CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+
+
+def _replace_file_with_retry(src: Path, dst: Path, *, attempts: int = 8) -> None:
+    last_err: OSError | None = None
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            if not (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32, 33)):
+                raise
+            last_err = exc
+            time.sleep(0.02 * (attempt + 1))
+    if last_err is not None:
+        raise last_err
 
 
 def _sha256_file(path: Path) -> str:
@@ -2104,15 +2146,88 @@ def _norm_zip_entry_key(name: str) -> str:
     return unicodedata.normalize("NFC", name).rstrip(" .").casefold()
 
 
+def _unlink_file_with_retry(path: Path, *, attempts: int = 8) -> None:
+    last_err: OSError | None = None
+    for attempt in range(attempts):
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except OSError as exc:
+            if not (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32, 33)):
+                raise
+            last_err = exc
+            time.sleep(0.02 * (attempt + 1))
+    if last_err is not None:
+        raise last_err
+
+
+def _commit_staged_files_atomic(
+    staged_files: list[Path],
+    dst_resolved: Path,
+    staging_resolved: Path,
+    *,
+    exe_staged_name: str,
+    cancel_event: threading.Event | None = None,
+    cancel_msg: str = "已取消解压",
+) -> None:
+    """Move staged files into `dst_resolved` with executable-last ordering and rollback on failure/cancel."""
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError(cancel_msg)
+    ordered = [f for f in staged_files if f.name != exe_staged_name] + [
+        f for f in staged_files if f.name == exe_staged_name
+    ]
+    backup_dir = Path(tempfile.mkdtemp(prefix=".rollback_bak_", dir=str(staging_resolved.parent)))
+    replaced_backups: list[tuple[Path, Path]] = []
+    created_targets: list[Path] = []
+    try:
+        try:
+            for idx, src_file in enumerate(ordered):
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError(cancel_msg)
+                dst_file = dst_resolved / src_file.name
+                if _has_junction_or_unc_ancestor(dst_file):
+                    raise ValueError(f"目标路径包含不安全的符号链接或目录联接：{dst_file.name}")
+                if dst_file.is_dir():
+                    raise ValueError(f"目标路径已被同名文件夹占用：{dst_file.name}")
+                if dst_file.exists():
+                    bak_file = backup_dir / f"{idx}_{src_file.name}.bak"
+                    shutil.copy2(dst_file, bak_file)
+                    _replace_file_with_retry(src_file, dst_file)
+                    replaced_backups.append((dst_file, bak_file))
+                else:
+                    _replace_file_with_retry(src_file, dst_file)
+                    created_targets.append(dst_file)
+        except BaseException:
+            for dst_file in reversed(created_targets):
+                try:
+                    _unlink_file_with_retry(dst_file)
+                except OSError:
+                    pass
+            for dst_file, bak_file in reversed(replaced_backups):
+                try:
+                    if bak_file.is_file():
+                        _replace_file_with_retry(bak_file, dst_file)
+                except OSError:
+                    pass
+            raise
+    finally:
+        shutil.rmtree(backup_dir, ignore_errors=True)
+
+
 def _extract_sdcpp_zip_safe(
     zip_path: Path,
     dst_dir: Path,
     *,
     allowed_exe_names: set[str] | None = None,
     missing_label: str = "sd-cli.exe",
+    cancel_event: threading.Event | None = None,
 ) -> Path:
-    """Safely extract a binary archive via staging dir with Zip Slip, Zip-bomb, symlink & NFC/NFD collision guards."""
+    """Safely extract a binary archive via staging dir with Zip Slip, Zip-bomb, symlink, cancel & rollback guards."""
     target_names = allowed_exe_names if allowed_exe_names is not None else ALLOWED_SDCPP_NAMES
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("已取消引擎解压")
+    if _has_junction_or_unc_ancestor(dst_dir):
+        raise ValueError("安全限制：解压目标目录不能经过符号链接、目录联接或网络共享路径")
     dst_dir.mkdir(parents=True, exist_ok=True)
     dst_resolved = dst_dir.resolve()
     staging_dir = Path(tempfile.mkdtemp(prefix=".sdcpp_extract_", dir=str(dst_resolved.parent)))
@@ -2127,14 +2242,16 @@ def _extract_sdcpp_zip_safe(
             # Pre-scan central directory to catch duplicates & Unicode NFC/NFD collisions before writing (CS-NET-06)
             valid_entries: list[tuple[zipfile.ZipInfo, str]] = []
             for info in zf.infolist():
-                if info.is_dir():
-                    continue
-                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
-                    continue
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("已取消引擎解压")
                 entry_count += 1
                 if entry_count > _MAX_SDCPP_ZIP_ENTRIES:
                     raise ValueError(f"压缩包文件数量超过安全上限（{_MAX_SDCPP_ZIP_ENTRIES}）")
                 member_name = info.filename.replace("\\", "/")
+                if info.is_dir() or member_name.endswith("/"):
+                    continue
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                    continue
                 if (
                     not member_name
                     or member_name.startswith("/")
@@ -2164,6 +2281,8 @@ def _extract_sdcpp_zip_safe(
                 file_written = 0
                 with zf.open(info, "r") as src_fh, open(target, "wb") as out_fh:
                     while True:
+                        if cancel_event is not None and cancel_event.is_set():
+                            raise InterruptedError("已取消引擎解压")
                         chunk = src_fh.read(65536)
                         if not chunk:
                             break
@@ -2171,19 +2290,38 @@ def _extract_sdcpp_zip_safe(
                         total_written += len(chunk)
                         if file_written > _MAX_SDCPP_ZIP_FILE_BYTES or total_written > _MAX_SDCPP_ZIP_TOTAL_BYTES:
                             raise ValueError("压缩包解压体积超过安全上限")
+                        if info.compress_size > 0 and file_written > 1024 * 1024:
+                            if (file_written / float(info.compress_size)) > _MAX_SDCPP_ZIP_RATIO:
+                                raise ValueError(f"压缩包实际解压比异常（疑似炸弹文件）：{info.filename}")
                         out_fh.write(chunk)
                 staged_files.append(target)
-                if _norm_zip_entry_key(flat_name) in target_names:
-                    if platform.system() != "Windows":
+                norm_flat = _norm_zip_entry_key(flat_name)
+                if norm_flat in target_names:
+                    is_win = platform.system() == "Windows"
+                    if not is_win:
                         target.chmod(target.stat().st_mode | 0o755)
-                    exe_staged_name = flat_name
+                    if exe_staged_name is None or (
+                        is_win
+                        and norm_flat.endswith(".exe")
+                        and not _norm_zip_entry_key(exe_staged_name).endswith(".exe")
+                    ) or (
+                        not is_win
+                        and not norm_flat.endswith(".exe")
+                        and _norm_zip_entry_key(exe_staged_name).endswith(".exe")
+                    ):
+                        exe_staged_name = flat_name
 
         if exe_staged_name is None:
             raise RuntimeError(f"解压后的压缩包中未找到 {missing_label} 程序文件")
 
-        # Move validated files into dst_dir only after the entire archive passes checks
-        for src_file in staged_files:
-            os.replace(src_file, dst_resolved / src_file.name)
+        _commit_staged_files_atomic(
+            staged_files,
+            dst_resolved,
+            staging_resolved,
+            exe_staged_name=exe_staged_name,
+            cancel_event=cancel_event,
+            cancel_msg="已取消引擎解压",
+        )
         exe_final = (dst_resolved / exe_staged_name).resolve()
         if not exe_final.is_file():
             raise RuntimeError(f"解压后的压缩包中未找到 {missing_label} 程序文件")
@@ -2216,11 +2354,13 @@ def _extract_ffmpeg_zip_safe(
     *,
     cancel_event: threading.Event | None = None,
 ) -> Path:
-    """Safely extract ffmpeg executable (+ sibling DLL/LICENSE files) with Zip Slip, bomb & cancel guards."""
+    """Safely extract ffmpeg executable (+ sibling DLL/LICENSE files) with Zip Slip, bomb, cancel & rollback guards."""
     from app.video_transcoder import ALLOWED_FFMPEG_NAMES
 
     if cancel_event is not None and cancel_event.is_set():
         raise InterruptedError("已取消 FFmpeg 解压")
+    if _has_junction_or_unc_ancestor(dst_dir):
+        raise ValueError("安全限制：FFmpeg 解压目标目录不能经过符号链接、目录联接或网络共享路径")
     dst_dir.mkdir(parents=True, exist_ok=True)
     dst_resolved = dst_dir.resolve()
     staging_dir = Path(tempfile.mkdtemp(prefix=".ffmpeg_extract_", dir=str(dst_resolved.parent)))
@@ -2237,14 +2377,14 @@ def _extract_ffmpeg_zip_safe(
             for info in zf.infolist():
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("已取消 FFmpeg 解压")
-                if info.is_dir():
-                    continue
-                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
-                    continue
                 entry_count += 1
                 if entry_count > _MAX_FFMPEG_ZIP_ENTRIES:
                     raise ValueError(f"FFmpeg 压缩包文件数量超过安全上限（{_MAX_FFMPEG_ZIP_ENTRIES}）")
                 member_name = info.filename.replace("\\", "/")
+                if info.is_dir() or member_name.endswith("/"):
+                    continue
+                if ((info.external_attr >> 16) & 0o170000) == 0o120000:
+                    continue
                 if (
                     not member_name
                     or member_name.startswith("/")
@@ -2290,22 +2430,37 @@ def _extract_ffmpeg_zip_safe(
                         total_written += len(chunk)
                         if file_written > _MAX_FFMPEG_ZIP_FILE_BYTES or total_written > _MAX_FFMPEG_ZIP_TOTAL_BYTES:
                             raise ValueError("FFmpeg 压缩包解压体积超过安全上限")
+                        if info.compress_size > 0 and file_written > 1024 * 1024:
+                            if (file_written / float(info.compress_size)) > _MAX_FFMPEG_ZIP_RATIO:
+                                raise ValueError(f"FFmpeg 压缩包实际解压比异常：{info.filename}")
                         out_fh.write(chunk)
                 staged_files.append(target)
                 if norm_key in ALLOWED_FFMPEG_NAMES:
-                    if platform.system() != "Windows":
+                    is_win = platform.system() == "Windows"
+                    if not is_win:
                         target.chmod(target.stat().st_mode | 0o755)
-                    exe_staged_name = flat_name
+                    if exe_staged_name is None or (
+                        is_win
+                        and norm_key.endswith(".exe")
+                        and not _norm_zip_entry_key(exe_staged_name).endswith(".exe")
+                    ) or (
+                        not is_win
+                        and not norm_key.endswith(".exe")
+                        and _norm_zip_entry_key(exe_staged_name).endswith(".exe")
+                    ):
+                        exe_staged_name = flat_name
 
         if exe_staged_name is None:
             raise RuntimeError("解压后的 FFmpeg 压缩包中未找到 ffmpeg.exe 程序文件")
 
-        if cancel_event is not None and cancel_event.is_set():
-            raise InterruptedError("已取消 FFmpeg 解压")
-        for src_file in staged_files:
-            if cancel_event is not None and cancel_event.is_set():
-                raise InterruptedError("已取消 FFmpeg 解压")
-            os.replace(src_file, dst_resolved / src_file.name)
+        _commit_staged_files_atomic(
+            staged_files,
+            dst_resolved,
+            staging_resolved,
+            exe_staged_name=exe_staged_name,
+            cancel_event=cancel_event,
+            cancel_msg="已取消 FFmpeg 解压",
+        )
         exe_final = (dst_resolved / exe_staged_name).resolve()
         if not exe_final.is_file():
             raise RuntimeError("解压后的 FFmpeg 压缩包中未找到 ffmpeg.exe 程序文件")
@@ -2444,6 +2599,12 @@ class LocalSetupRunner:
         if clean_runtime and not _is_safe_models_dir(clean_runtime):
             raise ValueError("运行环境保存目录必须是本机固定硬盘上的绝对路径（不支持网络共享路径）")
 
+        th = threading.Thread(
+            target=self._run,
+            args=(qil_path, clean_models, clean_runtime, source, speed),
+            name="naiwa-local-setup",
+            daemon=True,
+        )
         with self._lock:
             if self._sealed:
                 raise RuntimeError("软件正在关闭，已拒绝启动新的本地安装任务")
@@ -2471,16 +2632,18 @@ class LocalSetupRunner:
                 "startedAt": time.time(),
                 "finishedAt": 0.0,
             }
-
-        th = threading.Thread(
-            target=self._run,
-            args=(qil_path, clean_models, clean_runtime, source, speed),
-            name="naiwa-local-setup",
-            daemon=True,
-        )
-        with self._lock:
             self._thread = th
-        th.start()
+            try:
+                th.start()
+            except Exception as exc:
+                self._state.update(
+                    running=False,
+                    status="failed",
+                    error=str(exc)[:260],
+                    finishedAt=time.time(),
+                )
+                self._thread = None
+                raise
         return self.get_status()
 
     def _run(
@@ -2515,6 +2678,8 @@ class LocalSetupRunner:
         kwargs: dict[str, Any] = {}
         if platform.system() == "Windows":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        elif os.name != "nt":
+            kwargs["start_new_session"] = True
         proc: subprocess.Popen[bytes] | None = None
         last_lines: list[str] = []
         done_steps: set[str] = set()
@@ -2766,6 +2931,20 @@ class LocalSetupRunner:
             tasks.append((mk, str(spec["label"]), dest, int(spec["expected_bytes"])))
 
         total_steps = max(1, len(tasks))
+        th = threading.Thread(
+            target=self._run_sdcpp,
+            args=(
+                tasks,
+                Path(clean_models),
+                Path(clean_sdcpp_dir),
+                source,
+                existing_sdcpp,
+                zip_url_override,
+                model_url_builder,
+            ),
+            name="naiwa-sdcpp-setup",
+            daemon=True,
+        )
         with self._lock:
             if self._sealed:
                 raise RuntimeError("软件正在关闭，已拒绝启动新的本地安装任务")
@@ -2784,6 +2963,7 @@ class LocalSetupRunner:
                 "downloadedGb": _measure_models_downloaded_gb(Path(clean_models)),
                 "runtimeDir": clean_sdcpp_dir,
                 "modelsDir": clean_models,
+                "qilPath": "",
                 "sdcppPath": str(existing_sdcpp) if existing_sdcpp else "",
                 "ffmpegPath": "",
                 "source": source,
@@ -2792,24 +2972,18 @@ class LocalSetupRunner:
                 "startedAt": time.time(),
                 "finishedAt": 0.0,
             }
-
-        th = threading.Thread(
-            target=self._run_sdcpp,
-            args=(
-                tasks,
-                Path(clean_models),
-                Path(clean_sdcpp_dir),
-                source,
-                existing_sdcpp,
-                zip_url_override,
-                model_url_builder,
-            ),
-            name="naiwa-sdcpp-setup",
-            daemon=True,
-        )
-        with self._lock:
             self._thread = th
-        th.start()
+            try:
+                th.start()
+            except Exception as exc:
+                self._state.update(
+                    running=False,
+                    status="failed",
+                    error=str(exc)[:260],
+                    finishedAt=time.time(),
+                )
+                self._thread = None
+                raise
         return self.get_status()
 
     def _download_file_resumable(
@@ -2902,12 +3076,16 @@ class LocalSetupRunner:
                     timeout=(15, 60),
                 )
                 resp = cm.__enter__()
-                if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
-                    next_url = urllib.parse.urljoin(cur_url, resp.headers["Location"])
-                    cm.__exit__(None, None, None)
-                    cur_url = next_url
-                    continue
-                return cm, resp
+                try:
+                    if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
+                        next_url = urllib.parse.urljoin(cur_url, resp.headers["Location"])
+                        cm.__exit__(None, None, None)
+                        cur_url = next_url
+                        continue
+                    return cm, resp
+                except BaseException:
+                    cm.__exit__(*sys.exc_info())
+                    raise
             raise RuntimeError("下载地址重定向次数过多")
 
         for attempt in range(max_attempts):
@@ -2915,6 +3093,10 @@ class LocalSetupRunner:
                 raise InterruptedError("已取消下载")
             existing_size = part_path.stat().st_size if part_path.is_file() else 0
             saved_validator = _read_validator() if existing_size > 0 else ""
+            if existing_size > 0 and expected_bytes > 0 and existing_size > expected_bytes:
+                _clear_part_and_validator()
+                existing_size = 0
+                saved_validator = ""
             if existing_size > 0 and expected_bytes <= 0 and not saved_validator:
                 _clear_part_and_validator()
                 existing_size = 0
@@ -2930,15 +3112,18 @@ class LocalSetupRunner:
                 if resp.status_code == 416 and existing_size > 0:
                     if expected_bytes <= 0:
                         _clear_part_and_validator()
+                        last_err = RuntimeError("续传范围无效 (HTTP 416)")
                         continue
                     if existing_size != expected_bytes:
                         _clear_part_and_validator()
+                        last_err = RuntimeError("续传范围无效 (HTTP 416)")
                         continue
                     _verify_sha256_or_unlink(part_path)
-                    os.replace(part_path, dest_path)
+                    _replace_file_with_retry(part_path, dest_path)
                     validator_path.unlink(missing_ok=True)
                     return
 
+                max_allowed_bytes = expected_bytes if expected_bytes > 0 else _MAX_UNKNOWN_DOWNLOAD_BYTES
                 if resp.status_code == 206:
                     if existing_size <= 0:
                         raise RuntimeError("未发送续传请求却收到 HTTP 206 响应（Content-Range 异常）")
@@ -2947,15 +3132,43 @@ class LocalSetupRunner:
                     if not m_cr or int(m_cr.group(1)) != existing_size:
                         _clear_part_and_validator()
                         raise RuntimeError("续传响应 Content-Range 偏移不一致，已重置临时文件并重试")
+                    cr_end = int(m_cr.group(2))
+                    cr_total_raw = m_cr.group(3)
+                    cr_total = int(cr_total_raw) if cr_total_raw.isdigit() else 0
+                    if cr_end < existing_size or (cr_total > 0 and cr_end >= cr_total):
+                        _clear_part_and_validator()
+                        raise RuntimeError("续传响应 Content-Range 范围无效，已重置临时文件并重试")
+                    if expected_bytes > 0 and cr_total > 0 and cr_total != expected_bytes:
+                        _clear_part_and_validator()
+                        raise RuntimeError("续传响应总大小与预期不一致，已重置临时文件并重试")
+                    if cr_total > max_allowed_bytes or (cr_end + 1) > max_allowed_bytes:
+                        _clear_part_and_validator()
+                        decl = cr_total if cr_total > max_allowed_bytes else (cr_end + 1)
+                        raise RuntimeError(f"下载体积超出安全上限（声明 {decl} 字节，上限 {max_allowed_bytes} 字节）")
                     mode = "ab"
                     received = existing_size
                     content_len = _parse_content_length(resp.headers.get("Content-Length"))
-                    total_bytes = existing_size + content_len if content_len > 0 else expected_bytes
+                    cr_span = cr_end - existing_size + 1
+                    if content_len > 0 and content_len != cr_span:
+                        _clear_part_and_validator()
+                        raise RuntimeError("续传响应 Content-Length 与 Content-Range 范围不一致，已重置临时文件并重试")
+                    if cr_total > 0:
+                        total_bytes = cr_total
+                    elif content_len > 0:
+                        total_bytes = existing_size + content_len
+                    else:
+                        total_bytes = expected_bytes
                     _write_validator(resp)
                 elif resp.status_code == 200:
                     mode = "wb"
                     received = 0
                     content_len = _parse_content_length(resp.headers.get("Content-Length"))
+                    if content_len > max_allowed_bytes:
+                        _clear_part_and_validator()
+                        raise RuntimeError(f"下载体积超出安全上限（声明 {content_len} 字节，上限 {max_allowed_bytes} 字节）")
+                    if expected_bytes > 0 and content_len > 0 and content_len != expected_bytes:
+                        _clear_part_and_validator()
+                        raise RuntimeError(f"响应文件大小与预期不一致（声明 {content_len} 字节，期望 {expected_bytes} 字节）")
                     total_bytes = content_len if content_len > 0 else expected_bytes
                     _write_validator(resp)
                 else:
@@ -2965,14 +3178,18 @@ class LocalSetupRunner:
                     raise InterruptedError("已取消下载")
 
                 last_tick = 0.0
+                oversized = False
                 with open(part_path, mode) as fh:
                     for chunk in resp.iter_content(chunk_size=262_144):
                         if self._cancel.is_set():
                             raise InterruptedError("已取消下载")
                         if not chunk:
                             continue
-                        fh.write(chunk)
                         received += len(chunk)
+                        if received > max_allowed_bytes:
+                            oversized = True
+                            break
+                        fh.write(chunk)
                         now_t = time.time()
                         if now_t - last_tick >= 0.25:
                             last_tick = now_t
@@ -2985,8 +3202,13 @@ class LocalSetupRunner:
                                 self._state["downloadedGb"] = _measure_models_downloaded_gb(models_dir)
                                 self._state["stageText"] = f"正在下载 {label}（{got_mb:.1f} MB{tot_txt}）…"
                                 self._state["lastLine"] = f"download {dest_path.name} {got_mb:.1f}MB"
-                    fh.flush()
-                    os.fsync(fh.fileno())
+                    if not oversized:
+                        fh.flush()
+                        os.fsync(fh.fileno())
+
+                if oversized:
+                    _clear_part_and_validator()
+                    raise RuntimeError(f"下载体积超出安全上限（已收 {received} 字节，上限 {max_allowed_bytes} 字节）")
 
                 actual_size = part_path.stat().st_size if part_path.is_file() else 0
                 if expected_bytes > 0 and actual_size != expected_bytes:
@@ -2994,7 +3216,7 @@ class LocalSetupRunner:
                 if total_bytes > 0 and actual_size < total_bytes:
                     raise RuntimeError(f"下载未完成（已收 {actual_size} 字节，期望 {total_bytes} 字节）")
                 _verify_sha256_or_unlink(part_path)
-                os.replace(part_path, dest_path)
+                _replace_file_with_retry(part_path, dest_path)
                 validator_path.unlink(missing_ok=True)
                 return
             except InterruptedError:
@@ -3053,7 +3275,7 @@ class LocalSetupRunner:
                     with self._lock:
                         self._state["stageText"] = "正在解压低显存兼容引擎 (sd-cli.exe)…"
                     try:
-                        final_sdcpp_exe = _extract_sdcpp_zip_safe(dest_path, sdcpp_dir)
+                        final_sdcpp_exe = _extract_sdcpp_zip_safe(dest_path, sdcpp_dir, cancel_event=self._cancel)
                     finally:
                         dest_path.unlink(missing_ok=True)
                 else:
@@ -3139,6 +3361,12 @@ class LocalSetupRunner:
 
         zip_url = (zip_url_override or FFMPEG_WIN_LGPL_ZIP_URL).strip()
         target_dir = Path(clean_dir)
+        th = threading.Thread(
+            target=self._run_ffmpeg,
+            args=(target_dir, zip_url, bool(zip_url_override), expected_sha256, checksums_url_override),
+            name="naiwa-ffmpeg-setup",
+            daemon=True,
+        )
         with self._lock:
             if self._sealed:
                 raise RuntimeError("软件正在关闭，已拒绝启动新的本地安装任务")
@@ -3157,6 +3385,7 @@ class LocalSetupRunner:
                 "downloadedGb": 0.0,
                 "runtimeDir": clean_dir,
                 "modelsDir": "",
+                "qilPath": "",
                 "sdcppPath": "",
                 "ffmpegPath": "",
                 "source": "official",
@@ -3165,16 +3394,18 @@ class LocalSetupRunner:
                 "startedAt": time.time(),
                 "finishedAt": 0.0,
             }
-
-        th = threading.Thread(
-            target=self._run_ffmpeg,
-            args=(target_dir, zip_url, bool(zip_url_override), expected_sha256, checksums_url_override),
-            name="naiwa-ffmpeg-setup",
-            daemon=True,
-        )
-        with self._lock:
             self._thread = th
-        th.start()
+            try:
+                th.start()
+            except Exception as exc:
+                self._state.update(
+                    running=False,
+                    status="failed",
+                    error=str(exc)[:260],
+                    finishedAt=time.time(),
+                )
+                self._thread = None
+                raise
         return self.get_status()
 
     def _fetch_ffmpeg_checksum_sha256(self, checksums_url: str = FFMPEG_WIN_LGPL_CHECKSUMS_URL) -> str | None:
@@ -3574,15 +3805,24 @@ def inspect_environment(
         if platform.system() == "Windows"
         else str(Path.home() / "qwen-image-local")
     )
+    def _is_dir_safe(raw_path: str) -> bool:
+        if not raw_path:
+            return False
+        try:
+            return Path(raw_path).is_dir()
+        except OSError:
+            return False
+
     if effective_local_engine == "sdcpp" and sdcpp_models.get("models_dir"):
         rec_models_dir = str(sdcpp_models["models_dir"])
-    elif qil_models_dir and Path(qil_models_dir).is_dir():
+    elif _is_dir_safe(qil_models_dir):
         rec_models_dir = qil_models_dir
     else:
         rec_models_dir = str(Path(rec_base_dir) / "models")
+    qil_runtime_dir = str(qil_doctor.get("runtime_dir") or "").strip() if qil_doctor else ""
     rec_runtime_dir = (
-        str(qil_doctor["runtime_dir"])
-        if qil_doctor and qil_doctor.get("runtime_dir") and Path(str(qil_doctor["runtime_dir"])).is_dir()
+        qil_runtime_dir
+        if _is_dir_safe(qil_runtime_dir)
         else str(Path(rec_base_dir) / "runtime")
     )
 

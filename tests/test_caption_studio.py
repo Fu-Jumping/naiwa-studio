@@ -2120,6 +2120,594 @@ class TestCaptionStudio(unittest.TestCase):
             srv.server_close()
             th.join(timeout=2.0)
 
+    def test_captioner_extreme_inputs_16bit_atomic_and_overlay_validation(self) -> None:
+        from PIL import ImageDraw, PngImagePlugin
+
+        # 1. Narrow/short/tiny canvases with bottom_sub bgOpacity>0 and topstroke/burst never crash or yield 0-size boxes
+        for sz in ((1, 1), (10, 10), (1000, 16), (16, 1000)):
+            src = self._make_base_image(f"strip_{sz[0]}x{sz[1]}.png", sz)
+            for st in ("redbar", "topstroke", "bottom_sub", "bubble", "burst"):
+                for tdir in ("horizontal", "vertical"):
+                    out = self.work_dir / f"strip_{sz[0]}x{sz[1]}_{st}_{tdir}.png"
+                    cfg = {"textDir": tdir, "bgOpacity": 0.85, "subText": "副标题", "strokeScale": 2.0}
+                    captioner.render_captioned_image(src, out, st, "极窄图测试", config=cfg)
+                    with Image.open(out) as im_out:
+                        im_out.verify()
+                    prev = captioner.render_caption_preview(src, st, "极窄图测试", config=cfg)
+                    self.assertEqual(len(prev["boxes"]), 1)
+                    b = prev["boxes"][0]
+                    self.assertGreater(b["w"], 0.0, f"Zero box width for {st} @ {sz} ({tdir}): {b}")
+                    self.assertGreater(b["h"], 0.0, f"Zero box height for {st} @ {sz} ({tdir}): {b}")
+            # Polaroid overlay on 1x1 must not fail
+            out_pol = self.work_dir / f"strip_{sz[0]}x{sz[1]}_pol.png"
+            captioner.render_captioned_image(src, out_pol, "polaroid", "测试", config={"frameMode": "overlay"})
+            with Image.open(out_pol) as im_p:
+                im_p.verify()
+
+        # 2. 16-bit grayscale (I;16), 16-bit + tRNS, and signed 32-bit (I) images scale properly instead of blowing out to white
+        p16_mid = self.work_dir / "i16_mid.png"
+        Image.new("I;16", (32, 32), 32768).save(p16_mid)
+        px_mid = captioner._composite_opaque_rgba(p16_mid).getpixel((0, 0))
+        self.assertEqual(px_mid, (128, 128, 128, 255))
+
+        p16_low = self.work_dir / "i16_low.png"
+        Image.new("I;16", (32, 32), 200).save(p16_low)
+        px_low = captioner._composite_opaque_rgba(p16_low).getpixel((0, 0))
+        self.assertEqual(px_low, (0, 0, 0, 255))
+
+        p16_trns = self.work_dir / "i16_trns.png"
+        im16_t = Image.new("I;16", (32, 32), 1000)
+        im16_t.putpixel((16, 16), 32768)
+        im16_t.save(p16_trns, transparency=1000)
+        res_t = captioner._composite_opaque_rgba(p16_trns)
+        self.assertEqual(res_t.getpixel((0, 0)), (255, 255, 255, 255))
+        self.assertEqual(res_t.getpixel((16, 16)), (128, 128, 128, 255))
+
+        p32_neg = self.work_dir / "i32_neg.tiff"
+        im32 = Image.new("I", (16, 16), -10000)
+        im32.putpixel((8, 8), 10000)
+        im32.save(p32_neg)
+        res_32 = captioner._composite_opaque_rgba(p32_neg)
+        self.assertEqual(res_32.getpixel((0, 0)), (0, 0, 0, 255))
+        self.assertEqual(res_32.getpixel((8, 8)), (255, 255, 255, 255))
+
+        # 3. DecompressionBombError raises clear size-limit ValueError
+        dummy_src = self._make_base_image("bomb_dummy.png", (32, 32))
+        with mock.patch("PIL.Image.open", side_effect=Image.DecompressionBombError("too big")):
+            with self.assertRaisesRegex(ValueError, "超出安全限制"):
+                captioner._composite_opaque_rgba(dummy_src)
+
+        # 4. PNG metadata stripping & safe in-place atomic write (src_path == dst_path)
+        meta_src = self.work_dir / "meta_inplace.png"
+        png_info = PngImagePlugin.PngInfo()
+        png_info.add_text("prompt", "internal secret prompt")
+        png_info.add_text("author", "internal author")
+        Image.new("RGB", (180, 180), (40, 80, 120)).save(meta_src, "PNG", pnginfo=png_info)
+        captioner.render_captioned_image(meta_src, meta_src, "redbar", "原地写入测试")
+        with Image.open(meta_src) as im_ip:
+            self.assertNotIn("prompt", im_ip.info)
+            self.assertNotIn("author", im_ip.info)
+            self.assertEqual(im_ip.size, (180, 180))
+        self.assertEqual(list(self.work_dir.glob("*.tmp")), [])
+
+        # 5. render_caption_overlay_assets rejects bool / None / NaN / Inf / non-numeric / <=0 dims with ValueError
+        for bw, bh in (
+            (True, 100),
+            (100, False),
+            (None, 100),
+            (float("nan"), 100),
+            (float("inf"), 100),
+            (100.5, 100),
+            ("abc", 100),
+            (0, 100),
+            (-10, 100),
+            (10001, 100),
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for dims=({bw!r}, {bh!r})"):
+                captioner.render_caption_overlay_assets(bw, bh, "redbar", "hi")  # type: ignore[arg-type]
+
+        # 6. Grapheme-safe truncation and no-font fallback preserve cluster boundaries (no dangling ZWJ)
+        dr = ImageDraw.Draw(Image.new("RGBA", (240, 240)))
+        f_sans, _, _ = captioner._load_font(28, "sans")
+        for lim in (20, 40, 55, 70, 90, 110):
+            tr = captioner._truncate_line_to_width(dr, "a👩‍💻👍🏻b", f_sans, lim)
+            self.assertNotIn("\u200d…", tr, f"Dangling ZWJ in truncated string at max_w={lim}: {tr!r}")
+        with mock.patch("pathlib.Path.is_file", return_value=False):
+            f_fb, _, cjk_fb, _ = captioner._load_font_styled(24, "sans", bold=False)
+            self.assertEqual(captioner._safe_text_for_font("你好…abc", cjk_fb, font=f_fb), "??…abc")
+            self.assertEqual(captioner._safe_text_for_font("👍🏻👩‍💻", cjk_fb, font=f_fb), "??")
+
+        # 7. RTL, mixed BiDi, zero-width chars, and max-length unbreakable strings render cleanly
+        rtl_src = self._make_base_image("rtl_base.png", (360, 360))
+        for txt in ("\u200b", "مرحبا بالعالم", "שלום עולם", "Hello مرحبا 你好 😂", "W" * 160, "你" * 160):
+            out_r = self.work_dir / "rtl_out.png"
+            captioner.render_captioned_image(rtl_src, out_r, "bubble", txt, config={"textDir": "horizontal"})
+            captioner.render_caption_preview(rtl_src, "burst", txt, config={"textDir": "vertical"})
+
+    def test_wave2_float_la_atomic_retry_polaroid_alpha_and_graphemes(self) -> None:
+        import os
+
+        # 1. 32-bit float (F), constant out-of-range 32-bit int (I), I+tRNS, and La premultiplied grayscale
+        pf_norm = self.work_dir / "f_norm.tiff"
+        im_fn = Image.new("F", (16, 16), 0.5)
+        im_fn.putpixel((0, 0), 0.0)
+        im_fn.putpixel((8, 8), 1.0)
+        im_fn.save(pf_norm)
+        res_fn = captioner._composite_opaque_rgba(pf_norm)
+        self.assertEqual(res_fn.getpixel((0, 0)), (0, 0, 0, 255))
+        self.assertEqual(res_fn.getpixel((4, 4)), (128, 128, 128, 255))
+        self.assertEqual(res_fn.getpixel((8, 8)), (255, 255, 255, 255))
+
+        pf_signed = self.work_dir / "f_signed.tiff"
+        im_fs = Image.new("F", (8, 8), -10.0)
+        im_fs.putpixel((4, 4), 10.0)
+        im_fs.save(pf_signed)
+        res_fs = captioner._composite_opaque_rgba(pf_signed)
+        self.assertEqual(res_fs.getpixel((0, 0)), (0, 0, 0, 255))
+        self.assertEqual(res_fs.getpixel((4, 4)), (255, 255, 255, 255))
+
+        pf_nonfin = self.work_dir / "f_nonfin.tiff"
+        im_fnf = Image.new("F", (4, 4), 0.5)
+        im_fnf.putpixel((0, 0), float("nan"))
+        im_fnf.putpixel((1, 0), float("-inf"))
+        im_fnf.putpixel((2, 0), float("inf"))
+        im_fnf.save(pf_nonfin)
+        res_fnf = captioner._composite_opaque_rgba(pf_nonfin)
+        self.assertEqual(res_fnf.getpixel((0, 0)), (0, 0, 0, 255))
+        self.assertEqual(res_fnf.getpixel((1, 0)), (0, 0, 0, 255))
+        self.assertEqual(res_fnf.getpixel((2, 0)), (255, 255, 255, 255))
+        self.assertEqual(res_fnf.getpixel((3, 0)), (128, 128, 128, 255))
+
+        pi_const = self.work_dir / "i32_const_hi.tiff"
+        Image.new("I", (8, 8), 100000).save(pi_const)
+        self.assertEqual(captioner._composite_opaque_rgba(pi_const).getpixel((0, 0)), (255, 255, 255, 255))
+
+        im_i_trns = Image.new("I", (8, 8), 1000)
+        im_i_trns.putpixel((4, 4), 32768)
+        im_i_trns.info["transparency"] = 1000
+        res_it = captioner._convert_int_image_to_rgba(im_i_trns)
+        self.assertEqual(res_it.getpixel((0, 0)), (255, 255, 255, 255))
+        self.assertEqual(res_it.getpixel((4, 4)), (128, 128, 128, 255))
+
+        # La premultiplied grayscale converts via LA->RGBA without Pillow ValueError
+        im_la = Image.new("LA", (8, 8), (100, 128)).convert("La")
+        with mock.patch("PIL.Image.open", return_value=im_la):
+            res_la = captioner._composite_opaque_rgba(self.work_dir / "fake_la.png")
+            self.assertEqual(res_la.mode, "RGBA")
+            self.assertGreater(res_la.getpixel((0, 0))[0], 150)
+
+        # 2. _save_png_atomic retries transient Windows PermissionError and cleans up .tmp on permanent error
+        dst_retry = self.work_dir / "atomic_retry.png"
+        real_replace = os.replace
+        calls = {"n": 0}
+
+        def _flaky_replace(src, dst):
+            calls["n"] += 1
+            if calls["n"] < 3:
+                raise PermissionError("WinError 32 locked")
+            return real_replace(src, dst)
+
+        with mock.patch("os.replace", side_effect=_flaky_replace), mock.patch("time.sleep"):
+            captioner._save_png_atomic(Image.new("RGB", (32, 32), (10, 20, 30)), dst_retry)
+        self.assertEqual(calls["n"], 3)
+        self.assertTrue(dst_retry.is_file())
+        self.assertEqual(list(self.work_dir.glob("*.tmp")), [])
+
+        dst_fail = self.work_dir / "atomic_fail.png"
+        with mock.patch("os.replace", side_effect=PermissionError("locked")), mock.patch("time.sleep"):
+            with self.assertRaises(PermissionError):
+                captioner._save_png_atomic(Image.new("RGB", (32, 32), (10, 20, 30)), dst_fail)
+        self.assertEqual(list(self.work_dir.glob("*.tmp")), [])
+
+        # 3. Polaroid inner hairline alpha-composites instead of overwriting into solid pure black (0, 0, 0)
+        pol_src = self._make_base_image("pol_alpha_base.png", (300, 300), color=(120, 160, 200))
+        pol_app = self.work_dir / "pol_alpha_app.png"
+        captioner.render_captioned_image(
+            pol_src, pol_app, "polaroid", "拍立得", config={"accentColor": "#FAF0E6", "frameMode": "append"}
+        )
+        with Image.open(pol_app) as im_pa:
+            side_pad = (im_pa.size[0] - 300) // 2
+            border_px = im_pa.getpixel((side_pad - 1, side_pad - 1))
+            self.assertNotEqual(border_px, (0, 0, 0), "Polaroid append border must be alpha-blended, not pure black")
+            self.assertGreater(border_px[0], 180)
+
+        pol_ov = self.work_dir / "pol_alpha_ov.png"
+        captioner.render_captioned_image(
+            pol_src, pol_ov, "polaroid", "拍立得", config={"accentColor": "#FAF0E6", "frameMode": "overlay", "bgOpacity": 0.9}
+        )
+        with Image.open(pol_ov) as im_po:
+            sp = max(8, (min(max(12, ((int(round(300 * 0.052)) + 1) // 2) * 2), int(round(300 * 0.14))) // 2) * 2)
+            border_ov = im_po.getpixel((sp - 1, sp - 1))
+            self.assertNotEqual(border_ov, (0, 0, 0), "Polaroid overlay border must be alpha-blended, not pure black")
+            self.assertGreater(border_ov[0], 150)
+
+        # 4. Tiny canvas boxes for meme_duet and polaroid overlay stay positive non-zero
+        for sz in ((1, 1), (2, 2), (10, 10), (16, 1000)):
+            tiny_src = self._make_base_image(f"tiny_frame_{sz[0]}x{sz[1]}.png", sz)
+            for st, fm in (("meme_duet", "append"), ("polaroid", "overlay")):
+                prev = captioner.render_caption_preview(tiny_src, st, "极小测试", config={"frameMode": fm, "subText": "副"})
+                self.assertEqual(len(prev["boxes"]), 1)
+                self.assertGreater(prev["boxes"][0]["w"], 0.0, f"Zero width for {st}@{sz}: {prev['boxes'][0]}")
+                self.assertGreater(prev["boxes"][0]["h"], 0.0, f"Zero height for {st}@{sz}: {prev['boxes'][0]}")
+
+        # 5. Grapheme cluster splitting keeps ccc=0 combining marks (Me/Mc), emoji tag flags, and trailing ZWJ intact
+        self.assertEqual(captioner._split_graphemes("a\u20dd"), ["a\u20dd"])
+        self.assertEqual(captioner._split_graphemes("क\u093e"), ["क\u093e"])
+        self.assertEqual(captioner._split_graphemes("🏴󠁧󠁢󠁥󠁮󠁧󠁿"), ["🏴󠁧󠁢󠁥󠁮󠁧󠁿"])
+        self.assertEqual(captioner._split_graphemes("👩\u200d"), ["👩\u200d"])
+        with mock.patch("pathlib.Path.is_file", return_value=False):
+            f_fb, _, cjk_fb, _ = captioner._load_font_styled(24, "sans", bold=False)
+            self.assertEqual(captioner._safe_text_for_font("a\u200bb", cjk_fb, font=f_fb), "ab")
+            self.assertEqual(captioner._safe_text_for_font("\u200b", cjk_fb, font=f_fb), "Meme")
+
+    def test_wave3_trns_bytes_float_nan_narrow_clipping_and_rich_perf(self) -> None:
+        import struct
+        import time
+
+        # 1. I;16B / I;16L / I / F with 2-byte bytes tRNS, bool tRNS, and F int tRNS never crash or leak alpha=0
+        im_16b = Image.frombytes("I;16B", (2, 1), struct.pack(">HH", 0x0102, 0x8000))
+        im_16b.info["transparency"] = struct.pack(">H", 0x0102)
+        out_16b = captioner._convert_int_image_to_rgba(im_16b)
+        self.assertEqual(out_16b.getpixel((0, 0)), (255, 255, 255, 255))
+        self.assertEqual(out_16b.getpixel((1, 0)), (128, 128, 128, 255))
+
+        im_16l = Image.frombytes("I;16L", (2, 1), struct.pack("<HH", 0x0102, 0x8000))
+        im_16l.info["transparency"] = struct.pack("<H", 0x0102)
+        out_16l = captioner._convert_int_image_to_rgba(im_16l)
+        self.assertEqual(out_16l.getpixel((0, 0)), (255, 255, 255, 255))
+        self.assertEqual(out_16l.getpixel((1, 0)), (128, 128, 128, 255))
+
+        im_i_bytes = Image.new("I", (2, 1), 0x0102)
+        im_i_bytes.putpixel((1, 0), 0x8000)
+        im_i_bytes.info["transparency"] = b"\x01\x02"
+        out_ib = captioner._convert_int_image_to_rgba(im_i_bytes)
+        self.assertEqual(out_ib.getpixel((0, 0)), (255, 255, 255, 255))
+        self.assertEqual(out_ib.getpixel((1, 0)), (128, 128, 128, 255))
+
+        im_bool_trns = Image.new("I;16", (2, 1), 1)
+        im_bool_trns.info["transparency"] = True
+        self.assertEqual(captioner._convert_int_image_to_rgba(im_bool_trns).getpixel((0, 0)), (0, 0, 0, 255))
+
+        for bad_f_trns in (128, b"\x01\x02"):
+            im_ft = Image.new("F", (2, 1), 0.5)
+            im_ft.info["transparency"] = bad_f_trns
+            self.assertEqual(captioner._convert_int_image_to_rgba(im_ft).getpixel((0, 0)), (128, 128, 128, 255))
+
+        # 2. F mode all-NaN, all-±Inf, negative-only, and constant >255 with hidden non-(0,0) NaN
+        self.assertEqual(captioner._convert_int_image_to_rgba(Image.new("F", (2, 2), float("nan"))).getpixel((0, 0)), (0, 0, 0, 255))
+        self.assertEqual(captioner._convert_int_image_to_rgba(Image.new("F", (2, 2), float("inf"))).getpixel((0, 0)), (255, 255, 255, 255))
+        self.assertEqual(captioner._convert_int_image_to_rgba(Image.new("F", (2, 2), float("-inf"))).getpixel((0, 0)), (0, 0, 0, 255))
+        im_neg = Image.new("F", (2, 1), -10.0)
+        im_neg.putpixel((1, 0), -2.0)
+        out_neg = captioner._convert_int_image_to_rgba(im_neg)
+        self.assertEqual(out_neg.getpixel((0, 0)), (0, 0, 0, 255))
+        self.assertEqual(out_neg.getpixel((1, 0)), (255, 255, 255, 255))
+        self.assertEqual(captioner._convert_int_image_to_rgba(Image.new("F", (2, 1), -5.0)).getpixel((0, 0)), (0, 0, 0, 255))
+
+        im_hidden_nan = Image.new("F", (4, 4), 1000.0)
+        im_hidden_nan.putpixel((2, 2), float("nan"))
+        out_hn = captioner._convert_int_image_to_rgba(im_hidden_nan)
+        self.assertEqual(out_hn.getpixel((0, 0)), (255, 255, 255, 255))
+        self.assertEqual(out_hn.getpixel((2, 2)), (0, 0, 0, 255))
+
+        # La premultiplied grayscale un-premultiplication matches mathematical over-white composite
+        for lp, alpha, expected in ((64, 128, 191), (100, 128, 227), (0, 0, 255), (100, 255, 100)):
+            im_la = Image.frombytes("La", (2, 2), bytes([lp, alpha]) * 4)
+            with mock.patch("PIL.Image.open", return_value=im_la):
+                px = captioner._composite_opaque_rgba(self.work_dir / "la_exact.png").getpixel((0, 0))
+                self.assertEqual(px, (expected, expected, expected, 255))
+
+        # 3. _save_png_atomic cleans up temp file when im.save() raises and accepts str destination
+        class _FailSaveImg:
+            def save(self, *args, **kwargs):
+                raise OSError("disk full")
+
+        with self.assertRaises(OSError):
+            captioner._save_png_atomic(_FailSaveImg(), self.work_dir / "save_err.png")  # type: ignore[arg-type]
+        self.assertEqual(list(self.work_dir.glob("*.tmp")), [])
+        str_dst = str(self.work_dir / "atomic_str_path.png")
+        captioner._save_png_atomic(Image.new("RGB", (8, 8), (12, 34, 56)), str_dst)
+        self.assertTrue(Path(str_dst).is_file())
+
+        # 4. Narrow canvases keep text visible inside canvas for polaroid/burst/whitebar/blackbar/topstroke
+        for sz in ((16, 200), (24, 200)):
+            nsrc = self._make_base_image(f"narrow_vis_{sz[0]}x{sz[1]}.png", sz, color=(100, 120, 140))
+            for st, fm in (
+                ("polaroid", "overlay"),
+                ("polaroid", "append"),
+                ("burst", "append"),
+                ("whitebar", "overlay"),
+                ("blackbar", "overlay"),
+                ("topstroke", "append"),
+            ):
+                out_n = self.work_dir / f"narrow_{st}_{fm}_{sz[0]}.png"
+                captioner.render_captioned_image(
+                    nsrc,
+                    out_n,
+                    st,
+                    "测试",
+                    config={
+                        "frameMode": fm,
+                        "textColor": "#FF0000",
+                        "accentColor": "#000000" if st == "topstroke" else "#FFFFFF",
+                        "strokeScale": 2.5 if st == "topstroke" else 0.0,
+                    },
+                )
+                with Image.open(out_n) as im_n:
+                    pxs = list(im_n.get_flattened_data()) if hasattr(im_n, "get_flattened_data") else list(im_n.getdata())
+                    red_px = sum(1 for r, g, b in pxs if r > 180 and g < 80 and b < 80)
+                    self.assertGreater(red_px, 0, f"Text clipped completely off-canvas for {st} ({fm}) @ {sz}")
+
+        # 5. subText line count capped, DoS layer/invalid inputs rejected, and 5-layer rich+emoji stays fast
+        norm_sub = captioner.normalize_caption_config("bottom_sub", "主标题", {"subText": ("行\n" * 40).strip()})
+        self.assertLessEqual(len(norm_sub["subText"].split("\n")), captioner._MAX_LINES)
+        for bad_cfg in (
+            {"fontScale": float("nan")},
+            {"strokeScale": float("inf")},
+            {"posX": float("-inf")},
+            {"textColor": "#12"},
+            {"accentColor": "rgb(bad)"},
+            {"textColor": 123},
+            {"extraLayers": [{"style": "redbar", "text": "x"}] * 100},
+            {"extraLayers": [123]},
+        ):
+            with self.assertRaises(ValueError):
+                captioner.normalize_caption_config("redbar", "测试", bad_cfg)
+
+        perf_src = self._make_base_image("perf_rich_base.png", (512, 512))
+        long_cjk = "奶蛙抽象梗图生成测试" * 15 + "🎉"
+        extra_4 = [
+            {"style": "bubble", "text": "奶蛙测试文字" * 19 + "🔥", "textSpans": [{"start": 0, "end": 6, "scale": 1.4}]}
+            for _ in range(4)
+        ]
+        t0 = time.monotonic()
+        prev_perf = captioner.render_caption_preview(
+            perf_src,
+            "redbar",
+            long_cjk,
+            config={"textSpans": [{"start": 0, "end": 10, "scale": 1.5, "color": "#FFFF00"}], "extraLayers": extra_4},
+        )
+        self.assertEqual(len(prev_perf["boxes"]), 5)
+        self.assertLess(time.monotonic() - t0, 5.0, "Cached rich+emoji 5-layer preview should finish well under 5s")
+
+        # 6. Animated GIF (P+tRNS) and animated WebP (RGBA) inputs decode cleanly for static caption rendering
+        gif_src = self.work_dir / "anim_in.gif"
+        gf0 = Image.new("P", (64, 64), 0)
+        gf0.putpalette([255, 0, 0, 0, 255, 0] + [0] * (768 - 6))
+        gf1 = Image.new("P", (64, 64), 1)
+        gf1.putpalette([255, 0, 0, 0, 255, 0] + [0] * (768 - 6))
+        gf0.save(gif_src, save_all=True, append_images=[gf1], duration=100, loop=0, transparency=0)
+        webp_src = self.work_dir / "anim_in.webp"
+        Image.new("RGBA", (64, 64), (0, 120, 255, 128)).save(
+            webp_src, save_all=True, append_images=[Image.new("RGBA", (64, 64), (255, 0, 0, 255))], duration=100, loop=0
+        )
+        for anim_in in (gif_src, webp_src):
+            out_a = self.work_dir / f"cap_{anim_in.stem}.png"
+            captioner.render_captioned_image(anim_in, out_a, "redbar", "动图首帧")
+            self.assertTrue(out_a.is_file())
+            prev_a = captioner.render_caption_preview(anim_in, "polaroid", "动图预览")
+            self.assertEqual(len(prev_a["boxes"]), 1)
+
+    def test_wave4_font_cache_gc_vertical_zwsp_narrow_and_extra_layer_fuzzing(self) -> None:
+        import gc
+        from PIL import ImageDraw, ImageFont
+
+        # 1. Per-render font cache resists GC id() reuse across different fonts, sizes, and in-memory BytesIO fonts
+        cache_mem: dict[object, object] = {}
+        for sz in (12, 16, 20, 24, 32, 48):
+            fd = ImageFont.load_default(size=sz)
+            self.assertFalse(captioner._font_has_glyph(fd, "奶", cache=cache_mem))
+            self.assertTrue(captioner._font_has_glyph(fd, "A", cache=cache_mem))
+            del fd
+        gc.collect()
+        self.assertEqual(len(cache_mem.get("__font_refs__", {})), 6)
+
+        resolved_cjk = captioner._resolve_font_candidate("sans", False)
+        if resolved_cjk is not None:
+            cjk_path = resolved_cjk[0]
+            cache_mix: dict[object, object] = {}
+            for _ in range(40):
+                fd = ImageFont.load_default(size=24)
+                self.assertFalse(captioner._font_has_glyph(fd, "奶", cache=cache_mix))
+                del fd
+            gc.collect()
+            for _ in range(40):
+                fc = ImageFont.truetype(cjk_path, size=24)
+                self.assertTrue(captioner._font_has_glyph(fc, "奶", cache=cache_mix))
+                del fc
+            # Different sizes of the same font file never share stale notdef masks
+            cache_sz: dict[object, object] = {}
+            for _ in range(30):
+                f_big = ImageFont.truetype(cjk_path, size=48)
+                self.assertTrue(captioner._font_has_glyph(f_big, "A", cache=cache_sz))
+                del f_big
+            gc.collect()
+            for _ in range(30):
+                f_sm = ImageFont.truetype(cjk_path, size=12)
+                self.assertFalse(captioner._font_has_glyph(f_sm, "\U000f0000", cache=cache_sz))
+                del f_sm
+
+        # Multi-layer mixed-font/size/bold/vertical/emoji render exercises shared cache safely
+        mix_src = self._make_base_image("w4_mix_base.png", (512, 512), color=(48, 72, 108))
+        mix_prev = captioner.render_caption_preview(
+            mix_src,
+            "polaroid",
+            "（奶蛙）2026 😂",
+            config={
+                "subText": "副标 A-Z",
+                "textSpans": [
+                    {"start": 0, "end": 4, "font": "kaiti", "bold": True, "scale": 1.4, "color": "#DC2626"},
+                    {"start": 4, "end": 8, "font": "serif", "bold": False, "scale": 0.8},
+                ],
+                "extraLayers": [
+                    {"style": "redbar", "text": "横排\n👩‍💻🔥", "fontFamily": "modern", "fontBold": True, "fontScale": 1.3},
+                    {"style": "bubble", "text": "（竖排）…～\n123", "textDir": "vertical", "fontFamily": "serif", "fontScale": 0.8},
+                    {"style": "burst", "text": "急了！👍🏻", "textDir": "vertical", "fontFamily": "kaiti", "fontBold": True},
+                    {"style": "topstroke", "text": "Hello 奶蛙", "fontFamily": "sans", "fontScale": 1.5},
+                ],
+            },
+        )
+        self.assertEqual(len(mix_prev["boxes"]), 5)
+
+        # 2. Zero-width format chars never inject "Meme" in rich/no-CJK mode and never bloat vertical columns
+        with mock.patch("pathlib.Path.is_file", return_value=False):
+            dr_no = ImageDraw.Draw(Image.new("RGBA", (400, 400)))
+            _, _, _, _, rich_lines = captioner._fit_rich_lines(
+                dr_no,
+                "Hello\u200bWorld",
+                [{"start": 5, "end": 6, "bold": True}],
+                24,
+                10,
+                300,
+                200,
+                font_family="sans",
+            )
+            self.assertEqual("".join(r["text"] for ln in rich_lines for _, r in ln["runs"]), "HelloWorld")
+            _, v_cols, *_ = captioner._fit_vertical_rich_cols(
+                dr_no,
+                "Hello\u200bWorld",
+                None,
+                24,
+                10,
+                300,
+                200,
+                font_family="sans",
+                font_bold=True,
+            )
+            self.assertEqual("".join(it["glyph"] for col in v_cols for it in col), "HelloWorld")
+            # Pure zero-width rich caption renders safely without crashing
+            out_zw = self.work_dir / "w4_zw_nocjk.png"
+            captioner.render_captioned_image(mix_src, out_zw, "redbar", "\u200b", config={"fontBold": True, "textDir": "vertical"})
+            with Image.open(out_zw) as im_zw:
+                im_zw.verify()
+
+        dr_cjk = ImageDraw.Draw(Image.new("RGBA", (300, 300)))
+        f_sans, _, _ = captioner._load_font(32, "sans")
+        _, hs_zw, *_ = captioner._layout_vertical_columns(dr_cjk, "你\u200b好", f_sans, 32, 0, 300, {})
+        _, hs_plain, *_ = captioner._layout_vertical_columns(dr_cjk, "你好", f_sans, 32, 0, 300, {})
+        self.assertEqual(hs_zw, hs_plain)
+        self.assertEqual(captioner._safe_text_for_font("你\u200b好", True), "你好")
+        self.assertEqual(captioner._safe_text_for_font("👩‍💻", True), "👩‍💻")
+
+        # 3. Vertical writing mode across ALL 10 styles with CJK punct, Latin/digits, emoji, ZWJ, subText, >max_lines
+        v_text = "（测试）【2026】—－…～〜\nHello 100% 👩‍💻🔥👍🏻\n三列\n四列\n五列\n六列\n七列截断"
+        norm_v = captioner.normalize_caption_config("bottom_sub", v_text, {"textDir": "vertical", "subText": "副1\n副2\n副3\n副4\n副5\n副6\n副7"})
+        self.assertLessEqual(len(norm_v["text"].split("\n")), captioner._MAX_LINES)
+        self.assertLessEqual(len(norm_v["subText"].split("\n")), captioner._MAX_LINES)
+        for st in sorted(EXPECTED_STYLES):
+            out_v = self.work_dir / f"w4_vert_{st}.png"
+            v_cfg = {"textDir": "vertical", "subText": "副标 2026 😂", "strokeScale": 1.2, "bgOpacity": 0.85}
+            captioner.render_captioned_image(mix_src, out_v, st, v_text, config=v_cfg)
+            with Image.open(out_v) as im_v:
+                im_v.verify()
+            prev_v = captioner.render_caption_preview(mix_src, st, v_text, config=v_cfg)
+            if st != "none":
+                self.assertEqual(len(prev_v["boxes"]), 1)
+                self.assertGreater(prev_v["boxes"][0]["w"], 0.0)
+                self.assertGreater(prev_v["boxes"][0]["h"], 0.0)
+
+        # Narrow & short canvases keep vertical primary text visible across all 5 overlay styles (incl. bottom_sub + subText)
+        for sz in ((16, 200), (24, 200), (200, 16), (200, 24)):
+            nsrc = self._make_base_image(f"w4_vnarrow_{sz[0]}x{sz[1]}.png", sz, color=(100, 120, 140))
+            for st in ("redbar", "topstroke", "bottom_sub", "bubble", "burst"):
+                out_vn = self.work_dir / f"w4_vn_{st}_{sz[0]}x{sz[1]}.png"
+                captioner.render_captioned_image(
+                    nsrc,
+                    out_vn,
+                    st,
+                    "测试竖排",
+                    config={
+                        "textDir": "vertical",
+                        "subText": "副标" if st == "bottom_sub" else "",
+                        "textColor": "#FF0000",
+                        "accentColor": "#000000" if st == "topstroke" else "#FFFFFF",
+                        "strokeScale": 0.0,
+                    },
+                )
+                with Image.open(out_vn) as im_vn:
+                    pxs = list(im_vn.get_flattened_data()) if hasattr(im_vn, "get_flattened_data") else list(im_vn.getdata())
+                    red_px = sum(1 for r, g, b in pxs if r > 180 and g < 80 and b < 80)
+                    self.assertGreater(red_px, 0, f"Vertical primary text clipped off-canvas for {st} @ {sz}")
+
+        # 4. extraLayers deduplicates explicit/auto/truncated IDs, clamps negatives, and rejects malformed inputs
+        norm_dup = captioner.normalize_caption_config(
+            "none",
+            "",
+            {
+                "extraLayers": [
+                    {"id": "dup", "style": "bubble", "text": "一"},
+                    {"id": "dup", "style": "bubble", "text": "二"},
+                    {"id": "layer_4", "style": "redbar", "text": "三"},
+                    {"style": "burst", "text": "四"},
+                ]
+            },
+        )
+        ids_dup = [layer["id"] for layer in norm_dup["extraLayers"]]
+        self.assertEqual(len(ids_dup), 4)
+        self.assertEqual(len(set(ids_dup)), 4, f"Duplicate extraLayer IDs leaked: {ids_dup}")
+
+        long_prefix = "x" * 40
+        norm_trunc = captioner.normalize_caption_config(
+            "none",
+            "",
+            {
+                "extraLayers": [
+                    {"id": long_prefix + "a", "style": "bubble", "text": "A"},
+                    {"id": long_prefix + "b", "style": "bubble", "text": "B"},
+                ]
+            },
+        )
+        ids_trunc = [layer["id"] for layer in norm_trunc["extraLayers"]]
+        self.assertEqual(len(set(ids_trunc)), 2)
+        self.assertTrue(all(len(lid) <= 40 for lid in ids_trunc))
+
+        norm_neg = captioner.normalize_caption_config(
+            "none",
+            "",
+            {
+                "extraLayers": [
+                    {
+                        "style": "bubble",
+                        "text": "边界",
+                        "fontScale": -5,
+                        "strokeScale": -2,
+                        "bgOpacity": -1,
+                        "posX": -0.5,
+                        "posY": -9.0,
+                    }
+                ]
+            },
+        )
+        el0 = norm_neg["extraLayers"][0]
+        self.assertEqual((el0["fontScale"], el0["strokeScale"], el0["bgOpacity"], el0["posX"], el0["posY"]), (0.5, 0.0, 0.0, 0.0, 0.0))
+
+        for bad_extra in (
+            [None],
+            ["bad"],
+            [{"style": "whitebar", "text": "x"}],
+            [{"style": "none", "text": "x"}],
+            [{"style": 123, "text": "x"}],
+            [{"style": "bubble", "text": "x", "fontScale": "NaN"}],
+            [{"style": "bubble", "text": "x", "strokeScale": float("inf")}],
+            [{"style": "bubble", "text": "x", "bgOpacity": float("-inf")}],
+            [{"style": "bubble", "text": "x", "posX": float("nan")}],
+            [{"style": "bubble", "text": "x", "posY": True}],
+            [{"style": "bubble", "text": "x", "textColor": "#GGG000"}],
+            [{"style": "bubble", "text": "x", "accentColor": 42}],
+        ):
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for extraLayers={bad_extra!r}"):
+                captioner.normalize_caption_config("none", "", {"extraLayers": bad_extra})  # type: ignore[arg-type]
+
+        # Zero-width + ZWJ combinations MUST strip dangling format chars for rendering while preserving valid ZWJ emoji
+        self.assertEqual(captioner._split_graphemes("\u200b\u200dA"), ["\u200b", "\u200d", "A"])
+        self.assertEqual(captioner._split_graphemes("\ufeff\u200d你"), ["\ufeff", "\u200d", "你"])
+        self.assertEqual(captioner._split_graphemes("👨‍👩‍👧‍👦"), ["👨‍👩‍👧‍👦"])
+        self.assertEqual(captioner._clean_grapheme_for_render("A\u200d"), "A")
+        self.assertEqual(captioner._clean_grapheme_for_render("👨‍👩‍👧‍👦"), "👨‍👩‍👧‍👦")
+        self.assertEqual(captioner._safe_text_for_font("\u200b\u200dA\u200d", True), "A")
+        self.assertEqual(captioner._safe_text_for_font("\u200b\u200dA\u200d", False, font=ImageFont.load_default()), "A")
+        self.assertEqual(captioner._safe_text_for_font("\u200b\u200d", True), "Meme")
+
 
 if __name__ == "__main__":
     unittest.main()

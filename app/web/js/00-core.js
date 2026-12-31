@@ -305,10 +305,60 @@
   let wakeLockSentinel = null;
   let enhanceToken = 0;
   let ccPreviewSeq = 0;
+  let ccPreviewAbort = null;
   let isSavingCustomChar = false;
   let isApplyingCaption = false;
   let isOnboardingRunning = false;
+  const IME_POST_COMPOSITION_GUARD_MS = 60;
+  let _imeComposing = false;
+  let _imeLastCompositionEndAt = 0;
+  let _imeLastTarget = null;
+  let _imeGuardInitialized = false;
+
+  function initImeConfirmGuard() {
+    if (_imeGuardInitialized) return;
+    _imeGuardInitialized = true;
+    document.addEventListener("compositionstart", (e) => {
+      _imeComposing = true;
+      _imeLastTarget = e.target || null;
+    }, true);
+    document.addEventListener("compositionend", (e) => {
+      _imeComposing = false;
+      _imeLastCompositionEndAt = performance.now();
+      _imeLastTarget = e.target || null;
+    }, true);
+    document.addEventListener("focusout", (e) => {
+      if (_imeComposing && (!_imeLastTarget || e.target === _imeLastTarget)) {
+        _imeComposing = false;
+      }
+    }, true);
+    window.addEventListener("blur", () => {
+      _imeComposing = false;
+    });
+  }
+
+  function isImeConfirmGuardActive(event = null, targetEl = null) {
+    if (event && (event.isComposing || event.keyCode === 229)) return true;
+    if (_imeComposing) return true;
+    if (_imeLastCompositionEndAt > 0) {
+      const elapsed = performance.now() - _imeLastCompositionEndAt;
+      if (elapsed >= 0 && elapsed <= IME_POST_COMPOSITION_GUARD_MS) {
+        const refEl = targetEl || event?.target || document.activeElement;
+        if (
+          !_imeLastTarget ||
+          !refEl ||
+          refEl === _imeLastTarget ||
+          (typeof refEl.contains === "function" && refEl.contains(_imeLastTarget))
+        ) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
   let syncBroadcastChannel = null;
+  let syncBroadcastSeq = 0;
   let isSyncQueueDraining = false;
   const syncEventQueue = [];
   const seenSyncKeys = new Set();
@@ -588,14 +638,82 @@
 
   function safeAssetUrl(url, fallback = "assets/showcase/rainy_store_naiwa.png") {
     const clean = String(url || "").trim();
-    if (/^(assets|data)\/[a-zA-Z0-9_./-]+$/.test(clean) && !clean.includes("..")) {
-      return clean;
+    if (!clean) return fallback;
+    const qIdx = clean.indexOf("?");
+    const pathPart = qIdx >= 0 ? clean.slice(0, qIdx) : clean;
+    const queryPart = qIdx >= 0 ? clean.slice(qIdx + 1) : "";
+    if (qIdx >= 0 && !/^[a-zA-Z0-9_=&.-]+$/.test(queryPart)) {
+      return fallback;
     }
-    return fallback;
+    if (
+      !/^(assets|data)\/(?:[\p{L}\p{N}_./() -]|%[0-9a-fA-F]{2})+$/u.test(pathPart) ||
+      pathPart.includes("..") ||
+      pathPart.includes("//") ||
+      /%(?:2e|2f|5c|00|3a)/i.test(pathPart)
+    ) {
+      return fallback;
+    }
+    let decoded = pathPart;
+    try {
+      decoded = decodeURIComponent(decoded);
+      for (let round = 0; round < 3 && /%[0-9a-fA-F]{2}/.test(decoded); round += 1) {
+        if (/%(?:2e|2f|5c|00|3a)/i.test(decoded)) {
+          return fallback;
+        }
+        const next = decodeURIComponent(decoded);
+        if (next === decoded) break;
+        decoded = next;
+      }
+      if (/%[0-9a-fA-F]{2}/.test(decoded)) {
+        return fallback;
+      }
+      if (
+        !/^(assets|data)\//.test(decoded) ||
+        decoded.includes("..") ||
+        decoded.includes("//") ||
+        decoded.includes("\\") ||
+        /[:?#"'<>`\x00-\x1f\x7f]/.test(decoded) ||
+        decoded.split("/").some((seg) => {
+          const t = seg.trim();
+          return !t || t === "." || t === "..";
+        })
+      ) {
+        return fallback;
+      }
+    } catch (_) {
+      return fallback;
+    }
+    return clean;
   }
 
   function safeVideoAssetUrl(url) {
     return safeAssetUrl(url, "");
+  }
+
+  function safeIconClass(icon, fallback = "ph-sparkle") {
+    const clean = String(icon || "").trim();
+    return /^ph-[a-z0-9-]+$/.test(clean) ? clean : fallback;
+  }
+
+  function safeHttpUrl(url) {
+    const clean = String(url || "").trim();
+    if (!clean) return "";
+    try {
+      const parsed = new URL(clean);
+      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+        return parsed.href;
+      }
+    } catch (_) {}
+    return "";
+  }
+
+  function safePreviewImageUrl(url, fallback = "") {
+    const clean = String(url || "").trim();
+    if (!clean) return fallback;
+    if (/^data:image\/(png|jpeg|webp|gif);base64,[A-Za-z0-9+/=]+$/i.test(clean)) {
+      return clean;
+    }
+    return safeAssetUrl(clean, fallback);
   }
 
   function formatElapsed(startMs) {
@@ -727,6 +845,7 @@
       type: String(type || ""),
       payload: payload && typeof payload === "object" ? payload : {},
       sender: TAB_INSTANCE_ID,
+      seq: ++syncBroadcastSeq,
       ts: Date.now(),
     };
     try {
@@ -741,7 +860,7 @@
   }
 
   function _recordSyncKey(msg) {
-    const key = `${msg.sender || ""}|${msg.ts || 0}|${msg.type || ""}`;
+    const key = `${msg.sender || ""}|${msg.ts || 0}|${msg.seq ?? ""}|${msg.type || ""}`;
     if (seenSyncKeys.has(key)) return false;
     seenSyncKeys.add(key);
     seenSyncOrder.push(key);
@@ -760,6 +879,9 @@
     }
     if (t === "works_deleted" && Array.isArray(msg.payload?.workIds)) {
       msg.payload.workIds.forEach((id) => state.deletedWorkIds.add(id));
+    }
+    if (t === "trash_changed" && Array.isArray(msg.payload?.restoredWorkIds)) {
+      msg.payload.restoredWorkIds.forEach((id) => state.deletedWorkIds.delete(id));
     }
     if (t === "sessions_changed" || t === "works_deleted" || t === "trash_changed") {
       const resSess = await apiJson("/api/sessions", { timeoutMs: 15000 }).catch(() => null);
@@ -826,7 +948,9 @@
     try {
       while (syncEventQueue.length > 0) {
         const msg = syncEventQueue.shift();
-        await _processCrossTabSyncEvent(msg);
+        try {
+          await _processCrossTabSyncEvent(msg);
+        } catch (_) {}
       }
     } finally {
       isSyncQueueDraining = false;
@@ -845,6 +969,14 @@
           ...(Array.isArray(msg.payload?.workIds) ? msg.payload.workIds : []),
         ]);
         existing.payload = { ...existing.payload, ...msg.payload, workIds: [...mergedIds] };
+      } else if (t === "trash_changed") {
+        const mergedRestored = new Set([
+          ...(Array.isArray(existing.payload?.restoredWorkIds) ? existing.payload.restoredWorkIds : []),
+          ...(Array.isArray(msg.payload?.restoredWorkIds) ? msg.payload.restoredWorkIds : []),
+        ]);
+        const nextPayload = { ...(existing.payload || {}), ...(msg.payload || {}) };
+        if (mergedRestored.size > 0) nextPayload.restoredWorkIds = [...mergedRestored];
+        existing.payload = nextPayload;
       } else {
         existing.payload = { ...(existing.payload || {}), ...(msg.payload || {}) };
       }
@@ -860,16 +992,22 @@
     if (!isSyncQueueDraining) _drainCrossTabSyncQueue();
   }
 
+  let crossTabSyncInitialized = false;
+
   function initCrossTabSync() {
-    if (typeof BroadcastChannel !== "undefined" && !syncBroadcastChannel) {
+    if (crossTabSyncInitialized) return;
+    crossTabSyncInitialized = true;
+    if (typeof BroadcastChannel !== "undefined") {
       try {
-        syncBroadcastChannel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+        if (!syncBroadcastChannel) {
+          syncBroadcastChannel = new BroadcastChannel(SYNC_CHANNEL_NAME);
+        }
         syncBroadcastChannel.addEventListener("message", (ev) => { _handleCrossTabSync(ev.data); });
       } catch (_) {}
     }
     window.addEventListener("storage", (ev) => {
-      if (ev.key === "nawa-v2-color-scheme" && ev.newValue) {
-        if (typeof applyScheme === "function") applyScheme(ev.newValue, false, { broadcast: false });
+      if (ev.key === "nawa-v2-color-scheme") {
+        if (typeof applyScheme === "function") applyScheme(ev.newValue || "light dark", false, { broadcast: false });
         return;
       }
       if (ev.key === SYNC_STORAGE_KEY && ev.newValue) {
@@ -1594,7 +1732,11 @@
 
   async function copyImageToClipboard(imageUrl) {
     if (!imageUrl) return;
-    const url = safeAssetUrl(imageUrl);
+    const url = safeAssetUrl(imageUrl, "");
+    if (!url) {
+      showToast("图片地址无效，无法复制");
+      return;
+    }
     if (!navigator.clipboard?.write || typeof window.ClipboardItem === "undefined") {
       showToast("当前浏览器不支持直接复制图片，请点击保存下载");
       return;
@@ -1644,20 +1786,142 @@
     }
   }
 
+  function ensureOptimisticRunInSession(job, { kind = "", focus = false } = {}) {
+    if (!job || !job.sessionId || !job.runId || job.rerollWorkId || !isJobRunningStatus(job)) return null;
+    const sess = sessions.find((s) => s.id === job.sessionId);
+    if (!sess) return null;
+    if (!Array.isArray(sess.runs)) sess.runs = [];
+    let idx = sess.runs.findIndex((r) => r && r.id === job.runId);
+    const prevIdx = Number.isInteger(sess.activeRunIndex)
+      ? Math.max(0, Math.min(sess.activeRunIndex, Math.max(0, sess.runs.length - 1)))
+      : 0;
+    const prevRun = sess.runs[prevIdx] || null;
+    const prevRunId = prevRun?.id || null;
+    const fallbackRunId = prevRun?._optimistic
+      ? (prevRun._fallbackActiveRunId || prevRun._prevActiveRunId || null)
+      : prevRunId;
+    if (idx < 0) {
+      const inferredKind = kind || (job.jobType === "video" ? "video" : (Number(job.totalCount) > 1 ? "multi" : "single"));
+      const createdSec = Number(job.createdAt) > 0 ? Math.floor(Number(job.createdAt)) : Math.floor(Date.now() / 1000);
+      sess.runs.push({
+        id: job.runId,
+        kind: inferredKind,
+        items: [],
+        createdAt: createdSec,
+        _optimistic: true,
+        _optimisticAt: Date.now(),
+        _prevActiveRunIndex: focus ? prevIdx : null,
+        _prevActiveRunId: focus ? prevRunId : null,
+        _fallbackActiveRunId: focus ? fallbackRunId : null,
+      });
+      idx = sess.runs.length - 1;
+    }
+    if (focus) {
+      sess.activeRunIndex = idx;
+    }
+    return sess.runs[idx];
+  }
+
+  function cleanupOptimisticRunInSession(sessionId, runId) {
+    if (!sessionId || !runId) return false;
+    const sess = sessions.find((s) => s.id === sessionId);
+    if (!sess || !Array.isArray(sess.runs)) return false;
+    const idx = sess.runs.findIndex(
+      (r) => r && r.id === runId && r._optimistic && (!Array.isArray(r.items) || r.items.length === 0)
+    );
+    if (idx < 0) return false;
+    const removed = sess.runs[idx];
+    const prevCurIdx = Number.isInteger(sess.activeRunIndex) ? sess.activeRunIndex : 0;
+    sess.runs.splice(idx, 1);
+    if (sess.runs.length === 0) {
+      sess.activeRunIndex = 0;
+    } else if (prevCurIdx === idx) {
+      let nextIdx = -1;
+      if (removed._prevActiveRunId) {
+        nextIdx = sess.runs.findIndex((r) => r && r.id === removed._prevActiveRunId);
+      }
+      if (nextIdx < 0 && removed._fallbackActiveRunId) {
+        nextIdx = sess.runs.findIndex((r) => r && r.id === removed._fallbackActiveRunId);
+      }
+      if (nextIdx < 0 && Number.isInteger(removed._prevActiveRunIndex)) {
+        nextIdx = removed._prevActiveRunIndex;
+      }
+      if (nextIdx < 0) {
+        nextIdx = idx - 1;
+      }
+      sess.activeRunIndex = Math.max(0, Math.min(nextIdx, sess.runs.length - 1));
+    } else if (prevCurIdx > idx) {
+      sess.activeRunIndex = Math.max(0, Math.min(prevCurIdx - 1, sess.runs.length - 1));
+    } else {
+      sess.activeRunIndex = Math.max(0, Math.min(prevCurIdx, sess.runs.length - 1));
+    }
+    return true;
+  }
+
   /** Merge server sessions while preserving each session's currently viewed run ID in memory and healing missed terminal states. */
   function mergeSessionsFromServer(freshSessions, focusSessionId = null, focusRunId = null) {
     const prevRunIds = new Map();
     const prevRunItemCounts = new Map();
+    const prevOptimisticRuns = new Map();
     sessions.forEach((s) => {
       const r = (s.runs || [])[s.activeRunIndex || 0];
       if (r?.id) prevRunIds.set(s.id, r.id);
       (s.runs || []).forEach((run) => {
-        if (run?.id) prevRunItemCounts.set(run.id, (run.items || []).length);
+        if (run?.id) {
+          prevRunItemCounts.set(run.id, (run.items || []).length);
+          if (run._optimistic) prevOptimisticRuns.set(run.id, run);
+        }
       });
     });
 
+    const activeTrackedBySess = new Map();
+    const nowMs = Date.now();
+    const collectActiveJob = (j, fallbackKind) => {
+      if (!j || !j.sessionId || !j.runId || j.rerollWorkId || !isJobRunningStatus(j)) return;
+      const optPrev = prevOptimisticRuns.get(j.runId);
+      const isFresh = Boolean(
+        (focusSessionId === j.sessionId && focusRunId === j.runId) ||
+        (optPrev && nowMs - (optPrev._optimisticAt || 0) < 15000) ||
+        (Number(j.createdAt) > 0 && nowMs - Math.round(Number(j.createdAt) * 1000) < 15000)
+      );
+      if (!isFresh) return;
+      if (!activeTrackedBySess.has(j.sessionId)) activeTrackedBySess.set(j.sessionId, []);
+      activeTrackedBySess.get(j.sessionId).push({
+        id: j.runId,
+        kind: optPrev?.kind || fallbackKind,
+        createdAt: optPrev?.createdAt || (Number(j.createdAt) > 0 ? Math.floor(Number(j.createdAt)) : Math.floor(nowMs / 1000)),
+        _optimistic: true,
+        _optimisticAt: optPrev?._optimisticAt || nowMs,
+        _prevActiveRunIndex: Number.isInteger(optPrev?._prevActiveRunIndex) ? optPrev._prevActiveRunIndex : null,
+        _prevActiveRunId: optPrev?._prevActiveRunId || null,
+        _fallbackActiveRunId: optPrev?._fallbackActiveRunId || null,
+      });
+    };
+    if (state.activeVideoJobs instanceof Map) {
+      for (const vj of state.activeVideoJobs.values()) collectActiveJob(vj, "video");
+    }
+    if (state.activeImageJobs instanceof Map) {
+      for (const ij of state.activeImageJobs.values()) collectActiveJob(ij, Number(ij.totalCount) > 1 ? "multi" : "single");
+    }
+
     sessions = (freshSessions || []).map((s) => {
-      const runs = s.runs || [];
+      const runs = Array.isArray(s.runs) ? s.runs : (s.runs = []);
+      const pendingOpt = activeTrackedBySess.get(s.id) || [];
+      for (const opt of pendingOpt) {
+        if (!runs.some((r) => r && r.id === opt.id)) {
+          runs.push({
+            id: opt.id,
+            kind: opt.kind,
+            items: [],
+            createdAt: opt.createdAt,
+            _optimistic: true,
+            _optimisticAt: opt._optimisticAt,
+            _prevActiveRunIndex: opt._prevActiveRunIndex,
+            _prevActiveRunId: opt._prevActiveRunId,
+            _fallbackActiveRunId: opt._fallbackActiveRunId,
+          });
+        }
+      }
       let desiredRunId = (s.id === focusSessionId && focusRunId) ? focusRunId : prevRunIds.get(s.id);
       if (desiredRunId) {
         const foundIdx = runs.findIndex((r) => r.id === desiredRunId);
@@ -1718,10 +1982,27 @@
       });
     });
 
+    const nowMs = Date.now();
+    const prevOptimisticRuns = new Map();
+    sessions.forEach((s) => {
+      (s.runs || []).forEach((r) => {
+        if (r?.id && r._optimistic) prevOptimisticRuns.set(r.id, r);
+      });
+    });
+    const isFreshOptimisticJob = (job) => {
+      if (!job || !job.runId || !job.sessionId || job.rerollWorkId || !isJobRunningStatus(job)) return false;
+      if (!validSessionIds.has(job.sessionId)) return false;
+      const opt = prevOptimisticRuns.get(job.runId);
+      return Boolean(
+        (opt && nowMs - (opt._optimisticAt || 0) < 15000) ||
+        (Number(job.createdAt) > 0 && nowMs - Math.round(Number(job.createdAt) * 1000) < 15000)
+      );
+    };
+
     let activeChanged = false;
     if (state.activeImageJobs instanceof Map) {
       for (const [jid, imgJob] of [...state.activeImageJobs.entries()]) {
-        const deadRun = imgJob?.runId && !validRunIds.has(imgJob.runId);
+        const deadRun = imgJob?.runId && !validRunIds.has(imgJob.runId) && !isFreshOptimisticJob(imgJob);
         const deadReroll = imgJob?.rerollWorkId && (rmSet.has(imgJob.rerollWorkId) || !validWorkIds.has(imgJob.rerollWorkId));
         if (deadRun || deadReroll) {
           if (typeof _dropTrackedImageJob === "function") {
@@ -1740,7 +2021,7 @@
       }
     }
     if (state.activeJob) {
-      const deadRun = state.activeJob.runId && !validRunIds.has(state.activeJob.runId);
+      const deadRun = state.activeJob.runId && !validRunIds.has(state.activeJob.runId) && !isFreshOptimisticJob(state.activeJob);
       const deadReroll = state.activeJob.rerollWorkId && (rmSet.has(state.activeJob.rerollWorkId) || !validWorkIds.has(state.activeJob.rerollWorkId));
       if (deadRun || deadReroll) {
         const deadId = state.activeJob.id;
@@ -1778,7 +2059,7 @@
     }
     if (state.activeVideoJobs instanceof Map) {
       for (const [jid, vj] of [...state.activeVideoJobs.entries()]) {
-        if (vj?.runId && !validRunIds.has(vj.runId)) {
+        if (vj?.runId && !validRunIds.has(vj.runId) && !isFreshOptimisticJob(vj)) {
           state.activeVideoJobs.delete(jid);
           videoJobFailCounts.delete(jid);
           videoJobStartedAts.delete(jid);
@@ -1807,6 +2088,9 @@
       if (state.postCapBatchIds.length !== prevLen && $("#post-caption-dialog")?.open && typeof syncCaptionBatchUI === "function") {
         syncCaptionBatchUI();
       }
+    }
+    if (Array.isArray(state.detailContextIds) && state.detailContextIds.length) {
+      state.detailContextIds = state.detailContextIds.filter((id) => !rmSet.has(id) && validWorkIds.has(id));
     }
     if (state.activeDetailWorkId && (rmSet.has(state.activeDetailWorkId) || !validWorkIds.has(state.activeDetailWorkId))) {
       state.activeDetailWorkId = null;

@@ -270,6 +270,40 @@ class CompiledTask:
     auto_scene: dict[str, str] | None = None
 
 
+_PROMPT_CTRL_CHARS_RE = re.compile(
+    r"[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]"
+)
+_PROMPT_LINE_BREAK_RE = re.compile(r"[ \t]*[\r\n\x0b\x0c\x85\u2028\u2029][ \t\r\n\x0b\x0c\x85\u2028\u2029]*|\t+")
+
+
+def _opt_str(val: Any, field_name: str, default: str = "") -> str:
+    if val is None:
+        return default
+    if not isinstance(val, str):
+        raise ValueError(f"{field_name} 必须是文本")
+    return val
+
+
+def _sanitize_prompt_text(val: str) -> str:
+    """Strip C0/C1 controls, zero-width & Bidi format chars, and collapse line breaks into single spaces."""
+    if not val:
+        return ""
+    cleaned = _PROMPT_CTRL_CHARS_RE.sub("", val)
+    cleaned = _PROMPT_LINE_BREAK_RE.sub(" ", cleaned)
+    return cleaned.strip()
+
+
+def _char_display_name(ch: dict[str, Any]) -> str:
+    for key in ("name", "id"):
+        raw = ch.get(key)
+        if raw is None:
+            continue
+        cleaned = _sanitize_prompt_text(str(raw))
+        if cleaned:
+            return cleaned
+    return "未知角色"
+
+
 def _first_match(text: str, keywords: tuple[str, ...]) -> str | None:
     for kw in keywords:
         if kw in text:
@@ -342,7 +376,7 @@ def _is_explicit_native_preset(req: CompileRequest, style: dict[str, Any], prese
     """Only allow fast direct-embed when scene is empty OR user kept an explicit native_embed preset intact."""
     if req.auto_scene:
         return False
-    cleaned = (req.scene_text or "").strip()
+    cleaned = _sanitize_prompt_text(req.scene_text or "")
     if not cleaned:
         return True
     if not req.scene_preset_id or req.scene_preset_id == "free":
@@ -375,23 +409,26 @@ def resolve_auto_scene(req: CompileRequest, presets: PresetBundle) -> tuple[str,
     Returns `(scene_text, auto_scene)`. `auto_scene` is None when nothing was auto-picked
     (sticker / custom / ref modes, user-typed text, or an explicitly chosen preset of this style).
     """
-    raw_text = (req.scene_text or "").strip()
-    if raw_text or (req.creation_type or "scene") != "scene" or req.style_mode != "world":
-        return req.scene_text, None
-    style_id = (req.style_id or "").strip() or presets.defaults["style_id"]
+    scene_text_raw = _opt_str(req.scene_text, "scene_text")
+    raw_text = _sanitize_prompt_text(scene_text_raw)
+    creation_type = _opt_str(req.creation_type, "creation_type", "scene") or "scene"
+    style_mode = _opt_str(req.style_mode, "style_mode", "world")
+    if raw_text or creation_type != "scene" or style_mode != "world":
+        return raw_text, None
+    style_id = _opt_str(req.style_id, "style_id").strip() or presets.defaults["style_id"]
     style_scenes = [sc for sc in presets.scenes if sc.get("id") != "free" and sc.get("style_id") == style_id]
     if not style_scenes:
-        return req.scene_text, None
+        return raw_text, None
 
-    chosen_id = (req.scene_preset_id or "free").strip() or "free"
+    chosen_id = _opt_str(req.scene_preset_id, "scene_preset_id", "free").strip() or "free"
     if chosen_id != "free":
         explicit = next((sc for sc in style_scenes if sc["id"] == chosen_id), None)
         if explicit and str(explicit.get("text") or "").strip():
             return str(explicit["text"]).strip(), None
 
     signature = presets.get_default_scene_for_style(style_id) or style_scenes[0]
-    action_id = (req.action_preset_id or "none").strip() or "none"
-    outfit_id = (req.outfit_preset_id or "none").strip() or "none"
+    action_id = _opt_str(req.action_preset_id, "action_preset_id", "none").strip() or "none"
+    outfit_id = _opt_str(req.outfit_preset_id, "outfit_preset_id", "none").strip() or "none"
     action_cfg = presets.get_action(action_id) if action_id != "none" else {}
     outfit_cfg = presets.get_outfit(outfit_id) if outfit_id != "none" else {}
     outfit_tags = list(outfit_cfg.get("scene_tags") or [])
@@ -486,9 +523,9 @@ def _adapt_scene_text_for_anatomy(
                     matched_phrases.append(token)
         if not matched_phrases:
             return scene_text, []
-        bipeds = [c["name"] for c in target_chars if (c.get("anatomy") or "biped") == "biped"]
+        bipeds = [_char_display_name(c) for c in target_chars if (c.get("anatomy") or "biped") == "biped"]
         non_bipeds = [c for c in target_chars if (c.get("anatomy") or "biped") != "biped"]
-        non_biped_names = "、".join(c["name"] for c in non_bipeds)
+        non_biped_names = "、".join(_char_display_name(c) for c in non_bipeds)
         biped_names = "、".join(bipeds)
         shown = "、".join(matched_phrases[:2])
         non_biped_anatomies = {str(c.get("anatomy") or "biped") for c in non_bipeds}
@@ -522,7 +559,7 @@ def _adapt_scene_text_for_anatomy(
     if not matched_phrases:
         return scene_text, []
 
-    names = "、".join(c["name"] for c in target_chars)
+    names = "、".join(_char_display_name(c) for c in target_chars)
     shown = "、".join(matched_phrases[:2])
     notice = {
         "type": "anatomy_action_adapted",
@@ -551,7 +588,19 @@ def _describe_style_ref_visual_cues(ref_path: Path) -> str:
         from PIL import Image
 
         with Image.open(ref_path) as im:
-            if im.mode in ("RGBA", "LA") or (im.mode == "P" and "transparency" in im.info):
+            ow, oh = im.size
+            if ow <= 0 or oh <= 0 or ow > 10_000 or oh > 10_000 or (ow * oh) > 25_000_000:
+                return ""
+            if im.mode.startswith("I;16") or im.mode in ("I", "F"):
+                from app.captioner import _convert_int_image_to_rgba
+
+                rgb = _convert_int_image_to_rgba(im).convert("RGB")
+            elif im.mode == "La":
+                rgba = im.convert("LA").convert("RGBA")
+                bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                bg.alpha_composite(rgba)
+                rgb = bg.convert("RGB")
+            elif im.mode in ("RGBA", "LA", "PA", "RGBa") or "transparency" in im.info:
                 rgba = im.convert("RGBA")
                 bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
                 bg.alpha_composite(rgba)
@@ -674,8 +723,8 @@ def _adapt_slot_lighting(lighting: str, raw_scene_text: str) -> str:
 
 
 def _compact_group_anchor(ch: dict[str, Any]) -> str:
-    cleaned = str(ch.get("identity_anchor") or "").replace("严格忠实参考图", "").strip("，、 ")
-    name = str(ch.get("name") or "")
+    cleaned = _sanitize_prompt_text(str(ch.get("identity_anchor") or "")).replace("严格忠实参考图", "").strip("，、 ")
+    name = _char_display_name(ch)
     if name and cleaned.startswith(f"{name}，"):
         cleaned = cleaned[len(name) + 1 :].strip("，、 ")
     cleaned = re.sub(r"(?:[，,、]\s*体型|[与、]?五官位置)+$", "", cleaned).strip("，、 ")
@@ -708,9 +757,9 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str, monochrome_
 
     for ch in chars:
         anatomy = ch.get("anatomy", "biped")
-        name = ch["name"]
+        name = _char_display_name(ch)
         is_custom = bool(ch.get("is_custom"))
-        extra = (ch.get("anatomy_hint") or "").strip()
+        extra = _sanitize_prompt_text(str(ch.get("anatomy_hint") or ""))
         earless_lock = "，圆顶无动物耳" if (has_eared_in_group and ch.get("id") in EARLESS_CHAR_IDS) else ""
         bald_lock = "，光头圆顶无发" if (is_single and ch.get("id") in EARLESS_CHAR_IDS and not has_hair) else ""
 
@@ -858,7 +907,7 @@ def enhance_scene_prompt(
     style's daytime/nighttime keywords into the user's text box, so switching styles later
     never triggers false lighting conflicts.
     """
-    raw = (scene_text or "").strip()
+    raw = _sanitize_prompt_text(_opt_str(scene_text, "scene_text"))
     if not raw:
         return "温暖柔光下坐在窗边木桌前发呆，桌上放着一杯冒着热气的饮品，自然空气氛围与柔和景深构图"
 
@@ -910,6 +959,8 @@ def enhance_scene_prompt(
     if not additions:
         return raw
     base = raw.rstrip(".,!?;，。！？；、 ")
+    if not base:
+        return "温暖柔光下坐在窗边木桌前发呆，桌上放着一杯冒着热气的饮品，自然空气氛围与柔和景深构图"
     return f"{base}，{'，'.join(additions)}"
 
 
@@ -932,9 +983,9 @@ def _resolve_action_text_for_chars(action_cfg: dict[str, Any], target_chars: lis
 
     # Mixed-anatomy group: give each anatomy subgroup its own non-contradictory phrasing!
     parts: list[str] = []
-    bipeds = [c["name"] for c in target_chars if (c.get("anatomy") or "biped") == "biped"]
-    armless = [c["name"] for c in target_chars if c.get("anatomy") == "armless"]
-    quads = [c["name"] for c in target_chars if c.get("anatomy") == "quadruped"]
+    bipeds = [_char_display_name(c) for c in target_chars if (c.get("anatomy") or "biped") == "biped"]
+    armless = [_char_display_name(c) for c in target_chars if c.get("anatomy") == "armless"]
+    quads = [_char_display_name(c) for c in target_chars if c.get("anatomy") == "quadruped"]
     if bipeds:
         parts.append(f"{'、'.join(bipeds)}{base}")
     if armless:
@@ -1005,9 +1056,9 @@ def _resolve_behavior_for_chars(
             outfit_text = biped_raw
     else:
         parts: list[str] = []
-        bipeds = [c["name"] for c in target_chars if (c.get("anatomy") or "biped") == "biped"]
-        armless = [c["name"] for c in target_chars if c.get("anatomy") == "armless"]
-        quads = [c["name"] for c in target_chars if c.get("anatomy") == "quadruped"]
+        bipeds = [_char_display_name(c) for c in target_chars if (c.get("anatomy") or "biped") == "biped"]
+        armless = [_char_display_name(c) for c in target_chars if c.get("anatomy") == "armless"]
+        quads = [_char_display_name(c) for c in target_chars if c.get("anatomy") == "quadruped"]
         if bipeds:
             parts.append(f"{'、'.join(bipeds)}{biped_raw}")
         if armless:
@@ -1052,22 +1103,27 @@ class _SliceContext:
 
 
 def _resolve_char_sheet_path(ch: dict[str, Any], presets: PresetBundle, media_resolver: Any | None) -> Path:
-    raw_p = str(ch["sheet_path"])
+    name = str(ch.get("name") or ch.get("id") or "未知")
+    raw_p = str(ch.get("sheet_path") or "").strip()
+    if not raw_p:
+        raise ValueError(f"角色“{name}”的三视图文件缺失，请重新创建或切换角色。")
     if media_resolver is not None:
         resolved = media_resolver(raw_p)
         if resolved is not None:
             return resolved
     p = presets.resolve_path(raw_p)
     if not p.is_file():
-        raise ValueError(f"角色“{ch['name']}”的三视图文件缺失，请重新创建或切换角色。")
+        raise ValueError(f"角色“{name}”的三视图文件缺失，请重新创建或切换角色。")
     return p
 
 
 def _describe_char_refs(target_chars: list[dict[str, Any]], start_idx: int) -> str:
     if len(target_chars) < 2:
         ch = target_chars[0]
+        name = _char_display_name(ch)
+        anchor = _sanitize_prompt_text(str(ch.get("identity_anchor") or "")) or name
         return (
-            f"画面中严格只出现唯一一只主角——采用 <image{start_idx}> 中的{ch['name']}（{ch['identity_anchor']}），"
+            f"画面中严格只出现唯一一只主角——采用 <image{start_idx}> 中的{name}（{anchor}），"
             f"自然融入场景，绝对严禁复制出多只角色或保留白底三视图"
         )
     slot_layouts = {
@@ -1080,7 +1136,7 @@ def _describe_char_refs(target_chars: list[dict[str, Any]], start_idx: int) -> s
     for i, ch in enumerate(target_chars):
         anc = _compact_group_anchor(ch)
         desc = f"（{anc}）" if anc else ""
-        parts.append(f"{positions[i]}唯一一只 <image{start_idx + i}> 的{ch['name']}{desc}")
+        parts.append(f"{positions[i]}唯一一只 <image{start_idx + i}> 的{_char_display_name(ch)}{desc}")
     n_total = len(target_chars)
     return (
         f"从左到右总共恰好只有 {n_total} 只角色同框（严禁多出第 {n_total + 1} 只或重复）："
@@ -1095,18 +1151,21 @@ def _build_slice_context(
     label: str,
     media_resolver: Any | None,
 ) -> _SliceContext:
-    creation_type = (req.creation_type or "scene").strip() or "scene"
+    creation_type = _opt_str(req.creation_type, "creation_type", "scene").strip() or "scene"
     if creation_type not in _VALID_CREATION_TYPES:
         raise ValueError(f"不支持的创作类型：{creation_type}")
-    if creation_type == "scene" and req.style_mode not in _VALID_STYLE_MODES:
-        raise ValueError(f"不支持的风格模式：{req.style_mode}")
+    style_mode = _opt_str(req.style_mode, "style_mode", "world")
+    if creation_type == "scene" and style_mode not in _VALID_STYLE_MODES:
+        raise ValueError(f"不支持的风格模式：{style_mode}")
 
-    ratio_cfg = presets.get_ratio(req.ratio, strict=True)
+    ratio_val = _opt_str(req.ratio, "ratio")
+    ratio_cfg = presets.get_ratio(ratio_val, strict=True)
     canvas_size = (int(ratio_cfg["width"]), int(ratio_cfg["height"]))
-    norm_style_id = (req.style_id or "").strip() or presets.defaults["style_id"]
-    raw_scene_text = (req.scene_text or "").strip()
-    action_id = (req.action_preset_id or "none").strip() or "none"
-    outfit_id = (req.outfit_preset_id or "none").strip() or "none"
+    norm_style_id = _opt_str(req.style_id, "style_id").strip() or presets.defaults["style_id"]
+    raw_scene_text = _sanitize_prompt_text(_opt_str(req.scene_text, "scene_text"))
+    action_id = _opt_str(req.action_preset_id, "action_preset_id", "none").strip() or "none"
+    outfit_id = _opt_str(req.outfit_preset_id, "outfit_preset_id", "none").strip() or "none"
+    quality_val = _opt_str(req.quality, "quality", "turbo").strip() or "turbo"
     action_cfg = presets.get_action(action_id, strict=(action_id != "none"))
     outfit_cfg = presets.get_outfit(outfit_id, strict=(outfit_id != "none"))
 
@@ -1125,7 +1184,7 @@ def _build_slice_context(
 
     scene_text, anatomy_notices = _adapt_scene_text_for_anatomy(raw_scene_text, target_chars)
     conflicts.extend(anatomy_notices)
-    if req.quality == "turbo" and (
+    if quality_val == "turbo" and (
         action_id in STRONG_EMOTION_ACTION_IDS
         or _first_match(f"{raw_scene_text} {behavior_text}", STRONG_EMOTION_KEYWORDS) is not None
     ):
@@ -1140,8 +1199,12 @@ def _build_slice_context(
     wants_explicit_text = _has_explicit_text_request(f"{raw_scene_text} {behavior_text}")
 
     # Only scene mode checks style_mode == "ref"; sticker mode ignores all style/scene inputs completely
-    if creation_type == "scene" and req.style_mode == "ref":
-        if not req.style_ref_path or not Path(req.style_ref_path).is_file():
+    if creation_type == "scene" and style_mode == "ref":
+        if (
+            not isinstance(req.style_ref_path, (str, Path))
+            or not str(req.style_ref_path).strip()
+            or not Path(req.style_ref_path).is_file()
+        ):
             raise ValueError("请先上传一张风格参考图，或切换到「风格库 / 自定义画风」后再生成。")
 
     matched_loc = _first_match(scene_text, SCENE_LOCATION_KEYWORDS)
@@ -1220,7 +1283,7 @@ def _compile_sticker_task(ctx: _SliceContext) -> CompiledTask:
 
 
 def _compile_custom_style_task(ctx: _SliceContext) -> CompiledTask:
-    custom_style = ctx.req.custom_style_text.strip() or "自然高清摄影质感，细腻真实光影"
+    custom_style = _sanitize_prompt_text(_opt_str(ctx.req.custom_style_text, "custom_style_text")) or "自然高清摄影质感，细腻真实光影"
     scene_clause = ctx.scene_text or CUSTOM_MINIMAL_BACKDROP
     props_clause = "场景环境与配套生活道具（紧扣上述场景主题）自然丰富完整；" if ctx.scene_text else ""
     finish_clause = "构图饱满协调" if ctx.scene_text else "构图简洁突出角色"
@@ -1268,7 +1331,7 @@ def _compile_ref_style_task(ctx: _SliceContext) -> CompiledTask:
         if not ctx.is_group:
             ch = ctx.target_chars[0]
             ref_char_clause = (
-                f"画面中严格只出现唯一一只主角——仅保留 <image2> 角色（{ch['name']}）的圆润体型、轮廓比例、肚皮分区与呆萌五官结构，"
+                f"画面中严格只出现唯一一只主角——仅保留 <image2> 角色（{_char_display_name(ch)}）的圆润体型、轮廓比例、肚皮分区与呆萌五官结构，"
                 f"角色全身（包括躯干、肚皮、手脚与双眼）必须与整幅背景一起彻底转为{tone_target}，不保留原图暖黄或彩色皮肤，"
                 f"自然融入场景，绝对严禁复制出多只角色或保留白底三视图"
             )
@@ -1279,7 +1342,7 @@ def _compile_ref_style_task(ctx: _SliceContext) -> CompiledTask:
                 4: ("最左侧", "中左侧", "中右侧", "最右侧"),
             }
             positions = slot_layouts.get(len(ctx.target_chars), tuple(f"第{i + 1}位" for i in range(len(ctx.target_chars))))
-            names_part = "、".join(f"{positions[i]}唯一一只 <image{2 + i}> 的{ch['name']}" for i, ch in enumerate(ctx.target_chars))
+            names_part = "、".join(f"{positions[i]}唯一一只 <image{2 + i}> 的{_char_display_name(ch)}" for i, ch in enumerate(ctx.target_chars))
             n_total = len(ctx.target_chars)
             ref_char_clause = (
                 f"从左到右总共恰好只有 {n_total} 只角色同框（严禁多出第 {n_total + 1} 只或重复）：{names_part}；"
@@ -1634,20 +1697,30 @@ def compile_generation_tasks(
     media_resolver: Any | None = None,
 ) -> list[CompiledTask]:
     """Compile a user request into one or more atomic generation tasks (single / batch / group)."""
-    if req.gen_mode not in _VALID_GEN_MODES:
-        raise ValueError(f"不支持的生成模式：{req.gen_mode}")
-    if (req.creation_type or "scene") not in _VALID_CREATION_TYPES:
-        raise ValueError(f"不支持的创作类型：{req.creation_type}")
-    if (req.creation_type or "scene") == "scene" and req.style_mode not in _VALID_STYLE_MODES:
-        raise ValueError(f"不支持的风格模式：{req.style_mode}")
-    if (req.creation_type or "scene") == "scene" and req.style_mode == "world":
-        presets.get_style((req.style_id or "").strip() or presets.defaults["style_id"], strict=True)
+    gen_mode = _opt_str(req.gen_mode, "gen_mode")
+    if gen_mode not in _VALID_GEN_MODES:
+        raise ValueError(f"不支持的生成模式：{gen_mode}")
+    creation_type = _opt_str(req.creation_type, "creation_type", "scene") or "scene"
+    if creation_type not in _VALID_CREATION_TYPES:
+        raise ValueError(f"不支持的创作类型：{creation_type}")
+    style_mode = _opt_str(req.style_mode, "style_mode", "world")
+    if creation_type == "scene" and style_mode not in _VALID_STYLE_MODES:
+        raise ValueError(f"不支持的风格模式：{style_mode}")
+    if creation_type == "scene" and style_mode == "world":
+        presets.get_style(_opt_str(req.style_id, "style_id").strip() or presets.defaults["style_id"], strict=True)
     req = apply_auto_scene(req, presets)
 
-    raw_ids = req.char_ids or [presets.defaults["char_id"]]
+    if req.char_ids is None:
+        raw_ids: list[Any] = [presets.defaults["char_id"]]
+    elif isinstance(req.char_ids, (str, bytes)) or not isinstance(req.char_ids, (list, tuple)):
+        raise ValueError("char_ids 必须是角色标识列表")
+    else:
+        raw_ids = list(req.char_ids) or [presets.defaults["char_id"]]
     chars: list[dict[str, Any]] = []
     seen_resolved: set[str] = set()
     for cid in raw_ids:
+        if not isinstance(cid, str):
+            raise ValueError(f"未知的角色标识：{cid}")
         ch = presets.get_variant(cid, custom_chars, strict=True)
         if ch["id"] in seen_resolved:
             continue
@@ -1657,16 +1730,16 @@ def compile_generation_tasks(
             break
 
     if req.gen_mode == "batch" and len(chars) >= 2:
-        return [_compile_single_slice(req, [ch], presets, label=ch["name"], media_resolver=media_resolver) for ch in chars]
+        return [_compile_single_slice(req, [ch], presets, label=_char_display_name(ch), media_resolver=media_resolver) for ch in chars]
 
     if req.gen_mode == "group" and len(chars) >= 2:
         if len(chars) > 4:
             raise ValueError("多人同框最多同时选择 4 位角色")
-        label = " + ".join(c["name"] for c in chars[:2]) + (f" 等{len(chars)}位" if len(chars) > 2 else "")
+        label = " + ".join(_char_display_name(c) for c in chars[:2]) + (f" 等{len(chars)}位" if len(chars) > 2 else "")
         return [_compile_single_slice(req, chars, presets, label=label, media_resolver=media_resolver)]
 
     ch = chars[0]
-    return [_compile_single_slice(req, [ch], presets, label=ch["name"], media_resolver=media_resolver)]
+    return [_compile_single_slice(req, [ch], presets, label=_char_display_name(ch), media_resolver=media_resolver)]
 
 
 def compile_video_prompt(
@@ -1680,9 +1753,32 @@ def compile_video_prompt(
     strict: bool = False,
 ) -> dict[str, Any]:
     """Compile an anatomy-safe Chinese video prompt & negative prompt for cloud video adapters."""
-    raw_ids = [str(cid).strip() for cid in (char_ids or []) if str(cid).strip()]
+    if char_ids is None:
+        raw_list: list[Any] = []
+    elif isinstance(char_ids, (str, bytes)) or not isinstance(char_ids, (list, tuple)):
+        raise ValueError("char_ids 必须是角色标识列表")
+    else:
+        raw_list = list(char_ids)
+
+    raw_ids: list[str] = []
+    for cid in raw_list:
+        if cid is None:
+            if strict:
+                raise ValueError("角色标识不能为空")
+            continue
+        if not isinstance(cid, str):
+            raise ValueError(f"角色标识必须是文本：{cid!r}")
+        cleaned_cid = cid.strip()
+        if cleaned_cid:
+            raw_ids.append(cleaned_cid)
+        elif strict:
+            raise ValueError("角色标识不能为空")
+
     if not raw_ids:
         raw_ids = [presets.defaults["char_id"]]
+    motion_id = _opt_str(motion_preset_id, "motion_preset_id", "gentle_blink")
+    clean_custom = _sanitize_prompt_text(_opt_str(custom_motion, "custom_motion"))
+    norm_mode = (_opt_str(mode, "mode", "i2v") or "i2v").strip().lower()
     target_chars: list[dict[str, Any]] = []
     seen_ids: set[str] = set()
     for cid in raw_ids:
@@ -1695,7 +1791,7 @@ def compile_video_prompt(
             break
 
     anatomies = {str(c.get("anatomy") or "biped") for c in target_chars}
-    motion_preset = presets.get_video_motion_preset(motion_preset_id, strict=strict)
+    motion_preset = presets.get_video_motion_preset(motion_id, strict=strict)
     preset_text = ""
     if motion_preset:
         base_txt = str(motion_preset.get("text") or "").strip()
@@ -1714,9 +1810,9 @@ def compile_video_prompt(
                 preset_text = base_txt
             else:
                 parts: list[str] = []
-                bipeds = [c["name"] for c in target_chars if (c.get("anatomy") or "biped") == "biped"]
-                armless = [c["name"] for c in target_chars if c.get("anatomy") == "armless"]
-                quads = [c["name"] for c in target_chars if c.get("anatomy") == "quadruped"]
+                bipeds = [_char_display_name(c) for c in target_chars if (c.get("anatomy") or "biped") == "biped"]
+                armless = [_char_display_name(c) for c in target_chars if c.get("anatomy") == "armless"]
+                quads = [_char_display_name(c) for c in target_chars if c.get("anatomy") == "quadruped"]
                 if bipeds and base_txt:
                     parts.append(f"{'、'.join(bipeds)}：{base_txt}")
                 if armless and a_txt:
@@ -1727,7 +1823,6 @@ def compile_video_prompt(
 
     conflicts_resolved: list[dict[str, str]] = []
     adapted_custom = ""
-    clean_custom = str(custom_motion or "").strip()
     if clean_custom:
         adapted_custom, conflicts_resolved = _adapt_scene_text_for_anatomy(clean_custom, target_chars)
 
@@ -1735,12 +1830,13 @@ def compile_video_prompt(
     motion_clause = "；".join(motion_parts) if motion_parts else "画面自然微动，表情生动流畅"
 
     clauses: list[str] = []
-    norm_mode = (mode or "i2v").strip().lower()
     if norm_mode in ("t2v", "r2v"):
-        anchors = "；".join(
-            f"{c['name']}（{c.get('identity_anchor') or c['name']}）"
-            for c in target_chars
-        )
+        anchor_parts: list[str] = []
+        for c in target_chars:
+            disp_name = _char_display_name(c)
+            anchor = _sanitize_prompt_text(str(c.get("identity_anchor") or "")) or disp_name
+            anchor_parts.append(f"{disp_name}（{anchor}）")
+        anchors = "；".join(anchor_parts)
         if anchors:
             clauses.append(f"主体角色：{anchors}")
 
@@ -1821,7 +1917,7 @@ def _strip_ref_language(text: str) -> str:
         cleaned,
     )
     cleaned = re.sub(
-        r"绝对不要(?:沿用|照搬)\s*(?:<image\d+>|第\s*\d+\s*张(?:参考)?图)\s*原有的[^；。]*[，,]?",
+        r"绝对不要(?:沿用|照搬)\s*(?:<image\d+>|第\s*\d+\s*张(?:参考)?图)\s*(?:原有的|的构图或原有景物)[^；。]*[，,]?",
         "",
         cleaned,
     )

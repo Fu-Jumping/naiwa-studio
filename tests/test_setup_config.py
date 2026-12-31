@@ -1293,7 +1293,8 @@ class TestSetupConfiguration(unittest.TestCase):
             f"open({str(pid_file)!r}, 'w').write(str(gc.pid)); "
             "time.sleep(30)"
         )
-        parent = subprocess.Popen([sys.executable, "-c", parent_code])
+        parent_kw: dict = {"start_new_session": True} if os.name != "nt" else {}
+        parent = subprocess.Popen([sys.executable, "-c", parent_code], **parent_kw)
         gc_pid = None
         try:
             wait_dl = time.time() + 4.0
@@ -1308,9 +1309,18 @@ class TestSetupConfiguration(unittest.TestCase):
                 # tasklist output is localized (e.g. GBK on zh-CN Windows); decode leniently instead of text=True
                 chk_out = chk.stdout.decode("mbcs", errors="replace")
                 self.assertNotIn(str(gc_pid), chk_out)
+            else:
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(gc_pid, 0)
         finally:
-            if gc_pid and os.name == "nt":
-                subprocess.run(["taskkill", "/F", "/PID", str(gc_pid)], capture_output=True)
+            if gc_pid:
+                if os.name == "nt":
+                    subprocess.run(["taskkill", "/F", "/PID", str(gc_pid)], capture_output=True)
+                else:
+                    try:
+                        os.kill(gc_pid, 9)
+                    except OSError:
+                        pass
 
         # SRV-06: Fake-IP proxy allows FFmpeg checksum/download; missing official checksum aborts!
         ff_runner = setup_manager.LocalSetupRunner()
@@ -1921,6 +1931,760 @@ class TestSetupConfiguration(unittest.TestCase):
             )
             self.assertFalse(env_masked["cloud_configured"])
             self.assertFalse(env_masked["video_configured"])
+
+    def test_audit_fixes_setup_and_storage_edge_cases(self) -> None:
+        from app.presets_loader import load_presets
+        from app.storage import StudioStorage
+
+        # 1. _parse_float_safe rejects NaN / Inf / negative
+        self.assertEqual(setup_manager._parse_float_safe("NaN"), 0.0)
+        self.assertEqual(setup_manager._parse_float_safe("inf"), 0.0)
+        self.assertEqual(setup_manager._parse_float_safe("-inf"), 0.0)
+        self.assertEqual(setup_manager._parse_float_safe("-12.5"), 0.0)
+        self.assertEqual(setup_manager._parse_float_safe("8192"), 8192.0)
+
+        # 2. _detect_non_nvidia_gpus falls back to powershell & catches 0xFFF00000 WMI 4 GB cap
+        wmi_rows = [
+            {"Name": "AMD Radeon RX 7800 XT", "AdapterRAM": 4293918720, "DriverVersion": "31.0.1"},
+            {"Name": "Intel(R) Arc(TM) A770", "AdapterRAM": True, "DriverVersion": "31.0.2"},
+        ]
+
+        def _which_only_ps(name: str) -> str | None:
+            return r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe" if name == "powershell" else None
+
+        with (
+            mock.patch.object(setup_manager.platform, "system", return_value="Windows"),
+            mock.patch.object(setup_manager.shutil, "which", side_effect=_which_only_ps),
+            mock.patch.object(
+                setup_manager.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=0, stdout=json.dumps(wmi_rows)),
+            ) as m_run,
+        ):
+            gpus = setup_manager._detect_non_nvidia_gpus()
+        self.assertEqual(len(gpus), 2)
+        self.assertTrue(gpus[0]["vram_capped_4gb"])
+        self.assertEqual(gpus[1]["vram_gb"], 0.0)
+        self.assertEqual(m_run.call_args.kwargs.get("stdin"), setup_manager.subprocess.DEVNULL)
+
+        # 3. _download_file_resumable aborts mid-stream on oversized payload and cleans .part
+        tmp_path = Path(self._tmp.name)
+        dl_dir = tmp_path / "dl_cap_test"
+        dl_dir.mkdir()
+        dst_f = dl_dir / "tiny.bin"
+        part_f = dst_f.with_suffix(".bin.part")
+        chunks_yielded = {"n": 0}
+
+        def _huge_gen(chunk_size: int = 262_144):
+            for _ in range(100):
+                chunks_yielded["n"] += 1
+                yield b"X" * 100
+
+        oversized_resp = mock.MagicMock()
+        oversized_resp.__enter__.return_value = oversized_resp
+        oversized_resp.status_code = 200
+        oversized_resp.headers = {"Content-Length": "50"}
+        oversized_resp.iter_content.side_effect = _huge_gen
+        runner = setup_manager.LocalSetupRunner()
+        with (
+            mock.patch("app.cloud_http.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_stream", return_value=oversized_resp),
+            mock.patch.object(runner._cancel, "wait", return_value=False),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_ov:
+                runner._download_file_resumable("https://cdn.example.com/tiny.bin", dst_f, 50, "tiny", 0, 100, dl_dir)
+        self.assertIn("上限", str(ctx_ov.exception))
+        self.assertFalse(part_f.exists())
+        self.assertFalse(dst_f.exists())
+        # Must abort on 1st oversized chunk per attempt (<= 6 attempts * 1 chunk = 6, never 600!)
+        self.assertLessEqual(chunks_yielded["n"], 6)
+
+        # 4. StudioStorage UTF-8 BOM load, key validation (spaces/length/empty-after-sanitize), ADS & symlink confinement
+        presets = load_presets(REPO_ROOT)
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td) / "sd"
+            d.mkdir(parents=True)
+            (d / "settings.json").write_bytes("\ufeff{\"cloud_model\": \"bom-model-ok\"}".encode("utf-8"))
+            st = StudioStorage(REPO_ROOT, presets, data_dir=d)
+            self.assertEqual(st.get_internal_settings()["cloud_model"], "bom-model-ok")
+            self.assertEqual(list(d.glob("settings.json.corrupt.*.bak")), [])
+
+            st.update_settings({"cloud_api_key": "sk-keep-me-12345678"})
+            with self.assertRaises(ValueError):
+                st.update_settings({"cloud_api_key": "sk-has space-1234"})
+            with self.assertRaises(ValueError):
+                st.update_settings({"cloud_api_key": "sk-" + "a" * 5000})
+            # Zero-width/delimiter-only input sanitizes to empty and MUST NOT wipe saved key
+            st.update_settings({"cloud_api_key": "\u200b\u3000,,,"})
+            self.assertEqual(st.get_internal_settings()["cloud_api_key"], "sk-keep-me-12345678")
+
+            # NTFS ADS colon and cross-subdir symlink blocked in resolve_media_url
+            out_png = st.outputs_dir / "real_media.png"
+            out_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+            self.assertIsNone(st.resolve_media_url("data/outputs/real_media.png:stream"))
+            sym_cross = st.tmp_dir / "cc_prev_escape.png"
+            try:
+                sym_cross.symlink_to(out_png)
+            except OSError:
+                sym_cross = None
+            if sym_cross is not None:
+                self.assertIsNone(st.resolve_media_url("data/tmp/cc_prev_escape.png"))
+
+            # Long work label truncated safely in ZIP arcname
+            sess = st.create_session({"title": "长名导出", "charIds": ["naiwa"]})
+            sid, rid, _, _ = st.begin_run_in_session(sess["id"], {"charIds": ["naiwa"]})
+            st.append_item_to_run(
+                sid,
+                rid,
+                {"id": "w_long_label_1", "charId": "naiwa", "label": "超长标签" * 40, "image": "data/outputs/real_media.png"},
+            )
+            grouped, _ = st._collect_works_zip_entries(["w_long_label_1"])
+            arcname = grouped[0][1][0][1]
+            self.assertLessEqual(len(arcname), 70)
+
+    def test_wave2_ntfs_junction_safety_key_scope_leak_content_range_and_zip_dedup(self) -> None:
+        import subprocess
+        import sys
+        from app import runtime_paths
+        from app.presets_loader import load_presets
+        from app.storage import StudioStorage
+
+        presets = load_presets(REPO_ROOT)
+
+        # 1. Windows NTFS junction safety: _prune_stale_tmp_files & _remove_dir_no_follow MUST NOT delete target files!
+        if os.name == "nt":
+            with tempfile.TemporaryDirectory() as td:
+                victim_dir = Path(td) / "victim_outside"
+                victim_dir.mkdir()
+                victim_file = victim_dir / "precious.png"
+                victim_file.write_bytes(b"\x89PNG\r\n\x1a\nPRECIOUS")
+                st = StudioStorage(REPO_ROOT, presets, data_dir=Path(td) / "studio_data")
+                junc_tmp = st.tmp_dir / "stale_junc"
+                junc_out = st.outputs_dir / "junc_sub"
+                try:
+                    subprocess.run(["cmd", "/c", "mklink", "/J", str(junc_tmp), str(victim_dir)], check=True, capture_output=True)
+                    subprocess.run(["cmd", "/c", "mklink", "/J", str(junc_out), str(victim_dir)], check=True, capture_output=True)
+                    # resolve_media_url must block traversal through NTFS junction
+                    self.assertIsNone(st.resolve_media_url("data/outputs/junc_sub/precious.png"))
+                    # _remove_dir_no_follow and _prune_stale_tmp_files must remove junction ONLY, never victim files
+                    st._remove_dir_no_follow(junc_tmp)
+                    self.assertFalse(junc_tmp.exists())
+                    self.assertTrue(victim_file.is_file())
+                    self.assertEqual(victim_file.read_bytes(), b"\x89PNG\r\n\x1a\nPRECIOUS")
+                finally:
+                    for jp in (junc_tmp, junc_out):
+                        if jp.exists():
+                            subprocess.run(["cmd", "/c", "rmdir", str(jp)], check=False, capture_output=True)
+
+        # 2. Cross-host key leak prevention when new key sanitizes to empty ("Bearer ", "\u200b,,,") or masked ("Bearer ***")
+        with tempfile.TemporaryDirectory() as td:
+            st = StudioStorage(REPO_ROOT, presets, data_dir=Path(td) / "sd_keys")
+            st.update_settings({"cloud_api_base": "https://host-a.example/v1", "cloud_api_key": "sk-hostA-secret-9999"})
+            # Same-host "Bearer ***" must NOT overwrite key with literal "***"
+            st.update_settings({"cloud_api_key": "Bearer ***"})
+            self.assertEqual(st.get_internal_settings()["cloud_api_key"], "sk-hostA-secret-9999")
+            # Switching host with "Bearer ***" or empty-after-sanitize ("\"\"", "\u200b,,,") MUST clear old host's key (never leak sk-hostA!)
+            st.update_settings({"cloud_api_base": "https://host-b.example/v1", "cloud_api_key": "Bearer ***"})
+            self.assertEqual(st.get_internal_settings()["cloud_api_key"], "")
+
+            st.update_settings({"cloud_api_base": "https://host-a.example/v1", "cloud_api_key": "sk-hostA-secret-8888"})
+            st.update_settings({"cloud_api_base": "https://host-c.example/v1", "cloud_api_key": "\u200b\u3000,,,"})
+            self.assertEqual(st.get_internal_settings()["cloud_api_key"], "")
+
+            st.update_settings({"cloud_api_base": "https://host-a.example/v1", "cloud_api_key": "sk-hostA-secret-6666"})
+            st.update_settings({"cloud_api_base": "https://host-d.example/v1", "cloud_api_key": '""'})
+            self.assertEqual(st.get_internal_settings()["cloud_api_key"], "")
+
+            # Video key same protection
+            st.update_settings({"video_api_base": "https://v1.example/api/v1", "video_api_key": "sk-vidA-secret-7777"})
+            st.update_settings({"video_api_base": "https://v2.example/api/v1", "video_api_key": "Bearer ***"})
+            self.assertEqual(st.get_internal_settings()["video_api_key"], "")
+
+            # 3. ZIP export: two works sharing 48+ char truncated slug & identical tail never collide; None label & intra-work gif dedup
+            p1 = st.outputs_dir / "z1.png"
+            p2 = st.outputs_dir / "z2.png"
+            p3 = st.outputs_dir / "z3.gif"
+            p1.write_bytes(b"PNG1")
+            p2.write_bytes(b"PNG2")
+            p3.write_bytes(b"GIF89a")
+            sess = st.create_session({"title": "导出去重", "charIds": ["naiwa"]})
+            sid, rid, _, _ = st.begin_run_in_session(sess["id"], {"charIds": ["naiwa"]})
+            same_long = "相同前缀" * 20
+            st.append_item_to_run(sid, rid, {"id": "w_a_123456", "charId": "naiwa", "label": same_long + "A", "image": "data/outputs/z1.png"})
+            st.append_item_to_run(sid, rid, {"id": "w_b_123456", "charId": "naiwa", "label": same_long + "B", "image": "data/outputs/z2.png"})
+            st.append_item_to_run(sid, rid, {"id": "wv_dup_gif", "mediaType": "video", "charId": "naiwa", "label": None, "video": "data/outputs/z3.gif", "gif": "data/outputs/z3.gif"})
+            grouped, _ = st._collect_works_zip_entries(["w_a_123456", "w_b_123456", "wv_dup_gif"])
+            all_names = [name for _, files in grouped for _, name in files]
+            self.assertEqual(len(all_names), 4)
+            self.assertEqual(len(set(n.casefold() for n in all_names)), 4)
+            for nm in all_names:
+                self.assertNotIn("None", nm)
+
+        # 4. _download_file_resumable: partial 206 sub-range (bytes 5-9/15) must NOT truncate at 10 bytes when expected_bytes==0!
+        tmp_path = Path(self._tmp.name)
+        dl_dir = tmp_path / "dl_subrange"
+        dl_dir.mkdir()
+        dst_sr = dl_dir / "tool.zip"
+        part_sr = dst_sr.with_suffix(".zip.part")
+        val_sr = part_sr.with_suffix(".part.validator")
+        part_sr.write_bytes(b"01234")
+        val_sr.write_text('"etag-v1"', encoding="utf-8")
+
+        r_chunk1 = mock.MagicMock()
+        r_chunk1.__enter__.return_value = r_chunk1
+        r_chunk1.status_code = 206
+        r_chunk1.headers = {"Content-Range": "bytes 5-9/15", "Content-Length": "5", "ETag": '"etag-v1"'}
+        r_chunk1.iter_content.return_value = [b"56789"]
+
+        r_chunk2 = mock.MagicMock()
+        r_chunk2.__enter__.return_value = r_chunk2
+        r_chunk2.status_code = 206
+        r_chunk2.headers = {"Content-Range": "bytes 10-14/15", "Content-Length": "5", "ETag": '"etag-v1"'}
+        r_chunk2.iter_content.return_value = [b"ABCDE"]
+
+        runner = setup_manager.LocalSetupRunner()
+        with (
+            mock.patch("app.cloud_http.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_stream", side_effect=[r_chunk1, r_chunk2]),
+            mock.patch.object(runner._cancel, "wait", return_value=False),
+        ):
+            runner._download_file_resumable("https://cdn.example.com/tool.zip", dst_sr, 0, "tool", 0, 100, dl_dir)
+        self.assertEqual(dst_sr.read_bytes(), b"0123456789ABCDE")
+
+        # Invalid Content-Range with wildcard last byte (bytes 5-*/15) rejected
+        dst_bad_cr = dl_dir / "bad_cr.bin"
+        part_bad = dst_bad_cr.with_suffix(".bin.part")
+        part_bad.write_bytes(b"01234")
+        r_bad_cr = mock.MagicMock()
+        r_bad_cr.__enter__.return_value = r_bad_cr
+        r_bad_cr.status_code = 206
+        r_bad_cr.headers = {"Content-Range": "bytes 5-*/15", "Content-Length": "10"}
+        with (
+            mock.patch("app.cloud_http.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_stream", return_value=r_bad_cr),
+            mock.patch.object(runner._cancel, "wait", return_value=False),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_bcr:
+                runner._download_file_resumable("https://cdn.example.com/bad.bin", dst_bad_cr, 15, "bad", 0, 100, dl_dir)
+        self.assertIn("Content-Range", str(ctx_bcr.exception))
+
+        # 5. _detect_non_nvidia_gpus strips UTF-8 BOM from PowerShell 5.1 output & falls back to System32 powershell.exe
+        with (
+            mock.patch.object(setup_manager.platform, "system", return_value="Windows"),
+            mock.patch.object(setup_manager.shutil, "which", return_value=None),
+            mock.patch.object(Path, "is_file", return_value=True),
+            mock.patch.object(
+                setup_manager.subprocess,
+                "run",
+                return_value=mock.Mock(returncode=0, stdout='\ufeff[{"Name":"AMD Radeon RX 6700 XT","AdapterRAM":4293918720,"DriverVersion":"31.0"}]'),
+            ),
+        ):
+            gpus_bom = setup_manager._detect_non_nvidia_gpus()
+        self.assertEqual(len(gpus_bom), 1)
+        self.assertEqual(gpus_bom[0]["vendor"], "amd")
+        self.assertTrue(gpus_bom[0]["vram_capped_4gb"])
+
+        # 6. _is_unsafe_win_filename blocks CONIN$, COM0, illegal chars & control chars
+        for bad_nm in ("CONIN$.dll", "CONOUT$.txt", "COM0.dll", "LPT0.dll", "a?b.dll", "a<b.dll", "bad\nname.dll"):
+            self.assertTrue(setup_manager._is_unsafe_win_filename(bad_nm), bad_nm)
+        self.assertFalse(setup_manager._is_unsafe_win_filename("sd-cli.exe"))
+
+        # 7. runtime_paths.is_frozen() handles empty/None sys._MEIPASS safely
+        with mock.patch.object(sys, "frozen", True, create=True), mock.patch.object(sys, "_MEIPASS", "", create=True):
+            self.assertFalse(runtime_paths.is_frozen())
+
+    def test_wave3_archive_rollback_bomb_resumable_and_storage_recovery(self) -> None:
+        import shutil
+        import zipfile
+        from app.presets_loader import load_presets
+        from app.storage import StudioStorage
+
+        tmp_path = Path(self._tmp.name)
+        presets = load_presets(REPO_ROOT)
+
+        # 1. Directory entry flood bypasses old post-skip count -> must now be rejected
+        flood_zip = tmp_path / "dir_flood.zip"
+        with zipfile.ZipFile(flood_zip, "w") as zf:
+            for i in range(setup_manager._MAX_SDCPP_ZIP_ENTRIES + 5):
+                zf.writestr(f"d{i}/", b"")
+            zf.writestr("sd-cli.exe", b"MZ")
+        with self.assertRaises(ValueError):
+            setup_manager._extract_sdcpp_zip_safe(flood_zip, tmp_path / "flood_out")
+
+        # 2. Backslash directory entry ("sd-cli.exe\\") skipped and never creates 0-byte fake exe
+        bs_zip = tmp_path / "bs_dir.zip"
+        with zipfile.ZipFile(bs_zip, "w") as zf:
+            zf.writestr("sd-cli.exe\\", b"")
+        with self.assertRaises(RuntimeError):
+            setup_manager._extract_sdcpp_zip_safe(bs_zip, tmp_path / "bs_out")
+
+        # 3. Zip bomb (high compression ratio & streaming total-bytes limit) rejected cleanly
+        bomb_zip = tmp_path / "ratio_bomb.zip"
+        with zipfile.ZipFile(bomb_zip, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+            zf.writestr("sd-cli.exe", b"MZ")
+            zf.writestr("payload.dll", b"\x00" * (2 * 1024 * 1024))
+        with self.assertRaises(ValueError):
+            setup_manager._extract_sdcpp_zip_safe(bomb_zip, tmp_path / "bomb_out")
+
+        total_cap_zip = tmp_path / "total_cap.zip"
+        with zipfile.ZipFile(total_cap_zip, "w", compression=zipfile.ZIP_STORED) as zf:
+            zf.writestr("sd-cli.exe", b"MZ" + os.urandom(60_000))
+            zf.writestr("part2.dll", os.urandom(60_000))
+        with mock.patch.object(setup_manager, "_MAX_SDCPP_ZIP_TOTAL_BYTES", 100_000):
+            with self.assertRaises(ValueError):
+                setup_manager._extract_sdcpp_zip_safe(total_cap_zip, tmp_path / "total_cap_out")
+        self.assertFalse((tmp_path / "total_cap_out" / "sd-cli.exe").exists())
+
+        # 4. Atomic commit rollback: failure mid-commit leaves zero broken exe & restores prior installation
+        pkg_zip = tmp_path / "pkg_rb.zip"
+        with zipfile.ZipFile(pkg_zip, "w") as zf:
+            zf.writestr("ffmpeg.exe", b"NEW-FFMPEG")
+            zf.writestr("avcodec.dll", b"NEW-AVCODEC")
+            zf.writestr("avutil.dll", b"NEW-AVUTIL")
+        ff_dir = tmp_path / "ff_rb_dir"
+        ff_dir.mkdir()
+        (ff_dir / "ffmpeg.exe").write_bytes(b"OLD-FFMPEG")
+        (ff_dir / "avcodec.dll").write_bytes(b"OLD-AVCODEC")
+
+        real_replace = setup_manager._replace_file_with_retry
+        call_n = {"n": 0}
+
+        def _fail_on_second(src: Path, dst: Path, *, attempts: int = 8) -> None:
+            if dst.parent == ff_dir.resolve() and not src.name.startswith(".") and ".rollback_bak" not in str(src):
+                call_n["n"] += 1
+                if call_n["n"] == 2:
+                    raise PermissionError("locked dll during commit")
+            real_replace(src, dst, attempts=attempts)
+
+        with mock.patch.object(setup_manager, "_replace_file_with_retry", side_effect=_fail_on_second):
+            with self.assertRaises(PermissionError):
+                setup_manager._extract_ffmpeg_zip_safe(pkg_zip, ff_dir)
+        # Prior files restored, new unbacked file cleaned up, no partial NEW-FFMPEG left behind!
+        self.assertEqual((ff_dir / "ffmpeg.exe").read_bytes(), b"OLD-FFMPEG")
+        self.assertEqual((ff_dir / "avcodec.dll").read_bytes(), b"OLD-AVCODEC")
+        self.assertFalse((ff_dir / "avutil.dll").exists())
+
+        # 5. _extract_sdcpp_zip_safe honors cancel_event
+        ev_c = threading.Event()
+        ev_c.set()
+        ok_sd_zip = tmp_path / "ok_sd.zip"
+        with zipfile.ZipFile(ok_sd_zip, "w") as zf:
+            zf.writestr("sd-cli.exe", b"MZ-OK")
+        with self.assertRaises(InterruptedError):
+            setup_manager._extract_sdcpp_zip_safe(ok_sd_zip, tmp_path / "sd_cancel_out", cancel_event=ev_c)
+
+        # 6. _download_file_resumable rejects oversized 200 Content-Length upfront & mismatched 206 Content-Length vs Content-Range
+        dl_dir = tmp_path / "dl_w3"
+        dl_dir.mkdir()
+        runner = setup_manager.LocalSetupRunner()
+
+        r_big200 = mock.MagicMock()
+        r_big200.__enter__.return_value = r_big200
+        r_big200.status_code = 200
+        r_big200.headers = {"Content-Length": str(setup_manager._MAX_UNKNOWN_DOWNLOAD_BYTES + 1024)}
+        with (
+            mock.patch("app.cloud_http.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_stream", return_value=r_big200),
+            mock.patch.object(runner._cancel, "wait", return_value=False),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_200:
+                runner._download_file_resumable("https://cdn.example.com/big.bin", dl_dir / "big.bin", 0, "big", 0, 100, dl_dir)
+        self.assertIn("安全上限", str(ctx_200.exception))
+        r_big200.iter_content.assert_not_called()
+
+        dst_mis = dl_dir / "mis.bin"
+        part_mis = dst_mis.with_suffix(".bin.part")
+        part_mis.write_bytes(b"01234")
+        r_mis206 = mock.MagicMock()
+        r_mis206.__enter__.return_value = r_mis206
+        r_mis206.status_code = 206
+        r_mis206.headers = {"Content-Range": "bytes 5-9/15", "Content-Length": "10"}
+        r_recover200 = mock.MagicMock()
+        r_recover200.__enter__.return_value = r_recover200
+        r_recover200.status_code = 200
+        r_recover200.headers = {"Content-Length": "15"}
+        r_recover200.iter_content.return_value = [b"0123456789ABCDE"]
+        with (
+            mock.patch("app.cloud_http.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_stream", side_effect=[r_mis206, r_recover200]),
+            mock.patch.object(runner._cancel, "wait", return_value=False),
+        ):
+            runner._download_file_resumable("https://cdn.example.com/mis.bin", dst_mis, 15, "mis", 0, 100, dl_dir)
+        r_mis206.iter_content.assert_not_called()
+        self.assertEqual(dst_mis.read_bytes(), b"0123456789ABCDE")
+
+        # 7. Storage: transient Windows lock on startup read succeeds on retry without marking read-only
+        d_lock = tmp_path / "sd_transient_lock"
+        d_lock.mkdir()
+        sess_f = (d_lock / "sessions.json").resolve()
+        sess_f.write_text(json.dumps([{"id": "s_keep", "title": "保留会话", "runs": [], "activeRunIndex": 0}]), encoding="utf-8")
+        orig_read_text = Path.read_text
+        lock_hits = {"n": 0}
+
+        def _flaky_read(p_self: Path, *args, **kwargs):
+            if p_self == sess_f and lock_hits["n"] < 2:
+                lock_hits["n"] += 1
+                raise PermissionError("WinError 32 transient AV lock")
+            return orig_read_text(p_self, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", _flaky_read):
+            st_ok = StudioStorage(REPO_ROOT, presets, data_dir=d_lock)
+        self.assertEqual([s["id"] for s in st_ok.list_sessions()], ["s_keep"])
+        # Writable after transient lock cleared (NOT stuck in read-only!)
+        created_s = st_ok.create_session({"title": "可写验证", "charIds": ["naiwa"]})
+        self.assertTrue(created_s["id"].startswith("s_"))
+
+        # 8. Storage: malformed inner entries in sessions.json & custom_characters.json backed up and sanitized cleanly
+        d_mal = tmp_path / "sd_malformed_inner"
+        d_mal.mkdir()
+        (d_mal / "sessions.json").write_text(
+            json.dumps([
+                {"bad": "no_id"},
+                {"id": "s_good", "title": "正常", "runs": [{"id": "r1", "items": [{"bad_item": 1}, {"id": "w1", "charId": "naiwa", "image": "assets/showcase/rainy_store_naiwa.png"}]}, {"no_id": True}], "activeRunIndex": 99},
+            ]),
+            encoding="utf-8",
+        )
+        (d_mal / "custom_characters.json").write_text(
+            json.dumps([{"no_id": True}, {"id": "custom_ok", "name": "奶好"}]),
+            encoding="utf-8",
+        )
+        st_mal = StudioStorage(REPO_ROOT, presets, data_dir=d_mal)
+        self.assertEqual([s["id"] for s in st_mal.list_sessions()], ["s_good"])
+        self.assertEqual(st_mal.get_session("s_good")["activeRunIndex"], 0)
+        self.assertIsNotNone(st_mal.find_work("w1"))
+        self.assertEqual([c["id"] for c in st_mal.list_custom_characters()], ["custom_ok"])
+        baks_mal = [p.name for p in d_mal.glob("*.corrupt.*.bak")]
+        self.assertTrue(any(n.startswith("sessions.json.corrupt.") for n in baks_mal))
+        self.assertTrue(any(n.startswith("custom_characters.json.corrupt.") for n in baks_mal))
+
+        # 9. Trash restore: deleted parent session + malformed snapshots + global cross-run ID dedup + concurrent purge/restore
+        d_tr = tmp_path / "sd_trash_w3"
+        st_tr = StudioStorage(REPO_ROOT, presets, data_dir=d_tr)
+        s_a = st_tr.create_session({"title": "会话A", "charIds": ["naiwa"]})
+        s_b = st_tr.create_session({"title": "会话B", "charIds": ["naiwa"]})
+        _, r_a, _, _ = st_tr.begin_run_in_session(s_a["id"], {"kind": "single", "charIds": ["naiwa"]})
+        _, r_b, _, _ = st_tr.begin_run_in_session(s_b["id"], {"kind": "single", "charIds": ["naiwa"]})
+        pic_a = st_tr.outputs_dir / "tr_a.png"
+        pic_a.write_bytes(b"\x89PNG\r\n\x1a\nA")
+        st_tr.append_item_to_run(s_a["id"], r_a, {"id": "w_dup_cross", "charId": "naiwa", "label": "原图", "image": "data/outputs/tr_a.png"})
+        st_tr.delete_works(["w_dup_cross"])
+        # Parent session s_a was deleted because it became empty and other sessions exist
+        self.assertIsNone(st_tr.get_session(s_a["id"]))
+        # Another session s_b now holds a live item with the SAME work id "w_dup_cross"
+        st_tr.append_item_to_run(s_b["id"], r_b, {"id": "w_dup_cross", "charId": "naiwa", "label": "其他会话占用", "image": "data/outputs/tr_a.png"})
+        tr_entry = st_tr.list_trash_items()[0]
+        # Restore must recreate parent session AND mint a unique ID so no duplicate work IDs exist across sessions!
+        res_tr = st_tr.restore_trash_item(tr_entry["id"])
+        self.assertIsNotNone(res_tr)
+        all_wids = [it["id"] for s in st_tr.list_sessions() for r in s["runs"] for it in r["items"]]
+        self.assertEqual(len(all_wids), len(set(all_wids)), f"Duplicate work IDs after restore: {all_wids}")
+
+        # Malformed sessionSnapshot/runSnapshot missing "id" must never KeyError
+        with st_tr._lock:
+            st_tr._trash.append({
+                "id": "tr_mal_snap",
+                "kind": "run",
+                "deletedAt": time.time(),
+                "expiresAt": time.time() + 3600,
+                "sessionId": "s_gone_missing",
+                "runId": "r_gone_missing",
+                "sessionSnapshot": {"title": "缺ID快照"},
+                "runSnapshot": {"items": [{"id": "w_dup_cross", "charId": "naiwa", "label": "重名run项", "image": "data/outputs/tr_a.png"}]},
+                "items": [],
+                "mediaUrls": [],
+            })
+        res_mal = st_tr.restore_trash_item("tr_mal_snap")
+        self.assertIsNotNone(res_mal)
+        self.assertEqual(res_mal["restoredCount"], 1)
+        all_wids2 = [it["id"] for s in st_tr.list_sessions() for r in s["runs"] for it in r["items"]]
+        self.assertEqual(len(all_wids2), len(set(all_wids2)))
+
+        # Concurrent purge + restore race on the same trash item: exactly one succeeds, zero errors
+        st_tr.delete_works(["w_dup_cross"])
+        race_tid = st_tr.list_trash_items()[0]["id"]
+        race_results: list[tuple[str, Any]] = []
+        barrier = threading.Barrier(2)
+
+        def _do_purge() -> None:
+            barrier.wait()
+            race_results.append(("purge", st_tr.purge_trash_item(race_tid)))
+
+        def _do_restore() -> None:
+            barrier.wait()
+            race_results.append(("restore", st_tr.restore_trash_item(race_tid)))
+
+        t1 = threading.Thread(target=_do_purge)
+        t2 = threading.Thread(target=_do_restore)
+        t1.start()
+        t2.start()
+        t1.join(timeout=5)
+        t2.join(timeout=5)
+        winners = [k for k, v in race_results if v]
+        self.assertEqual(len(winners), 1, f"Expected exactly 1 winner in purge vs restore race: {race_results}")
+
+        # 10. ZIP export: Chinese UTF-8 filenames preserved, missing tmp_dir recreated, mid-export deleted file skipped
+        zh_p1 = st_tr.outputs_dir / "zh_ok.png"
+        zh_p2 = st_tr.outputs_dir / "zh_gone.png"
+        zh_p1.write_bytes(b"\x89PNG\r\n\x1a\nZH1")
+        zh_p2.write_bytes(b"\x89PNG\r\n\x1a\nZH2")
+        s_z = st_tr.create_session({"title": "中文导出", "charIds": ["naiwa"]})
+        _, r_z, _, _ = st_tr.begin_run_in_session(s_z["id"], {"kind": "single", "charIds": ["naiwa"]})
+        st_tr.append_item_to_run(s_z["id"], r_z, {"id": "w_zh_1", "charId": "naiwa", "label": "奶蛙下雨夜", "image": "data/outputs/zh_ok.png"})
+        st_tr.append_item_to_run(s_z["id"], r_z, {"id": "w_zh_2", "charId": "naiwa", "label": "中途消失", "image": "data/outputs/zh_gone.png"})
+        shutil.rmtree(st_tr.tmp_dir, ignore_errors=True)
+        orig_collect = st_tr._collect_works_zip_entries
+
+        def _collect_then_delete(ids: list[str]):
+            res = orig_collect(ids)
+            zh_p2.unlink(missing_ok=True)
+            return res
+
+        with mock.patch.object(st_tr, "_collect_works_zip_entries", side_effect=_collect_then_delete):
+            zpath, written_n, skipped_n = st_tr.build_works_zip_file(["w_zh_1", "w_zh_2"])
+        try:
+            self.assertEqual(written_n, 1)
+            self.assertEqual(skipped_n, 1)
+            with zipfile.ZipFile(zpath, "r") as zf:
+                znames = zf.namelist()
+                self.assertEqual(len(znames), 1)
+                self.assertIn("奶蛙下雨夜", znames[0])
+                self.assertTrue(zf.infolist()[0].flag_bits & 0x800)
+        finally:
+            zpath.unlink(missing_ok=True)
+
+        # 11. _composite_to_white_rgb / save_uploaded_style_ref handles 16-bit PNG & RGB+tRNS without clamping to white/black
+        import io as _io
+        from PIL import Image as _PilImg
+
+        i16_buf = _io.BytesIO()
+        im16 = _PilImg.new("I;16", (8, 8), 32768)
+        im16.save(i16_buf, format="PNG")
+        up16 = st_tr.save_uploaded_style_ref("grad16.png", i16_buf.getvalue())
+        p16 = st_tr.resolve_media_url(up16["url"])
+        self.assertIsNotNone(p16)
+        with _PilImg.open(p16) as saved16:
+            px16 = saved16.getpixel((4, 4))
+        self.assertTrue(120 <= px16[0] <= 136, f"16-bit PNG should scale to mid-gray ~128, got {px16}")
+
+        trns_buf = _io.BytesIO()
+        im_trns = _PilImg.new("RGB", (4, 4), (0, 0, 0))
+        im_trns.save(trns_buf, format="PNG", transparency=(0, 0, 0))
+        up_trns = st_tr.save_uploaded_style_ref("rgb_trns.png", trns_buf.getvalue())
+        p_trns = st_tr.resolve_media_url(up_trns["url"])
+        self.assertIsNotNone(p_trns)
+        with _PilImg.open(p_trns) as saved_trns:
+            self.assertEqual(saved_trns.getpixel((2, 2)), (255, 255, 255))
+
+        from app.storage import _composite_to_white_rgb
+
+        im16_t = _PilImg.new("I;16", (4, 4), 0)
+        im16_t.info["transparency"] = b"\x00\x00"
+        self.assertEqual(_composite_to_white_rgb(im16_t).getpixel((1, 1)), (255, 255, 255))
+        im_la = _PilImg.new("La", (4, 4), (0, 0))
+        self.assertEqual(_composite_to_white_rgb(im_la).getpixel((1, 1)), (255, 255, 255))
+
+    def test_wave4_rollback_locked_exe_bak_collision_posix_exe_storage_trash_and_pillow_warnings(self) -> None:
+        import io as _io
+        import warnings
+        import zipfile
+        from PIL import Image as _PilImg
+        from app.presets_loader import load_presets
+        from app.storage import StudioStorage, _composite_to_white_rgb
+
+        tmp_path = Path(self._tmp.name)
+        presets = load_presets(REPO_ROOT)
+
+        # 1. _commit_staged_files_atomic: rollback hitting PermissionError on one locked file MUST retry & still roll back remaining files + leave zero .rollback_bak_* orphans
+        rb_dir = tmp_path / "rb_partial_lock"
+        rb_dir.mkdir()
+        (rb_dir / "a.dll").write_bytes(b"OLD-A")
+        (rb_dir / "b.dll").write_bytes(b"OLD-B")
+        (rb_dir / "ffmpeg.exe").write_bytes(b"OLD-FF")
+        pkg_lock = tmp_path / "pkg_lock_w4.zip"
+        with zipfile.ZipFile(pkg_lock, "w") as zf:
+            zf.writestr("a.dll", b"NEW-A")
+            zf.writestr("b.dll", b"NEW-B")
+            zf.writestr("new_only.dll", b"NEW-ONLY")
+            zf.writestr("ffmpeg.exe", b"NEW-FF")
+
+        real_replace = setup_manager._replace_file_with_retry
+        rollback_b_attempts = {"n": 0}
+
+        def _lock_exe_and_b_during_rollback(src: Path, dst: Path, *, attempts: int = 8) -> None:
+            if dst.name == "ffmpeg.exe" and ".rollback_bak_" not in str(src):
+                raise PermissionError("locked running ffmpeg.exe")
+            if dst.name == "b.dll" and ".rollback_bak_" in str(src):
+                rollback_b_attempts["n"] += 1
+                raise PermissionError("b.dll locked during rollback too")
+            real_replace(src, dst, attempts=attempts)
+
+        with mock.patch.object(setup_manager, "_replace_file_with_retry", side_effect=_lock_exe_and_b_during_rollback):
+            with self.assertRaises(PermissionError):
+                setup_manager._extract_ffmpeg_zip_safe(pkg_lock, rb_dir)
+        # Even though b.dll stayed locked during rollback, a.dll MUST still be restored, new_only.dll unlinked, and ffmpeg.exe untouched!
+        self.assertGreaterEqual(rollback_b_attempts["n"], 1)
+        self.assertEqual((rb_dir / "a.dll").read_bytes(), b"OLD-A")
+        self.assertEqual((rb_dir / "ffmpeg.exe").read_bytes(), b"OLD-FF")
+        self.assertFalse((rb_dir / "new_only.dll").exists())
+        self.assertEqual(list(tmp_path.glob(".rollback_bak_*")), [])
+
+        # 2. Archive containing a literal ".rollback_bak" file MUST NOT collide with backup directory
+        bak_zip = tmp_path / "bak_name_collision.zip"
+        with zipfile.ZipFile(bak_zip, "w") as zf:
+            zf.writestr(".rollback_bak", b"DATA")
+            zf.writestr("sd-cli.exe", b"MZ-OK")
+        bak_out = tmp_path / "bak_collision_out"
+        exe_bak = setup_manager._extract_sdcpp_zip_safe(bak_zip, bak_out)
+        self.assertTrue(exe_bak.is_file())
+        self.assertEqual((bak_out / ".rollback_bak").read_bytes(), b"DATA")
+        self.assertEqual(list(tmp_path.glob(".rollback_bak_*")), [])
+
+        # 3. Cross-platform ZIP binary preference: Linux prefers non-.exe binary; Windows prefers .exe
+        dual_sd_zip = tmp_path / "dual_sd.zip"
+        with zipfile.ZipFile(dual_sd_zip, "w") as zf:
+            zf.writestr("sd-cli.exe", b"WIN-PE")
+            zf.writestr("sd-cli", b"ELF-POSIX")
+        with mock.patch.object(setup_manager.platform, "system", return_value="Linux"):
+            p_lin = setup_manager._extract_sdcpp_zip_safe(dual_sd_zip, tmp_path / "dual_sd_lin")
+        self.assertEqual(p_lin.name, "sd-cli")
+        with mock.patch.object(setup_manager.platform, "system", return_value="Windows"):
+            p_win = setup_manager._extract_sdcpp_zip_safe(dual_sd_zip, tmp_path / "dual_sd_win")
+        self.assertEqual(p_win.name, "sd-cli.exe")
+
+        dual_ff_zip = tmp_path / "dual_ff.zip"
+        with zipfile.ZipFile(dual_ff_zip, "w") as zf:
+            zf.writestr("ffmpeg.exe", b"WIN-FF")
+            zf.writestr("ffmpeg", b"ELF-FF")
+        with mock.patch.object(setup_manager.platform, "system", return_value="Linux"):
+            ff_lin = setup_manager._extract_ffmpeg_zip_safe(dual_ff_zip, tmp_path / "dual_ff_lin")
+        self.assertEqual(ff_lin.name, "ffmpeg")
+
+        # 4. restore_trash_item: partially missing & 0-byte corrupted derived media cleared cleanly; corrupt empty trash entry never creates phantom session
+        st = StudioStorage(REPO_ROOT, presets, data_dir=tmp_path / "sd_w4_trash")
+        orig_ok = st.outputs_dir / "w4_orig_ok.png"
+        orig_ok.write_bytes(b"\x89PNG\r\n\x1a\nOK")
+        cap_zero = st.captioned_dir / "w4_cap_zero.png"
+        cap_zero.write_bytes(b"")  # 0-byte corrupted derivative
+        s_t = st.create_session({"title": "部分缺失测试", "charIds": ["naiwa"]})
+        _, r_t, _, _ = st.begin_run_in_session(s_t["id"], {"kind": "single", "charIds": ["naiwa"]})
+        st.append_item_to_run(
+            s_t["id"],
+            r_t,
+            {
+                "id": "w_partial_w4",
+                "charId": "naiwa",
+                "label": "原图完好",
+                "image": "data/outputs/w4_orig_ok.png",
+                "captionStyle": "redbar",
+                "captionText": "损坏配字",
+                "captionedImage": "data/captioned/w4_cap_zero.png",
+            },
+        )
+        st.delete_works(["w_partial_w4"])
+        tid_p = st.list_trash_items()[0]["id"]
+        res_p = st.restore_trash_item(tid_p)
+        self.assertIsNotNone(res_p)
+        self.assertEqual(res_p["restoredCount"], 1)
+        self.assertIn("data/captioned/w4_cap_zero.png", res_p.get("missingMedia", []))
+        found_p = st.find_work("w_partial_w4")
+        self.assertIsNotNone(found_p)
+        # Dangling 0-byte captionedImage cleared so intact original image renders instead of broken 404
+        self.assertEqual(found_p[2]["image"], "data/outputs/w4_orig_ok.png")
+        self.assertEqual(found_p[2]["captionedImage"], "")
+        self.assertEqual(found_p[2]["captionStyle"], "none")
+
+        # Empty corrupt trash entry does not insert an empty phantom session
+        sess_count_before = len(st.list_sessions())
+        with st._lock:
+            st._trash.append({
+                "id": "tr_empty_corrupt_w4",
+                "kind": "work",
+                "deletedAt": time.time(),
+                "expiresAt": time.time() + 3600,
+                "sessionId": "s_phantom_w4",
+                "runId": "r_phantom_w4",
+                "items": [],
+                "mediaUrls": [],
+            })
+        res_empty = st.restore_trash_item("tr_empty_corrupt_w4")
+        self.assertIsNotNone(res_empty)
+        self.assertEqual(res_empty["restoredCount"], 0)
+        self.assertEqual(len(st.list_sessions()), sess_count_before)
+        self.assertIsNone(st.get_session("s_phantom_w4"))
+
+        # 5. Malformed trash.json & legacy sessions.json (solidBg + activeRunIndex: null + custom fields)
+        d_leg = tmp_path / "sd_w4_legacy"
+        d_leg.mkdir()
+        (d_leg / "sessions.json").write_text(
+            json.dumps([
+                {
+                    "id": "s_leg_1",
+                    "title": "老版本会话",
+                    "solidBg": True,
+                    "actionPresetId": "hold_hot_drink",
+                    "legacyCustomFlag": "preserve-me",
+                    "activeRunIndex": None,
+                    "runs": [],
+                }
+            ]),
+            encoding="utf-8",
+        )
+        (d_leg / "trash.json").write_text(
+            json.dumps([
+                {"bad": "no_id"},
+                {"id": "tr_bad_types", "items": 12345, "mediaUrls": "not_a_list", "deletedAt": 1.0, "expiresAt": 2.0},
+            ]),
+            encoding="utf-8",
+        )
+        st_leg = StudioStorage(REPO_ROOT, presets, data_dir=d_leg)
+        s_loaded = st_leg.get_session("s_leg_1")
+        self.assertIsNotNone(s_loaded)
+        self.assertEqual(s_loaded["creationType"], "sticker")
+        self.assertEqual(s_loaded["outfitPresetId"], "hot_drink")
+        self.assertEqual(s_loaded["legacyCustomFlag"], "preserve-me")
+        self.assertEqual(s_loaded["activeRunIndex"], 0)
+        # sessions.json had no corruption (only valid legacy migration); trash.json was backed up & sanitized
+        self.assertEqual(list(d_leg.glob("sessions.json.corrupt.*.bak")), [])
+        self.assertTrue(any(p.name.startswith("trash.json.corrupt.") for p in d_leg.glob("*.corrupt.*.bak")))
+
+        # 6. Fail-closed _safe_unlink_data_urls_locked when extra_referenced_urls_provider raises
+        guard_file = st.outputs_dir / "provider_err_keep.png"
+        guard_file.write_bytes(b"\x89PNG\r\n\x1a\nKEEP")
+        st.set_extra_referenced_urls_provider(lambda: (_ for _ in ()).throw(RuntimeError("provider boom")))
+        try:
+            with st._lock:
+                st._safe_unlink_data_urls_locked(["data/outputs/provider_err_keep.png"])
+            self.assertTrue(guard_file.is_file())
+        finally:
+            st.set_extra_referenced_urls_provider(None)
+            guard_file.unlink(missing_ok=True)
+
+        # 7. _composite_to_white_rgb emits ZERO Pillow UserWarnings across all exotic modes (including P with RGBA palette & malformed P transparency)
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", UserWarning)
+
+            im_p_rgba = _PilImg.new("P", (4, 4), 0)
+            im_p_rgba.putpalette([10, 20, 30, 0, 200, 100, 50, 255], rawmode="RGBA")
+            self.assertEqual(_composite_to_white_rgb(im_p_rgba).getpixel((1, 1)), (255, 255, 255))
+
+            im_p_bytes = _PilImg.new("P", (4, 4), 0)
+            im_p_bytes.putpalette([0, 0, 0, 255, 0, 0] + [0] * 762)
+            buf_pb = _io.BytesIO()
+            im_p_bytes.save(buf_pb, format="PNG", transparency=b"\x00\xff")
+            with _PilImg.open(_io.BytesIO(buf_pb.getvalue())) as loaded_pb:
+                self.assertEqual(_composite_to_white_rgb(loaded_pb).getpixel((1, 1)), (255, 255, 255))
+
+            im_p_bad = _PilImg.new("P", (4, 4), 0)
+            im_p_bad.info["transparency"] = (0, 0, 0)
+            self.assertEqual(_composite_to_white_rgb(im_p_bad).mode, "RGB")
+
+            im_i_trns = _PilImg.new("I", (4, 4), 25600)
+            im_i_trns.info["transparency"] = 25600
+            self.assertEqual(_composite_to_white_rgb(im_i_trns).getpixel((1, 1)), (255, 255, 255))
+
+            for mode_nm, px_val in (("I;16", 32768), ("I;16B", 32768), ("I;16L", 32768), ("F", 128.0), ("PA", (0, 0)), ("RGBa", (0, 0, 0, 0))):
+                out_m = _composite_to_white_rgb(_PilImg.new(mode_nm, (4, 4), px_val))
+                self.assertEqual(out_m.mode, "RGB", mode_nm)
 
 
 if __name__ == "__main__":

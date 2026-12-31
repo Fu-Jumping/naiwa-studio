@@ -7,6 +7,7 @@ import math
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -165,18 +166,29 @@ class ProcessRegistry:
         if proc is None:
             return False
         should_kill = False
+        stale_procs: list[subprocess.Popen[Any]] = []
         norm_kind = str(kind or "generic")
         norm_job = str(job_id or "")
         with self._lock:
             if self._sealed:
                 should_kill = True
             else:
+                if len(self._entries) >= 64:
+                    stale_keys: list[int] = []
+                    for key, entry in self._entries.items():
+                        if not _is_proc_alive(entry.proc):
+                            stale_keys.append(key)
+                            stale_procs.append(entry.proc)
+                    for key in stale_keys:
+                        del self._entries[key]
                 self._entries[id(proc)] = _ProcessEntry(
                     proc=proc,
                     kind=norm_kind,
                     job_id=norm_job,
                     registered_at=time.monotonic(),
                 )
+        for stale in stale_procs:
+            _close_stdio_pipes(stale)
         if should_kill:
             terminate_process_tree(proc)
             return False
@@ -213,14 +225,26 @@ class ProcessRegistry:
         if len(alive_procs) == 1:
             terminate_process_tree(alive_procs[0], grace_sec=grace_sec)
         elif len(alive_procs) > 1:
-            workers = min(len(alive_procs), _MAX_PARALLEL_TERMINATORS)
-            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="naiwa-proc-kill") as pool:
-                futures = [pool.submit(terminate_process_tree, p, grace_sec=grace_sec) for p in alive_procs]
-                for fut in futures:
-                    try:
-                        fut.result()
-                    except Exception:
-                        pass
+            if sys.is_finalizing():
+                for proc in alive_procs:
+                    terminate_process_tree(proc, grace_sec=grace_sec)
+            else:
+                workers = min(len(alive_procs), _MAX_PARALLEL_TERMINATORS)
+                try:
+                    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="naiwa-proc-kill") as pool:
+                        futures = [pool.submit(terminate_process_tree, p, grace_sec=grace_sec) for p in alive_procs]
+                        for fut in futures:
+                            try:
+                                fut.result()
+                            except Exception:
+                                pass
+                except (RuntimeError, OSError):
+                    pass
+                for proc in alive_procs:
+                    if _is_proc_alive(proc):
+                        terminate_process_tree(proc, grace_sec=grace_sec)
+                    else:
+                        _close_stdio_pipes(proc)
         return len(alive_procs)
 
     def seal_and_terminate_all(
@@ -312,8 +336,7 @@ def get_global_process_registry() -> ProcessRegistry:
 
 def _atexit_cleanup() -> None:
     try:
-        if _GLOBAL_REGISTRY.active_count() > 0:
-            _GLOBAL_REGISTRY.seal_and_terminate_all(grace_sec=0.5)
+        _GLOBAL_REGISTRY.seal_and_terminate_all(grace_sec=0.5)
     except Exception:
         pass
 

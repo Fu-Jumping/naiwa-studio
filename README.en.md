@@ -187,8 +187,9 @@ nawa/
 ├── presets/                     # V2 presets (8 JSON files: variants / styles / scenes / actions / outfits / params / image_models / video_models)
 ├── app/                         # Backend services (incl. cloud_http.py, cloud_image_profiles.py, cloud_import.py, cloud_media.py, cloud_parsers.py, process_registry.py, logging_setup.py, update_check.py, video_backends.py, video_transcoder.py, 7-day Trash, recovery jobs & Range streaming), compiler, engines, captioner & modular zero-build web UI (web/js/, web/css/)
 ├── assets/                      # Tracked character sheets, style boards, icon, showcase & screenshots
+├── site/                        # Bilingual GitHub Pages static website source (HTML / CSS / JS)
 ├── docs/                        # Architecture, preset spec & quickstart docs (Chinese)
-├── tools/visual_regression/     # 24 fixed-seed prompt snapshot cases & real-image comparison runner
+├── tools/                       # Static site builder (build_site.py) & 24 fixed-seed visual regression runner (visual_regression/)
 ├── tests/                       # Automated tests (hygiene, compiler, snapshot fixtures/, cloud image/video stages, auto-scene, logging, update check, backend, caption, desktop, E2E)
 ├── .agents/skills/nawa-collab/  # Repository collaboration skill
 ├── CHANGELOG.md

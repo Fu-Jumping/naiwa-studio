@@ -1317,6 +1317,607 @@ class TestCloudImageStage2(unittest.TestCase):
         self.assertEqual(len(seen_sizes), 3)
         self.assertGreater(max(seen_sizes[2]), max(seen_sizes[1]))
 
+    def test_cloud_security_backend_and_profile_regressions(self) -> None:
+        from app.backends import _is_loopback_host, _release_comfyui_vram_if_running
+
+        # 1. is_volc_ark_host enforces strict volces.com/bytepluses.com domain boundaries (no bare ark.*)
+        self.assertFalse(cip.is_volc_ark_host("https://ark.myrelay.com/v1"))
+        self.assertTrue(cip.is_volc_ark_host("https://ark.cn-beijing.volces.com/api/v3"))
+        self.assertTrue(cip.is_volc_ark_host("https://ark.ap-southeast.bytepluses.com/api/v3"))
+        self.assertEqual(
+            cip.map_image_size(1024, 1024, "openai_generations", "https://ark.myrelay.com/v1", "flux-dev"),
+            "1024x1024",
+        )
+
+        # 2. _safe_http_request validates target URL even with use_proxy=True & pinned_ip="", and closes raw stream
+        with patch("app.backends._should_use_proxy", return_value=True):
+            with self.assertRaises(RuntimeError):
+                _safe_http_request("GET", "http://169.254.169.254/latest/meta-data/", pinned_ip="")
+
+        ev = threading.Event()
+        r_closed = _safe_http_request(
+            "GET", f"{self.mock.base}/img/out.png", pinned_ip="127.0.0.1", allow_loopback=True, cancel_event=ev
+        )
+        self.assertEqual(r_closed.content, self.out_png)
+        self.assertIsNone(getattr(r_closed, "_naiwa_isolated_sess", None))
+        self.assertTrue(getattr(r_closed.raw, "closed", True))
+
+        # 3. _is_loopback_host never trusts DNS answers pointing external domains at 127.0.0.1
+        with patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 443))]):
+            self.assertFalse(_is_loopback_host("https://rebind-attacker.example.com/v1"))
+        self.assertTrue(_is_loopback_host("http://127.0.0.1:8188"))
+        self.assertTrue(_is_loopback_host("http://localhost.:8188"))
+
+        # 4. _release_comfyui_vram_if_running skips non-loopback endpoints
+        with patch("app.backends._probe_comfyui") as m_probe:
+            _release_comfyui_vram_if_running("http://192.168.1.50:8188")
+            m_probe.assert_not_called()
+
+        # 5. CloudRefBackend scrubs semicolon/newline key-pool members & URL query tokens in errors + audit JSONL
+        r1 = _make_png(self.tmp_dir / "sec_r1.png")
+        task = self._task([r1])
+        aud_sec = self.tmp_dir / "aud_sec"
+        b_sec = CloudRefBackend(
+            {
+                "cloud_api_base": f"{self.mock.base}/v1?token=url_query_secret_998877",
+                "cloud_api_key": "pool_secret_alpha_111;pool_secret_beta_222\npool_secret_gamma_333",
+                "cloud_model": "gpt-image-1",
+            },
+            tmp_dir=self.tmp_dir,
+            data_dir=aud_sec,
+        )
+
+        def _echo_pool_secrets(method: str, url: str, **kw: Any) -> Any:
+            raw = (
+                '{"error":{"message":"invalid pool_secret_beta_222 and url_query_secret_998877"}}'
+            ).encode("utf-8")
+            return type("R", (), {"status_code": 400, "headers": {"Content-Type": "application/json"}, "content": raw, "text": raw.decode()})()
+
+        with patch.object(b_sec, "_safe_send", side_effect=_echo_pool_secrets):
+            with self.assertRaises(CloudAPIError) as ctx_sec:
+                b_sec.generate_image(task, self.tmp_dir / "sec_fail.png")
+        self.assertNotIn("pool_secret_beta_222", str(ctx_sec.exception))
+        self.assertNotIn("url_query_secret_998877", str(ctx_sec.exception))
+        aud_text = (aud_sec / "logs" / "cloud_audit.jsonl").read_text(encoding="utf-8")
+        for leaked in ("pool_secret_alpha_111", "pool_secret_beta_222", "pool_secret_gamma_333", "url_query_secret_998877"):
+            self.assertNotIn(leaked, aud_text)
+
+        # 6. Builtin TimeoutError (e.g. decode_response_content wall/idle timeout) classified as category="timeout"
+        aud_to = self.tmp_dir / "aud_timeout"
+        b_to = CloudRefBackend(
+            {"cloud_api_base": f"{self.mock.base}/v1", "cloud_api_key": "sk-to-1", "cloud_model": "gpt-image-1"},
+            tmp_dir=self.tmp_dir,
+            data_dir=aud_to,
+        )
+        with patch.object(b_to, "_safe_send", side_effect=TimeoutError("读取响应体超过总时限。")):
+            with self.assertRaises(CloudAPIError) as ctx_to:
+                b_to.generate_image(task, self.tmp_dir / "to.png")
+        self.assertEqual(ctx_to.exception.category, "timeout")
+        to_rows = [json.loads(ln) for ln in (aud_to / "logs" / "cloud_audit.jsonl").read_text(encoding="utf-8").splitlines() if ln.strip()]
+        self.assertEqual(to_rows[-1]["status"], "timeout")
+
+        # 7. Relative image URL returned after failover to backup_base resolves against backup_base
+        rel_json = json.dumps({"data": [{"url": "/img/out.png"}]}).encode("utf-8")
+        dl_bases: list[str | None] = []
+        orig_dl = CloudRefBackend._download_cloud_image
+
+        def _spy_dl(self_b: CloudRefBackend, img_url: str, allow_loopback: bool, cancel_event: Any, **kw: Any) -> bytes:
+            dl_bases.append(kw.get("api_base"))
+            return orig_dl(self_b, img_url, allow_loopback, cancel_event, **kw)
+
+        call_n = {"n": 0}
+
+        def _fail_primary_then_rel(method: str, url: str, **kw: Any) -> Any:
+            call_n["n"] += 1
+            if call_n["n"] == 1:
+                raw = b'{"error":{"message":"primary down"}}'
+                return type("R", (), {"status_code": 404, "headers": {"Content-Type": "application/json"}, "content": raw, "text": raw.decode()})()
+            return type("R", (), {"status_code": 200, "headers": {"Content-Type": "application/json"}, "content": rel_json, "text": rel_json.decode()})()
+
+        b_rel = CloudRefBackend(
+            {
+                "cloud_api_base": f"{self.mock.base}/dead/v1",
+                "cloud_backup_base": f"{self.mock.base}/v1",
+                "cloud_api_key": "sk-rel",
+                "cloud_model": "gpt-image-1",
+            },
+            tmp_dir=self.tmp_dir,
+        )
+        with patch.object(b_rel, "_safe_send", side_effect=_fail_primary_then_rel), \
+             patch.object(CloudRefBackend, "_download_cloud_image", _spy_dl):
+            res_rel = b_rel.generate_image(task, self.tmp_dir / "rel_bk.png")
+        self.assertTrue(res_rel.output_path.is_file())
+        self.assertEqual(dl_bases, [f"{self.mock.base}/v1"])
+
+    def test_wave2_backend_profiles_and_presets_regressions(self) -> None:
+        from app import cloud_http as ch
+
+        # 1. presets/image_models.json schema/protocol/default consistency with cloud_image_profiles & cloud_http
+        preset_path = Path(__file__).resolve().parent.parent / "presets" / "image_models.json"
+        preset_data = json.loads(preset_path.read_text(encoding="utf-8"))
+        self.assertEqual(preset_data.get("schema_version"), "2.0")
+        proto_ids = [p["id"] for p in preset_data.get("protocols", [])]
+        self.assertEqual(len(proto_ids), len(set(proto_ids)))
+        self.assertIn(preset_data["defaults"]["protocol"], proto_ids)
+        for p_item in preset_data["protocols"]:
+            pid = p_item["id"]
+            if pid == "auto":
+                continue
+            self.assertIn(pid, cip.IMAGE_WIRE_PROFILES, f"Missing wire profile for {pid}")
+            self.assertEqual(
+                ch.resolve_default_auth_mode(pid, p_item["default_api_base"], "auto"),
+                p_item["default_auth_mode"],
+                f"Auth mode mismatch for {pid}",
+            )
+            if pid == "dashscope_image":
+                hints = p_item.get("model_routing_hints") or {}
+                for m in hints.get("multimodal_sync_models", []):
+                    self.assertTrue(cip.resolve_dashscope_route(m).is_sync, m)
+                for m in hints.get("legacy_t2i_async_models", []):
+                    self.assertFalse(cip.resolve_dashscope_route(m).is_sync, m)
+                for m in hints.get("translation_models", []):
+                    self.assertEqual(cip.resolve_dashscope_route(m).family, "mt_translate", m)
+                for ep in hints.get("compatible_endpoints", []):
+                    self.assertEqual(ch.resolve_cloud_image_protocol(ep, "", "auto"), "dashscope_image", ep)
+
+        # 2. _safe_http_request rejects malformed IPv6 URL with RuntimeError (not raw ValueError)
+        with self.assertRaises(RuntimeError):
+            _safe_http_request("GET", "http://[::bad/v1", pinned_ip="127.0.0.1", allow_loopback=True)
+
+        # 3. _poll_async_image & _run_dashscope_image tolerate non-dict `output` (list/string) without AttributeError
+        b_poll = CloudRefBackend(
+            {"cloud_api_base": f"{self.mock.base}/v1", "cloud_api_key": "sk-p", "cloud_model": "wanx2.1-t2i-turbo"},
+            tmp_dir=self.tmp_dir,
+        )
+        list_out_raw = json.dumps({"status": "SUCCEEDED", "output": ["https://cdn.example.com/ok.png"]}).encode()
+        fake_poll_resp = type(
+            "R",
+            (),
+            {"status_code": 200, "headers": {"Content-Type": "application/json"}, "content": list_out_raw, "text": list_out_raw.decode()},
+        )()
+        with patch("app.cloud_http.request_with_policy", return_value=type("A", (), {"response": fake_poll_resp})()):
+            polled = b_poll._poll_async_image(
+                f"{self.mock.base}/tasks/1", {}, allow_loopback=True, cancel_event=None, protocol="dashscope_image", progress_cb=None
+            )
+            self.assertEqual(polled["payload"]["output"], ["https://cdn.example.com/ok.png"])
+
+        r1 = _make_png(self.tmp_dir / "w2_r1.png")
+        task = self._task([r1])
+        ds_list_raw = json.dumps({"output": ["sync-list-result"]}).encode()
+        ds_resp = type(
+            "R",
+            (),
+            {"status_code": 200, "headers": {"Content-Type": "application/json"}, "content": ds_list_raw, "text": ds_list_raw.decode()},
+        )()
+        with patch.object(b_poll, "_safe_send", return_value=ds_resp):
+            _rb, _ct, pl, _h, _tr = b_poll._run_dashscope_image(
+                f"{self.mock.base}/api/v1", "sk-p", task, "draw", "1024*1024", [], allow_loopback=True, cancel_event=None, progress_cb=None
+            )
+            self.assertEqual(pl["output"], ["sync-list-result"])
+
+        # 4. _run_comfyui tolerates non-dict outputs & passes api_base=root_base on /view download
+        b_cfy = CloudRefBackend(
+            {
+                "cloud_api_base": "https://primary.example/comfy",
+                "cloud_backup_base": f"{self.mock.base}/comfy",
+                "cloud_api_key": "sk-cfy",
+                "cloud_model": "ckpt.safetensors",
+                "cloud_protocol": "comfyui",
+            },
+            tmp_dir=self.tmp_dir,
+        )
+        sub_raw = json.dumps({"prompt_id": "pid-w2"}).encode()
+        hist_raw = json.dumps(
+            {
+                "pid-w2": {
+                    "status": {"completed": True},
+                    "outputs": {
+                        "bad_node": ["not-a-dict"],
+                        "save_node": {"images": [{"filename": "out.png", "subfolder": "", "type": "output"}]},
+                    },
+                }
+            }
+        ).encode()
+        sub_resp = type("R", (), {"status_code": 200, "headers": {"Content-Type": "application/json"}, "content": sub_raw, "text": sub_raw.decode()})()
+        hist_resp = type("R", (), {"status_code": 200, "headers": {"Content-Type": "application/json"}, "content": hist_raw, "text": hist_raw.decode()})()
+        seen_api_bases: list[str | None] = []
+
+        def _fake_cfy_dl(self_b: CloudRefBackend, img_url: str, allow_loopback: bool, cancel_event: Any, **kw: Any) -> bytes:
+            seen_api_bases.append(kw.get("api_base"))
+            return self.out_png
+
+        with (
+            patch.object(b_cfy, "_safe_send", return_value=sub_resp),
+            patch("app.cloud_http.request_with_policy", return_value=type("A", (), {"response": hist_resp})()),
+            patch.object(CloudRefBackend, "_download_cloud_image", _fake_cfy_dl),
+        ):
+            v_bytes, _vmime, _, _, _ = b_cfy._run_comfyui(
+                f"{self.mock.base}/comfy", "sk-cfy", task, "draw", 42, allow_loopback=True, cancel_event=None, progress_cb=None
+            )
+        self.assertEqual(v_bytes, self.out_png)
+        self.assertEqual(seen_api_bases, [f"{self.mock.base}/comfy"])
+
+        # 5. generate_image accepts trailing-dot `localhost.` loopback host via _is_loopback_host
+        b_ldot = CloudRefBackend(
+            {
+                "cloud_api_base": f"http://localhost.:{self.mock.server.server_address[1]}/v1",
+                "cloud_api_key": "sk-ldot",
+                "cloud_model": "gpt-image-1",
+            },
+            tmp_dir=self.tmp_dir,
+        )
+        prog_ticks: list[int] = []
+        res_ldot = b_ldot.generate_image(task, self.tmp_dir / "ldot.png", progress_cb=lambda p, t, m: prog_ticks.append(p))
+        self.assertTrue(res_ldot.output_path.is_file())
+        self.assertTrue(prog_ticks and prog_ticks[-1] == 100)
+
+        # 6. _encode_ref_bytes scales 16-bit PNG (I;16 + tRNS) properly instead of clamping to white, and UI->API handles bad mode
+        i16_buf = io.BytesIO()
+        Image.new("I;16", (64, 64), 8192).save(i16_buf, format="PNG", transparency=0)
+        prep16 = cip._encode_ref_bytes(i16_buf.getvalue(), max_edge=512, quality=90, allow_alpha=True, min_edge=15, protect_tall=True)
+        with Image.open(io.BytesIO(prep16.data)) as pi16:
+            self.assertEqual(pi16.mode, "RGB")
+            self.assertLess(pi16.getpixel((0, 0))[0], 50)
+        conv = cip.convert_comfyui_ui_to_api({"nodes": [{"id": 1, "type": "CLIPTextEncode", "mode": "bad"}], "links": [[1, 1, "bad"]]})
+        self.assertIn("1", conv)
+
+    def test_wave3_local_backends_comfyui_and_profile_edge_regressions(self) -> None:
+        import os as _os
+        import sys as _sys
+        from app.backends import (
+            LocalQwenBackend,
+            LocalSDCppBackend,
+            _decode_subprocess_line,
+            _prepare_local_reference_inputs,
+            _release_comfyui_vram_if_running,
+        )
+
+        # 1. Subprocess GBK + UTF-8 decoding (Windows sd-cli.exe / qil.exe error lines)
+        if _os.name == "nt":
+            gbk_line = "错误：无法打开模型文件 D:\\奶蛙\\qwen.gguf".encode("gb18030")
+            self.assertEqual(_decode_subprocess_line(gbk_line), "错误：无法打开模型文件 D:\\奶蛙\\qwen.gguf")
+        utf8_line = "进度：第 4/8 步".encode("utf-8")
+        self.assertEqual(_decode_subprocess_line(utf8_line), "进度：第 4/8 步")
+
+        # Live LocalSDCppBackend subprocess emitting GBK error line (no garbled \ufffd!)
+        if _os.name == "nt":
+            fake_sd = self.tmp_dir / "fake_sd_gbk.py"
+            fake_sd.write_text(
+                "import sys\n"
+                "sys.stdout.buffer.write('错误：显存不足无法装载模型\\n'.encode('gb18030'))\n"
+                "sys.stdout.buffer.flush()\n"
+                "sys.exit(1)\n",
+                encoding="utf-8",
+            )
+            sd_be = LocalSDCppBackend({}, self.tmp_dir)
+            with self.assertRaises(RuntimeError) as cm_gbk:
+                sd_be._run_sdcpp_command(
+                    Path(_sys.executable),
+                    [_sys.executable, str(fake_sd)],
+                    self.tmp_dir / "gbk_out.png",
+                    est_total_sec=5.0,
+                )
+            self.assertIn("显存不足无法装载模型", str(cm_gbk.exception))
+            self.assertNotIn("\ufffd", str(cm_gbk.exception))
+
+        # 2. Orphan process guard: unexpected exception inside wait loop terminates live child before unregister
+        # Only fail the first wait() call so terminate_process_tree()'s real wait() reaps cleanly on Linux/POSIX CI.
+        fake_sleep = self.tmp_dir / "fake_sleep.py"
+        fake_sleep.write_text("import time; time.sleep(30)\n", encoding="utf-8")
+        captured_procs: list[Any] = []
+        q_be = LocalQwenBackend({}, self.tmp_dir)
+        orig_popen_wait = __import__("subprocess").Popen.wait
+        wait_fired = {"n": 0}
+
+        def _boom_once_wait(self_p: Any, *a: Any, **kw: Any) -> Any:
+            wait_fired["n"] += 1
+            if wait_fired["n"] == 1:
+                raise RuntimeError("wait_boom")
+            return orig_popen_wait(self_p, *a, **kw)
+
+        with patch("app.backends.subprocess.Popen.wait", new=_boom_once_wait):
+            with self.assertRaisesRegex(RuntimeError, "wait_boom"):
+                q_be._run_qil_command(
+                    Path(_sys.executable),
+                    [_sys.executable, str(fake_sleep)],
+                    self.tmp_dir / "orphan_out.png",
+                    est_total_sec=5.0,
+                    proc_register=lambda p: captured_procs.append(p) if p is not None else None,
+                )
+        self.assertTrue(captured_procs)
+        self.assertIsNotNone(captured_procs[0].poll(), "child subprocess must be terminated on unexpected exception")
+
+        # 3. _prepare_local_reference_inputs cleans up temp canvas/crops if a later ref fails
+        leak_dir = self.tmp_dir / "local_leak_guard"
+        leak_dir.mkdir()
+        good_ref = _make_png(self.tmp_dir / "good_ref_w3.png")
+        bad_task = CompiledTask(
+            target_char_ids=["naiwa", "naidan"],
+            label="t",
+            reference_strategy="blank_canvas_first",
+            canvas_size=(512, 512),
+            canvas_color=(255, 255, 255),
+            reference_images=[good_ref, self.tmp_dir / "nonexistent_ref.png"],
+            instruction="test",
+        )
+        with self.assertRaises(FileNotFoundError):
+            _prepare_local_reference_inputs(bad_task, leak_dir)
+        self.assertEqual(list(leak_dir.iterdir()), [])
+
+        # 4. _release_comfyui_vram_if_running: port 0 ignored; default 8188 matches explicit --port 8188 or flagless default
+        seen_cmds: list[str] = []
+        with (
+            patch("app.backends._probe_comfyui", side_effect=[True, True, False]),
+            patch("app.backends.platform.system", return_value="Windows"),
+            patch("app.backends.shutil.which", return_value="pwsh"),
+            patch("app.backends.subprocess.run", side_effect=lambda cmd, **kw: seen_cmds.append(cmd[-1])),
+        ):
+            _release_comfyui_vram_if_running("http://127.0.0.1:0")
+            self.assertEqual(seen_cmds, [])
+            _release_comfyui_vram_if_running("http://127.0.0.1:8188")
+        self.assertEqual(len(seen_cmds), 1)
+        self.assertIn(r"(?:--port(?:\s+|=))8188(?:\s|$)", seen_cmds[0])
+        self.assertIn("-notmatch '--port", seen_cmds[0])
+
+        # 5. ComfyUI: Reroute passthrough, FluxGuidance/BasicGuider prompt trace, bool seed preservation, non-list links, bad mode & empty workflow
+        wf_rr = {
+            "nodes": [
+                {"id": 1, "type": "CLIPTextEncode", "mode": 0, "inputs": [], "widgets_values": ["old"]},
+                {"id": 2, "type": "Reroute", "mode": 0, "inputs": [{"name": "", "link": 10}]},
+                {"id": 3, "type": "FluxGuidance", "mode": 0, "inputs": [{"name": "conditioning", "link": 11}], "widgets_values": [3.5]},
+                {"id": 4, "type": "KSampler", "mode": 0, "inputs": [{"name": "positive", "link": 12}], "widgets_values": [42, "fixed", 20]},
+            ],
+            "links": [
+                [10, 1, 0, 2, 0, "CONDITIONING"],
+                [11, 2, 0, 3, 0, "CONDITIONING"],
+                [12, 3, 0, 4, 0, "CONDITIONING"],
+            ],
+        }
+        api_rr = cip.convert_comfyui_ui_to_api(wf_rr)
+        self.assertEqual(api_rr["3"]["inputs"]["conditioning"], ["1", 0])
+        patched_rr, _ = cip.inject_comfyui_prompt_and_refs(api_rr, "NEW_FLUX_PROMPT", seed=77)
+        self.assertEqual(patched_rr["1"]["inputs"]["text"], "NEW_FLUX_PROMPT")
+
+        wf_bool = {"1": {"class_type": "CustomNode", "inputs": {"seed": True}}}
+        patched_bool, _ = cip.inject_comfyui_prompt_and_refs(wf_bool, "hi", seed=99)
+        self.assertIs(patched_bool["1"]["inputs"]["seed"], True)
+
+        with self.assertRaises(ValueError):
+            cip.convert_comfyui_ui_to_api({"nodes": "corrupt"})
+
+        # _run_comfyui tolerates mode="bad" and rejects empty workflow cleanly with CloudAPIError
+        task_w3 = self._task([good_ref])
+        b_empty_wf = CloudRefBackend(
+            {"cloud_api_base": f"{self.mock.base}/comfy", "cloud_protocol": "comfyui", "comfyui_workflow": {"nodes": [], "links": []}},
+            tmp_dir=self.tmp_dir,
+        )
+        with self.assertRaises(CloudAPIError):
+            b_empty_wf._run_comfyui(f"{self.mock.base}/comfy", "", task_w3, "draw", 1, allow_loopback=True, cancel_event=None, progress_cb=None)
+
+        b_bad_mode = CloudRefBackend(
+            {
+                "cloud_api_base": f"{self.mock.base}/comfy",
+                "cloud_protocol": "comfyui",
+                "comfyui_workflow": {"nodes": [{"id": 1, "type": "CLIPTextEncode", "mode": "bad", "widgets_values": ["x"]}], "links": []},
+            },
+            tmp_dir=self.tmp_dir,
+        )
+        sub_empty_pid = type("R", (), {"status_code": 200, "headers": {"Content-Type": "application/json"}, "content": b"{}", "text": "{}"})()
+        with patch.object(b_bad_mode, "_safe_send", return_value=sub_empty_pid):
+            _rb, _ct, _pl, _h, _tr = b_bad_mode._run_comfyui(
+                f"{self.mock.base}/comfy", "", task_w3, "draw", 1, allow_loopback=True, cancel_event=None, progress_cb=None
+            )
+
+        # 6. _poll_async_image reads nested data.status / task.status
+        b_nested = CloudRefBackend(
+            {"cloud_api_base": f"{self.mock.base}/v1", "cloud_api_key": "sk-p", "cloud_model": "wanx2.1-t2i-turbo"},
+            tmp_dir=self.tmp_dir,
+        )
+        fail_raw = json.dumps({"done": True, "data": {"status": "failed", "message": "nested boom"}}).encode("utf-8")
+        fail_resp = type("R", (), {"status_code": 200, "headers": {"Content-Type": "application/json"}, "content": fail_raw, "text": fail_raw.decode()})()
+        with patch("app.cloud_http.request_with_policy", return_value=type("A", (), {"response": fail_resp})()):
+            with self.assertRaisesRegex(CloudAPIError, "nested boom"):
+                b_nested._poll_async_image(
+                    f"{self.mock.base}/tasks/1", {}, allow_loopback=True, cancel_event=None, protocol="dashscope_image", progress_cb=None
+                )
+
+        # 7. image_has_real_transparency supports La/RGBa/PA without ValueError
+        im_la_t = Image.new("LA", (8, 8), (120, 0)).convert("La")
+        im_rgba_t = Image.new("RGBA", (8, 8), (120, 60, 30, 0)).convert("RGBa")
+        self.assertTrue(cip.image_has_real_transparency(im_la_t))
+        self.assertTrue(cip.image_has_real_transparency(im_rgba_t))
+
+        # 8. _encode_ref_bytes: RGB+tRNS converts to RGBA before resize; allow_alpha=False & CMYK never bypass via kept_original
+        trns_im = Image.new("RGB", (128, 128), (10, 20, 30))
+        for x in range(64, 128):
+            for y in range(128):
+                trns_im.putpixel((x, y), (220, 40, 40))
+        trns_buf = io.BytesIO()
+        trns_im.save(trns_buf, format="PNG", transparency=(10, 20, 30))
+        prep_trns = cip._encode_ref_bytes(trns_buf.getvalue(), max_edge=32, quality=90, allow_alpha=True, min_edge=15, protect_tall=True)
+        self.assertTrue(prep_trns.preserved_alpha)
+        with Image.open(io.BytesIO(prep_trns.data)) as out_trns:
+            self.assertEqual(out_trns.mode, "RGBA")
+            self.assertEqual(out_trns.getpixel((2, 2))[3], 0)
+            self.assertEqual(out_trns.getpixel((28, 28))[3], 255)
+
+        small_alpha = Image.new("RGBA", (32, 32), (0, 0, 0, 0))
+        for x in range(8, 24):
+            for y in range(8, 24):
+                small_alpha.putpixel((x, y), (20, 40, 60, 255))
+        small_alpha_buf = io.BytesIO()
+        small_alpha.save(small_alpha_buf, format="PNG", optimize=True)
+        prep_flat = cip._encode_ref_bytes(small_alpha_buf.getvalue(), max_edge=512, quality=95, allow_alpha=False, min_edge=15, protect_tall=True)
+        self.assertFalse(prep_flat.kept_original)
+        self.assertFalse(prep_flat.preserved_alpha)
+        with Image.open(io.BytesIO(prep_flat.data)) as out_flat:
+            self.assertEqual(out_flat.mode, "RGB")
+
+        cmyk_buf = io.BytesIO()
+        Image.new("CMYK", (32, 32), (0, 120, 120, 0)).save(cmyk_buf, format="JPEG", quality=60)
+        prep_cmyk = cip._encode_ref_bytes(cmyk_buf.getvalue(), max_edge=512, quality=95, allow_alpha=False, min_edge=15, protect_tall=True)
+        self.assertFalse(prep_cmyk.kept_original)
+        with Image.open(io.BytesIO(prep_cmyk.data)) as out_cmyk:
+            self.assertEqual(out_cmyk.mode, "RGB")
+
+    def test_wave4_comfyui_cycles_pipe_posix_and_local_sdcpp_redteam(self) -> None:
+        from app.backends import (
+            LocalSDCppBackend,
+            _decode_subprocess_line,
+            _normalize_local_seed,
+            _pipe_bytes_available,
+            _trim_subprocess_buf,
+        )
+
+        # 1. ComfyUI Reroute cycle, 1200-node deep Reroute chain (no RecursionError), bypassed fallback, unhashable link ID
+        wf_cyc = {
+            "nodes": [
+                {"id": 1, "type": "Reroute", "inputs": [{"name": "", "link": 1}]},
+                {"id": 2, "type": "Reroute", "inputs": [{"name": "", "link": 2}]},
+                {"id": 3, "type": "KSampler", "inputs": [{"name": "positive", "link": 1}]},
+            ],
+            "links": [[1, 2, 0, 1, 0, "*"], [2, 1, 0, 2, 0, "*"]],
+        }
+        api_cyc = cip.convert_comfyui_ui_to_api(wf_cyc)
+        self.assertEqual(api_cyc["3"]["inputs"], {})
+
+        nodes_1200 = [{"id": 0, "type": "CLIPTextEncode", "inputs": [], "widgets_values": ["hi"]}]
+        links_1200: list[Any] = []
+        for k in range(1, 1201):
+            nodes_1200.append({"id": k, "type": "Reroute", "inputs": [{"name": "", "link": k}]})
+            links_1200.append([k, k - 1, 0, k, 0, "*"])
+        nodes_1200.append({"id": 1201, "type": "KSampler", "inputs": [{"name": "positive", "link": 1201}]})
+        links_1200.append([1201, 1200, 0, 1201, 0, "*"])
+        api_1200 = cip.convert_comfyui_ui_to_api({"nodes": nodes_1200, "links": links_1200})
+        self.assertEqual(api_1200["1201"]["inputs"]["positive"], ["0", 0])
+
+        # Depth-30 bypassed diamond DAG leading to a muted dead-end must finish in O(V+E) (<0.2s), not O(2^N)
+        diamond_nodes: list[dict[str, Any]] = [{"id": 0, "type": "CLIPTextEncode", "mode": 2, "inputs": []}]
+        diamond_links: list[Any] = []
+        lid_seq = 1
+        for d in range(1, 31):
+            l1, l2 = lid_seq, lid_seq + 1
+            lid_seq += 2
+            diamond_nodes.append(
+                {"id": d, "type": "FluxGuidance", "mode": 4, "inputs": [{"name": "a", "link": l1}, {"name": "b", "link": l2}]}
+            )
+            diamond_links.append([l1, d - 1, 0, d, 0, "*"])
+            diamond_links.append([l2, d - 1, 0, d, 1, "*"])
+        diamond_nodes.append({"id": 31, "type": "KSampler", "mode": 0, "inputs": [{"name": "positive", "link": lid_seq}]})
+        diamond_links.append([lid_seq, 30, 0, 31, 0, "*"])
+        t_dag = time.monotonic()
+        api_dag = cip.convert_comfyui_ui_to_api({"nodes": diamond_nodes, "links": diamond_links})
+        self.assertLess(time.monotonic() - t_dag, 0.2)
+        self.assertEqual(api_dag["31"]["inputs"], {})
+
+        # Unhashable link ID in corrupt JSON must not raise TypeError
+        api_bad_lid = cip.convert_comfyui_ui_to_api(
+            {"nodes": [{"id": 1, "type": "KSampler", "inputs": [{"name": "model", "link": []}]}], "links": [[[], 1, 0]]}
+        )
+        self.assertEqual(api_bad_lid["1"]["inputs"], {})
+
+        # 2. ComfyUI FluxGuidance/BasicGuider cycle, missing link, and linked `text` node injection
+        wf_fg_cyc = {
+            "1": {"class_type": "BasicGuider", "inputs": {"conditioning": ["2", 0]}},
+            "2": {"class_type": "FluxGuidance", "inputs": {"conditioning": ["1", 0]}},
+            "3": {"class_type": "SamplerCustomAdvanced", "inputs": {"guider": ["1", 0]}},
+            "4": {"class_type": "CLIPTextEncode", "inputs": {"text": "fallback_old"}},
+        }
+        p_fg, _ = cip.inject_comfyui_prompt_and_refs(wf_fg_cyc, "NEW_CYCLE_FALLBACK")
+        self.assertEqual(p_fg["4"]["inputs"]["text"], "NEW_CYCLE_FALLBACK")
+
+        wf_linked_txt = {
+            "10": {"class_type": "StringLiteral", "inputs": {"text": "old_linked_str"}},
+            "11": {"class_type": "CLIPTextEncode", "inputs": {"text": ["10", 0]}},
+            "12": {"class_type": "KSampler", "inputs": {"positive": ["11", 0]}},
+        }
+        p_lt, _ = cip.inject_comfyui_prompt_and_refs(wf_linked_txt, "LINKED_PROMPT_OK")
+        self.assertEqual(p_lt["10"]["inputs"]["text"], "LINKED_PROMPT_OK")
+
+        # 3. _trim_subprocess_buf avoids slicing mid-UTF-8 char (no Windows GBK mojibake on >16KB UTF-8 output)
+        big_utf8 = ("奶" * 6000).encode("utf-8")
+        trimmed_u8 = _trim_subprocess_buf(big_utf8, 8192)
+        dec_u8 = _decode_subprocess_line(trimmed_u8)
+        self.assertTrue(dec_u8 and set(dec_u8) == {"奶"}, f"unexpected mojibake: {dec_u8[:20]!r}")
+        # Valid GBK oversized buffer stays intact without stripping
+        big_gbk = ("错误" * 4500).encode("gb18030")
+        trimmed_gbk = _trim_subprocess_buf(big_gbk, 8192)
+        self.assertEqual(len(trimmed_gbk), 8192)
+
+        # 4. POSIX _pipe_bytes_available handles poll() and ValueError (fd >= 1024) gracefully
+        class _FakePoller:
+            def __init__(self, events: list[Any]) -> None:
+                self._events = events
+
+            def register(self, fd: int, mask: int) -> None:
+                del fd, mask
+
+            def poll(self, timeout_ms: int) -> list[Any]:
+                del timeout_ms
+                return self._events
+
+        fake_select_poll = type("S", (), {"POLLIN": 1, "POLLHUP": 16, "POLLERR": 8, "poll": staticmethod(lambda: _FakePoller([(2048, 1)]))})
+        with patch("app.backends.os.name", "posix"), patch.dict("sys.modules", {"select": fake_select_poll}):
+            self.assertEqual(_pipe_bytes_available(2048), 4096)
+
+        fake_select_overflow = type("S", (), {"select": staticmethod(lambda *a, **k: (_ for _ in ()).throw(ValueError("fd out of range")))})
+        with patch("app.backends.os.name", "posix"), patch.dict("sys.modules", {"select": fake_select_overflow}):
+            self.assertIsNone(_pipe_bytes_available(2048))
+
+        # 5. LocalSDCppBackend strips NUL bytes from prompt_file & coerces bool seed cleanly
+        self.assertNotIsInstance(_normalize_local_seed(True), bool)
+        self.assertEqual(_normalize_local_seed(42), 42)
+        r1 = _make_png(self.tmp_dir / "sd_nul_ref.png")
+        nul_task = CompiledTask(
+            target_char_ids=["naiwa"],
+            label="t",
+            reference_strategy="direct_style_embed",
+            canvas_size=(512, 512),
+            canvas_color=(255, 255, 255),
+            reference_images=[r1],
+            instruction="hello\x00world",
+        )
+        captured_prompt_text: list[str] = []
+        captured_seed_arg: list[str] = []
+
+        def _fake_sd_run(*, cmd: list[str], **kw: Any) -> tuple[int, int]:
+            del kw
+            pf = Path(cmd[cmd.index("--prompt-file") + 1])
+            captured_prompt_text.append(pf.read_text(encoding="utf-8"))
+            captured_seed_arg.append(cmd[cmd.index("-s") + 1])
+            return (512, 512)
+
+        sd_be = LocalSDCppBackend({}, self.tmp_dir)
+        with (
+            patch.object(sd_be, "_require_sdcpp_and_models", return_value=(self.tmp_dir / "sd-cli", {"dit_turbo_path": "d", "llm_path": "l", "vae_path": "v"})),
+            patch.object(sd_be, "_resolve_vram_budget_gb", return_value=8.0),
+            patch.object(sd_be, "_resolve_sdcpp_backend", return_value=None),
+            patch("app.backends._release_comfyui_vram_if_running"),
+            patch.object(sd_be, "_run_sdcpp_command", side_effect=_fake_sd_run),
+        ):
+            sd_be.generate_image(nul_task, self.tmp_dir / "sd_nul_out.png", seed=True)  # type: ignore[arg-type]
+        self.assertEqual(captured_prompt_text, ["helloworld"])
+        self.assertTrue(captured_seed_arg[0].isdigit())
+
+        # 6. _poll_async_image: outer HTTP envelope `status=success` + inner `data.status=running` keeps polling,
+        #    and nested `data.error` surfaces cleanly on failure
+        b_env = CloudRefBackend(
+            {"cloud_api_base": f"{self.mock.base}/v1", "cloud_api_key": "sk-env", "cloud_model": "wanx2.1-t2i-turbo"},
+            tmp_dir=self.tmp_dir,
+        )
+        p1_raw = json.dumps({"status": "success", "data": {"status": "running"}}).encode("utf-8")
+        p2_raw = json.dumps({"status": "ok", "data": {"status": "failed", "error": "inner quota boom"}}).encode("utf-8")
+        r_p1 = type("R", (), {"status_code": 200, "headers": {"Content-Type": "application/json"}, "content": p1_raw, "text": p1_raw.decode()})()
+        r_p2 = type("R", (), {"status_code": 200, "headers": {"Content-Type": "application/json"}, "content": p2_raw, "text": p2_raw.decode()})()
+        with (
+            patch("app.cloud_http.request_with_policy", side_effect=[type("A", (), {"response": r_p1})(), type("A", (), {"response": r_p2})()]),
+            patch("app.backends.time.sleep"),
+        ):
+            with self.assertRaisesRegex(CloudAPIError, "inner quota boom"):
+                b_env._poll_async_image(
+                    f"{self.mock.base}/tasks/env", {}, allow_loopback=True, cancel_event=None, protocol="dashscope_image", progress_cb=None
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

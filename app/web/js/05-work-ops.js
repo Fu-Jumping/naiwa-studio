@@ -19,6 +19,9 @@
   }
 
   let isExportingWorksZip = false;
+  let isExportingDiagnostics = false;
+  const deletingWorkIds = new Set();
+  const clippingInspectingWorkIds = new Set();
 
   function _isWorkRerolling(workId) {
     if (!workId) return false;
@@ -48,6 +51,8 @@
   }
 
   async function deleteWorkItem(workId) {
+    if (!workId || deletingWorkIds.has(workId)) return false;
+    deletingWorkIds.add(workId);
     try {
       const hasRefVideoJob = (() => {
         if (!(state.activeVideoJobs instanceof Map)) return false;
@@ -68,6 +73,9 @@
         loadSessionIntoState(sessions[0]);
       } else if (getActiveSession()?.title !== prevSessTitle) {
         loadSessionIntoState(getActiveSession());
+      }
+      if (state.draftVersionSessionId && !getActiveSession()?.runs?.length) {
+        state.draftVersionSessionId = null;
       }
       state.worksSelectedIds.delete(workId);
       if (state.detailContextIds) {
@@ -96,6 +104,8 @@
     } catch (err) {
       showToast(err.message);
       return false;
+    } finally {
+      deletingWorkIds.delete(workId);
     }
   }
 
@@ -109,11 +119,15 @@
     const exportBtns = [$("#works-batch-export-btn"), $("#batch-download-all-btn")].filter(Boolean);
     const prevStates = exportBtns.map((b) => ({ btn: b, disabled: b.disabled }));
     exportBtns.forEach((b) => { b.disabled = true; });
+    const merged = typeof _createMergedTimeoutSignal === "function"
+      ? _createMergedTimeoutSignal(null, 60000)
+      : { signal: undefined, cleanup: () => {}, didTimeout: () => false };
     try {
       const resp = await fetch("/api/works/export-zip", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ workIds }),
+        signal: merged.signal,
       });
       if (!resp.ok) {
         const errData = await resp.json().catch(() => ({}));
@@ -129,21 +143,25 @@
         : 0;
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      try {
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(url), 30000);
+      }
       if (skippedCount > 0) {
         showToast(`已导出 ${exportedCount} 张，另有 ${skippedCount} 张因原文件缺失已跳过`);
       } else {
         showToast(`已打包下载 ${exportedCount} 张作品（ZIP）`);
       }
     } catch (err) {
-      showToast(err.message);
+      showToast(merged.didTimeout() ? "打包下载超时，请稍后重试" : err.message);
     } finally {
+      merged.cleanup();
       isExportingWorksZip = false;
       prevStates.forEach(({ btn, disabled }) => {
         if (btn === $("#batch-download-all-btn")) {
@@ -156,13 +174,19 @@
   }
 
   async function exportDiagnosticsZip() {
+    if (isExportingDiagnostics) return;
+    isExportingDiagnostics = true;
     const btn = $("#export-diagnostics-btn");
     if (btn) btn.disabled = true;
+    const merged = typeof _createMergedTimeoutSignal === "function"
+      ? _createMergedTimeoutSignal(null, 60000)
+      : { signal: undefined, cleanup: () => {}, didTimeout: () => false };
     try {
       const resp = await fetch("/api/diagnostics/export", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: "{}",
+        signal: merged.signal,
       });
       if (!resp.ok) {
         const errData = await resp.json().catch(() => ({}));
@@ -170,20 +194,26 @@
       }
       const disp = resp.headers.get("Content-Disposition") || "";
       const match = disp.match(/filename="([^"]+)"/i);
-      const filename = match ? match[1] : "naiwa-diagnostics.zip";
+      const rawName = match ? match[1].replace(/[\\/]+/g, "_").trim() : "";
+      const filename = rawName || "naiwa-diagnostics.zip";
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(url), 30000);
+      try {
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = filename;
+        document.body.appendChild(a);
+        a.click();
+        a.remove();
+      } finally {
+        setTimeout(() => URL.revokeObjectURL(url), 30000);
+      }
       showToast("已导出诊断信息，可发给开发者排查问题");
     } catch (err) {
-      showToast(err.message || "导出诊断信息失败");
+      showToast(merged.didTimeout() ? "导出诊断信息超时，请稍后重试" : (err.message || "导出诊断信息失败"));
     } finally {
+      merged.cleanup();
+      isExportingDiagnostics = false;
       if (btn) btn.disabled = false;
     }
   }
@@ -196,7 +226,7 @@
     }
     state.activeSessionId = w.sess.id;
     w.sess.activeRunIndex = w.runIdx;
-    loadSessionIntoState(w.sess);
+    loadSessionIntoState(w.sess, { preserveDraft: false });
     closeDialogSmooth($("#work-detail-dialog"));
     switchView("studio");
     showToast("已载入该作品参数到创作台");
@@ -349,7 +379,8 @@
           } else if (vidEl.readyState === 0) {
             _setDetailVideoStatus("loading", "正在加载视频…");
           }
-          if (rawPoster) vidEl.poster = safeAssetUrl(rawPoster);
+          const safePoster = rawPoster ? safeAssetUrl(rawPoster, "") : "";
+          if (safePoster) vidEl.poster = safePoster;
           else vidEl.removeAttribute("poster");
           vidEl.hidden = false;
         }
@@ -382,15 +413,23 @@
 
       const clipBtn = $("#clip-gif-submit-btn");
       if (clipBtn) {
-        const isClippingThis = Boolean(state.activeClippingWorkIds?.has(w.id));
+        const isClippingThis = Boolean(state.activeClippingWorkIds?.has(w.id) || clippingInspectingWorkIds.has(w.id));
         clipBtn.disabled = isClippingThis;
         const span = clipBtn.querySelector("span") || clipBtn;
-        span.textContent = isClippingThis ? "正在截取…" : "截取片段转 GIF";
+        span.textContent = state.activeClippingWorkIds?.has(w.id) ? "正在截取…" : "截取片段转 GIF";
       }
 
       const mp4Dl = getWorkDownloadInfo(w.item, { preferOrig: showOrig, format: "mp4" });
-      dlBtn.href = mp4Dl.href;
-      dlBtn.download = mp4Dl.filename;
+      if (mp4Dl.href) {
+        dlBtn.href = mp4Dl.href;
+        dlBtn.download = mp4Dl.filename;
+        dlBtn.classList.remove("disabled");
+        dlBtn.removeAttribute("aria-disabled");
+      } else {
+        dlBtn.removeAttribute("href");
+        dlBtn.classList.add("disabled");
+        dlBtn.setAttribute("aria-disabled", "true");
+      }
       if (dlLabel) dlLabel.textContent = mp4Dl.label;
 
       if (dlGifBtn) {
@@ -407,14 +446,15 @@
         }
       }
       if (dlOrigBtn) {
-        dlOrigBtn.hidden = !hasCapMedia;
         const origLbl = dlOrigBtn.querySelector("span");
         if (origLbl) origLbl.textContent = "下载无字 MP4";
-        if (hasCapMedia) {
-          const origDl = getWorkDownloadInfo(w.item, { preferOrig: true, format: "mp4" });
+        const origDl = hasCapMedia ? getWorkDownloadInfo(w.item, { preferOrig: true, format: "mp4" }) : null;
+        if (origDl?.href) {
+          dlOrigBtn.hidden = false;
           dlOrigBtn.href = origDl.href;
           dlOrigBtn.download = origDl.filename;
         } else {
+          dlOrigBtn.hidden = true;
           dlOrigBtn.removeAttribute("href");
         }
       }
@@ -452,8 +492,16 @@
           dlOrigBtn.removeAttribute("href");
         }
       }
-      dlBtn.href = dlInfo.href;
-      dlBtn.download = dlInfo.filename;
+      if (dlInfo.href) {
+        dlBtn.href = dlInfo.href;
+        dlBtn.download = dlInfo.filename;
+        dlBtn.classList.remove("disabled");
+        dlBtn.removeAttribute("aria-disabled");
+      } else {
+        dlBtn.removeAttribute("href");
+        dlBtn.classList.add("disabled");
+        dlBtn.setAttribute("aria-disabled", "true");
+      }
       if (dlLabel) dlLabel.textContent = dlInfo.label;
     }
 
@@ -505,10 +553,11 @@
       w.item.elapsedSec ? `<span>耗时：<strong>${escHtml(w.item.elapsedSec)} 秒</strong></span>` : "",
       hasCap ? `<span>配字：<strong>${escHtml(capStyleLabel)}</strong></span>` : "",
     ].join("");
+    const effectiveRatio = w.ratio || w.sess.ratio;
     $("#work-detail-meta").innerHTML = `
       <span>角色：<strong>${escHtml(w.charName)}</strong></span>
-      <span>${isVid ? "清晰度" : "风格"}：<strong>${escHtml(isVid ? (w.item.resolution || w.sess.ratio) : w.worldName)}</strong></span>
-      <span>比例：<strong>${escHtml(w.sess.ratio)}</strong></span>
+      <span>${isVid ? "清晰度" : "风格"}：<strong>${escHtml(isVid ? (w.item.resolution || effectiveRatio) : w.worldName)}</strong></span>
+      <span>比例：<strong>${escHtml(effectiveRatio)}</strong></span>
       <span>来源：<strong>${escHtml(sourceLabel)}</strong></span>
       ${extraMeta}
     `;
@@ -518,11 +567,12 @@
     const targetId = typeof explicitWorkId === "string" && explicitWorkId ? explicitWorkId : state.activeDetailWorkId;
     let w = findWorkById(targetId);
     if (!w || !isVideoWork(w.item)) return;
-    if (state.activeClippingWorkIds.has(w.id)) return;
+    if (state.activeClippingWorkIds.has(w.id) || clippingInspectingWorkIds.has(w.id)) return;
     const workId = w.id;
     clearInlineModalError("clip-gif-inline-error");
     const btn = $("#clip-gif-submit-btn");
     if (!environment?.ffmpeg_found) {
+      clippingInspectingWorkIds.add(workId);
       if (btn && state.activeDetailWorkId === workId) btn.disabled = true;
       try {
         const freshEnv = await apiJson("/api/setup/inspect", { timeoutMs: 10000 });
@@ -530,7 +580,10 @@
           environment = freshEnv;
           if (typeof syncEnvironmentUI === "function") syncEnvironmentUI(false);
         }
-      } catch (_) {}
+      } catch (_) {
+      } finally {
+        clippingInspectingWorkIds.delete(workId);
+      }
       if (btn && state.activeDetailWorkId === workId && !state.activeClippingWorkIds.has(workId)) {
         btn.disabled = false;
       }

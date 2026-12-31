@@ -30,11 +30,18 @@
       );
       $("#multi-streaming-fill").style.inlineSize = `${Math.max(5, overallPct)}%`;
     } else {
+      const emptyPlaceholder = $("#empty-stage-placeholder");
+      const blankT2vBtn = $("#blank-t2v-btn");
+      const artworkFrame = $("#artwork-frame");
+      if (emptyPlaceholder) emptyPlaceholder.hidden = true;
+      if (blankT2vBtn) blankT2vBtn.hidden = true;
+      if (artworkFrame) artworkFrame.hidden = false;
       const singleOverlay = $("#gen-progress-overlay");
       singleOverlay.hidden = false;
       const pct = job.stepTotal > 0 ? Math.max(8, Math.round((job.stepCurrent / job.stepTotal) * 100)) : 12;
       $("#progress-step").textContent = `${job.stageText || "正在生成…"}${formatElapsed(startedAt)}`;
       $("#progress-bar-fill").style.inlineSize = `${pct}%`;
+      _syncCancelButtonState($("#single-cancel-gen-btn"), job.id, job);
     }
   }
 
@@ -197,7 +204,8 @@
               stageVideo.src = vidUrl;
               stageVideo.dataset.currentSrc = vidUrl;
             }
-            if (rawPoster) stageVideo.poster = safeAssetUrl(rawPoster);
+            const safePoster = rawPoster ? safeAssetUrl(rawPoster, "") : "";
+            if (safePoster) stageVideo.poster = safePoster;
             else stageVideo.removeAttribute("poster");
             stageVideo.hidden = !vidUrl;
           }
@@ -206,12 +214,13 @@
           if (copyBtn) copyBtn.hidden = true;
           if (regenBtn) regenBtn.hidden = true;
           if (dlOrigBtn) {
-            dlOrigBtn.hidden = !item.captionedVideo;
-            if (item.captionedVideo) {
-              const origInfo = getWorkDownloadInfo(item, { preferOrig: true });
+            const origInfo = item.captionedVideo ? getWorkDownloadInfo(item, { preferOrig: true }) : null;
+            if (origInfo?.href) {
+              dlOrigBtn.hidden = false;
               dlOrigBtn.href = origInfo.href;
               dlOrigBtn.download = origInfo.filename;
             } else {
+              dlOrigBtn.hidden = true;
               dlOrigBtn.removeAttribute("href");
             }
           }
@@ -240,10 +249,16 @@
           }
           applyCaptionOverlay($("#caption-overlay"), item);
         }
-        dlBtn.href = dlInfo.href;
-        dlBtn.download = dlInfo.filename;
-        dlBtn.classList.remove("disabled");
-        dlBtn.removeAttribute("aria-disabled");
+        if (dlInfo.href) {
+          dlBtn.href = dlInfo.href;
+          dlBtn.download = dlInfo.filename;
+          dlBtn.classList.remove("disabled");
+          dlBtn.removeAttribute("aria-disabled");
+        } else {
+          dlBtn.removeAttribute("href");
+          dlBtn.classList.add("disabled");
+          dlBtn.setAttribute("aria-disabled", "true");
+        }
         starBtn.disabled = false;
         capBtn.disabled = false;
         capBtn.classList.toggle("has-caption", hasCap);
@@ -527,6 +542,9 @@
       const card = document.createElement("article");
       card.className = `batch-item-card${idx === state.multiFocusIndex ? " focused" : ""}`;
       const dlInfo = getWorkDownloadInfo(item);
+      const dlAttrHtml = dlInfo.href
+        ? `href="${escHtml(dlInfo.href)}" download="${escHtml(dlInfo.filename)}"`
+        : `aria-disabled="true"`;
       card.innerHTML = `
         <div class="batch-item-media${hasCap ? " has-caption" : ""}${isRerollingThis ? " batch-card-rerolling" : ""}" data-focus-pick="${idx}" role="button" tabindex="0" aria-label="聚焦查看 ${escHtml(cardTitle)}">
           <img src="${escHtml(dispUrl)}" alt="${escHtml(cardTitle)}" loading="lazy" />
@@ -548,7 +566,7 @@
             <button type="button" class="icon-btn icon-btn-sm" data-reroll-item="${escHtml(item.id)}" title="单张重抽" aria-label="重抽 ${escHtml(cardTitle)}" ${disableReroll ? "disabled" : ""}>
               <i class="ph ph-arrows-clockwise" aria-hidden="true"></i>
             </button>
-            <a class="icon-btn icon-btn-sm" href="${escHtml(dlInfo.href)}" download="${escHtml(dlInfo.filename)}" title="保存此张" aria-label="保存 ${escHtml(cardTitle)}">
+            <a class="icon-btn icon-btn-sm${dlInfo.href ? "" : " disabled"}" ${dlAttrHtml} title="保存此张" aria-label="保存 ${escHtml(cardTitle)}">
               <i class="ph ph-download-simple" aria-hidden="true"></i>
             </a>
           </div>
@@ -607,8 +625,17 @@
       if ($("#multi-focus-copy-btn")) $("#multi-focus-copy-btn").disabled = isRerollingCur;
       $("#multi-focus-reroll-btn").disabled = isRerollingCur || isStreamingRun || isAnyRerollInRun;
       const curDl = getWorkDownloadInfo(curItem);
-      $("#multi-focus-download-btn").href = curDl.href;
-      $("#multi-focus-download-btn").download = curDl.filename;
+      const focusDlBtn = $("#multi-focus-download-btn");
+      if (curDl.href) {
+        focusDlBtn.href = curDl.href;
+        focusDlBtn.download = curDl.filename;
+        focusDlBtn.classList.remove("disabled");
+        focusDlBtn.removeAttribute("aria-disabled");
+      } else {
+        focusDlBtn.removeAttribute("href");
+        focusDlBtn.classList.add("disabled");
+        focusDlBtn.setAttribute("aria-disabled", "true");
+      }
 
       const strip = $("#multi-focus-strip");
       strip.textContent = "";

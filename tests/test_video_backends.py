@@ -1623,6 +1623,672 @@ class TestVideoAdapters(unittest.TestCase):
         self.assertFalse(est_frac["known"])
         self.assertIn("整数秒", est_frac["note"])
 
+    def test_video_pipeline_audit_regressions(self) -> None:
+        from app.video_backends import CloudAPIError, VideoPollResult
+
+        # 1. Gemini Veo in-progress polling (`done: false` and proto3 omitted `done`) must stay running, not fail
+        veo = OpenAIVideoAdapter(
+            {
+                "video_api_base": self.mock.base,
+                "video_api_key": "veo-key",
+                "video_model": "veo-3.0-generate-001",
+                "video_dialect": "gemini_veo",
+            }
+        )
+        veo.poll_interval_min = 0.01
+        veo.poll_interval_max = 0.02
+        veo_responses = [
+            (200, {"name": "operations/veo-run-1", "done": False}),
+            (200, {"name": "operations/veo-run-1", "metadata": {"@type": "type.googleapis.com/google.cloud.aiplatform.v1.PredictLongRunningMetadata"}}),
+            (
+                200,
+                {
+                    "name": "operations/veo-run-1",
+                    "done": True,
+                    "response": {
+                        "generateVideoResponse": {
+                            "generatedSamples": [{"video": {"uri": f"{self.mock.base}/media/ok.mp4"}}]
+                        }
+                    },
+                },
+            ),
+        ]
+        with patch.object(veo, "_request_json_with_retry", side_effect=veo_responses) as mock_vp:
+            res_veo = veo.resume_from_task_id("operations/veo-run-1", "veo-3.0-generate-001", self.tmp_dir / "veo_poll.mp4")
+            self.assertEqual(res_veo.bytes_size, len(FAKE_MP4))
+            self.assertEqual(mock_vp.call_count, 3)
+
+        with patch.object(veo, "_request_json_with_retry", return_value=(200, {"name": "operations/veo-err", "done": True, "error": {"code": 3, "message": "bad prompt"}})):
+            err_poll = veo.poll_task("operations/veo-err", "veo-3.0-generate-001")
+            self.assertEqual(err_poll.status, "failed")
+            self.assertIn("bad prompt", err_poll.error_message)
+
+        # 2. newapi_video computes concrete_ratio BEFORE size so portrait adaptive image sends portrait size + ratio
+        portrait = self.tmp_dir / "tall_9_16.png"
+        Image.new("RGB", (360, 640), (30, 60, 90)).save(portrait, "PNG")
+        na = OpenAIVideoAdapter(
+            {"video_api_base": self.mock.base, "video_api_key": "na-k", "video_model": "sora-2", "video_dialect": "newapi_video"}
+        )
+        with patch.object(na, "_request_json", return_value=(200, {"task_id": "na-port-1"})) as mock_na:
+            na.submit_task(VideoGenRequest(prompt="blink", mode="i2v", first_frame=portrait, resolution="720P", ratio="adaptive"), "sora-2")
+            na_body = mock_na.call_args.kwargs["json"]
+            self.assertEqual(na_body["metadata"]["aspect_ratio"], "9:16")
+            self.assertEqual(na_body["size"], "720x1280")
+
+        # 3. MiniMaxVideoAdapter keeps _primary_base aligned with normalized api_base (never selects backup key for primary)
+        mm_norm = MiniMaxVideoAdapter(
+            {
+                "video_api_base": "https://api.minimaxi.com/v1",
+                "video_backup_base": "https://api.minimaxi.com",
+                "video_api_key": "mm-primary-key",
+                "video_backup_api_key": "mm-backup-key",
+                "video_model": "MiniMax-H3-Lite",
+            }
+        )
+        self.assertEqual(mm_norm.api_base, "https://api.minimaxi.com")
+        self.assertEqual(mm_norm._primary_base, "https://api.minimaxi.com")
+        self.assertEqual(mm_norm._active_api_key(), "mm-primary-key")
+        mm_norm.import_task_meta("tid-mm-imp", {"api_base": "https://api.minimax.io/v2", "exact_url": False})
+        self.assertEqual(mm_norm.api_base, "https://api.minimax.io")
+
+        # 4. URL query secrets registered & redacted; redirect Location redacted BEFORE slicing; signed query preserved
+        url_sec_ad = OpenAIVideoAdapter(
+            {"video_api_base": "https://relay.example.com/v1?key=myUrlQuerySecret8899", "video_api_key": ""}
+        )
+        redacted_msg = normalize_video_error(
+            "failed fetching https://relay.example.com/v1/videos?key=myUrlQuerySecret8899",
+            "openai_video",
+        )
+        self.assertNotIn("myUrlQuerySecret8899", redacted_msg)
+
+        fake_302 = MagicMock(
+            status_code=302,
+            headers={"Location": "https://relay.example.com/" + "a" * 60 + "?token=superSecretTail9999"},
+            text="",
+        )
+        with self.assertRaises(CloudAPIError) as redir_ctx:
+            url_sec_ad._check_response_errors(fake_302, {}, allow_error_status=False)
+        self.assertNotIn("superSecretTail9999", str(redir_ctx.exception))
+
+        qk_ad = OpenAIVideoAdapter(
+            {"video_api_base": f"{self.mock.base}/v1", "video_api_key": "qkey7788", "video_auth_mode": "query_key"}
+        )
+        signed_same_origin = f"{self.mock.base}/v1/videos/x/content?X-Amz-Signature=a%2Bb%3Dc&Expires=999"
+        resolved_signed = qk_ad.resolve_download_url(VideoPollResult(status="succeeded", video_url=signed_same_origin), "sora-2")
+        self.assertIn("X-Amz-Signature=a%2Bb%3Dc&Expires=999", resolved_signed)
+        self.assertIn("&key=qkey7788", resolved_signed)
+
+        # 5. OpenAI 302 redirect & Cloudflare HTML 403 classification; chat_video network & inline temp cleanup
+        oai_err = OpenAIVideoAdapter({"video_api_base": f"{self.mock.base}/v1", "video_api_key": "sk-test"})
+        with patch.object(oai_err, "_request_json", return_value=(302, {})):
+            with self.assertRaises(CloudAPIError) as c302:
+                oai_err.submit_task(VideoGenRequest(prompt="t", mode="t2v"), "sora-2")
+            self.assertEqual(c302.exception.category, "network")
+            self.assertEqual(c302.exception.status_code, 302)
+        with patch.object(oai_err, "_request_json", return_value=(403, {"raw_text": "<!doctype html><html>Cloudflare challenge</html>"})):
+            with self.assertRaises(CloudAPIError) as c403:
+                oai_err.submit_task(VideoGenRequest(prompt="t", mode="t2v"), "sora-2")
+            self.assertEqual(c403.exception.category, "network")
+
+        chat_ad = OpenAIVideoAdapter(
+            {"video_api_base": self.mock.base, "video_api_key": "ck", "video_dialect": "chat_video", "video_model": "sora-chat"},
+            tmp_dir=self.tmp_dir,
+        )
+        with patch.object(chat_ad, "_request_raw", side_effect=requests.exceptions.ConnectTimeout("connect fail")):
+            with self.assertRaises(CloudAPIError) as ct_ctx:
+                chat_ad.submit_task(VideoGenRequest(prompt="t", mode="t2v"), "sora-chat")
+            self.assertTrue(ct_ctx.exception.retryable)
+            self.assertFalse(ct_ctx.exception.billed_or_submitted)
+        with patch.object(chat_ad, "_request_raw", side_effect=requests.exceptions.ChunkedEncodingError("stream drop")):
+            with self.assertRaises(CloudAPIError) as ce_ctx:
+                chat_ad.submit_task(VideoGenRequest(prompt="t", mode="t2v"), "sora-chat")
+            self.assertFalse(ce_ctx.exception.retryable)
+            self.assertTrue(ce_ctx.exception.billed_or_submitted)
+
+        # Inline temp file cleaned up when cancel_event triggers before resume moves it
+        r_bin = MagicMock(status_code=200, headers={"Content-Type": "video/mp4"}, content=FAKE_MP4)
+        with patch.object(chat_ad, "_request_raw", return_value=r_bin), patch("app.cloud_http.decode_response_content", return_value=FAKE_MP4):
+            tid_bin = chat_ad.submit_task(VideoGenRequest(prompt="bin", mode="t2v"), "sora-chat")
+        saved_inline = Path(chat_ad._task_meta_store[tid_bin]["immediate_file_path"])
+        self.assertTrue(saved_inline.is_file())
+        ev_c = threading.Event()
+        ev_c.set()
+        with self.assertRaises(InterruptedError):
+            chat_ad.resume_from_task_id(tid_bin, "sora-chat", self.tmp_dir / "never_moved.mp4", cancel_event=ev_c)
+        self.assertFalse(saved_inline.exists())
+
+        # 6. Strict duration_sec validation & trailing-dot official OpenAI host detection
+        ds_val = DashScopeWanAdapter({"video_api_base": f"{self.mock.base}/api/v1", "video_api_key": "k"})
+        for bad_d in (True, 5.9, float("nan"), float("inf"), 0, -2):
+            with self.assertRaises(ValueError, msg=f"Should reject duration_sec={bad_d!r}"):
+                ds_val.validate_request(VideoGenRequest(prompt="t", mode="t2v", duration_sec=bad_d), "wan2.6-t2v")  # type: ignore[arg-type]
+
+        oai_dot = OpenAIVideoAdapter({"video_api_base": "https://api.openai.com./v1", "video_api_key": "sk-off"})
+        self.assertTrue(oai_dot._is_official_openai_host())
+        with self.assertRaises(ValueError):
+            oai_dot.submit_task(VideoGenRequest(prompt="t", mode="fl2v", first_frame=self.first_img, last_frame=self.last_img), "sora-2")
+
+    def test_wave2_lro_precedence_seedance_ratio_and_inline_cleanup(self) -> None:
+        from app.video_backends import _normalize_video_poll_status
+
+        # 1. `done: true` must NEVER override explicit failed / cancelled / moderated / numeric failure status
+        self.assertEqual(_normalize_video_poll_status("failed", {"done": True, "status": "failed"}), ("failed", False))
+        self.assertEqual(_normalize_video_poll_status("cancelled", {"done": True, "status": "cancelled"}), ("cancelled", False))
+        self.assertEqual(
+            _normalize_video_poll_status("moderation_blocked", {"done": True, "status": "moderation_blocked"}),
+            ("moderated", False),
+        )
+        self.assertEqual(
+            _normalize_video_poll_status(2, {"done": True, "status": 2}, numeric_domain="duomiapi"),
+            ("failed", False),
+        )
+        self.assertEqual(
+            _normalize_video_poll_status("done", {"done": True, "status": "done", "error": {"code": 3}}),
+            ("failed", False),
+        )
+        self.assertEqual(_normalize_video_poll_status(None, {"done": True}), ("succeeded", False))
+        self.assertEqual(_normalize_video_poll_status(None, {"done": False}), ("running", False))
+
+        # 2. Gemini Veo string/code errors and raiMediaFilteredCount without reasons
+        veo = OpenAIVideoAdapter(
+            {"video_api_base": self.mock.base, "video_api_key": "vk", "video_dialect": "gemini_veo"}
+        )
+        with patch.object(veo, "_request_json_with_retry", return_value=(200, {"done": True, "error": "Quota exceeded"})):
+            p_str = veo.poll_task("operations/e1", "veo-3.0-generate-001")
+            self.assertEqual(p_str.status, "failed")
+            self.assertEqual(p_str.error_message, "Quota exceeded")
+        with patch.object(
+            veo, "_request_json_with_retry", return_value=(200, {"done": True, "error": {"code": 3, "status": "INVALID_ARGUMENT"}})
+        ):
+            p_code = veo.poll_task("operations/e2", "veo-3.0-generate-001")
+            self.assertEqual(p_code.status, "failed")
+            self.assertEqual(p_code.error_message, "INVALID_ARGUMENT")
+        with patch.object(
+            veo,
+            "_request_json_with_retry",
+            return_value=(200, {"done": True, "response": {"generateVideoResponse": {"raiMediaFilteredCount": 1}}}),
+        ):
+            p_rai = veo.poll_task("operations/e3", "veo-3.0-generate-001")
+            self.assertEqual(p_rai.status, "moderated")
+        with patch.object(
+            veo,
+            "_request_json_with_retry",
+            return_value=(
+                200,
+                {
+                    "done": True,
+                    "response": {
+                        "generateVideoResponse": {
+                            "raiMediaFilteredCount": 1,
+                            "generatedSamples": [{"video": {"uri": f"{self.mock.base}/media/ok.mp4"}}],
+                        }
+                    },
+                },
+            ),
+        ):
+            p_partial = veo.poll_task("operations/e4", "veo-3.0-generate-001")
+            self.assertEqual(p_partial.status, "succeeded")
+            self.assertEqual(p_partial.video_url, f"{self.mock.base}/media/ok.mp4")
+
+        # 3. Volcengine Seedance r2v adaptive ratio snaps 2:3 -> 3:4 and 3:2 -> 4:3 within supported_ratios
+        img_2x3 = self.tmp_dir / "ref_2x3.png"
+        img_3x2 = self.tmp_dir / "ref_3x2.png"
+        Image.new("RGB", (400, 600), (10, 20, 30)).save(img_2x3, "PNG")
+        Image.new("RGB", (600, 400), (30, 20, 10)).save(img_3x2, "PNG")
+        cat = load_video_models_catalog(REPO_ROOT)
+        volc_models = next(p["models"] for p in cat["providers"] if p["id"] == "volc_seedance")
+        volc = VolcSeedanceAdapter({"video_api_base": f"{self.mock.base}/api/v3", "video_api_key": "vk"}, catalog=cat)
+        for m in volc_models:
+            if "r2v" not in m["modes"]:
+                continue
+            supported = set(m["supported_ratios"])
+            for ref_img, expected_ratio in ((img_2x3, "3:4"), (img_3x2, "4:3")):
+                with patch.object(volc, "_request_json", return_value=(200, {"id": "v-r2v"})) as mock_v:
+                    volc.submit_task(
+                        VideoGenRequest(prompt="test", mode="r2v", ref_images=[ref_img], ratio="adaptive"),
+                        m["id"],
+                    )
+                    sent_ratio = mock_v.call_args.kwargs["json"]["ratio"]
+                    self.assertIn(sent_ratio, supported, f"{m['id']} sent unsupported {sent_ratio}")
+                    self.assertEqual(sent_ratio, expected_ratio, m["id"])
+
+        # 4. chat_video forwards cancel_event to decode_response_content and cleans inline file on on_task_submitted / poll failure
+        chat_ad = OpenAIVideoAdapter(
+            {"video_api_base": self.mock.base, "video_api_key": "ck", "video_dialect": "chat_video", "video_model": "sora-chat"},
+            tmp_dir=self.tmp_dir,
+        )
+        r_bin = MagicMock(status_code=200, headers={"Content-Type": "video/mp4"}, content=FAKE_MP4)
+        ev_c = threading.Event()
+        with (
+            patch.object(chat_ad, "_request_raw", return_value=r_bin),
+            patch("app.cloud_http.decode_response_content", return_value=FAKE_MP4) as mock_dec,
+        ):
+            def _boom(_tid: str) -> None:
+                raise RuntimeError("callback boom")
+
+            with self.assertRaisesRegex(RuntimeError, "callback boom"):
+                chat_ad.generate_video(
+                    VideoGenRequest(prompt="bin", mode="t2v"),
+                    self.tmp_dir / "never.mp4",
+                    cancel_event=ev_c,
+                    on_task_submitted=_boom,
+                )
+            self.assertIs(mock_dec.call_args.kwargs.get("cancel_event"), ev_c)
+        self.assertEqual(list(self.tmp_dir.glob("chatvid_*.mp4")), [])
+
+        with (
+            patch.object(chat_ad, "_request_raw", return_value=r_bin),
+            patch("app.cloud_http.decode_response_content", return_value=FAKE_MP4),
+        ):
+            tid_poll_err = chat_ad.submit_task(VideoGenRequest(prompt="bin2", mode="t2v"), "sora-chat")
+        saved_p = Path(chat_ad._task_meta_store[tid_poll_err]["immediate_file_path"])
+        self.assertTrue(saved_p.is_file())
+        with patch.object(chat_ad, "poll_task", side_effect=RuntimeError("poll crashed")):
+            with self.assertRaisesRegex(RuntimeError, "poll crashed"):
+                chat_ad.resume_from_task_id(tid_poll_err, "sora-chat", self.tmp_dir / "never2.mp4")
+        self.assertFalse(saved_p.exists())
+
+    def test_wave3_ref_image_modes_exif_dos_and_request_validation(self) -> None:
+        import struct
+        from PIL import ImageOps
+        from app.video_backends import (
+            _infer_concrete_ratio,
+            _prepare_video_rgb_image,
+            prepare_resized_jpeg_bytes,
+        )
+
+        def _decode_b64_center(b64_url: str) -> tuple[tuple[int, int], tuple[int, int, int]]:
+            raw = base64.b64decode(b64_url.split(",", 1)[1])
+            with Image.open(io.BytesIO(raw)) as out_im:
+                return out_im.size, out_im.getpixel((out_im.width // 2, out_im.height // 2))
+
+        # 1. 16-bit (I;16, I;16B, I;16L) & 32-bit int (I) scale cleanly to mid-gray (~128), never blow out to 255
+        for label, mode, fmt in (
+            ("i16_png", "I;16", "PNG"),
+            ("i16b_tif", "I;16B", "TIFF"),
+            ("i16l_tif", "I;16L", "TIFF"),
+            ("i32_tif", "I", "TIFF"),
+        ):
+            p = self.tmp_dir / f"{label}.{fmt.lower()}"
+            Image.new(mode, (64, 64), 32768).save(p, fmt)
+            _, px = _decode_b64_center(prepare_video_init_image_b64(p))
+            self.assertTrue(118 <= px[0] <= 138, f"{label} expected mid-gray ~128, got {px}")
+            jb = prepare_resized_jpeg_bytes(p, (256, 256))
+            with Image.open(io.BytesIO(jb)) as rim:
+                rpx = rim.getpixel((128, 128))
+            self.assertTrue(118 <= rpx[0] <= 138, f"{label} resized expected ~128, got {rpx}")
+
+        # 16-bit PNG with tRNS composites transparent pixels onto white while preserving opaque mid-gray
+        im16_trns = Image.new("I;16", (64, 64), 32768)
+        im16_trns.putpixel((0, 0), 0)
+        im16_trns.info["transparency"] = 0
+        rgb16 = _prepare_video_rgb_image(im16_trns, "i16_trns.png")
+        self.assertEqual(rgb16.getpixel((0, 0)), (255, 255, 255))
+        self.assertTrue(125 <= rgb16.getpixel((32, 32))[0] <= 130)
+
+        # Bool tRNS must NOT treat pixel value 1 as transparent, and bytes tRNS on I;16/I/F must emit zero Pillow warnings
+        import warnings
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            im_i_bool = Image.new("I", (8, 8), 1)
+            im_i_bool.info["transparency"] = True
+            self.assertEqual(_prepare_video_rgb_image(im_i_bool, "i_bool.tif").getpixel((0, 0)), (1, 1, 1))
+
+            im16_bool = Image.new("I;16", (8, 8), 1)
+            im16_bool.info["transparency"] = True
+            self.assertEqual(_prepare_video_rgb_image(im16_bool, "i16_bool.png").getpixel((0, 0)), (0, 0, 0))
+
+            im16_bytes = Image.new("I;16", (8, 8), 32768)
+            im16_bytes.info["transparency"] = b"\x00\x00"
+            self.assertTrue(125 <= _prepare_video_rgb_image(im16_bytes, "i16_b.png").getpixel((0, 0))[0] <= 130)
+
+            im_i_bytes = Image.new("I", (8, 8), 100)
+            im_i_bytes.info["transparency"] = b"\x00\x00"
+            self.assertEqual(_prepare_video_rgb_image(im_i_bytes, "i_b.png").getpixel((0, 0)), (100, 100, 100))
+
+            im_f_bytes = Image.new("F", (8, 8), 0.5)
+            im_f_bytes.info["transparency"] = b"\x00\x00"
+            self.assertTrue(125 <= _prepare_video_rgb_image(im_f_bytes, "f_b.tif").getpixel((0, 0))[0] <= 130)
+
+        # Constant F > 255 with a hidden non-(0,0) NaN must still map NaN to 0 (not 255)
+        f_const_nan = Image.frombytes("F", (2, 2), struct.pack("<4f", 300.0, 300.0, float("nan"), 300.0))
+        f_const_rgb = _prepare_video_rgb_image(f_const_nan, "f_const_nan.tif")
+        self.assertEqual(f_const_rgb.getpixel((0, 0)), (255, 255, 255))
+        self.assertEqual(f_const_rgb.getpixel((0, 1)), (0, 0, 0))
+
+        # Dropped info["transparency"] during exif_transpose must be restored before RGBA compositing
+        l_drop = Image.new("L", (16, 16), 50)
+        l_drop.info["transparency"] = 50
+        def _drop_trns(im_arg: Image.Image) -> Image.Image:
+            cp = im_arg.copy()
+            cp.info.pop("transparency", None)
+            return cp
+        with patch("app.video_backends._safe_exif_transpose", side_effect=_drop_trns):
+            l_restored = _prepare_video_rgb_image(l_drop, "l_drop.png")
+        self.assertEqual(l_restored.getpixel((8, 8)), (255, 255, 255))
+
+        # 2. 32-bit float (F): [0..1] maps 0.5 -> ~128 (never crushed to 0); negative-only, all-NaN, all-Inf & mixed stay safe
+        f_unit = self.tmp_dir / "f_unit.tiff"
+        Image.new("F", (64, 64), 0.5).save(f_unit, "TIFF")
+        _, fpx = _decode_b64_center(prepare_video_init_image_b64(f_unit))
+        self.assertTrue(118 <= fpx[0] <= 138, f"F [0..1] expected ~128, got {fpx}")
+
+        for fname, vals, exp_range in (
+            ("neg", [-10.0, -6.0, -4.0, -2.0], (0, 255)),
+            ("all_nan", [float("nan")] * 4, (0, 0)),
+            ("all_inf", [float("inf")] * 4, (255, 255)),
+            ("mixed", [-10.0, -5.0, float("inf"), float("nan")], (0, 255)),
+        ):
+            fim = Image.frombytes("F", (2, 2), struct.pack("<4f", *vals))
+            frgb = _prepare_video_rgb_image(fim, f"{fname}.tiff")
+            self.assertEqual(frgb.mode, "RGB")
+            self.assertEqual(frgb.size, (2, 2))
+            self.assertTrue(exp_range[0] <= frgb.getpixel((0, 0))[0] <= exp_range[1], fname)
+
+        # 3. Premultiplied La/RGBa, PA, L+tRNS, RGB+tRNS & CMYK composite onto opaque white RGB cleanly
+        la_pre = Image.new("LA", (32, 32), (100, 128)).convert("La")
+        la_rgb = _prepare_video_rgb_image(la_pre, "premul.la")
+        self.assertEqual(la_rgb.getpixel((16, 16)), (177, 177, 177))
+
+        rgba_pre = Image.new("RGBA", (32, 32), (200, 100, 50, 128)).convert("RGBa")
+        rgba_rgb = _prepare_video_rgb_image(rgba_pre, "premul.rgba")
+        self.assertEqual(rgba_rgb.getpixel((16, 16)), (227, 177, 152))
+
+        l_trns_p = self.tmp_dir / "l_trns.png"
+        Image.new("L", (64, 64), 50).save(l_trns_p, "PNG", transparency=50)
+        _, lpx = _decode_b64_center(prepare_video_init_image_b64(l_trns_p))
+        self.assertGreater(lpx[0], 245)
+
+        rgb_trns_p = self.tmp_dir / "rgb_trns.png"
+        Image.new("RGB", (64, 64), (10, 20, 30)).save(rgb_trns_p, "PNG", transparency=(10, 20, 30))
+        _, rpx_t = _decode_b64_center(prepare_video_init_image_b64(rgb_trns_p))
+        self.assertGreater(rpx_t[0], 245)
+
+        cmyk_p = self.tmp_dir / "cmyk.jpg"
+        Image.new("CMYK", (64, 64), (0, 255, 255, 0)).save(cmyk_p, "JPEG")
+        cmyk_sz, _ = _decode_b64_center(prepare_video_init_image_b64(cmyk_p))
+        self.assertEqual(cmyk_sz, (256, 256))
+
+        # 4. _infer_concrete_ratio honors EXIF orientation WITHOUT decoding pixels via ImageOps.exif_transpose,
+        #    and survives DecompressionBombError
+        exif_p = self.tmp_dir / "exif6_nodcd.jpg"
+        raw_e = Image.new("RGB", (120, 240), (20, 120, 220))
+        ex = raw_e.getexif()
+        ex[0x0112] = 6
+        raw_e.save(exif_p, "JPEG", exif=ex)
+        with patch.object(ImageOps, "exif_transpose", side_effect=AssertionError("must not decode full pixels")):
+            self.assertEqual(_infer_concrete_ratio(exif_p, "adaptive"), "16:9")
+        with patch("app.video_backends.Image.open", side_effect=Image.DecompressionBombError("bomb")):
+            self.assertEqual(_infer_concrete_ratio(exif_p, "adaptive"), "1:1")
+
+        # 5. Huge reference image DoS, corrupt image files, and bad target_size raise clean ValueError
+        fake_huge = MagicMock()
+        fake_huge.size = (20000, 20000)
+        with self.assertRaisesRegex(ValueError, "超出安全上限"):
+            _prepare_video_rgb_image(fake_huge, "huge.png")
+        with patch("app.video_backends.Image.open", side_effect=Image.DecompressionBombError("bomb")):
+            with self.assertRaisesRegex(ValueError, "超出安全上限"):
+                prepare_video_init_image_b64(self.first_img)
+
+        corrupt_p = self.tmp_dir / "corrupt.png"
+        corrupt_p.write_bytes(b"not-a-valid-image")
+        with self.assertRaisesRegex(ValueError, "损坏或格式不受支持"):
+            prepare_video_init_image_b64(corrupt_p)
+        with self.assertRaisesRegex(ValueError, "损坏或格式不受支持"):
+            prepare_resized_jpeg_bytes(corrupt_p, (256, 256))
+        with self.assertRaises(FileNotFoundError):
+            prepare_video_init_image_b64(self.tmp_dir / "missing.png")
+
+        for bad_sz in ((0, 256), (-1, 256), (True, 256), (float("nan"), 256), (20000, 20000)):
+            with self.assertRaises(ValueError, msg=f"bad target_size={bad_sz!r}"):
+                prepare_resized_jpeg_bytes(self.first_img, bad_sz)  # type: ignore[arg-type]
+
+        # 6. validate_request rejects blank/non-path first/last frames, dict/generator/bytearray/str ref_images, and None/empty elements
+        volc = VolcSeedanceAdapter({"video_api_base": f"{self.mock.base}/api/v3", "video_api_key": "vk"})
+        for bad_req in (
+            VideoGenRequest(prompt="t", mode="i2v", first_frame=""),  # type: ignore[arg-type]
+            VideoGenRequest(prompt="t", mode="i2v", first_frame=123),  # type: ignore[arg-type]
+            VideoGenRequest(prompt="t", mode="fl2v", first_frame=self.first_img, last_frame="   "),  # type: ignore[arg-type]
+            VideoGenRequest(prompt="t", mode="fl2v", first_frame=self.first_img, last_frame=456),  # type: ignore[arg-type]
+            VideoGenRequest(prompt="t", mode="r2v", ref_images=[None]),  # type: ignore[list-item]
+            VideoGenRequest(prompt="t", mode="r2v", ref_images=[self.first_img, ""]),  # type: ignore[list-item]
+            VideoGenRequest(prompt="t", mode="r2v", ref_images=str(self.first_img)),  # type: ignore[arg-type]
+            VideoGenRequest(prompt="t", mode="r2v", ref_images=bytearray(b"a.png")),  # type: ignore[arg-type]
+            VideoGenRequest(prompt="t", mode="r2v", ref_images={str(self.first_img): 1}),  # type: ignore[arg-type]
+            VideoGenRequest(prompt="t", mode="r2v", ref_images=(p for p in [self.first_img])),  # type: ignore[arg-type]
+        ):
+            with self.assertRaises(ValueError):
+                volc.validate_request(bad_req, "doubao-seedance-2-6-flash-261215")
+        # Tuple of valid Paths IS accepted as Sequence without crashing
+        volc.validate_request(
+            VideoGenRequest(prompt="t", mode="r2v", ref_images=(self.first_img,)),  # type: ignore[arg-type]
+            "doubao-seedance-2-6-flash-261215",
+        )
+
+    def test_wave4_exif_metadata_strip_corrupt_headers_headers_ci_and_shutdown(self) -> None:
+        import struct
+        import sys as _sys
+        import zlib
+        from app.video_backends import (
+            CloudAPIError,
+            VideoPollResult,
+            _AppShutdownPause,
+            _infer_concrete_ratio,
+            _parse_json_safe,
+            _prepare_video_rgb_image,
+            prepare_resized_jpeg_bytes,
+        )
+
+        # 1. WebP & PNG EXIF orientation=6 honored without pixel decode; corrupt/out-of-range EXIF & SyntaxError/struct.error survive cleanly
+        for fmt, ext in (("WEBP", "webp"), ("PNG", "png"), ("JPEG", "jpg")):
+            p = self.tmp_dir / f"w4_exif6.{ext}"
+            im = Image.new("RGB", (120, 240), (10, 120, 220))
+            ex = im.getexif()
+            ex[0x0112] = 6
+            ex[0x010F] = "SecretCamMake"
+            ex[0x0110] = "SecretCamModel"
+            ex[0x8825] = {1: "N", 2: (37.0, 46.0, 29.0), 3: "W", 4: (122.0, 25.0, 9.0)}
+            save_kw: dict[str, Any] = {"exif": ex.tobytes()}
+            if fmt == "JPEG":
+                save_kw["comment"] = b"PRIVATE_GPS_COMMENT_SECRET"
+            im.save(p, fmt, **save_kw)
+            self.assertEqual(_infer_concrete_ratio(p, "adaptive"), "16:9", fmt)
+
+            # Output JPEG from BOTH prepare_video_init_image_b64 & prepare_resized_jpeg_bytes MUST strip EXIF/GPS/camera/comment
+            b64_url = prepare_video_init_image_b64(p)
+            raw_init = base64.b64decode(b64_url.split(",", 1)[1])
+            self.assertNotIn(b"SecretCamMake", raw_init, fmt)
+            self.assertNotIn(b"SecretCamModel", raw_init, fmt)
+            self.assertNotIn(b"PRIVATE_GPS_COMMENT_SECRET", raw_init, fmt)
+            with Image.open(io.BytesIO(raw_init)) as oim:
+                self.assertEqual(dict(oim.getexif()), {}, fmt)
+                self.assertNotIn("comment", oim.info, fmt)
+
+            raw_res = prepare_resized_jpeg_bytes(p, (320, 180))
+            self.assertNotIn(b"SecretCamMake", raw_res, fmt)
+            self.assertNotIn(b"PRIVATE_GPS_COMMENT_SECRET", raw_res, fmt)
+            with Image.open(io.BytesIO(raw_res)) as rim:
+                self.assertEqual(dict(rim.getexif()), {}, fmt)
+
+        # Out-of-range / non-int EXIF orientation and SyntaxError / struct.error / zlib.error in Image.open
+        for bad_exc in (SyntaxError("bad png"), struct.error("short"), zlib.error("bad stream")):
+            with patch("app.video_backends.Image.open", side_effect=bad_exc):
+                if not isinstance(bad_exc, zlib.error):
+                    self.assertEqual(_infer_concrete_ratio(self.first_img, "adaptive"), "1:1")
+                with self.assertRaisesRegex(ValueError, "损坏或格式不受支持"):
+                    prepare_video_init_image_b64(self.first_img)
+
+        fake_non_int_orient = MagicMock()
+        fake_non_int_orient.__enter__.return_value = fake_non_int_orient
+        fake_non_int_orient.size = (120, 240)
+        for bad_o in (0, 9, True, "6", (6,)):
+            fake_non_int_orient.getexif.return_value = {0x0112: bad_o}
+            with patch("app.video_backends.Image.open", return_value=fake_non_int_orient):
+                self.assertEqual(_infer_concrete_ratio(self.first_img, "adaptive"), "9:16", repr(bad_o))
+
+        # 2. I;16N native-endian tRNS, mode P with RGBA palette (`has_transparency_data` without info["transparency"]),
+        #    and malformed L/RGB/P transparency metadata handled cleanly
+        im_16n = Image.new("I;16N", (8, 8), 256)
+        im_16n.info["transparency"] = (256).to_bytes(2, _sys.byteorder)
+        self.assertEqual(_prepare_video_rgb_image(im_16n, "i16n.tif").getpixel((0, 0)), (255, 255, 255))
+        rgba_src = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
+        rgba_src.paste((200, 50, 50, 255), (4, 4, 12, 12))
+        p_rgba = rgba_src.quantize(colors=16)
+        self.assertNotIn("transparency", p_rgba.info)
+        self.assertTrue(getattr(p_rgba, "has_transparency_data", False))
+        p_rgb_out = _prepare_video_rgb_image(p_rgba, "p_rgba.png")
+        self.assertEqual(p_rgb_out.getpixel((0, 0)), (255, 255, 255))
+        self.assertEqual(p_rgb_out.getpixel((8, 8)), (200, 50, 50))
+        for m, bad_t in (("L", b"\x00\x01\x02"), ("RGB", b"\x00"), ("P", "bad")):
+            im_bad_t = Image.new(m, (8, 8), 10 if m != "RGB" else (10, 20, 30))
+            im_bad_t.info["transparency"] = bad_t
+            res_rgb = _prepare_video_rgb_image(im_bad_t, f"{m}_bad_t.png")
+            self.assertEqual(res_rgb.mode, "RGB")
+
+        # 3. _request_raw forwards allow_loopback & allow_private_lan to _safe_http_request
+        ds_lan = DashScopeWanAdapter(
+            {
+                "video_api_base": "http://nas.home/api/v1",
+                "video_api_key": "k",
+                "allow_private_cloud_relay": True,
+            }
+        )
+        with (
+            patch("app.video_backends._resolve_video_ips", return_value=["192.168.1.50"]),
+            patch("app.video_backends._safe_http_request", return_value=MagicMock(status_code=200)) as mock_sreq,
+        ):
+            ds_lan._request_raw("GET", "http://nas.home/api/v1/tasks/1")
+            self.assertEqual(mock_sreq.call_args.kwargs.get("allow_private_lan"), True)
+            self.assertEqual(mock_sreq.call_args.kwargs.get("allow_loopback"), False)
+
+        # 4. Case-insensitive RETRY-AFTER header honored in _request_json_with_retry; _parse_json_safe does NOT bypass size-limit RuntimeError
+        oai_ci = OpenAIVideoAdapter({"video_api_base": f"{self.mock.base}/v1", "video_api_key": "sk-ci"})
+        r429_upper = MagicMock(status_code=429, headers={"RETRY-AFTER": "3"}, text='{"message":"rate limited"}')
+        r429_upper.json.return_value = {"message": "rate limited"}
+        r200_ok = MagicMock(status_code=200, headers={"CONTENT-TYPE": "application/json"}, text='{"status":"completed"}')
+        r200_ok.json.return_value = {"status": "completed"}
+        with (
+            patch.object(oai_ci, "_request_raw", side_effect=[r429_upper, r200_ok]),
+            patch.object(oai_ci, "_sleep_interruptible") as mock_slp,
+        ):
+            st, _ = oai_ci._request_json_with_retry("GET", f"{self.mock.base}/v1/videos/1", max_retries=2)
+            self.assertEqual(st, 200)
+            self.assertAlmostEqual(mock_slp.call_args.args[0], 3.0, places=2)
+
+        bomb_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        bomb_resp.json.side_effect = AssertionError("must not fall back to unbounded resp.json()")
+        with patch("app.cloud_http.decode_response_content", side_effect=RuntimeError("响应体积超出安全上限（32 MB）。")):
+            with self.assertRaisesRegex(RuntimeError, "安全上限"):
+                _parse_json_safe(bomb_resp)
+
+        # 5. generate_video stops failover immediately when cancel_event / shutdown_event sets during 429;
+        #    resume_from_task_id wakes immediately from poll_task on shutdown_event WITHOUT calling cancel_task
+        ds_fail = DashScopeWanAdapter(
+            {
+                "video_api_base": f"{self.mock.base}/primary",
+                "video_backup_base": f"{self.mock.base}/backup",
+                "video_api_key": "k1,k2",
+                "video_model": "wan2.6-t2v",
+            }
+        )
+        ev_cancel_mid = threading.Event()
+        sub_calls = [0]
+
+        def _cancel_after_first(req: VideoGenRequest, model: str, **kw: Any) -> str:
+            sub_calls[0] += 1
+            ev_cancel_mid.set()
+            raise CloudAPIError("rate limit", category="rate_limit", status_code=429)
+
+        with patch.object(ds_fail, "submit_task", side_effect=_cancel_after_first):
+            with self.assertRaises(InterruptedError):
+                ds_fail.generate_video(VideoGenRequest(prompt="t", mode="t2v"), self.tmp_dir / "c.mp4", cancel_event=ev_cancel_mid)
+        self.assertEqual(sub_calls[0], 1)
+
+        volc_sd = VolcSeedanceAdapter({"video_api_base": f"{self.mock.base}/api/v3", "video_api_key": "vk"})
+        ev_sd = threading.Event()
+
+        def _slow_poll(tid: str, model: str, *, cancel_event: Any = None, **kw: Any) -> VideoPollResult:
+            self.assertIsNotNone(cancel_event)
+            ev_sd.set()
+            if cancel_event.is_set():
+                raise InterruptedError("stopped by shutdown")
+            return VideoPollResult(status="running")
+
+        with (
+            patch.object(volc_sd, "poll_task", side_effect=_slow_poll),
+            patch.object(volc_sd, "cancel_task") as mock_no_cancel,
+        ):
+            with self.assertRaises(_AppShutdownPause):
+                volc_sd.resume_from_task_id("tid-sd", "doubao-seedance-2-6-flash-261215", self.tmp_dir / "sd.mp4", shutdown_event=ev_sd)
+            mock_no_cancel.assert_not_called()
+
+        # 6. OpenAI relative video_url resolves cleanly when api_base has query string; MiniMax prefixed H3 r2v ratio;
+        #    chat_video forwards MAX_VIDEO_DOWNLOAD_BYTES to _request_raw
+        oai_q = OpenAIVideoAdapter(
+            {"video_api_base": "https://relay.example.com/v1?api-version=2025-01-01", "video_api_key": "sk-q"}
+        )
+        resolved_rel = oai_q.resolve_download_url(VideoPollResult(status="succeeded", video_url="videos/99/content"), "sora-2")
+        self.assertEqual(resolved_rel, "https://relay.example.com/v1/videos/99/content")
+        self.assertIn("Authorization", oai_q.get_download_headers("videos/99/content", model="sora-2"))
+
+        mm_pref = MiniMaxVideoAdapter({"video_api_base": self.mock.base, "video_api_key": "mk"})
+        self.assertTrue(mm_pref._needs_explicit_ratio_in_r2v("minimax/MiniMax-H3-Lite"))
+
+        chat_cap = OpenAIVideoAdapter(
+            {"video_api_base": self.mock.base, "video_api_key": "ck", "video_dialect": "chat_video", "video_model": "sora-chat"},
+            tmp_dir=self.tmp_dir,
+        )
+        r_vid = MagicMock(status_code=200, headers={"Content-Type": "video/mp4"}, content=FAKE_MP4)
+        with (
+            patch.object(chat_cap, "_request_raw", return_value=r_vid) as mock_chat_raw,
+            patch("app.cloud_http.decode_response_content", return_value=FAKE_MP4),
+        ):
+            tid_c = chat_cap.submit_task(VideoGenRequest(prompt="v", mode="t2v"), "sora-chat")
+            from app.video_backends import MAX_VIDEO_DOWNLOAD_BYTES
+
+            self.assertEqual(mock_chat_raw.call_args.kwargs.get("max_decompressed_bytes"), MAX_VIDEO_DOWNLOAD_BYTES)
+            # Clean up inline temp file created by submit_task
+            p_c = Path(chat_cap._task_meta_store[tid_c]["immediate_file_path"])
+            p_c.unlink(missing_ok=True)
+
+        # 7. chat_video allows >32MB application/octet-stream direct MP4, while capping non-video octet-stream at 32MB
+        r_oct = MagicMock(status_code=200, headers={"Content-Type": "application/octet-stream"}, content=FAKE_MP4)
+        with (
+            patch.object(chat_cap, "_request_raw", return_value=r_oct),
+            patch("app.cloud_http.decode_response_content", return_value=FAKE_MP4) as mock_dec_oct,
+        ):
+            tid_o = chat_cap.submit_task(VideoGenRequest(prompt="v", mode="t2v"), "sora-chat")
+            self.assertEqual(mock_dec_oct.call_args.kwargs.get("max_decompressed_bytes"), MAX_VIDEO_DOWNLOAD_BYTES)
+            Path(chat_cap._task_meta_store[tid_o]["immediate_file_path"]).unlink(missing_ok=True)
+
+        # 8. Expired-link 403 refresh in resume_from_task_id honors shutdown_event via _CombinedStopEvent
+        ev_exp_sd = threading.Event()
+        volc_exp = VolcSeedanceAdapter({"video_api_base": self.mock.base, "video_api_key": "vk"})
+        poll_calls = {"n": 0}
+
+        def _exp_poll(tid: str, model: str, *, cancel_event: Any = None, **kw: Any) -> VideoPollResult:
+            poll_calls["n"] += 1
+            if poll_calls["n"] == 1:
+                return VideoPollResult(status="succeeded", video_url="https://cdn.example.com/expired.mp4")
+            self.assertIsNotNone(cancel_event)
+            ev_exp_sd.set()
+            if cancel_event.is_set():
+                raise InterruptedError("stopped during expired-link refresh")
+            return VideoPollResult(status="running")
+
+        with (
+            patch.object(volc_exp, "poll_task", side_effect=_exp_poll),
+            patch("app.cloud_media.download_media_safely", side_effect=RuntimeError("HTTP 403 Forbidden")),
+        ):
+            with self.assertRaises(_AppShutdownPause):
+                volc_exp.resume_from_task_id(
+                    "tid-exp-sd",
+                    "doubao-seedance-2-6-flash-261215",
+                    self.tmp_dir / "exp_sd.mp4",
+                    shutdown_event=ev_exp_sd,
+                )
+
 
 if __name__ == "__main__":
     unittest.main()

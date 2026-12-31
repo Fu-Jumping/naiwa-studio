@@ -53,6 +53,12 @@
   function getActiveCaptionLayer() {
     const draft = state.postCapDraft;
     if (!draft) return null;
+    const maxIdx = Array.isArray(draft.extraLayers) ? draft.extraLayers.length : 0;
+    if (!Number.isInteger(state.postCapActiveLayerIndex) || state.postCapActiveLayerIndex < 0) {
+      state.postCapActiveLayerIndex = 0;
+    } else if (state.postCapActiveLayerIndex > maxIdx) {
+      state.postCapActiveLayerIndex = maxIdx;
+    }
     if (state.postCapActiveLayerIndex === 0) return draft;
     return draft.extraLayers[state.postCapActiveLayerIndex - 1] || draft;
   }
@@ -183,7 +189,7 @@
     primaryBtn.className = `caption-layer-pill${state.postCapActiveLayerIndex === 0 ? " active" : ""}`;
     primaryBtn.setAttribute("role", "tab");
     primaryBtn.setAttribute("aria-selected", String(state.postCapActiveLayerIndex === 0));
-    primaryBtn.innerHTML = `<i class="ph ${escHtml(primaryMeta.icon)}" aria-hidden="true"></i><span>${escHtml(primaryLabel)}</span>`;
+    primaryBtn.innerHTML = `<i class="ph ${safeIconClass(primaryMeta.icon, "ph-text-t")}" aria-hidden="true"></i><span>${escHtml(primaryLabel)}</span>`;
     primaryBtn.addEventListener("click", () => {
       _resetCaptionDragState();
       state.postCapActiveLayerIndex = 0;
@@ -201,7 +207,7 @@
       btn.setAttribute("aria-selected", String(state.postCapActiveLayerIndex === layerIdx));
       const meta = getCaptionStyleMeta(layer.style);
       const shortTxt = Array.from(layer.text.trim()).slice(0, 6).join("") || `文字 ${layerIdx + 1}`;
-      btn.innerHTML = `<i class="ph ${escHtml(meta.icon)}" aria-hidden="true"></i><span>${escHtml(shortTxt)}</span>`;
+      btn.innerHTML = `<i class="ph ${safeIconClass(meta.icon, "ph-text-t")}" aria-hidden="true"></i><span>${escHtml(shortTxt)}</span>`;
       btn.addEventListener("click", () => {
         _resetCaptionDragState();
         state.postCapActiveLayerIndex = layerIdx;
@@ -222,10 +228,14 @@
       const d = state.postCapDraft;
       if (!d) return;
       if (d.style === "none" && d.extraLayers.length === 0) {
+        const defs = createDefaultLayerProps("topstroke");
         d.style = "topstroke";
+        d.fontFamily = defs.fontFamily;
         d.posX = 0.5;
         d.posY = 0.04;
         d.align = "center";
+        d.bgOpacity = defs.bgOpacity;
+        d.strokeScale = defs.strokeScale;
         d.text = "";
         state.postCapActiveLayerIndex = 0;
         state.postCapShowOrig = false;
@@ -308,9 +318,13 @@
           d.bgOpacity = promoted.bgOpacity;
           d.strokeScale = promoted.strokeScale;
           d.textDir = promoted.textDir;
+          d.frameMode = "append";
           d.tailDir = promoted.tailDir;
           d.textSpans = promoted.textSpans || [];
           d.subTextSpans = [];
+          postCapPreviewData = null;
+          state.postCapPreviewBoxes = [];
+          renderCaptionHitboxes([]);
           resetCaptionPendingDrop();
           state.postCapActiveLayerIndex = 0;
           state.postCapSelection = null;
@@ -318,6 +332,9 @@
         } else {
           const rmIdx = state.postCapActiveLayerIndex - 1;
           d.extraLayers.splice(rmIdx, 1);
+          postCapPreviewData = null;
+          state.postCapPreviewBoxes = [];
+          renderCaptionHitboxes([]);
           resetCaptionPendingDrop();
           state.postCapActiveLayerIndex = Math.max(0, rmIdx);
           state.postCapSelection = null;
@@ -824,7 +841,14 @@
     if (!cur || !phrase) return;
     const isPrimary = state.postCapActiveLayerIndex === 0;
     if (isPrimary && cur.style === "none") {
+      const defs = createDefaultLayerProps("redbar");
       cur.style = "redbar";
+      cur.fontFamily = defs.fontFamily;
+      cur.posX = defs.posX;
+      cur.posY = defs.posY;
+      cur.align = defs.align;
+      cur.bgOpacity = defs.bgOpacity;
+      cur.strokeScale = defs.strokeScale;
     }
     if (isPrimary && cur.style === "meme_duet" && phrase.includes("｜")) {
       const [top, bot] = phrase.split("｜");
@@ -893,12 +917,14 @@
     if (!Array.isArray(boxes)) return;
     boxes.forEach((box) => {
       if (!box.draggable || !box.spriteDataUrl) return;
+      const safeSprite = safePreviewImageUrl(box.spriteDataUrl, "");
+      if (!safeSprite) return;
       const img = document.createElement("img");
       img.className = "caption-layer-sprite";
       img.dataset.layerIndex = String(box.layerIndex);
       img.alt = "";
       img.draggable = false;
-      img.src = box.spriteDataUrl;
+      img.src = safeSprite;
       const sx = Number.isFinite(Number(box.sx)) ? Number(box.sx) : box.x;
       const sy = Number.isFinite(Number(box.sy)) ? Number(box.sy) : box.y;
       const sw = Number.isFinite(Number(box.sw)) ? Number(box.sw) : box.w;
@@ -931,8 +957,14 @@
 
     boxes.forEach((box) => {
       if (!box.draggable) return;
-      const layer = box.layerIndex === 0 ? state.postCapDraft : state.postCapDraft?.extraLayers?.[box.layerIndex - 1];
-      if (!layer) return;
+      const resolveLiveLayer = () => {
+        const d = state.postCapDraft;
+        if (!d) return null;
+        if (box.layerIndex === 0) return d.style !== "none" ? d : null;
+        return d.extraLayers?.[box.layerIndex - 1] || null;
+      };
+      const initialLayer = resolveLiveLayer();
+      if (!initialLayer) return;
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `caption-drag-box${box.layerIndex === state.postCapActiveLayerIndex ? " active" : ""}`;
@@ -955,6 +987,9 @@
       const finishDrag = (e, commit) => {
         _clearCaptionDragListeners();
         if (!$("#post-caption-dialog")?.open) {
+          if (dragState) {
+            try { if (btn.hasPointerCapture?.(dragState.pointerId)) btn.releasePointerCapture(dragState.pointerId); } catch (_) {}
+          }
           dragState = null;
           isDraggingCaptionBox = false;
           pendingPreviewAfterDrag = null;
@@ -968,12 +1003,18 @@
         btn.classList.remove("dragging");
         const ds = dragState;
         dragState = null;
+        try { if (btn.hasPointerCapture?.(ds.pointerId)) btn.releasePointerCapture(ds.pointerId); } catch (_) {}
         isDraggingCaptionBox = false;
         if (commit && ds.moved) {
           pendingPreviewAfterDrag = null;
-          layer.posX = ds.nextPosX;
-          layer.posY = ds.nextPosY;
-          state.postCapActiveLayerIndex = box.layerIndex;
+          const liveLayer = resolveLiveLayer();
+          if (!liveLayer) {
+            hideCaptionSpritesToComposite();
+            return;
+          }
+          liveLayer.posX = ds.nextPosX;
+          liveLayer.posY = ds.nextPosY;
+          state.postCapActiveLayerIndex = Math.min(box.layerIndex, state.postCapDraft?.extraLayers?.length || 0);
           state.postCapSelection = null;
           // Keep both sprite and rebuilt hitbox parked at dropped position until fresh composite dataUrl swaps in!
           if (ds.usingSprites) {
@@ -983,7 +1024,7 @@
             postCapPendingDropMap.delete(box.layerIndex);
             btn.style.transform = "";
           }
-          announceCaption(`已移动${layerLabel}到横向 ${Math.round(layer.posX * 100)}%、纵向 ${Math.round(layer.posY * 100)}%`);
+          announceCaption(`已移动${layerLabel}到横向 ${Math.round(liveLayer.posX * 100)}%、纵向 ${Math.round(liveLayer.posY * 100)}%`);
           syncPostCaptionModal(true, 0);
         } else {
           const prevTf = (ds.baseDx !== 0 || ds.baseDy !== 0)
@@ -998,7 +1039,8 @@
               hideCaptionSpritesToComposite();
             }
           }
-          if (commit && !ds.moved && state.postCapActiveLayerIndex !== box.layerIndex) {
+          const maxLayerIdx = state.postCapDraft?.extraLayers?.length || 0;
+          if (commit && !ds.moved && box.layerIndex <= maxLayerIdx && resolveLiveLayer() && state.postCapActiveLayerIndex !== box.layerIndex) {
             state.postCapActiveLayerIndex = box.layerIndex;
             state.postCapSelection = null;
             if (pendingPreviewAfterDrag) {
@@ -1016,84 +1058,9 @@
         }
       };
 
-      btn.addEventListener("pointerdown", (e) => {
-        if (e.button !== 0) return;
-        e.preventDefault();
-        // UP-22: Lock drag & cancel pending/in-flight preview so hitboxes cannot be destroyed mid-drag
-        const hadPendingPreview = Boolean(postCapPreviewTimer || postCapPreviewAbort);
-        isDraggingCaptionBox = true;
-        if (hadPendingPreview) pendingPreviewAfterDrag = { delayMs: 0 };
-        cancelCaptionPreview();
-        const imgEl = $("#post-caption-img");
-        const imgRect = imgEl?.getBoundingClientRect();
-        const spriteWrap = $("#post-caption-sprites");
-        const usingSprites = Boolean(
-          postCapPreviewData?.spriteUrlsReady &&
-          postCapPreviewData.plateDataUrl &&
-          spriteWrap &&
-          getSpriteEl()
-        );
-        if (usingSprites && imgEl && spriteWrap) {
-          imgEl.src = postCapPreviewData.plateDataUrl;
-          spriteWrap.hidden = false;
-        }
-        const imgW = imgRect?.width || 1;
-        const imgH = imgRect?.height || 1;
-        const mx = Number.isFinite(Number(box.mx)) ? Number(box.mx) : 0.02;
-        const my = Number.isFinite(Number(box.my)) ? Number(box.my) : 0.02;
-        const minLeft = mx * imgW;
-        const maxLeft = Math.max(minLeft, (1 - mx - box.w) * imgW);
-        const minTop = my * imgH;
-        const maxTop = Math.max(minTop, (1 - my - box.h) * imgH);
-        const curPending = postCapPendingDrop ? postCapPendingDropMap.get(box.layerIndex) : null;
-        const baseDx = curPending ? curPending.dx : 0;
-        const baseDy = curPending ? curPending.dy : 0;
-        dragState = {
-          pointerId: e.pointerId,
-          startX: e.clientX,
-          startY: e.clientY,
-          startPosX: layer.posX,
-          startPosY: layer.posY,
-          nextPosX: layer.posX,
-          nextPosY: layer.posY,
-          boxLeft0: box.x * imgW,
-          boxTop0: box.y * imgH,
-          baseDx,
-          baseDy,
-          minLeft,
-          maxLeft,
-          minTop,
-          maxTop,
-          usingSprites,
-          dx: baseDx,
-          dy: baseDy,
-          moved: false,
-          committed: false,
-        };
-        btn.classList.add("dragging");
-        _clearCaptionDragListeners();
-        const onWinPointerUp = (ev) => {
-          if (!dragState || ev.pointerId !== dragState.pointerId) return;
-          finishDrag(ev, true);
-        };
-        const onWinPointerCancel = (ev) => {
-          if (!dragState || (ev?.pointerId !== undefined && ev.pointerId !== dragState.pointerId)) return;
-          finishDrag(ev, false);
-        };
-        const onWinBlur = () => finishDrag(null, false);
-        activeDragWindowCleanup = () => {
-          window.removeEventListener("pointerup", onWinPointerUp);
-          window.removeEventListener("pointercancel", onWinPointerCancel);
-          window.removeEventListener("blur", onWinBlur);
-        };
-        window.addEventListener("pointerup", onWinPointerUp);
-        window.addEventListener("pointercancel", onWinPointerCancel);
-        window.addEventListener("blur", onWinBlur);
-        try { btn.setPointerCapture(e.pointerId); } catch (_) {}
-      });
-
-      btn.addEventListener("pointermove", (e) => {
+      const handleDragMove = (e) => {
         if (!dragState || e.pointerId !== dragState.pointerId) return;
+        if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return;
         const rawDx = e.clientX - dragState.startX;
         const rawDy = e.clientY - dragState.startY;
         const totalDx = dragState.baseDx + rawDx;
@@ -1117,28 +1084,129 @@
           const sp = getSpriteEl();
           if (sp) sp.style.transform = tf;
         }
+      };
+
+      btn.addEventListener("pointerdown", (e) => {
+        if (e.button !== 0) return;
+        if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return;
+        const liveLayer = resolveLiveLayer();
+        if (!liveLayer) return;
+        const imgEl = $("#post-caption-img");
+        const imgRect = imgEl?.getBoundingClientRect();
+        if (!imgRect || !(imgRect.width > 1) || !(imgRect.height > 1)) return;
+        e.preventDefault();
+        // UP-22: Lock drag & cancel pending/in-flight preview so hitboxes cannot be destroyed mid-drag
+        const hadPendingPreview = Boolean(postCapPreviewTimer || postCapPreviewAbort);
+        isDraggingCaptionBox = true;
+        if (hadPendingPreview) pendingPreviewAfterDrag = { delayMs: 0 };
+        cancelCaptionPreview();
+        const spriteWrap = $("#post-caption-sprites");
+        const usingSprites = Boolean(
+          postCapPreviewData?.spriteUrlsReady &&
+          postCapPreviewData.plateDataUrl &&
+          spriteWrap &&
+          getSpriteEl()
+        );
+        if (usingSprites && imgEl && spriteWrap) {
+          imgEl.src = postCapPreviewData.plateDataUrl;
+          spriteWrap.hidden = false;
+        }
+        const imgW = imgRect.width;
+        const imgH = imgRect.height;
+        const bx = Number.isFinite(Number(box.x)) ? Number(box.x) : 0;
+        const by = Number.isFinite(Number(box.y)) ? Number(box.y) : 0;
+        const bw = Number.isFinite(Number(box.w)) ? Number(box.w) : 0.1;
+        const bh = Number.isFinite(Number(box.h)) ? Number(box.h) : 0.1;
+        const mx = Number.isFinite(Number(box.mx)) ? Number(box.mx) : 0.02;
+        const my = Number.isFinite(Number(box.my)) ? Number(box.my) : 0.02;
+        const minLeft = mx * imgW;
+        const maxLeft = Math.max(minLeft, (1 - mx - bw) * imgW);
+        const minTop = my * imgH;
+        const maxTop = Math.max(minTop, (1 - my - bh) * imgH);
+        const curPending = postCapPendingDrop ? postCapPendingDropMap.get(box.layerIndex) : null;
+        const baseDx = curPending ? curPending.dx : 0;
+        const baseDy = curPending ? curPending.dy : 0;
+        const safePosX = Number.isFinite(Number(liveLayer.posX)) ? Math.max(0, Math.min(1, Number(liveLayer.posX))) : 0.5;
+        const safePosY = Number.isFinite(Number(liveLayer.posY)) ? Math.max(0, Math.min(1, Number(liveLayer.posY))) : 0.5;
+        dragState = {
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          startPosX: safePosX,
+          startPosY: safePosY,
+          nextPosX: safePosX,
+          nextPosY: safePosY,
+          boxLeft0: bx * imgW,
+          boxTop0: by * imgH,
+          baseDx,
+          baseDy,
+          minLeft,
+          maxLeft,
+          minTop,
+          maxTop,
+          usingSprites,
+          dx: baseDx,
+          dy: baseDy,
+          moved: false,
+          committed: false,
+        };
+        btn.classList.add("dragging");
+        _clearCaptionDragListeners();
+        const onWinPointerMove = (ev) => handleDragMove(ev);
+        const onWinPointerUp = (ev) => {
+          if (!dragState || ev.pointerId !== dragState.pointerId) return;
+          finishDrag(ev, true);
+        };
+        const onWinPointerCancel = (ev) => {
+          if (!dragState || (ev?.pointerId !== undefined && ev.pointerId !== dragState.pointerId)) return;
+          finishDrag(ev, false);
+        };
+        const onWinBlur = () => finishDrag(null, false);
+        activeDragWindowCleanup = () => {
+          window.removeEventListener("pointermove", onWinPointerMove);
+          window.removeEventListener("pointerup", onWinPointerUp);
+          window.removeEventListener("pointercancel", onWinPointerCancel);
+          window.removeEventListener("blur", onWinBlur);
+        };
+        window.addEventListener("pointermove", onWinPointerMove);
+        window.addEventListener("pointerup", onWinPointerUp);
+        window.addEventListener("pointercancel", onWinPointerCancel);
+        window.addEventListener("blur", onWinBlur);
+        try { btn.setPointerCapture(e.pointerId); } catch (_) {}
+      });
+
+      btn.addEventListener("pointermove", (e) => {
+        if (!e.bubbles) handleDragMove(e);
       });
 
       btn.addEventListener("pointerup", (e) => {
         if (!dragState || e.pointerId !== dragState.pointerId) return;
         finishDrag(e, true);
       });
-      btn.addEventListener("pointercancel", (e) => finishDrag(e, false));
-      btn.addEventListener("lostpointercapture", (e) => finishDrag(e, false));
+      btn.addEventListener("pointercancel", (e) => {
+        if (!dragState || (e?.pointerId !== undefined && e.pointerId !== dragState.pointerId)) return;
+        finishDrag(e, false);
+      });
+      btn.addEventListener("lostpointercapture", (e) => {
+        if (!dragState || (e?.pointerId !== undefined && e.pointerId !== dragState.pointerId)) return;
+        finishDrag(e, false);
+      });
 
       btn.addEventListener("keydown", (e) => {
+        const liveLayer = resolveLiveLayer();
+        if (!liveLayer) return;
         const step = e.shiftKey ? 0.01 : 0.04;
         let changed = false;
-        if (e.key === "ArrowLeft") { layer.posX = Math.max(0, Math.round((layer.posX - step) * 1000) / 1000); changed = true; }
-        else if (e.key === "ArrowRight") { layer.posX = Math.min(1, Math.round((layer.posX + step) * 1000) / 1000); changed = true; }
-        else if (e.key === "ArrowUp") { layer.posY = Math.max(0, Math.round((layer.posY - step) * 1000) / 1000); changed = true; }
-        else if (e.key === "ArrowDown") { layer.posY = Math.min(1, Math.round((layer.posY + step) * 1000) / 1000); changed = true; }
+        if (e.key === "ArrowLeft") { liveLayer.posX = Math.max(0, Math.round((liveLayer.posX - step) * 1000) / 1000); changed = true; }
+        else if (e.key === "ArrowRight") { liveLayer.posX = Math.min(1, Math.round((liveLayer.posX + step) * 1000) / 1000); changed = true; }
+        else if (e.key === "ArrowUp") { liveLayer.posY = Math.max(0, Math.round((liveLayer.posY - step) * 1000) / 1000); changed = true; }
+        else if (e.key === "ArrowDown") { liveLayer.posY = Math.min(1, Math.round((liveLayer.posY + step) * 1000) / 1000); changed = true; }
         if (changed) {
           e.preventDefault();
           e.stopPropagation();
           resetCaptionPendingDrop();
-          state.postCapActiveLayerIndex = box.layerIndex;
-          announceCaption(`已微调${layerLabel}到横向 ${Math.round(layer.posX * 100)}%、纵向 ${Math.round(layer.posY * 100)}%`);
+          state.postCapActiveLayerIndex = Math.min(box.layerIndex, state.postCapDraft?.extraLayers?.length || 0);
+          announceCaption(`已微调${layerLabel}到横向 ${Math.round(liveLayer.posX * 100)}%、纵向 ${Math.round(liveLayer.posY * 100)}%`);
           syncPostCaptionModal(true, 100);
         }
       });
@@ -1191,42 +1259,54 @@
       if (spriteWrap) { spriteWrap.hidden = true; spriteWrap.textContent = ""; }
       if (imgEl && imgEl.getAttribute("src") !== origUrl) imgEl.src = origUrl;
       if (ovEl) { ovEl.hidden = true; ovEl.textContent = ""; }
+      const inlineErr = $("#caption-inline-error");
+      if (inlineErr && !inlineErr.hidden && /实时预览生成失败|暂无封面帧/.test(String(inlineErr.textContent || ""))) {
+        clearInlineModalError("caption-inline-error");
+        syncCaptionBatchUI();
+      }
       state.postCapPreviewBoxes = [];
       renderCaptionHitboxes([]);
       return;
     }
 
+    const targetId = state.postCapTargetId;
     const reqPayload = buildPayloadFromDraft(draft);
     const mySeq = postCapPreviewSeq;
 
     const runFetch = async () => {
-      postCapPreviewAbort = new AbortController();
+      postCapPreviewTimer = null;
+      if (mySeq !== postCapPreviewSeq || state.postCapTargetId !== targetId || !$("#post-caption-dialog")?.open || state.postCapShowOrig) return;
+      const localAbort = new AbortController();
+      postCapPreviewAbort = localAbort;
       postCapLoadingTimer = setTimeout(() => {
         if (mySeq === postCapPreviewSeq && !postCapPendingDrop && $("#post-caption-loading")) {
           $("#post-caption-loading").hidden = false;
         }
       }, 180);
       try {
-        const res = await apiJson(`/api/works/${encodeURIComponent(state.postCapTargetId)}/caption-preview`, {
+        const res = await apiJson(`/api/works/${encodeURIComponent(targetId)}/caption-preview`, {
           method: "POST",
-          signal: postCapPreviewAbort.signal,
+          signal: localAbort.signal,
           body: JSON.stringify(reqPayload),
         });
-        if (mySeq !== postCapPreviewSeq || !$("#post-caption-dialog").open || state.postCapShowOrig) return;
+        if (mySeq !== postCapPreviewSeq || state.postCapTargetId !== targetId || !$("#post-caption-dialog")?.open || state.postCapShowOrig) return;
 
-        const nextSrc = res.dataUrl || origUrl;
+        const nextSrc = safePreviewImageUrl(res.dataUrl, origUrl) || origUrl;
         const boxes = Array.isArray(res.boxes) ? res.boxes : [];
-        const plateUrl = res.plateDataUrl || "";
+        const plateUrl = safePreviewImageUrl(res.plateDataUrl, "");
         const spritePromises = boxes
           .filter((b) => b.draggable && b.spriteDataUrl)
-          .map((b) => preloadPreviewImage(b.spriteDataUrl));
+          .map((b) => {
+            const safeSp = safePreviewImageUrl(b.spriteDataUrl, "");
+            return safeSp ? preloadPreviewImage(safeSp) : Promise.resolve(null);
+          });
 
         const [decodedMain, decodedPlate, ...decodedSprites] = await Promise.all([
           preloadPreviewImage(nextSrc),
           plateUrl ? preloadPreviewImage(plateUrl) : Promise.resolve(null),
           ...spritePromises,
         ]);
-        if (mySeq !== postCapPreviewSeq || !$("#post-caption-dialog").open || state.postCapShowOrig || isDraggingCaptionBox) return;
+        if (mySeq !== postCapPreviewSeq || state.postCapTargetId !== targetId || !$("#post-caption-dialog")?.open || state.postCapShowOrig || isDraggingCaptionBox) return;
 
         if (decodedMain && imgEl) {
           const allSpritesReady = Boolean(decodedPlate) && decodedSprites.every(Boolean) && spritePromises.length > 0;
@@ -1244,11 +1324,23 @@
             else spriteWrap.textContent = "";
           }
           if (ovEl) { ovEl.hidden = true; ovEl.textContent = ""; }
+          const inlineErr = $("#caption-inline-error");
+          if (inlineErr && !inlineErr.hidden && /实时预览生成失败|暂无封面帧/.test(String(inlineErr.textContent || ""))) {
+            clearInlineModalError("caption-inline-error");
+            syncCaptionBatchUI();
+          }
           state.postCapPreviewBoxes = boxes;
           renderCaptionHitboxes(boxes);
         }
       } catch (err) {
-        if (err?.name === "AbortError" || mySeq !== postCapPreviewSeq) return;
+        if (
+          err?.name === "AbortError" ||
+          mySeq !== postCapPreviewSeq ||
+          state.postCapTargetId !== targetId ||
+          !$("#post-caption-dialog")?.open ||
+          state.postCapShowOrig ||
+          isDraggingCaptionBox
+        ) return;
         postCapPreviewData = null;
         resetCaptionPendingDrop();
         if (spriteWrap) { spriteWrap.hidden = true; spriteWrap.textContent = ""; }
@@ -1266,6 +1358,7 @@
           applyCaptionOverlay(ovEl, { captionStyle: draft.style, captionText: draft.text, captionConfig: draft });
         }
       } finally {
+        if (postCapPreviewAbort === localAbort) postCapPreviewAbort = null;
         if (mySeq === postCapPreviewSeq) {
           clearTimeout(postCapLoadingTimer);
           postCapLoadingTimer = null;
@@ -1320,6 +1413,10 @@
       capDlg.dataset.coreHooksBound = "1";
       capDlg.addEventListener("close", releaseCaptionDialogMemory);
       capDlg.addEventListener("cancel", (ev) => {
+        if (ev.defaultPrevented || (typeof isImeConfirmGuardActive === "function" && isImeConfirmGuardActive(ev, document.activeElement))) {
+          ev.preventDefault();
+          return;
+        }
         if (isApplyingCaption || state.isApplyingCaption) {
           ev.preventDefault();
           showToast("正在合成配字，请稍候完成后再关闭");
@@ -1352,8 +1449,8 @@
   function syncPostCaptionModal(refreshPreview = false, debounceMs = 140) {
     const draft = state.postCapDraft;
     if (!draft) return;
-    const isPrimary = state.postCapActiveLayerIndex === 0;
     const layer = getActiveCaptionLayer();
+    const isPrimary = state.postCapActiveLayerIndex === 0;
     const meta = getCaptionStyleMeta(layer.style);
 
     state.postCapStyle = draft.style;

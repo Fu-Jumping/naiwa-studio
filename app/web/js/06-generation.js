@@ -521,7 +521,7 @@
         _advanceLocalQueueImmediately();
       }
 
-      // Register job immediately in activeImageJobs + sync legacy activeJob BEFORE awaiting /api/sessions
+      // Register job immediately in activeImageJobs + insert optimistic run BEFORE awaiting /api/sessions
       trackImageJob(job, Date.now());
       _setSessionError(conflictSid, null);
       state.deletedWorkIds.clear();
@@ -530,10 +530,18 @@
       if (!userSwitchedAway && job.sessionId) {
         state.activeSessionId = job.sessionId;
         if (!job.rerollWorkId) {
+          if (typeof ensureOptimisticRunInSession === "function") {
+            const optKind = job.totalCount > 1 ? (isBatchOutputActive() ? "batch" : "multi") : "single";
+            ensureOptimisticRunInSession(job, { kind: optKind, focus: true });
+          }
           state.multiStageView = "grid";
           state.multiFocusIndex = 0;
         }
+      } else if (!job.rerollWorkId && typeof ensureOptimisticRunInSession === "function") {
+        const optKind = job.totalCount > 1 ? (isBatchOutputActive() ? "batch" : "multi") : "single";
+        ensureOptimisticRunInSession(job, { kind: optKind, focus: false });
       }
+      syncLegacyActiveImageJob();
       if (typeof saveTabSessionSnapshot === "function") saveTabSessionSnapshot();
       lastMultiStageSig = "";
       syncStudioUI();
@@ -702,6 +710,8 @@
         shouldFocusRun ? job.sessionId : null,
         shouldFocusRun ? job.runId : null
       );
+    } else if (typeof cleanupOptimisticRunInSession === "function") {
+      cleanupOptimisticRunInSession(job.sessionId, job.runId);
     }
     lastMultiStageSig = "";
     lastWorksRenderSig = "";
@@ -877,8 +887,14 @@
         const nextFails = (imageJobFailCounts.get(jobId) || 0) + 1;
         imageJobFailCounts.set(jobId, nextFails);
         if (nextFails > 3) {
+          const dropped = imgMap.get(jobId);
           _dropTrackedImageJob(jobId);
+          if (typeof cleanupOptimisticRunInSession === "function") {
+            cleanupOptimisticRunInSession(dropped?.sessionId, dropped?.runId);
+          }
           _advanceLocalQueueImmediately();
+          if (typeof saveTabSessionSnapshot === "function") saveTabSessionSnapshot();
+          renderHistory();
           syncStudioUI();
           showToast(`查询生成进度中断：${err.message}`);
           return;
@@ -1504,7 +1520,7 @@
         b.type = "button";
         b.className = "vgen-motion-btn";
         b.dataset.motionId = mp.id;
-        b.innerHTML = `<i class="ph ${escHtml(mp.icon || "ph-sparkle")}" aria-hidden="true"></i><span>${escHtml(mp.label)}</span>`;
+        b.innerHTML = `<i class="ph ${safeIconClass(mp.icon, "ph-sparkle")}" aria-hidden="true"></i><span>${escHtml(mp.label)}</span>`;
         b.addEventListener("click", () => {
           state.vgenMotionPresetId = mp.id;
           updateVgenDynamicReadouts();
@@ -1700,9 +1716,14 @@
       lastFrameSel.addEventListener("change", () => {
         const lastImg = $("#vgen-last-frame-img");
         const lw = lastFrameSel.value ? findWorkById(lastFrameSel.value) : null;
-        if (lastImg && lw) {
-          lastImg.src = _getVgenSrcPreviewUrl(lw);
-          lastImg.hidden = false;
+        if (lastImg) {
+          if (lw) {
+            lastImg.src = _getVgenSrcPreviewUrl(lw);
+            lastImg.hidden = false;
+          } else {
+            lastImg.hidden = true;
+            lastImg.removeAttribute("src");
+          }
         }
         _syncVgenUseOrigWrap();
       });
@@ -1824,6 +1845,8 @@
         shouldFocusRun ? job.sessionId : null,
         shouldFocusRun ? job.runId : null
       );
+    } else if (typeof cleanupOptimisticRunInSession === "function") {
+      cleanupOptimisticRunInSession(job.sessionId, job.runId);
     }
     lastMultiStageSig = "";
     lastWorksRenderSig = "";
@@ -1893,8 +1916,21 @@
             ? { ...job, status: "cancelling", stageText: "正在取消…" }
             : job;
           state.activeVideoJobs.set(jid, merged);
+          let healedMissingRun = false;
+          if (merged.sessionId && merged.runId && typeof ensureOptimisticRunInSession === "function") {
+            const ownerSess = sessions.find((s) => s.id === merged.sessionId);
+            const hasRun = Boolean(ownerSess && Array.isArray(ownerSess.runs) && ownerSess.runs.some((r) => r.id === merged.runId));
+            if (ownerSess && !hasRun) {
+              ensureOptimisticRunInSession(merged, { kind: "video", focus: false });
+              healedMissingRun = true;
+            }
+          }
           syncLegacyActiveVideoJob();
-          updateLiveProgressOnly(merged);
+          if (healedMissingRun && state.activeSessionId === merged.sessionId) {
+            syncStudioUI();
+          } else {
+            updateLiveProgressOnly(merged);
+          }
         } else {
           videoPollAborts.delete(jid);
           await _handleVideoJobTerminal(job, myEpoch);
@@ -1906,7 +1942,13 @@
         const nextFails = (videoJobFailCounts.get(jid) || 0) + 1;
         videoJobFailCounts.set(jid, nextFails);
         if (nextFails > 3) {
+          const dropped = state.activeVideoJobs.get(jid);
           _dropTrackedVideoJob(jid);
+          if (typeof cleanupOptimisticRunInSession === "function") {
+            cleanupOptimisticRunInSession(dropped?.sessionId, dropped?.runId);
+          }
+          if (typeof saveTabSessionSnapshot === "function") saveTabSessionSnapshot();
+          renderHistory();
           syncStudioUI();
           showToast(`查询视频进度中断：${err.message}`);
           return;
@@ -1994,7 +2036,7 @@
     if (btn) btn.disabled = true;
     try {
       const job = await apiJson("/api/video/generate", { method: "POST", body: JSON.stringify(guardPayload), timeoutMs: 45000 });
-      // UP-43: Clear draftVersionSessionId immediately, save old draft & load target session if switched
+      // UP-43: Clear draftVersionSessionId immediately, save old draft, insert optimistic run & focus immediately
       state.draftVersionSessionId = null;
       _setSessionError(job.sessionId || prevSessionId || "", null);
       trackVideoJob(job, Date.now());
@@ -2004,20 +2046,31 @@
         if (typeof _saveSessionDraftSnapshot === "function") _saveSessionDraftSnapshot(prevSessionId);
         state.activeSessionId = job.sessionId;
         const targetSess = sessions.find((s) => s.id === job.sessionId);
-        if (targetSess && typeof loadSessionIntoState === "function") {
-          loadSessionIntoState(targetSess);
-          loadedTargetOnSubmit = true;
+        if (targetSess) {
+          if (typeof ensureOptimisticRunInSession === "function") {
+            ensureOptimisticRunInSession(job, { kind: "video", focus: true });
+          }
+          if (typeof loadSessionIntoState === "function") {
+            loadSessionIntoState(targetSess, { preserveDraft: false });
+            loadedTargetOnSubmit = true;
+          }
         }
       } else if (job.sessionId) {
         state.activeSessionId = job.sessionId;
+        if (typeof ensureOptimisticRunInSession === "function") {
+          ensureOptimisticRunInSession(job, { kind: "video", focus: true });
+        }
       }
+      syncLegacyActiveVideoJob();
+      const targetRunIdAfterSubmit = getActiveRun()?.id || job.runId || runIdAtSubmit;
       if (typeof saveTabSessionSnapshot === "function") saveTabSessionSnapshot();
-      await closeDialogSmooth($("#video-gen-dialog"));
-      if ($("#work-detail-dialog").open) await closeDialogSmooth($("#work-detail-dialog"));
       switchView("studio");
       lastMultiStageSig = "";
+      renderHistory();
       syncStudioUI();
       ensureVideoPolling();
+      await closeDialogSmooth($("#video-gen-dialog"));
+      if ($("#work-detail-dialog").open) await closeDialogSmooth($("#work-detail-dialog"));
       const costHint = est.known ? ` · 预估 ¥${est.estimatedCny.toFixed(2)}` : "";
       showToast(`已提交视频任务（${model} · ${guardPayload.durationSec}s${costHint}）`);
 
@@ -2037,7 +2090,8 @@
               curRun.id !== "empty" &&
               curRun.id !== "draft" &&
               curRun.id !== submittedRid &&
-              curRun.id !== runIdAtSubmit
+              curRun.id !== targetRunIdAfterSubmit &&
+              !(prevSessionId === submittedSid && curRun.id === runIdAtSubmit)
             );
             const shouldFocus = userStayedOnTarget && !state.draftVersionSessionId && !userSwitchedRun;
             mergeSessionsFromServer(

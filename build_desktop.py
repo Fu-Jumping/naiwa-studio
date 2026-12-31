@@ -10,8 +10,10 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.parse
 import zipfile
 from pathlib import Path
+from typing import Any
 
 import requests
 from PIL import Image, ImageDraw
@@ -78,6 +80,7 @@ _REQUIRED_HIDDEN_IMPORTS = (
     "app.process_registry",
     "app.cloud_image_profiles",
     "socks",
+    "urllib3.contrib.socks",
     "truststore",
     "brotli",
     "zstandard",
@@ -385,10 +388,32 @@ def build_exe(
     return exe_path
 
 
+def _ensure_https_url(raw_url: str, *, base_url: str | None = None, reason: str = "下载地址") -> str:
+    clean = str(raw_url or "").strip()
+    if not clean:
+        raise ValueError(f"拒绝空的{reason}")
+    resolved = urllib.parse.urljoin(base_url, clean) if base_url else clean
+    parsed = urllib.parse.urlsplit(resolved)
+    if parsed.scheme.lower() != "https" or not parsed.netloc:
+        raise ValueError(f"拒绝非 HTTPS {reason}：{raw_url}")
+    return resolved
+
+
+def _get_location_header(headers: Any) -> str:
+    if headers is None:
+        return ""
+    if hasattr(headers, "items"):
+        for k, v in headers.items():
+            if str(k).lower() == "location":
+                return str(v or "").strip()
+    elif hasattr(headers, "get"):
+        return str(headers.get("Location") or headers.get("location") or "").strip()
+    return ""
+
+
 def _download_verified_zip(url: str, dest: Path, expected_bytes: int, label: str) -> str:
     """Download a pinned HTTPS release zip, verify byte size, and return lowercase SHA-256 hex."""
-    if not url.startswith("https://"):
-        raise ValueError(f"拒绝非 HTTPS 下载地址：{url}")
+    _ensure_https_url(url, reason="下载地址")
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest.with_suffix(dest.suffix + ".part")
     h = hashlib.sha256()
@@ -396,13 +421,25 @@ def _download_verified_zip(url: str, dest: Path, expected_bytes: int, label: str
     try:
         with requests.get(url, stream=True, timeout=60) as resp:
             resp.raise_for_status()
+            for hop in getattr(resp, "history", ()) or ():
+                hop_url = str(getattr(hop, "url", "") or "").strip()
+                if hop_url:
+                    _ensure_https_url(hop_url, reason="重定向链中间地址")
+                loc = _get_location_header(getattr(hop, "headers", None))
+                if loc:
+                    _ensure_https_url(loc, base_url=hop_url or url, reason="重定向目标地址")
+            final_url = str(getattr(resp, "url", "") or "").strip()
+            if final_url:
+                _ensure_https_url(final_url, reason="重定向最终地址")
             with tmp_path.open("wb") as fh:
                 for chunk in resp.iter_content(chunk_size=65536):
                     if not chunk:
                         continue
+                    written += len(chunk)
+                    if written > expected_bytes:
+                        raise ValueError(f"{label} 下载体积超过预期：期望 {expected_bytes}，已接收 {written}")
                     fh.write(chunk)
                     h.update(chunk)
-                    written += len(chunk)
         if written != expected_bytes:
             raise ValueError(f"{label} 下载字节数不一致：期望 {expected_bytes}，实际 {written}")
         os.replace(tmp_path, dest)
@@ -452,14 +489,20 @@ def _write_sha256_sidecar(file_path: Path) -> Path:
 
 
 def create_portable_zip() -> Path:
+    if not DIST_APP_DIR.is_dir():
+        raise FileNotFoundError(f"找不到打包输出目录：{DIST_APP_DIR}")
     PORTABLE_ZIP.parent.mkdir(parents=True, exist_ok=True)
-    if PORTABLE_ZIP.exists():
-        PORTABLE_ZIP.unlink()
-    with zipfile.ZipFile(PORTABLE_ZIP, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for file_path in sorted(DIST_APP_DIR.rglob("*")):
-            if file_path.is_file():
-                arcname = Path("NaiwaStudio") / file_path.relative_to(DIST_APP_DIR)
-                zf.write(file_path, arcname.as_posix())
+    tmp_zip = PORTABLE_ZIP.with_suffix(PORTABLE_ZIP.suffix + ".part")
+    try:
+        with zipfile.ZipFile(tmp_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for file_path in sorted(DIST_APP_DIR.rglob("*")):
+                if file_path.is_file():
+                    arcname = Path("NaiwaStudio") / file_path.relative_to(DIST_APP_DIR)
+                    zf.write(file_path, arcname.as_posix())
+        os.replace(tmp_zip, PORTABLE_ZIP)
+    finally:
+        if tmp_zip.exists():
+            tmp_zip.unlink(missing_ok=True)
     sha_path = _write_sha256_sidecar(PORTABLE_ZIP)
     print(f"SHA-256 sidecar ready: {sha_path}", flush=True)
     return PORTABLE_ZIP

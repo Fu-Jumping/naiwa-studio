@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import sys
 import threading
+import time
 import urllib.parse
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
@@ -296,14 +298,111 @@ def scrub_home_dir(text: str) -> str:
     home = str(Path.home())
     if not home:
         return text
-    out = text.replace(home, "~")
+    variants = [home]
     home_slash = home.replace("\\", "/")
-    if home_slash != home:
-        out = out.replace(home_slash, "~")
+    if home_slash not in variants:
+        variants.append(home_slash)
     home_esc = home.replace("\\", "\\\\")
-    if home_esc != home:
-        out = out.replace(home_esc, "~")
+    if home_esc not in variants:
+        variants.append(home_esc)
+    out = text
+    if os.name == "nt":
+        for v in variants:
+            out = re.compile(re.escape(v), re.IGNORECASE).sub("~", out)
+    else:
+        for v in variants:
+            out = out.replace(v, "~")
     return out
+
+
+def _replace_log_with_retry(src: str | Path, dst: str | Path, *, attempts: int = 5) -> None:
+    last_err: OSError | None = None
+    for attempt in range(attempts):
+        try:
+            os.replace(src, dst)
+            return
+        except OSError as exc:
+            if not (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32, 33)):
+                raise
+            last_err = exc
+            time.sleep(0.02 * (attempt + 1))
+    if last_err is not None:
+        raise last_err
+
+
+class _SafeRotatingFileHandler(RotatingFileHandler):
+    """Windows-safe RotatingFileHandler using atomic `os.replace` with retry & lock backoff."""
+
+    _ROLLOVER_BACKOFF_SEC = 30.0
+
+    def __init__(self, *args: Any, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._rollover_retry_after = 0.0
+
+    def createLock(self) -> None:
+        super().createLock()
+        if not isinstance(self.lock, type(threading.RLock())):
+            self.lock = threading.RLock()
+
+    def _open(self) -> Any:
+        Path(self.baseFilename).parent.mkdir(parents=True, exist_ok=True)
+        return super()._open()
+
+    def shouldRollover(self, record: logging.LogRecord) -> int:
+        if self.backupCount <= 0:
+            return 0
+        if self._rollover_retry_after > 0.0 and time.monotonic() < self._rollover_retry_after:
+            return 0
+        try:
+            return super().shouldRollover(record)
+        except OSError:
+            self._rollover_retry_after = time.monotonic() + self._ROLLOVER_BACKOFF_SEC
+            return 0
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            if self.shouldRollover(record):
+                self.doRollover()
+            logging.FileHandler.emit(self, record)
+        except OSError:
+            self._rollover_retry_after = time.monotonic() + self._ROLLOVER_BACKOFF_SEC
+            if self.stream is not None:
+                try:
+                    self.stream.close()
+                except OSError:
+                    pass
+                self.stream = None
+        except Exception:
+            self.handleError(record)
+
+    def doRollover(self) -> None:
+        self.acquire()
+        try:
+            if self.stream:
+                self.stream.close()
+                self.stream = None
+            try:
+                if self.backupCount > 0:
+                    for i in range(self.backupCount - 1, 0, -1):
+                        sfn = self.rotation_filename(f"{self.baseFilename}.{i}")
+                        dfn = self.rotation_filename(f"{self.baseFilename}.{i + 1}")
+                        if os.path.exists(sfn):
+                            _replace_log_with_retry(sfn, dfn)
+                    dfn = self.rotation_filename(f"{self.baseFilename}.1")
+                    if os.path.exists(self.baseFilename):
+                        _replace_log_with_retry(self.baseFilename, dfn)
+                self._rollover_retry_after = 0.0
+            except OSError:
+                # File is temporarily held open on Windows (e.g. diagnostics export or antivirus);
+                # defer rollover and continue appending rather than crashing or dropping logs.
+                self._rollover_retry_after = time.monotonic() + self._ROLLOVER_BACKOFF_SEC
+            if not self.delay:
+                try:
+                    self.stream = self._open()
+                except OSError:
+                    self._rollover_retry_after = time.monotonic() + self._ROLLOVER_BACKOFF_SEC
+        finally:
+            self.release()
 
 
 class _RedactFilter(logging.Filter):
@@ -374,8 +473,11 @@ def setup_logging(data_dir: Path) -> Path:
             _ACTIVE_HANDLER = None
             _ACTIVE_LOG_PATH = None
 
-        log_path.parent.mkdir(parents=True, exist_ok=True)
-        handler = RotatingFileHandler(
+        try:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError:
+            pass
+        handler = _SafeRotatingFileHandler(
             str(log_path),
             maxBytes=LOG_MAX_BYTES,
             backupCount=LOG_BACKUP_COUNT,

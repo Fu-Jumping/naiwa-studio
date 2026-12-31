@@ -1119,6 +1119,10 @@ input.cap-hue-range::-moz-range-thumb {
   text-transform: uppercase;
 }
 
+.cap-hex-input[aria-invalid="true"] {
+  border-color: var(--danger);
+}
+
 .cap-eyedropper-btn {
   flex: 0 0 auto;
 }
@@ -1365,10 +1369,10 @@ input.cap-hue-range::-moz-range-thumb {
   max-inline-size: min(420px, calc(100dvw - 36px));
   padding: 10px 14px;
   border-radius: 14px;
-  background: var(--surface-raised, #1f232b);
-  border: 1px solid var(--border-subtle, rgba(255, 255, 255, 0.14));
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
-  color: var(--ink-primary, #f3f4f6);
+  background: var(--canvas-bg);
+  border: 1px solid var(--border-strong);
+  box-shadow: var(--canvas-shadow);
+  color: var(--text);
   font-size: 13px;
 }
 

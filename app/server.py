@@ -19,6 +19,7 @@ import queue
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import threading
@@ -99,8 +100,65 @@ from app.video_transcoder import (
 _log = logging.getLogger("naiwa.server")
 
 _ENV_CACHE_TTL_SEC = 20.0
+_ENV_CACHE_MAX_ENTRIES = 64
 _ENV_CACHE_LOCK = threading.Lock()
 _ENV_CACHE: dict[tuple[str, str, tuple[Any, ...]], tuple[float, dict[str, Any]]] = {}
+
+
+def _is_link_or_junction(path: Path | os.PathLike[str] | str) -> bool:
+    """Return True if `path` is a symlink or a Windows NTFS directory junction."""
+    s = os.fspath(path)
+    try:
+        if os.path.islink(s):
+            return True
+    except OSError:
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None:
+        try:
+            if isjunction(s):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _terminate_procs_parallel(
+    procs: list[Any],
+    *,
+    grace_sec: float,
+    deadline: float,
+    prefix: str,
+) -> None:
+    """Terminate subprocess trees in parallel with safe sequential fallback during interpreter shutdown."""
+    if not procs:
+        return
+    if len(procs) == 1 or sys.is_finalizing():
+        for p in procs:
+            terminate_process_tree(p, grace_sec=grace_sec)
+        return
+    try:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(len(procs), 8), thread_name_prefix=prefix
+        ) as killer:
+            futs = [killer.submit(terminate_process_tree, p, grace_sec=grace_sec) for p in procs]
+            for fut in futs:
+                try:
+                    fut.result(timeout=max(0.2, deadline - time.monotonic() + 0.5))
+                except Exception:
+                    pass
+    except (RuntimeError, OSError):
+        pass
+    for p in procs:
+        poll_fn = getattr(p, "poll", None)
+        alive = True
+        if callable(poll_fn):
+            try:
+                alive = poll_fn() is None
+            except Exception:
+                alive = False
+        if alive:
+            terminate_process_tree(p, grace_sec=grace_sec)
 
 
 def _env_settings_sig(settings: dict[str, Any]) -> tuple[Any, ...]:
@@ -135,8 +193,15 @@ def _get_cached_environment(repo_root: Path, data_dir: Path, settings: dict[str,
         if hit is not None and (now - hit[0]) < _ENV_CACHE_TTL_SEC:
             return copy.deepcopy(hit[1])
     fresh = inspect_environment(repo_root, settings, data_dir=data_dir)
+    stored_at = time.monotonic()
     with _ENV_CACHE_LOCK:
-        _ENV_CACHE[key] = (now, copy.deepcopy(fresh))
+        expired = [k for k, (ts, _) in _ENV_CACHE.items() if (stored_at - ts) >= _ENV_CACHE_TTL_SEC]
+        for k in expired:
+            _ENV_CACHE.pop(k, None)
+        if len(_ENV_CACHE) >= _ENV_CACHE_MAX_ENTRIES and key not in _ENV_CACHE:
+            oldest_key = min(_ENV_CACHE.items(), key=lambda item: item[1][0])[0]
+            _ENV_CACHE.pop(oldest_key, None)
+        _ENV_CACHE[key] = (stored_at, copy.deepcopy(fresh))
     return fresh
 
 
@@ -199,6 +264,8 @@ EXPLICIT_MIME_MAP: dict[str, str] = {
 }
 _FILE_STREAM_CHUNK_BYTES = 65536
 _DIAG_MAX_LOG_BYTES = 5 * 1024 * 1024
+_DIAG_MAX_LOG_FILES = 8
+_DIAG_MAX_TOTAL_LOG_BYTES = 12 * 1024 * 1024
 _STATIC_IMAGE_EXTS: frozenset[str] = frozenset({".png", ".jpg", ".jpeg", ".webp"})
 _VALID_VIDEO_RATIOS: frozenset[str] = frozenset(
     {"adaptive", "16:9", "9:16", "1:1", "4:3", "3:4", "3:2", "2:3", "21:9"}
@@ -637,6 +704,16 @@ def _mask_sensitive_fields(obj: Any) -> Any:
     return obj
 
 
+def _safe_sort_ts(raw: Any) -> float:
+    if isinstance(raw, bool) or raw is None:
+        return 0.0
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        return 0.0
+    return val if math.isfinite(val) else 0.0
+
+
 def _build_diagnostics_zip(
     repo_root: Path,
     storage: StudioStorage,
@@ -647,13 +724,28 @@ def _build_diagnostics_zip(
         raw_secret = str(internal_settings.get(skey) or "").strip()
         if raw_secret:
             register_secret(raw_secret)
+    for ukey in ("cloud_api_base", "cloud_backup_base", "video_api_base", "video_backup_base"):
+        raw_u = str(internal_settings.get(ukey) or "").strip()
+        if raw_u:
+            q_secs, _ = extract_url_query_secrets(raw_u)
+            for qs in q_secs:
+                register_secret(qs)
 
     def _clean_text(raw: str) -> str:
         return scrub_home_dir(redact_text(raw))
 
     def _clean_json(payload: Any) -> bytes:
-        text = json.dumps(_mask_sensitive_fields(payload), ensure_ascii=False, indent=2, allow_nan=False)
+        masked = _replace_non_finite_floats(_mask_sensitive_fields(payload))
+        text = json.dumps(masked, ensure_ascii=False, indent=2, allow_nan=False)
         return _clean_text(text).encode("utf-8")
+
+    def _is_safe_diag_file(path: Path) -> bool:
+        try:
+            if _is_link_or_junction(path) or not path.is_file():
+                return False
+            return path.resolve().is_relative_to(storage.data_dir)
+        except OSError:
+            return False
 
     env_info = inspect_environment(repo_root, internal_settings, data_dir=storage.data_dir)
     pub_settings = storage.get_public_settings()
@@ -669,29 +761,41 @@ def _build_diagnostics_zip(
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        logs_dir = storage.data_dir / "logs"
-        if logs_dir.is_dir():
-            for log_file in sorted(logs_dir.glob("naiwa.log*")):
-                if log_file.is_file():
-                    try:
-                        content = _read_file_tail_utf8(log_file)
-                        zf.writestr(f"logs/{log_file.name}", _clean_text(content).encode("utf-8"))
-                    except OSError:
-                        pass
-            audit_file = logs_dir / "cloud_audit.jsonl"
-            if audit_file.is_file():
-                try:
-                    content = _read_file_tail_utf8(audit_file)
-                    zf.writestr("logs/cloud_audit.jsonl", _clean_text(content).encode("utf-8"))
-                except OSError:
-                    pass
-        desktop_log = storage.data_dir / "desktop_error.log"
-        if desktop_log.is_file():
+        remaining_log_bytes = _DIAG_MAX_TOTAL_LOG_BYTES
+
+        def _write_diag_log(src_path: Path, arc_name: str) -> None:
+            nonlocal remaining_log_bytes
+            if remaining_log_bytes <= 0 or not _is_safe_diag_file(src_path):
+                return
             try:
-                content = _read_file_tail_utf8(desktop_log)
-                zf.writestr("desktop_error.log", _clean_text(content).encode("utf-8"))
+                file_sz = src_path.stat().st_size
+                cap = min(_DIAG_MAX_LOG_BYTES, remaining_log_bytes)
+                content = _read_file_tail_utf8(src_path, max_bytes=cap)
+                zf.writestr(arc_name, _clean_text(content).encode("utf-8"))
+                remaining_log_bytes = max(0, remaining_log_bytes - min(file_sz, cap))
             except OSError:
                 pass
+
+        logs_dir = storage.data_dir / "logs"
+        logs_dir_safe = logs_dir.is_dir() and not _is_link_or_junction(logs_dir)
+        if logs_dir_safe:
+            _write_diag_log(logs_dir / "naiwa.log", "logs/naiwa.log")
+            _write_diag_log(logs_dir / "cloud_audit.jsonl", "logs/cloud_audit.jsonl")
+        _write_diag_log(storage.data_dir / "desktop_error.log", "desktop_error.log")
+        if logs_dir_safe and remaining_log_bytes > 0:
+            rotated = [p for p in logs_dir.glob("naiwa.log*") if p.name != "naiwa.log"]
+
+            def _rot_sort_key(p: Path) -> tuple[float, str]:
+                try:
+                    return (-p.lstat().st_mtime, p.name)
+                except OSError:
+                    return (0.0, p.name)
+
+            rotated.sort(key=_rot_sort_key)
+            for log_file in rotated[: max(0, _DIAG_MAX_LOG_FILES - 1)]:
+                if remaining_log_bytes <= 0:
+                    break
+                _write_diag_log(log_file, f"logs/{log_file.name}")
         zf.writestr("environment.json", _clean_json(env_info))
         zf.writestr("settings.json", _clean_json(pub_settings))
         zf.writestr("system.json", _clean_json(system_info))
@@ -878,6 +982,8 @@ class JobManager:
         self._submit_lock = threading.RLock()
         self._proc_lock = threading.Lock()
         self._active_procs: set[subprocess.Popen[Any]] = set()
+        self._active_ref_urls_lock = threading.Lock()
+        self._active_ref_urls_map: dict[str, tuple[str, ...]] = {}
         self._deleting_chars: dict[str, int] = {}
         self._shutdown = threading.Event()
         self._worker = threading.Thread(target=self._run_loop, name="naiwa-gen-worker", daemon=True)
@@ -889,6 +995,25 @@ class JobManager:
     @staticmethod
     def _terminate_proc(proc: Any) -> None:
         terminate_process_tree(proc, grace_sec=1.5)
+
+    def _set_active_ref_urls(self, job_id: str, urls: list[str] | set[str] | tuple[str, ...]) -> None:
+        cleaned = tuple(dict.fromkeys(str(u).strip().lstrip("/") for u in urls if isinstance(u, str) and str(u).strip()))
+        with self._active_ref_urls_lock:
+            if cleaned:
+                self._active_ref_urls_map[job_id] = cleaned
+            else:
+                self._active_ref_urls_map.pop(job_id, None)
+
+    def _clear_active_ref_urls(self, job_id: str) -> None:
+        with self._active_ref_urls_lock:
+            self._active_ref_urls_map.pop(job_id, None)
+
+    def get_active_referenced_urls(self) -> set[str]:
+        with self._active_ref_urls_lock:
+            out: set[str] = set()
+            for tup in self._active_ref_urls_map.values():
+                out.update(tup)
+            return out
 
     def _prune_terminal_jobs_locked(self) -> None:
         terminal = [
@@ -902,6 +1027,7 @@ class JobManager:
         for _, jid in terminal[: len(terminal) - MAX_RETAINED_TERMINAL_JOBS]:
             self._jobs.pop(jid, None)
             self._cancels.pop(jid, None)
+            self._clear_active_ref_urls(jid)
 
     def submit_generation(self, payload: dict[str, Any]) -> dict[str, Any]:
         with self._submit_lock:
@@ -956,6 +1082,8 @@ class JobManager:
             custom_style_text = "" if creation_type == "sticker" else str(payload.get("customStyleText") or "")[:300]
             style_ref_url = "" if creation_type == "sticker" else str(payload.get("styleRefUrl") or "").strip()
             style_ref_path = self.storage.resolve_media_url(style_ref_url) if style_ref_url else None
+            if style_ref_path is not None and not _is_static_image_path(style_ref_path):
+                raise ValueError("风格参考图必须是静态图片格式（PNG / JPG / JPEG / WebP）")
             default_ratio = "1:1" if creation_type == "sticker" else self.presets.defaults["ratio"]
             ratio = str(payload.get("ratio") or default_ratio).strip()
             self.presets.get_ratio(ratio, strict=True)
@@ -1008,6 +1136,15 @@ class JobManager:
             session_id = str(payload.get("sessionId") or "").strip() or None
             reroll_run_id: str | None = None
             reroll_run_idx: int | None = None
+            job_ref_urls: set[str] = set()
+            if style_ref_url:
+                job_ref_urls.add(style_ref_url.lstrip("/"))
+            for cid in char_ids:
+                ch_meta = self.presets.get_variant(cid, custom_chars, strict=False)
+                for ck in ("sheet_path", "thumb_path", "sample_image"):
+                    cv = str(ch_meta.get(ck) or "").strip().lstrip("/")
+                    if cv.startswith("data/"):
+                        job_ref_urls.add(cv)
             if reroll_work_id:
                 found = self.storage.find_work(reroll_work_id)
                 if not found:
@@ -1015,6 +1152,10 @@ class JobManager:
                 f_sess, f_run, f_item = found
                 if f_item.get("mediaType") == "video" or f_item.get("video"):
                     raise ValueError("视频作品不支持静图重抽，请重新发起「转视频」")
+                for mk in ("image", "captionedImage"):
+                    mv = str(f_item.get(mk) or "").strip().lstrip("/")
+                    if mv.startswith("data/"):
+                        job_ref_urls.add(mv)
                 session_id = f_sess["id"]
                 reroll_run_id = f_run["id"]
                 reroll_run_idx = self.storage.get_run_index(session_id, reroll_run_id)
@@ -1205,9 +1346,14 @@ class JobManager:
                 "_postCaption": post_caption_cfg,
             }
             with self._lock:
+                if self._shutdown.is_set():
+                    if not reroll_work_id and session_id and run_id:
+                        self.storage.discard_empty_run(session_id, run_id)
+                    raise ValueError("服务正在关闭，无法提交新任务")
                 self._prune_terminal_jobs_locked()
                 self._jobs[job_id] = job
                 self._cancels[job_id] = cancel_ev
+                self._set_active_ref_urls(job_id, job_ref_urls)
                 snapshot = self._public_job_locked(job)
             snapshot["cancelledJobIds"] = cancelled_job_ids
             _log.info(
@@ -1221,9 +1367,16 @@ class JobManager:
             )
             if channel == "cloud_ref":
                 # Run cloud image jobs concurrently without waiting on local GPU queue (IMG-21)
-                self._cloud_pool.submit(self._run_job_guarded, job_id)
+                try:
+                    self._cloud_pool.submit(self._run_job_guarded, job_id)
+                except RuntimeError as exc:
+                    self.cancel_job(job_id)
+                    raise ValueError("服务正在关闭，无法提交新任务") from exc
             else:
                 self._queue.put(job_id)
+                if self._shutdown.is_set():
+                    self.cancel_job(job_id)
+                    raise ValueError("服务正在关闭，无法提交新任务")
             return snapshot
 
     def _attach_live_run_index(self, pub: dict[str, Any]) -> dict[str, Any]:
@@ -1251,7 +1404,7 @@ class JobManager:
             ]
         for pub in active:
             self._attach_live_run_index(pub)
-        active.sort(key=lambda item: float(item.get("createdAt") or 0.0))
+        active.sort(key=lambda item: _safe_sort_ts(item.get("createdAt")))
         return active
 
     def get_active_tasks_summary(self) -> dict[str, Any]:
@@ -1273,6 +1426,7 @@ class JobManager:
                 job["stageText"] = "已取消"
                 job["finishedAt"] = time.time()
                 job.pop("_units", None)
+                self._clear_active_ref_urls(job_id)
                 if not job["items"] and not job["rerollWorkId"]:
                     discard_target = (job["sessionId"], job["runId"])
                     job["runId"] = None
@@ -1390,16 +1544,7 @@ class JobManager:
         )
         with self._proc_lock:
             procs = list(self._active_procs)
-        if procs:
-            with concurrent.futures.ThreadPoolExecutor(
-                max_workers=min(len(procs), 8), thread_name_prefix="naiwa-img-kill"
-            ) as killer:
-                futs = [killer.submit(terminate_process_tree, p, grace_sec=grace) for p in procs]
-                for fut in futs:
-                    try:
-                        fut.result(timeout=max(0.2, deadline - time.monotonic() + 0.5))
-                    except Exception:
-                        pass
+        _terminate_procs_parallel(procs, grace_sec=grace, deadline=deadline, prefix="naiwa-img-kill")
         self._queue.put(None)
         if self._worker.is_alive():
             self._worker.join(timeout=max(0.2, deadline - time.monotonic()))
@@ -1446,6 +1591,7 @@ class JobManager:
                     j["stageText"] = f"生成失败：{msg}"
                     j["finishedAt"] = time.time()
                     j.pop("_units", None)
+                    self._clear_active_ref_urls(job_id)
                     if not j["items"] and not j["rerollWorkId"]:
                         discard_target = (j["sessionId"], j["runId"])
                         j["runId"] = None
@@ -1478,6 +1624,8 @@ class JobManager:
             job["stageText"] = f"已取消（已保留 {done_n}/{tot_n} 张）" if done_n > 0 else "已取消生成"
             job["finishedAt"] = time.time()
             job.pop("_units", None)
+            if job.get("id"):
+                self._clear_active_ref_urls(str(job["id"]))
             if done_n == 0 and not job["rerollWorkId"]:
                 discard_target = (job["sessionId"], job["runId"])
                 job["runId"] = None
@@ -1627,6 +1775,7 @@ class JobManager:
                         job["stageText"] = "目标作品已删除，已放弃覆盖"
                         job["finishedAt"] = time.time()
                         job.pop("_units", None)
+                        self._clear_active_ref_urls(job_id)
                     return
                 item_obj = updated
             else:
@@ -1725,6 +1874,7 @@ class JobManager:
                     job["stageText"] = f"全部 {len(units)} 张已生成完毕"
                 job["finishedAt"] = time.time()
                 job.pop("_units", None)
+                self._clear_active_ref_urls(job_id)
         if should_fin_cancel:
             self._finalize_cancelled(job)
 
@@ -1825,7 +1975,7 @@ class VideoJobManager:
             ]
         for pub in active:
             self._attach_live_run_index(pub)
-        active.sort(key=lambda item: float(item.get("createdAt") or 0.0))
+        active.sort(key=lambda item: _safe_sort_ts(item.get("createdAt")))
         return active
 
     def get_active_tasks_summary(self) -> dict[str, Any]:
@@ -1836,7 +1986,7 @@ class VideoJobManager:
             pubs = [self._public_job_locked(j) for j in active_raw]
         for pub in pubs:
             self._attach_live_run_index(pub)
-        pubs.sort(key=lambda item: float(item.get("createdAt") or 0.0))
+        pubs.sort(key=lambda item: _safe_sort_ts(item.get("createdAt")))
         return {
             "count": len(pubs),
             "submitting": submitting,
@@ -2004,16 +2154,7 @@ class VideoJobManager:
         )
         with self._lock:
             procs = list(self._active_procs.values())
-        if procs:
-            with concurrent.futures.ThreadPoolExecutor(
-                max_workers=min(len(procs), 8), thread_name_prefix="naiwa-vid-kill"
-            ) as killer:
-                futs = [killer.submit(terminate_process_tree, p, grace_sec=grace) for p in procs]
-                for fut in futs:
-                    try:
-                        fut.result(timeout=max(0.2, deadline - time.monotonic() + 0.5))
-                    except Exception:
-                        pass
+        _terminate_procs_parallel(procs, grace_sec=grace, deadline=deadline, prefix="naiwa-vid-kill")
 
         worker_wait_end = min(deadline, time.monotonic() + 0.8)
         while time.monotonic() < worker_wait_end:
@@ -2027,17 +2168,27 @@ class VideoJobManager:
 
     def _resolve_valid_local_mp4(self, raw_name: Any) -> Path | None:
         name = str(raw_name or "").strip()
-        if not name or "/" in name or "\\" in name or ".." in name or "\x00" in name:
+        if not name or "/" in name or "\\" in name or ".." in name or "\x00" in name or ":" in name:
             return None
         try:
+            if _is_link_or_junction(self.storage.outputs_dir):
+                return None
             outputs_resolved = self.storage.outputs_dir.resolve()
             data_resolved = self.storage.data_dir.resolve()
-            cand = (outputs_resolved / name).resolve()
+            raw_cand = outputs_resolved / name
+            if _is_link_or_junction(raw_cand):
+                return None
+            cand = raw_cand.resolve()
             if not cand.is_relative_to(data_resolved) or not cand.is_relative_to(outputs_resolved):
                 return None
-            if cand.is_symlink() or not cand.is_file():
+            if not cand.is_file():
                 return None
             if cand.stat().st_size <= 0:
+                return None
+            # Reject raw HLS playlists saved before remux so recovery never treats .m3u8 text as MP4
+            with open(cand, "rb") as fh:
+                head = fh.read(32)
+            if head.lstrip().startswith(b"#EXTM3U"):
                 return None
             return cand
         except OSError:
@@ -2130,7 +2281,14 @@ class VideoJobManager:
                 snapshot = self._public_job_locked(job)
         if already_live is not None:
             return self._attach_live_run_index(already_live)
-        self._pool.submit(self._run_recovered_job_guarded, jid, copy.deepcopy(rec))
+        try:
+            self._pool.submit(self._run_recovered_job_guarded, jid, copy.deepcopy(rec))
+        except RuntimeError as exc:
+            with self._lock:
+                self._jobs.pop(jid, None)
+                self._cancels.pop(jid, None)
+            self._clear_active_ref_urls(jid)
+            raise ValueError("服务正在关闭，无法恢复视频任务") from exc
         return snapshot
 
     def _recover_persisted_jobs(self) -> None:
@@ -2165,9 +2323,11 @@ class VideoJobManager:
                     self.storage.remove_cloud_video_job(jid)
                     continue
                 seen_dedup.add(dedup_key)
-                if (now - submitted_at) > 86400:
+                has_local_mp4 = self._resolve_valid_local_mp4(rec.get("local_mp4_path")) is not None
+                if (not has_local_mp4) and (now - submitted_at) > 86400:
                     self.storage.remove_cloud_video_job(jid)
-                    self._recovery_skip_reasons.pop(jid, None)
+                    with self._lock:
+                        self._recovery_skip_reasons.pop(jid, None)
                     if rec.get("session_id") and rec.get("run_id"):
                         self.storage.discard_empty_run(str(rec["session_id"]), str(rec["run_id"]))
                     continue
@@ -2601,13 +2761,21 @@ class VideoJobManager:
                 },
             }
             with self._lock:
+                if self._shutdown.is_set():
+                    if session_id and run_id:
+                        self.storage.discard_empty_run(session_id, run_id)
+                    raise ValueError("服务正在关闭，无法提交视频任务")
                 self._prune_terminal_jobs_locked()
                 self._jobs[job_id] = job
                 self._cancels[job_id] = cancel_ev
                 self._set_active_ref_urls(job_id, referenced_urls)
                 snapshot = self._public_job_locked(job)
             _log.info("video job queued id=%s provider=%s model=%s mode=%s dur=%ds", job_id, provider, model, mode, duration_sec)
-            self._pool.submit(self._run_job_guarded, job_id)
+            try:
+                self._pool.submit(self._run_job_guarded, job_id)
+            except RuntimeError as exc:
+                self.cancel_job(job_id)
+                raise ValueError("服务正在关闭，无法提交视频任务") from exc
             return snapshot
 
     @staticmethod
@@ -2691,6 +2859,7 @@ class VideoJobManager:
                 j["stageText"] = f"视频生成失败：{msg}"
                 j["finishedAt"] = time.time()
                 j.pop("_spec", None)
+                self._active_procs.pop(job_id, None)
                 self._clear_active_ref_urls(job_id)
                 # Keep BOTH cloud_video_jobs.json AND run_id intact when awaiting restart recovery (SRV-01)
                 if not j["items"] and not keep_for_recovery:
@@ -2735,6 +2904,7 @@ class VideoJobManager:
             job["finishedAt"] = time.time()
             job.pop("_spec", None)
             if jid:
+                self._active_procs.pop(jid, None)
                 self._clear_active_ref_urls(jid)
             if not job["items"]:
                 discard_target = (job["sessionId"], job["runId"])
@@ -2773,7 +2943,8 @@ class VideoJobManager:
         if getattr(res, "is_hls", False):
             if ffmpeg_exe is None:
                 if self._shutdown.is_set() and not cancel_ev.is_set():
-                    self._pause_for_shutdown(job_id, job, mp4_path)
+                    mp4_path.unlink(missing_ok=True)
+                    self._pause_for_shutdown(job_id, job, None)
                     return
                 mp4_path.unlink(missing_ok=True)
                 raise RuntimeError("云端返回了 HLS 切片流（.m3u8），需要本地 FFmpeg 合并为 MP4，请在设置中一键安装 FFmpeg 后重试。")
@@ -2820,21 +2991,20 @@ class VideoJobManager:
                     job_id=job_id,
                 )
             except InterruptedError:
+                mp4_path.unlink(missing_ok=True)
                 if cancel_ev.is_set():
-                    mp4_path.unlink(missing_ok=True)
                     self._finalize_cancelled(job)
                     return
-                self._pause_for_shutdown(job_id, job, mp4_path)
+                self._pause_for_shutdown(job_id, job, None)
                 return
             except Exception as exc:
+                mp4_path.unlink(missing_ok=True)
                 if cancel_ev.is_set():
-                    mp4_path.unlink(missing_ok=True)
                     self._finalize_cancelled(job)
                     return
                 if self._shutdown.is_set():
-                    self._pause_for_shutdown(job_id, job, mp4_path)
+                    self._pause_for_shutdown(job_id, job, None)
                     return
-                mp4_path.unlink(missing_ok=True)
                 raise RuntimeError(f"合并云端 HLS 视频流失败：{exc}") from exc
             finally:
                 shutil.rmtree(hls_dir, ignore_errors=True)
@@ -3063,7 +3233,10 @@ class VideoJobManager:
                     self._clear_active_ref_urls(job_id)
                 return
 
-        self.storage.remove_cloud_video_job(job_id)
+        try:
+            self.storage.remove_cloud_video_job(job_id)
+        except Exception as rm_exc:
+            _log.warning("failed to remove completed recovery record for video job %s: %s", job_id, rm_exc)
         with self._lock:
             if job.get("status") in ("cancelled", "failed"):
                 return
@@ -3239,14 +3412,29 @@ class VideoJobManager:
         self._finalize_downloaded_video(job_id, job, cancel_ev, res, mp4_path, mp4_name, ts, stem, spec, on_progress)
 
     def _resume_persisted_job(self, job_id: str, rec: dict[str, Any]) -> None:
+        should_cancel = False
+        should_pause = False
         with self._lock:
             job = self._jobs.get(job_id)
             cancel_ev = self._cancels.get(job_id)
             if not job or not cancel_ev or cancel_ev.is_set() or job.get("cancelRequested"):
                 if job and job["status"] != "cancelled":
-                    self._finalize_cancelled(job)
-                return
-            job["status"] = "running"
+                    should_cancel = True
+                else:
+                    return
+            elif self._shutdown.is_set():
+                should_pause = True
+            else:
+                job["status"] = "running"
+
+        if should_cancel:
+            assert job is not None
+            self._finalize_cancelled(job)
+            return
+        if should_pause:
+            assert job is not None
+            self._pause_for_shutdown(job_id, job)
+            return
 
         def on_progress(cur: int, tot: int, text: str) -> None:
             with self._lock:
@@ -3400,7 +3588,7 @@ class NaiwaServer(ThreadingHTTPServer):
             raise
         self.jobs = JobManager(self.presets, self.storage, gpu_lock=self.gpu_lock, repo_root=self.repo_root)
         self.video_jobs = VideoJobManager(self.presets, self.storage, repo_root=self.repo_root)
-        self.storage.set_extra_referenced_urls_provider(self.video_jobs.get_active_referenced_urls)
+        self.storage.set_extra_referenced_urls_provider(self._get_all_active_referenced_urls)
         _log.info(
             "server started version=%s port=%d data_dir=%s platform=%s python=%s frozen=%s",
             APP_VERSION,
@@ -3479,6 +3667,16 @@ class NaiwaServer(ThreadingHTTPServer):
 
         return _reg
 
+    def _get_all_active_referenced_urls(self) -> set[str]:
+        urls = set(self.video_jobs.get_active_referenced_urls())
+        urls.update(self.jobs.get_active_referenced_urls())
+        with self._media_ops_lock:
+            for info in self._media_ops.values():
+                for u in info.get("refUrls") or ():
+                    if isinstance(u, str) and u.strip():
+                        urls.add(u.strip().lstrip("/"))
+        return urls
+
     @contextlib.contextmanager
     def _track_media_op(
         self,
@@ -3486,6 +3684,7 @@ class NaiwaServer(ThreadingHTTPServer):
         *,
         label: str = "媒体处理",
         work_ids: list[str] | None = None,
+        ref_urls: list[str] | set[str] | tuple[str, ...] | None = None,
     ) -> Any:
         op_id = f"mjob_{uuid.uuid4().hex[:10]}"
         cancel_ev = threading.Event()
@@ -3512,12 +3711,16 @@ class NaiwaServer(ThreadingHTTPServer):
                 if (not reg_ok) or should_kill:
                     terminate_process_tree(proc, grace_sec=0.5)
 
+        clean_refs = tuple(
+            dict.fromkeys(str(u).strip().lstrip("/") for u in (ref_urls or ()) if isinstance(u, str) and u.strip())
+        )
         with self._media_ops_lock:
             self._media_ops[op_id] = {
                 "id": op_id,
                 "kind": kind,
                 "label": label,
                 "workIds": [str(w) for w in (work_ids or []) if w],
+                "refUrls": clean_refs,
                 "cancelEvent": cancel_ev,
                 "startedAt": time.time(),
             }
@@ -3625,16 +3828,7 @@ class NaiwaServer(ThreadingHTTPServer):
         registry.seal_and_terminate_all(kind="transcode", grace_sec=grace, seal=False)
         with self._preview_lock:
             preview_procs = list(self._preview_procs)
-        if preview_procs:
-            with concurrent.futures.ThreadPoolExecutor(
-                max_workers=min(len(preview_procs), 8), thread_name_prefix="naiwa-prev-kill"
-            ) as killer:
-                futs = [killer.submit(terminate_process_tree, p, grace_sec=grace) for p in preview_procs]
-                for fut in futs:
-                    try:
-                        fut.result(timeout=max(0.2, deadline - time.monotonic() + 0.5))
-                    except Exception:
-                        pass
+        _terminate_procs_parallel(preview_procs, grace_sec=grace, deadline=deadline, prefix="naiwa-prev-kill")
         self.video_jobs.shutdown(timeout=max(0.5, deadline - time.monotonic()))
         self.jobs.shutdown(timeout=max(0.2, deadline - time.monotonic()))
         self.setup_runner.shutdown(timeout=max(0.2, deadline - time.monotonic()))
@@ -3661,21 +3855,146 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
     def setup(self) -> None:
         super().setup()
+        self._body_consumed = False
+        self._headers_sent = False
+        self._last_status_code = 0
+        self._force_linger_close = False
         try:
             self.connection.settimeout(15)
         except OSError:
             pass
 
+    def handle_one_request(self) -> None:
+        self._body_consumed = False
+        self._headers_sent = False
+        self._last_status_code = 0
+        self._force_linger_close = False
+        self.headers = None  # type: ignore[assignment]
+        super().handle_one_request()
+
+    def send_response_only(self, code: int, message: str | None = None) -> None:
+        self._last_status_code = int(code)
+        super().send_response_only(code, message)
+
+    def end_headers(self) -> None:
+        if not (100 <= getattr(self, "_last_status_code", 200) < 200):
+            self._headers_sent = True
+        super().end_headers()
+
+    def finish(self) -> None:
+        try:
+            wfile = getattr(self, "wfile", None)
+            if wfile is not None and not getattr(wfile, "closed", True):
+                try:
+                    wfile.flush()
+                except (OSError, ValueError):
+                    pass
+            # RFC 9112 §9.6 lingering close: on Windows, closing a socket with unread request body
+            # in the kernel receive buffer emits TCP RST, aborting the client's read of our error response.
+            if self._has_unconsumed_request_body() or getattr(self, "_force_linger_close", False):
+                conn = getattr(self, "connection", None)
+                shutdown_fn = getattr(conn, "shutdown", None)
+                if callable(shutdown_fn):
+                    try:
+                        shutdown_fn(socket.SHUT_WR)
+                    except (OSError, ValueError, AttributeError):
+                        pass
+                recv_fn = getattr(conn, "recv", None)
+                settimeout_fn = getattr(conn, "settimeout", None)
+                if callable(recv_fn):
+                    deadline = time.monotonic() + 0.05
+                    drained = 0
+                    try:
+                        while drained < 65536:
+                            rem = deadline - time.monotonic()
+                            if rem <= 0.0:
+                                break
+                            if callable(settimeout_fn):
+                                settimeout_fn(rem)
+                            chunk = recv_fn(4096)
+                            if not chunk:
+                                break
+                            drained += len(chunk)
+                    except (OSError, ValueError, AttributeError):
+                        pass
+        finally:
+            super().finish()
+
+    def parse_request(self) -> bool:
+        self._body_consumed = False
+        self._headers_sent = False
+        self._last_status_code = 0
+        self._force_linger_close = False
+        ok = super().parse_request()
+        if ok:
+            for chdr in (self.headers.get_all("Connection") or []):
+                if any(tok.strip().lower() == "close" for tok in chdr.split(",")):
+                    self.close_connection = True
+                    break
+        return ok
+
     def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
         return
+
+    def _has_unconsumed_request_body(self) -> bool:
+        if getattr(self, "_body_consumed", False):
+            return False
+        hdrs = getattr(self, "headers", None)
+        if hdrs is None:
+            return False
+        te_vals = [v.strip() for v in (hdrs.get_all("Transfer-Encoding") or []) if v and v.strip()]
+        if te_vals:
+            return True
+        cl_vals = hdrs.get_all("Content-Length") or []
+        if not cl_vals:
+            return False
+        if len(cl_vals) != 1:
+            return True
+        raw_cl = cl_vals[0].strip()
+        return (not _STRICT_DIGITS_RE.fullmatch(raw_cl)) or int(raw_cl) != 0
 
     def _send_security_headers(self) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("X-Frame-Options", "DENY")
         self.send_header("Referrer-Policy", "no-referrer")
-        if self.server._shutdown_event.is_set():
+        if self.server._shutdown_event.is_set() or self.close_connection or self._has_unconsumed_request_body():
             self.send_header("Connection", "close")
             self.close_connection = True
+
+    def send_error(self, code: int, message: str | None = None, explain: str | None = None) -> None:
+        self.close_connection = True
+        if getattr(self, "_headers_sent", False):
+            return
+        if code in (HTTPStatus.REQUEST_URI_TOO_LONG, HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE):
+            self._force_linger_close = True
+        if getattr(self, "request_version", "") == "HTTP/0.9":
+            self.request_version = self.protocol_version
+        head_only = getattr(self, "command", None) == "HEAD"
+        if code == HTTPStatus.NOT_IMPLEMENTED:
+            err_msg = "不支持的请求方法"
+        elif code == HTTPStatus.METHOD_NOT_ALLOWED:
+            err_msg = "不允许的请求方法"
+        elif code == HTTPStatus.REQUEST_URI_TOO_LONG:
+            err_msg = "请求地址过长"
+        elif code == HTTPStatus.REQUEST_HEADER_FIELDS_TOO_LARGE:
+            err_msg = "请求头过大"
+        elif code == HTTPStatus.HTTP_VERSION_NOT_SUPPORTED:
+            err_msg = "不支持的 HTTP 协议版本"
+        else:
+            err_msg = "无效的 HTTP 请求"
+        raw = json.dumps({"error": err_msg}, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self._send_security_headers()
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(raw)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        if (
+            not head_only
+            and code >= 200
+            and code not in (HTTPStatus.NO_CONTENT, HTTPStatus.RESET_CONTENT, HTTPStatus.NOT_MODIFIED)
+        ):
+            self._safe_write(raw)
 
     def _safe_write(self, data: bytes) -> None:
         try:
@@ -3695,7 +4014,13 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         secrets = [
             str(internal.get("cloud_api_key") or "").strip(),
             str(internal.get("video_api_key") or "").strip(),
+            str(internal.get("video_backup_api_key") or "").strip(),
         ]
+        for ukey in ("cloud_api_base", "cloud_backup_base", "video_api_base", "video_backup_base"):
+            raw_u = str(internal.get(ukey) or "").strip()
+            if raw_u and "?" in raw_u:
+                q_secs, _ = extract_url_query_secrets(raw_u)
+                secrets.extend(q_secs)
         if extra_secrets:
             for s in extra_secrets:
                 sc = str(s or "").strip()
@@ -3739,22 +4064,37 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             self._safe_write(data)
 
     def _read_json_body(self) -> dict[str, Any]:
-        if (self.headers.get("Transfer-Encoding") or "").strip().lower() == "chunked":
-            raise ValueError("暂不支持 chunked 分块请求体")
-        raw_len = self.headers.get("Content-Length")
-        if raw_len is None:
+        te_headers = [v.strip() for v in (self.headers.get_all("Transfer-Encoding") or []) if v and v.strip()]
+        if te_headers:
+            self.close_connection = True
+            raise ValueError("暂不支持 chunked 或 Transfer-Encoding 分块请求体")
+        cl_headers = self.headers.get_all("Content-Length") or []
+        if not cl_headers:
+            self._body_consumed = True
             return {}
-        try:
-            length = int(raw_len.strip())
-        except ValueError as exc:
-            raise ValueError("请求头 Content-Length 必须是非负整数") from exc
-        if length < 0:
-            raise ValueError("请求头 Content-Length 不能为负数")
+        if len(cl_headers) > 1:
+            self.close_connection = True
+            raise ValueError("请求包含重复的 Content-Length 请求头")
+        raw_len = cl_headers[0].strip()
+        if not _STRICT_DIGITS_RE.fullmatch(raw_len):
+            self.close_connection = True
+            raise ValueError("请求头 Content-Length 必须是非负整数")
+        length = int(raw_len)
         if length == 0:
+            self._body_consumed = True
             return {}
         if length > 20 * 1024 * 1024:
+            self.close_connection = True
             raise ValueError("请求体过大")
-        raw = self.rfile.read(length)
+        try:
+            raw = self.rfile.read(length)
+        except (TimeoutError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError) as exc:
+            self.close_connection = True
+            raise ValueError("请求体读取超时或连接中断") from exc
+        if len(raw) < length:
+            self.close_connection = True
+            raise ValueError("请求体传输不完整")
+        self._body_consumed = True
         try:
             data = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -3763,22 +4103,30 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("请求格式必须是 JSON 对象")
         return data
 
-    def _stream_file_range(self, target: Path, start: int, end: int) -> None:
+    def _stream_open_file_range(self, fh: Any, start: int, end: int) -> None:
         remaining = end - start + 1
         try:
+            if start > 0:
+                fh.seek(start)
+            while remaining > 0:
+                chunk = fh.read(min(_FILE_STREAM_CHUNK_BYTES, remaining))
+                if not chunk:
+                    self.close_connection = True
+                    break
+                self.wfile.write(chunk)
+                remaining -= len(chunk)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
+            self.close_connection = True
+
+    def _stream_file_range(self, target: Path, start: int, end: int) -> None:
+        try:
             with open(target, "rb") as fh:
-                if start > 0:
-                    fh.seek(start)
-                while remaining > 0:
-                    chunk = fh.read(min(_FILE_STREAM_CHUNK_BYTES, remaining))
-                    if not chunk:
-                        break
-                    self.wfile.write(chunk)
-                    remaining -= len(chunk)
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError):
+                self._stream_open_file_range(fh, start, end)
+        except OSError:
             self.close_connection = True
 
     def _serve_file(self, base_dir: Path, rel_path: str, head_only: bool = False, is_private: bool = False) -> None:
+        base_resolved = base_dir.resolve()
         # Normalize backslashes BEFORE stripping leading slashes so Windows UNC (%5C%5Chost%5Cshare) can NEVER reach resolve()
         clean = urllib.parse.unquote(rel_path).replace("\\", "/").lstrip("/")
         parts = clean.split("/") if clean else []
@@ -3786,110 +4134,138 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             not clean
             or ".." in parts
             or "\x00" in clean
+            or ":" in clean
             or Path(clean).is_absolute()
-            or (parts and ":" in parts[0])
         ):
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "非法路径访问"}, head_only=head_only)
             return
         try:
-            target = (base_dir / clean).resolve()
+            cur = base_resolved
+            for seg in parts:
+                if not seg or seg == ".":
+                    continue
+                cur = cur / seg
+                if _is_link_or_junction(cur):
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "文件不存在"}, head_only=head_only)
+                    return
+            target = cur.resolve()
         except (ValueError, OSError):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效路径"}, head_only=head_only)
             return
-        if not target.is_relative_to(base_dir) or not target.is_file():
+        if not target.is_relative_to(base_resolved) or not target.is_file():
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "文件不存在"}, head_only=head_only)
             return
 
         ext = target.suffix.lower()
         ctype = EXPLICIT_MIME_MAP.get(ext) or mimetypes.guess_type(str(target))[0] or "application/octet-stream"
-        file_size = target.stat().st_size
-        if is_private and clean.startswith("tmp/"):
-            cache = "no-store"
-        elif is_private:
-            cache = "private, max-age=3600"
-        elif base_dir == self.server.web_root and not clean.startswith("vendor/"):
-            cache = "no-cache"
-        else:
-            cache = "public, max-age=86400"
+        try:
+            fh = open(target, "rb")
+        except OSError:
+            self._send_json(HTTPStatus.NOT_FOUND, {"error": "文件不存在"}, head_only=head_only)
+            return
 
-        range_header = (self.headers.get("Range") or "").strip()
-        if range_header.lower().startswith("bytes="):
-            spec = range_header[6:].strip()
-            if "," not in spec and "-" in spec:
-                start_s, end_s = spec.split("-", 1)
-                start_s, end_s = start_s.strip(), end_s.strip()
-                valid_range = True
-                start = 0
-                end = file_size - 1
-                try:
-                    if start_s == "" and end_s != "":
-                        if not _STRICT_DIGITS_RE.match(end_s):
-                            valid_range = False
-                        else:
-                            suffix = int(end_s)
-                            if suffix <= 0 or file_size == 0:
+        try:
+            fstat = os.fstat(fh.fileno())
+            if not stat.S_ISREG(fstat.st_mode):
+                self._send_json(HTTPStatus.NOT_FOUND, {"error": "文件不存在"}, head_only=head_only)
+                return
+            file_size = fstat.st_size
+            if is_private and clean.startswith("tmp/"):
+                cache = "no-store"
+            elif is_private:
+                cache = "private, max-age=3600"
+            elif base_resolved == self.server.web_root and not clean.startswith("vendor/"):
+                cache = "no-cache"
+            else:
+                cache = "public, max-age=86400"
+
+            range_header = (self.headers.get("Range") or "").strip()
+            if range_header.lower().startswith("bytes="):
+                spec = range_header[6:].strip()
+                if "," not in spec and "-" in spec:
+                    start_s, end_s = spec.split("-", 1)
+                    start_s, end_s = start_s.strip(), end_s.strip()
+                    valid_range = True
+                    start = 0
+                    end = file_size - 1
+                    try:
+                        if start_s == "" and end_s != "":
+                            if not _STRICT_DIGITS_RE.match(end_s):
                                 valid_range = False
                             else:
-                                start = max(0, file_size - suffix)
+                                suffix = int(end_s)
+                                if suffix <= 0 or file_size == 0:
+                                    valid_range = False
+                                else:
+                                    start = max(0, file_size - suffix)
+                                    end = file_size - 1
+                        elif start_s != "" and end_s == "":
+                            if not _STRICT_DIGITS_RE.match(start_s):
+                                valid_range = False
+                            else:
+                                start = int(start_s)
                                 end = file_size - 1
-                    elif start_s != "" and end_s == "":
-                        if not _STRICT_DIGITS_RE.match(start_s):
-                            valid_range = False
+                        elif start_s != "" and end_s != "":
+                            if not (_STRICT_DIGITS_RE.match(start_s) and _STRICT_DIGITS_RE.match(end_s)):
+                                valid_range = False
+                            else:
+                                start = int(start_s)
+                                end = min(int(end_s), file_size - 1)
                         else:
-                            start = int(start_s)
-                            end = file_size - 1
-                    elif start_s != "" and end_s != "":
-                        if not (_STRICT_DIGITS_RE.match(start_s) and _STRICT_DIGITS_RE.match(end_s)):
                             valid_range = False
-                        else:
-                            start = int(start_s)
-                            end = min(int(end_s), file_size - 1)
-                    else:
+                    except ValueError:
                         valid_range = False
-                except ValueError:
-                    valid_range = False
 
-                if not valid_range or start < 0 or start >= file_size or start > end:
-                    self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                    if not valid_range or start < 0 or start >= file_size or start > end:
+                        self.send_response(HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE)
+                        self._send_security_headers()
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Content-Range", f"bytes */{file_size}")
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+
+                    length = end - start + 1
+                    self.send_response(HTTPStatus.PARTIAL_CONTENT)
                     self._send_security_headers()
+                    self.send_header("Content-Type", ctype)
                     self.send_header("Accept-Ranges", "bytes")
-                    self.send_header("Content-Range", f"bytes */{file_size}")
-                    self.send_header("Content-Length", "0")
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
+                    self.send_header("Content-Length", str(length))
+                    self.send_header("Cache-Control", cache)
                     self.end_headers()
+                    if not head_only:
+                        self._stream_open_file_range(fh, start, end)
                     return
 
-                length = end - start + 1
-                self.send_response(HTTPStatus.PARTIAL_CONTENT)
-                self._send_security_headers()
-                self.send_header("Content-Type", ctype)
-                self.send_header("Accept-Ranges", "bytes")
-                self.send_header("Content-Range", f"bytes {start}-{end}/{file_size}")
-                self.send_header("Content-Length", str(length))
-                self.send_header("Cache-Control", cache)
-                self.end_headers()
-                if not head_only:
-                    self._stream_file_range(target, start, end)
-                return
-
-        self.send_response(HTTPStatus.OK)
-        self._send_security_headers()
-        self.send_header("Content-Type", ctype)
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Content-Length", str(file_size))
-        self.send_header("Cache-Control", cache)
-        self.end_headers()
-        if not head_only and file_size > 0:
-            self._stream_file_range(target, 0, file_size - 1)
+            self.send_response(HTTPStatus.OK)
+            self._send_security_headers()
+            self.send_header("Content-Type", ctype)
+            self.send_header("Accept-Ranges", "bytes")
+            self.send_header("Content-Length", str(file_size))
+            self.send_header("Cache-Control", cache)
+            self.end_headers()
+            if not head_only and file_size > 0:
+                self._stream_open_file_range(fh, 0, file_size - 1)
+        finally:
+            fh.close()
 
     def _verify_host_header(self, head_only: bool = False) -> bool:
-        host = (self.headers.get("Host") or "").strip()
+        hosts = self.headers.get_all("Host") or []
+        if len(hosts) != 1:
+            self.close_connection = True
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "缺少或重复的 Host 请求头"}, head_only=head_only)
+            return False
+        host = (hosts[0] or "").strip()
         if not host:
+            self.close_connection = True
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "缺少 Host 请求头"}, head_only=head_only)
             return False
         try:
             parsed = urllib.parse.urlsplit(f"//{host}")
             port = parsed.port
         except ValueError:
+            self.close_connection = True
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "非法的 Host 请求头"}, head_only=head_only)
             return False
         if (
@@ -3899,12 +4275,15 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             or parsed.query
             or parsed.fragment
         ):
+            self.close_connection = True
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "非法的 Host 请求头"}, head_only=head_only)
             return False
         if parsed.hostname not in ("127.0.0.1", "localhost", "::1"):
+            self.close_connection = True
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "仅允许本机回环地址访问"}, head_only=head_only)
             return False
         if port is not None and port != self.server.server_port:
+            self.close_connection = True
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "Host 端口与当前服务端口不匹配"}, head_only=head_only)
             return False
         return True
@@ -3912,12 +4291,18 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
     def _verify_local_origin(self) -> bool:
         if not self._verify_host_header():
             return False
-        origin = (self.headers.get("Origin") or "").strip()
+        origins = self.headers.get_all("Origin") or []
+        if len(origins) > 1:
+            self.close_connection = True
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": "非法的重复 Origin 请求头"})
+            return False
+        origin = (origins[0] if origins else "").strip()
         if origin:
             try:
                 parsed = urllib.parse.urlparse(origin)
                 port = parsed.port
             except ValueError:
+                self.close_connection = True
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "非法的 Origin 请求头"})
                 return False
             eff_port = port if port is not None else (443 if parsed.scheme == "https" else 80)
@@ -3931,25 +4316,62 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 or parsed.fragment
                 or eff_port != self.server.server_port
             ):
+                self.close_connection = True
                 self._send_json(HTTPStatus.FORBIDDEN, {"error": "拒绝跨站或跨端口写操作请求"})
                 return False
         sec_site = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
         if sec_site and sec_site not in ("same-origin", "none"):
+            self.close_connection = True
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "拒绝跨站写操作请求"})
             return False
         return True
 
     def _decode_segment(self, raw: str) -> str | None:
         seg = urllib.parse.unquote(raw).strip("/")
-        if not seg or "/" in seg or "\x00" in seg:
+        if not seg or "/" in seg or "\\" in seg or "\x00" in seg or seg in (".", ".."):
             return None
         return seg
+
+    def _parse_request_target(self, *, head_only: bool = False) -> urllib.parse.SplitResult | None:
+        raw_target = self.path or ""
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_target):
+            self.close_connection = True
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的请求地址"}, head_only=head_only)
+            return None
+        try:
+            parsed = urllib.parse.urlsplit(raw_target)
+            port = parsed.port
+        except ValueError:
+            self.close_connection = True
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的请求地址"}, head_only=head_only)
+            return None
+        if parsed.scheme or parsed.netloc:
+            eff_port = port if port is not None else (443 if parsed.scheme.lower() == "https" else 80)
+            if (
+                parsed.scheme.lower() != "http"
+                or parsed.hostname not in ("127.0.0.1", "localhost", "::1")
+                or parsed.username is not None
+                or parsed.password is not None
+                or eff_port != self.server.server_port
+            ):
+                self.close_connection = True
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "请求地址与当前本机服务不匹配"}, head_only=head_only)
+                return None
+            if not parsed.path:
+                parsed = parsed._replace(path="/")
+        if not parsed.path.startswith("/"):
+            self.close_connection = True
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的请求地址"}, head_only=head_only)
+            return None
+        return parsed
 
     def _handle_get_or_head(self, head_only: bool = False) -> None:
         if not self._verify_host_header(head_only=head_only):
             return
+        parsed = self._parse_request_target(head_only=head_only)
+        if parsed is None:
+            return
         try:
-            parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
 
             if path == "/api/health":
@@ -4070,13 +4492,26 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             self._serve_file(self.server.web_root, path, head_only=head_only)
         except Exception:
             _log.exception("Unhandled %s error on %s", "HEAD" if head_only else "GET", self.path)
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": _friendly_server_error("读取数据")}, head_only=head_only)
+            if getattr(self, "_headers_sent", False):
+                self.close_connection = True
+            else:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": _friendly_server_error("读取数据")}, head_only=head_only)
 
     def do_GET(self) -> None:  # noqa: N802
         self._handle_get_or_head(head_only=False)
 
     def do_HEAD(self) -> None:  # noqa: N802
         self._handle_get_or_head(head_only=True)
+
+    def do_OPTIONS(self) -> None:  # noqa: N802
+        if not self._verify_host_header():
+            return
+        self._send_bytes(
+            HTTPStatus.METHOD_NOT_ALLOWED,
+            "application/json; charset=utf-8",
+            json.dumps({"error": "不支持 OPTIONS 请求方法"}, ensure_ascii=False).encode("utf-8"),
+            {"Allow": "GET, HEAD, POST, PUT, DELETE", "Cache-Control": "no-store"},
+        )
 
     _POST_EXACT_ROUTES: dict[str, str] = {
         "/api/generate": "_post_generate",
@@ -4114,16 +4549,32 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
     def _post_upload_style_ref(self, path: str) -> None:
         ctype = (self.headers.get("Content-Type") or "").strip()
         if "multipart/form-data" in ctype.lower():
-            raw_len = self.headers.get("Content-Length") or "0"
-            try:
-                length = int(raw_len.strip())
-            except ValueError:
+            te_headers = [v.strip() for v in (self.headers.get_all("Transfer-Encoding") or []) if v and v.strip()]
+            if te_headers:
+                self.close_connection = True
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "暂不支持 chunked 或 Transfer-Encoding 分块上传"})
+                return
+            cl_headers = self.headers.get_all("Content-Length") or []
+            if len(cl_headers) != 1 or not _STRICT_DIGITS_RE.fullmatch(cl_headers[0].strip()):
+                self.close_connection = True
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的上传大小请求头"})
                 return
+            length = int(cl_headers[0].strip())
             if length <= 0 or length > 20 * 1024 * 1024:
+                self.close_connection = True
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "上传文件大小超出限制"})
                 return
-            raw_body = self.rfile.read(length)
+            try:
+                raw_body = self.rfile.read(length)
+            except (TimeoutError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                self.close_connection = True
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "上传请求读取超时或连接中断"})
+                return
+            if len(raw_body) < length:
+                self.close_connection = True
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "上传文件传输不完整"})
+                return
+            self._body_consumed = True
             safe_ctype = ctype.replace("\r", "").replace("\n", "")
             msg = BytesParser(policy=email_default_policy).parsebytes(
                 f"Content-Type: {safe_ctype}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8") + raw_body
@@ -4144,14 +4595,15 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             return
 
         body = self._read_json_body()
-        b64_data = str(body.get("dataUrl") or "")
+        b64_data = _parse_optional_str(body.get("dataUrl"), "dataUrl", "")
         if "," in b64_data:
             b64_data = b64_data.split(",", 1)[1]
         try:
             raw_bytes = base64.b64decode(b64_data, validate=True)
         except (ValueError, binascii.Error) as exc:
             raise ValueError("上传图片数据格式无效") from exc
-        saved = self.server.storage.save_uploaded_style_ref(str(body.get("filename") or "ref.png"), raw_bytes)
+        fname = _parse_optional_str(body.get("filename"), "filename", "ref.png") or "ref.png"
+        saved = self.server.storage.save_uploaded_style_ref(fname, raw_bytes)
         self._send_json(HTTPStatus.OK, saved)
 
     def _post_generate(self, path: str, body: dict[str, Any]) -> None:
@@ -4159,7 +4611,14 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.ACCEPTED, job)
 
     def _post_video_generate(self, path: str, body: dict[str, Any]) -> None:
-        job = self.server.video_jobs.submit_video_generation(body)
+        try:
+            job = self.server.video_jobs.submit_video_generation(body)
+        except (CloudAPIError, RuntimeError) as exc:
+            raw_msg = str(exc or "").strip()
+            if raw_msg and _CJK_RE.search(raw_msg) and not _RAW_HTML_OR_TB_RE.search(raw_msg):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": scrub_home_dir(redact_text(raw_msg))[:400]})
+                return
+            raise
         self._send_json(HTTPStatus.ACCEPTED, job)
 
     def _post_video_clip_gif(self, path: str, body: dict[str, Any]) -> None:
@@ -4212,7 +4671,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             "width": width,
         }
         try:
-            with self.server._track_media_op("clip_gif", label="截取 GIF", work_ids=[work_id]) as (
+            with self.server._track_media_op("clip_gif", label="截取 GIF", work_ids=[work_id], ref_urls=[src_url]) as (
                 op_id,
                 cancel_ev,
                 proc_reg,
@@ -4245,6 +4704,13 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             dst_gif.unlink(missing_ok=True)
             self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
             return
+        except RuntimeError as exc:
+            dst_gif.unlink(missing_ok=True)
+            raw_msg = str(exc or "").strip()
+            if raw_msg and _CJK_RE.search(raw_msg) and not _RAW_HTML_OR_TB_RE.search(raw_msg):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": scrub_home_dir(redact_text(raw_msg))[:400]})
+                return
+            raise
         except Exception:
             dst_gif.unlink(missing_ok=True)
             raise
@@ -4318,7 +4784,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
     def _post_works_batch_delete(self, path: str, body: dict[str, Any]) -> None:
         ids = _parse_str_list(body.get("workIds"), "workIds", allow_empty=True)
-        is_hard = _parse_hard_delete_flag(urllib.parse.urlparse(self.path).query) or bool(
+        is_hard = _parse_hard_delete_flag(urllib.parse.urlsplit(self.path).query) or bool(
             _parse_optional_bool(body.get("hard"), "hard", False)
         )
         self.server.cancel_media_ops_for_works(ids)
@@ -4350,8 +4816,17 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         cap_style = _parse_optional_str(body.get("captionStyle"), "captionStyle", "none") or "none"
         cap_text = _resolve_caption_text_arg(body)
         batch_fn = self.server.storage.batch_apply_work_caption
+        batch_ref_urls: list[str] = []
+        for wid in ids:
+            found_b = self.server.storage.find_work(wid)
+            if found_b:
+                b_item = found_b[2]
+                for bk in ("image", "video", "poster"):
+                    bv = str(b_item.get(bk) or "").strip()
+                    if bv:
+                        batch_ref_urls.append(bv)
         try:
-            with self.server._track_media_op("batch_caption", label="批量配字", work_ids=ids) as (
+            with self.server._track_media_op("batch_caption", label="批量配字", work_ids=ids, ref_urls=batch_ref_urls) as (
                 op_id,
                 cancel_ev,
                 proc_reg,
@@ -4391,19 +4866,23 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         else:
             zip_path, written_count, skipped_count = res_zip, len(ids), 0
         try:
-            file_size = zip_path.stat().st_size
-            self.send_response(HTTPStatus.OK)
-            self._send_security_headers()
-            self.send_header("Content-Type", "application/zip")
-            self.send_header("Content-Length", str(file_size))
-            self.send_header("Content-Disposition", 'attachment; filename="naiwa-studio-pack.zip"')
-            self.send_header("X-Export-Count", str(written_count))
-            self.send_header("X-Skipped-Count", str(skipped_count))
-            self.end_headers()
-            if file_size > 0:
-                self._stream_file_range(zip_path, 0, file_size - 1)
+            with open(zip_path, "rb") as fh:
+                file_size = os.fstat(fh.fileno()).st_size
+                self.send_response(HTTPStatus.OK)
+                self._send_security_headers()
+                self.send_header("Content-Type", "application/zip")
+                self.send_header("Content-Length", str(file_size))
+                self.send_header("Content-Disposition", 'attachment; filename="naiwa-studio-pack.zip"')
+                self.send_header("X-Export-Count", str(written_count))
+                self.send_header("X-Skipped-Count", str(skipped_count))
+                self.end_headers()
+                if file_size > 0:
+                    self._stream_open_file_range(fh, 0, file_size - 1)
         finally:
-            zip_path.unlink(missing_ok=True)
+            try:
+                zip_path.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     def _post_diagnostics_export(self, path: str, body: dict[str, Any]) -> None:
         zip_bytes = _build_diagnostics_zip(self.server.repo_root, self.server.storage)
@@ -4453,8 +4932,16 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         cap_style = _parse_optional_str(body.get("captionStyle"), "captionStyle", "none") or "none"
         cap_text = _resolve_caption_text_arg(body)
         cap_fn = self.server.storage.apply_work_caption
+        cap_ref_urls: list[str] = []
+        found_cap = self.server.storage.find_work(work_id)
+        if found_cap:
+            c_item = found_cap[2]
+            for ck in ("image", "video", "poster"):
+                cv = str(c_item.get(ck) or "").strip()
+                if cv:
+                    cap_ref_urls.append(cv)
         try:
-            with self.server._track_media_op("caption", label="视频/图片配字", work_ids=[work_id]) as (
+            with self.server._track_media_op("caption", label="视频/图片配字", work_ids=[work_id], ref_urls=cap_ref_urls) as (
                 op_id,
                 cancel_ev,
                 proc_reg,
@@ -4476,6 +4963,12 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         except InterruptedError:
             self._send_json(HTTPStatus.CONFLICT, {"error": "配字处理已取消"})
             return
+        except RuntimeError as exc:
+            raw_msg = str(exc or "").strip()
+            if raw_msg and _CJK_RE.search(raw_msg) and not _RAW_HTML_OR_TB_RE.search(raw_msg):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": scrub_home_dir(redact_text(raw_msg))[:400]})
+                return
+            raise
         if not item:
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "未找到该作品"})
             return
@@ -4578,6 +5071,13 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             preview_path.unlink(missing_ok=True)
             self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
             return
+        except RuntimeError as exc:
+            preview_path.unlink(missing_ok=True)
+            raw_msg = str(exc or "").strip()
+            if raw_msg and _CJK_RE.search(raw_msg) and not _RAW_HTML_OR_TB_RE.search(raw_msg):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": scrub_home_dir(redact_text(raw_msg))[:400]})
+                return
+            raise
         except Exception:
             preview_path.unlink(missing_ok=True)
             raise
@@ -4612,7 +5112,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         if not preview_url.startswith("data/tmp/cc_prev_"):
             raise ValueError("无效的角色预览地址")
         preview_path = self.server.storage.resolve_media_url(preview_url)
-        if not preview_path:
+        if not preview_path or not _is_static_image_path(preview_path):
             raise ValueError("缺少有效的角色三视图预览")
         char_rec = self.server.storage.save_custom_character(full_name, trait, base_id, preview_path)
         self._send_json(HTTPStatus.CREATED, char_rec)
@@ -4735,6 +5235,11 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
         raw_key = body.get("cloud_api_key")
         req_key = raw_key.strip() if isinstance(raw_key, str) else ""
+        if req_key and not _is_masked_secret_placeholder(req_key):
+            san_pre = sanitize_api_key(req_key)
+            if not san_pre["valid"]:
+                raise ValueError("云端 API Key 包含非法或非英文字符，请核对是否误粘贴了中文或特殊符号")
+            req_key = san_pre["key"]
         query_secrets, _ = extract_url_query_secrets(req_base)
         key_opt = is_cloud_key_optional(req_base, req_model, req_proto, req_auth)
         if not req_key or _is_masked_secret_placeholder(req_key):
@@ -4887,6 +5392,11 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
         raw_key = body.get("api_key") if "api_key" in body else body.get("video_api_key" if is_video else "cloud_api_key")
         req_key = raw_key.strip() if isinstance(raw_key, str) else ""
+        if req_key and not _is_masked_secret_placeholder(req_key):
+            san_pre = sanitize_api_key(req_key)
+            if not san_pre["valid"]:
+                raise ValueError("API Key 包含非法或非英文字符，请核对后重试")
+            req_key = san_pre["key"]
         query_secrets, _ = extract_url_query_secrets(req_base)
         key_opt = (
             is_video_key_optional(req_auth, req_base)
@@ -5131,6 +5641,11 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
         raw_key = body.get("video_api_key")
         req_key = raw_key.strip() if isinstance(raw_key, str) else ""
+        if req_key and not _is_masked_secret_placeholder(req_key):
+            san_v_pre = sanitize_api_key(req_key)
+            if not san_v_pre["valid"]:
+                raise ValueError("视频 API Key 包含非法或非英文字符，请核对是否误粘贴了中文或特殊符号")
+            req_key = san_v_pre["key"]
         query_secrets, _ = extract_url_query_secrets(req_base)
         v_key_opt = is_video_key_optional(req_auth, req_base)
         if not req_key or _is_masked_secret_placeholder(req_key):
@@ -5199,10 +5714,20 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
     def _post_setup_install_ffmpeg(self, path: str, body: dict[str, Any]) -> None:
         install_dir = str(body.get("installDir") or "").strip() or None
-        st = self.server.setup_runner.start_ffmpeg(
-            install_dir=install_dir,
-            data_dir=self.server.storage.data_dir,
-        )
+        try:
+            st = self.server.setup_runner.start_ffmpeg(
+                install_dir=install_dir,
+                data_dir=self.server.storage.data_dir,
+            )
+        except RuntimeError as exc:
+            raw_msg = str(exc or "").strip()
+            if "正在关闭" in raw_msg:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": raw_msg})
+                return
+            if raw_msg and _CJK_RE.search(raw_msg) and not _RAW_HTML_OR_TB_RE.search(raw_msg):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": scrub_home_dir(redact_text(raw_msg))[:400]})
+                return
+            raise
         self._send_json(HTTPStatus.ACCEPTED, st)
 
     def _post_setup_install_local(self, path: str, body: dict[str, Any]) -> None:
@@ -5255,14 +5780,24 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 or str(sd_models_snap.get("models_dir") or "").strip()
                 or None
             )
-            st = self.server.setup_runner.start_sdcpp(
-                install_dir=install_base,
-                models_dir=models_dir_arg,
-                source=source,
-                speed=speed,
-                existing_sdcpp=existing_sd,
-                existing_models=sd_models_snap,
-            )
+            try:
+                st = self.server.setup_runner.start_sdcpp(
+                    install_dir=install_base,
+                    models_dir=models_dir_arg,
+                    source=source,
+                    speed=speed,
+                    existing_sdcpp=existing_sd,
+                    existing_models=sd_models_snap,
+                )
+            except RuntimeError as exc:
+                raw_msg = str(exc or "").strip()
+                if "正在关闭" in raw_msg:
+                    self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": raw_msg})
+                    return
+                if raw_msg and _CJK_RE.search(raw_msg) and not _RAW_HTML_OR_TB_RE.search(raw_msg):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": scrub_home_dir(redact_text(raw_msg))[:400]})
+                    return
+                raise
             self._send_json(HTTPStatus.ACCEPTED, st)
             return
 
@@ -5275,21 +5810,33 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             models_dir = str(base_p / "models")
             # Reuse existing runtime dir if ComfyUI/deps already exist there; otherwise keep runtime off C: drive too!
             existing_rt = str((env_snap.get("qil_doctor") or {}).get("runtime_dir") or "").strip()
-            runtime_dir = (
-                existing_rt
-                if existing_rt and (Path(existing_rt) / "ComfyUI" / "main.py").is_file()
-                else str(base_p / "runtime")
-            )
+            has_existing_rt = False
+            if existing_rt:
+                try:
+                    has_existing_rt = (Path(existing_rt) / "ComfyUI" / "main.py").is_file()
+                except OSError:
+                    has_existing_rt = False
+            runtime_dir = existing_rt if has_existing_rt else str(base_p / "runtime")
         else:
             models_dir = str(body.get("modelsDir") or env_snap.get("recommended_models_dir") or "").strip()
             runtime_dir = str(body.get("runtimeDir") or env_snap.get("recommended_runtime_dir") or "").strip()
-        st = self.server.setup_runner.start(
-            qil,
-            models_dir=models_dir,
-            runtime_dir=runtime_dir or None,
-            source=source,
-            speed=speed,
-        )
+        try:
+            st = self.server.setup_runner.start(
+                qil,
+                models_dir=models_dir,
+                runtime_dir=runtime_dir or None,
+                source=source,
+                speed=speed,
+            )
+        except RuntimeError as exc:
+            raw_msg = str(exc or "").strip()
+            if "正在关闭" in raw_msg:
+                self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": raw_msg})
+                return
+            if raw_msg and _CJK_RE.search(raw_msg) and not _RAW_HTML_OR_TB_RE.search(raw_msg):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": scrub_home_dir(redact_text(raw_msg))[:400]})
+                return
+            raise
         self._send_json(HTTPStatus.ACCEPTED, st)
 
     def _post_setup_install_cancel(self, path: str, body: dict[str, Any]) -> None:
@@ -5299,7 +5846,9 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
     def do_POST(self) -> None:  # noqa: N802
         if not self._verify_local_origin():
             return
-        parsed = urllib.parse.urlparse(self.path)
+        parsed = self._parse_request_target()
+        if parsed is None:
+            return
         path = parsed.path
 
         try:
@@ -5321,15 +5870,23 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": f"未知接口：{path}"})
         except ValueError as exc:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            if getattr(self, "_headers_sent", False):
+                self.close_connection = True
+            else:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except Exception:
             _log.exception("Unhandled POST error on %s", path)
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": _friendly_server_error("提交操作")})
+            if getattr(self, "_headers_sent", False):
+                self.close_connection = True
+            else:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": _friendly_server_error("提交操作")})
 
     def do_PUT(self) -> None:  # noqa: N802
         if not self._verify_local_origin():
             return
-        parsed = urllib.parse.urlparse(self.path)
+        parsed = self._parse_request_target()
+        if parsed is None:
+            return
         try:
             if parsed.path == "/api/settings":
                 body = self._read_json_body()
@@ -5339,15 +5896,23 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "未知接口"})
         except ValueError as exc:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            if getattr(self, "_headers_sent", False):
+                self.close_connection = True
+            else:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except Exception:
             _log.exception("Unhandled PUT error on %s", parsed.path)
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": _friendly_server_error("保存设置")})
+            if getattr(self, "_headers_sent", False):
+                self.close_connection = True
+            else:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": _friendly_server_error("保存设置")})
 
     def do_DELETE(self) -> None:  # noqa: N802
         if not self._verify_local_origin():
             return
-        parsed = urllib.parse.urlparse(self.path)
+        parsed = self._parse_request_target()
+        if parsed is None:
+            return
         path = parsed.path
         is_hard = _parse_hard_delete_flag(parsed.query)
         try:
@@ -5484,10 +6049,16 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "未知接口"})
         except ValueError as exc:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+            if getattr(self, "_headers_sent", False):
+                self.close_connection = True
+            else:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
         except Exception:
             _log.exception("Unhandled DELETE error on %s", path)
-            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": _friendly_server_error("删除操作")})
+            if getattr(self, "_headers_sent", False):
+                self.close_connection = True
+            else:
+                self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": _friendly_server_error("删除操作")})
 
 
 def create_server(
