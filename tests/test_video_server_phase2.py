@@ -1880,6 +1880,293 @@ class TestVideoServerPhase2(unittest.TestCase):
         self.assertEqual(retry_outcome[0][0], 404)
         self.assertNotIn("vj_lock_race", self.server.video_jobs._jobs)
 
+    def test_audit_fixes_video_recovery_local_mp4_over_24h_and_shutdown_races(self) -> None:
+        from app.video_backends import VideoGenResult
+
+        sid = self.server.storage.list_sessions()[0]["id"]
+        _, rid, _, _ = self.server.storage.begin_run_in_session(sid, {"kind": "video", "charIds": ["naiwa"]})
+
+        # 1. _recover_persisted_jobs on startup MUST NOT expire a valid local_mp4_path older than 24h!
+        local_name = "vid_old_paid_keep.mp4"
+        local_file = self.server.storage.outputs_dir / local_name
+        local_file.write_bytes(self.mp4_bytes)
+        old_jid = "vjob_old_paid_24h"
+        self.server.storage.save_cloud_video_job({
+            "job_id": old_jid,
+            "task_id": "tid_old_paid_24h",
+            "provider": "dashscope_wan",
+            "model": "wan2.6-i2v-flash",
+            "api_base": f"{self.mock.base}/api/v1",
+            "mode": "t2v",
+            "duration_sec": 2,
+            "resolution": "720P",
+            "session_id": sid,
+            "run_id": rid,
+            "char_ids": ["naiwa"],
+            "label": "超24小时本地MP4恢复",
+            "submitted_at": time.time() - 100_000,
+            "local_mp4_path": local_name,
+        })
+        scheduled: list[str] = []
+        with patch.object(
+            self.server.video_jobs,
+            "_run_recovered_job_guarded",
+            side_effect=lambda jid, rec: scheduled.append(jid),
+        ):
+            self.server.video_jobs._recover_persisted_jobs()
+            # Give pool thread a brief moment to invoke the patched worker
+            deadline = time.monotonic() + 2.0
+            while old_jid not in scheduled and time.monotonic() < deadline:
+                time.sleep(0.02)
+        self.assertIn(old_jid, scheduled)
+        self.assertTrue(any(r["job_id"] == old_jid for r in self.server.storage.list_cloud_video_jobs()))
+        self.assertIsNotNone(self.server.storage.get_run_index(sid, rid))
+
+        # 2. _resume_persisted_job pauses cleanly if shutdown is already set (never recreates backend or deletes record)
+        pause_jid = "vjob_resume_shut_pause"
+        pause_rec = {
+            "job_id": pause_jid,
+            "task_id": "tid_resume_shut",
+            "provider": "dashscope_wan",
+            "model": "wan2.6-i2v-flash",
+            "api_base": f"{self.mock.base}/api/v1",
+            "submitted_at": time.time(),
+            "duration_sec": 2,
+        }
+        self.server.storage.save_cloud_video_job(pause_rec)
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs[pause_jid] = {
+                "id": pause_jid,
+                "status": "queued",
+                "sessionId": sid,
+                "runId": rid,
+                "remoteTaskId": "tid_resume_shut",
+                "items": [],
+                "warnings": [],
+                "traceIds": {},
+                "cancelRequested": False,
+            }
+            self.server.video_jobs._cancels[pause_jid] = threading.Event()
+        self.server.video_jobs._shutdown.set()
+        try:
+            with patch("app.server.create_video_backend", side_effect=AssertionError("must not run during shutdown")):
+                self.server.video_jobs._resume_persisted_job(pause_jid, pause_rec)
+        finally:
+            self.server.video_jobs._shutdown.clear()
+        self.assertEqual(self.server.video_jobs._jobs[pause_jid]["status"], "interrupted")
+        self.assertTrue(any(r["job_id"] == pause_jid for r in self.server.storage.list_cloud_video_jobs()))
+
+        # 3. _finalize_downloaded_video tolerates remove_cloud_video_job OSError after append succeeds
+        _, rid_fin, _, _ = self.server.storage.begin_run_in_session(sid, {"kind": "video", "charIds": ["naiwa"]})
+        fin_mp4 = self.server.storage.outputs_dir / "vid_fin_rm_err.mp4"
+        fin_mp4.write_bytes(self.mp4_bytes)
+        fin_job = {
+            "id": "vjob_fin_rm_err",
+            "status": "running",
+            "sessionId": sid,
+            "runId": rid_fin,
+            "sourceWorkId": None,
+            "items": [],
+            "warnings": [],
+            "traceIds": {},
+            "remoteTaskId": "tid_fin_rm_err",
+        }
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs["vjob_fin_rm_err"] = fin_job
+        with patch.object(self.server.storage, "remove_cloud_video_job", side_effect=OSError("disk busy")):
+            self.server.video_jobs._finalize_downloaded_video(
+                "vjob_fin_rm_err",
+                fin_job,
+                threading.Event(),
+                VideoGenResult(
+                    mp4_path=fin_mp4,
+                    duration_sec=2,
+                    resolution="720P",
+                    has_audio=False,
+                    provider="dashscope_wan",
+                    model="wan2.6-i2v-flash",
+                    task_id="tid_fin_rm_err",
+                    elapsed_sec=0.1,
+                    bytes_size=len(self.mp4_bytes),
+                ),
+                fin_mp4,
+                fin_mp4.name,
+                int(time.time()),
+                "finrm1",
+                {"charIds": ["naiwa"], "label": "收尾容错", "ffmpegPath": None, "autoGif": False, "mode": "t2v"},
+                lambda c, t, m: None,
+            )
+        self.assertEqual(fin_job["status"], "completed")
+        self.assertEqual(len(fin_job["items"]), 1)
+
+        # 4. submit_video_generation rolls back queued job & empty run if _pool.submit raises RuntimeError
+        requests.put(
+            f"{self.base}/api/settings",
+            json={
+                "video_provider": "dashscope_wan",
+                "video_api_base": f"{self.mock.base}/api/v1",
+                "video_api_key": "sk-vshut-12345678",
+                "video_model": "wan2.6-t2v",
+            },
+            timeout=5,
+        ).raise_for_status()
+        s_vshut = requests.post(f"{self.base}/api/sessions", json={"title": "视频停机回滚", "charIds": ["naiwa"]}, timeout=5).json()
+        with patch.object(
+            self.server.video_jobs._pool,
+            "submit",
+            side_effect=RuntimeError("cannot schedule new futures after shutdown"),
+        ):
+            r_vshut = requests.post(
+                f"{self.base}/api/video/generate",
+                json={"sessionId": s_vshut["id"], "mode": "t2v", "model": "wan2.6-t2v", "durationSec": 5},
+                timeout=5,
+            )
+        self.assertEqual(r_vshut.status_code, 400)
+        self.assertEqual(self.server.storage.get_session(s_vshut["id"])["runs"], [])
+
+    def test_wave2_hls_shutdown_pause_ads_and_runtime_error_http_codes(self) -> None:
+        from app.video_backends import VideoGenResult
+
+        sid = self.server.storage.list_sessions()[0]["id"]
+        _, rid, _, _ = self.server.storage.begin_run_in_session(sid, {"kind": "video", "charIds": ["naiwa"]})
+
+        # 1. Shutdown pause during HLS pre-remux MUST NOT poison local_mp4_path with raw .m3u8 text
+        hls_jid = "vjob_hls_shut_pause"
+        hls_mp4 = self.server.storage.outputs_dir / "vid_hls_raw.mp4"
+        hls_mp4.write_text("#EXTM3U\n#EXT-X-VERSION:3\nseg0.ts\n", encoding="utf-8")
+        # _resolve_valid_local_mp4 must also reject #EXTM3U files and NTFS ADS colons
+        self.assertIsNone(self.server.video_jobs._resolve_valid_local_mp4(hls_mp4.name))
+        self.assertIsNone(self.server.video_jobs._resolve_valid_local_mp4("vid_ok.mp4:stream"))
+
+        self.server.storage.save_cloud_video_job({
+            "job_id": hls_jid,
+            "task_id": "tid_hls_shut",
+            "provider": "dashscope_wan",
+            "model": "wan2.6-i2v-flash",
+            "api_base": f"{self.mock.base}/api/v1",
+            "submitted_at": time.time(),
+            "duration_sec": 2,
+            "session_id": sid,
+            "run_id": rid,
+        })
+        hls_job = {
+            "id": hls_jid,
+            "status": "running",
+            "sessionId": sid,
+            "runId": rid,
+            "sourceWorkId": None,
+            "items": [],
+            "warnings": [],
+            "traceIds": {},
+            "remoteTaskId": "tid_hls_shut",
+            "cancelRequested": False,
+        }
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs[hls_jid] = hls_job
+            self.server.video_jobs._cancels[hls_jid] = threading.Event()
+
+        self.server.video_jobs._shutdown.set()
+        try:
+            with patch("app.server.find_ffmpeg_executable", return_value=None):
+                self.server.video_jobs._finalize_downloaded_video(
+                    hls_jid,
+                    hls_job,
+                    self.server.video_jobs._cancels[hls_jid],
+                    VideoGenResult(
+                        mp4_path=hls_mp4,
+                        duration_sec=2,
+                        resolution="720P",
+                        has_audio=False,
+                        provider="dashscope_wan",
+                        model="wan2.6-i2v-flash",
+                        task_id="tid_hls_shut",
+                        elapsed_sec=0.1,
+                        bytes_size=hls_mp4.stat().st_size,
+                        is_hls=True,
+                        source_url="https://cdn.example/master.m3u8",
+                    ),
+                    hls_mp4,
+                    hls_mp4.name,
+                    int(time.time()),
+                    "hlsshut",
+                    {"charIds": ["naiwa"], "label": "HLS暂停", "ffmpegPath": None, "autoGif": False, "mode": "t2v"},
+                    lambda c, t, m: None,
+                )
+        finally:
+            self.server.video_jobs._shutdown.clear()
+
+        self.assertEqual(hls_job["status"], "interrupted")
+        self.assertFalse(hls_mp4.exists())
+        saved_rec = next(r for r in self.server.storage.list_cloud_video_jobs() if r["job_id"] == hls_jid)
+        self.assertNotIn("local_mp4_path", saved_rec)
+        self.server.storage.remove_cloud_video_job(hls_jid)
+
+        # 2. Missing video API key on /api/video/generate returns 400 with Chinese guidance (never 500)
+        requests.put(
+            f"{self.base}/api/settings",
+            json={"clear_video_api_key": True, "video_api_base": "https://dashscope.aliyuncs.com/api/v1"},
+            timeout=5,
+        ).raise_for_status()
+        r_nokey = requests.post(
+            f"{self.base}/api/video/generate",
+            json={"mode": "t2v", "durationSec": 5},
+            timeout=5,
+        )
+        self.assertEqual(r_nokey.status_code, 400)
+        self.assertIn("视频接口", r_nokey.json()["error"])
+
+        # 3. Corrupt MP4 on /api/video/clip-gif & /api/works/<id>/caption returns 400 (never 500)
+        corrupt_mp4 = self.server.storage.outputs_dir / "corrupt_w2.mp4"
+        corrupt_mp4.write_bytes(b"not-a-valid-mp4")
+        self.server.storage.append_item_to_run(
+            sid,
+            rid,
+            {
+                "id": "wv_corrupt_w2",
+                "mediaType": "video",
+                "charId": "naiwa",
+                "label": "坏视频",
+                "image": "assets/showcase/rainy_store_naiwa.png",
+                "poster": "assets/showcase/rainy_store_naiwa.png",
+                "video": "data/outputs/corrupt_w2.mp4",
+                "gif": "",
+                "captionedImage": "",
+                "captionedVideo": "",
+                "captionedGif": "",
+                "starred": False,
+                "captionStyle": "none",
+                "captionText": "",
+                "captionConfig": None,
+            },
+        )
+        import contextlib
+        import unittest.mock as _umock
+        with contextlib.ExitStack() as stack:
+            if self.ffmpeg_exe is None:
+                stack.enter_context(_umock.patch("app.server.find_ffmpeg_executable", return_value=Path("ffmpeg")))
+                stack.enter_context(_umock.patch("app.video_transcoder.find_ffmpeg_executable", return_value=Path("ffmpeg")))
+                stack.enter_context(
+                    _umock.patch(
+                        "app.video_transcoder.probe_video_info",
+                        side_effect=RuntimeError("无法读取视频画面尺寸：corrupt_w2.mp4"),
+                    )
+                )
+            r_clip_bad = requests.post(
+                f"{self.base}/api/video/clip-gif",
+                json={"workId": "wv_corrupt_w2", "startSec": 0, "endSec": 1},
+                timeout=10,
+            )
+            self.assertEqual(r_clip_bad.status_code, 400)
+            self.assertIn("无法读取视频", r_clip_bad.json()["error"])
+
+            r_cap_bad = requests.post(
+                f"{self.base}/api/works/wv_corrupt_w2/caption",
+                json={"captionStyle": "blackbar", "captionText": "测试"},
+                timeout=10,
+            )
+            self.assertEqual(r_cap_bad.status_code, 400)
+            self.assertIn("无法读取视频", r_cap_bad.json()["error"])
+
 
 if __name__ == "__main__":
     unittest.main()
