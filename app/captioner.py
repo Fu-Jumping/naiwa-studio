@@ -8,7 +8,9 @@ import math
 import os
 import re
 import struct
+import tempfile
 import threading
+import time
 import unicodedata
 from pathlib import Path
 from typing import Any, Callable
@@ -136,11 +138,28 @@ def _ext_glyph_font_candidates() -> tuple[str, ...]:
     )
 
 
+_ZERO_WIDTH_NON_JOINERS = frozenset({"\u200b", "\u200c", "\ufeff", "\u2060"})
+_ZERO_WIDTH_FORMAT_CHARS = _ZERO_WIDTH_NON_JOINERS | frozenset({"\u200d"})
+
+
+def _clean_grapheme_for_render(g: str) -> str:
+    """Strip standalone zero-width format chars and dangling leading/trailing ZWJ so Pillow never draws tofu."""
+    if not g:
+        return ""
+    if g in _ZERO_WIDTH_FORMAT_CHARS:
+        return ""
+    if any(ch in _ZERO_WIDTH_FORMAT_CHARS for ch in g):
+        g = "".join(ch for ch in g if ch not in _ZERO_WIDTH_NON_JOINERS).strip("\u200d")
+    return g
+
+
 def _is_emoji_modifier_or_joiner(ch: str) -> bool:
     return (
         ch in ("\ufe0e", "\ufe0f", "\u200d", "\u20e3")
         or "\U0001f3fb" <= ch <= "\U0001f3ff"
+        or "\U000e0020" <= ch <= "\U000e007f"
         or unicodedata.combining(ch) != 0
+        or unicodedata.category(ch) in ("Mn", "Mc", "Me")
     )
 
 
@@ -185,7 +204,7 @@ def _iter_grapheme_ranges(text: str) -> list[tuple[int, int]]:
         start = i
         ch = text[i]
         i += 1
-        if ch == "\n":
+        if ch == "\n" or ch in _ZERO_WIDTH_FORMAT_CHARS:
             ranges.append((start, i))
             continue
         if _is_regional_indicator(ch) and i < n and _is_regional_indicator(text[i]):
@@ -194,12 +213,22 @@ def _iter_grapheme_ranges(text: str) -> list[tuple[int, int]]:
             nxt = text[i]
             if (
                 unicodedata.combining(nxt)
+                or unicodedata.category(nxt) in ("Mn", "Mc", "Me")
                 or nxt in ("\ufe0e", "\ufe0f", "\u20e3")
                 or "\U0001f3fb" <= nxt <= "\U0001f3ff"
+                or "\U000e0020" <= nxt <= "\U000e007f"
             ):
                 i += 1
-            elif nxt == "\u200d" and i + 1 < n and text[i + 1] != "\n":
-                i += 2
+            elif nxt == "\u200d":
+                if (
+                    i + 1 < n
+                    and text[i + 1] != "\n"
+                    and text[i + 1] not in _ZERO_WIDTH_FORMAT_CHARS
+                    and not text[i + 1].isspace()
+                ):
+                    i += 2
+                else:
+                    i += 1
             else:
                 break
         ranges.append((start, i))
@@ -347,29 +376,74 @@ def _font_supports_cjk(font: ImageFont.FreeTypeFont | ImageFont.ImageFont) -> bo
         return False
 
 
-def _font_has_glyph(font: ImageFont.FreeTypeFont | ImageFont.ImageFont, ch: str) -> bool:
+def _font_cache_id(
+    font: ImageFont.ImageFont,
+    cache: dict[Any, Any] | None = None,
+) -> Any:
+    """Build a collision-free cache identity for a Pillow font (safe against GC `id()` reuse)."""
+    path = getattr(font, "path", None)
+    size = getattr(font, "size", None)
+    index = getattr(font, "index", 0)
+    encoding = getattr(font, "encoding", "")
+    layout = getattr(font, "layout_engine", None)
+    if isinstance(path, (str, bytes, os.PathLike)):
+        norm_path = os.fspath(path) if isinstance(path, os.PathLike) else path
+        return ("ft", norm_path, size, index, encoding, layout)
+    # In-memory / BytesIO fonts (e.g. ImageFont.load_default(size=...)): pin in cache so id() cannot be reused
+    if cache is not None:
+        refs = cache.get("__font_refs__")
+        if refs is None:
+            refs = {}
+            cache["__font_refs__"] = refs
+        refs[id(font)] = font
+    return ("obj", id(font), size, index, encoding, layout)
+
+
+def _font_has_glyph(
+    font: ImageFont.FreeTypeFont | ImageFont.ImageFont,
+    ch: str,
+    cache: dict[Any, Any] | None = None,
+) -> bool:
     if not isinstance(font, ImageFont.FreeTypeFont):
         return False
+    font_id = _font_cache_id(font, cache) if cache is not None else None
+    glyph_key = ("__has_glyph__", font_id, ch)
+    if cache is not None and glyph_key in cache:
+        return bool(cache[glyph_key])
     try:
-        notdef = font.getmask("\uffff")
-        notdef_bytes = bytes(notdef)
+        notdef_key = ("__notdef__", font_id)
+        if cache is not None and notdef_key in cache:
+            notdef_size, notdef_bytes = cache[notdef_key]
+        else:
+            notdef = font.getmask("\uffff")
+            notdef_size, notdef_bytes = notdef.size, bytes(notdef)
+            if cache is not None:
+                cache[notdef_key] = (notdef_size, notdef_bytes)
         if len(ch) == 1:
             sample = font.getmask(ch)
-            if sample.size[0] <= 0 or sample.size[1] <= 0:
-                return False
-            if sample.size == notdef.size and bytes(sample) == notdef_bytes:
-                return False
-            return True
-        bases = [c for c in ch if not _is_emoji_modifier_or_joiner(c)]
-        if not bases:
-            return True
-        for base in bases:
-            sample = font.getmask(base)
-            if sample.size[0] <= 0 or sample.size[1] <= 0:
-                return False
-            if sample.size == notdef.size and bytes(sample) == notdef_bytes:
-                return False
-        return True
+            ok = not (
+                sample.size[0] <= 0
+                or sample.size[1] <= 0
+                or (sample.size == notdef_size and bytes(sample) == notdef_bytes)
+            )
+        else:
+            bases = [c for c in ch if not _is_emoji_modifier_or_joiner(c)]
+            if not bases:
+                ok = True
+            else:
+                ok = True
+                for base in bases:
+                    sample = font.getmask(base)
+                    if (
+                        sample.size[0] <= 0
+                        or sample.size[1] <= 0
+                        or (sample.size == notdef_size and bytes(sample) == notdef_bytes)
+                    ):
+                        ok = False
+                        break
+        if cache is not None:
+            cache[glyph_key] = ok
+        return ok
     except Exception:
         return False
 
@@ -425,30 +499,52 @@ def _resolve_glyph_font(
     if not grapheme or grapheme.isspace() or (len(grapheme) == 1 and ord(grapheme[0]) < 128):
         return primary_key, grapheme, primary_font, primary_is_ft, primary_supports_cjk, primary_needs_synth, False
 
+    font_id = _font_cache_id(primary_font, font_cache) if font_cache is not None else None
+    cache_key = (
+        "__glyph_font__",
+        grapheme,
+        font_id,
+        size,
+        font_family,
+        bool(bold),
+        bool(primary_is_ft),
+        bool(primary_supports_cjk),
+        bool(primary_needs_synth),
+    )
+    if font_cache is not None and cache_key in font_cache:
+        return font_cache[cache_key]
+
+    def _finish(
+        result: tuple[str, str, ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool, bool, bool],
+    ) -> tuple[str, str, ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool, bool, bool]:
+        if font_cache is not None:
+            font_cache[cache_key] = result
+        return result
+
     prefer_emoji = _grapheme_prefers_color_emoji(grapheme)
-    primary_has = _font_has_glyph(primary_font, grapheme)
+    primary_has = _font_has_glyph(primary_font, grapheme, cache=font_cache)
     if primary_has and not (prefer_emoji and ("\ufe0f" in grapheme or ord(grapheme[0]) >= 0x1F000)):
-        return primary_key, grapheme, primary_font, primary_is_ft, primary_supports_cjk, primary_needs_synth, False
+        return _finish((primary_key, grapheme, primary_font, primary_is_ft, primary_supports_cjk, primary_needs_synth, False))
 
     if prefer_emoji:
         for em_path, em_font in _load_fallback_fonts(size, "emoji", font_cache):
-            if _font_has_glyph(em_font, grapheme):
+            if _font_has_glyph(em_font, grapheme, cache=font_cache):
                 render_g = grapheme.replace("\ufe0f", "")
-                return f"emoji:{em_path}", (render_g or grapheme), em_font, True, True, False, True
+                return _finish((f"emoji:{em_path}", (render_g or grapheme), em_font, True, True, False, True))
 
     if primary_has:
-        return primary_key, grapheme, primary_font, primary_is_ft, primary_supports_cjk, primary_needs_synth, False
+        return _finish((primary_key, grapheme, primary_font, primary_is_ft, primary_supports_cjk, primary_needs_synth, False))
 
     for ext_path, ext_font in _load_fallback_fonts(size, "ext", font_cache):
-        if _font_has_glyph(ext_font, grapheme):
-            return f"ext:{ext_path}", grapheme, ext_font, True, True, bool(bold), False
+        if _font_has_glyph(ext_font, grapheme, cache=font_cache):
+            return _finish((f"ext:{ext_path}", grapheme, ext_font, True, True, bool(bold), False))
 
     for em_path, em_font in _load_fallback_fonts(size, "emoji", font_cache):
-        if _font_has_glyph(em_font, grapheme):
+        if _font_has_glyph(em_font, grapheme, cache=font_cache):
             render_g = grapheme.replace("\ufe0f", "")
-            return f"emoji:{em_path}", (render_g or grapheme), em_font, True, True, False, True
+            return _finish((f"emoji:{em_path}", (render_g or grapheme), em_font, True, True, False, True))
 
-    return primary_key, grapheme, primary_font, primary_is_ft, primary_supports_cjk, primary_needs_synth, False
+    return _finish((primary_key, grapheme, primary_font, primary_is_ft, primary_supports_cjk, primary_needs_synth, False))
 
 
 def _text_needs_glyph_fallback(
@@ -569,24 +665,37 @@ def _safe_text_for_font(
     text: str,
     supports_cjk: bool,
     font: ImageFont.ImageFont | None = None,
+    fallback: str = "Meme",
 ) -> str:
     if supports_cjk:
+        if any(ch in _ZERO_WIDTH_FORMAT_CHARS for ch in text):
+            cleaned = "".join(_clean_grapheme_for_render(g) for g in _split_graphemes(text))
+            return cleaned or fallback
         return text
-    # Fonts without CJK glyph coverage check glyph availability before replacing with "?"
+    # Fonts without CJK glyph coverage check glyph availability per grapheme cluster before replacing with "?"
     if font is not None and isinstance(font, ImageFont.FreeTypeFont):
         glyph_ok: dict[str, bool] = {}
         out: list[str] = []
-        for ch in text:
-            if ord(ch) < 128 or ch.isspace():
-                out.append(ch)
+        for raw_g in _split_graphemes(text):
+            g = _clean_grapheme_for_render(raw_g)
+            if not g:
                 continue
-            if ch not in glyph_ok:
-                glyph_ok[ch] = _font_has_glyph(font, ch)
-            out.append(ch if glyph_ok[ch] else "?")
+            if (len(g) == 1 and ord(g) < 128) or g.isspace():
+                out.append(g)
+                continue
+            if g not in glyph_ok:
+                glyph_ok[g] = _font_has_glyph(font, g)
+            out.append(g if glyph_ok[g] else "?")
         cleaned = "".join(out)
     else:
-        cleaned = "".join(ch if ord(ch) < 256 else "?" for ch in text)
-    return cleaned or "Meme"
+        out_fb: list[str] = []
+        for raw_g in _split_graphemes(text):
+            g = _clean_grapheme_for_render(raw_g)
+            if not g:
+                continue
+            out_fb.append(g if (len(g) == 1 and ord(g) < 256) else "?")
+        cleaned = "".join(out_fb)
+    return cleaned or fallback
 
 
 def _parse_clamped_float(val: Any, default: float, lo: float, hi: float, field_name: str) -> float:
@@ -937,7 +1046,7 @@ def normalize_caption_config(
     else:
         eff_text = _clean_text_value(cfg.get("text"), _MAX_TEXT_LEN, max_lines=_MAX_LINES)
 
-    sub_text = _clean_text_value(cfg.get("subText"), _MAX_SUBTEXT_LEN)
+    sub_text = _clean_text_value(cfg.get("subText"), _MAX_SUBTEXT_LEN, max_lines=_MAX_LINES)
     text_spans = _normalize_text_spans(cfg.get("textSpans"), len(eff_text))
     sub_text_spans = _normalize_text_spans(cfg.get("subTextSpans"), len(sub_text))
 
@@ -999,9 +1108,22 @@ def normalize_caption_config(
         if len(raw_extra) > _MAX_EXTRA_LAYERS:
             raise ValueError(f"附加文字贴纸最多支持 {_MAX_EXTRA_LAYERS} 个")
         extra_layers = []
+        used_extra_ids: set[str] = set()
         for idx, item in enumerate(raw_extra):
             norm_item = _normalize_extra_layer(item, idx)
             if norm_item is not None:
+                base_id = norm_item["id"]
+                cand_id = base_id
+                if cand_id in used_extra_ids:
+                    suffix = 2
+                    while True:
+                        tag = f"_{suffix}"
+                        cand_id = f"{base_id[: max(1, 40 - len(tag))]}{tag}"
+                        if cand_id not in used_extra_ids:
+                            break
+                        suffix += 1
+                    norm_item["id"] = cand_id
+                used_extra_ids.add(cand_id)
                 extra_layers.append(norm_item)
 
     return {
@@ -1158,14 +1280,17 @@ def _truncate_line_to_width(
     max_width: int,
     stroke_width: int = 0,
 ) -> str:
-    prefix = line[:-1] if len(line) > 1 else ""
-    cand = f"{prefix}…" if prefix else line
-    while len(prefix) > 0:
+    graphemes = _split_graphemes(line)
+    if len(graphemes) <= 1:
+        return line
+    prefix = graphemes[:-1]
+    cand = f"{''.join(prefix)}…"
+    while prefix:
         bb = _measure_text(draw, cand, font, stroke_width=stroke_width)
         if (bb[2] - bb[0]) <= max_width:
             return cand
-        prefix = prefix[:-1]
-        cand = f"{prefix}…" if prefix else "…"
+        prefix.pop()
+        cand = f"{''.join(prefix)}…" if prefix else "…"
     return cand
 
 
@@ -1221,14 +1346,11 @@ def _fit_font_and_lines(
         size = max(safe_min, next_size if next_size < size else size - 1)
 
 
-def _map_vertical_char(ch: str, font: ImageFont.ImageFont, glyph_cache: dict[tuple[int, str], bool]) -> str:
+def _map_vertical_char(ch: str, font: ImageFont.ImageFont, glyph_cache: dict[Any, Any]) -> str:
     mapped = _VERTICAL_PUNCT_MAP.get(ch)
     if not mapped:
         return ch
-    key = (id(font), mapped)
-    if key not in glyph_cache:
-        glyph_cache[key] = _font_has_glyph(font, mapped)
-    return mapped if glyph_cache[key] else ch
+    return mapped if _font_has_glyph(font, mapped, cache=glyph_cache) else ch
 
 
 def _layout_vertical_columns(
@@ -1238,7 +1360,7 @@ def _layout_vertical_columns(
     font_size: int,
     stroke_width: int,
     max_col_height: int,
-    glyph_cache: dict[tuple[int, str], bool],
+    glyph_cache: dict[Any, Any],
 ) -> tuple[list[list[tuple[str, tuple[int, int, int, int], int, int]]], list[int], int, int, int, int]:
     """Layout text top-to-bottom, right-to-left columns.
 
@@ -1258,7 +1380,10 @@ def _layout_vertical_columns(
         graphemes = _split_graphemes(para)
         cur_col: list[tuple[str, tuple[int, int, int, int], int, int]] = []
         cur_h = 0
-        for g in graphemes:
+        for raw_g in graphemes:
+            g = _clean_grapheme_for_render(raw_g)
+            if not g:
+                continue
             if g.isspace():
                 if not cur_col:
                     continue
@@ -1345,14 +1470,14 @@ def _fit_vertical_font_and_cols(
     size = max(safe_min, int(base_size))
     max_w = max(20, int(max_width))
     max_h = max(safe_min + 2, int(max_col_height))
-    glyph_cache: dict[tuple[int, str], bool] = {}
+    cache = font_cache if font_cache is not None else {}
 
     while True:
-        font, supports_stroke, supports_cjk = _load_font(size, font_family=font_family, cache=font_cache)
+        font, supports_stroke, supports_cjk = _load_font(size, font_family=font_family, cache=cache)
         sw = _calc_stroke_width(size, stroke_ratio, stroke_scale, supports_stroke)
         safe_txt = _safe_text_for_font(text, supports_cjk, font=font)
         cols, col_hs, col_w, col_gap, total_w, block_h = _layout_vertical_columns(
-            draw, safe_txt, font, size, sw, max_h, glyph_cache
+            draw, safe_txt, font, size, sw, max_h, cache
         )
         if (total_w <= max_w and block_h <= max_h) or size <= safe_min:
             # Hard-cap column count if tiny canvas cannot fit all columns horizontally
@@ -1433,6 +1558,36 @@ def _composite_rounded_fill(
     pdraw = ImageDraw.Draw(patch)
     pdraw.rounded_rectangle([0, 0, pw - 1, ph - 1], radius=radius, fill=fill_rgba)
     _safe_alpha_composite(canvas, patch, x0, y0)
+
+
+def _composite_rect_outline(
+    canvas: Image.Image,
+    box: tuple[int, int, int, int],
+    outline_rgba: tuple[int, int, int, int],
+) -> None:
+    """Alpha-composite a crisp 1px rectangle outline onto `canvas` without overwriting underlying alpha."""
+    if outline_rgba[3] <= 0:
+        return
+    cw, ch = canvas.size
+    x0, y0, x1, y1 = box
+    if x1 < x0 or y1 < y0:
+        return
+    hx0 = max(0, x0)
+    hx1 = min(cw - 1, x1)
+    if hx1 >= hx0:
+        h_strip = Image.new("RGBA", (hx1 - hx0 + 1, 1), outline_rgba)
+        if 0 <= y0 < ch:
+            canvas.alpha_composite(h_strip, (hx0, y0))
+        if y1 != y0 and 0 <= y1 < ch:
+            canvas.alpha_composite(h_strip, (hx0, y1))
+    vy0 = max(0, y0 + 1)
+    vy1 = min(ch - 1, y1 - 1)
+    if vy1 >= vy0:
+        v_strip = Image.new("RGBA", (1, vy1 - vy0 + 1), outline_rgba)
+        if 0 <= x0 < cw:
+            canvas.alpha_composite(v_strip, (x0, vy0))
+        if x1 != x0 and 0 <= x1 < cw:
+            canvas.alpha_composite(v_strip, (x1, vy0))
 
 
 def _draw_text_lines_with_stroke(
@@ -1657,15 +1812,20 @@ def _build_rich_run(
         sw = _calc_stroke_width(run_size, stroke_ratio, stroke_scale, is_ft)
         synth_dx, synth_sw = _synth_bold_params(run_size, needs_synth, is_ft)
         outer_sw = sw + synth_sw
-        safe_txt = _safe_text_for_font(text, supports_cjk, font=font)
-    bb = _measure_text(draw, safe_txt, font, stroke_width=outer_sw)
-    if synth_dx > 0:
-        bb = (bb[0], bb[1], bb[2] + synth_dx, bb[3])
-    asc, desc = _font_metrics(font, run_size, bb)
-    try:
-        adv = float(font.getlength(safe_txt)) + float(synth_dx)
-    except Exception:
-        adv = float(max(0, bb[2] - bb[0]))
+        safe_txt = _safe_text_for_font(text, supports_cjk, font=font, fallback="")
+    if not safe_txt:
+        bb = (0, 0, 0, 0)
+        asc, desc = _font_metrics(font, run_size, bb)
+        adv = 0.0
+    else:
+        bb = _measure_text(draw, safe_txt, font, stroke_width=outer_sw)
+        if synth_dx > 0:
+            bb = (bb[0], bb[1], bb[2] + synth_dx, bb[3])
+        asc, desc = _font_metrics(font, run_size, bb)
+        try:
+            adv = float(font.getlength(safe_txt)) + float(synth_dx)
+        except Exception:
+            adv = float(max(0, bb[2] - bb[0]))
     return {
         "text": safe_txt,
         "scale": scale,
@@ -2014,6 +2174,8 @@ def _draw_rich_lines(
         line_x = _aligned_x(inner_left, inner_w, ln["width"], align) - ln["min_x"]
         baseline_y = cur_y + ln["top_pad"]
         for rx, r in ln["runs"]:
+            if not r["text"]:
+                continue
             r_col = r.get("color") or ""
             r_fill = _hex_to_rgba(r_col, fill_rgba[:3], fill_rgba[3]) if r_col else fill_rgba
             r_stroke = _contrast_stroke_for_text(r_fill) if (auto_contrast_stroke and r_col) else stroke_rgba
@@ -2071,7 +2233,7 @@ def _layout_vertical_rich_columns(
     stroke_scale: float,
     max_col_height: int,
     font_cache: dict[Any, Any],
-    glyph_cache: dict[tuple[int, str], bool],
+    glyph_cache: dict[Any, Any],
 ) -> tuple[list[list[dict[str, Any]]], list[int], list[int], int, int, int]:
     """Layout mixed-size/color/font/bold vertical columns top-to-bottom, right-to-left along center spines."""
     max_h_lim = max(base_size + 4, int(max_col_height))
@@ -2094,7 +2256,10 @@ def _layout_vertical_rich_columns(
         cur_col: list[dict[str, Any]] = []
         cur_h = 0
         cur_w = base_size
-        for g, g_sc, g_col, g_fnt, g_bld in para_items:
+        for raw_g, g_sc, g_col, g_fnt, g_bld in para_items:
+            g = _clean_grapheme_for_render(raw_g)
+            if not g:
+                continue
             g_size = max(10, int(round(base_size * g_sc)))
             p_font, p_is_ft, p_supports_cjk, p_needs_synth = _load_font_styled(
                 g_size, font_family=g_fnt, bold=g_bld, cache=font_cache
@@ -2111,7 +2276,9 @@ def _layout_vertical_rich_columns(
                 g_sw = _calc_stroke_width(g_size, stroke_ratio, stroke_scale, g_is_ft)
                 synth_dx, synth_sw = _synth_bold_params(g_size, needs_synth, g_is_ft)
                 outer_sw = g_sw + synth_sw
-                safe_g = _safe_text_for_font(r_g, supports_cjk, font=g_font)
+                safe_g = _safe_text_for_font(r_g, supports_cjk, font=g_font, fallback="")
+                if not safe_g:
+                    continue
             char_gap = max(1, int(round(g_size * 0.08)))
 
             if g.isspace():
@@ -2170,7 +2337,7 @@ def _layout_vertical_rich_columns(
 
     if not columns:
         g_font, g_is_ft, _, _ = _load_font_styled(base_size, font_family="sans", bold=False, cache=font_cache)
-        columns = [[{"glyph": " ", "color": "", "bbox": (0, 0, 0, 0), "cell_h": base_size, "adv": base_size, "font": g_font, "is_ft": g_is_ft, "sw": 0, "synth_dx": 0, "synth_sw": 0, "outer_sw": 0}]]
+        columns = [[{"glyph": " ", "color": "", "bbox": (0, 0, 0, 0), "cell_h": base_size, "adv": base_size, "font": g_font, "is_ft": g_is_ft, "is_color": False, "sw": 0, "synth_dx": 0, "synth_sw": 0, "outer_sw": 0}]]
         col_widths = [base_size]
 
     col_heights = [sum(it["adv"] for it in col[:-1]) + col[-1]["cell_h"] for col in columns]
@@ -2198,12 +2365,11 @@ def _fit_vertical_rich_cols(
     max_w = max(20, int(max_width))
     max_h = max(safe_min + 2, int(max_col_height))
     cache = font_cache if font_cache is not None else {}
-    glyph_cache: dict[tuple[int, str], bool] = {}
     char_styles = _expand_char_styles(len(text), spans, base_font=font_family, base_bold=font_bold)
 
     while True:
         cols, col_ws, col_hs, col_gap, total_w, block_h = _layout_vertical_rich_columns(
-            draw, text, char_styles, size, stroke_ratio, stroke_scale, max_h, cache, glyph_cache
+            draw, text, char_styles, size, stroke_ratio, stroke_scale, max_h, cache, cache
         )
         if (total_w <= max_w and block_h <= max_h) or size <= safe_min:
             if total_w > max_w and len(cols) > 1:
@@ -2544,10 +2710,11 @@ def _draw_redbar(
                 ),
             )
         _composite_rounded_fill(canvas, (left, top, left + box_w, top + box_h), radius, fill_rgba)
+        vert_left = left + ((box_w - text_w) // 2 if text_w > box_w else max(2, (box_w - text_w) // 2))
         _draw_vert_block(
             canvas, blk,
-            left + max(2, (box_w - text_w) // 2),
-            top + max(2, (box_h - total_text_h) // 2),
+            vert_left,
+            top + max(0, (box_h - total_text_h) // 2),
             text_w, total_text_h, cfg["align"], text_rgba, stroke_rgba,
             auto_contrast_stroke=True,
         )
@@ -2591,9 +2758,10 @@ def _draw_redbar(
         )
     _composite_rounded_fill(canvas, (left, top, left + box_w, top + box_h), radius, fill_rgba)
 
-    inner_w = max(1, box_w - pad_x * 2)
+    eff_pad_x = min(pad_x, max(0, (box_w - 1) // 2))
+    inner_w = max(1, box_w - eff_pad_x * 2)
     cur_y = max(top + 2, top + (box_h - total_text_h) // 2)
-    _draw_horiz_block(canvas, blk, left + pad_x, inner_w, cur_y, cfg["align"], text_rgba, stroke_rgba, auto_contrast_stroke=True)
+    _draw_horiz_block(canvas, blk, left + eff_pad_x, inner_w, cur_y, cfg["align"], text_rgba, stroke_rgba, auto_contrast_stroke=True)
 
     return (left, top, box_w, box_h, margin, margin)
 
@@ -2609,7 +2777,7 @@ def _draw_topstroke(
     scale = float(cfg["fontScale"])
     stroke_scale = float(cfg.get("strokeScale", 1.0))
     is_vert = cfg.get("textDir") == "vertical"
-    margin = max(8, int(round(short * 0.036)))
+    margin = min(max(8, int(round(short * 0.036))), max(0, (short - 4) // 4))
 
     fill_rgba = _hex_to_rgba(cfg["textColor"], (255, 255, 255), 255)
     stroke_rgba = _hex_to_rgba(cfg["accentColor"], (10, 12, 16), 255)
@@ -2632,13 +2800,14 @@ def _draw_topstroke(
         text_w, total_h = blk["width"], blk["height"]
         pad_x = max(2, stroke_pad + 2) if stroke_pad > 0 else 2
         pad_y = max(2, stroke_pad + 2) if stroke_pad > 0 else 2
-        box_w = min(w - margin * 2, text_w + pad_x * 2)
-        box_h = min(h - margin * 2, total_h + pad_y * 2)
+        box_w = max(1, min(max(1, w - margin * 2), text_w + pad_x * 2))
+        box_h = max(1, min(max(1, h - margin * 2), total_h + pad_y * 2))
         left, top = _anchor_pos(w, h, box_w, box_h, margin, margin, float(cfg["posX"]), float(cfg["posY"]))
+        vert_left = left + ((box_w - text_w) // 2 if text_w > box_w else max(1, (box_w - text_w) // 2))
         _draw_vert_block(
             canvas, blk,
-            left + max(1, (box_w - text_w) // 2),
-            top + max(1, (box_h - total_h) // 2),
+            vert_left,
+            top + max(0, (box_h - total_h) // 2),
             text_w, total_h, cfg["align"], fill_rgba, stroke_rgba,
             shadow_alpha=shadow_a, shadow_blur=blur_r, shadow_offset=(0, max(1, blur_r // 2)),
         )
@@ -2658,12 +2827,13 @@ def _draw_topstroke(
     text_w, total_h = blk["width"], blk["height"]
     pad_x = max(2, stroke_pad + 2) if stroke_pad > 0 else 2
     pad_y = max(1, stroke_pad) if stroke_pad > 0 else 1
-    box_w = min(w - margin * 2, text_w + pad_x * 2)
-    box_h = min(h - margin * 2, total_h + pad_y * 2)
+    box_w = max(1, min(max(1, w - margin * 2), text_w + pad_x * 2))
+    box_h = max(1, min(max(1, h - margin * 2), total_h + pad_y * 2))
     left, top = _anchor_pos(w, h, box_w, box_h, margin, margin, float(cfg["posX"]), float(cfg["posY"]))
 
+    eff_pad_x = min(pad_x, max(0, (box_w - 1) // 2))
     _draw_horiz_block(
-        canvas, blk, left + pad_x, max(1, box_w - pad_x * 2),
+        canvas, blk, left + eff_pad_x, max(1, box_w - eff_pad_x * 2),
         top + max(1, (box_h - total_h) // 2), cfg["align"], fill_rgba, stroke_rgba,
         shadow_alpha=shadow_a, shadow_blur=blur_r, shadow_offset=(0, max(1, blur_r // 2)),
     )
@@ -2681,7 +2851,7 @@ def _draw_bottom_sub(
     scale = float(cfg["fontScale"])
     stroke_scale = float(cfg.get("strokeScale", 1.0))
     is_vert = cfg.get("textDir") == "vertical"
-    margin = max(8, int(round(short * 0.036)))
+    margin = min(max(8, int(round(short * 0.036))), max(0, (short - 4) // 4))
     has_bg = float(cfg["bgOpacity"]) > 0.01
     has_sub = bool(cfg.get("subText"))
     main_fill = _hex_to_rgba(cfg["textColor"], (250, 204, 21), 255)
@@ -2723,39 +2893,45 @@ def _draw_bottom_sub(
 
         content_w = m_tw + (sub_block_gap + s_blk["width"] if s_blk else 0)
         content_h = max(m_th, s_blk["height"] if s_blk else 0)
-        box_w = min(w - margin * 2, content_w + pad_x * 2)
-        box_h = min(h - margin * 2, content_h + pad_y * 2)
+        box_w = max(1, min(max(1, w - margin * 2), content_w + pad_x * 2))
+        box_h = max(1, min(max(1, h - margin * 2), content_h + pad_y * 2))
         left, top = _anchor_pos(w, h, box_w, box_h, margin, margin, float(cfg["posX"]), float(cfg["posY"]))
 
         if bg_alpha > 2:
             bg_rgba = _hex_to_rgba(cfg["accentColor"], (12, 14, 18), bg_alpha)
-            radius = max(7, int(round(m_size * 0.28)))
-            blur_r = max(2, min(8, int(round(short * 0.006))))
-            shadow_a = int(round(88 * (bg_alpha / 255.0)))
-            _composite_shadow_patch(
-                canvas,
-                (left, top, left + box_w, top + box_h),
-                blur_radius=blur_r,
-                offset=(0, 2),
-                color=(0, 0, 0, shadow_a),
-                painter=lambda pd, dx, dy: pd.rounded_rectangle(
-                    [left + dx, top + dy, left + box_w + dx, top + box_h + dy],
-                    radius=radius,
-                    fill=(0, 0, 0, shadow_a),
-                ),
-            )
+            radius = max(0, min(max(7, int(round(m_size * 0.28))), box_w // 2, box_h // 2))
+            if box_w >= 2 and box_h >= 2:
+                blur_r = max(2, min(8, int(round(short * 0.006))))
+                shadow_a = int(round(88 * (bg_alpha / 255.0)))
+                _composite_shadow_patch(
+                    canvas,
+                    (left, top, left + box_w, top + box_h),
+                    blur_radius=blur_r,
+                    offset=(0, 2),
+                    color=(0, 0, 0, shadow_a),
+                    painter=lambda pd, dx, dy: pd.rounded_rectangle(
+                        [left + dx, top + dy, left + box_w - 1 + dx, top + box_h - 1 + dy],
+                        radius=radius,
+                        fill=(0, 0, 0, shadow_a),
+                    ),
+                )
             _composite_rounded_fill(canvas, (left, top, left + box_w, top + box_h), radius, bg_rgba)
 
-        inner_left = left + max(1, (box_w - content_w) // 2)
-        inner_top = top + max(1, (box_h - content_h) // 2)
-        main_left = inner_left + (s_blk["width"] + sub_block_gap if s_blk else 0)
+        inner_top = top + max(0, (box_h - content_h) // 2)
+        if content_w <= box_w:
+            inner_left = left + max(1, (box_w - content_w) // 2) if (box_w - content_w) >= 2 else left + (box_w - content_w) // 2
+            main_left = inner_left + (s_blk["width"] + sub_block_gap if s_blk else 0)
+            sub_left = inner_left
+        else:
+            main_left = left + (box_w - m_tw) // 2
+            sub_left = main_left - sub_block_gap - s_blk["width"] if s_blk else left
         _draw_vert_block(
             canvas, m_blk, main_left, inner_top, m_tw, content_h, cfg["align"],
             main_fill, stroke_rgba, shadow_alpha=shadow_t, shadow_blur=blur_t, shadow_offset=(0, 2),
         )
         if s_blk is not None:
             _draw_vert_block(
-                canvas, s_blk, inner_left, inner_top, s_blk["width"], content_h, cfg["align"],
+                canvas, s_blk, sub_left, inner_top, s_blk["width"], content_h, cfg["align"],
                 sub_fill, stroke_rgba, shadow_alpha=shadow_t, shadow_blur=max(1, blur_t - 1), shadow_offset=(0, 1),
             )
         return (left, top, box_w, box_h, margin, margin)
@@ -2789,31 +2965,33 @@ def _draw_bottom_sub(
 
     content_w = max(m_w, s_blk_h["width"] if s_blk_h else 0)
     content_h = m_total_h + (sub_block_gap + s_blk_h["height"] if s_blk_h else 0)
-    box_w = min(w - margin * 2, content_w + pad_x * 2)
-    box_h = min(h - margin * 2, content_h + pad_y * 2)
+    box_w = max(1, min(max(1, w - margin * 2), content_w + pad_x * 2))
+    box_h = max(1, min(max(1, h - margin * 2), content_h + pad_y * 2))
     left, top = _anchor_pos(w, h, box_w, box_h, margin, margin, float(cfg["posX"]), float(cfg["posY"]))
 
     if bg_alpha > 2:
         bg_rgba = _hex_to_rgba(cfg["accentColor"], (12, 14, 18), bg_alpha)
-        radius = max(7, int(round(m_size * 0.28)))
-        blur_r = max(2, min(8, int(round(short * 0.006))))
-        shadow_a = int(round(88 * (bg_alpha / 255.0)))
-        _composite_shadow_patch(
-            canvas,
-            (left, top, left + box_w, top + box_h),
-            blur_radius=blur_r,
-            offset=(0, 2),
-            color=(0, 0, 0, shadow_a),
-            painter=lambda pd, dx, dy: pd.rounded_rectangle(
-                [left + dx, top + dy, left + box_w + dx, top + box_h + dy],
-                radius=radius,
-                fill=(0, 0, 0, shadow_a),
-            ),
-        )
+        radius = max(0, min(max(7, int(round(m_size * 0.28))), box_w // 2, box_h // 2))
+        if box_w >= 2 and box_h >= 2:
+            blur_r = max(2, min(8, int(round(short * 0.006))))
+            shadow_a = int(round(88 * (bg_alpha / 255.0)))
+            _composite_shadow_patch(
+                canvas,
+                (left, top, left + box_w, top + box_h),
+                blur_radius=blur_r,
+                offset=(0, 2),
+                color=(0, 0, 0, shadow_a),
+                painter=lambda pd, dx, dy: pd.rounded_rectangle(
+                    [left + dx, top + dy, left + box_w - 1 + dx, top + box_h - 1 + dy],
+                    radius=radius,
+                    fill=(0, 0, 0, shadow_a),
+                ),
+            )
         _composite_rounded_fill(canvas, (left, top, left + box_w, top + box_h), radius, bg_rgba)
 
-    inner_left = left + pad_x
-    inner_w = max(1, box_w - pad_x * 2)
+    eff_pad_x = min(pad_x, max(0, (box_w - 1) // 2))
+    inner_left = left + eff_pad_x
+    inner_w = max(1, box_w - eff_pad_x * 2)
     start_y = top + max(1, (box_h - content_h) // 2)
     _draw_horiz_block(
         canvas, m_blk, inner_left, inner_w, start_y, cfg["align"],
@@ -3007,16 +3185,18 @@ def _draw_bubble(
     _safe_alpha_composite(canvas, smooth, left - pad_ss, top - pad_ss)
 
     if vert_blk is not None:
+        vert_left = left + ((body_w - text_w) // 2 if text_w > body_w else max(2, (body_w - text_w) // 2))
         _draw_vert_block(
             canvas, vert_blk,
-            left + max(2, (body_w - text_w) // 2),
-            body_top + max(2, (body_h - total_text_h) // 2),
+            vert_left,
+            body_top + max(0, (body_h - total_text_h) // 2),
             text_w, total_text_h, cfg["align"], text_rgba, ink_rgba,
         )
     elif horiz_blk is not None:
+        eff_pad_x = min(pad_x, max(0, (body_w - 1) // 2))
         _draw_horiz_block(
             canvas, horiz_blk,
-            left + pad_x, max(1, body_w - pad_x * 2),
+            left + eff_pad_x, max(1, body_w - eff_pad_x * 2),
             max(body_top + 2, body_top + (body_h - total_text_h) // 2),
             cfg["align"], text_rgba, ink_rgba,
         )
@@ -3037,10 +3217,10 @@ def _draw_burst(
     stroke_scale = float(cfg.get("strokeScale", 1.0))
     is_vert = cfg.get("textDir") == "vertical"
 
-    margin = max(6, int(round(short * 0.03)))
+    margin = min(max(6, int(round(short * 0.03))), max(0, (short - 4) // 4))
     border_w = 0 if stroke_scale <= 0.001 else max(1, min(10, int(round(max(2.0, short * 0.0048) * stroke_scale))))
-    max_outer_w = max(56, w - margin * 2)
-    max_outer_h = max(56, h - margin * 2)
+    max_outer_w = max(1, w - margin * 2)
+    max_outer_h = max(1, h - margin * 2)
 
     text_spans = cfg.get("textSpans") or None
     font_bold = bool(cfg.get("fontBold", False))
@@ -3109,8 +3289,8 @@ def _draw_burst(
     max_ry = max(p[1] for p in rel_pts)
     span_w = max(1.0, max_rx - min_rx)
     span_h = max(1.0, max_ry - min_ry)
-    fit_x = min(1.0, (max_outer_w - border_w * 2) / span_w)
-    fit_y = min(1.0, (max_outer_h - border_w * 2) / span_h)
+    fit_x = min(1.0, max(1.0, max_outer_w - border_w * 2) / span_w)
+    fit_y = min(1.0, max(1.0, max_outer_h - border_w * 2) / span_h)
     fit_s = min(fit_x, fit_y)
     if fit_s < 1.0:
         # Gently compress spike protrusion while keeping valleys outside text box
@@ -3131,8 +3311,10 @@ def _draw_burst(
         min_ry = min(p[1] for p in rel_pts)
         max_ry = max(p[1] for p in rel_pts)
 
-    box_w = min(max_outer_w, max(36, int(math.ceil(max_rx - min_rx)) + border_w * 2))
-    box_h = min(max_outer_h, max(36, int(math.ceil(max_ry - min_ry)) + border_w * 2))
+    min_box_w = min(36, max_outer_w)
+    min_box_h = min(36, max_outer_h)
+    box_w = max(1, min(max_outer_w, max(min_box_w, int(math.ceil(max_rx - min_rx)) + border_w * 2)))
+    box_h = max(1, min(max_outer_h, max(min_box_h, int(math.ceil(max_ry - min_ry)) + border_w * 2)))
     left, top = _anchor_pos(w, h, box_w, box_h, margin, margin, float(cfg["posX"]), float(cfg["posY"]))
 
     # Center of the safe text cavity inside the polygon bounding box
@@ -3263,7 +3445,8 @@ def _draw_whitebar(
         if not cfg["accentColor"] and bg_alpha > 20:
             ImageDraw.Draw(bar_layer).line([(0, 0), (w, 0)], fill=(228, 231, 235, min(255, bg_alpha)), width=1)
         cur_y = max(0, (bar_h - total_text_h) // 2)
-        _draw_horiz_block(bar_layer, blk, pad_x, max(1, w - pad_x * 2), cur_y, cfg["align"], text_rgba, stroke_rgba, auto_contrast_stroke=True)
+        eff_pad_x = min(pad_x, max(0, (w - 1) // 2))
+        _draw_horiz_block(bar_layer, blk, eff_pad_x, max(1, w - eff_pad_x * 2), cur_y, cfg["align"], text_rgba, stroke_rgba, auto_contrast_stroke=True)
         canvas.alpha_composite(bar_layer, (0, bar_y0))
         return canvas, (0, bar_y0, w, bar_h)
 
@@ -3274,7 +3457,8 @@ def _draw_whitebar(
         ImageDraw.Draw(canvas).line([(0, h), (w, h)], fill=(228, 231, 235, 255), width=1)
 
     cur_y = h + (bar_h - total_text_h) // 2
-    _draw_horiz_block(canvas, blk, pad_x, max(1, w - pad_x * 2), cur_y, cfg["align"], text_rgba, stroke_rgba, auto_contrast_stroke=True)
+    eff_pad_x = min(pad_x, max(0, (w - 1) // 2))
+    _draw_horiz_block(canvas, blk, eff_pad_x, max(1, w - eff_pad_x * 2), cur_y, cfg["align"], text_rgba, stroke_rgba, auto_contrast_stroke=True)
 
     return canvas, (0, h, w, bar_h)
 
@@ -3337,12 +3521,13 @@ def _draw_blackbar(
         if bg_alpha > 0:
             canvas.alpha_composite(Image.new("RGBA", (w, top_bar_h), bg_rgba), (0, 0))
         bar_layer = Image.new("RGBA", (w, bottom_bar_h), bg_rgba if bg_alpha > 0 else (0, 0, 0, 0))
-        inner_w = max(1, w - pad_x * 2)
+        eff_pad_x = min(pad_x, max(0, (w - 1) // 2))
+        inner_w = max(1, w - eff_pad_x * 2)
         bar_y0 = h - bottom_bar_h
         cur_y = max(0, (bottom_bar_h - content_h) // 2)
-        _draw_horiz_block(bar_layer, m_blk, pad_x, inner_w, cur_y, cfg["align"], main_rgba, main_stroke, auto_contrast_stroke=True)
+        _draw_horiz_block(bar_layer, m_blk, eff_pad_x, inner_w, cur_y, cfg["align"], main_rgba, main_stroke, auto_contrast_stroke=True)
         if s_blk is not None:
-            _draw_horiz_block(bar_layer, s_blk, pad_x, inner_w, cur_y + m_total_h + sub_gap, cfg["align"], sub_rgba, sub_stroke, auto_contrast_stroke=True)
+            _draw_horiz_block(bar_layer, s_blk, eff_pad_x, inner_w, cur_y + m_total_h + sub_gap, cfg["align"], sub_rgba, sub_stroke, auto_contrast_stroke=True)
         canvas.alpha_composite(bar_layer, (0, bar_y0))
         return canvas, (0, bar_y0, w, bottom_bar_h)
 
@@ -3350,11 +3535,12 @@ def _draw_blackbar(
     canvas = Image.new("RGBA", (w, h + top_bar_h + bottom_bar_h), bg_rgba)
     canvas.alpha_composite(im, (0, top_bar_h))
 
-    inner_w = max(1, w - pad_x * 2)
+    eff_pad_x = min(pad_x, max(0, (w - 1) // 2))
+    inner_w = max(1, w - eff_pad_x * 2)
     cur_y = top_bar_h + h + (bottom_bar_h - content_h) // 2
-    _draw_horiz_block(canvas, m_blk, pad_x, inner_w, cur_y, cfg["align"], main_rgba, main_stroke, auto_contrast_stroke=True)
+    _draw_horiz_block(canvas, m_blk, eff_pad_x, inner_w, cur_y, cfg["align"], main_rgba, main_stroke, auto_contrast_stroke=True)
     if s_blk is not None:
-        _draw_horiz_block(canvas, s_blk, pad_x, inner_w, cur_y + m_total_h + sub_gap, cfg["align"], sub_rgba, sub_stroke, auto_contrast_stroke=True)
+        _draw_horiz_block(canvas, s_blk, eff_pad_x, inner_w, cur_y + m_total_h + sub_gap, cfg["align"], sub_rgba, sub_stroke, auto_contrast_stroke=True)
 
     return canvas, (0, top_bar_h + h, w, bottom_bar_h)
 
@@ -3436,18 +3622,22 @@ def _draw_polaroid(
                 if not cfg["accentColor"]
                 else (0, 0, 0, min(60, int(round(bg_alpha * 0.2))))
             )
-            ImageDraw.Draw(canvas).rectangle([win_x0 - 1, win_y0 - 1, win_x1 + 1, win_y1 + 1], outline=border_col, width=1)
+            _composite_rect_outline(canvas, (win_x0 - 1, win_y0 - 1, win_x1 + 1, win_y1 + 1), border_col)
 
         chin_top = h - bottom_pad
-        inner_left = side_pad + inner_text_pad_x
-        inner_w = max(1, max_text_w)
-        chin_layer = Image.new("RGBA", (w, bottom_pad), (0, 0, 0, 0))
-        cur_y = max(0, (bottom_pad - content_h) // 2)
-        _draw_horiz_block(chin_layer, m_blk, inner_left, inner_w, cur_y, cfg["align"], main_rgba, main_stroke, auto_contrast_stroke=True)
-        if s_blk is not None:
-            sub_align = "right" if (cfg["align"] == "left" and len(s_blk["lines"]) == 1) else cfg["align"]
-            _draw_horiz_block(chin_layer, s_blk, inner_left, inner_w, cur_y + m_total_h + sub_gap, sub_align, sub_rgba, sub_stroke, auto_contrast_stroke=True)
-        canvas.alpha_composite(chin_layer, (0, chin_top))
+        eff_pad_x = min(side_pad + inner_text_pad_x, max(0, (w - 1) // 2))
+        inner_left = eff_pad_x
+        inner_w = max(1, w - eff_pad_x * 2)
+        if bottom_pad > 0:
+            chin_layer = Image.new("RGBA", (w, bottom_pad), (0, 0, 0, 0))
+            cur_y = max(0, (bottom_pad - content_h) // 2)
+            _draw_horiz_block(chin_layer, m_blk, inner_left, inner_w, cur_y, cfg["align"], main_rgba, main_stroke, auto_contrast_stroke=True)
+            if s_blk is not None:
+                sub_align = "right" if (cfg["align"] == "left" and len(s_blk["lines"]) == 1) else cfg["align"]
+                _draw_horiz_block(chin_layer, s_blk, inner_left, inner_w, cur_y + m_total_h + sub_gap, sub_align, sub_rgba, sub_stroke, auto_contrast_stroke=True)
+            canvas.alpha_composite(chin_layer, (0, chin_top))
+        if bottom_pad <= 0:
+            return canvas, (0, 0, w, max(1, h))
         return canvas, (0, chin_top, w, bottom_pad)
 
     out_w = w + side_pad * 2
@@ -3457,11 +3647,12 @@ def _draw_polaroid(
     canvas.alpha_composite(im, (side_pad, top_pad))
 
     border_col = (224, 218, 208, 255) if not cfg["accentColor"] else (0, 0, 0, 32)
-    ImageDraw.Draw(canvas).rectangle([side_pad - 1, top_pad - 1, side_pad + w, top_pad + h], outline=border_col, width=1)
+    _composite_rect_outline(canvas, (side_pad - 1, top_pad - 1, side_pad + w, top_pad + h), border_col)
 
     chin_top = top_pad + h
-    inner_left = side_pad + inner_text_pad_x
-    inner_w = max(1, max_text_w)
+    eff_pad_x = min(side_pad + inner_text_pad_x, max(0, (out_w - 1) // 2))
+    inner_left = eff_pad_x
+    inner_w = max(1, out_w - eff_pad_x * 2)
     cur_y = chin_top + (bottom_pad - content_h) // 2
     _draw_horiz_block(canvas, m_blk, inner_left, inner_w, cur_y, cfg["align"], main_rgba, main_stroke, auto_contrast_stroke=True)
     if s_blk is not None:
@@ -3483,8 +3674,8 @@ def _draw_meme_duet(
     scale = float(cfg["fontScale"])
     stroke_scale = float(cfg.get("strokeScale", 1.0))
 
-    margin_x = max(10, int(round(w * 0.045)))
-    margin_y = max(8, int(round(short * 0.04)))
+    margin_x = min(max(10, int(round(w * 0.045))), max(0, (w - 4) // 4))
+    margin_y = min(max(8, int(round(short * 0.04))), max(0, (h - 4) // 4))
     max_text_w = max(24, w - margin_x * 2)
     max_zone_h = max(22, int(h * 0.28))
     base_size = max(20, int(round(short * 0.072 * scale)))
@@ -3499,6 +3690,7 @@ def _draw_meme_duet(
     top_text = str(cfg.get("text") or "").strip()
     bot_text = str(cfg.get("subText") or "").strip()
     font_bold = bool(cfg.get("fontBold", False))
+    inner_w = max(1, w - margin_x * 2)
 
     if top_text:
         t_blk = _fit_horiz_block(
@@ -3509,11 +3701,13 @@ def _draw_meme_duet(
         t_pad = _rich_max_stroke_pad(t_blk, stroke_scale, vertical=False)
         t_w, t_total_h = t_blk["width"], t_blk["height"]
         _draw_horiz_block(
-            canvas, t_blk, margin_x, max_text_w, margin_y, cfg["align"],
+            canvas, t_blk, margin_x, inner_w, margin_y, cfg["align"],
             fill_rgba, stroke_rgba, shadow_alpha=shadow_a, shadow_blur=blur_r, shadow_offset=(0, 2),
         )
-        tx = _aligned_x(margin_x, max_text_w, t_w, cfg["align"])
-        drawn_boxes.append((max(0, tx - t_pad), max(0, margin_y - t_pad), min(w, tx + t_w + t_pad), min(h, margin_y + t_total_h + t_pad)))
+        tx = _aligned_x(margin_x, inner_w, t_w, cfg["align"])
+        bx0 = min(w - 1, max(0, tx - t_pad))
+        by0 = min(h - 1, max(0, margin_y - t_pad))
+        drawn_boxes.append((bx0, by0, max(bx0 + 1, min(w, tx + t_w + t_pad)), max(by0 + 1, min(h, margin_y + t_total_h + t_pad))))
         draw = ImageDraw.Draw(canvas)
 
     if bot_text:
@@ -3526,11 +3720,13 @@ def _draw_meme_duet(
         b_w, b_total_h = b_blk["width"], b_blk["height"]
         bot_y = max(margin_y, h - margin_y - b_total_h)
         _draw_horiz_block(
-            canvas, b_blk, margin_x, max_text_w, bot_y, cfg["align"],
+            canvas, b_blk, margin_x, inner_w, bot_y, cfg["align"],
             fill_rgba, stroke_rgba, shadow_alpha=shadow_a, shadow_blur=blur_r, shadow_offset=(0, 2),
         )
-        bx = _aligned_x(margin_x, max_text_w, b_w, cfg["align"])
-        drawn_boxes.append((max(0, bx - b_pad), max(0, bot_y - b_pad), min(w, bx + b_w + b_pad), min(h, bot_y + b_total_h + b_pad)))
+        bx = _aligned_x(margin_x, inner_w, b_w, cfg["align"])
+        bx0 = min(w - 1, max(0, bx - b_pad))
+        by0 = min(h - 1, max(0, bot_y - b_pad))
+        drawn_boxes.append((bx0, by0, max(bx0 + 1, min(w, bx + b_w + b_pad)), max(by0 + 1, min(h, bot_y + b_total_h + b_pad))))
 
     if not drawn_boxes:
         return canvas, (0, 0, w, h)
@@ -3620,6 +3816,150 @@ def _render_pipeline(
     return canvas, boxes, (plate_im if return_layers else None), layer_records
 
 
+def _parse_int_trns(trns: Any, mode: str) -> int | None:
+    if isinstance(trns, int) and not isinstance(trns, bool):
+        return trns
+    if isinstance(trns, (bytes, bytearray)) and len(trns) == 2:
+        return int.from_bytes(trns, "little" if mode == "I;16L" else "big")
+    return None
+
+
+def _convert_int_image_to_rgba(im: Image.Image) -> Image.Image:
+    """Scale 16-bit (`I;16*`), 32-bit int (`I`), or 32-bit float (`F`) grayscale images cleanly to 8-bit RGBA."""
+    mode = im.mode
+    trns = im.info.get("transparency")
+    if mode.startswith("I;16"):
+        i_im = im.convert("I")
+        l_im = i_im.point(lambda p: p * (1.0 / 256.0)).convert("L")
+        l_im.info.pop("transparency", None)
+        trns_val = _parse_int_trns(trns, mode)
+        if trns_val is not None:
+            data = i_im.get_flattened_data() if hasattr(i_im, "get_flattened_data") else i_im.getdata()
+            alpha = Image.frombytes("L", i_im.size, bytes(0 if v == trns_val else 255 for v in data))
+            rgba = l_im.convert("RGBA")
+            rgba.putalpha(alpha)
+            white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            return Image.alpha_composite(white, rgba)
+        return l_im.convert("RGBA")
+    if mode == "I":
+        lo, hi = im.getextrema()
+        if hi > 255 or lo < 0:
+            if lo == hi:
+                v = int(lo * (1.0 / 256.0)) if (0 <= lo <= 65535) else (255 if lo > 255 else 0)
+                l_im = Image.new("L", im.size, v)
+            elif 0 <= lo and hi <= 65535:
+                l_im = im.point(lambda p: p * (1.0 / 256.0)).convert("L")
+            else:
+                span = hi - lo
+                scale = 255.0 / span
+                offset = -lo * scale + 0.5
+                l_im = im.point(lambda p, s=scale, o=offset: p * s + o).convert("L")
+        else:
+            l_im = im.convert("L")
+        l_im.info.pop("transparency", None)
+        trns_val = _parse_int_trns(trns, mode)
+        if trns_val is not None:
+            data = im.get_flattened_data() if hasattr(im, "get_flattened_data") else im.getdata()
+            alpha = Image.frombytes("L", im.size, bytes(0 if v == trns_val else 255 for v in data))
+            rgba = l_im.convert("RGBA")
+            rgba.putalpha(alpha)
+            white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+            return Image.alpha_composite(white, rgba)
+        return l_im.convert("RGBA")
+    if mode == "F":
+        lo, hi = im.getextrema()
+        if math.isfinite(lo) and math.isfinite(hi):
+            if 0.0 <= lo and hi <= 1.0:
+                l_im = Image.new("L", im.size, 0) if hi == 0.0 else im.point(lambda p: p * 255.0 + 0.5).convert("L")
+            elif 0.0 <= lo and hi <= 255.0:
+                l_im = im.point(lambda p: p + 0.5).convert("L")
+            elif lo == hi:
+                l_im = im.point(lambda p: p * 0.0 + 255.0).convert("L") if lo > 255.0 else Image.new("L", im.size, 0)
+            else:
+                scale = 255.0 / (hi - lo)
+                offset = -lo * scale + 0.5
+                l_im = im.point(lambda p, s=scale, o=offset: p * s + o).convert("L")
+            l_im.info.pop("transparency", None)
+            return l_im.convert("RGBA")
+        # Non-finite extrema (contains +/-Inf or all NaN): sanitize safely pixel-by-pixel
+        data_f = list(im.get_flattened_data() if hasattr(im, "get_flattened_data") else im.getdata())
+        finites = [v for v in data_f if math.isfinite(v)]
+        if not finites:
+            out_bytes = bytes(255 if (math.isinf(v) and v > 0) else 0 for v in data_f)
+        else:
+            flo, fhi = min(finites), max(finites)
+            if 0.0 <= flo and fhi <= 1.0 and fhi > 0.0:
+                scale, offset = 255.0, 0.5
+            elif 0.0 <= flo and fhi <= 255.0:
+                scale, offset = 1.0, 0.5
+            elif flo == fhi:
+                scale, offset = 0.0, (255.0 if flo > 255.0 else 0.0)
+            else:
+                scale = 255.0 / (fhi - flo)
+                offset = -flo * scale + 0.5
+            out_bytes = bytes(
+                0
+                if math.isnan(v) or (math.isinf(v) and v < 0)
+                else (255 if math.isinf(v) else max(0, min(255, int(v * scale + offset))))
+                for v in data_f
+            )
+        return Image.frombytes("L", im.size, out_bytes).convert("RGBA")
+    return im.convert("RGBA")
+
+
+def _save_png_atomic(im: Image.Image, dst_path: Path | str) -> None:
+    """Atomically save a PNG image (zero metadata leakage, safe against in-place overwrite or Windows file locks)."""
+    dst_path = Path(dst_path)
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        safe_stem = re.sub(r"[^A-Za-z0-9._-]", "_", dst_path.stem)[:32] or "img"
+        with tempfile.NamedTemporaryFile(
+            dir=dst_path.parent,
+            prefix=f".{safe_stem}_",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = Path(fh.name)
+        im.save(tmp_path, "PNG")
+        last_err: OSError | None = None
+        for attempt in range(8):
+            try:
+                os.replace(tmp_path, dst_path)
+                last_err = None
+                break
+            except OSError as exc:
+                if not (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32, 33)):
+                    raise
+                last_err = exc
+                if attempt < 7:
+                    time.sleep(0.02 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
+    except BaseException:
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+        raise
+
+
+def _parse_dim_int(val: Any, label: str) -> int:
+    if isinstance(val, bool) or val is None:
+        raise ValueError(f"{label}必须是正整数")
+    if isinstance(val, float):
+        if not math.isfinite(val) or not val.is_integer():
+            raise ValueError(f"{label}必须是正整数")
+        return int(val)
+    if isinstance(val, int):
+        return val
+    try:
+        return int(val)
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{label}必须是正整数") from exc
+
+
 def _composite_opaque_rgba(src_path: Path) -> Image.Image:
     try:
         with Image.open(src_path) as im_orig:
@@ -3632,20 +3972,36 @@ def _composite_opaque_rgba(src_path: Path) -> Image.Image:
                 or (ow * oh) > _MAX_IMAGE_PIXELS
             ):
                 raise ValueError("图片尺寸超出安全限制（最大 10000×10000 且不超过 2500 万像素）")
+            im = im_orig
             try:
-                im = ImageOps.exif_transpose(im_orig)
-            except Exception:
-                im = im_orig
-            if im.mode in ("RGBA", "LA", "PA", "RGBa", "La") or "transparency" in im.info:
-                rgba = im.convert("RGBA")
-                white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-                return Image.alpha_composite(white, rgba)
-            return im.convert("RGBA")
+                try:
+                    im = ImageOps.exif_transpose(im_orig)
+                except Exception:
+                    im = im_orig
+                if im.mode.startswith("I;16") or im.mode in ("I", "F"):
+                    return _convert_int_image_to_rgba(im)
+                if im.mode == "La":
+                    rgba = im.convert("LA").convert("RGBA")
+                    white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                    return Image.alpha_composite(white, rgba)
+                if im.mode in ("RGBA", "LA", "PA", "RGBa") or "transparency" in im.info:
+                    rgba = im.convert("RGBA")
+                    white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+                    return Image.alpha_composite(white, rgba)
+                return im.convert("RGBA")
+            finally:
+                if im is not im_orig:
+                    try:
+                        im.close()
+                    except Exception:
+                        pass
     except ValueError:
         raise
     except (FileNotFoundError, PermissionError):
         raise
-    except (UnidentifiedImageError, Image.DecompressionBombError, struct.error, SyntaxError, OSError) as exc:
+    except Image.DecompressionBombError as exc:
+        raise ValueError("图片尺寸超出安全限制（最大 10000×10000 且不超过 2500 万像素）") from exc
+    except (UnidentifiedImageError, struct.error, SyntaxError, OSError) as exc:
         raise ValueError("图片文件损坏或格式不受支持") from exc
 
 
@@ -3669,15 +4025,14 @@ def render_captioned_image(
 ) -> Path:
     """Burn meme caption cleanly onto a copy of `src_path`, preserving the clean original."""
     norm_cfg = normalize_caption_config(style, text, config)
-    dst_path.parent.mkdir(parents=True, exist_ok=True)
     im = _composite_opaque_rgba(src_path)
 
     if not is_caption_active(norm_cfg):
-        im.convert("RGB").save(dst_path, "PNG")
+        _save_png_atomic(im.convert("RGB"), dst_path)
         return dst_path
 
     out_im, _, _, _ = _render_pipeline(im, norm_cfg, return_layers=False)
-    out_im.convert("RGB").save(dst_path, "PNG")
+    _save_png_atomic(out_im.convert("RGB"), dst_path)
     return dst_path
 
 
@@ -3744,8 +4099,8 @@ def render_caption_overlay_assets(
     dst_overlay_png: Path | None = None,
 ) -> dict[str, Any]:
     """Render a transparent RGBA caption overlay PNG plus exact frame-padding geometry for video burning."""
-    w = int(width)
-    h = int(height)
+    w = _parse_dim_int(width, "视频宽度")
+    h = _parse_dim_int(height, "视频高度")
     if w <= 0 or h <= 0 or w > _MAX_IMAGE_SIDE or h > _MAX_IMAGE_SIDE or (w * h) > _MAX_IMAGE_PIXELS:
         raise ValueError("视频尺寸超出安全限制（最大 10000×10000 且不超过 2500 万像素）")
 
@@ -3822,8 +4177,7 @@ def render_caption_overlay_assets(
     out_path: Path | None = None
     if dst_overlay_png is not None:
         out_path = Path(dst_overlay_png)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        plate_im.save(out_path, "PNG")
+        _save_png_atomic(plate_im, out_path)
 
     return {
         "active": True,

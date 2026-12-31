@@ -19,10 +19,12 @@ from __future__ import annotations
 import argparse
 import html
 import json
+import re
 import subprocess
 import sys
 import threading
 import time
+import urllib.parse
 from pathlib import Path
 from typing import Any
 
@@ -58,6 +60,21 @@ def _git_short_head() -> str | None:
     return None
 
 
+_TIMESTAMP_RUN_DIR_RE = re.compile(r"^(\d{8}-\d{6})(?:_(\d+))?$")
+_RUN_DIR_NAME_RE = re.compile(r"^(.+?)(?:_(\d+))?$")
+
+
+def _run_dir_sort_key(path: Path) -> tuple[int, str, int, str]:
+    name = path.name
+    tm = _TIMESTAMP_RUN_DIR_RE.fullmatch(name)
+    if tm:
+        return (1, tm.group(1), int(tm.group(2) or 0), name)
+    m = _RUN_DIR_NAME_RE.fullmatch(name)
+    if m and m.group(2) is not None:
+        return (0, m.group(1), int(m.group(2)), name)
+    return (0, name, 0, name)
+
+
 def _find_previous_run(out_root: Path, current_dir: Path) -> tuple[Path, dict[str, Any]] | None:
     if not out_root.is_dir():
         return None
@@ -67,7 +84,7 @@ def _find_previous_run(out_root: Path, current_dir: Path) -> tuple[Path, dict[st
             for p in out_root.iterdir()
             if p.is_dir() and p.resolve() != current_dir.resolve() and (p / "manifest.json").is_file()
         ),
-        key=lambda p: p.name,
+        key=_run_dir_sort_key,
         reverse=True,
     )
     for cand in candidates:
@@ -116,7 +133,9 @@ def _render_compare_html(
                 fname = it.get("image")
                 err = it.get("error")
                 if fname:
-                    src = html.escape(f"{dir_prefix}{fname}")
+                    norm_fname = str(fname).replace("\\", "/")
+                    quoted_name = urllib.parse.quote(norm_fname, safe="/")
+                    src = html.escape(f"{dir_prefix}{quoted_name}")
                     meta = f"{html.escape(str(it.get('label') or ''))} · {html.escape(str(it.get('elapsedSec') or 0))}s"
                     blocks.append(f'<figure><img src="{src}" alt="{html.escape(cid)}" loading="lazy" /><figcaption>{meta}</figcaption></figure>')
                 elif err:
@@ -125,7 +144,8 @@ def _render_compare_html(
                     blocks.append(f'<div class="placeholder">未出图（{html.escape(str(it.get("label") or ""))}）</div>')
             return "".join(blocks)
 
-        prev_html = _render_slot(prev_items, f"../{prev_dir.name}/") if prev_dir else '<div class="placeholder">无上一轮</div>'
+        prev_prefix = f"../{urllib.parse.quote(prev_dir.name, safe='')}/" if prev_dir else ""
+        prev_html = _render_slot(prev_items, prev_prefix) if prev_dir else '<div class="placeholder">无上一轮</div>'
         cur_html = _render_slot(cur_items, "")
 
         diff_block = ""
@@ -140,10 +160,12 @@ def _render_compare_html(
         else:
             diff_block = f"<details><summary>查看提示词</summary><pre>{html.escape(cur_inst)}</pre></details>"
 
+        seed_val = entry.get("seed")
+        seed_str = "" if seed_val is None else str(seed_val)
         rows.append(
             f'<section class="case-row">'
             f'<div class="case-head"><div><strong>{html.escape(cid)}</strong> · {html.escape(str(entry.get("desc") or ""))}</div>'
-            f'<div class="meta">种子 {html.escape(str(entry.get("seed") or ""))} {badge_html}</div></div>'
+            f'<div class="meta">种子 {html.escape(seed_str)} {badge_html}</div></div>'
             f'<div class="compare-grid"><div class="col"><h3>上一轮（{prev_label}）</h3>{prev_html}</div>'
             f'<div class="col"><h3>本轮</h3>{cur_html}</div></div>'
             f"{diff_block}</section>"
@@ -214,33 +236,156 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+_SAFE_CASE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,80}$")
+
+
+def _read_channel_readonly(data_dir: Path, default_channel: str) -> str:
+    settings_file = data_dir / "settings.json"
+    if not settings_file.is_file():
+        return default_channel
+    try:
+        raw = json.loads(settings_file.read_text(encoding="utf-8"))
+        if isinstance(raw, dict):
+            ch = str(raw.get("channel") or "").strip()
+            if ch in ("local_qwen", "cloud_ref"):
+                return ch
+    except Exception:
+        pass
+    return default_channel
+
+
+def _allocate_run_dir(out_root: Path) -> tuple[str, Path]:
+    out_root.mkdir(parents=True, exist_ok=True)
+    base_id = time.strftime("%Y%m%d-%H%M%S")
+    suffix = 0
+    while True:
+        run_id = base_id if suffix == 0 else f"{base_id}_{suffix}"
+        run_dir = out_root / run_id
+        try:
+            run_dir.mkdir(parents=False, exist_ok=False)
+            return run_id, run_dir
+        except FileExistsError:
+            suffix += 1
+
+
+_OPTIONAL_CASE_STR_FIELDS = (
+    "desc",
+    "gen_mode",
+    "creation_type",
+    "scene_text",
+    "scene_preset_id",
+    "action_preset_id",
+    "outfit_preset_id",
+    "style_mode",
+    "style_id",
+    "custom_style_text",
+    "style_ref_path",
+    "ratio",
+)
+
+
+_OPTIONAL_CASE_BOOL_FIELDS = (
+    "force_preset_lighting",
+    "auto_yield_light",
+)
+
+
+def _case_str(case: dict[str, Any], key: str, default: str) -> str:
+    val = case.get(key)
+    return default if val is None else str(val)
+
+
+def _case_bool(case: dict[str, Any], key: str, default: bool) -> bool:
+    val = case.get(key)
+    return default if val is None else bool(val)
+
+
+def _load_cases(cases_path: Path) -> list[dict[str, Any]]:
+    try:
+        raw = json.loads(cases_path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as exc:
+        raise ValueError(f"cases.json JSON 格式错误：{exc}") from exc
+    if not isinstance(raw, list) or not raw:
+        raise ValueError("cases.json 必须是非空数组")
+    seen_ids: set[str] = set()
+    seen_ids_lower: set[str] = set()
+    for idx, item in enumerate(raw):
+        if not isinstance(item, dict):
+            raise ValueError(f"cases.json[{idx}] 必须是对象")
+        cid = item.get("id")
+        if not isinstance(cid, str) or not _SAFE_CASE_ID_RE.fullmatch(cid):
+            raise ValueError(f"cases.json[{idx}] 包含非法用例 id：{cid!r}")
+        cid_low = cid.lower()
+        if cid in seen_ids or cid_low in seen_ids_lower:
+            raise ValueError(f"cases.json 存在重复用例 id：{cid}")
+        seen_ids.add(cid)
+        seen_ids_lower.add(cid_low)
+        cids = item.get("char_ids")
+        if not isinstance(cids, list) or not cids or not all(isinstance(c, str) and c.strip() for c in cids):
+            raise ValueError(f"cases.json 用例 {cid} 缺少有效 char_ids")
+        if isinstance(item.get("seed"), bool) or not isinstance(item.get("seed"), int):
+            raise ValueError(f"cases.json 用例 {cid} 的 seed 必须是整数")
+        for field in _OPTIONAL_CASE_STR_FIELDS:
+            val = item.get(field)
+            if val is not None and not isinstance(val, str):
+                raise ValueError(f"cases.json 用例 {cid} 的 {field} 必须是文本或 null")
+        for field in _OPTIONAL_CASE_BOOL_FIELDS:
+            val = item.get(field)
+            if val is not None and not isinstance(val, bool):
+                raise ValueError(f"cases.json 用例 {cid} 的 {field} 必须是布尔值或 null")
+    return raw
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
+    if args.limit is not None and args.limit < 0:
+        print(f"错误：--limit 不能为负数（收到 {args.limit}）", file=sys.stderr, flush=True)
+        return 2
+
     for env_path in get_dotenv_candidates(REPO_ROOT):
         load_dotenv(env_path)
 
     presets = load_presets(REPO_ROOT)
-    data_dir = get_default_data_dir(REPO_ROOT)
-    storage = StudioStorage(REPO_ROOT, presets, data_dir=data_dir)
-    settings = storage.get_internal_settings()
-    channel = args.channel or str(settings.get("channel") or presets.defaults.get("channel") or "local_qwen")
-    quality = str(args.quality or "turbo")
+    quality = str(args.quality or "turbo").strip()
+    try:
+        presets.get_quality(quality, strict=True)
+    except ValueError as exc:
+        print(f"错误：{exc}", file=sys.stderr, flush=True)
+        return 2
 
-    all_cases = json.loads(CASES_PATH.read_text(encoding="utf-8"))
+    data_dir = get_default_data_dir(REPO_ROOT)
+    default_channel = str(presets.defaults.get("channel") or "local_qwen")
+    storage = None
+    settings: dict[str, Any] = {}
+    if args.dry_run:
+        channel = args.channel or _read_channel_readonly(data_dir, default_channel)
+    else:
+        storage = StudioStorage(REPO_ROOT, presets, data_dir=data_dir)
+        settings = storage.get_internal_settings()
+        channel = args.channel or str(settings.get("channel") or default_channel)
+
+    all_cases = _load_cases(CASES_PATH)
     selected = all_cases
-    if args.cases:
+    if args.cases is not None:
         want = {s.strip() for s in args.cases.split(",") if s.strip()}
+        if not want:
+            print("错误：--cases 至少需要指定一个有效的用例 ID", file=sys.stderr, flush=True)
+            return 2
+        available_ids = {str(c["id"]) for c in all_cases}
+        unknown = sorted(want - available_ids)
+        if unknown:
+            print(f"错误：未找到指定用例 ID：{', '.join(unknown)}", file=sys.stderr, flush=True)
+            return 2
         selected = [c for c in selected if c["id"] in want]
-    if args.limit is not None and args.limit >= 0:
+    if args.limit is not None:
         selected = selected[: args.limit]
 
     out_root = Path(args.out).resolve() if args.out else (REPO_ROOT / "_local" / "visual_regression").resolve()
-    run_id = time.strftime("%Y%m%d-%H%M%S")
-    run_dir = out_root / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
+    run_id, run_dir = _allocate_run_dir(out_root)
 
     backend = None
     if not args.dry_run:
+        assert storage is not None
         if channel == "local_qwen":
             backend = _create_local_backend(
                 repo_root=REPO_ROOT,
@@ -266,20 +411,26 @@ def main(argv: list[str] | None = None) -> int:
             "items": [],
         }
         try:
+            raw_ref = case.get("style_ref_path")
+            ref_path: Path | None = None
+            if isinstance(raw_ref, str) and raw_ref.strip():
+                rp = Path(raw_ref.strip())
+                ref_path = rp if rp.is_absolute() else (REPO_ROOT / rp)
             req = CompileRequest(
                 char_ids=list(case["char_ids"]),
-                gen_mode=str(case.get("gen_mode", "single")),
-                creation_type=str(case.get("creation_type", "scene")),
-                scene_text=str(case.get("scene_text", "")),
-                scene_preset_id=str(case.get("scene_preset_id", "free")),
-                action_preset_id=str(case.get("action_preset_id", "none")),
-                outfit_preset_id=str(case.get("outfit_preset_id", "none")),
-                style_mode=str(case.get("style_mode", "world")),
+                gen_mode=_case_str(case, "gen_mode", "single"),
+                creation_type=_case_str(case, "creation_type", "scene"),
+                scene_text=_case_str(case, "scene_text", ""),
+                scene_preset_id=_case_str(case, "scene_preset_id", "free"),
+                action_preset_id=_case_str(case, "action_preset_id", "none"),
+                outfit_preset_id=_case_str(case, "outfit_preset_id", "none"),
+                style_mode=_case_str(case, "style_mode", "world"),
                 style_id=case.get("style_id"),
-                custom_style_text=str(case.get("custom_style_text", "")),
-                ratio=str(case.get("ratio", "3:4")),
-                force_preset_lighting=bool(case.get("force_preset_lighting", False)),
-                auto_yield_light=bool(case.get("auto_yield_light", True)),
+                custom_style_text=_case_str(case, "custom_style_text", ""),
+                style_ref_path=ref_path,
+                ratio=_case_str(case, "ratio", "3:4"),
+                force_preset_lighting=_case_bool(case, "force_preset_lighting", False),
+                auto_yield_light=_case_bool(case, "auto_yield_light", True),
                 quality=quality,
             )
             tasks = compile_generation_tasks(req, presets)
@@ -343,7 +494,8 @@ def main(argv: list[str] | None = None) -> int:
     html_path = run_dir / "index.html"
     html_path.write_text(html_text, encoding="utf-8")
     print(f"已生成清单与对照页：{html_path}", flush=True)
-    return 0
+    has_errors = any(it.get("error") for entry in results for it in entry.get("items") or [])
+    return 1 if has_errors else 0
 
 
 if __name__ == "__main__":
