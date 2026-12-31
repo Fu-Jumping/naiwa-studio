@@ -551,6 +551,315 @@ class TestLoggingAndDiagnostics(unittest.TestCase):
         self.assertIn("x-fal-key: ***", fal_red)
         self.assertNotIn("x-***ey", fal_red)
 
+    def test_windows_safe_log_rotation_home_scrub_process_finalizing_and_diag_symlink(self) -> None:
+        from unittest import mock
+        from app import logging_setup
+        from app.presets_loader import load_presets
+        from app.server import _build_diagnostics_zip
+        from app.storage import StudioStorage
+
+        # 1. _SafeRotatingFileHandler survives Windows PermissionError lock without dropping logs or wiping .1
+        with tempfile.TemporaryDirectory() as tmp:
+            log_path = Path(tmp) / "logs" / "naiwa.log"
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            backup1 = log_path.parent / "naiwa.log.1"
+            backup1.write_text("existing-backup-keep\n", encoding="utf-8")
+
+            handler = logging_setup._SafeRotatingFileHandler(
+                str(log_path), maxBytes=64, backupCount=2, encoding="utf-8", delay=True
+            )
+            try:
+                rec1 = logging.LogRecord("naiwa.test", logging.INFO, "", 0, "A" * 80, (), None)
+                handler.emit(rec1)
+                # Simulate persistent Windows file-in-use PermissionError during rotation
+                with mock.patch("app.logging_setup.os.replace", side_effect=PermissionError("WinError 32 locked")):
+                    rec2 = logging.LogRecord("naiwa.test", logging.INFO, "", 0, "LOCKED_BUT_WRITTEN", (), None)
+                    handler.emit(rec2)
+                self.assertEqual(backup1.read_text(encoding="utf-8"), "existing-backup-keep\n")
+                self.assertIn("LOCKED_BUT_WRITTEN", log_path.read_text(encoding="utf-8"))
+                self.assertGreater(handler._rollover_retry_after, 0.0)
+
+                # Clear backoff and verify transient 1st-attempt PermissionError succeeds on retry
+                handler._rollover_retry_after = 0.0
+                real_replace = os.replace
+                calls = {"n": 0}
+
+                def _flaky_replace(src, dst):
+                    calls["n"] += 1
+                    if calls["n"] == 1:
+                        raise PermissionError("transient antivirus lock")
+                    return real_replace(src, dst)
+
+                with mock.patch("app.logging_setup.os.replace", side_effect=_flaky_replace):
+                    rec3 = logging.LogRecord("naiwa.test", logging.INFO, "", 0, "AFTER_ROTATE_OK", (), None)
+                    handler.emit(rec3)
+                self.assertIn("AFTER_ROTATE_OK", log_path.read_text(encoding="utf-8"))
+                self.assertIn("LOCKED_BUT_WRITTEN", backup1.read_text(encoding="utf-8"))
+            finally:
+                handler.close()
+
+        # 2. scrub_home_dir handles Windows case-insensitive paths
+        home = str(Path.home())
+        if os.name == "nt":
+            low_home = home.lower()
+            self.assertNotIn(low_home, scrub_home_dir(f"err at {low_home}\\foo\\bar").lower())
+            low_slash = home.replace("\\", "/").lower()
+            self.assertNotIn(low_slash, scrub_home_dir(f"err at {low_slash}/foo/bar").lower())
+
+        # 3. ProcessRegistry._terminate_batch kills ALL processes even when ThreadPoolExecutor fails at shutdown
+        p1 = _spawn_simple_sleeper()
+        p2 = _spawn_simple_sleeper()
+        reg = ProcessRegistry()
+        try:
+            reg.register(p1, kind="setup", job_id="j1")
+            reg.register(p2, kind="setup", job_id="j2")
+            with mock.patch(
+                "app.process_registry.ThreadPoolExecutor",
+                side_effect=RuntimeError("cannot schedule new futures after interpreter shutdown"),
+            ):
+                killed = reg.seal_and_terminate_all(grace_sec=1.0)
+            self.assertEqual(killed, 2)
+            self.assertIsNotNone(p1.poll())
+            self.assertIsNotNone(p2.poll())
+        finally:
+            for p in (p1, p2):
+                _force_kill_pid_best_effort(p.pid)
+
+        # 4. _build_diagnostics_zip skips symlinks escaping data_dir & sanitizes NaN in environment
+        with tempfile.TemporaryDirectory() as tmp:
+            outside = Path(tmp) / "outside_secret.txt"
+            outside.write_text("OUTSIDE_HOST_SECRET_DO_NOT_EXPORT", encoding="utf-8")
+            data_dir = Path(tmp) / "studio_data"
+            st = StudioStorage(REPO_ROOT, load_presets(REPO_ROOT), data_dir=data_dir)
+            logs_dir = data_dir / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            sym_log = logs_dir / "naiwa.log.99"
+            try:
+                sym_log.symlink_to(outside)
+            except OSError:
+                sym_log = None
+            with mock.patch("app.server.inspect_environment", return_value={"gpu": {"vram_gb": float("nan")}}):
+                zbytes = _build_diagnostics_zip(REPO_ROOT, st)
+            with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
+                self.assertNotIn("logs/naiwa.log.99", zf.namelist())
+                env_json = json.loads(zf.read("environment.json").decode("utf-8"))
+                self.assertIsNone(env_json["gpu"]["vram_gb"])
+                if sym_log is not None:
+                    for n in zf.namelist():
+                        self.assertNotIn("OUTSIDE_HOST_SECRET_DO_NOT_EXPORT", zf.read(n).decode("utf-8", errors="replace"))
+
+    def test_wave2_zero_backup_rollover_and_junction_diag_skip(self) -> None:
+        from unittest import mock
+        from app import logging_setup
+        from app.presets_loader import load_presets
+        from app.server import _build_diagnostics_zip
+        from app.storage import StudioStorage
+
+        # 1. backupCount=0 never triggers pointless close/reopen rollover loop
+        with tempfile.TemporaryDirectory() as tmp:
+            lp = Path(tmp) / "zero_bak.log"
+            h = logging_setup._SafeRotatingFileHandler(str(lp), maxBytes=16, backupCount=0, encoding="utf-8", delay=True)
+            try:
+                rec = logging.LogRecord("naiwa.test", logging.INFO, "", 0, "X" * 64, (), None)
+                h.emit(rec)
+                self.assertEqual(h.shouldRollover(rec), 0)
+            finally:
+                h.close()
+
+        # 2. _build_diagnostics_zip skips NTFS directory junction placed at data_dir/logs
+        if os.name == "nt":
+            with tempfile.TemporaryDirectory() as tmp:
+                ext_logs = Path(tmp) / "ext_logs"
+                ext_logs.mkdir()
+                (ext_logs / "naiwa.log").write_text("JUNCTION_SECRET_SHOULD_NOT_EXPORT\n", encoding="utf-8")
+                data_dir = Path(tmp) / "studio_data"
+                st = StudioStorage(REPO_ROOT, load_presets(REPO_ROOT), data_dir=data_dir)
+                junc_logs = data_dir / "logs"
+                try:
+                    subprocess.run(["cmd", "/c", "mklink", "/J", str(junc_logs), str(ext_logs)], check=True, capture_output=True)
+                    zbytes = _build_diagnostics_zip(REPO_ROOT, st)
+                    with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
+                        for n in zf.namelist():
+                            self.assertNotIn(
+                                "JUNCTION_SECRET_SHOULD_NOT_EXPORT",
+                                zf.read(n).decode("utf-8", errors="replace"),
+                            )
+                finally:
+                    if junc_logs.exists():
+                        subprocess.run(["cmd", "/c", "rmdir", str(junc_logs)], check=False, capture_output=True)
+
+    def test_wave3_deleted_logs_dir_concurrent_rollover_and_huge_rotated_diag_cap(self) -> None:
+        import shutil
+        from app import logging_setup, server as srv_mod
+        from app.presets_loader import load_presets
+        from app.storage import StudioStorage
+
+        # 1. Deleting logs/ directory while running (delay=True before first write AND after rollover) recreates cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            logs_dir = Path(tmp) / "logs"
+            logs_dir.mkdir()
+            lp = logs_dir / "naiwa.log"
+            h = logging_setup._SafeRotatingFileHandler(
+                str(lp), maxBytes=64, backupCount=2, encoding="utf-8", delay=True
+            )
+            try:
+                shutil.rmtree(logs_dir)
+                self.assertFalse(logs_dir.exists())
+                rec1 = logging.LogRecord("naiwa.test", logging.INFO, "", 0, "RECREATED_AFTER_DELETE", (), None)
+                h.emit(rec1)
+                self.assertTrue(lp.is_file())
+                self.assertIn("RECREATED_AFTER_DELETE", lp.read_text(encoding="utf-8"))
+
+                # Close stream via rollover, delete logs/ again, emit another record -> must recreate without error
+                h.close()
+                shutil.rmtree(logs_dir)
+                rec2 = logging.LogRecord("naiwa.test", logging.INFO, "", 0, "RECREATED_SECOND_TIME", (), None)
+                h.emit(rec2)
+                self.assertTrue(lp.is_file())
+                self.assertIn("RECREATED_SECOND_TIME", lp.read_text(encoding="utf-8"))
+            finally:
+                h.close()
+
+        # 2. Concurrent doRollover() + emit() across multiple threads raises zero exceptions
+        with tempfile.TemporaryDirectory() as tmp:
+            lp = Path(tmp) / "logs" / "concurrent.log"
+            h = logging_setup._SafeRotatingFileHandler(
+                str(lp), maxBytes=128, backupCount=3, encoding="utf-8", delay=False
+            )
+            errors: list[BaseException] = []
+            barrier = threading.Barrier(6)
+
+            def _worker(tid: int) -> None:
+                try:
+                    barrier.wait()
+                    for i in range(25):
+                        rec = logging.LogRecord("naiwa.test", logging.INFO, "", 0, f"t{tid}-msg-{i}-" + ("x" * 40), (), None)
+                        h.handle(rec)
+                        if i % 5 == 0:
+                            h.doRollover()
+                except BaseException as exc:
+                    errors.append(exc)
+
+            threads = [threading.Thread(target=_worker, args=(k,)) for k in range(6)]
+            try:
+                for t in threads:
+                    t.start()
+                for t in threads:
+                    t.join(timeout=10.0)
+                self.assertEqual(errors, [])
+                self.assertTrue(lp.is_file())
+            finally:
+                h.close()
+
+        # 3. _build_diagnostics_zip caps huge rotated log floods while preserving active naiwa.log & cloud_audit.jsonl
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "studio_data"
+            st = StudioStorage(REPO_ROOT, load_presets(REPO_ROOT), data_dir=data_dir)
+            logs_dir = data_dir / "logs"
+            logs_dir.mkdir(parents=True, exist_ok=True)
+            (logs_dir / "naiwa.log").write_text("ACTIVE_MAIN_LOG_MARKER\n", encoding="utf-8")
+            (logs_dir / "cloud_audit.jsonl").write_text('{"ok":"ACTIVE_AUDIT_MARKER"}\n', encoding="utf-8")
+            (data_dir / "desktop_error.log").write_text("ACTIVE_DESKTOP_MARKER\n", encoding="utf-8")
+            # Seed 15 rotated logs of 2 MB each (30 MB total > _DIAG_MAX_TOTAL_LOG_BYTES)
+            chunk_2mb = ("R" * 1023 + "\n") * 2048
+            for idx in range(1, 16):
+                p = logs_dir / f"naiwa.log.{idx}"
+                p.write_text(chunk_2mb, encoding="utf-8")
+            zbytes = srv_mod._build_diagnostics_zip(REPO_ROOT, st)
+            with zipfile.ZipFile(io.BytesIO(zbytes), "r") as zf:
+                names = zf.namelist()
+                self.assertIn("logs/naiwa.log", names)
+                self.assertIn("logs/cloud_audit.jsonl", names)
+                self.assertIn("desktop_error.log", names)
+                self.assertIn("ACTIVE_MAIN_LOG_MARKER", zf.read("logs/naiwa.log").decode("utf-8"))
+                self.assertIn("ACTIVE_AUDIT_MARKER", zf.read("logs/cloud_audit.jsonl").decode("utf-8"))
+                self.assertIn("ACTIVE_DESKTOP_MARKER", zf.read("desktop_error.log").decode("utf-8"))
+                naiwa_logs = [n for n in names if n.startswith("logs/naiwa.log")]
+                self.assertLessEqual(len(naiwa_logs), srv_mod._DIAG_MAX_LOG_FILES)
+                total_log_uncompressed = sum(
+                    zf.getinfo(n).file_size for n in names if n.startswith("logs/") or n == "desktop_error.log"
+                )
+                self.assertLessEqual(total_log_uncompressed, srv_mod._DIAG_MAX_TOTAL_LOG_BYTES + 4096)
+
+    def test_wave4_readonly_or_file_blocking_logs_and_rlock_guarantee(self) -> None:
+        from unittest import mock
+        from app import logging_setup
+
+        # 1. _SafeRotatingFileHandler guarantees self.lock is an RLock (no deadlock when doRollover runs inside emit)
+        with tempfile.TemporaryDirectory() as tmp:
+            lp = Path(tmp) / "logs" / "rlock.log"
+            h = logging_setup._SafeRotatingFileHandler(
+                str(lp), maxBytes=32, backupCount=2, encoding="utf-8", delay=True
+            )
+            try:
+                self.assertIsInstance(h.lock, type(threading.RLock()))
+                # Trigger handle() -> acquire() -> emit() -> doRollover() -> acquire() with timeout guard
+                done = threading.Event()
+
+                def _emit_rollover() -> None:
+                    for i in range(5):
+                        rec = logging.LogRecord("naiwa.test", logging.INFO, "", 0, f"RLOCK-MSG-{i}-" + ("Z" * 40), (), None)
+                        h.handle(rec)
+                    done.set()
+
+                th = threading.Thread(target=_emit_rollover, daemon=True)
+                th.start()
+                self.assertTrue(done.wait(timeout=3.0), "Deadlock detected in handle() -> emit() -> doRollover()!")
+                self.assertTrue(lp.is_file())
+            finally:
+                h.close()
+
+        # 2. logs/ replaced by a regular file: setup_logging & emit/doRollover never crash or spam stderr, and recover once removed
+        with tempfile.TemporaryDirectory() as tmp:
+            data_dir = Path(tmp) / "data_blocked"
+            data_dir.mkdir()
+            blocker = data_dir / "logs"
+            blocker.write_text("regular file blocking logs dir", encoding="utf-8")
+
+            stderr_buf = io.StringIO()
+            with mock.patch("sys.stderr", stderr_buf):
+                lp_blk = logging_setup.setup_logging(data_dir)
+                try:
+                    handler = logging_setup._ACTIVE_HANDLER
+                    self.assertIsNotNone(handler)
+                    assert handler is not None
+                    with self.assertRaises(OSError):
+                        handler._open()
+                    rec = logging.LogRecord("naiwa.test", logging.INFO, "", 0, "BLOCKED_MSG", (), None)
+                    handler.handle(rec)
+                    handler.doRollover()
+                    self.assertEqual(stderr_buf.getvalue(), "")
+
+                    # Remove blocking file -> next emit automatically recreates logs/ and writes cleanly
+                    blocker.unlink()
+                    rec_ok = logging.LogRecord("naiwa.test", logging.INFO, "", 0, "RECOVERED_AFTER_UNBLOCK", (), None)
+                    handler.handle(rec_ok)
+                    self.assertTrue(lp_blk.is_file())
+                    self.assertIn("RECOVERED_AFTER_UNBLOCK", lp_blk.read_text(encoding="utf-8"))
+                finally:
+                    logging_setup.shutdown_logging()
+
+        # 3. Read-only logs/ directory (PermissionError on open/mkdir): emit & doRollover survive cleanly with zero stderr spam
+        with tempfile.TemporaryDirectory() as tmp:
+            lp_ro = Path(tmp) / "logs_ro" / "naiwa.log"
+            h_ro = logging_setup._SafeRotatingFileHandler(
+                str(lp_ro), maxBytes=64, backupCount=2, encoding="utf-8", delay=True
+            )
+            stderr_ro = io.StringIO()
+            try:
+                with mock.patch("sys.stderr", stderr_ro), mock.patch.object(h_ro, "_open", side_effect=PermissionError("read-only logs")):
+                    rec_ro = logging.LogRecord("naiwa.test", logging.INFO, "", 0, "RO_DROP_CLEANLY", (), None)
+                    h_ro.handle(rec_ro)
+                    h_ro.doRollover()
+                self.assertEqual(stderr_ro.getvalue(), "")
+                self.assertIsNone(h_ro.stream)
+                # Once writable again, next emit opens & writes cleanly
+                rec_rw = logging.LogRecord("naiwa.test", logging.INFO, "", 0, "RW_RECOVERED", (), None)
+                h_ro.handle(rec_rw)
+                self.assertIn("RW_RECOVERED", lp_ro.read_text(encoding="utf-8"))
+            finally:
+                h_ro.close()
+
 
 if __name__ == "__main__":
     unittest.main()

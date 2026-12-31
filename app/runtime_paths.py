@@ -9,7 +9,7 @@ from pathlib import Path
 
 def is_frozen() -> bool:
     """Return True when running inside a PyInstaller-packaged executable."""
-    return bool(getattr(sys, "frozen", False) and hasattr(sys, "_MEIPASS"))
+    return bool(getattr(sys, "frozen", False) and getattr(sys, "_MEIPASS", None))
 
 
 def get_resource_root(fallback_file: Path | None = None) -> Path:

@@ -2820,6 +2820,691 @@ class TestBackendAPI(unittest.TestCase):
         )
         self.assertEqual(s_valid["scenePresetId"], first_scene["id"])
 
+    def test_audit_fixes_http_framing_range_ads_symlinks_and_shutdown_races(self) -> None:
+        import socket
+
+        def _raw_http(req_bytes: bytes) -> bytes:
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+                sock.sendall(req_bytes)
+                sock.shutdown(socket.SHUT_WR)
+                chunks: list[bytes] = []
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                return b"".join(chunks)
+
+        # 1. Duplicate Host / duplicate Origin rejected with 403
+        resp_dup_host = _raw_http(
+            f"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nHost: evil.example\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        self.assertTrue(resp_dup_host.startswith(b"HTTP/1.1 403"), resp_dup_host[:120])
+
+        resp_dup_orig = _raw_http(
+            (
+                f"POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+                f"Origin: http://127.0.0.1:{self.port}\r\nOrigin: https://evil.example\r\n"
+                "Content-Length: 2\r\nConnection: close\r\n\r\n{}"
+            ).encode("ascii")
+        )
+        self.assertTrue(resp_dup_orig.startswith(b"HTTP/1.1 403"), resp_dup_orig[:120])
+
+        # 2. Transfer-Encoding: gzip, chunked / duplicate Content-Length / non-strict +5 / oversize -> 400
+        for raw_req in (
+            f"POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nTransfer-Encoding: gzip, chunked\r\n\r\n0\r\n\r\n".encode("ascii"),
+            f"POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{{}}".encode("ascii"),
+            f"POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nContent-Length: +2\r\n\r\n{{}}".encode("ascii"),
+            f"POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nContent-Length: 25000000\r\n\r\n".encode("ascii"),
+            f"POST /api/uploads/style-ref HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nContent-Type: multipart/form-data; boundary=abc\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".encode("ascii"),
+        ):
+            r_raw = _raw_http(raw_req)
+            self.assertTrue(r_raw.startswith(b"HTTP/1.1 400"), r_raw[:160])
+
+        # 3. Non-string JSON upload fields rejected with 400
+        r_bad_up = requests.post(
+            f"{self.base}/api/uploads/style-ref",
+            json={"dataUrl": ["not-a-str"], "filename": 123},
+            timeout=5,
+        )
+        self.assertEqual(r_bad_up.status_code, 400)
+
+        # 4. Range edge cases on 0-byte empty file & inverted/zero suffix ranges + NTFS ADS colon blocked
+        empty_f = self.server.storage.outputs_dir / "empty_zero.png"
+        empty_f.write_bytes(b"")
+        for rng in ("bytes=0-0", "bytes=-5", "bytes=-0", "bytes=10-5"):
+            r_e = requests.get(f"{self.base}/data/outputs/empty_zero.png", headers={"Range": rng}, timeout=5)
+            self.assertEqual(r_e.status_code, 416, f"Expected 416 for Range={rng}")
+            self.assertEqual(r_e.headers.get("Content-Range"), "bytes */0")
+
+        r_ads = requests.get(f"{self.base}/assets/characters/naiwa/front.png:secret", timeout=5)
+        self.assertEqual(r_ads.status_code, 403)
+
+        # 5. Non-static-image styleRefUrl and custom-character previewUrl rejected with 400 (never 500)
+        mp4_fake = self.server.storage.outputs_dir / "not_a_style.mp4"
+        mp4_fake.write_bytes(b"\x00\x00\x00\x18ftypisom")
+        r_style_mp4 = requests.post(
+            f"{self.base}/api/generate",
+            json={"charIds": ["naiwa"], "styleMode": "ref", "styleRefUrl": "data/outputs/not_a_style.mp4", "channel": "cloud_ref"},
+            timeout=5,
+        )
+        self.assertEqual(r_style_mp4.status_code, 400)
+
+        tmp_mp4 = self.server.storage.tmp_dir / "cc_prev_bad.mp4"
+        tmp_mp4.write_bytes(b"\x00\x00\x00\x18ftypisom")
+        r_cc_mp4 = requests.post(
+            f"{self.base}/api/custom-characters/save",
+            json={"name": "奶视频", "trait": "测试", "baseCharId": "naiwa", "previewUrl": "data/tmp/cc_prev_bad.mp4"},
+            timeout=5,
+        )
+        self.assertEqual(r_cc_mp4.status_code, 400)
+
+        # 6. Pool submit RuntimeError during concurrent shutdown rolls back queued job & empty run
+        s_shut = requests.post(f"{self.base}/api/sessions", json={"title": "停机回滚", "charIds": ["naiwa"]}, timeout=5).json()
+        with mock.patch.object(
+            self.server.jobs._cloud_pool,
+            "submit",
+            side_effect=RuntimeError("cannot schedule new futures after shutdown"),
+        ):
+            r_shut = requests.post(
+                f"{self.base}/api/generate",
+                json={"sessionId": s_shut["id"], "charIds": ["naiwa"], "channel": "cloud_ref"},
+                timeout=5,
+            )
+        self.assertEqual(r_shut.status_code, 400)
+        self.assertEqual(self.server.storage.get_session(s_shut["id"])["runs"], [])
+        self.assertEqual(self.server.jobs.list_active_jobs(), [])
+
+    def test_wave2_framing_connection_close_urlparse_junction_cache_and_error_codes(self) -> None:
+        import socket
+        import subprocess
+        from app import server as srv_mod
+
+        def _raw_http(req_bytes: bytes) -> bytes:
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+                sock.sendall(req_bytes)
+                sock.shutdown(socket.SHUT_WR)
+                chunks: list[bytes] = []
+                while True:
+                    chunk = sock.recv(4096)
+                    if not chunk:
+                        break
+                    chunks.append(chunk)
+                return b"".join(chunks)
+
+        # 1. Framing desync 400 responses MUST advertise Connection: close; normal HTTP/1.1 keep-alive MUST NOT
+        r_te = _raw_http(
+            f"POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nTransfer-Encoding: chunked\r\n\r\n0\r\n\r\n".encode("ascii")
+        )
+        head_te = r_te.split(b"\r\n\r\n", 1)[0].decode("latin1")
+        self.assertTrue(head_te.startswith("HTTP/1.1 400"))
+        self.assertIn("connection: close", head_te.lower())
+
+        r_dup_cl = _raw_http(
+            f"POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{{}}".encode("ascii")
+        )
+        head_dup = r_dup_cl.split(b"\r\n\r\n", 1)[0].decode("latin1")
+        self.assertTrue(head_dup.startswith("HTTP/1.1 400"))
+        self.assertIn("connection: close", head_dup.lower())
+
+        # Normal keep-alive GET without Connection: close should stay keep-alive (no Connection: close header)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.sendall(f"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n\r\n".encode("ascii"))
+            first_resp = sock.recv(4096)
+        head_ok = first_resp.split(b"\r\n\r\n", 1)[0].decode("latin1")
+        self.assertTrue(head_ok.startswith("HTTP/1.1 200"))
+        self.assertNotIn("connection: close", head_ok.lower())
+
+        # 2. IPv6 [::1]:port Host/Origin & valid empty-body POSTs (CL:0 and omitted CL)
+        r_v6 = _raw_http(
+            (
+                f"POST /api/setup/install-cancel HTTP/1.1\r\nHost: [::1]:{self.port}\r\n"
+                f"Origin: http://[::1]:{self.port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ).encode("ascii")
+        )
+        self.assertTrue(r_v6.startswith(b"HTTP/1.1 200"), r_v6[:120])
+
+        r_nocl = _raw_http(
+            (
+                f"POST /api/setup/install-cancel HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+                f"Origin: http://127.0.0.1:{self.port}\r\nConnection: close\r\n\r\n"
+            ).encode("ascii")
+        )
+        self.assertTrue(r_nocl.startswith(b"HTTP/1.1 200"), r_nocl[:120])
+
+        # 3. Malformed request target http://[invalid/ returns clean 400 on GET/POST/PUT/DELETE (never unhandled crash/500)
+        for meth in ("GET", "POST", "PUT", "DELETE"):
+            cl_hdr = "Content-Length: 0\r\n" if meth in ("POST", "PUT") else ""
+            r_bad_u = _raw_http(
+                f"{meth} http://[invalid/ HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nOrigin: http://127.0.0.1:{self.port}\r\n{cl_hdr}Connection: close\r\n\r\n".encode("ascii")
+            )
+            self.assertTrue(r_bad_u.startswith(b"HTTP/1.1 400"), f"{meth} failed: {r_bad_u[:120]!r}")
+
+        # 4. Corrupt custom-char preview returns 400 (never 500); missing local qil returns 400 with Chinese guidance
+        corrupt_prev = self.server.storage.tmp_dir / "cc_prev_corrupt_w2.png"
+        corrupt_prev.write_bytes(b"definitely-not-a-png")
+        r_cc_bad = requests.post(
+            f"{self.base}/api/custom-characters/save",
+            json={"name": "奶坏图", "trait": "测试", "baseCharId": "naiwa", "previewUrl": "data/tmp/cc_prev_corrupt_w2.png"},
+            timeout=5,
+        )
+        self.assertEqual(r_cc_bad.status_code, 400)
+        self.assertIn("损坏", r_cc_bad.json()["error"])
+
+        with mock.patch("app.backends.LocalQwenBackend.generate_custom_sheet", side_effect=RuntimeError("未在本机检测到本地千问生图程序（qil.exe）。")):
+            r_cc_prev = requests.post(
+                f"{self.base}/api/custom-characters/preview",
+                json={"name": "奶缺引擎", "trait": "测试", "baseCharId": "naiwa", "channel": "local_qwen"},
+                timeout=5,
+            )
+        self.assertEqual(r_cc_prev.status_code, 400)
+        self.assertIn("qil.exe", r_cc_prev.json()["error"])
+
+        # 5. Sealed setup_runner returns 503 instead of 500 on /api/setup/install-ffmpeg
+        with mock.patch.object(self.server.setup_runner, "start_ffmpeg", side_effect=RuntimeError("软件正在关闭，已拒绝启动新的本地安装任务")):
+            r_ff_sealed = requests.post(f"{self.base}/api/setup/install-ffmpeg", json={}, timeout=5)
+        self.assertEqual(r_ff_sealed.status_code, 503)
+
+        # 6. _serve_file rejects Windows NTFS directory junctions inside served roots
+        if os.name == "nt":
+            ext_dir = Path(self._tmp.name) / "ext_secret_dir"
+            ext_dir.mkdir(exist_ok=True)
+            (ext_dir / "leak.png").write_bytes(b"\x89PNG\r\n\x1a\n")
+            junc = self.server.storage.outputs_dir / "junc_escape"
+            try:
+                subprocess.run(["cmd", "/c", "mklink", "/J", str(junc), str(ext_dir)], check=True, capture_output=True)
+                r_junc = requests.get(f"{self.base}/data/outputs/junc_escape/leak.png", timeout=5)
+                self.assertEqual(r_junc.status_code, 404)
+            finally:
+                if junc.exists():
+                    subprocess.run(["cmd", "/c", "rmdir", str(junc)], check=False, capture_output=True)
+
+        # 7. _ENV_CACHE stays bounded and evicts expired entries
+        srv_mod.invalidate_environment_cache()
+        with mock.patch.object(srv_mod, "inspect_environment", return_value={"ok": True}):
+            for i in range(srv_mod._ENV_CACHE_MAX_ENTRIES + 10):
+                srv_mod._get_cached_environment(REPO_ROOT, self.server.storage.data_dir, {"cloud_model": f"m-{i}"})
+        with srv_mod._ENV_CACHE_LOCK:
+            self.assertLessEqual(len(srv_mod._ENV_CACHE), srv_mod._ENV_CACHE_MAX_ENTRIES)
+        srv_mod.invalidate_environment_cache()
+
+        # 8. Local-queue concurrent shutdown rolls back queued job and empty run
+        s_loc_shut = requests.post(f"{self.base}/api/sessions", json={"title": "本地停机回滚", "charIds": ["naiwa"]}, timeout=5).json()
+        orig_put = self.server.jobs._queue.put
+
+        def _shut_during_put(item: Any) -> None:
+            orig_put(item)
+            self.server.jobs._shutdown.set()
+
+        try:
+            with mock.patch.object(self.server.jobs._queue, "put", side_effect=_shut_during_put):
+                r_loc = requests.post(
+                    f"{self.base}/api/generate",
+                    json={"sessionId": s_loc_shut["id"], "charIds": ["naiwa"], "channel": "local_qwen"},
+                    timeout=5,
+                )
+            self.assertEqual(r_loc.status_code, 400)
+            self.assertEqual(self.server.storage.get_session(s_loc_shut["id"])["runs"], [])
+        finally:
+            self.server.jobs._shutdown.clear()
+
+        # 9. _terminate_procs_parallel falls back sequentially if ThreadPoolExecutor raises RuntimeError
+        killed_procs: list[Any] = []
+        p_a = mock.Mock(poll=mock.Mock(return_value=None))
+        p_b = mock.Mock(poll=mock.Mock(return_value=None))
+        with (
+            mock.patch("app.server.concurrent.futures.ThreadPoolExecutor", side_effect=RuntimeError("finalizing")),
+            mock.patch("app.server.terminate_process_tree", side_effect=lambda p, grace_sec=1.5: killed_procs.append(p)),
+        ):
+            srv_mod._terminate_procs_parallel([p_a, p_b], grace_sec=0.2, deadline=time.monotonic() + 1.0, prefix="test")
+        self.assertEqual(killed_procs, [p_a, p_b])
+
+        # 10. Setup probe endpoints sanitize "Bearer ***" / empty-after-sanitize keys before scope fallback
+        self.server.storage.update_settings({
+            "cloud_api_base": "https://probe-a.example/v1",
+            "cloud_api_key": "sk-probeA-real-9876",
+            "video_api_base": "https://vprobe-a.example/api/v1",
+            "video_api_key": "sk-vprobeA-real-6543",
+        })
+        seen_cloud_keys: list[str] = []
+        with mock.patch(
+            "app.server.test_cloud_connection",
+            side_effect=lambda base, key, *a, **kw: (seen_cloud_keys.append(key), {"ok": True})[1],
+        ):
+            r_tc_same = requests.post(
+                f"{self.base}/api/setup/test-cloud",
+                json={"cloud_api_base": "https://probe-a.example/v1", "cloud_api_key": "Bearer ***"},
+                timeout=5,
+            )
+            self.assertEqual(r_tc_same.status_code, 200)
+            self.assertEqual(seen_cloud_keys, ["sk-probeA-real-9876"])
+            for bad_placeholder in ("Bearer ***", "\u200b,,,", '""'):
+                r_tc_diff = requests.post(
+                    f"{self.base}/api/setup/test-cloud",
+                    json={"cloud_api_base": "https://probe-b.example/v1", "cloud_api_key": bad_placeholder},
+                    timeout=5,
+                )
+                self.assertEqual(r_tc_diff.status_code, 400, bad_placeholder)
+                self.assertIn("接口地址已变更", r_tc_diff.json()["error"])
+
+        seen_lm_keys: list[str] = []
+        with mock.patch(
+            "app.setup_manager.list_cloud_models",
+            side_effect=lambda base, key, *a, **kw: (seen_lm_keys.append(key), {"models": []})[1],
+        ):
+            r_lm_same = requests.post(
+                f"{self.base}/api/setup/list-models",
+                json={"mode": "image", "api_base": "https://probe-a.example/v1", "api_key": "Bearer ****9876"},
+                timeout=5,
+            )
+            self.assertEqual(r_lm_same.status_code, 200)
+            self.assertEqual(seen_lm_keys, ["sk-probeA-real-9876"])
+            r_lm_diff = requests.post(
+                f"{self.base}/api/setup/list-models",
+                json={"mode": "image", "api_base": "https://probe-b.example/v1", "api_key": "\u200b,,,"},
+                timeout=5,
+            )
+            self.assertEqual(r_lm_diff.status_code, 400)
+            self.assertIn("接口地址已变更", r_lm_diff.json()["error"])
+
+        seen_vid_keys: list[str] = []
+        with mock.patch(
+            "app.server.test_video_connection",
+            side_effect=lambda cfg, *a, **kw: (seen_vid_keys.append(cfg["video_api_key"]), {"ok": True})[1],
+        ):
+            r_tv_same = requests.post(
+                f"{self.base}/api/setup/test-video",
+                json={"video_api_base": "https://vprobe-a.example/api/v1", "video_api_key": "Bearer ***"},
+                timeout=5,
+            )
+            self.assertEqual(r_tv_same.status_code, 200)
+            self.assertEqual(seen_vid_keys, ["sk-vprobeA-real-6543"])
+            r_tv_diff = requests.post(
+                f"{self.base}/api/setup/test-video",
+                json={"video_api_base": "https://vprobe-b.example/api/v1", "video_api_key": "Bearer ***"},
+                timeout=5,
+            )
+            self.assertEqual(r_tv_diff.status_code, 400)
+            self.assertIn("视频接口地址已变更", r_tv_diff.json()["error"])
+
+        # 11. 0-byte _serve_file GET/HEAD & Range edge cases (416 on empty, 206/200 on multi-range)
+        empty_f = self.server.storage.outputs_dir / "zero_w2.png"
+        empty_f.write_bytes(b"")
+        self.assertEqual(requests.get(f"{self.base}/data/outputs/zero_w2.png", timeout=5).status_code, 200)
+        self.assertEqual(requests.head(f"{self.base}/data/outputs/zero_w2.png", timeout=5).headers.get("Content-Length"), "0")
+        for rng in ("bytes=0-0", "bytes=-100", "bytes=0-"):
+            r_zr = requests.get(f"{self.base}/data/outputs/zero_w2.png", headers={"Range": rng}, timeout=5)
+            self.assertEqual(r_zr.status_code, 416, rng)
+            self.assertEqual(r_zr.headers.get("Content-Range"), "bytes */0")
+
+    def test_wave3_keepalive_desync_abs_url_options_and_semicolon_target(self) -> None:
+        import socket
+
+        def _raw_exchange(payload: bytes) -> bytes:
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+                sock.settimeout(1.5)
+                sock.sendall(payload)
+                chunks: list[bytes] = []
+                try:
+                    while True:
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            break
+                        chunks.append(chunk)
+                except socket.timeout:
+                    pass
+                return b"".join(chunks)
+
+        smuggled = (
+            f"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nConnection: close\r\n\r\n"
+        ).encode("ascii")
+
+        # 1. Unconsumed request body on 403/404/DELETE/GET MUST advertise Connection: close & never execute smuggled 2nd request
+        desync_cases = [
+            (
+                "POST-403-origin",
+                f"POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nOrigin: http://evil.example\r\nContent-Length: {len(smuggled)}\r\n\r\n".encode("ascii")
+                + smuggled,
+                b"HTTP/1.1 403",
+            ),
+            (
+                "PUT-404",
+                f"PUT /api/nonexistent HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nOrigin: http://127.0.0.1:{self.port}\r\nContent-Length: {len(smuggled)}\r\n\r\n".encode("ascii")
+                + smuggled,
+                b"HTTP/1.1 404",
+            ),
+            (
+                "DELETE-with-body",
+                f"DELETE /api/trash/no_such_item HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nOrigin: http://127.0.0.1:{self.port}\r\nContent-Length: {len(smuggled)}\r\n\r\n".encode("ascii")
+                + smuggled,
+                b"HTTP/1.1 404",
+            ),
+            (
+                "GET-with-body",
+                f"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nContent-Length: {len(smuggled)}\r\n\r\n".encode("ascii")
+                + smuggled,
+                b"HTTP/1.1 200",
+            ),
+            (
+                "PATCH-501-with-body",
+                f"PATCH /api/settings HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nContent-Length: {len(smuggled)}\r\n\r\n".encode("ascii")
+                + smuggled,
+                b"HTTP/1.1 501",
+            ),
+        ]
+        for label, req_bytes, expected_prefix in desync_cases:
+            raw = _raw_exchange(req_bytes)
+            self.assertEqual(raw.count(b"HTTP/1.1 "), 1, f"{label} smuggled extra response: {raw!r}")
+            self.assertTrue(raw.startswith(expected_prefix), f"{label} wrong status: {raw[:120]!r}")
+            head = raw.split(b"\r\n\r\n", 1)[0].decode("latin1").lower()
+            self.assertIn("connection: close", head, f"{label} missing Connection: close")
+            self.assertIn("x-content-type-options: nosniff", head, f"{label} missing nosniff")
+            self.assertIn("application/json", head, f"{label} must return JSON")
+
+        # 2. Normal keep-alive POST with fully consumed body stays persistent on same socket
+        body_ok = b'{"title":"keepalive_ok","charIds":["naiwa"]}'
+        req_keep = (
+            f"POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+            f"Origin: http://127.0.0.1:{self.port}\r\nContent-Type: application/json\r\n"
+            f"Content-Length: {len(body_ok)}\r\n\r\n"
+        ).encode("ascii") + body_ok + smuggled
+        raw_keep = _raw_exchange(req_keep)
+        self.assertEqual(raw_keep.count(b"HTTP/1.1 "), 2, raw_keep)
+        first_head = raw_keep.split(b"\r\n\r\n", 1)[0].decode("latin1").lower()
+        self.assertTrue(first_head.startswith("http/1.1 201"))
+        self.assertNotIn("connection: close", first_head)
+
+        # 3. Comma-separated Connection: keep-alive, close closes cleanly
+        r_cc = _raw_exchange(
+            f"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nConnection: keep-alive, close\r\n\r\n".encode("ascii")
+        )
+        self.assertIn("connection: close", r_cc.split(b"\r\n\r\n", 1)[0].decode("latin1").lower())
+
+        # 4. Absolute-form targets: matching local authority works (including empty path -> /), foreign authority/scheme/port rejected 400
+        r_abs_ok = _raw_exchange(
+            f"GET http://127.0.0.1:{self.port}/api/health HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        self.assertTrue(r_abs_ok.startswith(b"HTTP/1.1 200"))
+        r_abs_root = _raw_exchange(
+            f"GET http://127.0.0.1:{self.port} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        self.assertTrue(r_abs_root.startswith(b"HTTP/1.1 200"), r_abs_root[:120])
+        for bad_abs in (
+            "http://evil.example/api/health",
+            f"https://127.0.0.1:{self.port}/api/health",
+            "http://127.0.0.1:1/api/health",
+            f"http://user:pass@127.0.0.1:{self.port}/api/health",
+        ):
+            r_ba = _raw_exchange(
+                f"GET {bad_abs} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nConnection: close\r\n\r\n".encode("ascii")
+            )
+            self.assertTrue(r_ba.startswith(b"HTTP/1.1 400"), f"{bad_abs}: {r_ba[:120]!r}")
+
+        # 5. Query strings with brackets/%20/# work; semicolon path parameter cannot bypass route matching
+        r_q = _raw_exchange(
+            f"GET /api/sessions?filter=[1,2]&q=a%20b#frag HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        self.assertTrue(r_q.startswith(b"HTTP/1.1 200"))
+        r_semi = _raw_exchange(
+            f"GET /api/health;bypass HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        self.assertTrue(r_semi.startswith(b"HTTP/1.1 404"), r_semi[:120])
+
+        # 6. OPTIONS returns 405 JSON with Allow & security headers; bad Host gets 403
+        r_opt = _raw_exchange(
+            f"OPTIONS /api/health HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nConnection: close\r\n\r\n".encode("ascii")
+        )
+        opt_head = r_opt.split(b"\r\n\r\n", 1)[0].decode("latin1").lower()
+        self.assertTrue(opt_head.startswith("http/1.1 405"))
+        self.assertIn("allow: get, head, post, put, delete", opt_head)
+        self.assertIn("x-frame-options: deny", opt_head)
+        self.assertIn("application/json", opt_head)
+        r_opt_bad = _raw_exchange(
+            b"OPTIONS /api/health HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n"
+        )
+        self.assertTrue(r_opt_bad.startswith(b"HTTP/1.1 403"))
+
+    def test_wave4_linger_slowloris_headers_sent_get_cl0_http09_and_active_job_trash_guard(self) -> None:
+        import io
+        import socket
+        from email.message import Message
+        from app.server import NaiwaRequestHandler
+
+        # 1. GET with Content-Length: 0 MUST preserve HTTP/1.1 Keep-Alive (no premature Connection: close)
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.settimeout(2.0)
+            req_pair = (
+                f"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nContent-Length: 0\r\n\r\n"
+                f"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nConnection: close\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(req_pair)
+            chunks: list[bytes] = []
+            while True:
+                data = sock.recv(4096)
+                if not data:
+                    break
+                chunks.append(data)
+            raw_pair = b"".join(chunks)
+        self.assertEqual(raw_pair.count(b"HTTP/1.1 200"), 2, raw_pair)
+        first_head = raw_pair.split(b"\r\n\r\n", 1)[0].decode("latin1").lower()
+        self.assertNotIn("connection: close", first_head)
+
+        # 2. Slowloris trickle during 50ms lingering drain MUST honor wall-clock monotonic deadline (not per-recv!)
+        trickle_stop = threading.Event()
+        with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+            sock.settimeout(2.0)
+            # Trigger 403 with huge unconsumed Content-Length: 65536
+            hdr = (
+                f"POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+                f"Origin: http://evil.example\r\nContent-Length: 65536\r\n\r\n"
+            ).encode("ascii")
+            sock.sendall(hdr)
+
+            def _trickle() -> None:
+                try:
+                    for _ in range(40):
+                        if trickle_stop.is_set():
+                            return
+                        sock.sendall(b"x")
+                        time.sleep(0.015)
+                except OSError:
+                    pass
+
+            t_tr = threading.Thread(target=_trickle, daemon=True)
+            t_tr.start()
+            t0 = time.monotonic()
+            resp_parts: list[bytes] = []
+            while True:
+                c = sock.recv(4096)
+                if not c:
+                    break
+                resp_parts.append(c)
+            elapsed = time.monotonic() - t0
+            trickle_stop.set()
+            t_tr.join(timeout=1.0)
+            raw_tr = b"".join(resp_parts)
+        self.assertTrue(raw_tr.startswith(b"HTTP/1.1 403"), raw_tr[:120])
+        # Server closes write side quickly and drains for at most ~50ms wall-clock (not 65536 * 15ms!)
+        self.assertLess(elapsed, 0.8, f"Slowloris lingering close exceeded wall-clock bound: {elapsed:.2f}s")
+
+        # 3. finish() handles already-closed socket, non-socket/mock streams, and deterministic trickling sockets cleanly
+        class _TrickleConn:
+            def __init__(self) -> None:
+                self.recv_calls = 0
+                self.timeouts: list[float] = []
+                self.shutdown_called = False
+
+            def shutdown(self, how: int) -> None:
+                self.shutdown_called = True
+
+            def settimeout(self, t: float) -> None:
+                self.timeouts.append(t)
+
+            def recv(self, n: int) -> bytes:
+                self.recv_calls += 1
+                time.sleep(0.02)
+                return b"x"
+
+        h_trickle = NaiwaRequestHandler.__new__(NaiwaRequestHandler)
+        h_trickle._body_consumed = False
+        h_trickle._force_linger_close = False
+        hdrs_uncons = Message()
+        hdrs_uncons["Content-Length"] = "65536"
+        h_trickle.headers = hdrs_uncons
+        t_conn = _TrickleConn()
+        h_trickle.connection = t_conn
+        h_trickle.wfile = io.BytesIO()
+        h_trickle.rfile = io.BytesIO()
+        t_tr0 = time.monotonic()
+        h_trickle.finish()
+        self.assertTrue(t_conn.shutdown_called)
+        self.assertLessEqual(t_conn.recv_calls, 5, f"Expected monotonic wall-clock cap, got {t_conn.recv_calls} recvs")
+        self.assertLess(time.monotonic() - t_tr0, 0.5)
+        self.assertTrue(h_trickle.wfile.closed)
+        self.assertTrue(h_trickle.rfile.closed)
+
+        h_mock = NaiwaRequestHandler.__new__(NaiwaRequestHandler)
+        h_mock._body_consumed = False
+        h_mock._force_linger_close = False
+        h_mock.headers = hdrs_uncons
+        h_mock.connection = object()  # Non-socket stream lacking shutdown/settimeout/recv
+        h_mock.wfile = io.BytesIO()
+        h_mock.rfile = io.BytesIO()
+        h_mock.finish()
+        self.assertTrue(h_mock.wfile.closed)
+        self.assertTrue(h_mock.rfile.closed)
+
+        # Already-closed socket + closed wfile in finish() must not raise
+        closed_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        closed_sock.close()
+        h_closed = NaiwaRequestHandler.__new__(NaiwaRequestHandler)
+        h_closed._body_consumed = False
+        h_closed._force_linger_close = True
+        h_closed.headers = hdrs_uncons
+        h_closed.connection = closed_sock
+        h_closed.wfile = io.BytesIO()
+        h_closed.wfile.close()
+        h_closed.rfile = io.BytesIO()
+        h_closed.finish()
+        self.assertTrue(h_closed.rfile.closed)
+
+        # 4. send_error() after headers were already sent mid-stream MUST NOT corrupt response body
+        h_mid = NaiwaRequestHandler.__new__(NaiwaRequestHandler)
+        h_mid.server = self.server
+        h_mid.requestline = "GET / HTTP/1.1"
+        h_mid.request_version = "HTTP/1.1"
+        h_mid.command = "GET"
+        h_mid.close_connection = False
+        h_mid._body_consumed = True
+        h_mid._headers_sent = False
+        h_mid._force_linger_close = False
+        h_mid.headers = Message()
+        h_mid.wfile = io.BytesIO()
+        h_mid.send_response(200)
+        h_mid.end_headers()
+        h_mid.wfile.write(b"BINARY-STREAM-CHUNK")
+        before_bytes = h_mid.wfile.getvalue()
+        h_mid.send_error(500)
+        self.assertEqual(h_mid.wfile.getvalue(), before_bytes)
+        self.assertTrue(h_mid.close_connection)
+
+        # 5. Malformed syntax / HTTP/2.0 (where stdlib leaves request_version == HTTP/0.9) MUST still emit HTTP/1.1 status + security headers
+        for raw_bad, expected_code in (
+            (b"BADREQUEST\r\n\r\n", b"HTTP/1.1 400"),
+            (f"GET /api/health HTTP/2.0\r\nHost: 127.0.0.1:{self.port}\r\n\r\n".encode("ascii"), b"HTTP/1.1 505"),
+            (f"GET relative/no/slash HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nConnection: close\r\n\r\n".encode("ascii"), b"HTTP/1.1 400"),
+            (f"GET * HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nConnection: close\r\n\r\n".encode("ascii"), b"HTTP/1.1 400"),
+            (f"GET /api/health\x7f HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nConnection: close\r\n\r\n".encode("ascii"), b"HTTP/1.1 400"),
+        ):
+            with socket.create_connection(("127.0.0.1", self.port), timeout=5) as sock:
+                sock.settimeout(1.5)
+                sock.sendall(raw_bad)
+                got = b""
+                try:
+                    while True:
+                        b_chunk = sock.recv(4096)
+                        if not b_chunk:
+                            break
+                        got += b_chunk
+                except socket.timeout:
+                    pass
+            self.assertTrue(got.startswith(expected_code), f"{raw_bad!r} -> {got[:160]!r}")
+            head_low = got.split(b"\r\n\r\n", 1)[0].decode("latin1").lower()
+            self.assertIn("connection: close", head_low)
+            self.assertIn("x-content-type-options: nosniff", head_low)
+            self.assertIn("application/json", head_low)
+
+        # 6. Concurrent prune_expired_trash() MUST NOT delete media referenced by an active JobManager job or _track_media_op
+        ref_file = self.server.storage.uploads_dir / "active_job_ref_w4.png"
+        ref_file.write_bytes(b"\x89PNG\r\n\x1a\nACTIVE")
+        ref_url = "data/uploads/active_job_ref_w4.png"
+        clip_file = self.server.storage.outputs_dir / "active_clip_w4.mp4"
+        clip_file.write_bytes(b"\x00\x00\x00\x18ftypmp42ACTIVE")
+        clip_url = "data/outputs/active_clip_w4.mp4"
+        with self.server.storage._lock:
+            self.server.storage._trash.extend([
+                {
+                    "id": "tr_exp_img_job_w4",
+                    "kind": "work",
+                    "deletedAt": 1.0,
+                    "expiresAt": 2.0,
+                    "items": [{"id": "w_tr_ref_w4", "image": ref_url}],
+                    "mediaUrls": [ref_url],
+                },
+                {
+                    "id": "tr_exp_clip_op_w4",
+                    "kind": "work",
+                    "deletedAt": 1.0,
+                    "expiresAt": 2.0,
+                    "items": [{"id": "w_tr_clip_w4", "mediaType": "video", "video": clip_url}],
+                    "mediaUrls": [clip_url],
+                },
+            ])
+        self.server.jobs._set_active_ref_urls("job_active_w4", [ref_url])
+        try:
+            with self.server._track_media_op("clip_gif", label="测试保护", work_ids=["w_tr_clip_w4"], ref_urls=[clip_url]):
+                purged = self.server.storage.prune_expired_trash(now=time.time() + 100.0)
+            self.assertEqual(purged, 2)
+            # Both files MUST remain intact on disk while referenced by active image job / media op!
+            self.assertTrue(ref_file.is_file())
+            self.assertTrue(clip_file.is_file())
+        finally:
+            self.server.jobs._clear_active_ref_urls("job_active_w4")
+            ref_file.unlink(missing_ok=True)
+            clip_file.unlink(missing_ok=True)
+
+        # 7. Expect: 100-continue must NOT mark final _headers_sent before handler runs (400 & 501 still returned)
+        import socket as _exp_sock
+        bad_body = b"{" + (b" " * 1200)
+        for req_bytes, expected_final in (
+            (
+                (
+                    f"POST /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+                    f"Expect: 100-continue\r\nContent-Type: application/json\r\n"
+                    f"Content-Length: {len(bad_body)}\r\nConnection: close\r\n\r\n"
+                ).encode("ascii") + bad_body,
+                b"HTTP/1.1 400 ",
+            ),
+            (
+                (
+                    f"PATCH /api/sessions HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+                    f"Expect: 100-continue\r\nConnection: close\r\n\r\n"
+                ).encode("ascii"),
+                b"HTTP/1.1 501 ",
+            ),
+        ):
+            with _exp_sock.create_connection(("127.0.0.1", self.port), timeout=5) as s_exp:
+                s_exp.sendall(req_bytes)
+                raw_out = b""
+                while True:
+                    chunk = s_exp.recv(4096)
+                    if not chunk:
+                        break
+                    raw_out += chunk
+            self.assertTrue(raw_out.startswith(b"HTTP/1.1 100 Continue\r\n\r\n"), raw_out[:120])
+            rest_resp = raw_out[len(b"HTTP/1.1 100 Continue\r\n\r\n") :]
+            self.assertTrue(rest_resp.startswith(expected_final), f"Expected {expected_final!r}, got {rest_resp[:160]!r}")
+
 
 if __name__ == "__main__":
     unittest.main()
