@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import math
 import os
+import shutil
 import signal
 import subprocess
 import sys
@@ -12,6 +13,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 _DEFAULT_GRACE_SEC = 1.5
@@ -59,6 +61,20 @@ def _wait_proc(proc: subprocess.Popen[Any], timeout: float) -> bool:
         return not _is_proc_alive(proc)
 
 
+def _resolve_windows_taskkill() -> str:
+    found = shutil.which("taskkill")
+    if found:
+        return found
+    windir = os.environ.get("WINDIR") or os.environ.get("SystemRoot") or r"C:\Windows"
+    cand = Path(windir) / "System32" / "taskkill.exe"
+    try:
+        if cand.is_file():
+            return str(cand)
+    except OSError:
+        pass
+    return "taskkill"
+
+
 def terminate_process_tree(proc: subprocess.Popen[Any] | None, *, grace_sec: float = _DEFAULT_GRACE_SEC) -> None:
     """Terminate a subprocess and its entire descendant tree without raising.
 
@@ -85,7 +101,7 @@ def terminate_process_tree(proc: subprocess.Popen[Any] | None, *, grace_sec: flo
                     taskkill_timeout = max(3.0, grace + 2.0)
                     try:
                         subprocess.run(
-                            ["taskkill", "/F", "/T", "/PID", str(pid)],
+                            [_resolve_windows_taskkill(), "/F", "/T", "/PID", str(pid)],
                             stdin=subprocess.DEVNULL,
                             stdout=subprocess.DEVNULL,
                             stderr=subprocess.DEVNULL,

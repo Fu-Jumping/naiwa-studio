@@ -2708,6 +2708,30 @@ class TestCaptionStudio(unittest.TestCase):
         self.assertEqual(captioner._safe_text_for_font("\u200b\u200dA\u200d", False, font=ImageFont.load_default()), "A")
         self.assertEqual(captioner._safe_text_for_font("\u200b\u200d", True), "Meme")
 
+    def test_wave1_w18_save_png_atomic_calls_fsync_before_replace(self) -> None:
+        import os
+
+        events: list[str] = []
+        real_fsync = os.fsync
+        real_replace = captioner.replace_file_with_retry
+
+        def _spy_fsync(fd: int) -> None:
+            events.append("fsync")
+            real_fsync(fd)
+
+        def _spy_replace(src: Path, dst: Path, **kw: object) -> None:
+            events.append("replace")
+            real_replace(src, dst, **kw)
+
+        dst = self.work_dir / "w18_fsync.png"
+        with (
+            mock.patch("os.fsync", side_effect=_spy_fsync),
+            mock.patch.object(captioner, "replace_file_with_retry", side_effect=_spy_replace),
+        ):
+            captioner._save_png_atomic(Image.new("RGB", (16, 16), (40, 80, 120)), dst)
+        self.assertEqual(events, ["fsync", "replace"])
+        self.assertTrue(dst.is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

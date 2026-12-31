@@ -177,6 +177,7 @@
       const vidGenBtn = $("#open-video-gen-stage-btn");
       const vidDetailBtn = $("#open-video-detail-stage-btn");
       const regenBtn = $("#regenerate-btn");
+      const revealBtn = $("#reveal-stage-btn");
       const copyBtn = $("#copy-stage-btn");
       const dlOrigBtn = $("#download-orig-stage-btn");
       const dlBtn = $("#download-stage-btn");
@@ -219,9 +220,12 @@
               dlOrigBtn.hidden = false;
               dlOrigBtn.href = origInfo.href;
               dlOrigBtn.download = origInfo.filename;
+              dlOrigBtn.dataset.workId = item.id;
+              dlOrigBtn.dataset.preferOrig = "true";
             } else {
               dlOrigBtn.hidden = true;
               dlOrigBtn.removeAttribute("href");
+              delete dlOrigBtn.dataset.workId;
             }
           }
         } else {
@@ -243,8 +247,11 @@
               const origInfo = getWorkDownloadInfo(item, { preferOrig: true });
               dlOrigBtn.href = origInfo.href;
               dlOrigBtn.download = origInfo.filename;
+              dlOrigBtn.dataset.workId = item.id;
+              dlOrigBtn.dataset.preferOrig = "true";
             } else {
               dlOrigBtn.removeAttribute("href");
+              delete dlOrigBtn.dataset.workId;
             }
           }
           applyCaptionOverlay($("#caption-overlay"), item);
@@ -252,13 +259,17 @@
         if (dlInfo.href) {
           dlBtn.href = dlInfo.href;
           dlBtn.download = dlInfo.filename;
+          dlBtn.dataset.workId = item.id;
+          dlBtn.dataset.preferOrig = "false";
           dlBtn.classList.remove("disabled");
           dlBtn.removeAttribute("aria-disabled");
         } else {
           dlBtn.removeAttribute("href");
+          delete dlBtn.dataset.workId;
           dlBtn.classList.add("disabled");
           dlBtn.setAttribute("aria-disabled", "true");
         }
+        if (revealBtn) revealBtn.hidden = !desktopCapabilities.canRevealWork;
         starBtn.disabled = false;
         capBtn.disabled = false;
         capBtn.classList.toggle("has-caption", hasCap);
@@ -280,12 +291,15 @@
         capBtn.classList.remove("has-caption");
         if (vidGenBtn) vidGenBtn.hidden = true;
         if (vidDetailBtn) vidDetailBtn.hidden = true;
+        if (revealBtn) revealBtn.hidden = true;
         if (copyBtn) copyBtn.disabled = true;
         if (dlOrigBtn) {
           dlOrigBtn.hidden = true;
           dlOrigBtn.removeAttribute("href");
+          delete dlOrigBtn.dataset.workId;
         }
         dlBtn.removeAttribute("href");
+        delete dlBtn.dataset.workId;
         dlBtn.classList.add("disabled");
         dlBtn.setAttribute("aria-disabled", "true");
       }
@@ -501,6 +515,9 @@
       focusIdx: state.multiFocusIndex,
       rerollId: runningJob?.rerollWorkId || "",
       running: Boolean(runningJob),
+      canReveal: Boolean(desktopCapabilities.canRevealWork),
+      namingPreset: storageInfo?.namingPreset || "",
+      customTpl: storageInfo?.customNamingTemplate || "",
       items: items.map((it) => [it.id, getWorkDisplayUrl(it), !!it.starred, it.label || "", it.captionStyle || "", it.captionText || "", getWorkCaptionActive(it)]),
     });
     if (sig === lastMultiStageSig) return;
@@ -543,8 +560,11 @@
       card.className = `batch-item-card${idx === state.multiFocusIndex ? " focused" : ""}`;
       const dlInfo = getWorkDownloadInfo(item);
       const dlAttrHtml = dlInfo.href
-        ? `href="${escHtml(dlInfo.href)}" download="${escHtml(dlInfo.filename)}"`
+        ? `href="${escHtml(dlInfo.href)}" download="${escHtml(dlInfo.filename)}" data-save-work="${escHtml(item.id)}"`
         : `aria-disabled="true"`;
+      const revealBtnHtml = desktopCapabilities.canRevealWork
+        ? `<button type="button" class="icon-btn icon-btn-sm" data-reveal-item="${escHtml(item.id)}" title="在文件夹中显示" aria-label="在文件夹中显示 ${escHtml(cardTitle)}"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/><path d="M6.5 9.5 10 6m0 0H7.5M10 6v2.5"/></svg></button>`
+        : "";
       card.innerHTML = `
         <div class="batch-item-media${hasCap ? " has-caption" : ""}${isRerollingThis ? " batch-card-rerolling" : ""}" data-focus-pick="${idx}" role="button" tabindex="0" aria-label="聚焦查看 ${escHtml(cardTitle)}">
           <img src="${escHtml(dispUrl)}" alt="${escHtml(cardTitle)}" loading="lazy" />
@@ -566,6 +586,7 @@
             <button type="button" class="icon-btn icon-btn-sm" data-reroll-item="${escHtml(item.id)}" title="单张重抽" aria-label="重抽 ${escHtml(cardTitle)}" ${disableReroll ? "disabled" : ""}>
               <i class="ph ph-arrows-clockwise" aria-hidden="true"></i>
             </button>
+            ${revealBtnHtml}
             <a class="icon-btn icon-btn-sm${dlInfo.href ? "" : " disabled"}" ${dlAttrHtml} title="保存此张" aria-label="保存 ${escHtml(cardTitle)}">
               <i class="ph ph-download-simple" aria-hidden="true"></i>
             </a>
@@ -603,6 +624,12 @@
     $$("#batch-stage-grid [data-star-item]").forEach((btn) => btn.addEventListener("click", () => toggleWorkStar(btn.dataset.starItem)));
     $$("#batch-stage-grid [data-caption-item]").forEach((btn) => btn.addEventListener("click", () => openPostCaptionFor(btn.dataset.captionItem)));
     $$("#batch-stage-grid [data-reroll-item]").forEach((btn) => btn.addEventListener("click", () => rerollSingleWorkItem(btn.dataset.rerollItem)));
+    $$("#batch-stage-grid [data-reveal-item]").forEach((btn) => btn.addEventListener("click", () => {
+      if (typeof revealWorkInFolder === "function") revealWorkInFolder(btn.dataset.revealItem, false);
+    }));
+    $$("#batch-stage-grid [data-save-work]").forEach((a) => a.addEventListener("click", (e) => {
+      if (typeof saveWorkNativeOrFallback === "function") saveWorkNativeOrFallback(a.dataset.saveWork, false, e);
+    }));
 
     if (items.length > 0) {
       const curItem = items[state.multiFocusIndex] || items[0];
@@ -622,6 +649,7 @@
       $("#multi-focus-caption-btn").disabled = isRerollingCur;
       $("#multi-focus-caption-btn").classList.toggle("has-caption", getWorkCaptionActive(curItem));
       if ($("#multi-focus-video-btn")) $("#multi-focus-video-btn").disabled = isRerollingCur;
+      if ($("#multi-focus-reveal-btn")) $("#multi-focus-reveal-btn").hidden = !desktopCapabilities.canRevealWork;
       if ($("#multi-focus-copy-btn")) $("#multi-focus-copy-btn").disabled = isRerollingCur;
       $("#multi-focus-reroll-btn").disabled = isRerollingCur || isStreamingRun || isAnyRerollInRun;
       const curDl = getWorkDownloadInfo(curItem);
@@ -629,10 +657,13 @@
       if (curDl.href) {
         focusDlBtn.href = curDl.href;
         focusDlBtn.download = curDl.filename;
+        focusDlBtn.dataset.workId = curItem.id;
+        focusDlBtn.dataset.preferOrig = "false";
         focusDlBtn.classList.remove("disabled");
         focusDlBtn.removeAttribute("aria-disabled");
       } else {
         focusDlBtn.removeAttribute("href");
+        delete focusDlBtn.dataset.workId;
         focusDlBtn.classList.add("disabled");
         focusDlBtn.setAttribute("aria-disabled", "true");
       }

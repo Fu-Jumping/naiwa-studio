@@ -17,6 +17,9 @@
   let sessions = [];
   let environment = null;
   let serverSettings = {};
+  let storageInfo = null;
+  let storageHealth = { ok: true, readonlyFiles: [], corruptFiles: [] };
+  let desktopCapabilities = { desktop: false, canSaveAs: false, canRevealWork: false, canRestart: false };
 
   const CHANNEL_LABELS = {
     local_qwen: { short: "本地模型", titlebar: "本地模型" },
@@ -28,7 +31,7 @@
     appearance: { title: "外观", desc: "切换深色、浅色或跟随系统主题。" },
     smart: { title: "生成协调", desc: "控制场景描述与预设光线之间的优先级。" },
     engine: { title: "生图引擎", desc: "统一管理本地模型与云端接口，生成前可随时切换。" },
-    storage: { title: "存储与向导", desc: "管理模型与数据目录，或重新运行初始化配置向导。" },
+    storage: { title: "存储与目录", desc: "管理作品库位置、本地模型目录与导出整理。" },
   };
 
   const VIEW_TITLES = { studio: "创作台", assets: "素材库", works: "作品库" };
@@ -199,6 +202,9 @@
     speed: "turbo",
     composerDeckCollapsed: (() => {
       try { return localStorage.getItem("nawa-v2-composer-deck-collapsed") === "true"; } catch (_) { return false; }
+    })(),
+    dismissedUpdateTag: (() => {
+      try { return localStorage.getItem("naiwa.dismissedUpdate") || ""; } catch (_) { return ""; }
     })(),
     composerInputExpanded: false,
     submitKey: "enter",
@@ -638,52 +644,62 @@
 
   function safeAssetUrl(url, fallback = "assets/showcase/rainy_store_naiwa.png") {
     const clean = String(url || "").trim();
-    if (!clean) return fallback;
+    if (!clean || /[\x00-\x1f\x7f\\]/.test(clean)) return fallback;
     const qIdx = clean.indexOf("?");
     const pathPart = qIdx >= 0 ? clean.slice(0, qIdx) : clean;
     const queryPart = qIdx >= 0 ? clean.slice(qIdx + 1) : "";
-    if (qIdx >= 0 && !/^[a-zA-Z0-9_=&.-]+$/.test(queryPart)) {
+    if (qIdx >= 0 && (!queryPart || !/^[a-zA-Z0-9_=&.-]+$/.test(queryPart))) {
       return fallback;
     }
     if (
-      !/^(assets|data)\/(?:[\p{L}\p{N}_./() -]|%[0-9a-fA-F]{2})+$/u.test(pathPart) ||
+      !/^(assets|data)\/(?:[\p{L}\p{N}\p{M}_./() #\[\]+&@~,·（）【】、！《》—–;=+-]|%[0-9a-fA-F]{2})+$/u.test(pathPart) ||
       pathPart.includes("..") ||
       pathPart.includes("//") ||
-      /%(?:2e|2f|5c|00|3a)/i.test(pathPart)
+      /%(?:2e|2f|5c|00|3a|22|27|3c|3e|60)/i.test(pathPart)
     ) {
       return fallback;
     }
-    let decoded = pathPart;
-    try {
-      decoded = decodeURIComponent(decoded);
-      for (let round = 0; round < 3 && /%[0-9a-fA-F]{2}/.test(decoded); round += 1) {
-        if (/%(?:2e|2f|5c|00|3a)/i.test(decoded)) {
+    const rawSegs = pathPart.split("/");
+    if (rawSegs.length < 2 || (rawSegs[0] !== "assets" && rawSegs[0] !== "data")) {
+      return fallback;
+    }
+    const safeSegs = [rawSegs[0]];
+    for (let idx = 1; idx < rawSegs.length; idx += 1) {
+      const seg = rawSegs[idx];
+      if (!seg || seg === "." || seg === "..") return fallback;
+      let decoded = seg;
+      try {
+        decoded = decodeURIComponent(decoded);
+        for (let round = 0; round < 3 && /%[0-9a-fA-F]{2}/.test(decoded); round += 1) {
+          if (/%(?:2e|2f|5c|00|3a|22|27|3c|3e|60)/i.test(decoded)) {
+            return fallback;
+          }
+          const next = decodeURIComponent(decoded);
+          if (next === decoded) break;
+          decoded = next;
+        }
+        if (/%[0-9a-fA-F]{2}/.test(decoded)) {
           return fallback;
         }
-        const next = decodeURIComponent(decoded);
-        if (next === decoded) break;
-        decoded = next;
-      }
-      if (/%[0-9a-fA-F]{2}/.test(decoded)) {
+      } catch (_) {
         return fallback;
       }
+      const trimmed = decoded.trim();
       if (
-        !/^(assets|data)\//.test(decoded) ||
+        !trimmed ||
+        trimmed === "." ||
+        trimmed === ".." ||
         decoded.includes("..") ||
-        decoded.includes("//") ||
+        decoded.includes("/") ||
         decoded.includes("\\") ||
-        /[:?#"'<>`\x00-\x1f\x7f]/.test(decoded) ||
-        decoded.split("/").some((seg) => {
-          const t = seg.trim();
-          return !t || t === "." || t === "..";
-        })
+        /[:'"<>`\x00-\x1f\x7f]/.test(decoded)
       ) {
         return fallback;
       }
-    } catch (_) {
-      return fallback;
+      safeSegs.push(seg.includes("#") ? seg.replace(/#/g, "%23") : seg);
     }
-    return clean;
+    const rebuilt = safeSegs.join("/");
+    return qIdx >= 0 ? `${rebuilt}?${queryPart}` : rebuilt;
   }
 
   function safeVideoAssetUrl(url) {
@@ -772,7 +788,11 @@
       const resp = await fetch(url, opts);
       const data = await resp.json().catch(() => ({}));
       if (!resp.ok) {
-        const err = new Error(data.error || `请求失败（HTTP ${resp.status}）`);
+        let fallbackMsg = `请求失败（HTTP ${resp.status}）`;
+        if (resp.status === 507) fallbackMsg = "磁盘剩余空间不足，请清理空间或更换作品库目录后重试";
+        else if (resp.status === 403) fallbackMsg = "当前目录或文件没有写入权限，请检查权限设置或更换目录";
+        else if (resp.status === 409) fallbackMsg = "当前存在正在进行的任务冲突，请稍后再试";
+        const err = new Error(data.error || fallbackMsg);
         err.status = resp.status;
         err.category = data.errorCategory || data.error_category || "";
         err.traceIds = data.traceIds || data.trace_ids || null;
@@ -935,6 +955,9 @@
           hydrateCloud: !dirtyCloud,
           hydrateVideo: !dirtyVideo,
         });
+      }
+      if (typeof refreshStorageInfo === "function") {
+        refreshStorageInfo({ silent: true });
       }
     }
     if (t === "recovery_changed" && typeof loadRecoveryJobs === "function") {
@@ -1298,32 +1321,154 @@
     return safeAssetUrl("assets/showcase/rainy_store_naiwa.png");
   }
 
+  const WIN_RESERVED_STEMS = new Set([
+    "con", "prn", "aux", "nul",
+    "com1", "com2", "com3", "com4", "com5", "com6", "com7", "com8", "com9",
+    "lpt1", "lpt2", "lpt3", "lpt4", "lpt5", "lpt6", "lpt7", "lpt8", "lpt9",
+  ]);
+  const VALID_CLIENT_NAMING_PRESETS = new Set(["id", "date_char_id", "date_char_style_title_id", "custom"]);
+
+  function formatBytes(bytes) {
+    const n = Number(bytes);
+    if (!Number.isFinite(n) || n < 0) return "--";
+    if (n < 1024) return `${Math.round(n)} B`;
+    const units = ["KB", "MB", "GB", "TB"];
+    let val = n / 1024;
+    let idx = 0;
+    while (val >= 1024 && idx < units.length - 1) {
+      val /= 1024;
+      idx += 1;
+    }
+    return `${val >= 100 ? val.toFixed(0) : val >= 10 ? val.toFixed(1) : val.toFixed(2)} ${units[idx]}`;
+  }
+
+  function _isWinReservedStemClient(stem) {
+    const base = String(stem || "").split(".", 1)[0].replace(/[ .]+$/, "").toLowerCase();
+    return WIN_RESERVED_STEMS.has(base);
+  }
+
+  function sanitizeFilenameStemClient(raw, maxLen = 64) {
+    const limit = Math.max(1, Math.trunc(Number(maxLen) || 64));
+    let s = String(raw || "");
+    try { s = s.normalize("NFC"); } catch (_) {}
+    // Strip ASCII control chars & Unicode Cf / BiDi control chars
+    s = s.replace(/[\x00-\x1f\x7f\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/g, "");
+    // Replace Windows illegal chars, URL delimiters (#?%) and whitespace with underscore
+    s = s.replace(/[<>:"/\\|?*#?%\s]+/g, "_");
+    s = s.replace(/_+/g, "_").replace(/^[ ._]+|[ ._]+$/g, "");
+    if (!s) return "";
+    if (_isWinReservedStemClient(s)) s = `naiwa_${s}`;
+    if (s.length > limit) s = s.slice(0, limit).replace(/[ ._]+$/g, "");
+    if (s && _isWinReservedStemClient(s)) {
+      const prefix = "naiwa_";
+      s = `${prefix}${s.slice(0, Math.max(1, limit - prefix.length))}`.replace(/[ ._]+$/g, "");
+    }
+    return s;
+  }
+
+  function buildTimestampedZipName(prefix = "naiwa-pack") {
+    const d = new Date();
+    const pad = (v) => String(v).padStart(2, "0");
+    const ts = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}-${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}`;
+    const safePrefix = sanitizeFilenameStemClient(prefix, 28) || "naiwa-pack";
+    return `${safePrefix}-${ts}.zip`;
+  }
+
+  function _extractMediaExtension(urlStr, fallbackExt = "png") {
+    const clean = String(urlStr || "").split(/[?#]/, 1)[0];
+    const m = clean.match(/\.([a-zA-Z0-9]{2,5})$/);
+    if (!m) return fallbackExt;
+    const ext = m[1].toLowerCase();
+    return /^(png|jpg|jpeg|webp|gif|mp4|webm)$/.test(ext) ? ext : fallbackExt;
+  }
+
+  function buildWorkExportFilenameClient(item, { ext = "png", variantSuffix = "" } = {}) {
+    const cleanExt = String(ext || "png").replace(/[^a-z0-9]/gi, "").toLowerCase().slice(0, 10) || "png";
+    const idClean = String(item?.id || "work").replace(/[^a-zA-Z0-9_-]/g, "");
+    const idTail = sanitizeFilenameStemClient(idClean.length > 8 ? idClean.slice(-8) : idClean, 16) || "work";
+    const suffix = variantSuffix === "-orig" || variantSuffix === "-cap" ? variantSuffix : "";
+
+    const workCtx = typeof findWorkById === "function" && item?.id ? findWorkById(item.id) : null;
+    const tsSec = Number(workCtx?.createdAt || item?.createdAt || 0);
+    const dt = Number.isFinite(tsSec) && tsSec > 0 ? new Date(tsSec * 1000) : new Date();
+    const pad = (v) => String(v).padStart(2, "0");
+    const dateStr = `${dt.getFullYear()}${pad(dt.getMonth() + 1)}${pad(dt.getDate())}`;
+    const timeStr = `${pad(dt.getHours())}${pad(dt.getMinutes())}${pad(dt.getSeconds())}`;
+    const charName = workCtx?.charName || item?.charName || getWorkCharDisplayName(item);
+    const styleName = workCtx?.worldName || "";
+    const title = workCtx?.sess?.title || "";
+    const caption = item?.captionConfig?.text || item?.captionText || "";
+
+    const tokens = {
+      date: sanitizeFilenameStemClient(dateStr, 16),
+      time: sanitizeFilenameStemClient(timeStr, 16),
+      char: sanitizeFilenameStemClient(charName, 16),
+      style: sanitizeFilenameStemClient(styleName, 16),
+      title: sanitizeFilenameStemClient(title, 24),
+      caption: sanitizeFilenameStemClient(caption, 24),
+      id: idTail,
+    };
+
+    const rawPreset = String(storageInfo?.namingPreset || "date_char_id");
+    const preset = VALID_CLIENT_NAMING_PRESETS.has(rawPreset) ? rawPreset : "date_char_id";
+    const customTpl = String(storageInfo?.customNamingTemplate || "").trim();
+
+    let rawStem = "";
+    if (preset === "id") {
+      rawStem = `naiwa_${idTail}`;
+    } else if (preset === "date_char_style_title_id") {
+      rawStem = [tokens.date, tokens.char, tokens.style, tokens.title, tokens.id].filter(Boolean).join("_");
+    } else if (preset === "custom" && customTpl) {
+      rawStem = customTpl.replace(/\{([a-zA-Z0-9_]+)\}/g, (_, k) => {
+        const key = String(k || "").toLowerCase();
+        return Object.prototype.hasOwnProperty.call(tokens, key) ? tokens[key] : "";
+      });
+    } else {
+      rawStem = [tokens.date, tokens.char, tokens.id].filter(Boolean).join("_");
+    }
+
+    const maxBase = Math.max(1, 64 - suffix.length);
+    let stem = sanitizeFilenameStemClient(rawStem, maxBase);
+    if (!stem) {
+      stem = sanitizeFilenameStemClient(`naiwa_${idTail}`, maxBase) || "naiwa_work";
+    }
+    return `${stem}${suffix}.${cleanExt}`;
+  }
+
   function getWorkDownloadInfo(item, { preferOrig = false, format = "auto" } = {}) {
-    const idTail = String(item?.id || "work").replace(/[^a-zA-Z0-9_-]/g, "").slice(-10) || "work";
     if (isVideoWork(item)) {
       if (format === "gif") {
         const gifHref = getWorkGifUrl(item, preferOrig);
-        const gifLabel = Boolean(item?.captionedGif) && !preferOrig
+        const hasCapGif = Boolean(item?.captionedGif);
+        const ext = _extractMediaExtension(gifHref, "gif");
+        const suffix = hasCapGif ? (preferOrig ? "-orig" : "-cap") : "";
+        const gifLabel = hasCapGif && !preferOrig
           ? "下载带字 GIF"
           : (preferOrig ? "下载无字 GIF" : "下载 GIF");
-        return { href: gifHref, filename: `naiwa-${idTail}.gif`, label: gifLabel };
+        return {
+          href: gifHref,
+          filename: buildWorkExportFilenameClient(item, { ext, variantSuffix: suffix }),
+          label: gifLabel,
+        };
       }
       const vidHref = getWorkVideoUrl(item, preferOrig);
-      const extMatch = vidHref.match(/\.(mp4|webm)(?:\?|$)/i);
-      const ext = extMatch ? extMatch[1].toLowerCase() : "mp4";
-      const hasCap = Boolean(item?.captionedVideo);
+      const ext = _extractMediaExtension(vidHref, "mp4");
+      const hasCapVid = Boolean(item?.captionedVideo);
+      const suffix = hasCapVid ? (preferOrig ? "-orig" : "-cap") : "";
       return {
         href: vidHref,
-        filename: `naiwa-${idTail}.${ext}`,
-        label: hasCap && !preferOrig ? "下载带字 MP4" : "下载 MP4",
+        filename: buildWorkExportFilenameClient(item, { ext, variantSuffix: suffix }),
+        label: hasCapVid && !preferOrig ? "下载带字 MP4" : "下载 MP4",
       };
     }
     const imgHref = preferOrig ? safeAssetUrl(item?.image) : getWorkDisplayUrl(item);
-    const hasCap = Boolean(item?.captionedImage);
+    const hasCapImg = Boolean(item?.captionedImage);
+    const ext = _extractMediaExtension(imgHref, "png");
+    const suffix = hasCapImg ? (preferOrig ? "-orig" : "-cap") : "";
     return {
       href: imgHref,
-      filename: `naiwa-${idTail}.png`,
-      label: hasCap && !preferOrig ? "保存成图" : "下载原图",
+      filename: buildWorkExportFilenameClient(item, { ext, variantSuffix: suffix }),
+      label: hasCapImg && !preferOrig ? "保存成图" : "下载原图",
     };
   }
 

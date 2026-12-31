@@ -2167,6 +2167,136 @@ class TestVideoServerPhase2(unittest.TestCase):
             self.assertEqual(r_cap_bad.status_code, 400)
             self.assertIn("无法读取视频", r_cap_bad.json()["error"])
 
+    def test_wave2_b19_video_caption_gif_cas_and_b29_clip_gif_captioned_dir(self) -> None:
+        # 1. B-29: _post_video_clip_gif writes captioned clip GIF into `data/captioned/clip_*.gif` (not outputs/)
+        #    and guards dst_gif.stat() against TOCTOU FileNotFoundError!
+        sess = self.server.storage.create_session({"title": "Wave2视频回归", "charIds": ["naiwa"]})
+        sid = sess["id"]
+        _, rid, _, _ = self.server.storage.begin_run_in_session(sid, {"kind": "video", "charIds": ["naiwa"]})
+        vid_p = self.server.storage.outputs_dir / "w2_b29_src.mp4"
+        vid_p.write_bytes(self.mp4_bytes)
+        cap_vid_p = self.server.storage.captioned_dir / "w2_b29_cap.mp4"
+        cap_vid_p.write_bytes(self.mp4_bytes)
+        self.server.storage.append_item_to_run(
+            sid,
+            rid,
+            {
+                "id": "wv_w2_b29",
+                "mediaType": "video",
+                "charId": "naiwa",
+                "label": "带字裁切",
+                "image": "assets/showcase/rainy_store_naiwa.png",
+                "poster": "assets/showcase/rainy_store_naiwa.png",
+                "video": "data/outputs/w2_b29_src.mp4",
+                "gif": "",
+                "captionedImage": "",
+                "captionedVideo": "data/captioned/w2_b29_cap.mp4",
+                "captionedGif": "",
+                "starred": False,
+                "captionStyle": "redbar",
+                "captionText": "已配字",
+                "captionConfig": None,
+            },
+        )
+
+        def _fake_clip(src_mp4: Path, dst_gif: Path, **kwargs: Any) -> Path:
+            dst_gif.parent.mkdir(parents=True, exist_ok=True)
+            dst_gif.write_bytes(b"GIF89aFAKE")
+            return dst_gif
+
+        with (
+            patch("app.server.find_ffmpeg_executable", return_value=Path("ffmpeg.exe")),
+            patch("app.server.clip_mp4_to_gif", side_effect=_fake_clip),
+        ):
+            r_clip = requests.post(
+                f"{self.base}/api/video/clip-gif",
+                json={"workId": "wv_w2_b29", "startSec": 0.0, "endSec": 1.0},
+                timeout=10,
+            )
+        self.assertEqual(r_clip.status_code, 200, r_clip.text)
+        clip_data = r_clip.json()
+        self.assertTrue(clip_data["gif"].startswith("data/captioned/clip_"), clip_data)
+        self.assertEqual(clip_data["bytesSize"], len(b"GIF89aFAKE"))
+
+        # 2. B-19: apply_work_caption AND batch_apply_work_caption CAS detect concurrent gif / gifClipWindow change!
+        self.server.storage.append_item_to_run(
+            sid,
+            rid,
+            {
+                "id": "wv_w2_b19",
+                "mediaType": "video",
+                "charId": "naiwa",
+                "label": "并发CAS",
+                "image": "assets/showcase/rainy_store_naiwa.png",
+                "poster": "assets/showcase/rainy_store_naiwa.png",
+                "video": "data/outputs/w2_b29_src.mp4",
+                "gif": "data/outputs/old_gif.gif",
+                "gifClipWindow": {"startSec": 0.0, "endSec": 1.0, "fps": 12, "width": 480},
+                "captionedImage": "",
+                "captionedVideo": "",
+                "captionedGif": "",
+                "starred": False,
+                "captionStyle": "none",
+                "captionText": "",
+                "captionConfig": None,
+            },
+        )
+        (self.server.storage.outputs_dir / "old_gif.gif").write_bytes(b"GIF89aOLD")
+        (self.server.storage.outputs_dir / "new_gif.gif").write_bytes(b"GIF89aNEW")
+
+        def _fake_render_vid_cap(work_id: str, *args: Any, **kwargs: Any):
+            # Simulate concurrent clip-gif updating gifClipWindow mid-render!
+            self.server.storage.update_work_media_fields(
+                work_id,
+                {
+                    "gif": "data/outputs/new_gif.gif",
+                    "gifClipWindow": {"startSec": 0.5, "endSec": 1.5, "fps": 12, "width": 480},
+                },
+            )
+            p_mp4 = self.server.storage.captioned_dir / f"cap_{work_id}_cas.mp4"
+            p_gif = self.server.storage.captioned_dir / f"cap_{work_id}_cas.gif"
+            p_pos = self.server.storage.captioned_dir / f"cap_{work_id}_cas.png"
+            p_mp4.write_bytes(self.mp4_bytes)
+            p_gif.write_bytes(b"GIF89aCAP")
+            Image.new("RGB", (32, 32), (10, 20, 30)).save(p_pos, "PNG")
+            return p_mp4, p_gif, p_pos
+
+        with patch.object(self.server.storage, "_render_video_caption_files", side_effect=_fake_render_vid_cap):
+            r_cas = requests.post(
+                f"{self.base}/api/works/wv_w2_b19/caption",
+                json={"captionStyle": "redbar", "captionText": "竞态测试"},
+                timeout=10,
+            )
+        self.assertEqual(r_cas.status_code, 409, r_cas.text)
+        # Orphan rendered files were cleaned up on CAS conflict!
+        self.assertFalse((self.server.storage.captioned_dir / "cap_wv_w2_b19_cas.mp4").exists())
+        self.assertFalse((self.server.storage.captioned_dir / "cap_wv_w2_b19_cas.gif").exists())
+
+        # Batch caption CAS also skips item when gifClipWindow changed concurrently!
+        def _fake_render_vid_cap_batch(work_id: str, *args: Any, **kwargs: Any):
+            self.server.storage.update_work_media_fields(
+                work_id,
+                {"gifClipWindow": {"startSec": 1.0, "endSec": 2.0, "fps": 12, "width": 480}},
+            )
+            p_mp4 = self.server.storage.captioned_dir / f"cap_{work_id}_bcas.mp4"
+            p_gif = self.server.storage.captioned_dir / f"cap_{work_id}_bcas.gif"
+            p_pos = self.server.storage.captioned_dir / f"cap_{work_id}_bcas.png"
+            p_mp4.write_bytes(self.mp4_bytes)
+            p_gif.write_bytes(b"GIF89aBCAP")
+            Image.new("RGB", (32, 32), (10, 20, 30)).save(p_pos, "PNG")
+            return p_mp4, p_gif, p_pos
+
+        with patch.object(self.server.storage, "_render_video_caption_files", side_effect=_fake_render_vid_cap_batch):
+            r_bcas = requests.post(
+                f"{self.base}/api/works/batch-caption",
+                json={"workIds": ["wv_w2_b19"], "captionStyle": "redbar", "captionText": "批量竞态"},
+                timeout=10,
+            )
+        self.assertEqual(r_bcas.status_code, 200, r_bcas.text)
+        self.assertEqual(r_bcas.json()["updated"], 0)
+        self.assertIn("wv_w2_b19", r_bcas.json()["skippedIds"])
+        self.assertFalse((self.server.storage.captioned_dir / "cap_wv_w2_b19_bcas.mp4").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

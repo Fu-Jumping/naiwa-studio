@@ -16,8 +16,9 @@ import uuid
 from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Any, Callable
 
+from app.fs_utils import replace_file_with_retry, unlink_file_with_retry
 from app.process_registry import get_global_process_registry, terminate_process_tree
-from app.runtime_paths import get_app_dir, get_default_data_dir
+from app.runtime_paths import get_app_dir, get_app_state_root, get_default_data_dir
 
 _log = logging.getLogger("naiwa.video_transcoder")
 
@@ -122,6 +123,7 @@ def find_ffmpeg_executable(
     explicit_path: str | None = None,
     *,
     data_dir: Path | None = None,
+    state_dir: Path | None = None,
     app_dir: Path | None = None,
 ) -> Path | None:
     """Locate a valid local ffmpeg binary in priority order."""
@@ -137,6 +139,12 @@ def find_ffmpeg_executable(
     if env_path:
         candidates.append(normalize_ffmpeg_path_input(env_path))
 
+    try:
+        base_state = Path(state_dir) if state_dir is not None else get_app_state_root()
+        for exe_name in exe_names:
+            candidates.append(str(base_state / "tools" / "ffmpeg" / exe_name))
+    except Exception:
+        pass
     try:
         base_data = Path(data_dir) if data_dir is not None else get_default_data_dir()
         for exe_name in exe_names:
@@ -168,10 +176,11 @@ def _require_ffmpeg(
     ffmpeg_path: str | Path | None = None,
     *,
     data_dir: Path | None = None,
+    state_dir: Path | None = None,
     app_dir: Path | None = None,
 ) -> Path:
     explicit = str(ffmpeg_path) if ffmpeg_path is not None else None
-    exe = find_ffmpeg_executable(explicit, data_dir=data_dir, app_dir=app_dir)
+    exe = find_ffmpeg_executable(explicit, data_dir=data_dir, state_dir=state_dir, app_dir=app_dir)
     if exe is None:
         raise RuntimeError("未检测到本地 FFmpeg 工具，请先在「设置」中配置或下载 FFmpeg 后再执行动图转换或加字。")
     return exe
@@ -306,6 +315,7 @@ def _run_ffmpeg(
     cancel_event: threading.Event | None = None,
     proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
     job_id: str = "",
+    cwd: str | Path | None = None,
 ) -> subprocess.CompletedProcess[str]:
     eff_wall_raw = wall_timeout if wall_timeout is not None else timeout
     eff_wall = max(0.1, _parse_finite_float_param(eff_wall_raw, "FFmpeg 总超时时间", strict_positive=True))
@@ -319,6 +329,8 @@ def _run_ffmpeg(
         raise InterruptedError("已取消 FFmpeg 转码")
 
     extra_kwargs: dict[str, Any] = {"start_new_session": True} if os.name != "nt" else {}
+    if cwd is not None:
+        extra_kwargs["cwd"] = str(cwd)
     proc = subprocess.Popen(
         cmd,
         stdin=subprocess.DEVNULL,
@@ -451,17 +463,14 @@ def _reject_playlist_file(path: Path) -> None:
 
 def _atomic_tmp_path(dst_path: Path) -> Path:
     dst_path.parent.mkdir(parents=True, exist_ok=True)
-    return dst_path.with_name(f".{dst_path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
+    short_name = dst_path.name[:40] if dst_path.name else "media"
+    return dst_path.with_name(f".{short_name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp")
 
 
 def _cleanup_quietly(path: Path | None) -> None:
     if path is None:
         return
-    try:
-        if path.exists():
-            path.unlink()
-    except OSError:
-        pass
+    unlink_file_with_retry(path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
 
 
 def _normalize_pad_color(color: str) -> str:
@@ -503,6 +512,8 @@ def probe_video_info(
     mp4_path: Path,
     ffmpeg_path: str | Path | None = None,
     *,
+    data_dir: Path | None = None,
+    state_dir: Path | None = None,
     cancel_event: threading.Event | None = None,
     proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
     idle_timeout: float | None = None,
@@ -514,7 +525,7 @@ def probe_video_info(
     if not src.is_file():
         raise FileNotFoundError(f"找不到视频文件：{src}")
     _reject_playlist_file(src)
-    exe = _require_ffmpeg(ffmpeg_path)
+    exe = _require_ffmpeg(ffmpeg_path, data_dir=data_dir, state_dir=state_dir)
     eff_timeout = wall_timeout if wall_timeout is not None else 30.0
     res = _run_ffmpeg(
         [str(exe), "-hide_banner", "-protocol_whitelist", "file", "-i", _safe_local_ffmpeg_path(src)],
@@ -1248,6 +1259,8 @@ def remux_hls_to_mp4(
     dst_mp4: Path,
     *,
     ffmpeg_path: str | Path | None = None,
+    data_dir: Path | None = None,
+    state_dir: Path | None = None,
     cancel_event: threading.Event | None = None,
     proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
     idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT_SEC,
@@ -1273,8 +1286,12 @@ def remux_hls_to_mp4(
     whitelist = "file,crypto" if uses_crypto else "file"
 
     dst = Path(dst_mp4)
-    exe = _require_ffmpeg(ffmpeg_path)
+    exe = _require_ffmpeg(ffmpeg_path, data_dir=data_dir, state_dir=state_dir)
     tmp_out = _atomic_tmp_path(dst)
+    src_resolved = src_path.resolve()
+    rel_m3u8 = src_resolved.name
+    if rel_m3u8.startswith("-") or ":" in rel_m3u8:
+        rel_m3u8 = f".{os.sep}{rel_m3u8}"
     try:
         base_cmd = [
             str(exe),
@@ -1288,7 +1305,7 @@ def remux_hls_to_mp4(
             "-allowed_extensions",
             "ts,m4s,mp4,aac,m4a,key,m3u8",
             "-i",
-            _safe_local_ffmpeg_path(src_path),
+            rel_m3u8,
             "-c",
             "copy",
         ]
@@ -1300,6 +1317,7 @@ def remux_hls_to_mp4(
             cancel_event=cancel_event,
             proc_register=proc_register,
             job_id=job_id,
+            cwd=src_resolved.parent,
         )
         if res.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
             _cleanup_quietly(tmp_out)
@@ -1311,11 +1329,12 @@ def remux_hls_to_mp4(
                 cancel_event=cancel_event,
                 proc_register=proc_register,
                 job_id=job_id,
+                cwd=src_resolved.parent,
             )
             if res2.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
                 err_txt = (res2.stderr or res.stderr or "").strip() or f"退出码 {res2.returncode}"
                 raise RuntimeError(f"HLS 视频流合并为 MP4 失败：{err_txt}")
-        os.replace(tmp_out, dst)
+        replace_file_with_retry(tmp_out, dst, retries=8, base_delay=0.04)
         return dst
     except Exception:
         _cleanup_quietly(tmp_out)
@@ -1326,6 +1345,8 @@ def ensure_webview_playable_mp4(
     src_mp4: Path,
     *,
     ffmpeg_path: str | Path | None = None,
+    data_dir: Path | None = None,
+    state_dir: Path | None = None,
     cancel_event: threading.Event | None = None,
     proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
     idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT_SEC,
@@ -1336,7 +1357,7 @@ def ensure_webview_playable_mp4(
     src = Path(src_mp4)
     if not src.is_file():
         raise FileNotFoundError(f"找不到视频文件：{src}")
-    exe = _require_ffmpeg(ffmpeg_path)
+    exe = _require_ffmpeg(ffmpeg_path, data_dir=data_dir, state_dir=state_dir)
     info = probe_video_info(
         src,
         ffmpeg_path=exe,
@@ -1379,7 +1400,7 @@ def ensure_webview_playable_mp4(
                 job_id=job_id,
             )
             if res_a.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
-                os.replace(tmp_out, src)
+                replace_file_with_retry(tmp_out, src, retries=8, base_delay=0.04)
                 return True, [f"已将音频编码（{acodec}）自动转为通用 AAC，避免浏览器播放静音。"]
 
         # Always scale odd dimensions to even (>= 2px so 1px edges never evaluate to 0)
@@ -1415,7 +1436,7 @@ def ensure_webview_playable_mp4(
                 job_id=job_id,
             )
             if res.returncode == 0 and tmp_out.is_file() and tmp_out.stat().st_size > 0:
-                os.replace(tmp_out, src)
+                replace_file_with_retry(tmp_out, src, retries=8, base_delay=0.04)
                 _log.info("Transcoded %s (%s/%s/%s) to H.264 yuv420p via %s", src.name, codec, pix, acodec, encoder_name)
                 return True, [f"已将高规格编码（{codec or '未知'}/{pix or '未知'}）自动转为通用 H.264，避免浏览器黑屏。"]
         _cleanup_quietly(tmp_out)
@@ -1431,6 +1452,8 @@ def ensure_audio_track(
     src_mp4: Path,
     *,
     ffmpeg_path: str | Path | None = None,
+    data_dir: Path | None = None,
+    state_dir: Path | None = None,
     cancel_event: threading.Event | None = None,
     proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
     idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT_SEC,
@@ -1441,7 +1464,7 @@ def ensure_audio_track(
     src = Path(src_mp4)
     if not src.is_file():
         raise FileNotFoundError(f"找不到视频文件：{src}")
-    exe = _require_ffmpeg(ffmpeg_path)
+    exe = _require_ffmpeg(ffmpeg_path, data_dir=data_dir, state_dir=state_dir)
     info = probe_video_info(
         src,
         ffmpeg_path=exe,
@@ -1473,7 +1496,7 @@ def ensure_audio_track(
         )
         if res.returncode != 0 or not tmp_out.is_file() or tmp_out.stat().st_size == 0:
             raise RuntimeError(f"补齐静音音轨失败：{(res.stderr or '').strip() or f'退出码 {res.returncode}'}")
-        os.replace(tmp_out, src)
+        replace_file_with_retry(tmp_out, src, retries=8, base_delay=0.04)
         return True
     except Exception:
         _cleanup_quietly(tmp_out)
@@ -1485,6 +1508,8 @@ def extract_poster_png(
     dst_png: Path,
     *,
     ffmpeg_path: str | Path | None = None,
+    data_dir: Path | None = None,
+    state_dir: Path | None = None,
     timestamp_sec: float = 0.0,
     cancel_event: threading.Event | None = None,
     proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
@@ -1499,7 +1524,7 @@ def extract_poster_png(
     _reject_playlist_file(src)
     ts = _parse_finite_float_param(timestamp_sec, "抽帧时间点", min_value=0.0, max_value=MAX_TIMESTAMP_SEC)
     dst = Path(dst_png)
-    exe = _require_ffmpeg(ffmpeg_path)
+    exe = _require_ffmpeg(ffmpeg_path, data_dir=data_dir, state_dir=state_dir)
     tmp_out = _atomic_tmp_path(dst)
     try:
         # Explicitly select PNG encoder (`-c:v png -pix_fmt rgb24 -update 1`) so `.tmp` output never
@@ -1547,7 +1572,7 @@ def extract_poster_png(
             raise RuntimeError(f"提取视频封面帧失败：{res.stderr.strip() or f'退出码 {res.returncode}'}")
         if not tmp_out.is_file() or tmp_out.stat().st_size == 0:
             raise RuntimeError("在指定时间点未提取到有效画面帧（可能已超出视频总时长）。")
-        os.replace(tmp_out, dst)
+        replace_file_with_retry(tmp_out, dst, retries=8, base_delay=0.04)
         return dst
     except Exception:
         _cleanup_quietly(tmp_out)
@@ -1563,6 +1588,7 @@ def _run_two_pass_gif(
     width: int,
     start_sec: float | None,
     end_sec: float | None,
+    tmp_dir: Path | None = None,
     cancel_event: threading.Event | None = None,
     proc_register: Callable[[subprocess.Popen[bytes] | None], None] | None = None,
     idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT_SEC,
@@ -1581,7 +1607,16 @@ def _run_two_pass_gif(
     dst_safe = _safe_local_ffmpeg_path(dst)
     # Clamp scaled height >= 1 so extreme aspect-ratio videos never compute 0px height in FFmpeg scale.
     scale_filter = f"fps={eff_fps},scale=min({eff_width}\\,iw):max(1\\,trunc(ow/a+0.5)):flags=lanczos"
-    with tempfile.TemporaryDirectory(prefix="naiwa_pal_") as pal_dir:
+    pal_parent: str | None = None
+    if tmp_dir is not None:
+        pal_parent_path = Path(tmp_dir)
+        pal_parent_path.mkdir(parents=True, exist_ok=True)
+        pal_parent = str(pal_parent_path)
+    with tempfile.TemporaryDirectory(
+        prefix="naiwa_pal_",
+        dir=pal_parent,
+        ignore_cleanup_errors=True,
+    ) as pal_dir:
         palette_path = Path(pal_dir) / "palette.png"
         palette_safe = _safe_local_ffmpeg_path(palette_path)
         cmd_pass1 = [
@@ -1637,6 +1672,10 @@ def _run_two_pass_gif(
             src_safe,
             "-protocol_whitelist",
             "file",
+            "-f",
+            "image2",
+            "-pattern_type",
+            "none",
             "-i",
             palette_safe,
             "-lavfi",
@@ -1666,6 +1705,9 @@ def transcode_mp4_to_gif(
     dst_gif: Path,
     *,
     ffmpeg_path: str | Path | None = None,
+    data_dir: Path | None = None,
+    state_dir: Path | None = None,
+    tmp_dir: Path | None = None,
     fps: int = 12,
     width: int = 480,
     max_mb: float = 0.0,
@@ -1676,6 +1718,7 @@ def transcode_mp4_to_gif(
     idle_timeout: float | None = DEFAULT_IDLE_TIMEOUT_SEC,
     wall_timeout: float | None = None,
     job_id: str = "",
+    _direct_write: bool = False,
 ) -> Path:
     """Convert an MP4 (or sub-range) to a looping animated GIF via 2-pass palettegen/paletteuse."""
     cur_fps, cur_width, max_mb_f, start_f, end_f = _validate_gif_params(fps, width, max_mb, start_sec, end_sec)
@@ -1683,10 +1726,14 @@ def transcode_mp4_to_gif(
     if not src.is_file():
         raise FileNotFoundError(f"找不到视频文件：{src}")
     dst = Path(dst_gif)
-    exe = _require_ffmpeg(ffmpeg_path)
+    exe = _require_ffmpeg(ffmpeg_path, data_dir=data_dir, state_dir=state_dir)
     target_bytes = int(max_mb_f * 1024 * 1024) if max_mb_f > 0 else 0
 
-    tmp_out = _atomic_tmp_path(dst)
+    if _direct_write:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp_out = dst
+    else:
+        tmp_out = _atomic_tmp_path(dst)
     try:
         for attempt in range(4):
             _cleanup_quietly(tmp_out)
@@ -1698,6 +1745,7 @@ def transcode_mp4_to_gif(
                 width=cur_width,
                 start_sec=start_f,
                 end_sec=end_f,
+                tmp_dir=tmp_dir,
                 cancel_event=cancel_event,
                 proc_register=proc_register,
                 idle_timeout=idle_timeout,
@@ -1713,7 +1761,8 @@ def transcode_mp4_to_gif(
             cur_width = next_width
             cur_fps = next_fps
             _log.info("GIF exceeds %.2f MB; retrying shrink pass %d (%dpx, %dfps)", max_mb_f, attempt + 1, cur_width, cur_fps)
-        os.replace(tmp_out, dst)
+        if not _direct_write:
+            replace_file_with_retry(tmp_out, dst, retries=8, base_delay=0.04)
         return dst
     except Exception:
         _cleanup_quietly(tmp_out)
@@ -1727,6 +1776,9 @@ def clip_mp4_to_gif(
     start_sec: float,
     end_sec: float,
     ffmpeg_path: str | Path | None = None,
+    data_dir: Path | None = None,
+    state_dir: Path | None = None,
+    tmp_dir: Path | None = None,
     fps: int = 12,
     width: int = 480,
     max_mb: float = 0.0,
@@ -1742,7 +1794,7 @@ def clip_mp4_to_gif(
     if (end_f - start_f) > MAX_CLIP_DURATION_SEC:
         raise ValueError(f"单次截取动图最长支持 {int(MAX_CLIP_DURATION_SEC)} 秒，请缩短截取范围。")
 
-    exe = _require_ffmpeg(ffmpeg_path)
+    exe = _require_ffmpeg(ffmpeg_path, data_dir=data_dir, state_dir=state_dir)
     src = Path(mp4_path)
     if not src.is_file():
         raise FileNotFoundError(f"找不到视频文件：{src}")
@@ -1763,6 +1815,7 @@ def clip_mp4_to_gif(
         src,
         dst_gif,
         ffmpeg_path=exe,
+        tmp_dir=tmp_dir,
         fps=eff_fps,
         width=eff_width,
         max_mb=max_mb_f,
@@ -1782,6 +1835,9 @@ def burn_caption_onto_video(
     dst_mp4: Path,
     *,
     ffmpeg_path: str | Path | None = None,
+    data_dir: Path | None = None,
+    state_dir: Path | None = None,
+    tmp_dir: Path | None = None,
     pad_top: int = 0,
     pad_bottom: int = 0,
     pad_left: int = 0,
@@ -1814,7 +1870,7 @@ def burn_caption_onto_video(
     if not overlay.is_file():
         raise FileNotFoundError(f"找不到配字图层文件：{overlay}")
 
-    exe = _require_ffmpeg(ffmpeg_path)
+    exe = _require_ffmpeg(ffmpeg_path, data_dir=data_dir, state_dir=state_dir)
     info = probe_video_info(
         src,
         ffmpeg_path=exe,
@@ -1861,6 +1917,9 @@ def burn_caption_onto_video(
     tmp_mp4_safe = _safe_local_ffmpeg_path(tmp_mp4)
     gif_dst = Path(dst_gif) if dst_gif is not None else None
     tmp_gif: Path | None = None
+    backup_dst: Path | None = None
+    had_existing_dst = False
+    mp4_committed = False
     last_err = ""
     try:
         for encoder_name, encoder_args in _ENCODER_CANDIDATES:
@@ -1878,6 +1937,10 @@ def burn_caption_onto_video(
                 src_safe,
                 "-protocol_whitelist",
                 "file",
+                "-f",
+                "image2",
+                "-pattern_type",
+                "none",
                 "-i",
                 overlay_safe,
                 "-filter_complex",
@@ -1921,6 +1984,7 @@ def burn_caption_onto_video(
                 tmp_mp4,
                 tmp_gif,
                 ffmpeg_path=exe,
+                tmp_dir=tmp_dir,
                 fps=eff_gif_fps,
                 width=eff_gif_width,
                 max_mb=eff_gif_max_mb,
@@ -1929,15 +1993,40 @@ def burn_caption_onto_video(
                 idle_timeout=idle_timeout,
                 wall_timeout=wall_timeout,
                 job_id=job_id,
+                _direct_write=True,
             )
 
-        os.replace(tmp_mp4, dst)
-        outputs: dict[str, Path] = {"mp4": dst}
         if gif_dst is not None and tmp_gif is not None:
-            os.replace(tmp_gif, gif_dst)
-            outputs["gif"] = gif_dst
-        return outputs
+            had_existing_dst = dst.exists()
+            if had_existing_dst:
+                backup_dst = _atomic_tmp_path(dst)
+                replace_file_with_retry(dst, backup_dst, retries=8, base_delay=0.04)
+            replace_file_with_retry(tmp_mp4, dst, retries=8, base_delay=0.04)
+            mp4_committed = True
+            replace_file_with_retry(tmp_gif, gif_dst, retries=8, base_delay=0.04)
+            _cleanup_quietly(backup_dst)
+            backup_dst = None
+            return {"mp4": dst, "gif": gif_dst}
+
+        replace_file_with_retry(tmp_mp4, dst, retries=8, base_delay=0.04)
+        return {"mp4": dst}
     except Exception:
+        if mp4_committed:
+            if backup_dst is not None and backup_dst.exists():
+                try:
+                    replace_file_with_retry(backup_dst, dst, retries=8, base_delay=0.04)
+                    backup_dst = None
+                except OSError as rb_exc:
+                    _log.warning("视频配字双产物回滚失败 %s: %s", dst.name, rb_exc)
+            elif not had_existing_dst:
+                _cleanup_quietly(dst)
+        elif backup_dst is not None and backup_dst.exists() and not dst.exists():
+            try:
+                replace_file_with_retry(backup_dst, dst, retries=8, base_delay=0.04)
+                backup_dst = None
+            except OSError as rb_exc:
+                _log.warning("恢复原视频备份失败 %s: %s", dst.name, rb_exc)
+        _cleanup_quietly(backup_dst)
         _cleanup_quietly(tmp_mp4)
         _cleanup_quietly(tmp_gif)
         raise

@@ -109,7 +109,9 @@
     state.worldId = src.worldId || "amber_noir_film";
     state.customStyleText = src.customStyleText || "";
     state.styleRefUrl = src.styleRefUrl || "";
-    state.styleRefName = src.styleRefUrl ? (src.styleRefUrl.includes("azure_horizon") ? "晴空微风纯氛围板" : "已上传风格参考图") : "";
+    state.styleRefName = src.styleRefName
+      ? String(src.styleRefName).trim()
+      : (src.styleRefUrl ? (src.styleRefUrl.includes("azure_horizon") ? "晴空微风纯氛围板" : "已上传风格参考图") : "");
     state.creationType = src.creationType === "sticker" ? "sticker" : "scene";
     state.ratio = src.ratio || (state.creationType === "sticker" ? "1:1" : "3:4");
     if (state.creationType === "sticker") {
@@ -729,6 +731,9 @@
       sort: state.worksSort,
       q: state.worksSearch,
       batch: state.worksBatchMode,
+      canReveal: Boolean(desktopCapabilities.canRevealWork),
+      namingPreset: storageInfo?.namingPreset || "",
+      customTpl: storageInfo?.customNamingTemplate || "",
       sel: [...state.worksSelectedIds].sort(),
       items: list.map((w) => [w.id, getWorkDisplayUrl(w.item), !!w.item.starred, getWorkCaptionActive(w.item), w.item.gif || "", w.item.captionedVideo || "", w.item.video || "", w.charName, w.worldName, w.creationType, w.ratio]),
     });
@@ -778,7 +783,8 @@
             <button type="button" class="icon-btn icon-btn-sm" data-work-reuse="${escHtml(w.id)}" title="同款再创作" aria-label="同款再创作">
               <i class="ph ph-sparkle" aria-hidden="true"></i>
             </button>
-            <a class="icon-btn icon-btn-sm${dlInfo.href ? "" : " disabled"}" ${dlInfo.href ? `href="${escHtml(dlInfo.href)}" download="${escHtml(dlInfo.filename)}"` : 'aria-disabled="true"'} title="${escHtml(dlInfo.label)}" aria-label="${escHtml(dlInfo.label)}">
+            ${desktopCapabilities.canRevealWork ? `<button type="button" class="icon-btn icon-btn-sm" data-work-reveal="${escHtml(w.id)}" title="在文件夹中显示" aria-label="在文件夹中显示"><svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/><path d="M6.5 9.5 10 6m0 0H7.5M10 6v2.5"/></svg></button>` : ""}
+            <a class="icon-btn icon-btn-sm${dlInfo.href ? "" : " disabled"}" ${dlInfo.href ? `href="${escHtml(dlInfo.href)}" download="${escHtml(dlInfo.filename)}" data-work-download="${escHtml(w.id)}"` : 'aria-disabled="true"'} title="${escHtml(dlInfo.label)}" aria-label="${escHtml(dlInfo.label)}">
               <i class="ph ph-download-simple" aria-hidden="true"></i>
             </a>
             <button type="button" class="icon-btn icon-btn-sm" data-work-del="${escHtml(w.id)}" title="删除" aria-label="删除">
@@ -813,6 +819,12 @@
     $$("[data-work-caption]").forEach((btn) => btn.addEventListener("click", () => openPostCaptionFor(btn.dataset.workCaption)));
     $$("[data-work-star]").forEach((btn) => btn.addEventListener("click", () => toggleWorkStar(btn.dataset.workStar)));
     $$("[data-work-reuse]").forEach((btn) => btn.addEventListener("click", () => reuseWorkInStudio(btn.dataset.workReuse)));
+    $$("[data-work-reveal]").forEach((btn) => btn.addEventListener("click", () => {
+      if (typeof revealWorkInFolder === "function") revealWorkInFolder(btn.dataset.workReveal, false);
+    }));
+    $$("[data-work-download]").forEach((a) => a.addEventListener("click", (e) => {
+      if (typeof saveWorkNativeOrFallback === "function") saveWorkNativeOrFallback(a.dataset.workDownload, false, e);
+    }));
     $$("[data-work-del]").forEach((btn) => btn.addEventListener("click", () => deleteWorkItem(btn.dataset.workDel)));
   }
 

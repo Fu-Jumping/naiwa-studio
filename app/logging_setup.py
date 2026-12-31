@@ -14,6 +14,9 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 from typing import Any
 
+from app.fs_utils import get_windows_short_path, replace_file_with_retry
+from app.runtime_paths import safe_home_dir
+
 LOGGER_NAME = "naiwa"
 LOG_MAX_BYTES = 1_000_000
 LOG_BACKUP_COUNT = 3
@@ -160,6 +163,7 @@ _LOCK = threading.Lock()
 _SECRETS: set[str] = set()
 _ACTIVE_LOG_PATH: Path | None = None
 _ACTIVE_HANDLER: RotatingFileHandler | None = None
+_FALLBACK_HANDLER: logging.Handler | None = None
 _ORIG_EXCEPTHOOK: Any = None
 _EXCEPTHOOK_INSTALLED = False
 
@@ -291,53 +295,101 @@ def redact_text(text: str, extra_secrets: tuple[str, ...] | list[str] | set[str]
     return out
 
 
+_HOME_LEFT_BLOCK_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")
+_HOME_RIGHT_BOUNDARY_CHARS = frozenset("\\/ \t\r\n\"'`<>|,;)]}:?&")
+
+
+def _scrub_home_variant(text: str, variant: str, *, case_insensitive: bool) -> str:
+    if not case_insensitive and variant not in text:
+        return text
+    pat = re.compile(re.escape(variant), re.IGNORECASE if case_insensitive else 0)
+    if pat.search(text) is None:
+        return text
+    n = len(text)
+
+    def _repl(match: re.Match[str]) -> str:
+        s, e = match.start(), match.end()
+        if s > 0 and text[s - 1] in _HOME_LEFT_BLOCK_CHARS:
+            return match.group(0)
+        if e < n and text[e] not in _HOME_RIGHT_BOUNDARY_CHARS:
+            return match.group(0)
+        return "~"
+
+    return pat.sub(_repl, text)
+
+
 def scrub_home_dir(text: str) -> str:
-    """Replace the local user's home directory path with `~` for safe diagnostics sharing."""
+    """Replace the local user's home directory path (long & Windows 8.3 short) with `~` at path boundaries."""
     if not text:
         return text
-    home = str(Path.home())
-    if not home:
+    home_path = safe_home_dir()
+    if home_path is None:
         return text
-    variants = [home]
-    home_slash = home.replace("\\", "/")
-    if home_slash not in variants:
-        variants.append(home_slash)
-    home_esc = home.replace("\\", "\\\\")
-    if home_esc not in variants:
-        variants.append(home_esc)
-    out = text
+    base_candidates: list[str] = [str(home_path)]
     if os.name == "nt":
-        for v in variants:
-            out = re.compile(re.escape(v), re.IGNORECASE).sub("~", out)
-    else:
-        for v in variants:
-            out = out.replace(v, "~")
+        short_home = get_windows_short_path(home_path)
+        if short_home and short_home not in base_candidates:
+            base_candidates.append(short_home)
+
+    variants: list[str] = []
+    seen: set[str] = set()
+    for base in base_candidates:
+        clean_base = base.rstrip("\\/") if len(base) > 3 else base
+        if not clean_base:
+            continue
+        for form in (
+            clean_base.replace("\\", "\\\\"),
+            clean_base,
+            clean_base.replace("\\", "/"),
+        ):
+            key = form.lower() if os.name == "nt" else form
+            if form and key not in seen:
+                seen.add(key)
+                variants.append(form)
+
+    if not variants:
+        return text
+    variants.sort(key=len, reverse=True)
+    case_insensitive = os.name == "nt"
+    out = text
+    for v in variants:
+        out = _scrub_home_variant(out, v, case_insensitive=case_insensitive)
     return out
 
 
 def _replace_log_with_retry(src: str | Path, dst: str | Path, *, attempts: int = 5) -> None:
-    last_err: OSError | None = None
-    for attempt in range(attempts):
-        try:
-            os.replace(src, dst)
+    replace_file_with_retry(Path(src), Path(dst), retries=attempts, base_delay=0.02)
+
+
+class _StderrFallbackHandler(logging.StreamHandler):
+    """Best-effort stderr fallback handler that dynamically resolves `sys.stderr` and never crashes when None."""
+
+    def __init__(self) -> None:
+        super().__init__(stream=None)
+
+    def emit(self, record: logging.LogRecord) -> None:
+        err_stream = sys.stderr
+        if err_stream is None:
             return
-        except OSError as exc:
-            if not (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32, 33)):
-                raise
-            last_err = exc
-            time.sleep(0.02 * (attempt + 1))
-    if last_err is not None:
-        raise last_err
+        try:
+            msg = self.format(record)
+            err_stream.write(msg + self.terminator)
+            err_stream.flush()
+        except Exception:
+            pass
 
 
 class _SafeRotatingFileHandler(RotatingFileHandler):
-    """Windows-safe RotatingFileHandler using atomic `os.replace` with retry & lock backoff."""
+    """Windows-safe RotatingFileHandler using atomic `os.replace` with retry, emit backoff & stderr fallback."""
 
     _ROLLOVER_BACKOFF_SEC = 30.0
+    _EMIT_BACKOFF_SEC = 30.0
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         super().__init__(*args, **kwargs)
         self._rollover_retry_after = 0.0
+        self._emit_retry_after = 0.0
+        self._fallback_attached_externally = False
 
     def createLock(self) -> None:
         super().createLock()
@@ -347,6 +399,19 @@ class _SafeRotatingFileHandler(RotatingFileHandler):
     def _open(self) -> Any:
         Path(self.baseFilename).parent.mkdir(parents=True, exist_ok=True)
         return super()._open()
+
+    def _emit_stderr_fallback(self, record: logging.LogRecord) -> None:
+        if self._fallback_attached_externally:
+            return
+        err_stream = sys.stderr
+        if err_stream is None:
+            return
+        try:
+            msg = self.format(record)
+            err_stream.write(msg + "\n")
+            err_stream.flush()
+        except Exception:
+            pass
 
     def shouldRollover(self, record: logging.LogRecord) -> int:
         if self.backupCount <= 0:
@@ -360,18 +425,31 @@ class _SafeRotatingFileHandler(RotatingFileHandler):
             return 0
 
     def emit(self, record: logging.LogRecord) -> None:
+        now = time.monotonic()
+        if self._emit_retry_after > 0.0 and now < self._emit_retry_after:
+            self._emit_stderr_fallback(record)
+            return
         try:
+            if self.stream is None:
+                self.stream = self._open()
             if self.shouldRollover(record):
                 self.doRollover()
             logging.FileHandler.emit(self, record)
+            self._emit_retry_after = 0.0
+            if self._fallback_attached_externally:
+                _detach_fallback_handler_if_active()
+                self._fallback_attached_externally = False
         except OSError:
-            self._rollover_retry_after = time.monotonic() + self._ROLLOVER_BACKOFF_SEC
+            backoff_until = time.monotonic() + self._EMIT_BACKOFF_SEC
+            self._emit_retry_after = backoff_until
+            self._rollover_retry_after = backoff_until
             if self.stream is not None:
                 try:
                     self.stream.close()
                 except OSError:
                     pass
                 self.stream = None
+            self._emit_stderr_fallback(record)
         except Exception:
             self.handleError(record)
 
@@ -436,6 +514,12 @@ def _thread_excepthook(args: threading.ExceptHookArgs) -> None:
         )
     except Exception:
         pass
+    orig = _ORIG_EXCEPTHOOK
+    if callable(orig) and orig is not _thread_excepthook:
+        try:
+            orig(args)
+        except Exception:
+            pass
 
 
 def _install_excepthook() -> None:
@@ -447,9 +531,28 @@ def _install_excepthook() -> None:
     _EXCEPTHOOK_INSTALLED = True
 
 
+def _detach_fallback_handler_locked(logger: logging.Logger) -> None:
+    global _FALLBACK_HANDLER
+    if _FALLBACK_HANDLER is not None:
+        try:
+            logger.removeHandler(_FALLBACK_HANDLER)
+        except Exception:
+            pass
+        try:
+            _FALLBACK_HANDLER.close()
+        except Exception:
+            pass
+        _FALLBACK_HANDLER = None
+
+
+def _detach_fallback_handler_if_active() -> None:
+    with _LOCK:
+        _detach_fallback_handler_locked(logging.getLogger(LOGGER_NAME))
+
+
 def setup_logging(data_dir: Path) -> Path:
     """Configure idempotent rotating file logging under `<data_dir>/logs/naiwa.log`."""
-    global _ACTIVE_LOG_PATH, _ACTIVE_HANDLER
+    global _ACTIVE_LOG_PATH, _ACTIVE_HANDLER, _FALLBACK_HANDLER
     log_path = (Path(data_dir).resolve() / "logs" / "naiwa.log").resolve()
     with _LOCK:
         logger = logging.getLogger(LOGGER_NAME)
@@ -460,7 +563,7 @@ def setup_logging(data_dir: Path) -> Path:
         if _ACTIVE_LOG_PATH == log_path and _ACTIVE_HANDLER is not None and _ACTIVE_HANDLER in logger.handlers:
             return log_path
 
-        # Close and detach any previous file handler before attaching the new path
+        # Close and detach any previous file/fallback handlers before attaching the new path
         if _ACTIVE_HANDLER is not None:
             try:
                 logger.removeHandler(_ACTIVE_HANDLER)
@@ -472,11 +575,16 @@ def setup_logging(data_dir: Path) -> Path:
                 pass
             _ACTIVE_HANDLER = None
             _ACTIVE_LOG_PATH = None
+        _detach_fallback_handler_locked(logger)
 
+        logs_unwritable = False
         try:
             log_path.parent.mkdir(parents=True, exist_ok=True)
+            if not log_path.parent.is_dir():
+                logs_unwritable = True
         except OSError:
-            pass
+            logs_unwritable = True
+
         handler = _SafeRotatingFileHandler(
             str(log_path),
             maxBytes=LOG_MAX_BYTES,
@@ -490,11 +598,20 @@ def setup_logging(data_dir: Path) -> Path:
         logger.addHandler(handler)
         _ACTIVE_HANDLER = handler
         _ACTIVE_LOG_PATH = log_path
+
+        if logs_unwritable:
+            fb = _StderrFallbackHandler()
+            fb.setLevel(logging.INFO)
+            fb.addFilter(_RedactFilter())
+            fb.setFormatter(_RedactingFormatter(LOG_FORMAT))
+            logger.addHandler(fb)
+            _FALLBACK_HANDLER = fb
+            handler._fallback_attached_externally = True
         return log_path
 
 
 def shutdown_logging() -> None:
-    """Flush, close, and detach the active rotating log file handler."""
+    """Flush, close, and detach the active rotating log file handler and any stderr fallback."""
     global _ACTIVE_LOG_PATH, _ACTIVE_HANDLER
     with _LOCK:
         logger = logging.getLogger(LOGGER_NAME)
@@ -512,6 +629,7 @@ def shutdown_logging() -> None:
             except Exception:
                 pass
             _ACTIVE_HANDLER = None
+        _detach_fallback_handler_locked(logger)
         _ACTIVE_LOG_PATH = None
 
 

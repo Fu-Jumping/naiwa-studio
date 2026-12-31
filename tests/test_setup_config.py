@@ -369,20 +369,36 @@ class TestSetupConfiguration(unittest.TestCase):
         self.assertNotIn("Z:\\", probed_exists)
         _ = orig_exists  # keep reference clarity
 
-        # --- M11: _is_safe_models_dir blocks UNC, DRIVE_REMOTE, and symlink ancestors ---
+        # --- M11 / N-03 / W-07: _is_safe_models_dir blocks UNC, DRIVE_REMOTE, dangerous dirs; allows local symlinks & \\?\C:\... ---
         self.assertFalse(setup_manager._is_safe_models_dir(r"\\evil-server\share\models"))
+        self.assertFalse(setup_manager._is_safe_models_dir(r"\\?\UNC\evil-server\share\models"))
+        self.assertFalse(setup_manager._is_safe_models_dir(r"//evil-server/share/models"))
         real_sub = Path(self._tmp.name) / "real_models"
         real_sub.mkdir()
         link_sub = Path(self._tmp.name) / "link_models"
         with mock.patch.object(setup_manager, "_win_drive_type", return_value=setup_manager.DRIVE_REMOTE):
             if real_sub.drive:
                 self.assertFalse(setup_manager._is_safe_models_dir(str(real_sub)))
-        # Symlink ancestor blocked (use real symlink if OS permits, else mock Path.is_symlink)
+        # Windows local extended-length path (\\?\C:\...) is local, NOT UNC
+        if os.name == "nt" and real_sub.drive:
+            ext_local = f"\\\\?\\{real_sub.resolve()}"
+            self.assertTrue(setup_manager._is_safe_models_dir(ext_local), ext_local)
+        # Dangerous system / root / repo directories blocked (W-07)
+        self.assertFalse(setup_manager._is_safe_models_dir(str(REPO_ROOT)))
+        self.assertFalse(setup_manager._is_safe_models_dir(str(REPO_ROOT / ".git" / "models")))
+        if os.name == "nt":
+            self.assertFalse(setup_manager._is_safe_models_dir(r"C:\\"))
+            self.assertFalse(setup_manager._is_safe_models_dir(r"C:\Windows\System32"))
+        # Legitimate local fixed-drive ancestor symlink/junction (e.g. Scoop/Winget/C:\Users) is allowed when resolving locally,
+        # while a symlink pointing to a DRIVE_REMOTE or UNC target is STILL blocked!
         try:
             link_sub.symlink_to(real_sub, target_is_directory=True)
-            self.assertFalse(setup_manager._is_safe_models_dir(str(link_sub / "sub")))
+            self.assertTrue(setup_manager._is_safe_models_dir(str(link_sub / "sub")))
+            with mock.patch.object(setup_manager, "_win_drive_type", return_value=setup_manager.DRIVE_REMOTE):
+                if real_sub.drive:
+                    self.assertFalse(setup_manager._is_safe_models_dir(str(link_sub / "sub")))
         except OSError:
-            with mock.patch.object(Path, "is_symlink", return_value=True):
+            with mock.patch.object(Path, "resolve", return_value=Path(r"\\evil-server\share\models")):
                 self.assertFalse(setup_manager._is_safe_models_dir(str(real_sub / "sub")))
 
         # --- L19: inspect_qil_doctor fallback schema includes driver_ok, download_text, problems ---
@@ -456,19 +472,29 @@ class TestSetupConfiguration(unittest.TestCase):
         # .part file must NOT count as ready
         (dir_a / "diffusion_models" / "qwen_image_2.1_int8_convrot.safetensors.part").write_bytes(b"partial")
 
-        found = setup_manager.inspect_sdcpp_models([dir_a, dir_b])
-        self.assertTrue(found["ready"])
-        self.assertTrue(found["has_turbo"])
-        self.assertFalse(found["has_base"])
-        self.assertEqual(found["installed_count"], 3)
-        self.assertEqual(found["missing_items"], [])
+        # B-32.3: 3-byte truncated weights MUST NOT pass real expected_bytes check!
+        trunc = setup_manager.inspect_sdcpp_models([dir_a, dir_b])
+        self.assertFalse(trunc["ready"])
+        self.assertEqual(trunc["installed_count"], 0)
 
-        # Missing VLM + VAE reported with download estimate
-        miss = setup_manager.inspect_sdcpp_models([dir_a])
-        self.assertFalse(miss["ready"])
-        self.assertEqual(miss["installed_count"], 1)
-        self.assertEqual(len(miss["missing_items"]), 2)
-        self.assertTrue(miss["download_text"].endswith("GB"))
+        fake_specs_small = {
+            k: {**v, "expected_bytes": {"dit_turbo": 3, "dit_base": 4, "llm": 3, "vae": 3}[k]}
+            for k, v in setup_manager.SDCPP_MODEL_FILES.items()
+        }
+        with mock.patch.dict(setup_manager.SDCPP_MODEL_FILES, fake_specs_small):
+            found = setup_manager.inspect_sdcpp_models([dir_a, dir_b])
+            self.assertTrue(found["ready"])
+            self.assertTrue(found["has_turbo"])
+            self.assertFalse(found["has_base"])
+            self.assertEqual(found["installed_count"], 3)
+            self.assertEqual(found["missing_items"], [])
+
+            # Missing VLM + VAE reported with download estimate
+            miss = setup_manager.inspect_sdcpp_models([dir_a])
+            self.assertFalse(miss["ready"])
+            self.assertEqual(miss["installed_count"], 1)
+            self.assertEqual(len(miss["missing_items"]), 2)
+            self.assertTrue(miss["download_text"].endswith("GB"))
 
         # Multi-GPU routing & VRAM budget table
         self.assertEqual(setup_manager.compute_recommended_sdcpp_vram_gb({"detected": True, "vendor": "nvidia", "vram_gb": 8.0, "free_vram_gb": 4.2}, "auto"), 3.9)
@@ -505,6 +531,7 @@ class TestSetupConfiguration(unittest.TestCase):
 
         old_nv = {"detected": True, "vendor": "nvidia", "name": "NVIDIA GTX 1650", "vram_gb": 4.0, "free_vram_gb": 3.5, "driver_version": "536.23"}
         with (
+            mock.patch.dict(setup_manager.SDCPP_MODEL_FILES, fake_specs_small),
             mock.patch.object(setup_manager, "_detect_gpu", return_value=old_nv),
             mock.patch.object(setup_manager, "find_qil_executable", return_value=None),
             mock.patch.object(setup_manager, "find_sdcpp_executable", return_value=fake_sd),
@@ -2447,10 +2474,20 @@ class TestSetupConfiguration(unittest.TestCase):
             with zipfile.ZipFile(zpath, "r") as zf:
                 znames = zf.namelist()
                 self.assertEqual(len(znames), 1)
-                self.assertIn("奶蛙下雨夜", znames[0])
+                self.assertIn("大奶蛙", znames[0])
                 self.assertTrue(zf.infolist()[0].flag_bits & 0x800)
         finally:
             zpath.unlink(missing_ok=True)
+        st_tr.update_storage_preferences({"namingPreset": "date_char_style_title_id"})
+        zpath_title, written_t, _ = st_tr.build_works_zip_file(["w_zh_1"])
+        try:
+            self.assertEqual(written_t, 1)
+            with zipfile.ZipFile(zpath_title, "r") as zf_t:
+                self.assertIn("中文导出", zf_t.namelist()[0])
+                self.assertTrue(zf_t.infolist()[0].flag_bits & 0x800)
+        finally:
+            zpath_title.unlink(missing_ok=True)
+            st_tr.update_storage_preferences({"namingPreset": "date_char_id"})
 
         # 11. _composite_to_white_rgb / save_uploaded_style_ref handles 16-bit PNG & RGB+tRNS without clamping to white/black
         import io as _io
@@ -2685,6 +2722,301 @@ class TestSetupConfiguration(unittest.TestCase):
             for mode_nm, px_val in (("I;16", 32768), ("I;16B", 32768), ("I;16L", 32768), ("F", 128.0), ("PA", (0, 0)), ("RGBa", (0, 0, 0, 0))):
                 out_m = _composite_to_white_rgb(_PilImg.new(mode_nm, (4, 4), px_val))
                 self.assertEqual(out_m.mode, "RGB", mode_nm)
+
+    def test_wave1_storage_hardening_setup_manager_fixes(self) -> None:
+        import errno
+        import gzip
+        import hashlib
+        import zipfile
+
+        tmp_path = Path(self._tmp.name)
+
+        # 1. W-01: _download_file_resumable sends Accept-Encoding: identity, bounds gzip bombs fail-fast (1 attempt, 0 retries),
+        #    and fully decompresses valid >= 200 KB Brotli & Zstd responses without truncation
+        import brotli
+        import zstandard
+
+        seen_ae: list[str] = []
+        bomb_hits = {"n": 0}
+        bomb_gz = gzip.compress(b"\x00" * (4 * 1024 * 1024))  # 4 MB zeros -> ~4 KB compressed
+        br_plain = (b"BR-VALID-PAYLOAD-0123456789ABCDEF" * 6250)[:200_000]  # 200 KB
+        br_comp = brotli.compress(br_plain)
+        zstd_plain = (b"ZSTD-VALID-PAYLOAD-9876543210FEDC" * 6250)[:200_000]  # 200 KB
+        zstd_comp = zstandard.ZstdCompressor().compress(zstd_plain)
+
+        class _BombHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_GET(self) -> None:  # noqa: N802
+                seen_ae.append(str(self.headers.get("Accept-Encoding") or ""))
+                if self.path == "/valid.br":
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Encoding", "br")
+                    self.send_header("Content-Length", str(len(br_comp)))
+                    self.end_headers()
+                    self.wfile.write(br_comp)
+                    return
+                if self.path == "/valid.zst":
+                    self.send_response(HTTPStatus.OK)
+                    self.send_header("Content-Encoding", "zstd")
+                    self.send_header("Content-Length", str(len(zstd_comp)))
+                    self.end_headers()
+                    self.wfile.write(zstd_comp)
+                    return
+                bomb_hits["n"] += 1
+                self.send_response(HTTPStatus.OK)
+                self.send_header("Content-Encoding", "gzip")
+                self.send_header("Content-Length", str(len(bomb_gz)))
+                self.end_headers()
+                self.wfile.write(bomb_gz)
+
+        bsrv = ThreadingHTTPServer(("127.0.0.1", 0), _BombHandler)
+        bth = threading.Thread(target=bsrv.serve_forever, daemon=True)
+        bth.start()
+        try:
+            runner = setup_manager.LocalSetupRunner()
+            dl_dir = tmp_path / "dl_bomb"
+            dl_dir.mkdir()
+            with (
+                mock.patch.object(setup_manager, "_MAX_UNKNOWN_DOWNLOAD_BYTES", 64 * 1024),
+                mock.patch.object(runner._cancel, "wait", return_value=False),
+            ):
+                with self.assertRaises(RuntimeError) as ctx_bomb:
+                    runner._download_file_resumable(
+                        f"http://127.0.0.1:{bsrv.server_address[1]}/bomb.bin",
+                        dl_dir / "bomb.bin",
+                        expected_bytes=0,  # Content-Length is ~4 KB compressed (< 64 KB), bomb expands to 4 MB!
+                        label="bomb",
+                        base_pct=0,
+                        span_pct=100,
+                        models_dir=dl_dir,
+                    )
+            self.assertIn("上限", str(ctx_bomb.exception))
+            self.assertEqual(bomb_hits["n"], 1, "Compressed bomb must fail fast on attempt 1 without 6x network retries")
+            self.assertNotIn("网络波动", runner.get_status().get("stageText", ""))
+            self.assertTrue(seen_ae and seen_ae[0].lower() == "identity", seen_ae)
+            self.assertFalse((dl_dir / "bomb.bin").exists())
+            self.assertFalse((dl_dir / "bomb.bin.part").exists())
+
+            # Valid >= 200 KB Brotli & Zstd responses must decompress completely without truncation
+            with mock.patch.object(setup_manager, "_MAX_UNKNOWN_DOWNLOAD_BYTES", 300_000):
+                br_dst = dl_dir / "valid_br.bin"
+                runner._download_file_resumable(
+                    f"http://127.0.0.1:{bsrv.server_address[1]}/valid.br",
+                    br_dst,
+                    expected_bytes=0,
+                    label="valid_br",
+                    base_pct=0,
+                    span_pct=100,
+                    models_dir=dl_dir,
+                )
+                self.assertEqual(br_dst.read_bytes(), br_plain)
+
+                zst_dst = dl_dir / "valid_zst.bin"
+                runner._download_file_resumable(
+                    f"http://127.0.0.1:{bsrv.server_address[1]}/valid.zst",
+                    zst_dst,
+                    expected_bytes=0,
+                    label="valid_zst",
+                    base_pct=0,
+                    span_pct=100,
+                    models_dir=dl_dir,
+                )
+                self.assertEqual(zst_dst.read_bytes(), zstd_plain)
+        finally:
+            bsrv.shutdown()
+            bsrv.server_close()
+            bth.join(timeout=2.0)
+
+        # 2. B-08: Local ENOSPC disk write failure fails fast with plain Chinese error and ZERO network retries
+        runner_disk = setup_manager.LocalSetupRunner()
+        disk_dir = tmp_path / "dl_enospc"
+        disk_dir.mkdir()
+        enospc_resp = mock.MagicMock()
+        enospc_resp.__enter__.return_value = enospc_resp
+        enospc_resp.status_code = 200
+        enospc_resp.headers = {"Content-Length": "16"}
+        enospc_resp.iter_content.return_value = [b"0123456789ABCDEF"]
+
+        fake_fh = mock.MagicMock()
+        fake_fh.__enter__.return_value = fake_fh
+        fake_fh.write.side_effect = OSError(errno.ENOSPC, "No space left on device")
+        stream_calls = {"n": 0}
+
+        def _count_stream(*args, **kwargs):
+            stream_calls["n"] += 1
+            return enospc_resp
+
+        with (
+            mock.patch("app.cloud_http.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_stream", side_effect=_count_stream),
+            mock.patch("builtins.open", return_value=fake_fh),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_enospc:
+                runner_disk._download_file_resumable(
+                    "https://cdn.example.com/w.bin",
+                    disk_dir / "w.bin",
+                    16,
+                    "weight",
+                    0,
+                    100,
+                    disk_dir,
+                )
+        self.assertEqual(stream_calls["n"], 1, "ENOSPC must fail fast without retrying network")
+        self.assertIn("空间已满", str(ctx_enospc.exception))
+        self.assertNotIn("网络波动", runner_disk.get_status().get("stageText", ""))
+
+        # 3. B-23: _download_file_resumable does NOT call _measure_models_downloaded_gb / rglob inside stream loop
+        runner_nolock_rglob = setup_manager.LocalSetupRunner()
+        nl_dir = tmp_path / "dl_no_rglob"
+        nl_dir.mkdir()
+        chunk_resp = mock.MagicMock()
+        chunk_resp.__enter__.return_value = chunk_resp
+        chunk_resp.status_code = 200
+        chunk_resp.headers = {"Content-Length": "20"}
+        chunk_resp.iter_content.return_value = [b"A" * 10, b"B" * 10]
+        rglob_calls = {"n": 0}
+        orig_measure = setup_manager._measure_models_downloaded_bytes
+
+        def _track_measure(d: Path) -> int:
+            rglob_calls["n"] += 1
+            return orig_measure(d)
+
+        with (
+            mock.patch("app.cloud_http.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_stream", return_value=chunk_resp),
+            mock.patch.object(setup_manager, "_measure_models_downloaded_bytes", side_effect=_track_measure),
+        ):
+            runner_nolock_rglob._download_file_resumable(
+                "https://cdn.example.com/m.bin",
+                nl_dir / "m.bin",
+                20,
+                "model",
+                0,
+                100,
+                nl_dir,
+            )
+        self.assertEqual(rglob_calls["n"], 1, "Baseline measurement should run ONCE before streaming, not per-chunk under lock")
+
+        # 4. W-08: ZIP extraction staging & rollback dirs are created INSIDE dst_resolved, NOT dst_resolved.parent
+        parent_ro = tmp_path / "ro_parent"
+        dst_inner = parent_ro / "tool_dir"
+        dst_inner.mkdir(parents=True)
+        w8_zip = tmp_path / "w8.zip"
+        with zipfile.ZipFile(w8_zip, "w") as zf:
+            zf.writestr("sd-cli.exe", b"MZ-W8")
+        mkdtemp_dirs: list[Path] = []
+        orig_mkdtemp = setup_manager.tempfile.mkdtemp
+
+        def _spy_mkdtemp(*args, **kwargs):
+            if "dir" in kwargs and kwargs["dir"]:
+                mkdtemp_dirs.append(Path(kwargs["dir"]).resolve())
+            return orig_mkdtemp(*args, **kwargs)
+
+        with mock.patch.object(setup_manager.tempfile, "mkdtemp", side_effect=_spy_mkdtemp):
+            out_exe = setup_manager._extract_sdcpp_zip_safe(w8_zip, dst_inner)
+        self.assertTrue(out_exe.is_file())
+        self.assertTrue(mkdtemp_dirs)
+        for d in mkdtemp_dirs:
+            self.assertEqual(d, dst_inner.resolve(), f"Staging/rollback must stay inside dst_resolved, got {d}")
+
+        # 5. B-26: qil doctor passes cwd=str(qil.parent); collect_sdcpp_model_search_dirs skips UNC before .is_dir()
+        qil_dir = tmp_path / "qil_cwd_box"
+        qil_dir.mkdir()
+        qil_exe = qil_dir / "qil.exe"
+        qil_exe.write_bytes(b"MZ")
+        with mock.patch.object(setup_manager.subprocess, "run", return_value=mock.Mock(returncode=0, stdout="Ready.\n", stderr="")) as m_doc:
+            setup_manager.inspect_qil_doctor(qil_exe)
+        self.assertEqual(m_doc.call_args.kwargs.get("cwd"), str(qil_dir))
+
+        orig_is_dir = Path.is_dir
+
+        def _guard_unc_is_dir(p_self: Path) -> bool:
+            if str(p_self).startswith("\\\\") and not str(p_self).startswith("\\\\?\\"):
+                raise AssertionError(f"UNC path hit is_dir(): {p_self}")
+            return orig_is_dir(p_self)
+
+        with mock.patch.object(Path, "is_dir", _guard_unc_is_dir):
+            dirs_found = setup_manager.collect_sdcpp_model_search_dirs(custom_models_dir=r"\\evil-smb\share\models")
+        self.assertFalse(any("evil-smb" in str(d) for d in dirs_found))
+
+        # 6. B-32.2 + local_qil_runtime_dir + state_dir FFmpeg detection in inspect_environment
+        state_dir_t = tmp_path / "state_root_t"
+        ff_state_exe = state_dir_t / "tools" / "ffmpeg" / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+        ff_state_exe.parent.mkdir(parents=True)
+        ff_state_exe.write_bytes(b"MZ-FF-STATE")
+        if os.name != "nt":
+            ff_state_exe.chmod(0o755)
+        rt_dir_t = tmp_path / "qil_runtime_custom"
+        rt_dir_t.mkdir()
+        with (
+            mock.patch.object(setup_manager, "_detect_disk_recommendation", return_value={"drives": [], "recommended_drive": str(REPO_ROOT), "recommended_free_gb": 0.0}),
+            mock.patch.object(setup_manager, "_detect_gpu", return_value={"detected": False, "name": None, "vram_gb": 0.0, "free_vram_gb": 0.0, "driver_version": None, "vendor": None}),
+            mock.patch.object(setup_manager, "_detect_non_nvidia_gpus", return_value=[]),
+            mock.patch.object(setup_manager, "find_qil_executable", return_value=None),
+            mock.patch.object(setup_manager, "find_sdcpp_executable", return_value=None),
+            mock.patch("app.video_transcoder.find_ffmpeg_executable", return_value=None),
+        ):
+            env_w1 = setup_manager.inspect_environment(
+                REPO_ROOT,
+                settings={"local_qil_runtime_dir": str(rt_dir_t)},
+                data_dir=self.data_dir,
+                state_dir=state_dir_t,
+            )
+        self.assertEqual(Path(env_w1["recommended_install_dir"]), (REPO_ROOT / "qwen-image-local") if os.name == "nt" else Path(env_w1["recommended_install_dir"]))
+        self.assertNotIn("naiwaqwen-image-local", env_w1["recommended_install_dir"])
+        self.assertEqual(env_w1["local_qil_runtime_dir"], str(rt_dir_t))
+        self.assertTrue(env_w1["ffmpeg_found"])
+        self.assertEqual(Path(env_w1["ffmpeg_path"]), ff_state_exe.resolve())
+
+        # 7. start_ffmpeg defaults to state_dir / "tools" / "ffmpeg"
+        runner_ff_def = setup_manager.LocalSetupRunner()
+        with mock.patch.object(runner_ff_def, "_run_ffmpeg", return_value=None):
+            st_ff_def = runner_ff_def.start_ffmpeg(
+                state_dir=state_dir_t,
+                zip_url_override="http://127.0.0.1/ff.zip",
+            )
+        self.assertEqual(Path(st_ff_def["runtimeDir"]), (state_dir_t / "tools" / "ffmpeg").resolve())
+
+        # 8. W-16: SDCPP_MODEL_FILES defines optional sha256 key and check_dangerous_target_dir rejects roots/system/repo
+        for k, spec in setup_manager.SDCPP_MODEL_FILES.items():
+            self.assertIn("sha256", spec, f"SDCPP_MODEL_FILES[{k}] missing optional sha256 key")
+        self.assertIsNotNone(setup_manager.check_dangerous_target_dir(REPO_ROOT, REPO_ROOT, REPO_ROOT))
+        self.assertIsNone(
+            setup_manager.check_dangerous_target_dir(
+                REPO_ROOT / "_local" / "studio_data",
+                REPO_ROOT,
+                REPO_ROOT,
+                allow_portable_data_dir=REPO_ROOT / "_local" / "studio_data",
+            )
+        )
+        # Ensure real sha256 pin rejects malformed pin fail-closed
+        runner_badpin = setup_manager.LocalSetupRunner()
+        bp_dir = tmp_path / "bad_pin"
+        bp_dir.mkdir()
+        bp_resp = mock.MagicMock()
+        bp_resp.__enter__.return_value = bp_resp
+        bp_resp.status_code = 200
+        bp_resp.headers = {"Content-Length": "4"}
+        bp_resp.iter_content.return_value = [b"data"]
+        with (
+            mock.patch("app.cloud_http.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_stream", return_value=bp_resp),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_bp:
+                runner_badpin._download_file_resumable(
+                    "https://cdn.example.com/p.bin",
+                    bp_dir / "p.bin",
+                    4,
+                    "pin",
+                    0,
+                    100,
+                    bp_dir,
+                    expected_sha256="not-a-valid-sha256",
+                )
+        self.assertIn("SHA-256", str(ctx_bp.exception))
+        _ = hashlib.sha256(b"data").hexdigest()
 
 
 if __name__ == "__main__":

@@ -1012,6 +1012,7 @@ class TestBackendAPI(unittest.TestCase):
         from unittest import mock
         from app.backends import LocalSDCppBackend, TURBO_8STEP_SIGMAS
         from app.prompt_compiler import CompileRequest, compile_generation_tasks
+        from app import setup_manager
         from app.server import _create_local_backend
 
         # Create dummy sd-cli.exe & shared safetensors files
@@ -1029,6 +1030,10 @@ class TestBackendAPI(unittest.TestCase):
         (models_dir / "diffusion_models" / "qwen_image_2.1_int8_convrot.safetensors").write_bytes(b"base")
         (models_dir / "text_encoders" / "qwen3vl_8b_w4a8.safetensors").write_bytes(b"llm")
         (models_dir / "vae" / "qwen_image_2.1_vae_bf16.safetensors").write_bytes(b"vae")
+        fake_sdcpp_specs = {
+            k: {**v, "expected_bytes": {"dit_turbo": 3, "dit_base": 4, "llm": 3, "vae": 3}[k]}
+            for k, v in setup_manager.SDCPP_MODEL_FILES.items()
+        }
 
         # Verify _create_local_backend dispatches cleanly to LocalSDCppBackend when local_backend_mode="sdcpp"
         cfg = {
@@ -1037,7 +1042,8 @@ class TestBackendAPI(unittest.TestCase):
             "local_sdcpp_models_dir": str(models_dir),
             "local_sdcpp_vram_gb": "4",
         }
-        chosen = _create_local_backend(REPO_ROOT, self.data_dir, cfg, self.server.presets, self.data_dir / "tmp")
+        with mock.patch.dict(setup_manager.SDCPP_MODEL_FILES, fake_sdcpp_specs):
+            chosen = _create_local_backend(REPO_ROOT, self.data_dir, cfg, self.server.presets, self.data_dir / "tmp")
         self.assertIsInstance(chosen, LocalSDCppBackend)
 
         # Verify exact locked CLI flags + temp prompt-file cleanup
@@ -1067,6 +1073,7 @@ class TestBackendAPI(unittest.TestCase):
         )[0]
         out_png = self.data_dir / "tmp" / "sd_flag_out.png"
         with (
+            mock.patch.dict(setup_manager.SDCPP_MODEL_FILES, fake_sdcpp_specs),
             mock.patch("app.backends._release_comfyui_vram_if_running"),
             mock.patch.object(chosen, "_run_sdcpp_command", side_effect=_fake_sd_run),
         ):
@@ -1458,6 +1465,12 @@ class TestBackendAPI(unittest.TestCase):
         dit_base_p.write_bytes(b"base")
         (models_dir / "text_encoders" / "qwen3vl_8b_w4a8.safetensors").write_bytes(b"llm")
         (models_dir / "vae" / "qwen_image_2.1_vae_bf16.safetensors").write_bytes(b"vae")
+        from app import setup_manager as _sm_w1
+
+        fake_sdcpp_specs_2 = {
+            k: {**v, "expected_bytes": {"dit_turbo": 3, "dit_base": 4, "llm": 3, "vae": 3}[k]}
+            for k, v in _sm_w1.SDCPP_MODEL_FILES.items()
+        }
 
         # 1. Dual-GPU Vulkan backend selector prefers discrete GPU even when listed as Vulkan1
         swapped_stderr = (
@@ -1527,6 +1540,7 @@ class TestBackendAPI(unittest.TestCase):
             return (896, 1184)
 
         with (
+            mock.patch.dict(_sm_w1.SDCPP_MODEL_FILES, fake_sdcpp_specs_2),
             mock.patch("app.backends._release_comfyui_vram_if_running"),
             mock.patch("app.backends._detect_sdcpp_preferred_vulkan_backend", return_value="Vulkan1"),
             mock.patch.object(b_sd, "_run_sdcpp_command", side_effect=_capture_run),
@@ -1549,6 +1563,7 @@ class TestBackendAPI(unittest.TestCase):
             presets=self.server.presets,
         )
         with (
+            mock.patch.dict(_sm_w1.SDCPP_MODEL_FILES, fake_sdcpp_specs_2),
             mock.patch("app.backends._release_comfyui_vram_if_running"),
             mock.patch.object(b_8g, "_run_sdcpp_command", side_effect=_capture_run),
         ):
@@ -1575,6 +1590,7 @@ class TestBackendAPI(unittest.TestCase):
             return (1344, 768)
 
         with (
+            mock.patch.dict(_sm_w1.SDCPP_MODEL_FILES, fake_sdcpp_specs_2),
             mock.patch("app.backends._release_comfyui_vram_if_running"),
             mock.patch.object(b_sd, "_run_sdcpp_command", side_effect=_capture_cc_run),
         ):
@@ -1594,6 +1610,7 @@ class TestBackendAPI(unittest.TestCase):
         dit_base_p.unlink()
         try:
             with (
+                mock.patch.dict(_sm_w1.SDCPP_MODEL_FILES, fake_sdcpp_specs_2),
                 mock.patch("app.backends._release_comfyui_vram_if_running"),
                 mock.patch("app.backends.collect_sdcpp_model_search_dirs", return_value=[models_dir]),
                 mock.patch.object(b_sd, "_run_sdcpp_command", side_effect=_capture_cc_run),
@@ -1643,8 +1660,9 @@ class TestBackendAPI(unittest.TestCase):
             self.data_dir / "tmp",
             presets=self.server.presets,
         )
-        with self.assertRaises(ValueError):
-            b_35.generate_image(t_6img, self.data_dir / "tmp" / "blocked.png")
+        with mock.patch.dict(_sm_w1.SDCPP_MODEL_FILES, fake_sdcpp_specs_2):
+            with self.assertRaises(ValueError):
+                b_35.generate_image(t_6img, self.data_dir / "tmp" / "blocked.png")
 
         # HTTP 400 and ZERO empty run slot created
         requests.put(
@@ -1658,20 +1676,21 @@ class TestBackendAPI(unittest.TestCase):
             timeout=5,
         )
         sess = requests.post(f"{self.base}/api/sessions", json={"title": "预检测试"}, timeout=5).json()
-        r_block = requests.post(
-            f"{self.base}/api/generate",
-            json={
-                "sessionId": sess["id"],
-                "charIds": ["naiwa", "naifen", "naigou", "naimao"],
-                "genMode": "group",
-                "styleMode": "world",
-                "worldId": "pastel_mist",
-                "ratio": "16:9",
-                "scene": "草坪合影",
-                "channel": "local_qwen",
-            },
-            timeout=5,
-        )
+        with mock.patch.dict(_sm_w1.SDCPP_MODEL_FILES, fake_sdcpp_specs_2):
+            r_block = requests.post(
+                f"{self.base}/api/generate",
+                json={
+                    "sessionId": sess["id"],
+                    "charIds": ["naiwa", "naifen", "naigou", "naimao"],
+                    "genMode": "group",
+                    "styleMode": "world",
+                    "worldId": "pastel_mist",
+                    "ratio": "16:9",
+                    "scene": "草坪合影",
+                    "channel": "local_qwen",
+                },
+                timeout=5,
+            )
         self.assertEqual(r_block.status_code, 400)
         sess_after = self.server.storage.get_session(sess["id"])
         assert sess_after is not None
@@ -1772,6 +1791,7 @@ class TestBackendAPI(unittest.TestCase):
             return (832, 1248)
 
         with (
+            mock.patch.dict(_sm_w1.SDCPP_MODEL_FILES, fake_sdcpp_specs_2),
             mock.patch("app.backends._release_comfyui_vram_if_running"),
             mock.patch("app.backends._prepare_style_texture_swatch", wraps=backends_mod._prepare_style_texture_swatch) as m_sw_sd,
             mock.patch.object(b_sd, "_run_sdcpp_command", side_effect=_cap_sd_ref),
@@ -3504,6 +3524,212 @@ class TestBackendAPI(unittest.TestCase):
             self.assertTrue(raw_out.startswith(b"HTTP/1.1 100 Continue\r\n\r\n"), raw_out[:120])
             rest_resp = raw_out[len(b"HTTP/1.1 100 Continue\r\n\r\n") :]
             self.assertTrue(rest_resp.startswith(expected_final), f"Expected {expected_final!r}, got {rest_resp[:160]!r}")
+
+    def test_wave2_storage_b18_b21_b29_b31_n11_n15_regressions(self) -> None:
+        # 1. B-18: replace_work_image renders Pillow caption OUTSIDE self._lock & preserves reroll image on caption failure
+        g = requests.post(f"{self.base}/api/generate", json={"charIds": ["naiwa"], "channel": "cloud_ref"}, timeout=5)
+        self.assertEqual(g.status_code, 202)
+        work = self._wait_job(g.json()["id"])["items"][0]
+        wid = work["id"]
+        cap = requests.post(
+            f"{self.base}/api/works/{wid}/caption",
+            json={"captionStyle": "redbar", "captionText": "重绘配字"},
+            timeout=5,
+        )
+        self.assertEqual(cap.status_code, 200)
+        orig_img_before = work["image"]
+
+        # Verify /api/sessions responds while replace_work_image caption render is blocked (proving lock is NOT held)
+        render_entered = threading.Event()
+        render_release = threading.Event()
+        from app import storage as _st_mod
+        orig_render = _st_mod.render_captioned_image
+
+        def _slow_render(*args, **kwargs):
+            render_entered.set()
+            render_release.wait(timeout=5.0)
+            return orig_render(*args, **kwargs)
+
+        new_img_p = self.server.storage.outputs_dir / "reroll_lock_free.png"
+        Image.new("RGB", (64, 64), (120, 80, 200)).save(new_img_p, "PNG")
+        res_box: list[dict | None] = []
+        with mock.patch("app.storage.render_captioned_image", side_effect=_slow_render):
+            th = threading.Thread(
+                target=lambda: res_box.append(
+                    self.server.storage.replace_work_image(wid, "data/outputs/reroll_lock_free.png")
+                )
+            )
+            th.start()
+            self.assertTrue(render_entered.wait(timeout=3.0))
+            r_sess_live = requests.get(f"{self.base}/api/sessions", timeout=2)
+            self.assertEqual(r_sess_live.status_code, 200)
+            render_release.set()
+            th.join(timeout=5.0)
+        self.assertEqual(len(res_box), 1)
+        self.assertIsNotNone(res_box[0])
+        self.assertEqual(res_box[0]["image"], "data/outputs/reroll_lock_free.png")
+        self.assertTrue(res_box[0]["captionedImage"].startswith("data/captioned/"))
+
+        # When caption re-render fails during reroll, freshly generated clean image is preserved with warning!
+        with mock.patch("app.storage.render_captioned_image", side_effect=RuntimeError("caption font boom")):
+            r_rr = requests.post(
+                f"{self.base}/api/generate",
+                json={"charIds": ["naiwa"], "rerollWorkId": wid, "channel": "cloud_ref"},
+                timeout=5,
+            )
+            self.assertEqual(r_rr.status_code, 202)
+            j_rr = self._wait_job(r_rr.json()["id"])
+            self.assertEqual(j_rr["status"], "completed")
+            self.assertTrue(any("配字" in str(w) for w in (j_rr.get("warnings") or [])), j_rr)
+            updated_work = self.server.storage.find_work(wid)[2]
+            self.assertNotEqual(updated_work["image"], "data/outputs/reroll_lock_free.png")
+            self.assertNotEqual(updated_work["image"], orig_img_before)
+            self.assertTrue(self.server.storage.resolve_media_url(updated_work["image"]).is_file())
+            self.assertEqual(updated_work["captionedImage"], "")
+
+        # 2. B-31: styleRefName sanitized (strips control/BiDi & path separators) & persisted on session & run params
+        buf_ref = io.BytesIO()
+        Image.new("RGB", (64, 64), (10, 80, 150)).save(buf_ref, "PNG")
+        r_up = requests.post(
+            f"{self.base}/api/uploads/style-ref",
+            files={"file": ("..\\dir/\u202emy\x07style_ref.png", buf_ref.getvalue(), "image/png")},
+            timeout=5,
+        )
+        self.assertEqual(r_up.status_code, 200, r_up.text)
+        up_data = r_up.json()
+        self.assertEqual(up_data["name"], "mystyle_ref.png")
+
+        r_gen_ref = requests.post(
+            f"{self.base}/api/generate",
+            json={
+                "charIds": ["naiwa"],
+                "styleMode": "ref",
+                "styleRefUrl": up_data["url"],
+                "styleRefName": "..\x00/path/\u202e复古参考图.png",
+                "channel": "cloud_ref",
+            },
+            timeout=5,
+        )
+        self.assertEqual(r_gen_ref.status_code, 202, r_gen_ref.text)
+        j_ref = self._wait_job(r_gen_ref.json()["id"])
+        self.assertEqual(j_ref["status"], "completed")
+        sess_ref = self.server.storage.get_session(j_ref["sessionId"])
+        self.assertEqual(sess_ref["styleRefName"], "复古参考图.png")
+        run_ref = next(r for r in sess_ref["runs"] if r["id"] == j_ref["runId"])
+        self.assertEqual(run_ref["params"]["styleRefName"], "复古参考图.png")
+
+        # 3. B-29: delete_works popping active run syncs session top-level params; trash reconcile uses identity
+        s_sync = self.server.storage.create_session({"title": "同步测试", "charIds": ["naiwa"], "worldId": "amber_noir_film"})
+        _, r1, _, _ = self.server.storage.begin_run_in_session(
+            s_sync["id"],
+            {"kind": "single", "charIds": ["naiwa"], "worldId": "amber_noir_film", "scene": "场景一"},
+            keep_versions=True,
+        )
+        self.server.storage.append_item_to_run(
+            s_sync["id"],
+            r1,
+            {"id": "w_sync_1", "charId": "naiwa", "label": "一", "image": "assets/showcase/rainy_store_naiwa.png"},
+        )
+        _, r2, _, _ = self.server.storage.begin_run_in_session(
+            s_sync["id"],
+            {"kind": "single", "charIds": ["naidan"], "worldId": "azure_horizon", "scene": "场景二"},
+            keep_versions=True,
+        )
+        self.server.storage.append_item_to_run(
+            s_sync["id"],
+            r2,
+            {"id": "w_sync_2", "charId": "naidan", "label": "二", "image": "assets/showcase/felt_naidan.png"},
+        )
+        self.server.storage.delete_works(["w_sync_2"], hard=True)
+        s_after = self.server.storage.get_session(s_sync["id"])
+        self.assertEqual(s_after["worldId"], "amber_noir_film")
+        self.assertEqual(s_after["scene"], "场景一")
+
+        # Trash reconcile drops duplicate work by workId/media URL identity even when non-identity metadata differs
+        with self.server.storage._lock:
+            self.server.storage._trash.append(
+                {
+                    "id": "tr_reconcile_ident",
+                    "kind": "work",
+                    "deletedAt": time.time(),
+                    "expiresAt": time.time() + 3600,
+                    "items": [{"id": "w_sync_1", "image": "assets/showcase/rainy_store_naiwa.png", "starred": True}],
+                    "mediaUrls": [],
+                }
+            )
+        self.server.storage._reconcile_trash_with_sessions()
+        self.assertFalse(any(t["id"] == "tr_reconcile_ident" for t in self.server.storage.list_trash_items()))
+
+        # 4. N-15: custom character name 24 chars allowed in BOTH preview and save; 25 chars rejected in BOTH
+        name_24 = "奶" + ("测试" * 11) + "甲"  # len == 24
+        self.assertEqual(len(name_24), 24)
+        p_24 = requests.post(
+            f"{self.base}/api/custom-characters/preview",
+            json={"name": name_24, "trait": "长名一致测试", "baseCharId": "naiwa", "channel": "cloud_ref"},
+            timeout=5,
+        )
+        self.assertEqual(p_24.status_code, 200, p_24.text)
+        s_24 = requests.post(
+            f"{self.base}/api/custom-characters/save",
+            json={
+                "name": p_24.json()["name"],
+                "trait": p_24.json()["trait"],
+                "baseCharId": "naiwa",
+                "previewUrl": p_24.json()["previewUrl"],
+            },
+            timeout=5,
+        )
+        self.assertEqual(s_24.status_code, 201, s_24.text)
+        cid_24 = s_24.json()["id"]
+        name_25 = name_24 + "乙"
+        self.assertEqual(
+            requests.post(
+                f"{self.base}/api/custom-characters/preview",
+                json={"name": name_25, "trait": "超长拒绝", "baseCharId": "naiwa", "channel": "cloud_ref"},
+                timeout=5,
+            ).status_code,
+            400,
+        )
+
+        # 5. B-21: begin_delete_char cancels active jobs referencing data/custom_chars/<cid>/ via styleRefUrl
+        # AND pending cloud_video_jobs referencing cid blocks DELETE with 409
+        with self.server.jobs._lock:
+            self.server.jobs._jobs["job_style_ref_cc"] = {
+                "id": "job_style_ref_cc",
+                "status": "queued",
+                "sessionId": None,
+                "runId": None,
+                "rerollWorkId": None,
+                "items": [],
+                "totalCount": 1,
+                "activeRunIndex": 0,
+            }
+            self.server.jobs._cancels["job_style_ref_cc"] = threading.Event()
+        self.server.jobs._set_active_ref_urls("job_style_ref_cc", [f"data/custom_chars/{cid_24}/front.png"])
+        matched_ids = self.server.jobs.begin_delete_char(cid_24)
+        self.server.jobs.end_delete_char(cid_24)
+        self.assertIn("job_style_ref_cc", matched_ids)
+
+        self.server.storage.save_cloud_video_job(
+            {
+                "job_id": "vjob_block_del_cc",
+                "task_id": "tid_cc_block",
+                "provider": "dashscope_wan",
+                "model": "wan2.6-i2v-flash",
+                "char_ids": [cid_24],
+                "source_img_url": f"data/custom_chars/{cid_24}/front.png",
+                "submitted_at": time.time(),
+            }
+        )
+        r_del_block = requests.delete(f"{self.base}/api/custom-characters/{cid_24}", timeout=5)
+        self.assertEqual(r_del_block.status_code, 409)
+        self.server.storage.remove_cloud_video_job("vjob_block_del_cc")
+        r_del_ok = requests.delete(f"{self.base}/api/custom-characters/{cid_24}", timeout=5)
+        self.assertEqual(r_del_ok.status_code, 200)
+
+        # 6. N-11: _decode_segment rejects whitespace-padded dot segments (" . ", " .. ")
+        r_dot_space = requests.delete(f"{self.base}/api/custom-characters/%20.%20", timeout=5)
+        self.assertEqual(r_dot_space.status_code, 400)
 
 
 if __name__ == "__main__":

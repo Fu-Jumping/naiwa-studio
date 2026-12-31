@@ -1462,6 +1462,9 @@ def _extract_zip_media(
         seen_entries = 0
         skipped_traversal = 0
         for info in zf.infolist():
+            seen_entries += 1
+            if seen_entries > _MAX_ZIP_ENTRIES:
+                raise ValueError(f"压缩包内文件数量超过安全上限（{_MAX_ZIP_ENTRIES} 个），已拦截。")
             raw_name = info.filename
             if "\x00" in raw_name:
                 raise ValueError("压缩包内包含非法文件名（空字符），已拦截。")
@@ -1480,9 +1483,6 @@ def _extract_zip_media(
             if norm_path in seen_norm_paths:
                 raise ValueError("压缩包内存在重名或 Unicode 规范化冲突文件，已拦截。")
             seen_norm_paths.add(norm_path)
-            seen_entries += 1
-            if seen_entries > _MAX_ZIP_ENTRIES:
-                raise ValueError(f"压缩包内文件数量超过安全上限（{_MAX_ZIP_ENTRIES} 个），已拦截。")
             data = _read_zip_entry_capped(zf, info, _MAX_ZIP_ENTRY_BYTES, _MAX_ZIP_TOTAL_BYTES - total_read)
             total_read += len(data)
             entries[name] = data

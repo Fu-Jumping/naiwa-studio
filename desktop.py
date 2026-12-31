@@ -3,152 +3,309 @@
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
+import inspect
+import json
 import logging
 import os
+import shutil
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import types
 import urllib.parse
+import uuid
 import webbrowser
 from pathlib import Path
 from typing import Any, Callable
 
 from app import win_native_frame
+from app.fs_utils import (
+    atomic_write_text,
+    probe_dir_writable,
+    replace_file_with_retry,
+    unlink_file_with_retry,
+)
+from app.logging_setup import redact_text, scrub_home_dir
 from app.process_registry import get_global_process_registry
-from app.runtime_paths import get_app_dir, get_default_data_dir, get_dotenv_candidates, get_resource_root, is_frozen
+from app.runtime_paths import (
+    SingleInstanceLock,
+    get_app_dir,
+    get_app_state_root,
+    get_default_data_dir,
+    get_dotenv_candidates,
+    get_resource_root,
+    instance_mutex_name,
+    is_frozen,
+    is_portable_mode,
+    read_storage_pointer,
+    resolve_works_dir_info,
+    safe_home_dir,
+    sanitize_filename_stem,
+    strip_path_quotes,
+)
 from app.server import NaiwaServer, create_server
 from start import load_dotenv, resolve_port
 
 PREFERRED_DESKTOP_PORT = 18765
 INFLIGHT_PERSIST_GRACE_SEC = 3.0
+DESKTOP_ERROR_LOG_MAX_BYTES = 1_000_000
 _WINDOW_TITLE = "Naiwa Studio · 奶蛙创作工作台"
 _CONFIRM_QUIT_DIALOG_TITLE = "确认退出 Naiwa Studio"
-_ERROR_ALREADY_EXISTS = 183
-_ERROR_ACCESS_DENIED = 5
+_MISSING_POINTER_DIALOG_TITLE = "找不到已配置的作品库目录 · Naiwa Studio"
 _SW_SHOW = 5
 _SW_RESTORE = 9
+
+_PORT_BIND_ERRNOS = frozenset({errno.EADDRINUSE, errno.EADDRNOTAVAIL})
+_PORT_BIND_WINERRORS = frozenset({10013, 10048, 10049})
+_MANAGED_FOLDER_TARGETS: frozenset[str] = frozenset({"works", "models", "logs", "export"})
+_MAX_EXPORT_ZIP_WORK_IDS = 100
+
 _confirm_quit_cb: Callable[[dict[str, Any]], bool] | None = None
+_missing_pointer_recovery_cb: Callable[[Path, Path], str] | None = None
+
+# Backward-compatible aliases referencing shared SingleInstanceLock in app.runtime_paths (B-03)
+_instance_mutex_name = instance_mutex_name
+_SingleInstanceLock = SingleInstanceLock
 
 
-def _instance_mutex_name(data_dir: Path) -> str:
-    canonical = str(data_dir.resolve()).lower().encode("utf-8")
-    digest = hashlib.sha256(canonical).hexdigest()
-    return f"Local\\NaiwaStudio_{digest}"
+def _is_port_bind_error(exc: BaseException) -> bool:
+    """Return True only when an OSError represents a local socket bind conflict/permission error."""
+    if not isinstance(exc, OSError):
+        return False
+    if getattr(exc, "errno", None) in _PORT_BIND_ERRNOS:
+        return True
+    if getattr(exc, "winerror", None) in _PORT_BIND_WINERRORS:
+        return True
+    return False
 
 
-class _SingleInstanceLock:
-    """Per-data_dir single-instance lock (Win32 CreateMutexW on Windows, flock/msvcrt elsewhere)."""
-
-    def __init__(self, data_dir: Path) -> None:
-        self.data_dir = data_dir.resolve()
-        self.name = _instance_mutex_name(self.data_dir)
-        self._win_handle: int = 0
-        self._win_owned = False
-        self._lock_fd: int | None = None
-        self._acquired = False
-
-    def acquire(self) -> bool:
-        if self._acquired:
+def _is_leaf_symlink_or_junction(path: Path) -> bool:
+    """Return True if the leaf path itself is a symbolic link or Windows NTFS junction/reparse point."""
+    try:
+        if path.is_symlink():
+            return True
+        is_junc = getattr(os.path, "isjunction", None)
+        if callable(is_junc) and is_junc(str(path)):
+            return True
+        st = os.lstat(str(path))
+        if stat.S_ISLNK(st.st_mode):
             return True
         if os.name == "nt":
+            reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+            if getattr(st, "st_file_attributes", 0) & reparse_flag:
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _describe_save_os_error(exc: OSError) -> str:
+    err_no = getattr(exc, "errno", None)
+    winerr = getattr(exc, "winerror", None)
+    if err_no == errno.ENOSPC or winerr in (39, 112):
+        return "目标磁盘空间已满，无法保存文件，请清理空间或换用其他磁盘。"
+    if isinstance(exc, PermissionError) or err_no in (errno.EACCES, errno.EPERM, errno.EROFS) or winerr in (5, 19, 32, 33):
+        return "目标目录没有写入权限或文件正被占用，请更换保存位置或稍后重试。"
+    if err_no == errno.ENAMETOOLONG or winerr in (123, 161, 206):
+        return "目标文件路径无效或过长，请换用更短的文件名或目录。"
+    return f"保存文件失败（{type(exc).__name__}），请检查目标磁盘与权限。"
+
+
+def _resolve_mode_default_works_dir(
+    repo_root: Path,
+    *,
+    state_root: Path,
+    app_dir: Path,
+) -> tuple[Path, str]:
+    """Compute mode default works directory ignoring any `storage.json` pointer."""
+    if is_frozen():
+        if is_portable_mode(repo_root, app_dir=app_dir):
+            return (app_dir / "studio_data").resolve(), "portable"
+        local_app = strip_path_quotes(os.environ.get("LOCALAPPDATA", ""))
+        if local_app:
+            return (Path(local_app) / "NaiwaStudio" / "studio_data").resolve(), "default"
+        home = safe_home_dir()
+        if home is not None:
+            return (home / "NaiwaStudio" / "studio_data").resolve(), "default"
+        return (state_root / "studio_data").resolve(), "default"
+    return (repo_root / "_local" / "studio_data").resolve(), "default"
+
+
+def _prompt_missing_pointer_recovery(missing_dir: Path, fallback_dir: Path) -> str:
+    """Ask the user how to recover when the configured `storage.json` works_dir is missing/unmounted.
+
+    Returns one of `"retry"`, `"fallback"`, or `"exit"`. Never silently creates a brand-new folder.
+    """
+    cb = _missing_pointer_recovery_cb
+    if callable(cb):
+        try:
+            choice = str(cb(missing_dir, fallback_dir) or "").strip().lower()
+            if choice in ("retry", "fallback", "exit"):
+                return choice
+        except Exception as exc:
+            logging.getLogger("naiwa.desktop").warning("缺失目录恢复回调执行失败：%s", exc)
+        return "exit"
+
+    message = (
+        f"找不到已配置的作品库目录：\n{missing_dir}\n\n"
+        "该目录可能位于未连接的外置硬盘/U盘/网络共享中，或已被移动、删除。\n"
+        "为防止误建空白目录或覆盖原有数据，应用已暂停启动。\n\n"
+        "• 点击「是」：重新检查该目录（请先重新连接磁盘后再点）\n"
+        f"• 点击「否」：本次改用默认目录启动（{fallback_dir}）\n"
+        "• 点击「取消」：退出应用"
+    )
+
+    if os.name == "nt":
+        try:
             import ctypes
             import ctypes.wintypes as wt
 
-            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-            kernel32.CreateMutexW.argtypes = [ctypes.c_void_p, wt.BOOL, wt.LPCWSTR]
-            kernel32.CreateMutexW.restype = wt.HANDLE
-            kernel32.CloseHandle.argtypes = [wt.HANDLE]
-            kernel32.CloseHandle.restype = wt.BOOL
-            ctypes.set_last_error(0)
-            handle = kernel32.CreateMutexW(None, True, self.name)
-            err = ctypes.get_last_error()
-            if not handle:
-                if err == _ERROR_ACCESS_DENIED:
-                    return False
-                raise OSError(err, f"CreateMutexW failed for {self.name}")
-            if err == _ERROR_ALREADY_EXISTS:
-                kernel32.CloseHandle(handle)
-                return False
-            self._win_handle = int(handle)
-            self._win_owned = True
-            self._acquired = True
-            return True
+            user32 = ctypes.windll.user32
+            user32.MessageBoxW.argtypes = [wt.HWND, wt.LPCWSTR, wt.LPCWSTR, wt.UINT]
+            user32.MessageBoxW.restype = ctypes.c_int
+            # MB_YESNOCANCEL (0x03) | MB_ICONWARNING (0x30) | MB_SETFOREGROUND (0x10000) | MB_TOPMOST (0x40000)
+            flags = 0x00000003 | 0x00000030 | 0x00010000 | 0x00040000
+            res = int(user32.MessageBoxW(None, message, _MISSING_POINTER_DIALOG_TITLE, flags))
+            if res == 6:  # IDYES
+                return "retry"
+            if res == 7:  # IDNO
+                return "fallback"
+            return "exit"  # IDCANCEL (2) or other
+        except Exception as exc:
+            logging.getLogger("naiwa.desktop").warning("弹出缺失作品库恢复对话框失败：%s", exc)
 
-        self.data_dir.mkdir(parents=True, exist_ok=True)
-        lock_path = self.data_dir / ".naiwa_studio.instance.lock"
-        fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+    try:
+        if sys.stderr is not None:
+            print(message, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+    return "exit"
+
+
+def _workspace_meta_path(works_dir: Path, *, state_root: Path | None = None) -> Path | None:
+    if state_root is None:
+        return None
+    canonical = str(Path(works_dir).resolve()).lower().encode("utf-8")
+    digest = hashlib.sha256(canonical).hexdigest()[:16]
+    return Path(state_root).resolve() / "runtime" / f"instance_{digest}.json"
+
+
+def _write_instance_meta(
+    works_dir: Path,
+    *,
+    state_root: Path | None,
+    pid: int,
+    hwnd: int = 0,
+) -> Path | None:
+    meta_path = _workspace_meta_path(works_dir, state_root=state_root)
+    if meta_path is None:
+        return None
+    payload = {
+        "pid": int(pid),
+        "hwnd": int(hwnd),
+        "works_dir": str(Path(works_dir).resolve()),
+        "updated_at": time.time(),
+    }
+    try:
+        atomic_write_text(meta_path, json.dumps(payload, ensure_ascii=False) + "\n", encoding="utf-8", fsync=False)
+        return meta_path
+    except OSError:
+        return None
+
+
+def _read_instance_meta(works_dir: Path | None, *, state_root: Path | None = None) -> dict[str, Any]:
+    if works_dir is None or state_root is None:
+        return {}
+    meta_path = _workspace_meta_path(works_dir, state_root=state_root)
+    if meta_path is None:
+        return {}
+    try:
+        if not meta_path.is_file():
+            return {}
+        data = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _cleanup_instance_meta(works_dir: Path, *, state_root: Path | None, pid: int) -> None:
+    meta_path = _workspace_meta_path(works_dir, state_root=state_root)
+    if meta_path is None:
+        return
+    try:
+        if not meta_path.is_file():
+            return
+        data = json.loads(meta_path.read_text(encoding="utf-8-sig"))
+        if isinstance(data, dict) and int(data.get("pid") or 0) not in (0, int(pid)):
+            return
+    except (OSError, ValueError):
+        pass
+    unlink_file_with_retry(meta_path, retries=3, base_delay=0.02, missing_ok=True, ignore_errors=True)
+
+
+def _find_window_hwnd_for_pid(user32: Any, target_pid: int, title: str) -> int:
+    """Locate a top-level visible window belonging to `target_pid` matching the app title."""
+    import ctypes
+    import ctypes.wintypes as wt
+
+    matches: list[int] = []
+    fallback_pid_matches: list[int] = []
+
+    enum_proc_type = ctypes.WINFUNCTYPE(wt.BOOL, wt.HWND, wt.LPARAM)
+
+    def _callback(hwnd: int, _lparam: int) -> bool:
         try:
-            try:
-                import fcntl
-
-                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-            except ImportError:
-                import msvcrt
-
-                os.lseek(fd, 0, os.SEEK_SET)
-                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-        except OSError:
-            os.close(fd)
-            return False
-        self._lock_fd = fd
-        self._acquired = True
+            if not user32.IsWindowVisible(hwnd):
+                return True
+            win_pid = wt.DWORD(0)
+            user32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
+            if int(win_pid.value) != target_pid:
+                return True
+            length = int(user32.GetWindowTextLengthW(hwnd))
+            if length > 0:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                wtitle = buf.value
+                if wtitle == title or wtitle.startswith("Naiwa Studio"):
+                    matches.append(int(hwnd))
+                    return False
+            fallback_pid_matches.append(int(hwnd))
+        except Exception:
+            pass
         return True
 
-    def release(self) -> None:
-        if not self._acquired:
-            return
-        self._acquired = False
-        if os.name == "nt":
-            if self._win_handle:
-                import ctypes
-                import ctypes.wintypes as wt
+    user32.EnumWindows.argtypes = [enum_proc_type, wt.LPARAM]
+    user32.EnumWindows.restype = wt.BOOL
+    user32.IsWindowVisible.argtypes = [wt.HWND]
+    user32.IsWindowVisible.restype = wt.BOOL
+    user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+    user32.GetWindowThreadProcessId.restype = wt.DWORD
+    user32.GetWindowTextLengthW.argtypes = [wt.HWND]
+    user32.GetWindowTextLengthW.restype = ctypes.c_int
+    user32.GetWindowTextW.argtypes = [wt.HWND, wt.LPWSTR, ctypes.c_int]
+    user32.GetWindowTextW.restype = ctypes.c_int
 
-                handle = wt.HANDLE(self._win_handle)
-                self._win_handle = 0
-                was_owned = self._win_owned
-                self._win_owned = False
-                kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-                kernel32.ReleaseMutex.argtypes = [wt.HANDLE]
-                kernel32.ReleaseMutex.restype = wt.BOOL
-                kernel32.CloseHandle.argtypes = [wt.HANDLE]
-                kernel32.CloseHandle.restype = wt.BOOL
-                try:
-                    if was_owned:
-                        kernel32.ReleaseMutex(handle)
-                except Exception:
-                    pass
-                finally:
-                    try:
-                        kernel32.CloseHandle(handle)
-                    except Exception:
-                        pass
-            return
-
-        if self._lock_fd is not None:
-            fd = self._lock_fd
-            self._lock_fd = None
-            try:
-                try:
-                    import fcntl
-
-                    fcntl.flock(fd, fcntl.LOCK_UN)
-                except ImportError:
-                    import msvcrt
-
-                    os.lseek(fd, 0, os.SEEK_SET)
-                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
-            except OSError:
-                pass
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+    cb = enum_proc_type(_callback)
+    user32.EnumWindows(cb, 0)
+    if matches:
+        return matches[0]
+    if fallback_pid_matches:
+        return fallback_pid_matches[0]
+    return 0
 
 
-def _activate_existing_window(title: str = _WINDOW_TITLE) -> bool:
+def _activate_existing_window(
+    title: str = _WINDOW_TITLE,
+    *,
+    works_dir: Path | None = None,
+    state_root: Path | None = None,
+) -> bool:
+    """Activate the existing desktop window for the target workspace (PID/HWND-aware, FindWindowW fallback)."""
     if os.name != "nt":
         return False
     try:
@@ -158,14 +315,39 @@ def _activate_existing_window(title: str = _WINDOW_TITLE) -> bool:
         user32 = ctypes.windll.user32
         user32.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]
         user32.FindWindowW.restype = wt.HWND
+        user32.IsWindow.argtypes = [wt.HWND]
+        user32.IsWindow.restype = wt.BOOL
         user32.IsIconic.argtypes = [wt.HWND]
         user32.IsIconic.restype = wt.BOOL
         user32.ShowWindow.argtypes = [wt.HWND, ctypes.c_int]
         user32.ShowWindow.restype = wt.BOOL
         user32.SetForegroundWindow.argtypes = [wt.HWND]
         user32.SetForegroundWindow.restype = wt.BOOL
+        user32.GetWindowThreadProcessId.argtypes = [wt.HWND, ctypes.POINTER(wt.DWORD)]
+        user32.GetWindowThreadProcessId.restype = wt.DWORD
 
-        hwnd = user32.FindWindowW(None, title)
+        hwnd = 0
+        meta = _read_instance_meta(works_dir, state_root=state_root)
+        target_pid = int(meta.get("pid") or 0)
+        target_hwnd = int(meta.get("hwnd") or 0)
+
+        if target_hwnd > 0 and user32.IsWindow(target_hwnd):
+            if target_pid > 0:
+                win_pid = wt.DWORD(0)
+                user32.GetWindowThreadProcessId(target_hwnd, ctypes.byref(win_pid))
+                if int(win_pid.value) == target_pid:
+                    hwnd = target_hwnd
+            else:
+                hwnd = target_hwnd
+
+        if not hwnd and target_pid > 0:
+            hwnd = _find_window_hwnd_for_pid(user32, target_pid, title)
+
+        # Only fall back to title-based FindWindowW when no workspace-specific PID metadata exists,
+        # preventing multi-workspace launches from activating a different workspace's window (B-30).
+        if not hwnd and target_pid <= 0:
+            hwnd = int(user32.FindWindowW(None, title) or 0)
+
         if not hwnd:
             return False
         user32.ShowWindow(hwnd, _SW_RESTORE if user32.IsIconic(hwnd) else _SW_SHOW)
@@ -176,9 +358,15 @@ def _activate_existing_window(title: str = _WINDOW_TITLE) -> bool:
         return False
 
 
-def _notify_already_running() -> None:
-    activated = _activate_existing_window(_WINDOW_TITLE)
+def _notify_already_running(
+    *,
+    works_dir: Path | None = None,
+    state_root: Path | None = None,
+) -> None:
+    activated = _activate_existing_window(_WINDOW_TITLE, works_dir=works_dir, state_root=state_root)
     msg = "Naiwa Studio 已在运行，请切换到已打开的窗口。"
+    if works_dir is not None:
+        msg = f"当前作品库目录（{works_dir}）已有一份 Naiwa Studio 正在运行，请切换到已打开的窗口。"
     try:
         if sys.stderr is not None:
             print(msg, file=sys.stderr, flush=True)
@@ -575,24 +763,65 @@ def _graceful_shutdown_server(
             logging.getLogger("naiwa.desktop").warning("封口并清理后台子进程失败：%s", exc)
 
 
-def _report_fatal_error(message: str, *, title: str = "Naiwa Studio 启动失败", data_dir: Path | None = None) -> None:
-    """Emit startup errors to stderr, a persistent log file, and a Win32 MessageBox in windowed builds."""
+def _sanitize_error_log_text(text: str) -> str:
+    return scrub_home_dir(redact_text(str(text or "")))
+
+
+def _write_desktop_error_log(
+    log_root: Path,
+    title: str,
+    message: str,
+    *,
+    max_bytes: int = DESKTOP_ERROR_LOG_MAX_BYTES,
+) -> Path | None:
+    """Append a redacted, home-scrubbed line to `<log_root>/logs/desktop_error.log` with 1 MB rotation (W-12)."""
     try:
-        if sys.stderr is not None:
-            print(message, file=sys.stderr, flush=True)
-    except Exception:
-        pass
-    if data_dir is not None:
+        logs_dir = Path(log_root).resolve() / "logs"
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        log_path = logs_dir / "desktop_error.log"
+        safe_title = _sanitize_error_log_text(title)
+        safe_message = _sanitize_error_log_text(message)
+        stamp = time.strftime("%Y-%m-%d %H:%M:%S")
+        entry = f"[{stamp}] {safe_title}: {safe_message}\n"
+        entry_bytes = len(entry.encode("utf-8"))
+        limit = max(1, int(max_bytes))
+
         try:
-            data_dir.mkdir(parents=True, exist_ok=True)
-            log_path = data_dir / "desktop_error.log"
-            stamp = time.strftime("%Y-%m-%d %H:%M:%S")
-            with log_path.open("a", encoding="utf-8") as fh:
-                fh.write(f"[{stamp}] {title}: {message}\n")
+            if log_path.is_file():
+                cur_size = log_path.stat().st_size
+                if cur_size > 0 and (cur_size >= limit or (cur_size + entry_bytes) > limit):
+                    backup_path = logs_dir / "desktop_error.log.1"
+                    replace_file_with_retry(log_path, backup_path, retries=5, base_delay=0.02)
         except OSError:
             pass
+
+        with log_path.open("a", encoding="utf-8") as fh:
+            fh.write(entry)
+        return log_path
+    except OSError:
+        return None
+
+
+def _report_fatal_error(
+    message: str,
+    *,
+    title: str = "Naiwa Studio 启动失败",
+    state_dir: Path | None = None,
+    data_dir: Path | None = None,
+) -> None:
+    """Emit startup errors to stderr, a redacted rotating log under `<state_dir>/logs/desktop_error.log`, and MessageBox."""
+    redacted_msg = redact_text(str(message or ""))
+    redacted_title = redact_text(str(title or "Naiwa Studio 启动失败"))
     try:
-        logging.getLogger("naiwa.desktop").error("%s: %s", title, message)
+        if sys.stderr is not None:
+            print(redacted_msg, file=sys.stderr, flush=True)
+    except Exception:
+        pass
+    log_root = state_dir if state_dir is not None else data_dir
+    if log_root is not None:
+        _write_desktop_error_log(log_root, redacted_title, redacted_msg)
+    try:
+        logging.getLogger("naiwa.desktop").error("%s: %s", _sanitize_error_log_text(redacted_title), _sanitize_error_log_text(redacted_msg))
     except Exception:
         pass
     if os.name == "nt" and (is_frozen() or sys.stderr is None):
@@ -603,28 +832,197 @@ def _report_fatal_error(message: str, *, title: str = "Naiwa Studio 启动失败
             user32 = ctypes.windll.user32
             user32.MessageBoxW.argtypes = [wt.HWND, wt.LPCWSTR, wt.LPCWSTR, wt.UINT]
             user32.MessageBoxW.restype = ctypes.c_int
-            user32.MessageBoxW(None, message, title, 0x10)
+            user32.MessageBoxW(None, redacted_msg, redacted_title, 0x10)
         except Exception:
             pass
 
 
+def _resolve_valid_initial_dir(initial_dir: Any) -> str:
+    """Validate an optional initial directory hint for native file/folder dialogs (B-27)."""
+    if not isinstance(initial_dir, str):
+        return ""
+    clean = strip_path_quotes(initial_dir)
+    if not clean or "\x00" in clean:
+        return ""
+    try:
+        p = Path(clean)
+        if p.is_file():
+            p = p.parent
+        if p.is_dir():
+            return str(p)
+        if p.parent.is_dir():
+            return str(p.parent)
+    except OSError:
+        return ""
+    return ""
+
+
+def _default_save_dialog_dir() -> str:
+    home = safe_home_dir()
+    if home is None:
+        return ""
+    for candidate in (home / "Downloads", home / "Desktop", home):
+        try:
+            if candidate.is_dir():
+                return str(candidate)
+        except OSError:
+            continue
+    return ""
+
+
+def _validate_work_id(work_id: Any) -> str | None:
+    if not isinstance(work_id, str):
+        return None
+    clean = work_id.strip()
+    if not clean or len(clean) > 128:
+        return None
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+        return None
+    if "/" in clean or "\\" in clean or ".." in clean or "\x00" in clean:
+        return None
+    return clean
+
+
+def _dedupe_dest_path(directory: Path, filename: str) -> Path:
+    """Generate a non-clobbering destination path in `directory`, appending ` (1)`, ` (2)` if needed."""
+    base = Path(filename)
+    stem = base.stem or "naiwa_work"
+    suffix = base.suffix
+    candidate = directory / f"{stem}{suffix}"
+    if not candidate.exists():
+        return candidate
+    for idx in range(1, 10_000):
+        candidate = directory / f"{stem} ({idx}){suffix}"
+        if not candidate.exists():
+            return candidate
+    return directory / f"{stem}_{uuid.uuid4().hex[:6]}{suffix}"
+
+
+def _file_types_for_extension(ext: str) -> tuple[str, ...]:
+    low = str(ext or "").strip().lstrip(".").lower()
+    mapping = {
+        "png": ("PNG 图片 (*.png)", "所有文件 (*.*)"),
+        "jpg": ("JPEG 图片 (*.jpg;*.jpeg)", "所有文件 (*.*)"),
+        "jpeg": ("JPEG 图片 (*.jpg;*.jpeg)", "所有文件 (*.*)"),
+        "webp": ("WebP 图片 (*.webp)", "所有文件 (*.*)"),
+        "gif": ("GIF 动图 (*.gif)", "所有文件 (*.*)"),
+        "mp4": ("MP4 视频 (*.mp4)", "所有文件 (*.*)"),
+        "webm": ("WebM 视频 (*.webm)", "所有文件 (*.*)"),
+        "zip": ("ZIP 压缩包 (*.zip)", "所有文件 (*.*)"),
+    }
+    return mapping.get(low, ("所有文件 (*.*)",))
+
+
+def _atomic_stream_copy_file(src: Path, dst: Path) -> None:
+    """Stream-copy `src` to `dst` via sibling temp + fsync + Windows-lock retry replace (zero full-file buffering)."""
+    src_resolved = Path(src).resolve()
+    dst_path = Path(dst)
+    dst_resolved = dst_path.resolve()
+    if src_resolved == dst_resolved:
+        return
+    dst_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        prefix = f".{(dst_path.name[:24] if dst_path.name else 'export')}."
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(dst_path.parent),
+            prefix=prefix,
+            suffix=".tmp",
+            delete=False,
+        ) as wfh:
+            tmp_path = Path(wfh.name)
+            with src_resolved.open("rb") as rfh:
+                shutil.copyfileobj(rfh, wfh, length=1024 * 1024)
+            wfh.flush()
+            os.fsync(wfh.fileno())
+        replace_file_with_retry(tmp_path, dst_path, retries=8)
+        tmp_path = None
+    finally:
+        if tmp_path is not None:
+            unlink_file_with_retry(tmp_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+
+
+def _build_restart_command(launch_argv: list[str] | tuple[str, ...] | None = None) -> list[str]:
+    """Build command line for spawning a fresh desktop instance, preserving non-conflicting flags."""
+    if is_frozen():
+        cmd = [sys.executable]
+    else:
+        cmd = [sys.executable, str(Path(__file__).resolve())]
+
+    raw_args = list(launch_argv) if launch_argv is not None else []
+    i = 0
+    n = len(raw_args)
+    while i < n:
+        tok = str(raw_args[i])
+        if tok == "--debug":
+            cmd.append("--debug")
+            i += 1
+            continue
+        if tok == "--port" and i + 1 < n:
+            cmd.extend(["--port", str(raw_args[i + 1])])
+            i += 2
+            continue
+        if tok.startswith("--port="):
+            cmd.append(tok)
+            i += 1
+            continue
+        # Drop `--data-dir` so newly written `storage.json` pointer takes effect cleanly on restart.
+        if tok == "--data-dir":
+            i += 2
+            continue
+        if tok.startswith("--data-dir="):
+            i += 1
+            continue
+        i += 1
+    return cmd
+
+
+def _spawn_detached_process(cmd: list[str], *, cwd: Path | None = None) -> Any:
+    kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if cwd is not None:
+        kwargs["cwd"] = str(cwd)
+    if os.name == "nt":
+        detached = int(getattr(subprocess, "DETACHED_PROCESS", 0x00000008))
+        new_group = int(getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200))
+        kwargs["creationflags"] = detached | new_group
+    else:
+        kwargs["start_new_session"] = True
+    return subprocess.Popen(cmd, **kwargs)
+
+
 class DesktopWindowAPI:
-    """JS-to-Python bridge exposed as `window.pywebview.api` for native Aero Snap & window controls."""
+    """JS-to-Python bridge exposed as `window.pywebview.api` for native Aero Snap, window & storage controls."""
 
     def __init__(
         self,
         data_dir: Path,
         server: Any = None,
         *,
+        state_dir: Path | None = None,
+        instance_lock: Any = None,
+        launch_argv: list[str] | tuple[str, ...] | None = None,
         confirm_quit_cb: Callable[[dict[str, Any]], bool] | None = None,
         persist_grace_sec: float = INFLIGHT_PERSIST_GRACE_SEC,
+        shutdown_server_cb: Callable[[], None] | None = None,
+        spawn_process_cb: Callable[[list[str]], Any] | None = None,
     ) -> None:
         self._window: Any = None
         self._server: Any = server
-        self._data_dir = data_dir.resolve()
+        self._fallback_works_dir = Path(data_dir).resolve()
+        self._fallback_state_dir = Path(state_dir).resolve() if state_dir is not None else None
+        self._instance_lock: Any = instance_lock
+        self._launch_argv: list[str] = list(launch_argv) if launch_argv is not None else []
         self._maximized = False
         self._confirm_quit_cb = confirm_quit_cb
         self._persist_grace_sec = max(0.0, float(persist_grace_sec))
+        self._shutdown_server_cb = shutdown_server_cb
+        self._spawn_process_cb = spawn_process_cb
         self._close_lock = threading.Lock()
         self._close_confirmed = False
         self._close_in_flight = False
@@ -636,6 +1034,29 @@ class DesktopWindowAPI:
         self._ui_confirm_dialog_threads: dict[int, int] = {}
         self._destroy_dispatched = False
         self._shutdown_done = False
+        self._restart_dispatched = False
+
+    def _current_works_dir(self) -> Path:
+        storage = getattr(self._server, "storage", None)
+        dyn = getattr(storage, "data_dir", None)
+        if isinstance(dyn, (str, Path)) and str(dyn).strip():
+            try:
+                return Path(dyn).resolve()
+            except OSError:
+                pass
+        return self._fallback_works_dir
+
+    def _current_state_dir(self) -> Path:
+        storage = getattr(self._server, "storage", None)
+        dyn = getattr(storage, "state_dir", None)
+        if isinstance(dyn, (str, Path)) and str(dyn).strip():
+            try:
+                return Path(dyn).resolve()
+            except OSError:
+                pass
+        if self._fallback_state_dir is not None:
+            return self._fallback_state_dir
+        return self._current_works_dir()
 
     def _set_ui_confirm_dialog_state(self, active: bool) -> None:
         tid = threading.get_ident()
@@ -790,7 +1211,11 @@ class DesktopWindowAPI:
             "nativeSnap": os.name == "nt",
             "dpiAwareness": win_native_frame.query_process_dpi_awareness(),
             "maximized": self._maximized,
-            "dataDir": str(self._data_dir),
+            "dataDir": str(self._current_works_dir()),
+            "stateDir": str(self._current_state_dir()),
+            "canSaveAs": True,
+            "canRevealWork": True,
+            "canRestart": True,
         }
 
     def start_drag(self) -> bool:
@@ -838,20 +1263,109 @@ class DesktopWindowAPI:
         self._destroy_window_once()
         return True
 
-    def open_data_folder(self) -> bool:
-        """Open the persistent user creations/data directory in the OS file explorer."""
-        target = self._data_dir
+    def _resolve_managed_folder_path(self, target: str) -> tuple[Path | None, str]:
+        if target == "works":
+            return self._current_works_dir(), ""
+        if target == "logs":
+            return (self._current_state_dir() / "logs").resolve(), ""
+        if target == "export":
+            ptr = read_storage_pointer(self._current_state_dir())
+            raw_export = strip_path_quotes(ptr.get("export_dir", ""))
+            if not raw_export:
+                return None, "尚未设置默认导出目录。"
+            try:
+                return Path(raw_export).resolve(), ""
+            except OSError:
+                return None, "默认导出目录路径无效。"
+        if target == "models":
+            storage = getattr(self._server, "storage", None)
+            get_settings_fn = getattr(storage, "get_internal_settings", None)
+            if callable(get_settings_fn):
+                try:
+                    settings = get_settings_fn() or {}
+                    raw_models = strip_path_quotes(settings.get("local_sdcpp_models_dir", ""))
+                    if raw_models:
+                        return Path(raw_models).resolve(), ""
+                except Exception:
+                    pass
+            env_models = strip_path_quotes(os.environ.get("NAIWA_SDCPP_MODELS_DIR", ""))
+            if env_models:
+                try:
+                    return Path(env_models).resolve(), ""
+                except OSError:
+                    pass
+            return None, "尚未配置本地模型目录。"
+        return None, f"不支持的目录类型：{target}"
+
+    def open_managed_folder(self, target: Any = "works") -> dict[str, Any]:
+        """Open a strict allowlisted managed folder (`works`|`models`|`logs`|`export`) without creating missing dirs."""
+        if not isinstance(target, str):
+            return {"ok": False, "error": "不支持的目录类型。", "path": ""}
+        clean_target = target.strip().lower()
+        if clean_target not in _MANAGED_FOLDER_TARGETS:
+            return {"ok": False, "error": f"不支持的目录类型：{clean_target or '(空)'}", "path": ""}
+
+        # Delegate to server.open_managed_folder(target) when available (Wave 2 contract)
+        server_open_fn = getattr(self._server, "open_managed_folder", None)
+        if callable(server_open_fn):
+            try:
+                res = server_open_fn(clean_target)
+                if isinstance(res, dict):
+                    return {
+                        "ok": bool(res.get("ok")),
+                        "error": str(res.get("error") or ""),
+                        "path": str(res.get("path") or ""),
+                    }
+                if isinstance(res, tuple) and len(res) >= 2:
+                    ok = bool(res[0])
+                    detail = str(res[1] or "")
+                    if ok:
+                        resolved_path = detail
+                        if not resolved_path:
+                            fallback_p, _ = self._resolve_managed_folder_path(clean_target)
+                            resolved_path = str(fallback_p) if fallback_p is not None else ""
+                        return {"ok": True, "error": "", "path": resolved_path}
+                    fallback_p, _ = self._resolve_managed_folder_path(clean_target)
+                    return {
+                        "ok": False,
+                        "error": detail or "无法打开目标文件夹。",
+                        "path": str(res[2]) if len(res) >= 3 and res[2] else (str(fallback_p) if fallback_p is not None else ""),
+                    }
+            except Exception as exc:
+                logging.getLogger("naiwa.desktop").warning("服务端打开目录失败：%s", exc)
+                return {"ok": False, "error": f"无法打开目标文件夹：{exc}", "path": ""}
+
+        folder_path, resolve_err = self._resolve_managed_folder_path(clean_target)
+        if folder_path is None:
+            return {"ok": False, "error": resolve_err or "目标目录未配置。", "path": ""}
+
+        # Security & W-15 hardening: NEVER silently mkdir a missing/unmounted directory, reject leaf symlink/junction
         try:
-            target.mkdir(parents=True, exist_ok=True)
+            if _is_leaf_symlink_or_junction(folder_path):
+                return {
+                    "ok": False,
+                    "error": f"出于安全限制，拒绝打开符号链接或目录联接：{folder_path}",
+                    "path": str(folder_path),
+                }
+            if not folder_path.is_dir():
+                return {
+                    "ok": False,
+                    "error": f"目录不存在或所在磁盘未连接：{folder_path}",
+                    "path": str(folder_path),
+                }
             if os.name == "nt":
-                os.startfile(str(target))  # type: ignore[attr-defined]
+                os.startfile(str(folder_path), "explore")  # type: ignore[attr-defined]
             elif sys.platform == "darwin":
-                subprocess.Popen(["open", str(target)])
+                subprocess.Popen(["open", str(folder_path)])
             else:
-                subprocess.Popen(["xdg-open", str(target)])
-            return True
-        except OSError:
-            return False
+                subprocess.Popen(["xdg-open", str(folder_path)])
+            return {"ok": True, "error": "", "path": str(folder_path)}
+        except OSError as exc:
+            return {"ok": False, "error": f"无法打开目标文件夹：{exc}", "path": str(folder_path)}
+
+    def open_data_folder(self, target: Any = "works") -> bool:
+        """Open a managed directory in the OS file explorer, returning bool for backward compatibility."""
+        return bool(self.open_managed_folder(target).get("ok"))
 
     def open_release_page(self, url: Any = "") -> bool:
         """Open an official Naiwa Studio GitHub Release page in the system browser."""
@@ -884,25 +1398,28 @@ class DesktopWindowAPI:
         except Exception:
             return False
 
-    def pick_qil_file(self) -> str:
+    def pick_qil_file(self, initial_dir: Any = "") -> str:
         """Open a native OS file picker so users can select qil.exe without typing Windows paths."""
         return self._pick_single_file(
             file_types=("本地千问程序 (*.exe)", "所有文件 (*.*)") if os.name == "nt" else ("所有文件 (*.*)",),
+            initial_dir=initial_dir,
         )
 
-    def pick_sdcpp_file(self) -> str:
+    def pick_sdcpp_file(self, initial_dir: Any = "") -> str:
         """Open a native OS file picker so users can select sd-cli.exe without typing Windows paths."""
         return self._pick_single_file(
             file_types=("低显存生图程序 (*.exe)", "所有文件 (*.*)") if os.name == "nt" else ("所有文件 (*.*)",),
+            initial_dir=initial_dir,
         )
 
-    def pick_ffmpeg_file(self) -> str:
+    def pick_ffmpeg_file(self, initial_dir: Any = "") -> str:
         """Open a native OS file picker so users can select ffmpeg.exe without typing Windows paths."""
         return self._pick_single_file(
             file_types=("FFmpeg 动图工具 (*.exe)", "所有文件 (*.*)") if os.name == "nt" else ("所有文件 (*.*)",),
+            initial_dir=initial_dir,
         )
 
-    def _pick_single_file(self, file_types: tuple[str, ...]) -> str:
+    def _pick_single_file(self, file_types: tuple[str, ...], initial_dir: Any = "") -> str:
         if self._window is None:
             return ""
         try:
@@ -911,7 +1428,11 @@ class DesktopWindowAPI:
             dialog_type = getattr(getattr(webview, "FileDialog", None), "OPEN", None)
             if dialog_type is None:
                 dialog_type = getattr(webview, "OPEN_DIALOG", 10)
-            selected = self._window.create_file_dialog(dialog_type, allow_multiple=False, file_types=file_types)
+            valid_dir = _resolve_valid_initial_dir(initial_dir)
+            kwargs: dict[str, Any] = {"allow_multiple": False, "file_types": file_types}
+            if valid_dir:
+                kwargs["directory"] = valid_dir
+            selected = self._window.create_file_dialog(dialog_type, **kwargs)
             if isinstance(selected, (list, tuple)) and selected:
                 return str(selected[0])
             if isinstance(selected, str):
@@ -920,8 +1441,8 @@ class DesktopWindowAPI:
             logging.getLogger("naiwa.desktop").warning("打开文件选择框失败：%s", exc)
         return ""
 
-    def pick_folder(self) -> str:
-        """Open a native OS folder picker for selecting a model weights directory."""
+    def pick_folder(self, initial_dir: Any = "") -> str:
+        """Open a native OS folder picker for selecting a works or model weights directory."""
         if self._window is None:
             return ""
         try:
@@ -930,7 +1451,11 @@ class DesktopWindowAPI:
             dialog_type = getattr(getattr(webview, "FileDialog", None), "FOLDER", None)
             if dialog_type is None:
                 dialog_type = getattr(webview, "FOLDER_DIALOG", 20)
-            selected = self._window.create_file_dialog(dialog_type, allow_multiple=False)
+            valid_dir = _resolve_valid_initial_dir(initial_dir)
+            kwargs: dict[str, Any] = {"allow_multiple": False}
+            if valid_dir:
+                kwargs["directory"] = valid_dir
+            selected = self._window.create_file_dialog(dialog_type, **kwargs)
             if isinstance(selected, (list, tuple)) and selected:
                 return str(selected[0])
             if isinstance(selected, str):
@@ -938,6 +1463,344 @@ class DesktopWindowAPI:
         except Exception as exc:
             logging.getLogger("naiwa.desktop").warning("打开文件夹选择框失败：%s", exc)
         return ""
+
+    def _pick_save_path(
+        self,
+        save_filename: str,
+        *,
+        initial_dir: str = "",
+        file_types: tuple[str, ...] = ("所有文件 (*.*)",),
+    ) -> tuple[bool, str, str]:
+        """Show native Save-As dialog. Returns `(ok, chosen_path, error)` where `(False, "", "")` means cancelled."""
+        if self._window is None:
+            return False, "", "桌面窗口未就绪，无法打开另存为对话框。"
+        try:
+            import webview
+
+            dialog_type = getattr(getattr(webview, "FileDialog", None), "SAVE", None)
+            if dialog_type is None:
+                dialog_type = getattr(webview, "SAVE_DIALOG", 30)
+            valid_dir = _resolve_valid_initial_dir(initial_dir) or _default_save_dialog_dir()
+            kwargs: dict[str, Any] = {
+                "save_filename": save_filename,
+                "file_types": file_types,
+            }
+            if valid_dir:
+                kwargs["directory"] = valid_dir
+            selected = self._window.create_file_dialog(dialog_type, **kwargs)
+            chosen = ""
+            if isinstance(selected, (list, tuple)) and selected:
+                chosen = str(selected[0] or "").strip()
+            elif isinstance(selected, str):
+                chosen = selected.strip()
+            if not chosen:
+                return False, "", ""
+            return True, chosen, ""
+        except Exception as exc:
+            logging.getLogger("naiwa.desktop").warning("打开另存为对话框失败：%s", exc)
+            return False, "", f"无法打开另存为对话框：{exc}"
+
+    def _read_export_prefs(self) -> tuple[Path | None, bool]:
+        """Read `(valid_export_dir_or_None, ask_save_as)` from `<state_dir>/storage.json`."""
+        ptr = read_storage_pointer(self._current_state_dir())
+        ask_save_as = bool(ptr.get("ask_save_as", False))
+        raw_export = strip_path_quotes(ptr.get("export_dir", ""))
+        if not raw_export:
+            return None, ask_save_as
+        try:
+            p = Path(raw_export).resolve()
+            if p.is_dir() and not _is_leaf_symlink_or_junction(p):
+                return p, ask_save_as
+        except OSError:
+            pass
+        return None, ask_save_as
+
+    def restart_app(self) -> dict[str, Any]:
+        """Release instance lock, shut down server cleanly, spawn fresh detached instance, and close window (P1)."""
+        with self._close_lock:
+            if self._restart_dispatched:
+                return {"ok": True, "restarting": True, "cancelled": False, "error": ""}
+            self._restart_dispatched = True
+
+        if not self._authorize_close(from_form_event=False):
+            with self._close_lock:
+                self._restart_dispatched = False
+            return {"ok": False, "restarting": False, "cancelled": True, "error": "已取消重启。"}
+
+        # Shut down server & release single-instance lock BEFORE spawning the replacement process
+        try:
+            if callable(self._shutdown_server_cb):
+                self._shutdown_server_cb()
+            else:
+                self._run_graceful_shutdown_once(timeout=3.0)
+                close_fn = getattr(self._server, "server_close", None)
+                if callable(close_fn):
+                    try:
+                        close_fn()
+                    except Exception:
+                        pass
+        except Exception as exc:
+            logging.getLogger("naiwa.desktop").warning("重启前停止服务出现异常：%s", exc)
+
+        try:
+            _cleanup_instance_meta(self._current_works_dir(), state_root=self._current_state_dir(), pid=os.getpid())
+        except Exception:
+            pass
+
+        if self._instance_lock is not None:
+            release_fn = getattr(self._instance_lock, "release", None)
+            if callable(release_fn):
+                try:
+                    release_fn()
+                except Exception as exc:
+                    logging.getLogger("naiwa.desktop").warning("重启前释放单实例锁失败：%s", exc)
+
+        cmd = _build_restart_command(self._launch_argv)
+        try:
+            if callable(self._spawn_process_cb):
+                self._spawn_process_cb(cmd)
+            else:
+                _spawn_detached_process(cmd, cwd=get_app_dir())
+        except Exception as exc:
+            logging.getLogger("naiwa.desktop").error("重启拉起新进程失败：%s", exc)
+            with self._close_lock:
+                self._restart_dispatched = False
+            return {"ok": False, "restarting": False, "cancelled": False, "error": f"启动新实例失败：{exc}"}
+
+        self._destroy_window_once()
+        return {"ok": True, "restarting": True, "cancelled": False, "error": "", "command": cmd}
+
+    def reveal_work(self, work_id: Any = "", prefer_orig: Any = False) -> dict[str, Any]:
+        """Reveal a work file in OS file explorer by strict `work_id` (NEVER accepts raw paths from JS) (P2)."""
+        clean_id = _validate_work_id(work_id)
+        if clean_id is None:
+            return {"ok": False, "path": "", "error": "无效的作品 ID。"}
+
+        storage = getattr(self._server, "storage", None)
+        resolver = getattr(storage, "resolve_work_file_for_export", None)
+        if not callable(resolver):
+            return {"ok": False, "path": "", "error": "当前版本暂不支持定位作品文件。"}
+
+        try:
+            info = resolver(clean_id, prefer_orig=bool(prefer_orig))
+        except (ValueError, KeyError, FileNotFoundError) as exc:
+            return {"ok": False, "path": "", "error": str(exc) or "找不到对应的作品文件。"}
+        except Exception as exc:
+            logging.getLogger("naiwa.desktop").warning("解析作品文件路径失败：%s", exc)
+            return {"ok": False, "path": "", "error": "定位作品文件失败。"}
+
+        raw_path = info.get("path") if isinstance(info, dict) else None
+        if not isinstance(raw_path, (str, Path)) or not str(raw_path).strip():
+            return {"ok": False, "path": "", "error": "找不到对应的作品文件。"}
+
+        target = Path(raw_path)
+        try:
+            if _is_leaf_symlink_or_junction(target):
+                return {"ok": False, "path": "", "error": "出于安全限制，拒绝定位符号链接文件。"}
+            st = os.lstat(str(target))
+            if not stat.S_ISREG(st.st_mode):
+                return {"ok": False, "path": "", "error": "作品文件不存在或不是常规文件。"}
+            resolved = target.resolve()
+        except OSError:
+            return {"ok": False, "path": "", "error": "作品文件不存在或已被移动。"}
+
+        works_root = self._current_works_dir()
+        state_root = self._current_state_dir()
+        if not (resolved.is_relative_to(works_root) or resolved.is_relative_to(state_root)):
+            return {"ok": False, "path": "", "error": "作品文件路径超出受管目录范围，已拒绝访问。"}
+
+        resolved_str = str(resolved)
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in resolved_str):
+            return {"ok": False, "path": "", "error": "作品文件路径包含非法控制字符。"}
+
+        try:
+            if os.name == "nt":
+                subprocess.Popen(["explorer.exe", f"/select,{resolved_str}"])
+            elif sys.platform == "darwin":
+                subprocess.Popen(["open", "-R", resolved_str])
+            else:
+                subprocess.Popen(["xdg-open", str(resolved.parent)])
+            return {"ok": True, "path": resolved_str, "error": ""}
+        except OSError as exc:
+            return {"ok": False, "path": resolved_str, "error": f"打开资源管理器失败：{exc}"}
+
+    def save_work_as(self, work_id: Any = "", prefer_orig: Any = False) -> dict[str, Any]:
+        """Save a single work directly in Python via native Save-As dialog or configured `export_dir` (P2)."""
+        clean_id = _validate_work_id(work_id)
+        if clean_id is None:
+            return {"ok": False, "savedPath": "", "cancelled": False, "error": "无效的作品 ID。"}
+
+        storage = getattr(self._server, "storage", None)
+        resolver = getattr(storage, "resolve_work_file_for_export", None)
+        if not callable(resolver):
+            return {"ok": False, "savedPath": "", "cancelled": False, "error": "当前版本暂不支持原生另存为。"}
+
+        try:
+            info = resolver(clean_id, prefer_orig=bool(prefer_orig))
+        except (ValueError, KeyError, FileNotFoundError) as exc:
+            return {"ok": False, "savedPath": "", "cancelled": False, "error": str(exc) or "找不到对应的作品文件。"}
+        except Exception as exc:
+            logging.getLogger("naiwa.desktop").warning("解析导出作品失败：%s", exc)
+            return {"ok": False, "savedPath": "", "cancelled": False, "error": "无法读取要保存的作品文件。"}
+
+        raw_path = info.get("path") if isinstance(info, dict) else None
+        if not isinstance(raw_path, (str, Path)) or not str(raw_path).strip():
+            return {"ok": False, "savedPath": "", "cancelled": False, "error": "找不到对应的作品文件。"}
+
+        src_path = Path(raw_path)
+        try:
+            if _is_leaf_symlink_or_junction(src_path):
+                return {"ok": False, "savedPath": "", "cancelled": False, "error": "出于安全限制，拒绝导出符号链接文件。"}
+            st = os.lstat(str(src_path))
+            if not stat.S_ISREG(st.st_mode):
+                return {"ok": False, "savedPath": "", "cancelled": False, "error": "源作品文件不存在或不可读取。"}
+            src_resolved = src_path.resolve()
+        except OSError:
+            return {"ok": False, "savedPath": "", "cancelled": False, "error": "源作品文件不存在或已被移除。"}
+
+        works_root = self._current_works_dir()
+        state_root = self._current_state_dir()
+        if not (src_resolved.is_relative_to(works_root) or src_resolved.is_relative_to(state_root)):
+            return {"ok": False, "savedPath": "", "cancelled": False, "error": "作品文件路径超出受管目录范围，已拒绝导出。"}
+
+        raw_suggested = str(info.get("filename") or "").strip() if isinstance(info, dict) else ""
+        if raw_suggested:
+            sug_p = Path(raw_suggested)
+            sug_stem = sanitize_filename_stem(sug_p.stem, max_len=64) or sanitize_filename_stem(src_resolved.stem, max_len=64) or "naiwa_work"
+            sug_ext = sug_p.suffix or src_resolved.suffix
+            suggested_name = f"{sug_stem}{sug_ext}"
+        else:
+            suggested_name = src_resolved.name
+
+        export_dir, ask_save_as = self._read_export_prefs()
+        if ask_save_as or export_dir is None:
+            ok_pick, chosen, pick_err = self._pick_save_path(
+                suggested_name,
+                initial_dir=str(export_dir) if export_dir is not None else "",
+                file_types=_file_types_for_extension(src_resolved.suffix),
+            )
+            if not ok_pick:
+                if not pick_err:
+                    return {"ok": False, "savedPath": "", "cancelled": True, "error": ""}
+                return {"ok": False, "savedPath": "", "cancelled": False, "error": pick_err}
+            dest_path = Path(chosen)
+            if not dest_path.suffix and src_resolved.suffix:
+                dest_path = dest_path.with_suffix(src_resolved.suffix)
+        else:
+            dest_path = _dedupe_dest_path(export_dir, suggested_name)
+
+        try:
+            if dest_path.exists():
+                if dest_path.is_dir():
+                    return {"ok": False, "savedPath": "", "cancelled": False, "error": "目标路径是一个文件夹，无法覆盖保存。"}
+                if _is_leaf_symlink_or_junction(dest_path):
+                    return {"ok": False, "savedPath": "", "cancelled": False, "error": "出于安全限制，拒绝覆盖符号链接目标。"}
+            _atomic_stream_copy_file(src_resolved, dest_path)
+            return {"ok": True, "savedPath": str(dest_path.resolve()), "cancelled": False, "error": ""}
+        except OSError as exc:
+            return {"ok": False, "savedPath": "", "cancelled": False, "error": _describe_save_os_error(exc)}
+
+    def export_zip_as(self, work_ids: Any = None, default_name: Any = "") -> dict[str, Any]:
+        """Stream a multi-work ZIP directly to disk in Python via Save-As or `export_dir` (eliminates JS Blob OOM, W-11)."""
+        if not isinstance(work_ids, (list, tuple)):
+            return {"ok": False, "savedPath": "", "cancelled": False, "error": "作品列表参数格式无效。"}
+        if len(work_ids) < 1 or len(work_ids) > _MAX_EXPORT_ZIP_WORK_IDS:
+            return {
+                "ok": False,
+                "savedPath": "",
+                "cancelled": False,
+                "error": f"单次打包导出仅支持 1 到 {_MAX_EXPORT_ZIP_WORK_IDS} 条作品。",
+            }
+
+        clean_ids: list[str] = []
+        seen: set[str] = set()
+        for raw_id in work_ids:
+            cid = _validate_work_id(raw_id)
+            if cid is None:
+                return {"ok": False, "savedPath": "", "cancelled": False, "error": "作品列表中包含无效的作品 ID。"}
+            if cid not in seen:
+                seen.add(cid)
+                clean_ids.append(cid)
+
+        storage = getattr(self._server, "storage", None)
+        stream_zip_fn = getattr(storage, "stream_works_zip_to_path", None)
+        if not callable(stream_zip_fn):
+            return {"ok": False, "savedPath": "", "cancelled": False, "error": "当前版本暂不支持原生流式打包导出。"}
+
+        ts_default = f"naiwa-pack-{time.strftime('%Y%m%d-%H%M%S')}.zip"
+        suggested_name = ts_default
+        if isinstance(default_name, str) and default_name.strip():
+            raw_base = Path(default_name.strip()).name
+            if raw_base.lower().endswith(".zip"):
+                raw_base = raw_base[:-4]
+            safe_stem = sanitize_filename_stem(raw_base, max_len=60)
+            if safe_stem:
+                suggested_name = f"{safe_stem}.zip"
+
+        export_dir, ask_save_as = self._read_export_prefs()
+        if ask_save_as or export_dir is None:
+            ok_pick, chosen, pick_err = self._pick_save_path(
+                suggested_name,
+                initial_dir=str(export_dir) if export_dir is not None else "",
+                file_types=_file_types_for_extension("zip"),
+            )
+            if not ok_pick:
+                if not pick_err:
+                    return {"ok": False, "savedPath": "", "cancelled": True, "error": ""}
+                return {"ok": False, "savedPath": "", "cancelled": False, "error": pick_err}
+            dest_path = Path(chosen)
+            if not dest_path.suffix:
+                dest_path = dest_path.with_suffix(".zip")
+        else:
+            dest_path = _dedupe_dest_path(export_dir, suggested_name)
+
+        try:
+            if dest_path.exists():
+                if dest_path.is_dir():
+                    return {"ok": False, "savedPath": "", "cancelled": False, "error": "目标路径是一个文件夹，无法覆盖保存。"}
+                if _is_leaf_symlink_or_junction(dest_path):
+                    return {"ok": False, "savedPath": "", "cancelled": False, "error": "出于安全限制，拒绝覆盖符号链接目标。"}
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+            zip_meta = stream_zip_fn(clean_ids, dest_path)
+            out: dict[str, Any] = {
+                "ok": True,
+                "savedPath": str(dest_path.resolve()),
+                "cancelled": False,
+                "error": "",
+            }
+            if isinstance(zip_meta, dict):
+                for key in (
+                    "writtenCount",
+                    "skippedCount",
+                    "bytesSize",
+                    "count",
+                    "fileCount",
+                    "totalBytes",
+                    "bytes",
+                    "skipped",
+                ):
+                    if key in zip_meta:
+                        out[key] = zip_meta[key]
+                if "writtenCount" not in out:
+                    for alias in ("count", "fileCount"):
+                        if alias in zip_meta:
+                            out["writtenCount"] = int(zip_meta[alias])
+                            break
+                if "skippedCount" not in out and "skipped" in zip_meta:
+                    out["skippedCount"] = int(zip_meta["skipped"])
+                if "bytesSize" not in out:
+                    for alias in ("totalBytes", "bytes"):
+                        if alias in zip_meta:
+                            out["bytesSize"] = int(zip_meta[alias])
+                            break
+            return out
+        except ValueError as exc:
+            return {"ok": False, "savedPath": "", "cancelled": False, "error": str(exc) or "导出参数无效。"}
+        except OSError as exc:
+            return {"ok": False, "savedPath": "", "cancelled": False, "error": _describe_save_os_error(exc)}
+        except Exception as exc:
+            logging.getLogger("naiwa.desktop").warning("原生打包导出失败：%s", exc)
+            return {"ok": False, "savedPath": "", "cancelled": False, "error": f"打包导出失败：{exc}"}
 
 
 _JS_BRIDGE_ALLOWED_METHODS: frozenset[str] = frozenset(
@@ -951,11 +1814,16 @@ _JS_BRIDGE_ALLOWED_METHODS: frozenset[str] = frozenset(
         "toggle_maximize",
         "close",
         "open_data_folder",
+        "open_managed_folder",
         "open_release_page",
         "pick_qil_file",
         "pick_sdcpp_file",
         "pick_ffmpeg_file",
         "pick_folder",
+        "restart_app",
+        "reveal_work",
+        "save_work_as",
+        "export_zip_as",
     }
 )
 
@@ -984,7 +1852,7 @@ def _create_js_bridge(api: DesktopWindowAPI) -> Any:
     """Return a minimal closure-backed facade exposing ONLY allowlisted methods to `window.pywebview.api`.
 
     Prevents WebView JS from calling internal lifecycle hooks (`attach`, `attach_server`, `handle_closing`),
-    traversing private attributes (`_server`, `_window`, `_data_dir`), or reaching `desktop.__dict__` /
+    traversing private attributes (`_server`, `_window`, `_fallback_works_dir`), or reaching `desktop.__dict__` /
     `builtins.__dict__` via pywebview's dotted `getattr` resolution (`js_bridge_call`).
     """
 
@@ -1012,23 +1880,38 @@ def _create_js_bridge(api: DesktopWindowAPI) -> Any:
     def close(self: Any) -> bool:
         return api.close()
 
-    def open_data_folder(self: Any) -> bool:
-        return api.open_data_folder()
+    def open_data_folder(self: Any, target: Any = "works") -> bool:
+        return api.open_data_folder(target)
+
+    def open_managed_folder(self: Any, target: Any = "works") -> dict[str, Any]:
+        return api.open_managed_folder(target)
 
     def open_release_page(self: Any, url: Any = "") -> bool:
         return api.open_release_page(url)
 
-    def pick_qil_file(self: Any) -> str:
-        return api.pick_qil_file()
+    def pick_qil_file(self: Any, initial_dir: Any = "") -> str:
+        return api.pick_qil_file(initial_dir)
 
-    def pick_sdcpp_file(self: Any) -> str:
-        return api.pick_sdcpp_file()
+    def pick_sdcpp_file(self: Any, initial_dir: Any = "") -> str:
+        return api.pick_sdcpp_file(initial_dir)
 
-    def pick_ffmpeg_file(self: Any) -> str:
-        return api.pick_ffmpeg_file()
+    def pick_ffmpeg_file(self: Any, initial_dir: Any = "") -> str:
+        return api.pick_ffmpeg_file(initial_dir)
 
-    def pick_folder(self: Any) -> str:
-        return api.pick_folder()
+    def pick_folder(self: Any, initial_dir: Any = "") -> str:
+        return api.pick_folder(initial_dir)
+
+    def restart_app(self: Any) -> dict[str, Any]:
+        return api.restart_app()
+
+    def reveal_work(self: Any, work_id: Any = "", prefer_orig: Any = False) -> dict[str, Any]:
+        return api.reveal_work(work_id, prefer_orig)
+
+    def save_work_as(self: Any, work_id: Any = "", prefer_orig: Any = False) -> dict[str, Any]:
+        return api.save_work_as(work_id, prefer_orig)
+
+    def export_zip_as(self: Any, work_ids: Any = None, default_name: Any = "") -> dict[str, Any]:
+        return api.export_zip_as(work_ids, default_name)
 
     def _bridge_dir(self: Any) -> list[str]:
         return sorted(_JS_BRIDGE_ALLOWED_METHODS)
@@ -1053,11 +1936,16 @@ def _create_js_bridge(api: DesktopWindowAPI) -> Any:
         toggle_maximize,
         close,
         open_data_folder,
+        open_managed_folder,
         open_release_page,
         pick_qil_file,
         pick_sdcpp_file,
         pick_ffmpeg_file,
         pick_folder,
+        restart_app,
+        reveal_work,
+        save_work_as,
+        export_zip_as,
     ):
         namespace[fn.__name__] = _isolate_bridge_method(fn)
 
@@ -1104,23 +1992,38 @@ def _create_js_bridge_functions(api: DesktopWindowAPI) -> tuple[Callable[..., An
     def close() -> bool:
         return api.close()
 
-    def open_data_folder() -> bool:
-        return api.open_data_folder()
+    def open_data_folder(target: Any = "works") -> bool:
+        return api.open_data_folder(target)
+
+    def open_managed_folder(target: Any = "works") -> dict[str, Any]:
+        return api.open_managed_folder(target)
 
     def open_release_page(url: Any = "") -> bool:
         return api.open_release_page(url)
 
-    def pick_qil_file() -> str:
-        return api.pick_qil_file()
+    def pick_qil_file(initial_dir: Any = "") -> str:
+        return api.pick_qil_file(initial_dir)
 
-    def pick_sdcpp_file() -> str:
-        return api.pick_sdcpp_file()
+    def pick_sdcpp_file(initial_dir: Any = "") -> str:
+        return api.pick_sdcpp_file(initial_dir)
 
-    def pick_ffmpeg_file() -> str:
-        return api.pick_ffmpeg_file()
+    def pick_ffmpeg_file(initial_dir: Any = "") -> str:
+        return api.pick_ffmpeg_file(initial_dir)
 
-    def pick_folder() -> str:
-        return api.pick_folder()
+    def pick_folder(initial_dir: Any = "") -> str:
+        return api.pick_folder(initial_dir)
+
+    def restart_app() -> dict[str, Any]:
+        return api.restart_app()
+
+    def reveal_work(work_id: Any = "", prefer_orig: Any = False) -> dict[str, Any]:
+        return api.reveal_work(work_id, prefer_orig)
+
+    def save_work_as(work_id: Any = "", prefer_orig: Any = False) -> dict[str, Any]:
+        return api.save_work_as(work_id, prefer_orig)
+
+    def export_zip_as(work_ids: Any = None, default_name: Any = "") -> dict[str, Any]:
+        return api.export_zip_as(work_ids, default_name)
 
     return tuple(
         _isolate_bridge_method(fn)
@@ -1134,17 +2037,22 @@ def _create_js_bridge_functions(api: DesktopWindowAPI) -> tuple[Callable[..., An
             toggle_maximize,
             close,
             open_data_folder,
+            open_managed_folder,
             open_release_page,
             pick_qil_file,
             pick_sdcpp_file,
             pick_ffmpeg_file,
             pick_folder,
+            restart_app,
+            reveal_work,
+            save_work_as,
+            export_zip_as,
         )
     )
 
 
 def _expose_js_bridge(window: Any, api: DesktopWindowAPI) -> bool:
-    """Register the 14 isolated allowlisted API functions on `window` via exact-match `window.expose()`."""
+    """Register the isolated allowlisted API functions on `window` via exact-match `window.expose()`."""
     expose_fn = getattr(window, "expose", None)
     if callable(expose_fn):
         expose_fn(*_create_js_bridge_functions(api))
@@ -1152,14 +2060,87 @@ def _expose_js_bridge(window: Any, api: DesktopWindowAPI) -> bool:
     return False
 
 
-def _create_desktop_server(repo_root: Path, data_dir: Path, requested_port: int | None) -> NaiwaServer:
-    """Bind on requested port, or try preferred desktop port and fall back cleanly to an ephemeral port."""
-    if requested_port is not None:
-        return create_server(host="127.0.0.1", port=requested_port, repo_root=repo_root, data_dir=data_dir)
+def _create_server_compat(
+    *,
+    host: str,
+    port: int,
+    repo_root: Path,
+    data_dir: Path,
+    state_dir: Path | None = None,
+    managed_by_env: bool = False,
+    works_dir_source: str = "default",
+) -> NaiwaServer:
+    """Invoke `create_server` passing Wave 2 two-root kwargs only when supported by the target callable."""
+    kwargs: dict[str, Any] = {
+        "host": host,
+        "port": port,
+        "repo_root": repo_root,
+        "data_dir": data_dir,
+    }
+    optional_kwargs: dict[str, Any] = {
+        "managed_by_env": bool(managed_by_env),
+        "works_dir_source": str(works_dir_source or "default"),
+    }
+    if state_dir is not None:
+        optional_kwargs["state_dir"] = state_dir
+
+    target_fn: Any = create_server
+    side_eff = getattr(create_server, "side_effect", None)
+    if callable(side_eff):
+        target_fn = side_eff
     try:
-        return create_server(host="127.0.0.1", port=PREFERRED_DESKTOP_PORT, repo_root=repo_root, data_dir=data_dir)
-    except OSError:
-        return create_server(host="127.0.0.1", port=0, repo_root=repo_root, data_dir=data_dir)
+        sig = inspect.signature(target_fn)
+        has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        for key, val in optional_kwargs.items():
+            if has_var_kw or key in sig.parameters:
+                kwargs[key] = val
+    except (TypeError, ValueError):
+        pass
+    return create_server(**kwargs)
+
+
+def _create_desktop_server(
+    repo_root: Path,
+    data_dir: Path,
+    requested_port: int | None,
+    *,
+    state_dir: Path | None = None,
+    managed_by_env: bool = False,
+    works_dir_source: str = "default",
+) -> NaiwaServer:
+    """Bind on requested port, or try preferred desktop port and fall back cleanly on bind errors only (B-04)."""
+    if requested_port is not None:
+        return _create_server_compat(
+            host="127.0.0.1",
+            port=requested_port,
+            repo_root=repo_root,
+            data_dir=data_dir,
+            state_dir=state_dir,
+            managed_by_env=managed_by_env,
+            works_dir_source=works_dir_source,
+        )
+    try:
+        return _create_server_compat(
+            host="127.0.0.1",
+            port=PREFERRED_DESKTOP_PORT,
+            repo_root=repo_root,
+            data_dir=data_dir,
+            state_dir=state_dir,
+            managed_by_env=managed_by_env,
+            works_dir_source=works_dir_source,
+        )
+    except OSError as exc:
+        if not _is_port_bind_error(exc):
+            raise
+        return _create_server_compat(
+            host="127.0.0.1",
+            port=0,
+            repo_root=repo_root,
+            data_dir=data_dir,
+            state_dir=state_dir,
+            managed_by_env=managed_by_env,
+            works_dir_source=works_dir_source,
+        )
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -1171,6 +2152,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="可选监听端口（默认优先使用 18765，被占用时自动分配空闲端口）",
     )
     parser.add_argument(
+        "--data-dir",
+        type=str,
+        default=None,
+        help="指定作品库数据目录（优先于 NAIWA_DATA_DIR 与 storage.json 配置）",
+    )
+    parser.add_argument(
         "--debug",
         action="store_true",
         help="开启桌面窗口开发者调试工具",
@@ -1179,7 +2166,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = parse_args(argv)
+    effective_argv = list(sys.argv[1:] if argv is None else argv)
+    args = parse_args(effective_argv)
     if args.port is not None and (args.port < 0 or args.port > 65535):
         _report_fatal_error("端口号必须在 0 到 65535 之间。")
         return 2
@@ -1199,46 +2187,116 @@ def main(argv: list[str] | None = None) -> int:
     win_native_frame.configure_dotnet_dpi_scaling()
 
     repo_root = get_resource_root(Path(__file__))
-    app_env = get_app_dir(repo_root) / ".env"
-    load_dotenv(app_env)
-    data_dir = get_default_data_dir(repo_root)
-    try:
-        data_dir.mkdir(parents=True, exist_ok=True)
-    except OSError as exc:
-        _report_fatal_error(f"无法创建或写入数据目录：{data_dir}\n原因：{exc}")
-        return 1
-    for env_path in get_dotenv_candidates(repo_root, data_dir):
-        if env_path != app_env:
-            load_dotenv(env_path)
+    app_dir = get_app_dir(repo_root)
+    state_root = get_app_state_root(repo_root, app_dir=app_dir)
+
+    # Load .env candidates BEFORE resolving works_dir so `%LOCALAPPDATA%\NaiwaStudio\.env` can set NAIWA_DATA_DIR (B-01).
+    for env_path in get_dotenv_candidates(repo_root, state_root=state_root, app_dir=app_dir):
+        load_dotenv(env_path)
 
     try:
         requested_port = resolve_port(args.port, default_port=None)
     except ValueError as exc:
-        _report_fatal_error(str(exc), data_dir=data_dir)
+        _report_fatal_error(str(exc), state_dir=state_root)
         return 2
 
-    instance_lock = _SingleInstanceLock(data_dir)
+    works_info = resolve_works_dir_info(
+        repo_root,
+        cli_data_dir=args.data_dir,
+        state_root=state_root,
+        app_dir=app_dir,
+    )
+
+    # Missing/unmounted pointer recovery: NEVER silently create a brand-new empty folder!
+    if works_info.get("source") == "pointer" and works_info.get("pointer_missing"):
+        fallback_dir, fallback_source = _resolve_mode_default_works_dir(
+            repo_root,
+            state_root=state_root,
+            app_dir=app_dir,
+        )
+        while True:
+            missing_path = Path(works_info["works_dir"])
+            choice = _prompt_missing_pointer_recovery(missing_path, fallback_dir)
+            if choice == "retry":
+                try:
+                    exists_now = missing_path.is_dir()
+                except OSError:
+                    exists_now = False
+                if exists_now:
+                    works_info = dict(works_info)
+                    works_info["pointer_missing"] = False
+                    break
+                continue
+            if choice == "fallback":
+                works_info = dict(works_info)
+                works_info["works_dir"] = fallback_dir
+                works_info["source"] = fallback_source
+                works_info["pointer_missing"] = False
+                break
+            return 1
+
+    works_dir = Path(works_info["works_dir"]).resolve()
+    works_source = str(works_info.get("source") or "default")
+    managed_by_env = bool(works_info.get("managed_by_env", False))
+
+    # Explicit writability probe BEFORE create_server so storage/permission errors are never blamed on ports (B-04).
+    ok_state, state_err = probe_dir_writable(state_root, create=True)
+    if not ok_state:
+        _report_fatal_error(
+            f"应用配置与日志目录不可写入：{state_root}\n原因：{state_err}",
+            title="Naiwa Studio 目录权限错误",
+            state_dir=None,
+        )
+        return 1
+
+    ok_works, works_err = probe_dir_writable(works_dir, create=(works_source != "pointer"))
+    if not ok_works:
+        _report_fatal_error(
+            f"作品库数据目录不可写入：{works_dir}\n原因：{works_err}",
+            title="Naiwa Studio 存储目录错误",
+            state_dir=state_root,
+        )
+        return 1
+
+    instance_lock = SingleInstanceLock(works_dir)
     try:
         acquired = instance_lock.acquire()
     except OSError as exc:
-        _report_fatal_error(f"无法创建单实例互斥锁：{exc}", data_dir=data_dir)
+        _report_fatal_error(f"无法创建单实例互斥锁：{exc}", state_dir=state_root)
         return 1
     if not acquired:
-        _notify_already_running()
+        _notify_already_running(works_dir=works_dir, state_root=state_root)
         return 0
+
+    my_pid = os.getpid()
+    _write_instance_meta(works_dir, state_root=state_root, pid=my_pid, hwnd=0)
 
     try:
         try:
-            server = _create_desktop_server(repo_root=repo_root, data_dir=data_dir, requested_port=requested_port)
-        except OSError as exc:
-            target_port = requested_port if requested_port is not None else PREFERRED_DESKTOP_PORT
-            _report_fatal_error(
-                f"无法在 127.0.0.1:{target_port} 启动本地服务（端口可能已被占用）：{exc}",
-                data_dir=data_dir,
+            server = _create_desktop_server(
+                repo_root=repo_root,
+                data_dir=works_dir,
+                requested_port=requested_port,
+                state_dir=state_root,
+                managed_by_env=managed_by_env,
+                works_dir_source=works_source,
             )
+        except OSError as exc:
+            if _is_port_bind_error(exc):
+                target_port = requested_port if requested_port is not None else PREFERRED_DESKTOP_PORT
+                _report_fatal_error(
+                    f"无法在 127.0.0.1:{target_port} 启动本地服务（端口可能已被占用）：{exc}",
+                    state_dir=state_root,
+                )
+            else:
+                _report_fatal_error(
+                    f"无法初始化作品库存储目录（{works_dir}），请检查磁盘空间与写入权限：{exc}",
+                    title="Naiwa Studio 存储初始化失败",
+                    state_dir=state_root,
+                )
             return 1
         except Exception as exc:
-            _report_fatal_error(f"本地服务初始化失败：{exc}", data_dir=data_dir)
+            _report_fatal_error(f"本地服务初始化失败：{exc}", state_dir=state_root)
             return 1
 
         actual_port = server.server_address[1]
@@ -1261,7 +2319,7 @@ def main(argv: list[str] | None = None) -> int:
             server_thread.join(timeout=0.05)
         if not started or not server_thread.is_alive():
             detail = f"：{server_errors[0]}" if server_errors else "（启动超时）"
-            _report_fatal_error(f"本地服务线程未能正常启动{detail}", data_dir=data_dir)
+            _report_fatal_error(f"本地服务线程未能正常启动{detail}", state_dir=state_root)
             try:
                 server.shutdown_workers(timeout=2.0)
             except Exception:
@@ -1272,7 +2330,39 @@ def main(argv: list[str] | None = None) -> int:
                 pass
             return 1
 
-        api = DesktopWindowAPI(data_dir=data_dir, server=server)
+        server_closed_lock = threading.Lock()
+        server_closed_flag = [False]
+
+        def _shutdown_http_server_once() -> None:
+            with server_closed_lock:
+                if server_closed_flag[0]:
+                    return
+                server_closed_flag[0] = True
+            api._run_graceful_shutdown_once(timeout=3.0)
+            if server_started.is_set() and server_thread.is_alive():
+                def _shutdown_loop() -> None:
+                    try:
+                        server.shutdown()
+                    except Exception:
+                        pass
+
+                stopper = threading.Thread(target=_shutdown_loop, name="naiwa-http-shutdown", daemon=True)
+                stopper.start()
+                stopper.join(timeout=3.0)
+                server_thread.join(timeout=2.0)
+            try:
+                server.server_close()
+            except Exception:
+                pass
+
+        api = DesktopWindowAPI(
+            data_dir=works_dir,
+            server=server,
+            state_dir=state_root,
+            instance_lock=instance_lock,
+            launch_argv=effective_argv,
+            shutdown_server_cb=_shutdown_http_server_once,
+        )
         exit_code = 0
         try:
             # On Windows, use real Win32 WS_THICKFRAME + WM_NCCALCSIZE frameless hook so native Aero Snap
@@ -1306,13 +2396,35 @@ def main(argv: list[str] | None = None) -> int:
             if events is not None and hasattr(events, "closing"):
                 events.closing += api.handle_closing
 
+            def _record_hwnd_on_shown() -> None:
+                try:
+                    hwnd = int(win_native_frame.get_window_hwnd(window) or 0)
+                    if hwnd > 0:
+                        _write_instance_meta(works_dir, state_root=state_root, pid=my_pid, hwnd=hwnd)
+                except Exception:
+                    pass
+
             if use_win_native_snap:
-                window.events.before_show += lambda: win_native_frame.install_native_frameless_snap(window)
-                window.events.shown += lambda: win_native_frame.install_native_frameless_snap(window)
+                window.events.before_show += lambda: (
+                    win_native_frame.install_native_frameless_snap(window),
+                    _record_hwnd_on_shown(),
+                )
+                window.events.shown += lambda: (
+                    win_native_frame.install_native_frameless_snap(window),
+                    _record_hwnd_on_shown(),
+                )
+            elif events is not None and hasattr(events, "shown"):
+                events.shown += _record_hwnd_on_shown
 
             ico_path = repo_root / "assets" / "naiwa_studio.ico"
+            if not ico_path.is_file():
+                app_ico = app_dir / "assets" / "naiwa_studio.ico"
+                if app_ico.is_file():
+                    ico_path = app_ico
             icon_arg = str(ico_path) if ico_path.is_file() else None
-            storage_dir = data_dir / "webview_cache"
+
+            # Decouple Edge WebView2 cache from works_dir into fixed local state_root (B-12)
+            storage_dir = state_root / "webview_cache"
             storage_dir.mkdir(parents=True, exist_ok=True)
 
             webview.start(
@@ -1322,27 +2434,13 @@ def main(argv: list[str] | None = None) -> int:
                 icon=icon_arg,
             )
         except Exception as exc:
-            _report_fatal_error(f"桌面窗口运行出错：{exc}", title="Naiwa Studio 运行异常", data_dir=data_dir)
+            _report_fatal_error(f"桌面窗口运行出错：{exc}", title="Naiwa Studio 运行异常", state_dir=state_root)
             exit_code = 1
         finally:
-            api._run_graceful_shutdown_once(timeout=3.0)
-            if server_started.is_set() and server_thread.is_alive():
-                def _shutdown_loop() -> None:
-                    try:
-                        server.shutdown()
-                    except Exception:
-                        pass
-
-                stopper = threading.Thread(target=_shutdown_loop, name="naiwa-http-shutdown", daemon=True)
-                stopper.start()
-                stopper.join(timeout=3.0)
-                server_thread.join(timeout=2.0)
-            try:
-                server.server_close()
-            except Exception:
-                pass
+            _shutdown_http_server_once()
         return exit_code
     finally:
+        _cleanup_instance_meta(works_dir, state_root=state_root, pid=my_pid)
         instance_lock.release()
 
 

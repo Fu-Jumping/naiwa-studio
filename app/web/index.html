@@ -227,6 +227,9 @@
                     <i class="ph ph-scissors" aria-hidden="true"></i>
                     <span>截 GIF</span>
                   </button>
+                  <button type="button" class="icon-btn icon-btn-bordered" id="reveal-stage-btn" hidden aria-label="在文件夹中显示" title="在文件夹中显示">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/><path d="M6.5 9.5 10 6m0 0H7.5M10 6v2.5"/></svg>
+                  </button>
                   <button type="button" class="icon-btn icon-btn-bordered" id="copy-stage-btn" aria-label="复制图片" title="复制图片到剪贴板">
                     <i class="ph ph-copy" aria-hidden="true"></i>
                   </button>
@@ -300,6 +303,9 @@
                       <button type="button" class="tool-btn" id="multi-focus-video-btn" title="用当前候选图生成视频或动图">
                         <i class="ph ph-film-strip" aria-hidden="true"></i>
                         <span>转视频</span>
+                      </button>
+                      <button type="button" class="icon-btn icon-btn-bordered" id="multi-focus-reveal-btn" hidden aria-label="在文件夹中显示" title="在文件夹中显示">
+                        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/><path d="M6.5 9.5 10 6m0 0H7.5M10 6v2.5"/></svg>
                       </button>
                       <button type="button" class="icon-btn icon-btn-bordered" id="multi-focus-copy-btn" aria-label="复制当前图片" title="复制图片到剪贴板">
                         <i class="ph ph-copy" aria-hidden="true"></i>
@@ -580,6 +586,10 @@
                 <div class="wb-ref-preview-row" id="wb-style-ref-preview-wrap" hidden>
                   <img id="wb-style-ref-preview" class="wb-ref-thumb" src="" alt="已选风格参考图" />
                   <span id="wb-style-ref-name" class="wb-ref-name"></span>
+                </div>
+                <div class="style-ref-missing-notice" id="wb-style-ref-missing-notice" hidden role="status">
+                  <span>原风格参考图文件已缺失</span>
+                  <button type="button" class="storage-btn storage-btn-sm" id="wb-style-ref-clear-btn">清除</button>
                 </div>
                 <button type="button" class="tool-btn wb-full-btn" id="wb-pick-style-ref-btn">
                   <i class="ph ph-upload-simple" aria-hidden="true"></i>
@@ -862,6 +872,10 @@
         <img id="style-ref-preview" class="upload-preview" alt="画风参考预览" hidden />
         <span id="style-ref-placeholder">点击选择本地风格参考图</span>
       </label>
+      <div class="style-ref-missing-notice" id="style-ref-missing-notice" hidden role="status">
+        <span>原风格参考图文件已缺失</span>
+        <button type="button" class="storage-btn storage-btn-sm" id="style-ref-clear-btn">清除</button>
+      </div>
       <div class="upload-quick-row">
         <button type="button" class="mini-action-btn" id="use-builtin-mood-btn">试用晴空微风纯氛围板</button>
       </div>
@@ -1041,7 +1055,7 @@
           </button>
           <button type="button" class="settings-nav-item" data-settings-tab="storage">
             <i class="ph ph-folder-open" aria-hidden="true"></i>
-            <span>存储与向导</span>
+            <span>存储与目录</span>
           </button>
         </nav>
 
@@ -1241,7 +1255,10 @@
                   </div>
                 </div>
                 <div class="settings-row settings-row-col" id="local-qil-path-row">
-                  <label for="local-qil-path-input" class="wb-row-label">经典引擎程序路径（qil.exe，留空自动检测）</label>
+                  <div class="settings-key-head">
+                    <label for="local-qil-path-input" class="wb-row-label">经典引擎程序路径（qil.exe，留空自动检测）</label>
+                    <span class="storage-env-badge" id="env-badge-qil" hidden>环境变量接管</span>
+                  </div>
                   <div class="input-with-action">
                     <input type="text" id="local-qil-path-input" class="popover-input" placeholder="例如：D:\qwen-image-local\qil.exe（留空自动查找）" />
                     <button type="button" class="pill-btn" id="browse-qil-btn" hidden>浏览…</button>
@@ -1249,14 +1266,20 @@
                 </div>
                 <div class="settings-sub-group" id="sdcpp-settings-group" hidden>
                   <div class="settings-row settings-row-col">
-                    <label for="local-sdcpp-path-input" class="wb-row-label">低显存兼容程序路径（sd-cli.exe，留空自动检测）</label>
+                    <div class="settings-key-head">
+                      <label for="local-sdcpp-path-input" class="wb-row-label">低显存兼容程序路径（sd-cli.exe，留空自动检测）</label>
+                      <span class="storage-env-badge" id="env-badge-sdcpp" hidden>环境变量接管</span>
+                    </div>
                     <div class="input-with-action">
                       <input type="text" id="local-sdcpp-path-input" class="popover-input" placeholder="例如：D:\qwen-image-local\sdcpp\sd-cli.exe（留空自动查找）" />
                       <button type="button" class="pill-btn" id="browse-sdcpp-btn" hidden>浏览…</button>
                     </div>
                   </div>
                   <div class="settings-row settings-row-col">
-                    <label for="local-sdcpp-models-dir-input" class="wb-row-label">模型权重目录（与经典引擎共用，留空自动查找）</label>
+                    <div class="settings-key-head">
+                      <label for="local-sdcpp-models-dir-input" class="wb-row-label">模型权重目录（与经典引擎共用，留空自动查找）</label>
+                      <span class="storage-env-badge" id="env-badge-sdcpp-models" hidden>环境变量接管</span>
+                    </div>
                     <div class="input-with-action">
                       <input type="text" id="local-sdcpp-models-dir-input" class="popover-input" placeholder="例如：D:\qwen-image-local\models（留空自动复用）" />
                       <button type="button" class="pill-btn" id="browse-sdcpp-models-btn" hidden>选择目录…</button>
@@ -1294,6 +1317,10 @@
                   </div>
                   <div class="input-with-action">
                     <input type="text" id="install-models-dir-input" class="popover-input" placeholder="D:\qwen-image-local" />
+                    <button type="button" class="storage-btn" id="browse-install-models-dir-btn" hidden>
+                      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/></svg>
+                      <span>选择目录…</span>
+                    </button>
                     <button type="button" class="pill-btn pill-btn-accent" id="install-local-models-btn">一键安装运行环境与模型</button>
                     <button type="button" class="pill-btn" id="cancel-local-install-btn" hidden>取消</button>
                   </div>
@@ -1565,7 +1592,10 @@
                 <div class="settings-row settings-row-col">
                   <div class="settings-key-head">
                     <label for="ffmpeg-path-input" class="wb-row-label">FFmpeg 动图转换工具（可选，用于转 GIF 与视频加字）</label>
-                    <span class="status-pill" id="setting-ffmpeg-badge">未安装</span>
+                    <div class="settings-row-actions">
+                      <span class="storage-env-badge" id="env-badge-ffmpeg" hidden>环境变量接管</span>
+                      <span class="status-pill" id="setting-ffmpeg-badge">未安装</span>
+                    </div>
                   </div>
                   <div class="input-with-action">
                     <input type="text" id="ffmpeg-path-input" class="popover-input" placeholder="留空自动探测本机 FFmpeg" />
@@ -1612,33 +1642,187 @@
             </div>
           </div>
 
-          <!-- TAB: Storage & Wizard -->
+          <!-- TAB: Storage & Directory -->
           <div class="settings-pane" data-settings-pane="storage" hidden>
-            <div class="settings-block" data-search-text="存储 目录 模型 向导 初始化">
-              <div class="settings-block-title">存储与初始化</div>
+            <div class="storage-health-banner" id="storage-health-banner" hidden role="alert">
+              <svg class="storage-banner-icon" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.2 14.2 13H1.8L8 2.2Z"/><path d="M8 6.2v3.3"/><circle cx="8" cy="11.4" r="0.6" fill="currentColor" stroke="none"/></svg>
+              <div class="storage-health-text">
+                <strong>检测到存储异常</strong>
+                <span id="storage-health-detail"></span>
+              </div>
+            </div>
+
+            <div class="settings-block" data-search-text="存储 目录 作品库 本地模型 路径 迁移 更改位置 空间 缓存 回收站">
+              <div class="settings-block-title">存储位置</div>
               <div class="settings-card-group">
+                <div class="settings-row settings-row-col storage-row" id="storage-works-row">
+                  <div class="storage-row-head">
+                    <div class="storage-row-title-group">
+                      <strong>作品库目录</strong>
+                      <span class="storage-badge storage-badge-warn" id="storage-env-managed-badge" hidden>由环境变量接管</span>
+                    </div>
+                    <div class="storage-btn-row">
+                      <button type="button" class="storage-btn" id="storage-open-works-btn">
+                        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/></svg>
+                        <span>打开文件夹</span>
+                      </button>
+                      <button type="button" class="storage-btn" id="storage-copy-works-btn">
+                        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="5.5" y="5.5" width="8" height="8" rx="1.5"/><path d="M10.5 5.5V3.5A1.5 1.5 0 0 0 9 2H3.5A1.5 1.5 0 0 0 2 3.5V9a1.5 1.5 0 0 0 1.5 1.5h2"/></svg>
+                        <span>复制路径</span>
+                      </button>
+                      <button type="button" class="storage-btn" id="storage-switch-open-btn">
+                        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 5.5h8.5m0 0L9 3m2.5 2.5L9 8"/><path d="M13 10.5H4.5m0 0L7 8m-2.5 2.5L7 13"/></svg>
+                        <span>更改位置…</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="storage-path-readout" id="setting-data-dir-pill" title="">读取中…</div>
+                  <div class="storage-usage-meta">
+                    <div class="storage-usage-line">
+                      <span class="storage-usage-primary" id="storage-usage-summary">总计 -- · 所在盘剩余 --</span>
+                      <span class="storage-usage-breakdown" id="storage-usage-breakdown">作品 -- · 配字 -- · 回收站 -- · 缓存 --</span>
+                    </div>
+                    <div class="storage-btn-row">
+                      <button type="button" class="storage-btn storage-btn-sm" id="storage-cleanup-tmp-btn">
+                        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10"/><path d="M6 4.5V3h4v1.5"/><path d="M4.5 4.5 5 12.5a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1l.5-8"/></svg>
+                        <span>清理临时缓存</span>
+                      </button>
+                      <button type="button" class="storage-btn storage-btn-sm" id="storage-cleanup-trash-btn">
+                        <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 4.5h10"/><path d="M6 4.5V3h4v1.5"/><path d="M4.5 4.5 5 12.5a1 1 0 0 0 1 1h4a1 1 0 0 0 1-1l.5-8"/><path d="M6.8 7.2v3.6M9.2 7.2v3.6"/></svg>
+                        <span>清空回收站</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="storage-recent-wrap" id="storage-recent-wrap" hidden>
+                    <span class="storage-sub-label">最近使用的作品库</span>
+                    <div class="storage-recent-list" id="storage-recent-list"></div>
+                  </div>
+                </div>
+
+                <div class="settings-row settings-row-col storage-row" id="storage-models-row">
+                  <div class="storage-row-head">
+                    <strong>本地模型目录</strong>
+                    <div class="storage-btn-row">
+                      <button type="button" class="storage-btn" id="storage-open-models-btn">
+                        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/></svg>
+                        <span>打开文件夹</span>
+                      </button>
+                      <button type="button" class="storage-btn" id="storage-jump-engine-btn">
+                        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="2.2"/><path d="M8 2v1.6M8 12.4V14M2 8h1.6M12.4 8H14M3.8 3.8l1.1 1.1M11.1 11.1l1.1 1.1M12.2 3.8l-1.1 1.1M4.9 11.1l-1.1 1.1"/></svg>
+                        <span>引擎设置</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="storage-path-readout" id="storage-models-dir-pill" title="">读取中…</div>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-block" data-search-text="导出 文件整理 默认导出位置 另存为 询问 子目录 按月 扁平 命名 格式 模板">
+              <div class="settings-block-title">导出与文件整理</div>
+              <div class="settings-card-group">
+                <div class="settings-row settings-row-col storage-row">
+                  <div class="storage-row-head">
+                    <strong>默认导出位置</strong>
+                    <div class="storage-btn-row">
+                      <button type="button" class="storage-btn" id="storage-pick-export-btn">
+                        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/></svg>
+                        <span>选择目录…</span>
+                      </button>
+                      <button type="button" class="storage-btn" id="storage-open-export-btn" hidden>
+                        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6.5 9.5 13 3m0 0H9m4 0v4"/><path d="M12.5 9v3a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 12V5A1.5 1.5 0 0 1 4 3.5h3"/></svg>
+                        <span>打开文件夹</span>
+                      </button>
+                      <button type="button" class="storage-btn" id="storage-reset-export-btn" hidden>
+                        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3.5 7.5A4.8 4.8 0 1 1 5 11.6"/><path d="M3.5 4.2v3.3h3.3"/></svg>
+                        <span>重置</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="storage-path-readout" id="storage-export-dir-readout" title="">系统默认下载目录</div>
+                  <div class="input-with-action" id="storage-export-dir-editor" hidden>
+                    <input type="text" id="storage-export-dir-input" class="popover-input" placeholder="输入完整文件夹路径，例如 D:\NaiwaExports" aria-label="默认导出文件夹路径" />
+                    <button type="button" class="storage-btn" id="storage-save-export-dir-btn">保存</button>
+                    <button type="button" class="storage-btn" id="storage-cancel-export-dir-btn">取消</button>
+                  </div>
+                </div>
+
+                <label class="settings-row">
+                  <div class="settings-row-text">
+                    <strong>每次保存询问位置</strong>
+                  </div>
+                  <input type="checkbox" switch role="switch" class="toggle-switch" id="storage-ask-save-as-switch" />
+                </label>
+
                 <div class="settings-row">
                   <div class="settings-row-text">
-                    <strong>模型与数据目录</strong>
-                    <span>与程序文件分离存放，升级软件时不会重新下载模型或丢失作品</span>
+                    <strong>子目录存放方式</strong>
                   </div>
-                  <span class="status-pill" id="setting-data-dir-pill">_local/studio_data</span>
+                  <div class="storage-seg" id="storage-folder-layout-seg" role="radiogroup" aria-label="子目录存放方式">
+                    <button type="button" class="storage-seg-btn active" role="radio" aria-checked="true" data-folder-layout="flat">扁平存放</button>
+                    <button type="button" class="storage-seg-btn" role="radio" aria-checked="false" data-folder-layout="monthly">按月份 YYYY-MM</button>
+                  </div>
+                </div>
+
+                <div class="settings-row settings-row-col storage-row">
+                  <div class="storage-row-head">
+                    <strong>导出文件名格式</strong>
+                  </div>
+                  <div class="storage-preset-grid" id="storage-naming-preset-group" role="radiogroup" aria-label="导出文件名格式">
+                    <button type="button" class="storage-preset-btn" role="radio" aria-checked="false" data-naming-preset="id">仅编号</button>
+                    <button type="button" class="storage-preset-btn active" role="radio" aria-checked="true" data-naming-preset="date_char_id">日期+角色+编号</button>
+                    <button type="button" class="storage-preset-btn" role="radio" aria-checked="false" data-naming-preset="date_char_style_title_id">含风格与标题</button>
+                    <button type="button" class="storage-preset-btn" role="radio" aria-checked="false" data-naming-preset="custom">自定义</button>
+                  </div>
+                  <div class="storage-custom-template-wrap" id="storage-custom-template-wrap" hidden>
+                    <div class="input-with-action">
+                      <input type="text" id="storage-custom-template-input" class="popover-input" maxlength="120" placeholder="{date}_{char}_{title}_{id}" aria-label="自定义导出文件名模板" />
+                      <button type="button" class="storage-btn" id="storage-save-template-btn">应用模板</button>
+                    </div>
+                    <div class="storage-token-bar" id="storage-token-bar" role="group" aria-label="可用字段变量">
+                      <button type="button" class="storage-token-btn" data-insert-token="{date}">{date}</button>
+                      <button type="button" class="storage-token-btn" data-insert-token="{time}">{time}</button>
+                      <button type="button" class="storage-token-btn" data-insert-token="{char}">{char}</button>
+                      <button type="button" class="storage-token-btn" data-insert-token="{style}">{style}</button>
+                      <button type="button" class="storage-token-btn" data-insert-token="{title}">{title}</button>
+                      <button type="button" class="storage-token-btn" data-insert-token="{caption}">{caption}</button>
+                      <button type="button" class="storage-token-btn" data-insert-token="{id}">{id}</button>
+                    </div>
+                  </div>
+                  <div class="storage-sample-line">
+                    <span class="storage-sub-label">示例：</span>
+                    <code class="storage-sample-code" id="storage-sample-filename">--</code>
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            <div class="settings-block" data-search-text="应用缓存 日志 诊断包 向导 初始化">
+              <div class="settings-block-title">应用缓存与日志</div>
+              <div class="settings-card-group">
+                <div class="settings-row settings-row-col storage-row">
+                  <div class="storage-row-head">
+                    <strong>应用状态与日志目录</strong>
+                    <div class="storage-btn-row">
+                      <button type="button" class="storage-btn" id="storage-open-logs-btn">
+                        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/></svg>
+                        <span>打开日志目录</span>
+                      </button>
+                      <button type="button" class="storage-btn" id="export-diagnostics-btn">
+                        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.5" y="4" width="11" height="9" rx="1.5"/><path d="M6 4V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1"/><path d="M8 6.5v4M6 8.5h4"/></svg>
+                        <span>导出诊断包</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div class="storage-path-readout" id="storage-state-dir-pill" title="">读取中…</div>
                 </div>
                 <div class="settings-row">
                   <div class="settings-row-text">
                     <strong>初始化配置向导</strong>
-                    <span>重新检测本机硬件与磁盘空间，配置本地模型或云端接口</span>
                   </div>
-                  <button type="button" class="pill-btn" id="reopen-onboarding-btn">打开向导</button>
-                </div>
-                <div class="settings-row">
-                  <div class="settings-row-text">
-                    <strong>导出诊断信息</strong>
-                    <span>打包运行日志与硬件状态，密钥和个人目录会自动脱敏</span>
-                  </div>
-                  <button type="button" class="pill-btn" id="export-diagnostics-btn">
-                    <i class="ph ph-first-aid-kit" aria-hidden="true"></i>
-                    <span>导出诊断包</span>
+                  <button type="button" class="storage-btn" id="reopen-onboarding-btn">
+                    <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 13 11.5 4.5"/><path d="M9.5 2.5 10 4l1.5.5-1.5.5-.5 1.5-.5-1.5-1.5-.5L9 4l.5-1.5Z"/></svg>
+                    <span>打开向导</span>
                   </button>
                 </div>
               </div>
@@ -2023,6 +2207,9 @@
           <i class="ph ph-film-strip" aria-hidden="true"></i>
           <span>转视频</span>
         </button>
+        <button type="button" class="icon-btn icon-btn-bordered" id="work-detail-reveal-btn" hidden aria-label="在文件夹中显示" title="在文件夹中显示">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/><path d="M6.5 9.5 10 6m0 0H7.5M10 6v2.5"/></svg>
+        </button>
         <button type="button" class="icon-btn icon-btn-bordered" id="work-detail-copy-btn" aria-label="复制图片" title="复制图片到剪贴板">
           <i class="ph ph-copy" aria-hidden="true"></i>
         </button>
@@ -2323,6 +2510,93 @@
           <span>开始生成视频</span>
         </button>
       </div>
+    </div>
+  </dialog>
+
+  <!-- DIALOG 8: Storage Switch / Migration Modal -->
+  <dialog id="storage-switch-modal" closedby="none" aria-labelledby="storage-switch-title" class="app-dialog storage-switch-dialog">
+    <div class="dialog-header">
+      <h2 id="storage-switch-title">更改作品库目录</h2>
+      <button type="button" class="icon-btn icon-btn-bordered" id="storage-switch-close-btn" aria-label="关闭窗口">
+        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4l8 8M12 4l-8 8"/></svg>
+      </button>
+    </div>
+
+    <div class="dialog-body storage-switch-body">
+      <div id="storage-switch-setup-view" class="storage-switch-section">
+        <div class="storage-switch-field">
+          <label for="storage-switch-target-input" class="storage-field-label">目标作品库目录</label>
+          <div class="input-with-action">
+            <input type="text" id="storage-switch-target-input" class="popover-input" placeholder="输入或选择目标路径，例如 D:\NaiwaStudioData" autocomplete="off" spellcheck="false" />
+            <button type="button" class="storage-btn" id="storage-switch-browse-btn" hidden>
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 4.5A1.5 1.5 0 0 1 3.5 3h3l1.3 1.5h4.7A1.5 1.5 0 0 1 14 6v5.5a1.5 1.5 0 0 1-1.5 1.5h-9A1.5 1.5 0 0 1 2 11.5v-7Z"/></svg>
+              <span>选择目录…</span>
+            </button>
+            <button type="button" class="storage-btn" id="storage-switch-check-btn">
+              <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="7.2" cy="7.2" r="4.4"/><path d="m10.5 10.5 3 3"/></svg>
+              <span>检查路径</span>
+            </button>
+          </div>
+          <div class="storage-drive-chips" id="storage-switch-drive-chips" hidden></div>
+        </div>
+
+        <div id="storage-preflight-panel" class="storage-preflight-panel" hidden>
+          <div class="storage-preflight-summary">
+            <div class="storage-preflight-space" id="storage-preflight-space"></div>
+            <div class="storage-preflight-effective" id="storage-preflight-effective" hidden></div>
+          </div>
+
+          <div class="storage-alert-list storage-alert-blocks" id="storage-preflight-blocks" hidden role="alert"></div>
+
+          <div class="storage-alert-wrap" id="storage-preflight-warnings-wrap" hidden>
+            <div class="storage-alert-list storage-alert-warnings" id="storage-preflight-warnings" role="status"></div>
+            <label class="storage-ack-label">
+              <input type="checkbox" id="storage-warn-ack-checkbox" />
+              <span>我已了解以上提示，确认继续</span>
+            </label>
+          </div>
+
+          <label class="storage-subdir-label" id="storage-create-subdir-wrap" hidden>
+            <input type="checkbox" id="storage-create-subdir-checkbox" checked />
+            <span>自动创建 <code>NaiwaStudioData</code> 子文件夹</span>
+          </label>
+
+          <div class="storage-mode-group" id="storage-mode-group" hidden>
+            <span class="storage-field-label">切换方式</span>
+            <div class="storage-mode-list" id="storage-mode-radios" role="radiogroup" aria-label="作品库切换方式"></div>
+          </div>
+        </div>
+      </div>
+
+      <div id="storage-switch-progress-view" class="storage-progress-box" hidden role="status" aria-live="polite">
+        <div class="storage-progress-head">
+          <span id="storage-switch-stage-text">正在准备迁移…</span>
+          <strong id="storage-switch-pct">0%</strong>
+        </div>
+        <div class="storage-progress-track">
+          <div class="storage-progress-fill" id="storage-switch-bar-fill"></div>
+        </div>
+        <div class="storage-progress-meta">
+          <span id="storage-switch-counts">已处理 0 / 0 个文件 · 0 B / 0 B</span>
+          <button type="button" class="storage-btn storage-btn-sm" id="storage-switch-cancel-btn">取消迁移</button>
+        </div>
+        <div class="storage-alert-item storage-alert-item-block" id="storage-switch-error" hidden role="alert"></div>
+      </div>
+
+      <div id="storage-switch-done-view" class="storage-done-box" hidden role="status" aria-live="polite">
+        <div class="storage-done-head">
+          <svg class="storage-done-icon" width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="6.2"/><path d="m5.2 8.2 1.9 1.9 3.7-4"/></svg>
+          <strong>新作品库已就绪，重启后立即生效</strong>
+        </div>
+        <div class="storage-path-readout" id="storage-switch-done-path" title=""></div>
+        <p class="storage-done-note" id="storage-switch-browser-restart-note" hidden>请关闭当前服务窗口并重新运行 start.py 或启动脚本以启用新作品库。</p>
+      </div>
+    </div>
+
+    <div class="dialog-footer">
+      <button type="button" class="storage-btn" id="storage-switch-footer-cancel-btn">取消</button>
+      <button type="button" class="storage-btn storage-btn-primary" id="storage-switch-confirm-btn" disabled>确认切换</button>
+      <button type="button" class="storage-btn storage-btn-primary" id="storage-switch-restart-btn" hidden>立即重启</button>
     </div>
   </dialog>
 

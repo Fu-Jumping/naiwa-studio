@@ -10,6 +10,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.parse
 import zipfile
 from pathlib import Path
@@ -19,6 +20,8 @@ import requests
 from PIL import Image, ImageDraw
 
 from app import APP_VERSION
+from app import setup_manager as _setup_manager
+from app.fs_utils import atomic_write_text, replace_file_with_retry, unlink_file_with_retry
 from app.setup_manager import (
     ALLOWED_QIL_NAMES,
     ALLOWED_SDCPP_NAMES,
@@ -43,6 +46,7 @@ PORTABLE_ZIP = REPO_ROOT / "dist" / f"NaiwaStudio-v{APP_VERSION}-Windows-Portabl
 THIRDPARTY_DIR = REPO_ROOT / "build" / "thirdparty"
 QIL_RELEASE_ZIP_URL = "https://github.com/Mats2208/qwen-image-local/releases/download/v0.1.0/qil-0.1.0-windows-x64.zip"
 QIL_RELEASE_ZIP_BYTES = 2_386_198
+QIL_RELEASE_ZIP_SHA256 = ""
 _BUILD_ENV_KEYS = frozenset({"NAIWA_QIL_PATH", "NAIWA_SDCPP_PATH"})
 _REQUIRED_ICO_SIZES = frozenset({(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)})
 _SDCPP_DLL_PREFIXES = (
@@ -87,12 +91,10 @@ _REQUIRED_HIDDEN_IMPORTS = (
 )
 
 
-def _is_valid_existing_icon(src_png: Path, dst_ico: Path) -> bool:
+def _is_valid_ico_file(dst_ico: Path) -> bool:
     if not dst_ico.is_file():
         return False
     try:
-        if dst_ico.stat().st_mtime < src_png.stat().st_mtime:
-            return False
         with Image.open(dst_ico) as im:
             if im.format != "ICO":
                 return False
@@ -102,12 +104,35 @@ def _is_valid_existing_icon(src_png: Path, dst_ico: Path) -> bool:
         return False
 
 
-def ensure_app_icon(src_png: Path = ICON_SRC, dst_ico: Path = ICON_OUT) -> Path:
-    """Build a crisp rounded-square multi-resolution Windows .ico from xiaonaiwa front portrait."""
+def _is_valid_existing_icon(src_png: Path, dst_ico: Path) -> bool:
+    if not _is_valid_ico_file(dst_ico):
+        return False
+    try:
+        if dst_ico.stat().st_mtime < src_png.stat().st_mtime:
+            return False
+        return True
+    except OSError:
+        return False
+
+
+def ensure_app_icon(
+    src_png: Path = ICON_SRC,
+    dst_ico: Path = ICON_OUT,
+    *,
+    regenerate: bool = False,
+) -> Path:
+    """Return app .ico (read-only for Git-tracked assets/naiwa_studio.ico unless regenerate=True)."""
     if not src_png.is_file():
         raise FileNotFoundError(f"找不到应用图标源文件：{src_png}")
-    if dst_ico.resolve() == ICON_OUT.resolve() and _is_valid_existing_icon(src_png, dst_ico):
-        return dst_ico
+
+    target_ico = dst_ico
+    is_tracked_icon = dst_ico.resolve() == ICON_OUT.resolve()
+    if is_tracked_icon and not regenerate:
+        # Never overwrite Git-tracked assets/naiwa_studio.ico in place on routine builds.
+        if _is_valid_ico_file(dst_ico):
+            return dst_ico
+        # If tracked icon is missing/invalid and caller didn't pass --regenerate-icon, stage under build/.
+        target_ico = REPO_ROOT / "build" / "naiwa_studio.ico"
 
     with Image.open(src_png) as raw:
         sq = raw.convert("RGBA").resize((256, 256), Image.Resampling.LANCZOS)
@@ -122,13 +147,30 @@ def ensure_app_icon(src_png: Path = ICON_SRC, dst_ico: Path = ICON_OUT) -> Path:
     border_draw = ImageDraw.Draw(canvas)
     border_draw.rounded_rectangle([6, 6, 249, 249], radius=52, outline=(242, 207, 91, 235), width=6)
 
-    dst_ico.parent.mkdir(parents=True, exist_ok=True)
-    canvas.save(
-        dst_ico,
-        format="ICO",
-        sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
-    )
-    return dst_ico
+    target_ico.parent.mkdir(parents=True, exist_ok=True)
+    tmp_ico: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="wb",
+            dir=str(target_ico.parent),
+            prefix=f".{target_ico.stem}_",
+            suffix=".ico.tmp",
+            delete=False,
+        ) as fh:
+            tmp_ico = Path(fh.name)
+            canvas.save(
+                fh,
+                format="ICO",
+                sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)],
+            )
+            fh.flush()
+            os.fsync(fh.fileno())
+        replace_file_with_retry(tmp_ico, target_ico, retries=8, base_delay=0.04)
+        tmp_ico = None
+    finally:
+        if tmp_ico is not None:
+            unlink_file_with_retry(tmp_ico, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+    return target_ico
 
 
 def _write_license_notices(bundled_qil: bool, bundled_sdcpp: bool) -> None:
@@ -173,7 +215,8 @@ def _write_license_notices(bundled_qil: bool, bundled_sdcpp: bool) -> None:
                 "",
             ]
         )
-    (DIST_APP_DIR / "THIRD_PARTY_LICENSES.txt").write_text(
+    atomic_write_text(
+        DIST_APP_DIR / "THIRD_PARTY_LICENSES.txt",
         base_text + "\n".join(footer_lines),
         encoding="utf-8",
     )
@@ -184,7 +227,18 @@ def _is_allowed_sdcpp_dll(filename: str) -> bool:
     return low.endswith(".dll") and low.startswith(_SDCPP_DLL_PREFIXES)
 
 
-def _bundle_qil_if_available(explicit_qil: str | None = None, skip_bundle: bool = False) -> bool:
+def _host_binary_scan_enabled(allow_host_scan: bool) -> bool:
+    if allow_host_scan:
+        return True
+    return str(os.environ.get("NAIWA_BUNDLE_HOST_BINARIES") or "").strip().lower() in ("1", "true", "yes")
+
+
+def _bundle_qil_if_available(
+    explicit_qil: str | None = None,
+    skip_bundle: bool = False,
+    *,
+    allow_host_scan: bool = False,
+) -> bool:
     """Optionally bundle MIT-licensed `qil.exe` (~5.2 MB) into `dist/NaiwaStudio/qil/qil.exe` for true 0-setup PCs."""
     if skip_bundle:
         return False
@@ -193,9 +247,19 @@ def _bundle_qil_if_available(explicit_qil: str | None = None, skip_bundle: bool 
         if not clean or not is_safe_qil_path(clean):
             raise FileNotFoundError(f"显式指定的 qil.exe 无效或不存在：{explicit_qil}")
         qil_src: Path | None = Path(clean).resolve()
-    else:
+    elif _host_binary_scan_enabled(allow_host_scan):
+        print(
+            "Warning: Host binary auto-scan enabled for qil.exe; prefer --fetch-thirdparty or --qil-path for reproducible builds.",
+            flush=True,
+        )
         load_dotenv(REPO_ROOT / ".env", allowed_keys=_BUILD_ENV_KEYS)
         qil_src = find_qil_executable(None)
+    else:
+        print(
+            "Notice: Skipping automatic host scan for qil.exe (pass --qil-path, --fetch-thirdparty, or --bundle-host-binaries to include).",
+            flush=True,
+        )
+        return False
     if not qil_src or not qil_src.is_file():
         print("Notice: No local qil.exe found to bundle; packaged EXE will rely on user-provided qil.exe or Cloud API.", flush=True)
         return False
@@ -207,7 +271,12 @@ def _bundle_qil_if_available(explicit_qil: str | None = None, skip_bundle: bool 
     return True
 
 
-def _bundle_sdcpp_if_available(explicit_sdcpp: str | None = None, skip_bundle: bool = False) -> bool:
+def _bundle_sdcpp_if_available(
+    explicit_sdcpp: str | None = None,
+    skip_bundle: bool = False,
+    *,
+    allow_host_scan: bool = False,
+) -> bool:
     """Optionally bundle MIT-licensed `sd-cli.exe` (~33 MB Vulkan) into `dist/NaiwaStudio/sdcpp/`."""
     if skip_bundle:
         return False
@@ -216,9 +285,19 @@ def _bundle_sdcpp_if_available(explicit_sdcpp: str | None = None, skip_bundle: b
         if not clean or not is_safe_sdcpp_path(clean):
             raise FileNotFoundError(f"显式指定的 sd-cli.exe 无效或不存在：{explicit_sdcpp}")
         sdcpp_src: Path | None = Path(clean).resolve()
-    else:
+    elif _host_binary_scan_enabled(allow_host_scan):
+        print(
+            "Warning: Host binary auto-scan enabled for sd-cli.exe; prefer --fetch-thirdparty or --sdcpp-path for reproducible builds.",
+            flush=True,
+        )
         load_dotenv(REPO_ROOT / ".env", allowed_keys=_BUILD_ENV_KEYS)
         sdcpp_src = find_sdcpp_executable(None)
+    else:
+        print(
+            "Notice: Skipping automatic host scan for sd-cli.exe (pass --sdcpp-path, --fetch-thirdparty, or --bundle-host-binaries to include).",
+            flush=True,
+        )
+        return False
     if not sdcpp_src or not sdcpp_src.is_file():
         print("Notice: No local sd-cli.exe found to bundle; low-VRAM engine can be downloaded on demand inside Settings.", flush=True)
         return False
@@ -281,15 +360,32 @@ def _stage_runtime_assets(repo_root: Path = REPO_ROOT, stage_dir: Path | None = 
     return target
 
 
+def _validate_pyinstaller_add_data_paths(paths: list[Path], sep: str) -> None:
+    if not sep:
+        return
+    for p in paths:
+        if sep in str(p):
+            raise ValueError(
+                f"打包路径包含 PyInstaller 分隔符 {sep!r}，会导致 --add-data 参数解析错位，请将项目移至不含 {sep!r} 的目录后重试：{p}"
+            )
+
+
 def build_exe(
     bundle_qil_path: str | None = None,
     no_bundle_qil: bool = False,
     bundle_sdcpp_path: str | None = None,
     no_bundle_sdcpp: bool = False,
+    *,
+    regenerate_icon: bool = False,
+    allow_host_scan: bool = False,
 ) -> Path:
-    ico = ensure_app_icon()
+    ico = ensure_app_icon(regenerate=regenerate_icon) if regenerate_icon else ensure_app_icon()
     runtime_assets_dir = _stage_runtime_assets()
     sep = os.pathsep
+    _validate_pyinstaller_add_data_paths(
+        [REPO_ROOT / "presets", runtime_assets_dir, REPO_ROOT / "app" / "web"],
+        sep,
+    )
 
     cmd = [
         sys.executable,
@@ -343,8 +439,20 @@ def build_exe(
     if not exe_path.is_file():
         raise RuntimeError(f"打包未生成目标程序：{exe_path}")
 
-    bundled_qil = _bundle_qil_if_available(explicit_qil=bundle_qil_path, skip_bundle=no_bundle_qil)
-    bundled_sdcpp = _bundle_sdcpp_if_available(explicit_sdcpp=bundle_sdcpp_path, skip_bundle=no_bundle_sdcpp)
+    if allow_host_scan:
+        bundled_qil = _bundle_qil_if_available(
+            explicit_qil=bundle_qil_path,
+            skip_bundle=no_bundle_qil,
+            allow_host_scan=True,
+        )
+        bundled_sdcpp = _bundle_sdcpp_if_available(
+            explicit_sdcpp=bundle_sdcpp_path,
+            skip_bundle=no_bundle_sdcpp,
+            allow_host_scan=True,
+        )
+    else:
+        bundled_qil = _bundle_qil_if_available(explicit_qil=bundle_qil_path, skip_bundle=no_bundle_qil)
+        bundled_sdcpp = _bundle_sdcpp_if_available(explicit_sdcpp=bundle_sdcpp_path, skip_bundle=no_bundle_sdcpp)
     _write_license_notices(bundled_qil=bundled_qil, bundled_sdcpp=bundled_sdcpp)
 
     # Copy helpful quick-start note next to exe (plain Chinese, clean release wording)
@@ -373,7 +481,8 @@ def build_exe(
         + "   - 云端视频 / 动图创作：可在「设置 → 生图引擎 → 视频接口配置」接入阿里云百炼、MiniMax、火山方舟或 OpenAI 兼容视频接口；\n"
         + "     如需自动转 GIF、长视频截片段转 GIF 或给视频加梗图文字，可在同一页面按需一键安装精简版 FFmpeg（LGPL-2.1+，不随便携包内置）。\n"
     )
-    readme_txt.write_text(
+    atomic_write_text(
+        readme_txt,
         "Naiwa Studio（奶蛙创作工作台）Windows 独立桌面版\n"
         "==============================================\n\n"
         "1. 直接双击 NaiwaStudio.exe 即可打开独立桌面软件窗口（无需安装 Python）。\n"
@@ -411,9 +520,19 @@ def _get_location_header(headers: Any) -> str:
     return ""
 
 
-def _download_verified_zip(url: str, dest: Path, expected_bytes: int, label: str) -> str:
-    """Download a pinned HTTPS release zip, verify byte size, and return lowercase SHA-256 hex."""
+def _download_verified_zip(
+    url: str,
+    dest: Path,
+    expected_bytes: int,
+    label: str,
+    *,
+    expected_sha256: str | None = None,
+) -> str:
+    """Download a pinned HTTPS release zip, verify byte size & optional SHA-256, return lowercase SHA-256 hex."""
     _ensure_https_url(url, reason="下载地址")
+    want_sha = str(expected_sha256 or "").strip().lower()
+    if want_sha and not re.fullmatch(r"[0-9a-f]{64}", want_sha):
+        raise ValueError(f"{label} 期望 SHA-256 格式无效：{expected_sha256!r}")
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = dest.with_suffix(dest.suffix + ".part")
     h = hashlib.sha256()
@@ -440,15 +559,19 @@ def _download_verified_zip(url: str, dest: Path, expected_bytes: int, label: str
                         raise ValueError(f"{label} 下载体积超过预期：期望 {expected_bytes}，已接收 {written}")
                     fh.write(chunk)
                     h.update(chunk)
+                fh.flush()
+                os.fsync(fh.fileno())
         if written != expected_bytes:
             raise ValueError(f"{label} 下载字节数不一致：期望 {expected_bytes}，实际 {written}")
-        os.replace(tmp_path, dest)
         digest = h.hexdigest().lower()
+        if want_sha and digest != want_sha:
+            raise ValueError(f"{label} SHA-256 校验失败：期望 {want_sha}，实际 {digest}")
+        replace_file_with_retry(tmp_path, dest, retries=8, base_delay=0.04)
         print(f"Downloaded {label} ({written} bytes, sha256={digest})", flush=True)
         return digest
     finally:
         if tmp_path.exists():
-            tmp_path.unlink(missing_ok=True)
+            unlink_file_with_retry(tmp_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
 
 
 def fetch_thirdparty_binaries(base_dir: Path | None = None) -> tuple[Path, Path]:
@@ -459,7 +582,13 @@ def fetch_thirdparty_binaries(base_dir: Path | None = None) -> tuple[Path, Path]
     qil_dir = root / "qil"
     sd_dir = root / "sdcpp"
 
-    _download_verified_zip(QIL_RELEASE_ZIP_URL, qil_zip, QIL_RELEASE_ZIP_BYTES, "qil.exe")
+    _download_verified_zip(
+        QIL_RELEASE_ZIP_URL,
+        qil_zip,
+        QIL_RELEASE_ZIP_BYTES,
+        "qil.exe",
+        expected_sha256=QIL_RELEASE_ZIP_SHA256 or None,
+    )
     qil_exe = _extract_sdcpp_zip_safe(
         qil_zip,
         qil_dir,
@@ -467,7 +596,14 @@ def fetch_thirdparty_binaries(base_dir: Path | None = None) -> tuple[Path, Path]
         missing_label="qil.exe",
     )
 
-    _download_verified_zip(SDCPP_WIN_VULKAN_ZIP_URL, sd_zip, SDCPP_WIN_VULKAN_ZIP_BYTES, "sd-cli.exe")
+    sd_sha = str(getattr(_setup_manager, "SDCPP_WIN_VULKAN_ZIP_SHA256", "") or "").strip() or None
+    _download_verified_zip(
+        SDCPP_WIN_VULKAN_ZIP_URL,
+        sd_zip,
+        SDCPP_WIN_VULKAN_ZIP_BYTES,
+        "sd-cli.exe",
+        expected_sha256=sd_sha,
+    )
     sd_exe = _extract_sdcpp_zip_safe(
         sd_zip,
         sd_dir,
@@ -484,7 +620,7 @@ def _write_sha256_sidecar(file_path: Path) -> Path:
             h.update(chunk)
     digest = h.hexdigest().lower()
     sha_path = Path(f"{file_path}.sha256")
-    sha_path.write_text(f"{digest}  {file_path.name}\n", encoding="utf-8")
+    atomic_write_text(sha_path, f"{digest}  {file_path.name}\n", encoding="utf-8")
     return sha_path
 
 
@@ -499,10 +635,10 @@ def create_portable_zip() -> Path:
                 if file_path.is_file():
                     arcname = Path("NaiwaStudio") / file_path.relative_to(DIST_APP_DIR)
                     zf.write(file_path, arcname.as_posix())
-        os.replace(tmp_zip, PORTABLE_ZIP)
+        replace_file_with_retry(tmp_zip, PORTABLE_ZIP, retries=8, base_delay=0.04)
     finally:
         if tmp_zip.exists():
-            tmp_zip.unlink(missing_ok=True)
+            unlink_file_with_retry(tmp_zip, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
     sha_path = _write_sha256_sidecar(PORTABLE_ZIP)
     print(f"SHA-256 sidecar ready: {sha_path}", flush=True)
     return PORTABLE_ZIP
@@ -520,6 +656,16 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sdcpp-path", type=str, default=None, help="可选：显式指定要随便携包附带的 sd-cli.exe 路径")
     parser.add_argument("--no-bundle-sdcpp", action="store_true", help="不随便携包附带 sd-cli.exe")
     parser.add_argument("--fetch-thirdparty", action="store_true", help="从固定上游 Release 下载并校验 qil.exe 与 sd-cli.exe")
+    parser.add_argument(
+        "--bundle-host-binaries",
+        action="store_true",
+        help="允许扫描构建机本机路径自动附带 qil.exe / sd-cli.exe（默认禁用以防误打包未校验二进制）",
+    )
+    parser.add_argument(
+        "--regenerate-icon",
+        action="store_true",
+        help="显式重新生成受跟踪的 assets/naiwa_studio.ico 图标文件（默认只读复用）",
+    )
     args = parser.parse_args(argv)
 
     qil_path = args.qil_path
@@ -536,6 +682,8 @@ def main(argv: list[str] | None = None) -> int:
         no_bundle_qil=args.no_bundle_qil,
         bundle_sdcpp_path=sdcpp_path,
         no_bundle_sdcpp=args.no_bundle_sdcpp,
+        regenerate_icon=args.regenerate_icon,
+        allow_host_scan=args.bundle_host_binaries,
     )
     zip_path = create_portable_zip()
     print(f"EXE ready: {exe_path} (folder {_dir_size_mb(DIST_APP_DIR)} MB)", flush=True)

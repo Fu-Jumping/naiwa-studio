@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 import math
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+_log = logging.getLogger("naiwa.presets")
 
 VALID_ANATOMIES = frozenset({"biped", "quadruped", "armless"})
 VALID_VIDEO_MODES = frozenset({"i2v", "fl2v", "r2v", "t2v"})
@@ -83,7 +86,7 @@ def _require_non_empty_str(val: Any, label: str) -> str:
 
 
 def _load_json_dict(path: Path, label: str) -> dict[str, Any]:
-    text = path.read_text(encoding="utf-8")
+    text = path.read_text(encoding="utf-8-sig")
     try:
         data = json.loads(text)
     except json.JSONDecodeError as exc:
@@ -288,7 +291,7 @@ class PresetBundle:
         })
 
 
-def load_presets(repo_root: Path) -> PresetBundle:
+def load_presets(repo_root: Path, *, verify_assets: bool = False) -> PresetBundle:
     root = repo_root.resolve()
     presets_dir = root / "presets"
     variants_raw = _load_json_dict(presets_dir / "variants.json", "variants.json")
@@ -709,4 +712,29 @@ def load_presets(repo_root: Path) -> PresetBundle:
     bundle.get_outfit(defaults.get("outfit_id", "none"), strict=True)
     bundle.get_ratio(defaults["ratio"], strict=True)
     bundle.get_quality(defaults["quality"], strict=True)
+
+    check_assets_dir = verify_assets or (root / "assets").is_dir()
+    if check_assets_dir:
+        missing_assets: list[str] = []
+        for v in variants:
+            for key_nm in ("sheet_path", "thumb_path", "sample_image"):
+                rel_p = str(v.get(key_nm) or "").strip()
+                if not rel_p:
+                    continue
+                resolved_p = bundle.resolve_path(rel_p)
+                if not resolved_p.is_file():
+                    missing_assets.append(rel_p)
+        for st in styles:
+            for key_nm in ("board_path", "sample_image"):
+                rel_p = str(st.get(key_nm) or "").strip()
+                if not rel_p:
+                    continue
+                resolved_p = bundle.resolve_path(rel_p)
+                if not resolved_p.is_file():
+                    missing_assets.append(rel_p)
+        if missing_assets:
+            sample_str = ", ".join(missing_assets[:5])
+            if verify_assets:
+                raise ValueError(f"预设资源文件缺失（共 {len(missing_assets)} 项）：{sample_str}")
+            _log.warning("预设资源文件缺失（共 %d 项）：%s", len(missing_assets), sample_str)
     return bundle

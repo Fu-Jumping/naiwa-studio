@@ -5,7 +5,9 @@ from __future__ import annotations
 import codecs
 import csv
 import ctypes
+import errno
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -25,12 +27,21 @@ import urllib.request
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from typing import Any, Callable
+from typing import Any, Callable, Iterator
 
 import requests
 
+from app.fs_utils import atomic_write_text, replace_file_with_retry, unlink_file_with_retry
 from app.process_registry import get_global_process_registry, terminate_process_tree
-from app.runtime_paths import get_app_dir, get_default_data_dir
+from app.runtime_paths import (
+    get_app_dir,
+    get_app_state_root,
+    get_default_data_dir,
+    get_resource_root,
+    is_extended_local_path,
+    is_unc_path,
+    safe_home_dir,
+)
 
 _log = logging.getLogger("naiwa.setup")
 _INSTALL_BUSY_ERROR = "已有本地组件安装任务正在运行，请等待完成或先取消"
@@ -79,24 +90,28 @@ SDCPP_MODEL_FILES: dict[str, dict[str, Any]] = {
         "rel": "diffusion_models/qwen_image_2.1_turbo_int8_convrot.safetensors",
         "filename": "qwen_image_2.1_turbo_int8_convrot.safetensors",
         "expected_bytes": 7_256_787_829,
+        "sha256": "",
         "label": "Turbo 8步主模型 (int8_convrot, 6.76 GB)",
     },
     "dit_base": {
         "rel": "diffusion_models/qwen_image_2.1_int8_convrot.safetensors",
         "filename": "qwen_image_2.1_int8_convrot.safetensors",
         "expected_bytes": 7_256_783_064,
+        "sha256": "",
         "label": "标准精绘主模型 (int8_convrot, 6.76 GB)",
     },
     "llm": {
         "rel": "text_encoders/qwen3vl_8b_w4a8.safetensors",
         "filename": "qwen3vl_8b_w4a8.safetensors",
         "expected_bytes": 6_312_105_364,
+        "sha256": "",
         "label": "视觉语言编码器 (Qwen3-VL w4a8, 5.88 GB)",
     },
     "vae": {
         "rel": "vae/qwen_image_2.1_vae_bf16.safetensors",
         "filename": "qwen_image_2.1_vae_bf16.safetensors",
         "expected_bytes": 675_509_688,
+        "sha256": "",
         "label": "图像解码器 (VAE bf16, 0.63 GB)",
     },
 }
@@ -145,12 +160,69 @@ def _win_drive_type(root: str) -> int | None:
         return None
 
 
+def _extract_local_drive(raw_or_path: str | Path) -> str:
+    """Extract Windows drive letter (e.g. `C:`) from normal or `\\\\?\\C:\\...` paths; empty for UNC/POSIX."""
+    s = str(raw_or_path or "")
+    if not s or is_unc_path(s):
+        return ""
+    if is_extended_local_path(s):
+        return s[4:6]
+    if len(s) >= 2 and s[0].isalpha() and s[1] == ":":
+        return s[:2]
+    try:
+        drv = Path(s).drive
+        if drv and not drv.startswith("\\\\"):
+            return drv
+    except OSError:
+        pass
+    return ""
+
+
+def _strip_extended_local_prefix(path: Path) -> Path:
+    s = str(path)
+    if is_extended_local_path(s):
+        return Path(s[4:])
+    return path
+
+
+def _is_unc_or_remote_path(raw_or_path: str | Path) -> bool:
+    s = normalize_qil_path_input(raw_or_path)
+    if not s:
+        return False
+    if is_unc_path(s):
+        return True
+    drive = _extract_local_drive(s)
+    if drive:
+        dtype = _win_drive_type(f"{drive}\\")
+        if dtype == DRIVE_REMOTE:
+            return True
+    return False
+
+
+def _is_leaf_link_or_junction(path: Path) -> bool:
+    s = str(path)
+    try:
+        if os.path.islink(s) or path.is_symlink():
+            return True
+    except OSError:
+        return True
+    isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None:
+        try:
+            if isjunction(s):
+                return True
+        except OSError:
+            return True
+    return False
+
+
 def _has_junction_or_unc_ancestor(path: Path) -> bool:
+    """Check whether `path` or any ancestor is UNC or a symlink/junction (fail-closed if depth > 64)."""
     isjunction = getattr(os.path, "isjunction", None)
     cur = path
     for _ in range(64):
         s = str(cur)
-        if s.startswith(("\\\\", "//")):
+        if is_unc_path(s):
             return True
         try:
             if os.path.islink(s) or cur.is_symlink():
@@ -164,9 +236,171 @@ def _has_junction_or_unc_ancestor(path: Path) -> bool:
             except OSError:
                 return True
         if cur.parent == cur:
-            break
+            return False
         cur = cur.parent
-    return False
+    return True
+
+
+def _resolve_target_safely(
+    path: Path,
+    *,
+    max_depth: int = 64,
+    must_exist: bool = False,
+) -> tuple[Path | None, str | None]:
+    """Resolve `path` safely without blanket-blocking legitimate OS/package-manager ancestor junctions.
+
+    Fails closed on UNC paths, `DRIVE_REMOTE` network drives, symlink loops, broken symlinks, or depth > `max_depth`.
+    """
+    raw = str(path)
+    if not raw or "\x00" in raw:
+        return None, "路径无效"
+    if is_unc_path(raw):
+        return None, "安全限制：不允许使用网络共享路径"
+    drive = _extract_local_drive(raw)
+    if drive and _win_drive_type(f"{drive}\\") == DRIVE_REMOTE:
+        return None, "安全限制：不支持网络映射盘路径，请改选本机固定硬盘"
+    if len(path.parts) > max_depth:
+        return None, "安全限制：目录层级过深"
+
+    if must_exist:
+        try:
+            if not path.exists():
+                return None, "找不到该路径对应的目标，请确认位置是否正确"
+            resolved = path.resolve(strict=True)
+        except (OSError, RuntimeError):
+            return None, "安全限制：无法安全解析目标路径（可能存在符号链接循环或损坏链接）"
+        if is_unc_path(str(resolved)):
+            return None, "安全限制：目标位于网络共享路径"
+        r_drive = _extract_local_drive(resolved)
+        if r_drive and _win_drive_type(f"{r_drive}\\") == DRIVE_REMOTE:
+            return None, "安全限制：目标位于网络映射盘，请改选本机固定硬盘"
+        if len(resolved.parts) > max_depth:
+            return None, "安全限制：解析后的目录层级过深"
+        return resolved, None
+
+    cur = path
+    tail: list[str] = []
+    found_ancestor: Path | None = None
+    for _ in range(max_depth):
+        try:
+            if os.path.lexists(str(cur)):
+                found_ancestor = cur
+                break
+        except OSError:
+            return None, "无法访问该路径"
+        if cur.parent == cur:
+            return None, "目标路径所在磁盘或根目录不存在"
+        tail.append(cur.name)
+        cur = cur.parent
+
+    if found_ancestor is None:
+        return None, "安全限制：目录层级过深"
+
+    try:
+        anc_resolved = found_ancestor.resolve(strict=True)
+    except (OSError, RuntimeError):
+        return None, "安全限制：无法安全解析目标目录（可能存在符号链接循环或损坏链接）"
+    if is_unc_path(str(anc_resolved)):
+        return None, "安全限制：目标目录指向网络共享路径"
+    r_drive = _extract_local_drive(anc_resolved)
+    if r_drive and _win_drive_type(f"{r_drive}\\") == DRIVE_REMOTE:
+        return None, "安全限制：目标目录指向网络映射盘，请改选本机固定硬盘"
+
+    final_path = anc_resolved
+    for seg in reversed(tail):
+        final_path = final_path / seg
+    if len(final_path.parts) > max_depth:
+        return None, "安全限制：解析后的目录层级过深"
+    return final_path, None
+
+
+_FORBIDDEN_DIR_COMPONENTS = frozenset({".git", "$recycle.bin", "system volume information"})
+
+
+def check_dangerous_target_dir(
+    target: Path,
+    repo_root: Path | None = None,
+    app_dir: Path | None = None,
+    *,
+    allow_portable_data_dir: Path | None = None,
+) -> str | None:
+    """Return a plain-Chinese reason if `target` points to a dangerous system, root, temp, or app/repo dir."""
+    try:
+        resolved = _strip_extended_local_prefix(Path(target).resolve())
+    except (OSError, RuntimeError):
+        return "安全限制：无法解析目标目录路径"
+
+    # 1. Drive / filesystem root (e.g. `C:\`, `D:\`, `/`)
+    if resolved.parent == resolved:
+        return "安全限制：不能直接使用磁盘根目录，请在盘符下选择或新建子文件夹"
+
+    # 2. Protected special components anywhere in path
+    for part in resolved.parts:
+        low_part = part.strip().lower()
+        if low_part in _FORBIDDEN_DIR_COMPONENTS:
+            if low_part == ".git":
+                return "安全限制：不能选择 Git 版本库内部目录（.git）"
+            return "安全限制：不能选择系统回收站或系统卷信息目录"
+
+    # 3. Protected OS system directories
+    protected_sys_dirs: list[Path] = []
+    if platform.system() == "Windows":
+        for env_key in ("SystemRoot", "WINDIR", "ProgramFiles", "ProgramFiles(x86)", "ProgramW6432", "ProgramData"):
+            val = normalize_qil_path_input(os.environ.get(env_key, ""))
+            if val:
+                try:
+                    protected_sys_dirs.append(_strip_extended_local_prefix(Path(val).resolve()))
+                except OSError:
+                    pass
+        if not any(p.name.lower() == "windows" for p in protected_sys_dirs):
+            protected_sys_dirs.append(Path(r"C:\Windows"))
+    else:
+        for sys_p in ("/bin", "/sbin", "/usr", "/etc", "/lib", "/lib64", "/boot", "/dev", "/proc", "/sys"):
+            protected_sys_dirs.append(Path(sys_p))
+
+    for sys_dir in protected_sys_dirs:
+        try:
+            if resolved == sys_dir or resolved.is_relative_to(sys_dir):
+                return "安全限制：不能选择系统受保护目录（如 Windows、Program Files 或 ProgramData），请改选独立文件夹"
+        except (OSError, ValueError):
+            continue
+
+    # 4. Exact OS temp root directory (`%TEMP%` / `%TMP%` / `/tmp`)
+    temp_roots: list[Path] = []
+    for raw_tmp in (os.environ.get("TEMP", ""), os.environ.get("TMP", ""), tempfile.gettempdir()):
+        clean_tmp = normalize_qil_path_input(raw_tmp)
+        if clean_tmp:
+            try:
+                temp_roots.append(_strip_extended_local_prefix(Path(clean_tmp).resolve()))
+            except OSError:
+                pass
+    for tmp_root in temp_roots:
+        if resolved == tmp_root:
+            return "安全限制：不能直接选择系统临时目录（%TEMP%）根目录，请改选独立的长期保存目录"
+
+    # 5. Repository / application installation directory (with explicit portable/managed exemption)
+    exempt_app_repo = False
+    if allow_portable_data_dir is not None:
+        try:
+            allowed_res = _strip_extended_local_prefix(Path(allow_portable_data_dir).resolve())
+            if resolved == allowed_res or resolved.is_relative_to(allowed_res):
+                exempt_app_repo = True
+        except (OSError, ValueError):
+            pass
+
+    if not exempt_app_repo:
+        for label, base_dir in (
+            ("代码仓库", repo_root or get_resource_root()),
+            ("软件程序", app_dir or get_app_dir(repo_root)),
+        ):
+            try:
+                base_res = _strip_extended_local_prefix(Path(base_dir).resolve())
+                if resolved == base_res or resolved.is_relative_to(base_res):
+                    return f"安全限制：不能选择{label}所在目录，请改选独立的本机文件夹"
+            except (OSError, ValueError):
+                continue
+
+    return None
 
 
 def normalize_qil_path_input(raw_path: str | Path | None) -> str:
@@ -190,28 +424,27 @@ def _describe_exe_path_error(
         return None
     if "\x00" in raw:
         return "路径包含非法空字符"
-    if raw.startswith(("\\\\", "//")):
+    if is_unc_path(raw):
         return f"安全限制：不允许使用网络共享路径，请选择本机硬盘上的 {exe_display}"
     try:
         p = Path(raw)
-        if not p.is_absolute() or p.drive.startswith("\\\\"):
+        is_abs = p.is_absolute() or is_extended_local_path(raw)
+        if not is_abs or (p.drive.startswith("\\\\") and not is_extended_local_path(raw)):
             return f"请填写完整绝对路径（例如 {example_zh}）"
-        if p.drive:
-            dtype = _win_drive_type(f"{p.drive}\\")
+        drive = _extract_local_drive(raw)
+        if drive:
+            dtype = _win_drive_type(f"{drive}\\")
             if dtype == DRIVE_REMOTE:
                 return "安全限制：不支持网络映射盘上的可执行文件，请移至本机固定硬盘"
-        if _has_junction_or_unc_ancestor(p):
-            return "安全限制：路径不能经过目录联接或网络共享目录"
         if not p.exists():
             return "找不到该路径对应的文件，请确认位置是否正确"
-        resolved = p.resolve(strict=True)
-        resolved_str = str(resolved)
-        if resolved_str.startswith(("\\\\", "//")) or resolved.drive.startswith("\\\\"):
-            return f"安全限制：目标文件位于网络路径，请选择本机硬盘上的 {exe_display}"
-        if resolved.drive:
-            dtype = _win_drive_type(f"{resolved.drive}\\")
-            if dtype == DRIVE_REMOTE:
+        resolved, res_err = _resolve_target_safely(p, must_exist=True)
+        if res_err or resolved is None:
+            if res_err and "网络共享" in res_err:
+                return f"安全限制：目标文件位于网络路径，请选择本机硬盘上的 {exe_display}"
+            if res_err and "网络映射盘" in res_err:
                 return "安全限制：不支持网络映射盘上的可执行文件，请移至本机固定硬盘"
+            return res_err or "无法安全解析该可执行文件路径"
         if resolved.is_dir():
             return f"填写的是文件夹路径，请指定到具体的 {exe_display} 文件"
         if not resolved.is_file():
@@ -265,12 +498,27 @@ def is_safe_sdcpp_path(raw_path: str | Path) -> bool:
     return describe_sdcpp_path_error(clean) is None
 
 
-def describe_models_dir_error(raw_dir: str | Path | None) -> str | None:
+def describe_models_dir_error(
+    raw_dir: str | Path | None,
+    *,
+    allow_portable_data_dir: Path | None = None,
+) -> str | None:
     clean = normalize_qil_path_input(raw_dir)
     if not clean:
         return None
-    if not _is_safe_models_dir(clean):
-        return "模型目录必须是本机固定硬盘上的绝对路径（不支持网络共享路径或目录联接）"
+    if "\x00" in clean:
+        return "目录路径包含非法空字符"
+    if is_unc_path(clean):
+        return "安全限制：模型目录不能位于网络共享路径，请选择本机固定硬盘上的目录"
+    p = Path(clean)
+    if not (p.is_absolute() or is_extended_local_path(clean)):
+        return "模型目录必须是本机固定硬盘上的完整绝对路径"
+    resolved, err = _resolve_target_safely(p, must_exist=False)
+    if err or resolved is None:
+        return err or "模型目录必须是本机固定硬盘上的绝对路径（不支持网络共享路径）"
+    danger = check_dangerous_target_dir(resolved, allow_portable_data_dir=allow_portable_data_dir)
+    if danger:
+        return danger
     return None
 
 
@@ -424,19 +672,37 @@ def collect_sdcpp_model_search_dirs(
     out: list[Path] = []
     seen: set[str] = set()
     for rd in raw_dirs:
-        if not rd:
+        if not rd or _is_unc_or_remote_path(rd):
             continue
         try:
             p = Path(rd)
             if not p.is_dir():
                 continue
-            key = str(p.resolve()).lower()
+            resolved = p.resolve(strict=True)
+            if _is_unc_or_remote_path(resolved):
+                continue
+            key = str(resolved).lower()
             if key not in seen:
                 seen.add(key)
-                out.append(p.resolve())
-        except OSError:
+                out.append(resolved)
+        except (OSError, RuntimeError):
             continue
     return out
+
+
+def _is_valid_weight_file(cand: Path, spec: dict[str, Any]) -> bool:
+    try:
+        if not cand.is_file():
+            return False
+        st_size = cand.stat().st_size
+        if st_size <= 0:
+            return False
+        expected_bytes = int(spec.get("expected_bytes") or 0)
+        if expected_bytes > 0 and st_size != expected_bytes:
+            return False
+        return True
+    except OSError:
+        return False
 
 
 def _find_weight_in_dirs(search_dirs: list[Path], spec: dict[str, Any]) -> Path | None:
@@ -444,11 +710,11 @@ def _find_weight_in_dirs(search_dirs: list[Path], spec: dict[str, Any]) -> Path 
     fname = str(spec["filename"])
     for base in search_dirs:
         for cand in (base / rel, base / fname):
-            try:
-                if cand.is_file() and cand.stat().st_size > 0:
+            if _is_valid_weight_file(cand, spec):
+                try:
                     return cand.resolve()
-            except OSError:
-                continue
+                except OSError:
+                    continue
     return None
 
 
@@ -612,6 +878,7 @@ def inspect_qil_doctor(qil_path: Path) -> dict[str, Any]:
         kwargs: dict[str, Any] = {}
         if platform.system() == "Windows":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        cwd_dir = str(qil_path.parent) if qil_path.parent.is_dir() else None
         res = subprocess.run(
             [str(qil_path), "doctor"],
             stdin=subprocess.DEVNULL,
@@ -621,6 +888,7 @@ def inspect_qil_doctor(qil_path: Path) -> dict[str, Any]:
             errors="replace",
             timeout=5,
             check=False,
+            cwd=cwd_dir,
             **kwargs,
         )
         combined = f"{res.stdout or ''}\n{res.stderr or ''}"
@@ -2039,39 +2307,15 @@ def test_cloud_connection(
     return out
 
 
-def _is_safe_models_dir(raw_dir: str) -> bool:
+def _is_safe_models_dir(
+    raw_dir: str,
+    *,
+    allow_portable_data_dir: Path | None = None,
+) -> bool:
     clean = normalize_qil_path_input(raw_dir)
-    if not clean or "\x00" in clean or clean.startswith(("\\\\", "//")):
+    if not clean:
         return False
-    p = Path(clean)
-    if not p.is_absolute() or p.drive.startswith("\\\\"):
-        return False
-    if _has_junction_or_unc_ancestor(p):
-        return False
-    if p.drive:
-        dtype = _win_drive_type(f"{p.drive}\\")
-        if dtype == DRIVE_REMOTE:
-            return False
-    # Resolve the deepest existing ancestor to block symlinks/reparse points leading to UNC or DRIVE_REMOTE
-    cur = p
-    for _ in range(64):
-        try:
-            if cur.exists():
-                resolved = cur.resolve(strict=True)
-                resolved_str = str(resolved)
-                if resolved_str.startswith(("\\\\", "//")) or resolved.drive.startswith("\\\\"):
-                    return False
-                if resolved.drive:
-                    dtype = _win_drive_type(f"{resolved.drive}\\")
-                    if dtype == DRIVE_REMOTE:
-                        return False
-                break
-        except OSError:
-            return False
-        if cur.parent == cur:
-            break
-        cur = cur.parent
-    return True
+    return describe_models_dir_error(clean, allow_portable_data_dir=allow_portable_data_dir) is None
 
 
 _SETUP_STEP_LABELS = {
@@ -2092,10 +2336,10 @@ def _friendly_setup_step(step_id: str, detail: str) -> str:
     return f"{step_id} {detail}".strip()
 
 
-def _measure_models_downloaded_gb(models_dir: Path) -> float:
+def _measure_models_downloaded_bytes(models_dir: Path) -> int:
     total = 0
     if not models_dir.is_dir():
-        return 0.0
+        return 0
     try:
         for p in models_dir.rglob("*"):
             if p.is_file() and p.suffix.lower() in (".safetensors", ".part"):
@@ -2105,7 +2349,11 @@ def _measure_models_downloaded_gb(models_dir: Path) -> float:
                     pass
     except OSError:
         pass
-    return round(total / (1024**3), 2)
+    return total
+
+
+def _measure_models_downloaded_gb(models_dir: Path) -> float:
+    return round(_measure_models_downloaded_bytes(models_dir) / (1024**3), 2)
 
 
 _MAX_SDCPP_ZIP_ENTRIES = 200
@@ -2114,21 +2362,75 @@ _MAX_SDCPP_ZIP_TOTAL_BYTES = 512 * 1024 * 1024
 _MAX_SDCPP_ZIP_RATIO = 100.0
 _MAX_UNKNOWN_DOWNLOAD_BYTES = 512 * 1024 * 1024
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
+_WIN_DISK_FULL_ERRORS = frozenset({39, 112})
+_WIN_PERMISSION_ERRORS = frozenset({5, 19, 32, 33})
+_WIN_MISSING_OR_NET_ERRORS = frozenset({2, 3, 15, 21, 53, 55, 64, 67, 1200, 1203, 1231, 1232})
+
+
+class _LocalDiskWriteError(RuntimeError):
+    """Non-retryable local disk / permission error during download."""
+
+
+class _DownloadSizeLimitError(RuntimeError):
+    """Raised when a streaming or decompressed download exceeds `max_allowed_bytes`."""
+
+
+class _Sha256MismatchError(RuntimeError):
+    """Raised when a completed download fails strict SHA-256 verification."""
+
+
+def _describe_local_disk_error(exc: OSError, target: Path) -> str:
+    err_no = getattr(exc, "errno", None)
+    winerr = getattr(exc, "winerror", None)
+    if err_no == errno.ENOSPC or winerr in _WIN_DISK_FULL_ERRORS:
+        return f"本地磁盘空间已满，无法继续写入 {target.name}，请先清理空间或改选其他盘符"
+    if isinstance(exc, PermissionError) or err_no in (errno.EACCES, errno.EPERM, errno.EROFS) or winerr in _WIN_PERMISSION_ERRORS:
+        return f"目标目录无写入权限或文件被占用（{target.name}），请检查目录权限或关闭占用程序"
+    if err_no in (errno.ENOENT, errno.ENODEV, errno.ENXIO) or winerr in _WIN_MISSING_OR_NET_ERRORS:
+        return f"目标目录不可访问或磁盘已断开连接（{target.name}），请检查磁盘连接状态"
+    return f"本地磁盘写入失败（{target.name}：{type(exc).__name__}），请检查磁盘空间与权限"
+
+
+def _iter_bounded_response_chunks(
+    resp: Any,
+    *,
+    max_bytes: int,
+    cancel_event: threading.Event | None = None,
+    is_partial_206: bool = False,
+    chunk_size: int = 262_144,
+) -> Iterator[bytes]:
+    """Stream HTTP response bytes with strict decompression-bomb protection (`W-01`)."""
+    from app import cloud_http
+
+    hdrs = getattr(resp, "headers", None) or {}
+    ce = str(hdrs.get("Content-Encoding") or hdrs.get("content-encoding") or "").strip().lower()
+    if is_partial_206 and ce not in ("", "identity"):
+        raise RuntimeError(f"断点续传响应使用了不支持的压缩编码（{ce}），已安全中止")
+
+    emitted = 0
+    try:
+        for chunk in cloud_http.iter_decoded_response_chunks(
+            resp,
+            chunk_size=chunk_size,
+            max_decompressed_bytes=max(1, int(max_bytes)),
+            cancel_event=cancel_event,
+        ):
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("已取消下载")
+            if not chunk:
+                continue
+            emitted += len(chunk)
+            if emitted > max_bytes:
+                raise _DownloadSizeLimitError(f"下载体积超出安全上限（上限 {max_bytes} 字节）")
+            yield chunk
+    except RuntimeError as exc:
+        if "超出安全上限" in str(exc):
+            raise _DownloadSizeLimitError(str(exc)) from exc
+        raise
 
 
 def _replace_file_with_retry(src: Path, dst: Path, *, attempts: int = 8) -> None:
-    last_err: OSError | None = None
-    for attempt in range(attempts):
-        try:
-            os.replace(src, dst)
-            return
-        except OSError as exc:
-            if not (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32, 33)):
-                raise
-            last_err = exc
-            time.sleep(0.02 * (attempt + 1))
-    if last_err is not None:
-        raise last_err
+    replace_file_with_retry(src, dst, retries=attempts, base_delay=0.02)
 
 
 def _sha256_file(path: Path) -> str:
@@ -2147,18 +2449,7 @@ def _norm_zip_entry_key(name: str) -> str:
 
 
 def _unlink_file_with_retry(path: Path, *, attempts: int = 8) -> None:
-    last_err: OSError | None = None
-    for attempt in range(attempts):
-        try:
-            path.unlink(missing_ok=True)
-            return
-        except OSError as exc:
-            if not (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32, 33)):
-                raise
-            last_err = exc
-            time.sleep(0.02 * (attempt + 1))
-    if last_err is not None:
-        raise last_err
+    unlink_file_with_retry(path, retries=attempts, base_delay=0.02, missing_ok=True, ignore_errors=False)
 
 
 def _commit_staged_files_atomic(
@@ -2171,12 +2462,14 @@ def _commit_staged_files_atomic(
     cancel_msg: str = "已取消解压",
 ) -> None:
     """Move staged files into `dst_resolved` with executable-last ordering and rollback on failure/cancel."""
+    _ = staging_resolved
     if cancel_event is not None and cancel_event.is_set():
         raise InterruptedError(cancel_msg)
     ordered = [f for f in staged_files if f.name != exe_staged_name] + [
         f for f in staged_files if f.name == exe_staged_name
     ]
-    backup_dir = Path(tempfile.mkdtemp(prefix=".rollback_bak_", dir=str(staging_resolved.parent)))
+    # Keep rollback backup INSIDE `dst_resolved` so read-only parents (e.g. `C:\`) never cause WinError 5 (W-08).
+    backup_dir = Path(tempfile.mkdtemp(prefix=".rollback_bak_", dir=str(dst_resolved)))
     replaced_backups: list[tuple[Path, Path]] = []
     created_targets: list[Path] = []
     try:
@@ -2185,7 +2478,7 @@ def _commit_staged_files_atomic(
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError(cancel_msg)
                 dst_file = dst_resolved / src_file.name
-                if _has_junction_or_unc_ancestor(dst_file):
+                if _is_leaf_link_or_junction(dst_file):
                     raise ValueError(f"目标路径包含不安全的符号链接或目录联接：{dst_file.name}")
                 if dst_file.is_dir():
                     raise ValueError(f"目标路径已被同名文件夹占用：{dst_file.name}")
@@ -2226,11 +2519,13 @@ def _extract_sdcpp_zip_safe(
     target_names = allowed_exe_names if allowed_exe_names is not None else ALLOWED_SDCPP_NAMES
     if cancel_event is not None and cancel_event.is_set():
         raise InterruptedError("已取消引擎解压")
-    if _has_junction_or_unc_ancestor(dst_dir):
-        raise ValueError("安全限制：解压目标目录不能经过符号链接、目录联接或网络共享路径")
+    resolved_check, res_err = _resolve_target_safely(dst_dir, must_exist=False)
+    if res_err or resolved_check is None:
+        raise ValueError(res_err or "安全限制：解压目标目录不安全")
     dst_dir.mkdir(parents=True, exist_ok=True)
-    dst_resolved = dst_dir.resolve()
-    staging_dir = Path(tempfile.mkdtemp(prefix=".sdcpp_extract_", dir=str(dst_resolved.parent)))
+    dst_resolved = dst_dir.resolve(strict=True)
+    # Create staging dir INSIDE `dst_resolved` (not `dst_resolved.parent`) so read-only parent dirs work (W-08).
+    staging_dir = Path(tempfile.mkdtemp(prefix=".sdcpp_extract_", dir=str(dst_resolved)))
     staging_resolved = staging_dir.resolve()
     exe_staged_name: str | None = None
     try:
@@ -2359,11 +2654,12 @@ def _extract_ffmpeg_zip_safe(
 
     if cancel_event is not None and cancel_event.is_set():
         raise InterruptedError("已取消 FFmpeg 解压")
-    if _has_junction_or_unc_ancestor(dst_dir):
-        raise ValueError("安全限制：FFmpeg 解压目标目录不能经过符号链接、目录联接或网络共享路径")
+    resolved_check, res_err = _resolve_target_safely(dst_dir, must_exist=False)
+    if res_err or resolved_check is None:
+        raise ValueError(res_err or "安全限制：FFmpeg 解压目标目录不安全")
     dst_dir.mkdir(parents=True, exist_ok=True)
-    dst_resolved = dst_dir.resolve()
-    staging_dir = Path(tempfile.mkdtemp(prefix=".ffmpeg_extract_", dir=str(dst_resolved.parent)))
+    dst_resolved = dst_dir.resolve(strict=True)
+    staging_dir = Path(tempfile.mkdtemp(prefix=".ffmpeg_extract_", dir=str(dst_resolved)))
     staging_resolved = staging_dir.resolve()
     exe_staged_name: str | None = None
     try:
@@ -2593,12 +2889,16 @@ class LocalSetupRunner:
         if speed not in ("turbo", "base"):
             speed = "turbo"
         clean_models = normalize_qil_path_input(models_dir)
-        if not _is_safe_models_dir(clean_models):
-            raise ValueError("模型保存目录必须是本机固定硬盘上的绝对路径（不支持网络共享路径）")
+        models_err = describe_models_dir_error(clean_models)
+        if models_err:
+            raise ValueError(models_err)
         clean_runtime = normalize_qil_path_input(runtime_dir) if runtime_dir else ""
-        if clean_runtime and not _is_safe_models_dir(clean_runtime):
-            raise ValueError("运行环境保存目录必须是本机固定硬盘上的绝对路径（不支持网络共享路径）")
+        if clean_runtime:
+            rt_err = describe_models_dir_error(clean_runtime)
+            if rt_err:
+                raise ValueError(rt_err)
 
+        initial_dl_gb = _measure_models_downloaded_gb(Path(clean_models))
         th = threading.Thread(
             target=self._run,
             args=(qil_path, clean_models, clean_runtime, source, speed),
@@ -2620,7 +2920,7 @@ class LocalSetupRunner:
                 "progressPct": 3,
                 "stepsDone": 0,
                 "stepsTotal": 7,
-                "downloadedGb": _measure_models_downloaded_gb(Path(clean_models)),
+                "downloadedGb": initial_dl_gb,
                 "runtimeDir": clean_runtime,
                 "modelsDir": clean_models,
                 "qilPath": str(qil_path),
@@ -2690,11 +2990,13 @@ class LocalSetupRunner:
             models_path.mkdir(parents=True, exist_ok=True)
             if runtime_dir:
                 Path(runtime_dir).mkdir(parents=True, exist_ok=True)
+            qil_cwd = str(qil_path.parent) if qil_path.parent.is_dir() else None
             proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT,
+                cwd=qil_cwd,
                 env=env,
                 **kwargs,
             )
@@ -2828,6 +3130,7 @@ class LocalSetupRunner:
                     )
             elif proc.returncode == 0:
                 _log.info("qil setup completed")
+                final_dl_gb = _measure_models_downloaded_gb(models_path)
                 with self._lock:
                     self._state.update(
                         running=False,
@@ -2835,7 +3138,7 @@ class LocalSetupRunner:
                         status="completed",
                         progressPct=100,
                         stepsDone=7,
-                        downloadedGb=_measure_models_downloaded_gb(models_path),
+                        downloadedGb=final_dl_gb,
                         modelsDir=str(models_path),
                         runtimeDir=runtime_dir,
                         qilPath=str(qil_path),
@@ -2901,15 +3204,18 @@ class LocalSetupRunner:
         if speed not in ("turbo", "base"):
             speed = "turbo"
         clean_base = normalize_qil_path_input(install_dir)
-        if not _is_safe_models_dir(clean_base):
-            raise ValueError("安装目录必须是本机固定硬盘上的绝对路径（不支持网络共享路径）")
+        base_err = describe_models_dir_error(clean_base)
+        if base_err:
+            raise ValueError(base_err)
         base_path = Path(clean_base)
         clean_models = normalize_qil_path_input(models_dir) if models_dir else str(base_path / "models")
-        if not _is_safe_models_dir(clean_models):
-            raise ValueError("模型保存目录必须是本机固定硬盘上的绝对路径（不支持网络共享路径）")
+        models_err = describe_models_dir_error(clean_models)
+        if models_err:
+            raise ValueError(models_err)
         clean_sdcpp_dir = normalize_qil_path_input(sdcpp_dir) if sdcpp_dir else str(base_path / "sdcpp")
-        if not _is_safe_models_dir(clean_sdcpp_dir):
-            raise ValueError("引擎保存目录必须是本机固定硬盘上的绝对路径（不支持网络共享路径）")
+        sdcpp_err = describe_models_dir_error(clean_sdcpp_dir)
+        if sdcpp_err:
+            raise ValueError(sdcpp_err)
         if existing_sdcpp is None and platform.system() != "Windows" and not zip_url_override:
             raise ValueError("当前一键下载低显存引擎仅内置 Windows Vulkan 版本；macOS/Linux 请先手动安装 sd-cli 后指定路径")
 
@@ -2924,13 +3230,26 @@ class LocalSetupRunner:
             spec = SDCPP_MODEL_FILES[mk]
             already_path = str(existing_map.get(f"{mk}_path") or "").strip()
             dest = Path(clean_models) / str(spec["rel"])
-            if already_path and Path(already_path).is_file() and Path(already_path).stat().st_size > 0:
+            pin_sha = str(spec.get("sha256") or "").strip().lower()
+
+            def _is_complete_weight(cand: Path) -> bool:
+                if not _is_valid_weight_file(cand, spec):
+                    return False
+                if pin_sha:
+                    try:
+                        return _sha256_file(cand) == pin_sha
+                    except OSError:
+                        return False
+                return True
+
+            if already_path and _is_complete_weight(Path(already_path)):
                 continue
-            if dest.is_file() and dest.stat().st_size > 0:
+            if _is_complete_weight(dest):
                 continue
             tasks.append((mk, str(spec["label"]), dest, int(spec["expected_bytes"])))
 
         total_steps = max(1, len(tasks))
+        initial_dl_gb = _measure_models_downloaded_gb(Path(clean_models))
         th = threading.Thread(
             target=self._run_sdcpp,
             args=(
@@ -2960,7 +3279,7 @@ class LocalSetupRunner:
                 "progressPct": 2,
                 "stepsDone": 0,
                 "stepsTotal": total_steps,
-                "downloadedGb": _measure_models_downloaded_gb(Path(clean_models)),
+                "downloadedGb": initial_dl_gb,
                 "runtimeDir": clean_sdcpp_dir,
                 "modelsDir": clean_models,
                 "qilPath": "",
@@ -3000,7 +3319,11 @@ class LocalSetupRunner:
         from app import cloud_http
         from app.backends import _is_loopback_host, _safe_http_stream
 
-        dest_path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            dest_path.parent.mkdir(parents=True, exist_ok=True)
+        except OSError as disk_exc:
+            raise RuntimeError(_describe_local_disk_error(disk_exc, dest_path)) from disk_exc
+
         part_path = dest_path.with_suffix(dest_path.suffix + ".part")
         validator_path = part_path.with_suffix(part_path.suffix + ".validator")
         max_attempts = 6
@@ -3008,6 +3331,15 @@ class LocalSetupRunner:
         pin_sha256 = (expected_sha256 or "").strip().lower()
         init_host = (urllib.parse.urlparse(url).hostname or "").lower()
         allow_loopback_origin = init_host in ("127.0.0.1", "localhost", "::1")
+
+        # Precompute baseline downloaded bytes ONCE outside lock so the stream loop never runs rglob("*") under lock (B-23).
+        base_models_bytes = _measure_models_downloaded_bytes(models_dir)
+        dest_counts_in_models = False
+        try:
+            if models_dir.is_dir():
+                dest_counts_in_models = dest_path.resolve().is_relative_to(models_dir.resolve())
+        except OSError:
+            dest_counts_in_models = False
 
         def _read_validator() -> str:
             try:
@@ -3023,15 +3355,15 @@ class LocalSetupRunner:
             token = etag if (etag and not etag.startswith("W/")) else last_mod
             if token:
                 try:
-                    validator_path.write_text(token, encoding="utf-8")
+                    atomic_write_text(validator_path, token, encoding="utf-8", fsync=True)
                 except OSError:
                     pass
             else:
-                validator_path.unlink(missing_ok=True)
+                unlink_file_with_retry(validator_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
 
         def _clear_part_and_validator() -> None:
-            part_path.unlink(missing_ok=True)
-            validator_path.unlink(missing_ok=True)
+            unlink_file_with_retry(part_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+            unlink_file_with_retry(validator_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
 
         def _parse_content_length(raw_val: str | None) -> int:
             try:
@@ -3042,11 +3374,17 @@ class LocalSetupRunner:
         def _verify_sha256_or_unlink(target: Path) -> None:
             if not pin_sha256:
                 return
-            actual_hash = _sha256_file(target)
+            if not re.fullmatch(r"[0-9a-f]{64}", pin_sha256):
+                _clear_part_and_validator()
+                raise _Sha256MismatchError(f"文件 SHA-256 校验配置无效（{dest_path.name}），已中止安装")
+            try:
+                actual_hash = _sha256_file(target)
+            except OSError as disk_exc:
+                raise _LocalDiskWriteError(_describe_local_disk_error(disk_exc, target)) from disk_exc
             if actual_hash != pin_sha256:
-                target.unlink(missing_ok=True)
-                validator_path.unlink(missing_ok=True)
-                raise RuntimeError(f"文件 SHA-256 校验失败（{dest_path.name}），已移除损坏或被篡改的文件")
+                unlink_file_with_retry(target, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+                unlink_file_with_retry(validator_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+                raise _Sha256MismatchError(f"文件 SHA-256 校验失败（{dest_path.name}），已移除损坏或被篡改的文件")
 
         def _open_checked_stream(cur_start_url: str, req_headers: dict[str, str]):
             cur_url = cur_start_url
@@ -3091,7 +3429,10 @@ class LocalSetupRunner:
         for attempt in range(max_attempts):
             if self._cancel.is_set():
                 raise InterruptedError("已取消下载")
-            existing_size = part_path.stat().st_size if part_path.is_file() else 0
+            try:
+                existing_size = part_path.stat().st_size if part_path.is_file() else 0
+            except OSError as disk_exc:
+                raise RuntimeError(_describe_local_disk_error(disk_exc, part_path)) from disk_exc
             saved_validator = _read_validator() if existing_size > 0 else ""
             if existing_size > 0 and expected_bytes > 0 and existing_size > expected_bytes:
                 _clear_part_and_validator()
@@ -3100,7 +3441,11 @@ class LocalSetupRunner:
             if existing_size > 0 and expected_bytes <= 0 and not saved_validator:
                 _clear_part_and_validator()
                 existing_size = 0
-            headers = {"User-Agent": "NaiwaStudio/2.0"}
+            other_models_bytes = max(0, base_models_bytes - existing_size) if dest_counts_in_models else base_models_bytes
+            headers = {
+                "User-Agent": "NaiwaStudio/2.0",
+                "Accept-Encoding": "identity",
+            }
             if existing_size > 0:
                 headers["Range"] = f"bytes={existing_size}-"
                 if saved_validator:
@@ -3119,8 +3464,11 @@ class LocalSetupRunner:
                         last_err = RuntimeError("续传范围无效 (HTTP 416)")
                         continue
                     _verify_sha256_or_unlink(part_path)
-                    _replace_file_with_retry(part_path, dest_path)
-                    validator_path.unlink(missing_ok=True)
+                    try:
+                        _replace_file_with_retry(part_path, dest_path)
+                    except OSError as disk_exc:
+                        raise _LocalDiskWriteError(_describe_local_disk_error(disk_exc, dest_path)) from disk_exc
+                    unlink_file_with_retry(validator_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                     return
 
                 max_allowed_bytes = expected_bytes if expected_bytes > 0 else _MAX_UNKNOWN_DOWNLOAD_BYTES
@@ -3144,7 +3492,7 @@ class LocalSetupRunner:
                     if cr_total > max_allowed_bytes or (cr_end + 1) > max_allowed_bytes:
                         _clear_part_and_validator()
                         decl = cr_total if cr_total > max_allowed_bytes else (cr_end + 1)
-                        raise RuntimeError(f"下载体积超出安全上限（声明 {decl} 字节，上限 {max_allowed_bytes} 字节）")
+                        raise _DownloadSizeLimitError(f"下载体积超出安全上限（声明 {decl} 字节，上限 {max_allowed_bytes} 字节）")
                     mode = "ab"
                     received = existing_size
                     content_len = _parse_content_length(resp.headers.get("Content-Length"))
@@ -3165,7 +3513,7 @@ class LocalSetupRunner:
                     content_len = _parse_content_length(resp.headers.get("Content-Length"))
                     if content_len > max_allowed_bytes:
                         _clear_part_and_validator()
-                        raise RuntimeError(f"下载体积超出安全上限（声明 {content_len} 字节，上限 {max_allowed_bytes} 字节）")
+                        raise _DownloadSizeLimitError(f"下载体积超出安全上限（声明 {content_len} 字节，上限 {max_allowed_bytes} 字节）")
                     if expected_bytes > 0 and content_len > 0 and content_len != expected_bytes:
                         _clear_part_and_validator()
                         raise RuntimeError(f"响应文件大小与预期不一致（声明 {content_len} 字节，期望 {expected_bytes} 字节）")
@@ -3179,48 +3527,89 @@ class LocalSetupRunner:
 
                 last_tick = 0.0
                 oversized = False
-                with open(part_path, mode) as fh:
-                    for chunk in resp.iter_content(chunk_size=262_144):
-                        if self._cancel.is_set():
-                            raise InterruptedError("已取消下载")
-                        if not chunk:
-                            continue
-                        received += len(chunk)
-                        if received > max_allowed_bytes:
+                stream_budget = max(0, max_allowed_bytes - received)
+                try:
+                    fh = open(part_path, mode)
+                except OSError as disk_exc:
+                    raise _LocalDiskWriteError(_describe_local_disk_error(disk_exc, part_path)) from disk_exc
+
+                try:
+                    with fh:
+                        try:
+                            for chunk in _iter_bounded_response_chunks(
+                                resp,
+                                max_bytes=stream_budget,
+                                cancel_event=self._cancel,
+                                is_partial_206=(resp.status_code == 206),
+                                chunk_size=262_144,
+                            ):
+                                if self._cancel.is_set():
+                                    raise InterruptedError("已取消下载")
+                                if not chunk:
+                                    continue
+                                received += len(chunk)
+                                if received > max_allowed_bytes:
+                                    oversized = True
+                                    break
+                                try:
+                                    fh.write(chunk)
+                                except OSError as disk_exc:
+                                    raise _LocalDiskWriteError(_describe_local_disk_error(disk_exc, part_path)) from disk_exc
+                                now_t = time.time()
+                                if now_t - last_tick >= 0.25:
+                                    last_tick = now_t
+                                    frac = min(1.0, received / total_bytes) if total_bytes > 0 else 0.0
+                                    pct = min(98, int(base_pct + span_pct * frac))
+                                    got_mb = received / (1024 * 1024)
+                                    tot_txt = f" / {total_bytes / (1024 * 1024):.0f} MB" if total_bytes > 0 else ""
+                                    dl_gb = round(
+                                        ((other_models_bytes + received) if dest_counts_in_models else base_models_bytes)
+                                        / (1024**3),
+                                        2,
+                                    )
+                                    with self._lock:
+                                        self._state["progressPct"] = max(self._state["progressPct"], pct)
+                                        self._state["downloadedGb"] = dl_gb
+                                        self._state["stageText"] = f"正在下载 {label}（{got_mb:.1f} MB{tot_txt}）…"
+                                        self._state["lastLine"] = f"download {dest_path.name} {got_mb:.1f}MB"
+                        except _DownloadSizeLimitError:
                             oversized = True
-                            break
-                        fh.write(chunk)
-                        now_t = time.time()
-                        if now_t - last_tick >= 0.25:
-                            last_tick = now_t
-                            frac = min(1.0, received / total_bytes) if total_bytes > 0 else 0.0
-                            pct = min(98, int(base_pct + span_pct * frac))
-                            got_mb = received / (1024 * 1024)
-                            tot_txt = f" / {total_bytes / (1024 * 1024):.0f} MB" if total_bytes > 0 else ""
-                            with self._lock:
-                                self._state["progressPct"] = max(self._state["progressPct"], pct)
-                                self._state["downloadedGb"] = _measure_models_downloaded_gb(models_dir)
-                                self._state["stageText"] = f"正在下载 {label}（{got_mb:.1f} MB{tot_txt}）…"
-                                self._state["lastLine"] = f"download {dest_path.name} {got_mb:.1f}MB"
-                    if not oversized:
-                        fh.flush()
-                        os.fsync(fh.fileno())
+                        if not oversized:
+                            try:
+                                fh.flush()
+                                os.fsync(fh.fileno())
+                            except OSError as disk_exc:
+                                raise _LocalDiskWriteError(_describe_local_disk_error(disk_exc, part_path)) from disk_exc
+                finally:
+                    pass
 
                 if oversized:
                     _clear_part_and_validator()
-                    raise RuntimeError(f"下载体积超出安全上限（已收 {received} 字节，上限 {max_allowed_bytes} 字节）")
+                    raise _DownloadSizeLimitError(f"下载体积超出安全上限（已收 {received} 字节，上限 {max_allowed_bytes} 字节）")
 
-                actual_size = part_path.stat().st_size if part_path.is_file() else 0
+                try:
+                    actual_size = part_path.stat().st_size if part_path.is_file() else 0
+                except OSError as disk_exc:
+                    raise _LocalDiskWriteError(_describe_local_disk_error(disk_exc, part_path)) from disk_exc
                 if expected_bytes > 0 and actual_size != expected_bytes:
                     raise RuntimeError(f"文件大小校验不一致（已收 {actual_size} 字节，期望 {expected_bytes} 字节）")
                 if total_bytes > 0 and actual_size < total_bytes:
                     raise RuntimeError(f"下载未完成（已收 {actual_size} 字节，期望 {total_bytes} 字节）")
                 _verify_sha256_or_unlink(part_path)
-                _replace_file_with_retry(part_path, dest_path)
-                validator_path.unlink(missing_ok=True)
+                try:
+                    _replace_file_with_retry(part_path, dest_path)
+                except OSError as disk_exc:
+                    raise _LocalDiskWriteError(_describe_local_disk_error(disk_exc, dest_path)) from disk_exc
+                unlink_file_with_retry(validator_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                 return
             except InterruptedError:
                 raise
+            except _LocalDiskWriteError as disk_err:
+                raise RuntimeError(str(disk_err)) from disk_err
+            except _Sha256MismatchError as sha_err:
+                raise RuntimeError(str(sha_err)) from sha_err
+            except _DownloadSizeLimitError as lim_err:
+                raise RuntimeError(str(lim_err)) from lim_err
             except Exception as exc:
                 last_err = exc
                 if attempt + 1 >= max_attempts:
@@ -3277,7 +3666,7 @@ class LocalSetupRunner:
                     try:
                         final_sdcpp_exe = _extract_sdcpp_zip_safe(dest_path, sdcpp_dir, cancel_event=self._cancel)
                     finally:
-                        dest_path.unlink(missing_ok=True)
+                        unlink_file_with_retry(dest_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                 else:
                     spec = SDCPP_MODEL_FILES[kind]
                     url = model_url_builder(spec, source) if callable(model_url_builder) else _build_sdcpp_model_url(spec, source)
@@ -3293,15 +3682,17 @@ class LocalSetupRunner:
                     )
 
                 done_bytes_before += max(1, expected_bytes)
+                step_dl_gb = _measure_models_downloaded_gb(models_path)
                 with self._lock:
                     self._state["stepsDone"] = idx + 1
                     self._state["stepsTotal"] = total_steps
                     self._state["progressPct"] = max(self._state["progressPct"], min(99, int(2.0 + 96.0 * (done_bytes_before / total_bytes_all))))
-                    self._state["downloadedGb"] = _measure_models_downloaded_gb(models_path)
+                    self._state["downloadedGb"] = step_dl_gb
                     if final_sdcpp_exe is not None:
                         self._state["sdcppPath"] = str(final_sdcpp_exe)
 
             _log.info("sdcpp setup completed steps=%d", total_steps)
+            final_dl_gb = _measure_models_downloaded_gb(models_path)
             with self._lock:
                 self._state.update(
                     running=False,
@@ -3310,7 +3701,7 @@ class LocalSetupRunner:
                     progressPct=100,
                     stepsDone=total_steps,
                     stepsTotal=total_steps,
-                    downloadedGb=_measure_models_downloaded_gb(models_path),
+                    downloadedGb=final_dl_gb,
                     modelsDir=str(models_path),
                     runtimeDir=str(sdcpp_dir),
                     qilPath="",
@@ -3345,6 +3736,8 @@ class LocalSetupRunner:
         install_dir: str | None = None,
         *,
         data_dir: Path | None = None,
+        state_dir: Path | None = None,
+        repo_root: Path | None = None,
         zip_url_override: str | None = None,
         expected_sha256: str | None = None,
         checksums_url_override: str | None = None,
@@ -3352,10 +3745,17 @@ class LocalSetupRunner:
         """Download and safely extract the LGPL-2.1+ Windows FFmpeg build on demand."""
         from app.video_transcoder import normalize_ffmpeg_path_input
 
-        default_dir = (data_dir or get_default_data_dir()) / "tools" / "ffmpeg"
-        clean_dir = normalize_ffmpeg_path_input(install_dir) if install_dir else str(default_dir)
-        if not _is_safe_models_dir(clean_dir):
-            raise ValueError("FFmpeg 安装目录必须是本机固定硬盘上的绝对路径（不支持网络共享路径）")
+        eff_state_dir = (state_dir or get_app_state_root(repo_root)).resolve()
+        default_dir = eff_state_dir / "tools" / "ffmpeg"
+        used_default = not bool(install_dir and str(install_dir).strip())
+        clean_dir = str(default_dir) if used_default else normalize_ffmpeg_path_input(install_dir)
+        ff_err = describe_models_dir_error(
+            clean_dir,
+            allow_portable_data_dir=(eff_state_dir if used_default else None),
+        )
+        if ff_err:
+            raise ValueError(ff_err)
+        _ = data_dir  # retained for backwards-compatible signature; managed tools now live under state_dir/tools/ffmpeg
         if platform.system() != "Windows" and not zip_url_override:
             raise ValueError("当前一键下载 FFmpeg 仅内置 Windows 版本；macOS/Linux 请先使用系统包管理器安装 ffmpeg 后自动探测")
 
@@ -3436,7 +3836,7 @@ class LocalSetupRunner:
                     "GET",
                     cur_url,
                     pinned_ip=safe_ips[0],
-                    headers={"User-Agent": "NaiwaStudio/2.0"},
+                    headers={"User-Agent": "NaiwaStudio/2.0", "Accept-Encoding": "identity"},
                     allow_loopback=cur_allow_loopback,
                     timeout=(5, 10),
                 ) as resp:
@@ -3447,13 +3847,21 @@ class LocalSetupRunner:
                         return None
                     chunks: list[bytes] = []
                     total = 0
-                    for chunk in resp.iter_content(chunk_size=16384):
-                        if self._cancel.is_set():
-                            raise InterruptedError("已取消下载")
-                        total += len(chunk)
-                        if total > 512 * 1024:
-                            return None
-                        chunks.append(chunk)
+                    try:
+                        for chunk in _iter_bounded_response_chunks(
+                            resp,
+                            max_bytes=512 * 1024,
+                            cancel_event=self._cancel,
+                            chunk_size=16384,
+                        ):
+                            if self._cancel.is_set():
+                                raise InterruptedError("已取消下载")
+                            total += len(chunk)
+                            if total > 512 * 1024:
+                                return None
+                            chunks.append(chunk)
+                    except _DownloadSizeLimitError:
+                        return None
                     ct = resp.headers.get("Content-Type", "") if getattr(resp, "headers", None) else ""
                     body = cloud_http.decode_bytes_with_charset(b"".join(chunks), ct)
                     for line in body.splitlines():
@@ -3505,7 +3913,7 @@ class LocalSetupRunner:
                 self._state["stageText"] = "正在校验并解压 FFmpeg 可执行文件…"
                 self._state["progressPct"] = 90
             exe_path = _extract_ffmpeg_zip_safe(zip_path, target_dir, cancel_event=self._cancel)
-            zip_path.unlink(missing_ok=True)
+            unlink_file_with_retry(zip_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             if self._cancel.is_set():
                 raise InterruptedError("已取消 FFmpeg 安装")
             with self._lock:
@@ -3526,7 +3934,7 @@ class LocalSetupRunner:
                 )
             self._notify_complete()
         except InterruptedError:
-            zip_path.unlink(missing_ok=True)
+            unlink_file_with_retry(zip_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             with self._lock:
                 self._state.update(
                     running=False,
@@ -3536,7 +3944,7 @@ class LocalSetupRunner:
                 )
         except Exception as exc:
             _log.exception("ffmpeg setup failed: %s", exc)
-            zip_path.unlink(missing_ok=True)
+            unlink_file_with_retry(zip_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             with self._lock:
                 self._state.update(
                     running=False,
@@ -3552,6 +3960,7 @@ def inspect_environment(
     settings: dict[str, Any] | None = None,
     data_dir: Path | None = None,
     app_dir: Path | None = None,
+    state_dir: Path | None = None,
 ) -> dict[str, Any]:
     cfg = settings or {}
     local_backend_mode = str(cfg.get("local_backend_mode") or "auto").strip()
@@ -3612,16 +4021,19 @@ def inspect_environment(
     seen_dirs: set[str] = set()
 
     def _add_model_dir(d: str) -> None:
-        if not d:
+        if not d or _is_unc_or_remote_path(d):
             return
         try:
             p = Path(d)
             if p.is_dir():
-                key = str(p.resolve()).lower()
+                resolved = p.resolve(strict=True)
+                if _is_unc_or_remote_path(resolved):
+                    return
+                key = str(resolved).lower()
                 if key not in seen_dirs:
                     seen_dirs.add(key)
-                    model_dirs_found.append(str(p.resolve()))
-        except OSError:
+                    model_dirs_found.append(str(resolved))
+        except (OSError, RuntimeError):
             pass
 
     if qil_models_dir:
@@ -3801,12 +4213,12 @@ def inspect_environment(
     sdcpp_bundled = bool(sdcpp_path is not None and sdcpp_path.is_relative_to(base_app_dir))
 
     rec_base_dir = (
-        f"{disk['recommended_drive']}qwen-image-local"
+        str(Path(disk["recommended_drive"]) / "qwen-image-local")
         if platform.system() == "Windows"
-        else str(Path.home() / "qwen-image-local")
+        else str((safe_home_dir() or repo_root) / "qwen-image-local")
     )
     def _is_dir_safe(raw_path: str) -> bool:
-        if not raw_path:
+        if not raw_path or _is_unc_or_remote_path(raw_path):
             return False
         try:
             return Path(raw_path).is_dir()
@@ -3820,19 +4232,36 @@ def inspect_environment(
     else:
         rec_models_dir = str(Path(rec_base_dir) / "models")
     qil_runtime_dir = str(qil_doctor.get("runtime_dir") or "").strip() if qil_doctor else ""
+    configured_qil_runtime = normalize_qil_path_input(cfg.get("local_qil_runtime_dir"))
+    effective_qil_runtime_dir = configured_qil_runtime or qil_runtime_dir
     rec_runtime_dir = (
-        qil_runtime_dir
-        if _is_dir_safe(qil_runtime_dir)
+        effective_qil_runtime_dir
+        if _is_dir_safe(effective_qil_runtime_dir)
         else str(Path(rec_base_dir) / "runtime")
     )
 
     from app.video_transcoder import find_ffmpeg_executable
 
+    eff_state_dir = (state_dir or get_app_state_root(repo_root, app_dir=app_dir)).resolve()
+    ff_kwargs: dict[str, Any] = {"data_dir": data_dir, "app_dir": app_dir}
+    try:
+        ff_sig = inspect.signature(find_ffmpeg_executable)
+        if "state_dir" in ff_sig.parameters:
+            ff_kwargs["state_dir"] = eff_state_dir
+    except (TypeError, ValueError):
+        pass
     ffmpeg_exe = find_ffmpeg_executable(
         str(cfg.get("ffmpeg_path") or "").strip() or None,
-        data_dir=data_dir,
-        app_dir=app_dir,
+        **ff_kwargs,
     )
+    if ffmpeg_exe is None:
+        # Also detect managed FFmpeg under `state_dir/tools/ffmpeg` (alongside legacy `<data_dir>/tools/ffmpeg`).
+        ff_names = ("ffmpeg.exe", "ffmpeg") if platform.system() == "Windows" else ("ffmpeg", "ffmpeg.exe")
+        for ff_name in ff_names:
+            cand_ff = eff_state_dir / "tools" / "ffmpeg" / ff_name
+            if describe_ffmpeg_path_error(cand_ff) is None and cand_ff.is_file():
+                ffmpeg_exe = cand_ff.resolve()
+                break
     video_configured = bool(
         str(cfg.get("video_api_base") or "").strip()
         and (
@@ -3875,6 +4304,7 @@ def inspect_environment(
         "local_ready": local_ready,
         "qil_path": str(qil_path) if qil_path else None,
         "qil_doctor": qil_doctor,
+        "local_qil_runtime_dir": effective_qil_runtime_dir,
         "recommended_install_dir": rec_base_dir,
         "recommended_runtime_dir": rec_runtime_dir,
         "recommended_models_dir": rec_models_dir,

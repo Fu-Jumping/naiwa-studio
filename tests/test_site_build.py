@@ -139,6 +139,66 @@ class TestSiteBuild(unittest.TestCase):
         self.assertIn('ev.key === "End"', js)
 
 
+    def test_wave1_w05_out_dir_ancestor_symlink_marker_and_atomic_swap(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            # 1. Refuse wiping existing non-empty external directory lacking .naiwa-site-build marker
+            ext_user_dir = tdir / "Documents_like"
+            ext_user_dir.mkdir()
+            (ext_user_dir / "precious.txt").write_text("do not delete", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                site_builder._safe_prepare_out_dir(ext_user_dir)
+            with self.assertRaises(ValueError):
+                site_builder.build_site(ext_user_dir)
+            self.assertTrue((ext_user_dir / "precious.txt").is_file())
+
+            # Explicit force_clean=True allows cleaning and writes marker for subsequent rebuilds
+            summary1 = site_builder.build_site(ext_user_dir, force_clean=True)
+            self.assertEqual(summary1["version"], APP_VERSION)
+            self.assertTrue((ext_user_dir / site_builder.SITE_BUILD_MARKER).is_file())
+            self.assertFalse((ext_user_dir / "precious.txt").exists())
+
+            # Subsequent rebuild succeeds without force_clean because marker is present
+            summary2 = site_builder.build_site(ext_user_dir)
+            self.assertEqual(summary2["version"], APP_VERSION)
+
+            # Mid-build error preserves previous valid built site intact
+            with mock.patch.object(site_builder, "verify_built_site", side_effect=RuntimeError("verify boom")):
+                with self.assertRaisesRegex(RuntimeError, "verify boom"):
+                    site_builder.build_site(ext_user_dir)
+            self.assertTrue((ext_user_dir / "index.html").is_file())
+            self.assertTrue((ext_user_dir / site_builder.SITE_BUILD_MARKER).is_file())
+
+            # 2. Ancestor symlink / junction in path (`link_parent/sub/out`) MUST be rejected
+            real_ext = tdir / "real_ext"
+            real_ext.mkdir()
+            (real_ext / "keep.txt").write_text("safe", encoding="utf-8")
+            link_parent = tdir / "link_parent"
+            linked = False
+            try:
+                link_parent.symlink_to(real_ext, target_is_directory=True)
+                linked = True
+            except OSError:
+                if shutil.which("cmd.exe"):
+                    res_j = subprocess.run(
+                        ["cmd.exe", "/c", "mklink", "/J", str(link_parent), str(real_ext)],
+                        capture_output=True,
+                        check=False,
+                    )
+                    linked = res_j.returncode == 0
+            if linked:
+                try:
+                    with self.assertRaises(ValueError):
+                        site_builder._safe_prepare_out_dir(link_parent / "nested" / "out")
+                    self.assertTrue((real_ext / "keep.txt").is_file())
+                finally:
+                    if link_parent.is_symlink():
+                        link_parent.unlink()
+                    elif shutil.which("cmd.exe"):
+                        subprocess.run(["cmd.exe", "/c", "rmdir", str(link_parent)], capture_output=True, check=False)
+
 
 if __name__ == "__main__":
     unittest.main()

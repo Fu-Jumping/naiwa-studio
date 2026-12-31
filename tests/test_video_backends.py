@@ -2289,6 +2289,145 @@ class TestVideoAdapters(unittest.TestCase):
                     shutdown_event=ev_exp_sd,
                 )
 
+    def test_wave1_chat_video_magic_streaming_and_cross_drive_move(self) -> None:
+        import errno as _errno
+        import gzip
+        import os as _os
+        from app.backends import CloudAPIError
+
+        chat_dir = self.tmp_dir / "chat_w1"
+        chat_dir.mkdir()
+        chat_ad = OpenAIVideoAdapter(
+            {"video_api_base": self.mock.base, "video_api_key": "ck", "video_dialect": "chat_video", "video_model": "sora-chat"},
+            tmp_dir=chat_dir,
+        )
+
+        # 1. B-10: Reject JSON / corrupt / HTML masquerading as Content-Type: video/mp4 (streaming path!)
+        for bad_payload in (b'{"error":"quota exceeded"}', b"NOT_A_REAL_VIDEO_PAYLOAD" * 8, b"<html>WAF block</html>"):
+            r_bad_vid = MagicMock(status_code=200, headers={"Content-Type": "video/mp4"})
+            r_bad_vid.raw = io.BytesIO(bad_payload)
+            with patch.object(chat_ad, "_request_raw", return_value=r_bad_vid):
+                with self.assertRaises(CloudAPIError):
+                    chat_ad.submit_task(VideoGenRequest(prompt="bad vid", mode="t2v"), "sora-chat")
+            self.assertEqual(list(chat_dir.glob("chatvid_*")), [])
+            self.assertEqual(list(chat_dir.glob(".chatvid_*")), [])
+
+        # 2. B-10: Reject invalid bytes on `it.get("bytes")` and `data_uri` branches
+        r_json_fake = MagicMock(status_code=200, headers={"Content-Type": "application/json"})
+        r_json_fake.raw = io.BytesIO(b"{}")
+        with (
+            patch.object(chat_ad, "_request_raw", return_value=r_json_fake),
+            patch("app.cloud_parsers.extract_media_candidates", return_value={"items": [{"bytes": b'{"error":"bad"}'}]}),
+        ):
+            with self.assertRaises(CloudAPIError):
+                chat_ad.submit_task(VideoGenRequest(prompt="bad bytes", mode="t2v"), "sora-chat")
+        self.assertEqual(list(chat_dir.glob("chatvid_*")), [])
+
+        bad_b64 = base64.b64encode(b'{"error":"fake video data uri"}').decode("ascii")
+        sse_bad_uri = f'data: {{"choices":[{{"delta":{{"content":"data:video/mp4;base64,{bad_b64}"}}}}]}}\n\ndata: [DONE]\n\n'.encode("utf-8")
+        r_bad_uri = MagicMock(status_code=200, headers={"Content-Type": "text/event-stream"})
+        r_bad_uri.raw = io.BytesIO(sse_bad_uri)
+        with patch.object(chat_ad, "_request_raw", return_value=r_bad_uri):
+            with self.assertRaises(CloudAPIError):
+                chat_ad.submit_task(VideoGenRequest(prompt="bad uri", mode="t2v"), "sora-chat")
+        self.assertEqual(list(chat_dir.glob("chatvid_*")), [])
+
+        # 3. B-10: Direct `video/mp4` streams in bounded chunks straight to disk and rejects gzip bomb
+        stream_chunks = [FAKE_MP4, b"\x00" * 1024, b"\x11" * 1024]
+        r_stream_ok = MagicMock(status_code=200, headers={"Content-Type": "video/mp4"})
+        r_stream_ok.raw = io.BytesIO(b"".join(stream_chunks))
+        with patch.object(chat_ad, "_request_raw", return_value=r_stream_ok):
+            tid_ok = chat_ad.submit_task(VideoGenRequest(prompt="stream ok", mode="t2v"), "sora-chat")
+        saved_stream_p = Path(chat_ad._task_meta_store[tid_ok]["immediate_file_path"])
+        self.assertTrue(saved_stream_p.is_file())
+        self.assertEqual(saved_stream_p.read_bytes(), b"".join(stream_chunks))
+
+        # Gzip bomb on direct video/mp4 aborted cleanly with zero leftover files
+        bomb_gz = gzip.compress(FAKE_MP4 + b"\x00" * (2 * 1024 * 1024))
+        r_bomb = MagicMock(status_code=200, headers={"Content-Type": "video/mp4", "Content-Encoding": "gzip"})
+        r_bomb.raw = io.BytesIO(bomb_gz)
+        with (
+            patch.object(chat_ad, "_request_raw", return_value=r_bomb),
+            patch("app.video_backends.MAX_VIDEO_DOWNLOAD_BYTES", 128 * 1024),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "安全上限"):
+                chat_ad.submit_task(VideoGenRequest(prompt="bomb", mode="t2v"), "sora-chat")
+        self.assertEqual([p for p in chat_dir.glob("chatvid_*") if p != saved_stream_p], [])
+        self.assertEqual(list(chat_dir.glob(".chatvid_*")), [])
+
+        # 4. B-06: resume_from_task_id uses cross_drive_atomic_move (EXDEV copy+replace + locked source unlink ok)
+        dst_moved = self.tmp_dir / "moved_exdev.mp4"
+        real_replace = _os.replace
+        exdev_state = {"triggered": False}
+
+        def _exdev_on_first(src_p: object, dst_p: object) -> None:
+            if not exdev_state["triggered"] and Path(src_p).resolve() == saved_stream_p.resolve():
+                exdev_state["triggered"] = True
+                raise OSError(_errno.EXDEV, "Invalid cross-device link")
+            real_replace(src_p, dst_p)  # type: ignore[arg-type]
+
+        real_unlink = Path.unlink
+
+        def _locked_src_unlink(path_self: Path, *a: Any, **k: Any) -> None:
+            if path_self.resolve() == saved_stream_p.resolve():
+                raise PermissionError("source still scanned by AV")
+            real_unlink(path_self, *a, **k)
+
+        with (
+            patch("os.replace", side_effect=_exdev_on_first),
+            patch.object(Path, "unlink", _locked_src_unlink),
+            patch("app.fs_utils.time.sleep"),
+        ):
+            res_mv = chat_ad.resume_from_task_id(tid_ok, "sora-chat", dst_moved)
+        self.assertTrue(exdev_state["triggered"])
+        self.assertEqual(res_mv.mp4_path, dst_moved)
+        self.assertEqual(dst_moved.read_bytes(), b"".join(stream_chunks))
+        saved_stream_p.unlink(missing_ok=True)
+
+        # 5. B-10: ambiguous `application/octet-stream` multi-chunk JSON ending in <128B tail succeeds,
+        #    and >32MB non-video stream aborts right at 32MB without re-sniffing mid-stream `ftyp`
+        json_obj = {
+            "choices": [
+                {
+                    "message": {
+                        "content": (
+                            "Generated video ready: "
+                            + ("a" * 140)
+                            + f" {self.mock.base}/media/ok.mp4"
+                        )
+                    }
+                }
+            ]
+        }
+        json_bytes = json.dumps(json_obj).encode("utf-8")
+        self.assertGreater(len(json_bytes), 200)
+        self.assertLess(len(json_bytes) - 200, 128)
+        r_split_json = MagicMock(status_code=200, headers={"Content-Type": "application/octet-stream"})
+        r_split_json.iter_content.return_value = iter([json_bytes[:200], json_bytes[200:]])
+        with patch.object(chat_ad, "_request_raw", return_value=r_split_json):
+            tid_split = chat_ad.submit_task(VideoGenRequest(prompt="split json", mode="t2v"), "sora-chat")
+        self.assertEqual(chat_ad._immediate_urls.get(tid_split), f"{self.mock.base}/media/ok.mp4")
+
+        yielded_count = {"n": 0}
+
+        def _oversized_non_video_chunks(chunk_size: int = 65536):
+            for idx in range(540):
+                yielded_count["n"] += 1
+                # Include a mid-stream chunk starting with ftyp header to prove sniffing runs once on header only
+                if idx == 10:
+                    yield FAKE_MP4 + (b"Z" * (65536 - len(FAKE_MP4)))
+                else:
+                    yield b"{" + (b"x" * 65535)
+
+        r_big_oct = MagicMock(status_code=200, headers={"Content-Type": "application/octet-stream"})
+        r_big_oct.iter_content.side_effect = _oversized_non_video_chunks
+        with patch.object(chat_ad, "_request_raw", return_value=r_big_oct):
+            with self.assertRaisesRegex(RuntimeError, "安全上限"):
+                chat_ad.submit_task(VideoGenRequest(prompt="big non-video", mode="t2v"), "sora-chat")
+        self.assertEqual(yielded_count["n"], 513, f"Expected immediate abort at chunk 513 (32MB+64KB), got {yielded_count['n']}")
+        self.assertEqual(list(chat_dir.glob("chatvid_*")), [])
+        self.assertEqual(list(chat_dir.glob(".chatvid_*")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

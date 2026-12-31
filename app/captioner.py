@@ -17,6 +17,8 @@ from typing import Any, Callable
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps, UnidentifiedImageError
 
+from app.fs_utils import replace_file_with_retry, unlink_file_with_retry
+
 OVERLAY_CAPTION_STYLES = {"redbar", "topstroke", "bottom_sub", "bubble", "burst"}
 FRAME_CAPTION_STYLES = {"whitebar", "blackbar", "polaroid", "meme_duet"}
 VALID_CAPTION_STYLES = {"none"} | OVERLAY_CAPTION_STYLES | FRAME_CAPTION_STYLES
@@ -3908,7 +3910,7 @@ def _convert_int_image_to_rgba(im: Image.Image) -> Image.Image:
 
 
 def _save_png_atomic(im: Image.Image, dst_path: Path | str) -> None:
-    """Atomically save a PNG image (zero metadata leakage, safe against in-place overwrite or Windows file locks)."""
+    """Atomically save a PNG image (zero metadata leakage, fsync'd, safe against Windows file locks)."""
     dst_path = Path(dst_path)
     dst_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path: Path | None = None
@@ -3921,27 +3923,13 @@ def _save_png_atomic(im: Image.Image, dst_path: Path | str) -> None:
             delete=False,
         ) as fh:
             tmp_path = Path(fh.name)
-        im.save(tmp_path, "PNG")
-        last_err: OSError | None = None
-        for attempt in range(8):
-            try:
-                os.replace(tmp_path, dst_path)
-                last_err = None
-                break
-            except OSError as exc:
-                if not (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32, 33)):
-                    raise
-                last_err = exc
-                if attempt < 7:
-                    time.sleep(0.02 * (attempt + 1))
-        if last_err is not None:
-            raise last_err
+            im.save(fh, "PNG")
+            fh.flush()
+            os.fsync(fh.fileno())
+        replace_file_with_retry(tmp_path, dst_path, retries=8, base_delay=0.02)
     except BaseException:
         if tmp_path is not None:
-            try:
-                tmp_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            unlink_file_with_retry(tmp_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
         raise
 
 

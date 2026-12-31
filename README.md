@@ -75,7 +75,7 @@
 - **画风 × 场景 × 动作 × 装扮自由混搭**：18 套原创画风，每套自带 2–3 个专属场景（共 45 个）；另有 11 种纯动作/表情与 16 种独立装扮/道具（7 项穿戴 + 9 项道具）可跨画风与纯白表情包自由叠加，也支持自由文字画风和上传参考图；不选场景也不写描述时，会先按所选道具或动作挑本画风里最搭的场景（如拿钓竿配水边），挑不到就用该画风的招牌场景，作品详情里会写明用了哪个。
 - **多种出图方式**：单次 1 / 2 / 4 张对比、多角色套图、2–4 人同框，还能两步自创「奶xx」新角色入库。
 - **配字与生图分开**：10 套梗图模板，最多 5 条文字自由拖放，支持中文竖排、划词改字号/颜色/字体与批量配字；也支持给 MP4 视频与循环 GIF 加字并保留原音轨，文字由本地渲染，不会糊成乱码，并始终保留无字原图。
-- **本地作品库与防误删**：作品与收藏全部保存在本机，可筛选、批量管理、一键打包 ZIP；删除作品先进入 **7 天软删除回收站**，可随时恢复或二次核验后彻底删除，减少误删付费图片或视频的风险。
+- **双根存储、防误删与便捷导出**：采用「应用缓存/日志 + 用户作品库」双根隔离并与 13–17 GB 本地模型目录明确区分；可直接在 **「设置 → 存储与目录」** 自定义并安全迁移作品库位置（内置前置体检、保留旧目录备份、切换不丢密钥与引擎配置），支持可选 **`YYYY-MM/` 按月子目录** 整理、安全可读的导出文件名模板、桌面原生 **另存为**、Python 直写磁盘的 **流式 ZIP 打包** 与 **「在文件夹中显示」** 定位作品；删除作品先进入 **7 天软删除回收站**，可随时恢复或二次核验后彻底删除，减少误删付费图片或视频的风险。
 - **两条生图路线**：本地 `Qwen-Image-2.1` 完全离线免费（8 GB+ N 卡用经典引擎，4–6 GB 旧 N 卡及 AMD / Intel 显卡用低显存兼容引擎，共用同一套约 13.3 GB 权重）；没有独显也可接入 **10 种云端协议模式**（OpenAI `/images/edits` 与 `/images/generations`、硅基流动、火山方舟 / BytePlus Seedream、智谱 CogView、OpenRouter / 聊天包装出图、Google Gemini 原生与 `/v1beta` 反代、阿里云百炼 / QwenCloud 国际版万相与千问图像、BFL Flux、Fal.ai、远端 ComfyUI 与 Pollinations），并支持统一端点实时预览、只读模型列表同步、多密钥轮换与粘贴导入。详见 [生图引擎配置](#-生图引擎配置界面体检--一键安装--env-均可)。
 - **云端视频与动图创作**：支持将任意静图作品一键「转视频」或纯文字创作视频，内置 **4 大平台 / 44 款 2026 年主流在服模型**（阿里云百炼通义万相 16 款、MiniMax 海螺视频 14 款、火山方舟 Seedance 12 款、OpenAI `/v1/videos` 兼容接口 2 款）与 **8 种体态安全微动预设**，覆盖图生视频（`I2V`）、首尾帧（`FL2V`）、多图参考（`R2V`）和文生视频（`T2V`）。**时长全由用户自定**（1–45 秒按所选模型原生范围开放）：短片（默认 `≤ 8` 秒）自动生成 `MP4 + 循环 GIF` 双格式，长片先出带音轨 `MP4` 并在作品详情内提供「截取片段转 GIF」工具；视频任务走独立后台通道，等待出片期间仍可继续画图，并提供**待恢复视频任务面板**（支持查看、重试或放弃未完成的跨会话/切平台记录）与桌面关闭任务退出确认保护；运行依赖保持轻量（`Pillow`、`requests` 及代理/证书/解压组件 `PySocks`、`truststore`、`brotli`、`zstandard`，无重量级 AI 框架）。
 - **出问题好排查**：内置自动脱敏的本地运行日志，设置里可一键导出诊断包；有新版本时右下角轻提示，可随时关闭。
@@ -120,7 +120,7 @@
 # 1. 安装桌面版依赖（含 Pillow、requests、PySocks、truststore、brotli、zstandard、pywebview、PyInstaller）
 pip install -r requirements-desktop.txt
 
-# 2. 启动独立桌面软件窗口（或直接双击根目录 启动NaiwaStudio.bat；支持 --port 指定端口、--debug 开启调试工具）
+# 2. 启动独立桌面软件窗口（或直接双击根目录 启动NaiwaStudio.bat；支持 --port 指定端口、--data-dir 指定作品库目录、--debug 开启调试工具）
 python desktop.py
 ```
 
@@ -136,7 +136,7 @@ python build_desktop.py
 - `dist/NaiwaStudio/qil/qil.exe` 与 `dist/NaiwaStudio/sdcpp/sd-cli.exe`：构建时若本机检测到这两个程序，会自动随便携包分别附带 MIT 开源的经典启动器（约 5.2 MB）和低显存兼容引擎（约 33 MB），并同步写入 `LICENSE`（GNU AGPL-3.0）与 `THIRD_PARTY_LICENSES.txt`（含 `qwen-image-local` 及 `stable-diffusion.cpp` / `ggml` 完整 MIT 授权声明）。如需精简包、显式指定路径或自动下载固定版本第三方程序，可使用 `--no-bundle-qil`、`--no-bundle-sdcpp`、`--qil-path`、`--sdcpp-path`、`--fetch-thirdparty`。可选的精简版 FFmpeg（LGPL-2.1+，用于视频转 GIF、长片截片段与视频加字）不随便携压缩包内置，可在软件设置里按需一键安装。
 - **开箱即用**：8 GB+ NVIDIA 独显（驱动 580+）可在 **「配置向导」** 或 **「设置 → 生图引擎」** 中一键安装运行环境与权重；4–6 GB 旧 N 卡或 AMD / Intel 显卡可直接走低显存兼容引擎一键下载共用权重（约 13.3 GB，支持 `hf-mirror` 国内镜像、Turbo 8 步版、实时进度与断点续传，不占 C 盘，全程无需手动装 Python、Git、CUDA 或 ComfyUI）。
 - `dist/NaiwaStudio-v<版本>-Windows-Portable.zip`（附同名 `.sha256` 校验码文件）：可直接发给朋友解压即用的绿色便携包，下载后可核对校验码确认文件完整。
-- **作品持久化说明**：独立 `.exe` 默认将作品、收藏与设置保存在 `%LOCALAPPDATA%\NaiwaStudio\studio_data`（升级替换程序不丢图）；若希望以 U 盘绿色模式保存在程序旁边，在 `NaiwaStudio.exe` 同级新建一个空文件 `portable.flag` 即可。
+- **作品持久化说明**：独立 `.exe` 采用双根隔离布局——固定本机应用状态（`storage.json` 指针、`settings.json`、`webview_cache/`、`logs/`、托管 `tools/ffmpeg/` 与 `tmp/`）保存在 `%LOCALAPPDATA%\NaiwaStudio\`，默认作品库保存在 `%LOCALAPPDATA%\NaiwaStudio\studio_data`（升级替换程序不丢图），且随时可在 **「设置 → 存储与目录」** 中自定义并迁移到其他磁盘。若希望以 U 盘便携模式把数据留在程序旁边，在 `NaiwaStudio.exe` 同级新建空文件 `portable.flag` 即可（应用状态落至 `<程序目录>\studio_local\`，默认作品库落至 `<程序目录>\studio_data\`，且程序目录内的路径在 `storage.json` 中自动保存为相对路径，换盘符依然可用）。
 
 ### 方式三：极简浏览器网页模式（跨平台 / 仅需 6 个轻量依赖）
 
@@ -147,14 +147,32 @@ pip install -r requirements.txt
 # 启动本地服务并自动打开默认浏览器（默认 8765 端口）
 python start.py
 
-# 常用参数：自定义端口（传 0 自动分配空闲端口）/ 后台无浏览器启动 / Windows 脚本强制走浏览器模式
+# 常用参数：自定义端口（传 0 自动分配空闲端口）/ 指定作品库目录 / 后台无浏览器启动 / Windows 脚本强制走浏览器模式
 python start.py --port 9000
 python start.py --port 0
+python start.py --data-dir D:\NaiwaStudioData
 python start.py --no-browser --port 8765
 启动NaiwaStudio.bat --browser
 ```
 
-更多详细步骤、首次引导配置与故障排查，请参阅 [零基础快速上手指南](docs/guides/quickstart.md)。
+### 💾 存储架构、路径优先级与导出整理
+
+- **双根隔离 + 独立本地模型目录**：
+  - **作品库目录（「作品库目录」，用户可自定义）**：存放生成原图/视频/动图（`outputs/`）、配字成图与带字视频（`captioned/`）、自创角色（`custom_chars/`、`custom_characters.json`）、上传风格参考图（`uploads/`）以及历史会话、7 天回收站与云视频恢复队列（`sessions.json`、`trash.json`、`cloud_video_jobs.json`）。可直接在 **「设置 → 存储与目录」** 更改位置，内置只读前置体检（硬拦截系统目录、程序/仓库目录、路径重叠、无写权限或空间不足；软提示网盘同步、非空目录、移动/网络盘与超长路径）、支持「迁移现有作品（保留旧目录备份）」「全新开始」「直接打开已有作品库」三种方式，并自动引导干净重启生效。
+  - **本地模型目录（「本地模型目录」，独立区分）**：单独存放约 13–17 GB（共用约 13.3 GB）本地 `Qwen-Image-2.1` 权重与运行环境，与作品库目录清晰分离，迁移作品不会搬动大模型。
+  - **固定本机应用缓存与日志（应用状态目录）**：固定存放在本机位置（安装版 `%LOCALAPPDATA%\NaiwaStudio\`、便携版 `<程序目录>\studio_local\`、源码运行为开发态默认本地状态目录），集中存放引导指针 `storage.json`、配置与密钥 `settings.json`、`webview_cache/`、`logs/`、按需安装的 `tools/ffmpeg/` 与临时暂存 `tmp/`。切换作品库绝不丢失 API Key 或引擎设置，也不会遭遇 Edge WebView2 缓存文件锁冲突。
+- **确定性作品库路径解析优先级**：
+  1. 启动参数 `--data-dir <路径>`（`desktop.py` 与 `start.py` 均支持）
+  2. 系统环境变量 `NAIWA_DATA_DIR`
+  3. `.env` 文件中的 `NAIWA_DATA_DIR`（**严格在解析作品库目录之前加载**，仅扫描程序所在目录的 `.env` 与非便携安装版的 `%LOCALAPPDATA%\NaiwaStudio\.env`，绝不扫描自定义数据目录的上级目录；自动剥离首尾成对引号，相对路径一律锚定程序目录而非当前工作目录）
+  4. 应用状态目录中的 `storage.json` 指针（在软件设置中更改目录时自动原子写入；若启动时所指外置盘未连接，拒绝静默新建空库而是弹出恢复引导）
+  5. 运行模式默认路径：便携模式（`portable.flag`）为 `<程序目录>\studio_data`；独立安装版为 `%LOCALAPPDATA%\NaiwaStudio\studio_data`；源码运行为开发态默认本地数据目录。
+- **导出与目录整理便利功能**：
+  - 桌面窗口版支持原生 **「另存为」**、自定义默认导出位置与「每次保存时询问位置」开关，批量打包 ZIP 由后端直接 **流式写入磁盘**（`naiwa-pack-YYYYMMDD-HHMMSS.zip`，免除前端 Blob 内存暴涨与超时）；
+  - 桌面端作品卡片、舞台顶栏与详情灯箱提供 **「在文件夹中显示」** 一键定位文件，桌面版与本机浏览器模式均支持在设置页一键打开作品库 / 模型 / 日志 / 导出目录；
+  - 支持在设置中将新生成的 `outputs/` 与 `captioned/` 切换为 **`YYYY-MM/` 按月子目录** 组织，并配置 **安全可读的导出文件名模板**（如 `naiwa_{id}`、`{date}_{char}_{id}`、`{date}_{char}_{style}_{title}_{id}` 或白名单自定义占位符 `{date}` `{time}` `{char}` `{style}` `{title}` `{caption}` `{id}`，自动保留真实扩展名、区分 `-orig`/`-cap` 并清洗 Windows 非法字符与保留设备名）。
+
+更多详细步骤、首次引导配置、迁移作品库与故障排查，请参阅 [零基础快速上手指南](docs/guides/quickstart.md)。
 
 ---
 
@@ -192,7 +210,7 @@ NAIWA_VIDEO_MODEL=
 # 可选：本机 FFmpeg 可执行文件绝对路径（留空自动探测）
 NAIWA_FFMPEG_PATH=
 
-# 可选运行参数：自定义作品数据目录 / 启动脚本默认监听端口 / 关闭更新检查
+# 可选运行参数：接管作品库目录（优先于设置中的 storage.json，普通用户建议直接在设置中更改）/ 监听端口 / 关闭更新检查
 NAIWA_DATA_DIR=D:\NaiwaStudio\studio_data
 NAIWA_PORT=8765
 NAIWA_DISABLE_UPDATE_CHECK=
@@ -206,9 +224,9 @@ NAIWA_DISABLE_UPDATE_CHECK=
 
 ```text
 nawa/
-├── desktop.py                   # 原生无边框桌面窗口入口（pywebview + 真窗口控制与退出确认桥接）
+├── desktop.py                   # 原生无边框桌面窗口入口（pywebview + 真窗口控制、另存为/流式 ZIP/定位作品与干净重启桥接）
 ├── build_desktop.py             # Windows 独立 .exe 与绿色便携压缩包一键打包脚本
-├── start.py                     # 浏览器/后台服务启动入口（含零依赖 .env 加载）
+├── start.py                     # 浏览器/后台服务启动入口（含零依赖多编码 .env 加载、--data-dir 与单实例锁）
 ├── 启动NaiwaStudio.bat          # Windows 双击启动脚本（自动优先独立窗口，支持 --browser）
 ├── requirements.txt             # 核心轻量依赖（Pillow, requests, PySocks, truststore, brotli, zstandard）
 ├── requirements-desktop.txt     # 桌面窗口与打包依赖（含 pywebview, PyInstaller）
@@ -225,8 +243,9 @@ nawa/
 ├── app/                         # V2 后端与零构建桌面级前端
 │   ├── naiwa_desktop.manifest   # Windows PerMonitorV2 分屏高清与长路径应用清单
 │   ├── win_native_frame.py      # Windows 原生无边框 Aero Snap 贴靠与跨屏 DPI 钩子
-│   ├── runtime_paths.py         # 源码 / 独立 EXE 路径与持久化数据目录分离器
-│   ├── server.py                # 本地 HTTP 服务、一键安装、模型列表/端点预览、回收站、视频恢复队列与 Range 流播放
+│   ├── fs_utils.py              # Windows 锁冲突重试替换/删除、跨盘原子移动、目录可写探针与短路径辅助
+│   ├── runtime_paths.py         # 双根路径解析（应用状态根 + 作品库根）、storage.json 指针、跨进程单实例锁与安全导出命名
+│   ├── server.py                # 本地 HTTP 服务、作品库体检/迁移、一键安装、模型列表/端点预览、回收站、视频恢复队列与 Range 流播放
 │   ├── prompt_compiler.py       # 五层自由编译器、防冲突四槽让位与空白画布路由
 │   ├── cloud_http.py            # 安全联网基础栈（代理/PAC/系统证书/SSRF 防护/敏感头剥离/统一端点预览）
 │   ├── cloud_image_profiles.py  # 声明式云端生图协议配置表、百炼路由表、参考图缓存与密钥冷却池
@@ -241,7 +260,7 @@ nawa/
 │   ├── logging_setup.py         # 滚动本地日志、密钥脱敏过滤与线程异常记录
 │   ├── update_check.py          # GitHub 新版本检查（6 小时缓存、可关闭）
 │   ├── setup_manager.py         # 多品牌显卡与内存识别、qil/sd.cpp 体检、只读模型列表、云端测通与断点续传安装器
-│   ├── storage.py               # 原子持久化存储、7 天软删除回收站、安全传图校验与 ZIP 打包
+│   ├── storage.py               # 双根原子持久化存储、按月子目录分配、7 天软删除回收站、安全传图校验与流式 ZIP 打包
 │   ├── presets_loader.py        # 预设加载与索引器
 │   └── web/                     # 零编译原生前端（index.html + js/ 11 模块 + css/ 9 模块 + 离线图标库）
 ├── assets/                      # 受版本控制的 8 角色三视图、18 风格板、应用图标、实拍样图与界面截图

@@ -6,8 +6,10 @@ _local/
 # 环境变量与本地密钥（切勿提交真实 API Key）
 # Environment variables & secrets
 .env
-.env.local
-.env.*.local
+.env.*
+!.env.example
+/settings.json
+storage.json
 
 # Python 缓存与虚拟环境
 # Python bytecode, caches & virtual environments
@@ -28,6 +30,7 @@ _site/
 *.spec
 *.egg-info/
 studio_data/
+studio_local/
 portable.flag
 
 # 测试覆盖率与临时文件

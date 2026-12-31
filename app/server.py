@@ -7,6 +7,7 @@ import binascii
 import concurrent.futures
 import contextlib
 import copy
+import errno
 import inspect
 import io
 import json
@@ -47,16 +48,29 @@ from app.backends import (
 from app.captioner import is_caption_active, normalize_caption_config
 from app.cloud_http import extract_url_query_secrets, is_cloud_key_optional, is_video_key_optional, preview_endpoint_url
 from app.cloud_import import parse_cloud_import_text
+from app.fs_utils import atomic_write_text, probe_dir_writable, unlink_file_with_retry
 from app.logging_setup import redact_text, register_secret, scrub_home_dir, setup_logging, shutdown_logging
 from app.presets_loader import PresetBundle, load_presets
 from app.process_registry import get_global_process_registry, terminate_process_tree
 from app.prompt_compiler import CompileRequest, compile_generation_tasks, compile_video_prompt, enhance_scene_prompt
-from app.runtime_paths import is_frozen
+from app.runtime_paths import (
+    SingleInstanceLock,
+    get_app_dir,
+    is_extended_local_path,
+    is_frozen,
+    is_portable_mode,
+    is_unc_path,
+    read_storage_pointer,
+    resolve_works_dir_info,
+    strip_path_quotes,
+    write_storage_pointer,
+)
 from app import setup_manager as _setup_manager
 from app.setup_manager import (
     VALID_LOCAL_BACKEND_MODES,
     VALID_SDCPP_VRAM_OPTIONS,
     LocalSetupRunner,
+    check_dangerous_target_dir,
     describe_models_dir_error,
     describe_qil_path_error,
     describe_sdcpp_path_error,
@@ -73,6 +87,7 @@ from app.storage import (
     _restore_masked_url_query_secrets,
     _same_cloud_credential_scope,
     _sanitize_custom_headers_setting,
+    _sanitize_display_filename,
 )
 from app.update_check import check_latest_release
 from app.video_backends import (
@@ -165,6 +180,7 @@ def _env_settings_sig(settings: dict[str, Any]) -> tuple[Any, ...]:
     return (
         str(settings.get("local_backend_mode") or "auto").strip(),
         str(settings.get("local_qil_path") or "").strip(),
+        str(settings.get("local_qil_runtime_dir") or "").strip(),
         str(settings.get("local_sdcpp_path") or "").strip(),
         str(settings.get("local_sdcpp_models_dir") or "").strip(),
         str(settings.get("local_sdcpp_vram_gb") or "auto").strip(),
@@ -185,14 +201,21 @@ def _env_settings_sig(settings: dict[str, Any]) -> tuple[Any, ...]:
     )
 
 
-def _get_cached_environment(repo_root: Path, data_dir: Path, settings: dict[str, Any]) -> dict[str, Any]:
-    key = (str(repo_root.resolve()), str(data_dir.resolve()), _env_settings_sig(settings))
+def _get_cached_environment(
+    repo_root: Path,
+    data_dir: Path,
+    settings: dict[str, Any],
+    *,
+    state_dir: Path | None = None,
+) -> dict[str, Any]:
+    eff_state = (state_dir or data_dir).resolve()
+    key = (str(repo_root.resolve()), f"{data_dir.resolve()}|{eff_state}", _env_settings_sig(settings))
     now = time.monotonic()
     with _ENV_CACHE_LOCK:
         hit = _ENV_CACHE.get(key)
         if hit is not None and (now - hit[0]) < _ENV_CACHE_TTL_SEC:
             return copy.deepcopy(hit[1])
-    fresh = inspect_environment(repo_root, settings, data_dir=data_dir)
+    fresh = inspect_environment(repo_root, settings, data_dir=data_dir, state_dir=eff_state)
     stored_at = time.monotonic()
     with _ENV_CACHE_LOCK:
         expired = [k for k, (ts, _) in _ENV_CACHE.items() if (stored_at - ts) >= _ENV_CACHE_TTL_SEC]
@@ -215,7 +238,8 @@ def invalidate_environment_cache(repo_root: Path | None = None, data_dir: Path |
     with _ENV_CACHE_LOCK:
         stale = [
             k for k in _ENV_CACHE
-            if (repo_s is None or k[0] == repo_s) and (data_s is None or k[1] == data_s)
+            if (repo_s is None or k[0] == repo_s)
+            and (data_s is None or k[1] == data_s or k[1].startswith(f"{data_s}|"))
         ]
         for k in stale:
             _ENV_CACHE.pop(k, None)
@@ -227,14 +251,16 @@ def _create_local_backend(
     settings: dict[str, Any],
     presets: PresetBundle,
     tmp_dir: Path,
+    *,
+    state_dir: Path | None = None,
 ) -> Any:
     mode = str(settings.get("local_backend_mode") or "auto").strip()
     if mode == "qil":
         return LocalQwenBackend(settings, tmp_dir, presets=presets)
     if mode == "sdcpp":
-        env_info = _get_cached_environment(repo_root, data_dir, settings)
+        env_info = _get_cached_environment(repo_root, data_dir, settings, state_dir=state_dir)
         return LocalSDCppBackend(settings, tmp_dir, presets=presets, env_info=env_info)
-    env_info = _get_cached_environment(repo_root, data_dir, settings)
+    env_info = _get_cached_environment(repo_root, data_dir, settings, state_dir=state_dir)
     if env_info.get("effective_local_engine") == "sdcpp":
         return LocalSDCppBackend(settings, tmp_dir, presets=presets, env_info=env_info)
     return LocalQwenBackend(settings, tmp_dir, presets=presets)
@@ -739,15 +765,24 @@ def _build_diagnostics_zip(
         text = json.dumps(masked, ensure_ascii=False, indent=2, allow_nan=False)
         return _clean_text(text).encode("utf-8")
 
+    state_root_resolved = storage.state_dir.resolve()
+    data_root_resolved = storage.data_dir.resolve()
+
     def _is_safe_diag_file(path: Path) -> bool:
         try:
             if _is_link_or_junction(path) or not path.is_file():
                 return False
-            return path.resolve().is_relative_to(storage.data_dir)
+            resolved = path.resolve()
+            return resolved.is_relative_to(state_root_resolved) or resolved.is_relative_to(data_root_resolved)
         except OSError:
             return False
 
-    env_info = inspect_environment(repo_root, internal_settings, data_dir=storage.data_dir)
+    env_info = inspect_environment(
+        repo_root,
+        internal_settings,
+        data_dir=storage.data_dir,
+        state_dir=storage.state_dir,
+    )
     pub_settings = storage.get_public_settings()
     frozen = is_frozen()
     system_info = {
@@ -757,32 +792,47 @@ def _build_diagnostics_zip(
         "python": sys.version,
         "gitHead": None if frozen else _get_git_short_head(repo_root),
         "dataDir": str(storage.data_dir),
+        "stateDir": str(storage.state_dir),
+        "storageHealth": storage.get_storage_health(),
     }
 
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         remaining_log_bytes = _DIAG_MAX_TOTAL_LOG_BYTES
+        written_arcs: set[str] = set()
 
         def _write_diag_log(src_path: Path, arc_name: str) -> None:
             nonlocal remaining_log_bytes
-            if remaining_log_bytes <= 0 or not _is_safe_diag_file(src_path):
+            if arc_name in written_arcs or remaining_log_bytes <= 0 or not _is_safe_diag_file(src_path):
                 return
             try:
                 file_sz = src_path.stat().st_size
                 cap = min(_DIAG_MAX_LOG_BYTES, remaining_log_bytes)
                 content = _read_file_tail_utf8(src_path, max_bytes=cap)
                 zf.writestr(arc_name, _clean_text(content).encode("utf-8"))
+                written_arcs.add(arc_name)
                 remaining_log_bytes = max(0, remaining_log_bytes - min(file_sz, cap))
             except OSError:
                 pass
 
-        logs_dir = storage.data_dir / "logs"
-        logs_dir_safe = logs_dir.is_dir() and not _is_link_or_junction(logs_dir)
-        if logs_dir_safe:
+        # Primary logs under `state_dir/logs/` (B-16), plus fallback to legacy `data_dir/logs/` & `data_dir/desktop_error.log`.
+        # Always archive active primary logs BEFORE rotated archives so log floods cannot starve `desktop_error.log`.
+        log_dirs: list[Path] = [storage.state_dir / "logs"]
+        if storage.data_dir != storage.state_dir:
+            log_dirs.append(storage.data_dir / "logs")
+        safe_log_dirs = [d for d in log_dirs if d.is_dir() and not _is_link_or_junction(d)]
+        for logs_dir in safe_log_dirs:
             _write_diag_log(logs_dir / "naiwa.log", "logs/naiwa.log")
             _write_diag_log(logs_dir / "cloud_audit.jsonl", "logs/cloud_audit.jsonl")
+            _write_diag_log(logs_dir / "desktop_error.log", "logs/desktop_error.log")
+
         _write_diag_log(storage.data_dir / "desktop_error.log", "desktop_error.log")
-        if logs_dir_safe and remaining_log_bytes > 0:
+        if storage.state_dir != storage.data_dir:
+            _write_diag_log(storage.state_dir / "desktop_error.log", "desktop_error.log")
+
+        for logs_dir in safe_log_dirs:
+            if remaining_log_bytes <= 0:
+                break
             rotated = [p for p in logs_dir.glob("naiwa.log*") if p.name != "naiwa.log"]
 
             def _rot_sort_key(p: Path) -> tuple[float, str]:
@@ -1081,6 +1131,11 @@ class JobManager:
 
             custom_style_text = "" if creation_type == "sticker" else str(payload.get("customStyleText") or "")[:300]
             style_ref_url = "" if creation_type == "sticker" else str(payload.get("styleRefUrl") or "").strip()
+            style_ref_name = (
+                _sanitize_display_filename(payload.get("styleRefName"), max_len=60)
+                if style_ref_url
+                else ""
+            )
             style_ref_path = self.storage.resolve_media_url(style_ref_url) if style_ref_url else None
             if style_ref_path is not None and not _is_static_image_path(style_ref_path):
                 raise ValueError("风格参考图必须是静态图片格式（PNG / JPG / JPEG / WebP）")
@@ -1190,7 +1245,12 @@ class JobManager:
             if channel == "local_qwen" and tasks:
                 local_mode = str(settings.get("local_backend_mode") or "auto").strip()
                 env_info = (
-                    _get_cached_environment(self.repo_root, self.storage.data_dir, settings)
+                    _get_cached_environment(
+                        self.repo_root,
+                        self.storage.data_dir,
+                        settings,
+                        state_dir=self.storage.state_dir,
+                    )
                     if local_mode != "qil"
                     else None
                 )
@@ -1301,6 +1361,7 @@ class JobManager:
                         "worldId": style_id,
                         "customStyleText": custom_style_text,
                         "styleRefUrl": style_ref_url,
+                        "styleRefName": style_ref_name,
                         "ratio": ratio,
                         "scenePresetId": scene_preset_id,
                         "actionPresetId": action_preset_id,
@@ -1484,19 +1545,35 @@ class JobManager:
                 cancelled.append(jid)
         return cancelled
 
+    @staticmethod
+    def _urls_reference_custom_char(urls: Any, cid: str) -> bool:
+        if not cid or not urls:
+            return False
+        needle = f"data/custom_chars/{cid}/".lower()
+        for raw_u in urls:
+            if not isinstance(raw_u, str):
+                continue
+            norm = raw_u.strip().replace("\\", "/").lstrip("/").lower()
+            if norm.startswith(needle):
+                return True
+        return False
+
     def begin_delete_char(self, cid: str) -> list[str]:
-        """Mark `cid` as deleting, cancel matching jobs, and return their IDs without holding `_submit_lock`."""
+        """Mark `cid` as deleting, cancel matching jobs (by charId OR data/custom_chars/<cid>/ ref), without holding `_submit_lock`."""
         with self._submit_lock:
             matching_ids: list[str] = []
             with self._lock:
                 self._deleting_chars[cid] = self._deleting_chars.get(cid, 0) + 1
+                with self._active_ref_urls_lock:
+                    ref_map_snap = dict(self._active_ref_urls_map)
                 for jid, job in self._jobs.items():
                     if job.get("status") not in ("queued", "running"):
                         continue
                     units = job.get("_units") or []
                     unit_match = any(cid in (u["task"].target_char_ids or []) for u in units if u.get("task"))
                     cid_match = cid in (job.get("_charIds") or [])
-                    if unit_match or cid_match:
+                    url_match = self._urls_reference_custom_char(ref_map_snap.get(jid, ()), cid)
+                    if unit_match or cid_match or url_match:
                         matching_ids.append(jid)
         for jid in matching_ids:
             self.cancel_job(jid)
@@ -1559,9 +1636,15 @@ class JobManager:
                 settings=settings,
                 presets=self.presets,
                 tmp_dir=self.storage.tmp_dir,
+                state_dir=self.storage.state_dir,
             )
         if channel == "cloud_ref":
-            return CloudRefBackend(settings, tmp_dir=self.storage.tmp_dir, data_dir=self.storage.data_dir)
+            return CloudRefBackend(
+                settings,
+                tmp_dir=self.storage.tmp_dir,
+                data_dir=self.storage.data_dir,
+                state_dir=self.storage.state_dir,
+            )
         raise ValueError(f"不支持的生图通道：{channel}")
 
     def _run_job_guarded(self, job_id: str) -> None:
@@ -1687,7 +1770,7 @@ class JobManager:
                     job["stageText"] = f"第 {i + 1}/{len(units)} 张 · {text}"
 
             out_name = f"gen_{int(time.time())}_{uuid.uuid4().hex[:8]}.png"
-            out_path = self.storage.outputs_dir / out_name
+            out_path, img_url = self.storage.allocate_media_path("outputs", out_name)
             try:
                 if channel == "local_qwen":
                     if not self._acquire_gpu_cancellable(cancel_ev):
@@ -1737,39 +1820,52 @@ class JobManager:
                         cancel_event=cancel_ev,
                     )
             except InterruptedError:
-                out_path.unlink(missing_ok=True)
+                unlink_file_with_retry(out_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                 self._finalize_cancelled(job)
                 return
             except Exception:
-                out_path.unlink(missing_ok=True)
+                unlink_file_with_retry(out_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                 raise
 
             # Re-check cancellation AFTER generation completes so cancelled runs never persist orphan results
             if cancel_ev.is_set():
-                out_path.unlink(missing_ok=True)
+                unlink_file_with_retry(out_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                 self._finalize_cancelled(job)
                 return
 
-            img_url = f"data/outputs/{out_name}"
+            primary_char_id = task.target_char_ids[0]
+            custom_chars_snap = self.storage.list_custom_characters()
+            char_meta = self.presets.get_variant(primary_char_id, custom_chars_snap, strict=False)
+            char_name_snap = str(char_meta.get("name") or "")
             if job["rerollWorkId"]:
+                reroll_warns: list[str] = []
                 try:
-                    updated = self.storage.replace_work_image(
-                        job["rerollWorkId"],
-                        img_url,
-                        extra_fields={
+                    replace_kw: dict[str, Any] = {
+                        "extra_fields": {
                             "seed": res.seed,
                             "elapsedSec": res.elapsed_sec,
                             "channel": res.channel_used,
                             "strategy": res.reference_strategy,
                             "charIds": list(task.target_char_ids),
+                            "charName": char_name_snap,
                             "autoScene": dict(task.auto_scene) if task.auto_scene else None,
                         },
+                    }
+                    if _callable_accepts_kwarg(self.storage.replace_work_image, "warnings_out"):
+                        replace_kw["warnings_out"] = reroll_warns
+                    updated = self.storage.replace_work_image(
+                        job["rerollWorkId"],
+                        img_url,
+                        **replace_kw,
                     )
                 except Exception:
-                    out_path.unlink(missing_ok=True)
+                    unlink_file_with_retry(out_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                     raise
+                if reroll_warns:
+                    with self._lock:
+                        job.setdefault("warnings", []).extend(reroll_warns)
                 if updated is None:
-                    out_path.unlink(missing_ok=True)
+                    unlink_file_with_retry(out_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                     with self._lock:
                         job["status"] = "cancelled"
                         job["stageText"] = "目标作品已删除，已放弃覆盖"
@@ -1781,8 +1877,9 @@ class JobManager:
             else:
                 item_obj = {
                     "id": f"w_{uuid.uuid4().hex[:10]}",
-                    "charId": task.target_char_ids[0],
+                    "charId": primary_char_id,
                     "charIds": list(task.target_char_ids),
+                    "charName": char_name_snap,
                     "label": unit["label"],
                     "image": img_url,
                     "starred": False,
@@ -1804,7 +1901,7 @@ class JobManager:
                     except Exception as cap_exc:
                         # Preserve clean generated original image while guaranteeing zero orphan caption files
                         if cap_path is not None:
-                            cap_path.unlink(missing_ok=True)
+                            unlink_file_with_retry(cap_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                         cap_path = None
                         item_obj["captionStyle"] = "none"
                         item_obj["captionText"] = ""
@@ -1814,9 +1911,9 @@ class JobManager:
                         with self._lock:
                             job.setdefault("warnings", []).append(warn_msg[:200])
                 if cancel_ev.is_set():
-                    out_path.unlink(missing_ok=True)
+                    unlink_file_with_retry(out_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                     if cap_path is not None:
-                        cap_path.unlink(missing_ok=True)
+                        unlink_file_with_retry(cap_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                     self._finalize_cancelled(job)
                     return
                 try:
@@ -1827,14 +1924,14 @@ class JobManager:
                         replace_run_id=replace_run_id if idx == 0 else None,
                     )
                 except Exception:
-                    out_path.unlink(missing_ok=True)
+                    unlink_file_with_retry(out_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                     if cap_path is not None:
-                        cap_path.unlink(missing_ok=True)
+                        unlink_file_with_retry(cap_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                     raise
                 if not appended:
-                    out_path.unlink(missing_ok=True)
+                    unlink_file_with_retry(out_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                     if cap_path is not None:
-                        cap_path.unlink(missing_ok=True)
+                        unlink_file_with_retry(cap_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                     self._finalize_cancelled(job)
                     return
 
@@ -2076,16 +2173,38 @@ class VideoJobManager:
             matching_ids: list[str] = []
             with self._lock:
                 self._deleting_chars[cid] = self._deleting_chars.get(cid, 0) + 1
+                with self._active_ref_urls_lock:
+                    ref_map_snap = dict(self._active_ref_urls_map)
                 for jid, job in self._jobs.items():
                     if job.get("status") not in ("queued", "running"):
                         continue
                     spec = job.get("_spec") or {}
                     spec_cids = spec.get("charIds") or job.get("_charIds") or []
-                    if cid in spec_cids:
+                    ref_urls = list(job.get("_referencedUrls") or ()) + list(ref_map_snap.get(jid, ()))
+                    if spec.get("sourceImgUrl"):
+                        ref_urls.append(str(spec["sourceImgUrl"]))
+                    if cid in spec_cids or JobManager._urls_reference_custom_char(ref_urls, cid):
                         matching_ids.append(jid)
         for jid in matching_ids:
             self.cancel_job(jid)
         return matching_ids
+
+    def has_pending_recovery_for_char(self, cid: str) -> bool:
+        """Return True if any persisted pending cloud_video_jobs record references `cid` or `data/custom_chars/<cid>/` (B-21)."""
+        try:
+            records = self.storage.list_cloud_video_jobs()
+        except Exception:
+            return False
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            rec_cids = rec.get("char_ids") or []
+            if cid in rec_cids:
+                return True
+            rec_urls = self.storage._iter_video_job_media_urls(rec)
+            if JobManager._urls_reference_custom_char(rec_urls, cid):
+                return True
+        return False
 
     def end_delete_char(self, cid: str) -> None:
         with self._lock:
@@ -2167,19 +2286,23 @@ class VideoJobManager:
         self._pool.shutdown(wait=False, cancel_futures=True)
 
     def _resolve_valid_local_mp4(self, raw_name: Any) -> Path | None:
-        name = str(raw_name or "").strip()
-        if not name or "/" in name or "\\" in name or ".." in name or "\x00" in name or ":" in name:
+        name = str(raw_name or "").strip().replace("\\", "/")
+        if not name or name.startswith("/") or ".." in name.split("/") or "\x00" in name or ":" in name:
             return None
         try:
-            if _is_link_or_junction(self.storage.outputs_dir):
+            outputs_raw = self.storage.media_roots["outputs"]
+            if _is_link_or_junction(outputs_raw):
                 return None
-            outputs_resolved = self.storage.outputs_dir.resolve()
-            data_resolved = self.storage.data_dir.resolve()
-            raw_cand = outputs_resolved / name
-            if _is_link_or_junction(raw_cand):
-                return None
-            cand = raw_cand.resolve()
-            if not cand.is_relative_to(data_resolved) or not cand.is_relative_to(outputs_resolved):
+            outputs_resolved = outputs_raw.resolve()
+            cur = outputs_resolved
+            for seg in name.split("/"):
+                if not seg or seg == ".":
+                    continue
+                cur = cur / seg
+                if _is_link_or_junction(cur):
+                    return None
+            cand = cur.resolve()
+            if not cand.is_relative_to(outputs_resolved):
                 return None
             if not cand.is_file():
                 return None
@@ -2699,7 +2822,7 @@ class VideoJobManager:
                 eff_settings,
                 catalog=self.presets.video_models,
                 tmp_dir=self.storage.tmp_dir,
-                data_dir=self.storage.data_dir,
+                data_dir=self.storage.state_dir,
             )
             # Fail fast BEFORE allocating an empty session run
             adapter.validate_request(video_req, model)
@@ -2782,7 +2905,13 @@ class VideoJobManager:
     def _cleanup_media_files(*paths: Path | None) -> None:
         for p in paths:
             if p is not None:
-                p.unlink(missing_ok=True)
+                unlink_file_with_retry(p, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+
+    def _mp4_rel_in_outputs(self, mp4_path: Path) -> str:
+        try:
+            return mp4_path.resolve().relative_to(self.storage.outputs_dir.resolve()).as_posix()
+        except (ValueError, OSError):
+            return mp4_path.name
 
     def _pause_for_shutdown(
         self,
@@ -2812,13 +2941,13 @@ class VideoJobManager:
                     try:
                         patch: dict[str, Any] = {"paused_reason": "shutdown"}
                         if mp4_path is not None and mp4_path.is_file() and mp4_path.stat().st_size > 0:
-                            patch["local_mp4_path"] = mp4_path.name
+                            patch["local_mp4_path"] = self._mp4_rel_in_outputs(mp4_path)
                         self.storage.update_cloud_video_job(job_id, patch)
                     except Exception as exc:
                         _log.warning("failed to update paused recovery record for %s: %s", job_id, exc)
         if should_cancel:
             if mp4_path is not None:
-                mp4_path.unlink(missing_ok=True)
+                unlink_file_with_retry(mp4_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             self._finalize_cancelled(job)
 
     def _handle_job_exception(self, job_id: str, exc: Exception) -> None:
@@ -2937,16 +3066,20 @@ class VideoJobManager:
         gif_url = ""
         warnings: list[str] = list(getattr(res, "warnings", None) or [])
 
-        ffmpeg_exe = find_ffmpeg_executable(spec.get("ffmpegPath"), data_dir=self.storage.data_dir)
+        ffmpeg_exe = find_ffmpeg_executable(
+            spec.get("ffmpegPath"),
+            data_dir=self.storage.data_dir,
+            state_dir=self.storage.state_dir,
+        )
         proc_reg = lambda proc: self._register_active_proc(job_id, proc)
 
         if getattr(res, "is_hls", False):
             if ffmpeg_exe is None:
                 if self._shutdown.is_set() and not cancel_ev.is_set():
-                    mp4_path.unlink(missing_ok=True)
+                    unlink_file_with_retry(mp4_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                     self._pause_for_shutdown(job_id, job, None)
                     return
-                mp4_path.unlink(missing_ok=True)
+                unlink_file_with_retry(mp4_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                 raise RuntimeError("云端返回了 HLS 切片流（.m3u8），需要本地 FFmpeg 合并为 MP4，请在设置中一键安装 FFmpeg 后重试。")
             on_progress(90, 100, "正在安全下载并合并云端 HLS 视频流…")
             hls_dir = self.storage.tmp_dir / f"hls_{job_id}_{uuid.uuid4().hex[:6]}"
@@ -2986,19 +3119,21 @@ class VideoJobManager:
                     local_m3u8,
                     mp4_path,
                     ffmpeg_path=ffmpeg_exe,
+                    data_dir=self.storage.data_dir,
+                    state_dir=self.storage.state_dir,
                     cancel_event=cancel_ev,
                     proc_register=proc_reg,
                     job_id=job_id,
                 )
             except InterruptedError:
-                mp4_path.unlink(missing_ok=True)
+                unlink_file_with_retry(mp4_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                 if cancel_ev.is_set():
                     self._finalize_cancelled(job)
                     return
                 self._pause_for_shutdown(job_id, job, None)
                 return
             except Exception as exc:
-                mp4_path.unlink(missing_ok=True)
+                unlink_file_with_retry(mp4_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                 if cancel_ev.is_set():
                     self._finalize_cancelled(job)
                     return
@@ -3007,39 +3142,43 @@ class VideoJobManager:
                     return
                 raise RuntimeError(f"合并云端 HLS 视频流失败：{exc}") from exc
             finally:
-                shutil.rmtree(hls_dir, ignore_errors=True)
+                self.storage._remove_dir_no_follow(hls_dir)
 
         if ffmpeg_exe is not None:
             try:
                 info = probe_video_info(
                     mp4_path,
                     ffmpeg_path=ffmpeg_exe,
+                    data_dir=self.storage.data_dir,
+                    state_dir=self.storage.state_dir,
                     cancel_event=cancel_ev,
                     proc_register=proc_reg,
                     job_id=job_id,
                 )
             except InterruptedError:
                 if cancel_ev.is_set():
-                    mp4_path.unlink(missing_ok=True)
+                    unlink_file_with_retry(mp4_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                     self._finalize_cancelled(job)
                     return
                 self._pause_for_shutdown(job_id, job, mp4_path)
                 return
             except Exception as exc:
                 if cancel_ev.is_set():
-                    mp4_path.unlink(missing_ok=True)
+                    unlink_file_with_retry(mp4_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                     self._finalize_cancelled(job)
                     return
                 if self._shutdown.is_set():
                     self._pause_for_shutdown(job_id, job, mp4_path)
                     return
-                mp4_path.unlink(missing_ok=True)
+                unlink_file_with_retry(mp4_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                 raise RuntimeError(f"云端视频文件已损坏或无法解码（已拒绝入库）：{exc}") from exc
 
             try:
                 did_transcode, transcode_warns = ensure_webview_playable_mp4(
                     mp4_path,
                     ffmpeg_path=ffmpeg_exe,
+                    data_dir=self.storage.data_dir,
+                    state_dir=self.storage.state_dir,
                     cancel_event=cancel_ev,
                     proc_register=proc_reg,
                     job_id=job_id,
@@ -3050,20 +3189,22 @@ class VideoJobManager:
                     info = probe_video_info(
                         mp4_path,
                         ffmpeg_path=ffmpeg_exe,
+                        data_dir=self.storage.data_dir,
+                        state_dir=self.storage.state_dir,
                         cancel_event=cancel_ev,
                         proc_register=proc_reg,
                         job_id=job_id,
                     )
             except InterruptedError:
                 if cancel_ev.is_set():
-                    mp4_path.unlink(missing_ok=True)
+                    unlink_file_with_retry(mp4_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                     self._finalize_cancelled(job)
                     return
                 self._pause_for_shutdown(job_id, job, mp4_path)
                 return
             except Exception as exc:
                 if cancel_ev.is_set():
-                    mp4_path.unlink(missing_ok=True)
+                    unlink_file_with_retry(mp4_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                     self._finalize_cancelled(job)
                     return
                 if self._shutdown.is_set():
@@ -3077,17 +3218,19 @@ class VideoJobManager:
 
             try:
                 p_name = f"poster_{ts}_{stem}.png"
-                poster_path = self.storage.outputs_dir / p_name
+                poster_path, poster_url_cand = self.storage.allocate_media_path("outputs", p_name)
                 extract_poster_png(
                     mp4_path,
                     poster_path,
                     ffmpeg_path=ffmpeg_exe,
+                    data_dir=self.storage.data_dir,
+                    state_dir=self.storage.state_dir,
                     timestamp_sec=0.0,
                     cancel_event=cancel_ev,
                     proc_register=proc_reg,
                     job_id=job_id,
                 )
-                poster_url = f"data/outputs/{p_name}"
+                poster_url = poster_url_cand
             except InterruptedError:
                 if cancel_ev.is_set():
                     self._cleanup_media_files(mp4_path, poster_path)
@@ -3104,7 +3247,7 @@ class VideoJobManager:
                     self._pause_for_shutdown(job_id, job, mp4_path, poster_path=poster_path)
                     return
                 if poster_path is not None:
-                    poster_path.unlink(missing_ok=True)
+                    unlink_file_with_retry(poster_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                     poster_path = None
                 warnings.append(f"提取视频封面失败：{exc}"[:160])
 
@@ -3112,11 +3255,14 @@ class VideoJobManager:
                 on_progress(95, 100, "正在用 FFmpeg 压制循环 GIF…")
                 try:
                     g_name = f"gif_{ts}_{stem}.gif"
-                    gif_path = self.storage.outputs_dir / g_name
+                    gif_path, gif_url_cand = self.storage.allocate_media_path("outputs", g_name)
                     transcode_mp4_to_gif(
                         mp4_path,
                         gif_path,
                         ffmpeg_path=ffmpeg_exe,
+                        data_dir=self.storage.data_dir,
+                        state_dir=self.storage.state_dir,
+                        tmp_dir=self.storage.tmp_dir,
                         fps=int(spec.get("gifFps") or 12),
                         width=int(spec.get("gifWidth") or 480),
                         max_mb=float(spec.get("gifMaxMb") or 0.0),
@@ -3124,7 +3270,7 @@ class VideoJobManager:
                         proc_register=proc_reg,
                         job_id=job_id,
                     )
-                    gif_url = f"data/outputs/{g_name}"
+                    gif_url = gif_url_cand
                 except InterruptedError:
                     if cancel_ev.is_set():
                         self._cleanup_media_files(mp4_path, poster_path, gif_path)
@@ -3141,22 +3287,26 @@ class VideoJobManager:
                         self._pause_for_shutdown(job_id, job, mp4_path, poster_path=poster_path, gif_path=gif_path)
                         return
                     if gif_path is not None:
-                        gif_path.unlink(missing_ok=True)
+                        unlink_file_with_retry(gif_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                         gif_path = None
                     warnings.append(f"自动转 GIF 失败（已保留 MP4）：{exc}"[:160])
         else:
             warnings.append("未检测到 FFmpeg，已保存高清 MP4；如需自动转 GIF 或截取片段转 GIF，请在设置中一键安装 FFmpeg。")
 
         char_ids = list(spec.get("charIds") or [self.presets.defaults["char_id"]])
+        custom_chars_snap = self.storage.list_custom_characters()
+        v_char_meta = self.presets.get_variant(char_ids[0], custom_chars_snap, strict=False)
+        mp4_rel = self._mp4_rel_in_outputs(mp4_path)
         item_obj = {
             "id": f"wv_{uuid.uuid4().hex[:10]}",
             "mediaType": "video",
             "charId": char_ids[0],
             "charIds": char_ids,
+            "charName": str(v_char_meta.get("name") or ""),
             "label": str(spec.get("label") or "云端视频"),
             "image": poster_url,
             "poster": poster_url,
-            "video": f"data/outputs/{mp4_name}",
+            "video": f"data/outputs/{mp4_rel}",
             "gif": gif_url,
             "captionedImage": "",
             "captionedVideo": "",
@@ -3291,7 +3441,7 @@ class VideoJobManager:
         ts = int(time.time())
         stem = uuid.uuid4().hex[:8]
         mp4_name = f"vid_{ts}_{stem}.mp4"
-        mp4_path = self.storage.outputs_dir / mp4_name
+        mp4_path, _ = self.storage.allocate_media_path("outputs", mp4_name)
 
         def on_progress(cur: int, tot: int, text: str) -> None:
             with self._lock:
@@ -3384,17 +3534,17 @@ class VideoJobManager:
             )
         except _AppShutdownPause:
             if cancel_ev.is_set() or job.get("cancelRequested"):
-                mp4_path.unlink(missing_ok=True)
+                unlink_file_with_retry(mp4_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                 self._finalize_cancelled(job)
                 return
             self._pause_for_shutdown(job_id, job, mp4_path)
             return
         except InterruptedError:
-            mp4_path.unlink(missing_ok=True)
+            unlink_file_with_retry(mp4_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             self._finalize_cancelled(job)
             return
         except Exception:
-            mp4_path.unlink(missing_ok=True)
+            unlink_file_with_retry(mp4_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             raise
         finally:
             with self._lock:
@@ -3402,7 +3552,7 @@ class VideoJobManager:
             submit_done.set()
 
         if cancel_ev.is_set() or job.get("cancelRequested"):
-            mp4_path.unlink(missing_ok=True)
+            unlink_file_with_retry(mp4_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             self._finalize_cancelled(job)
             return
         if self._shutdown.is_set():
@@ -3449,7 +3599,7 @@ class VideoJobManager:
         ts = int(time.time())
         stem = uuid.uuid4().hex[:8]
         mp4_name = f"vid_{ts}_{stem}.mp4"
-        mp4_path = self.storage.outputs_dir / mp4_name
+        mp4_path, _ = self.storage.allocate_media_path("outputs", mp4_name)
 
         local_mp4 = self._resolve_valid_local_mp4(rec.get("local_mp4_path"))
         adapter: Any = None
@@ -3490,7 +3640,7 @@ class VideoJobManager:
                 eff_settings,
                 catalog=self.presets.video_models,
                 tmp_dir=self.storage.tmp_dir,
-                data_dir=self.storage.data_dir,
+                data_dir=self.storage.state_dir,
             )
             task_meta = copy.deepcopy(rec["task_meta"]) if isinstance(rec.get("task_meta"), dict) else {}
             if "key_index" not in task_meta and "key_index" in rec and not isinstance(rec.get("key_index"), bool):
@@ -3514,21 +3664,21 @@ class VideoJobManager:
                 )
             except _AppShutdownPause:
                 if cancel_ev.is_set() or job.get("cancelRequested"):
-                    mp4_path.unlink(missing_ok=True)
+                    unlink_file_with_retry(mp4_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                     self._finalize_cancelled(job)
                     return
                 self._pause_for_shutdown(job_id, job, mp4_path)
                 return
             except InterruptedError:
-                mp4_path.unlink(missing_ok=True)
+                unlink_file_with_retry(mp4_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                 self._finalize_cancelled(job)
                 return
             except Exception:
-                mp4_path.unlink(missing_ok=True)
+                unlink_file_with_retry(mp4_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
                 raise
 
         if cancel_ev.is_set() or job.get("cancelRequested"):
-            mp4_path.unlink(missing_ok=True)
+            unlink_file_with_retry(mp4_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             self._finalize_cancelled(job)
             return
         if self._shutdown.is_set():
@@ -3550,19 +3700,636 @@ class VideoJobManager:
         self._finalize_downloaded_video(job_id, job, cancel_ev, res, mp4_path, mp4_name, ts, stem, spec, on_progress)
 
 
+_MIGRATION_MEDIA_SUBDIRS: tuple[str, ...] = ("outputs", "captioned", "uploads", "custom_chars")
+_MIGRATION_JSON_FILES: tuple[str, ...] = (
+    "sessions.json",
+    "custom_characters.json",
+    "trash.json",
+    "cloud_video_jobs.json",
+    "cloud_video_jobs_quarantine.json",
+)
+_MIGRATION_MANIFEST_NAME = ".naiwa_migrating.tmp"
+_CLOUD_SYNC_TOKENS: tuple[str, ...] = (
+    "onedrive",
+    "baidunetdisk",
+    "百度网盘",
+    "dropbox",
+    "iclouddrive",
+    "google drive",
+    "nutstore",
+    "坚果云",
+    "wpsdrive",
+)
+_DRIVE_REMOVABLE = 2
+_DRIVE_REMOTE = 4
+_PERIODIC_CLEANUP_INTERVAL_SEC = 1800.0
+_STORAGE_VALID_MODES = frozenset({"migrate", "fresh", "connect_existing"})
+_MANAGED_FOLDER_TARGETS = frozenset({"works", "models", "logs", "export"})
+
+
+def _has_symlink_inside_subtree(root: Path, *, max_entries: int = 10000) -> bool:
+    """Scan inside `root` for symlinks/junctions without checking ancestors above `root`."""
+    if not root.is_dir():
+        return False
+    seen = 0
+    stack: list[Path] = [root]
+    while stack:
+        cur = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                for entry in it:
+                    seen += 1
+                    if seen > max_entries:
+                        return False
+                    p = Path(entry.path)
+                    if _is_link_or_junction(p):
+                        return True
+                    try:
+                        if entry.is_dir(follow_symlinks=False):
+                            stack.append(p)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return False
+
+
+def _nearest_existing_ancestor(path: Path) -> Path | None:
+    cur = Path(path)
+    for _ in range(64):
+        try:
+            if cur.exists():
+                return cur
+        except OSError:
+            return None
+        if cur.parent == cur:
+            return None
+        cur = cur.parent
+    return None
+
+
+def _win_drive_type_for_path(path_str: str) -> int | None:
+    if platform.system() != "Windows":
+        return None
+    drv = _setup_manager._extract_local_drive(path_str)
+    if not drv:
+        return None
+    return _setup_manager._win_drive_type(f"{drv}\\")
+
+
+def _same_path_key(a: Path, b: Path) -> bool:
+    sa, sb = str(a), str(b)
+    if os.name == "nt":
+        return sa.lower() == sb.lower()
+    return sa == sb
+
+
+class StorageSwitchManager:
+    """Asynchronous, cancellable, rollback-safe works-directory switcher & migrator (P1)."""
+
+    def __init__(self, server: NaiwaServer) -> None:
+        self._server = server
+        self._lock = threading.RLock()
+        self._cancel = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._state: dict[str, Any] = {
+            "running": False,
+            "status": "idle",
+            "mode": "",
+            "targetDir": "",
+            "effectiveDir": "",
+            "oldWorksDir": str(server.storage.data_dir),
+            "progressPct": 0,
+            "filesDone": 0,
+            "filesTotal": 0,
+            "bytesDone": 0,
+            "bytesTotal": 0,
+            "stageText": "",
+            "error": None,
+            "needsRestart": False,
+            "startedAt": 0.0,
+            "finishedAt": 0.0,
+        }
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            return copy.deepcopy(self._state)
+
+    def is_running(self) -> bool:
+        with self._lock:
+            return bool(self._state.get("running"))
+
+    def cancel(self) -> tuple[bool, dict[str, Any]]:
+        with self._lock:
+            if not self._state.get("running"):
+                return False, copy.deepcopy(self._state)
+            self._cancel.set()
+            self._state["stageText"] = "正在取消目录切换并回滚本次写入…"
+            return True, copy.deepcopy(self._state)
+
+    def shutdown(self, timeout: float = 3.0) -> None:
+        th: threading.Thread | None = None
+        with self._lock:
+            if self._state.get("running"):
+                self._cancel.set()
+                th = self._thread
+        if th is not None and th.is_alive():
+            th.join(timeout=max(0.2, timeout))
+
+    def start_switch(
+        self,
+        target_dir: str,
+        *,
+        mode: str = "migrate",
+        create_subdir: bool = False,
+    ) -> tuple[int, dict[str, Any]]:
+        clean_mode = str(mode or "migrate").strip().lower()
+        if clean_mode not in _STORAGE_VALID_MODES:
+            raise ValueError("不支持的切换模式（仅支持 migrate、fresh 或 connect_existing）")
+        if not isinstance(target_dir, str) or not strip_path_quotes(target_dir):
+            raise ValueError("请填写有效的目标作品库路径")
+
+        if self._server.managed_by_env:
+            return HTTPStatus.CONFLICT, {
+                "error": "当前作品库路径由环境变量 NAIWA_DATA_DIR 或启动参数接管，无法在界面中切换。"
+            }
+
+        active_summary = self._server.get_active_tasks_summary()
+        if active_summary.get("hasActive"):
+            return HTTPStatus.CONFLICT, {
+                "error": active_summary.get("message") or "当前有正在运行的生成、转码或安装任务，请等待完成或取消后再切换作品库目录。"
+            }
+
+        with self._lock:
+            if self._state.get("running"):
+                return HTTPStatus.CONFLICT, {"error": "已有作品库目录切换任务正在运行，请等待完成或先取消。"}
+
+        # Stop any resident `qil --keep-engine` processes before migrating/switching
+        registry = get_global_process_registry()
+        registry.seal_and_terminate_all(kind="local_qwen", grace_sec=1.0, seal=False)
+        registry.seal_and_terminate_all(kind="image_local", grace_sec=1.0, seal=False)
+
+        pf = self._server.preflight_storage_target(
+            target_dir,
+            mode=clean_mode,
+            create_subdir=create_subdir,
+        )
+        if not pf.get("ok"):
+            blocks = pf.get("hardBlocks") or []
+            first_msg = blocks[0]["message"] if blocks else "目标目录未通过安全校验"
+            return HTTPStatus.BAD_REQUEST, {"error": first_msg, "preflight": pf}
+
+        effective_target = Path(str(pf["effectiveDir"]))
+        if clean_mode == "connect_existing" and not (effective_target / "sessions.json").is_file():
+            return HTTPStatus.BAD_REQUEST, {
+                "error": "目标目录中未找到 sessions.json，无法作为已有奶蛙作品库接入。",
+                "preflight": pf,
+            }
+        if clean_mode in ("migrate", "fresh") and (effective_target / "sessions.json").is_file():
+            return HTTPStatus.BAD_REQUEST, {
+                "error": "目标目录已包含现有作品库（sessions.json），为防止覆盖数据，请选择「直接打开已有作品库」或勾选创建子文件夹。",
+                "preflight": pf,
+            }
+
+        target_lock = SingleInstanceLock(effective_target)
+        try:
+            lock_ok = target_lock.acquire()
+        except OSError as exc:
+            return HTTPStatus.CONFLICT, {
+                "error": f"无法获取目标目录实例锁：{scrub_home_dir(str(exc))}",
+            }
+        if not lock_ok:
+            return HTTPStatus.CONFLICT, {
+                "error": "目标目录正被另一份 Naiwa Studio 实例占用，请先关闭该实例后再切换。",
+            }
+
+        with self._lock:
+            if self._state.get("running"):
+                target_lock.release()
+                return HTTPStatus.CONFLICT, {"error": "已有作品库目录切换任务正在运行，请等待完成或先取消。"}
+            self._cancel.clear()
+            self._state = {
+                "running": True,
+                "status": "running",
+                "mode": clean_mode,
+                "targetDir": str(pf["targetDir"]),
+                "effectiveDir": str(effective_target),
+                "oldWorksDir": str(self._server.storage.data_dir),
+                "progressPct": 5,
+                "filesDone": 0,
+                "filesTotal": 0,
+                "bytesDone": 0,
+                "bytesTotal": 0,
+                "stageText": "正在准备切换作品库目录…",
+                "error": None,
+                "needsRestart": False,
+                "startedAt": time.time(),
+                "finishedAt": 0.0,
+            }
+            th = threading.Thread(
+                target=self._run_switch_worker,
+                args=(effective_target, clean_mode, target_lock),
+                name="naiwa-storage-switch",
+                daemon=True,
+            )
+            self._thread = th
+            try:
+                th.start()
+            except Exception as exc:
+                self._state.update(
+                    running=False,
+                    status="failed",
+                    error=scrub_home_dir(str(exc))[:260],
+                    finishedAt=time.time(),
+                )
+                self._thread = None
+                target_lock.release()
+                raise
+            return HTTPStatus.ACCEPTED, copy.deepcopy(self._state)
+
+    @staticmethod
+    def _write_manifest(
+        manifest_path: Path,
+        *,
+        created_root: bool,
+        created_dirs: list[str],
+        created_files: list[str],
+    ) -> None:
+        payload = {
+            "created_root": created_root,
+            "created_dirs": created_dirs,
+            "created_files": created_files,
+        }
+        atomic_write_text(
+            manifest_path,
+            json.dumps(payload, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+            fsync=False,
+            retries=4,
+        )
+
+    @staticmethod
+    def _rollback_migration(
+        dst_root: Path,
+        manifest_path: Path,
+        created_files: list[str],
+        created_dirs: list[str],
+        created_root: bool,
+    ) -> None:
+        """Delete ONLY files and directories recorded in `.naiwa_migrating.tmp`, leaving pre-existing data intact."""
+        for rel_f in reversed(created_files):
+            fp = dst_root / rel_f
+            unlink_file_with_retry(fp, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+        # Sort created dirs deepest-first so nested dirs rmdir cleanly
+        for rel_d in sorted(set(created_dirs), key=lambda s: len(Path(s).parts), reverse=True):
+            dp = dst_root / rel_d
+            try:
+                if dp.is_dir() and not _is_link_or_junction(dp):
+                    dp.rmdir()
+            except OSError:
+                pass
+        unlink_file_with_retry(manifest_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+        if created_root:
+            try:
+                if dst_root.is_dir() and not _is_link_or_junction(dst_root):
+                    dst_root.rmdir()
+            except OSError:
+                pass
+
+    def _copy_file_chunked(self, src_file: Path, dst_file: Path) -> int:
+        copied = 0
+        with open(src_file, "rb") as rfh, open(dst_file, "wb") as wfh:
+            while True:
+                if self._cancel.is_set() or self._server._shutdown_event.is_set():
+                    raise InterruptedError("已取消作品库迁移")
+                chunk = rfh.read(256 * 1024)
+                if not chunk:
+                    break
+                wfh.write(chunk)
+                copied += len(chunk)
+                with self._lock:
+                    self._state["bytesDone"] = int(self._state["bytesDone"]) + len(chunk)
+                    tot_b = max(1, int(self._state["bytesTotal"]))
+                    pct = 10 + int(78 * min(1.0, float(self._state["bytesDone"]) / float(tot_b)))
+                    self._state["progressPct"] = max(int(self._state["progressPct"]), min(88, pct))
+            wfh.flush()
+            try:
+                os.fsync(wfh.fileno())
+            except OSError:
+                pass
+        return copied
+
+    def _collect_migration_plan(self, src_root: Path) -> tuple[list[tuple[Path, str, int]], list[str]]:
+        files_plan: list[tuple[Path, str, int]] = []
+        dirs_needed: list[str] = []
+        for sub in _MIGRATION_MEDIA_SUBDIRS:
+            dirs_needed.append(sub)
+            sub_dir = src_root / sub
+            if _is_link_or_junction(sub_dir) or not sub_dir.is_dir():
+                continue
+            stack: list[Path] = [sub_dir]
+            while stack:
+                cur = stack.pop()
+                try:
+                    with os.scandir(cur) as it:
+                        for entry in it:
+                            p = Path(entry.path)
+                            if _is_link_or_junction(p):
+                                continue
+                            rel = p.relative_to(src_root).as_posix()
+                            try:
+                                if entry.is_dir(follow_symlinks=False):
+                                    dirs_needed.append(rel)
+                                    stack.append(p)
+                                elif entry.is_file(follow_symlinks=False):
+                                    sz = int(entry.stat(follow_symlinks=False).st_size)
+                                    files_plan.append((p, rel, sz))
+                            except OSError:
+                                continue
+                except OSError:
+                    continue
+        for jf in _MIGRATION_JSON_FILES:
+            jp = src_root / jf
+            try:
+                if jp.is_file() and not _is_link_or_junction(jp):
+                    files_plan.append((jp, jf, int(jp.stat().st_size)))
+            except OSError:
+                continue
+        return files_plan, dirs_needed
+
+    def _run_migrate(self, dst_root: Path) -> None:
+        src_root = self._server.storage.data_dir
+        files_plan, dirs_needed = self._collect_migration_plan(src_root)
+        total_files = len(files_plan)
+        total_bytes = sum(sz for _, _, sz in files_plan)
+        with self._lock:
+            self._state.update(
+                filesTotal=total_files,
+                bytesTotal=total_bytes,
+                progressPct=10,
+                stageText=f"正在迁移作品与历史数据（共 {total_files} 个文件）…",
+            )
+
+        created_root = False
+        created_dirs: list[str] = []
+        created_files: list[str] = []
+        manifest_path = dst_root / _MIGRATION_MANIFEST_NAME
+        try:
+            if not dst_root.exists():
+                dst_root.mkdir(parents=True, exist_ok=True)
+                created_root = True
+            self._write_manifest(
+                manifest_path,
+                created_root=created_root,
+                created_dirs=created_dirs,
+                created_files=created_files,
+            )
+
+            for rel_d in sorted(set(dirs_needed), key=lambda s: len(Path(s).parts)):
+                if self._cancel.is_set() or self._server._shutdown_event.is_set():
+                    raise InterruptedError("已取消作品库迁移")
+                dp = dst_root / rel_d
+                if not dp.exists():
+                    dp.mkdir(parents=True, exist_ok=True)
+                    created_dirs.append(rel_d)
+            self._write_manifest(
+                manifest_path,
+                created_root=created_root,
+                created_dirs=created_dirs,
+                created_files=created_files,
+            )
+
+            copied_count = 0
+            copied_bytes = 0
+            for idx, (src_file, rel_path, expected_sz) in enumerate(files_plan, start=1):
+                if self._cancel.is_set() or self._server._shutdown_event.is_set():
+                    raise InterruptedError("已取消作品库迁移")
+                dst_file = dst_root / rel_path
+                dst_file.parent.mkdir(parents=True, exist_ok=True)
+                if dst_file.exists() or _is_link_or_junction(dst_file):
+                    raise FileExistsError(
+                        f"目标目录已存在同名文件（{rel_path}），为防止覆盖现有数据已中止迁移并回滚。"
+                    )
+                created_files.append(rel_path)
+                if idx == 1 or (idx % 16 == 0) or idx == total_files:
+                    self._write_manifest(
+                        manifest_path,
+                        created_root=created_root,
+                        created_dirs=created_dirs,
+                        created_files=created_files,
+                    )
+                written = self._copy_file_chunked(src_file, dst_file)
+                if written != expected_sz:
+                    raise OSError(f"迁移文件大小不一致（{Path(rel_path).name}：预期 {expected_sz} 字节，实写 {written} 字节）")
+                copied_count += 1
+                copied_bytes += written
+                with self._lock:
+                    self._state["filesDone"] = copied_count
+                    self._state["stageText"] = f"正在迁移作品文件（{copied_count}/{total_files}）…"
+
+            self._write_manifest(
+                manifest_path,
+                created_root=created_root,
+                created_dirs=created_dirs,
+                created_files=created_files,
+            )
+
+            # Integrity verification: file count, total bytes, and JSON parseability of copied JSONs
+            with self._lock:
+                self._state["progressPct"] = 92
+                self._state["stageText"] = "正在校验迁移完整性与数据文件可读性…"
+
+            if copied_count != total_files or copied_bytes != total_bytes:
+                raise OSError(
+                    f"迁移完整性校验失败（文件数 {copied_count}/{total_files}，字节数 {copied_bytes}/{total_bytes}）"
+                )
+            for jf in _MIGRATION_JSON_FILES:
+                copied_jp = dst_root / jf
+                if copied_jp.is_file():
+                    raw_txt = copied_jp.read_text(encoding="utf-8-sig")
+                    json.loads(raw_txt)
+
+            unlink_file_with_retry(manifest_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+        except BaseException:
+            self._rollback_migration(dst_root, manifest_path, created_files, created_dirs, created_root)
+            raise
+
+    def _run_fresh(self, dst_root: Path) -> None:
+        with self._lock:
+            self._state["progressPct"] = 35
+            self._state["stageText"] = "正在初始化全新作品库目录结构…"
+        if self._cancel.is_set() or self._server._shutdown_event.is_set():
+            raise InterruptedError("已取消切换作品库")
+        dst_root.mkdir(parents=True, exist_ok=True)
+        for sub in _MIGRATION_MEDIA_SUBDIRS:
+            (dst_root / sub).mkdir(parents=True, exist_ok=True)
+
+    def _run_connect_existing(self, dst_root: Path) -> None:
+        with self._lock:
+            self._state["progressPct"] = 40
+            self._state["stageText"] = "正在校验目标已有作品库…"
+        if self._cancel.is_set() or self._server._shutdown_event.is_set():
+            raise InterruptedError("已取消切换作品库")
+        sess_path = dst_root / "sessions.json"
+        if not sess_path.is_file() or _is_link_or_junction(sess_path):
+            raise ValueError("目标目录中找不到有效的 sessions.json，无法接入已有作品库。")
+        try:
+            parsed = json.loads(sess_path.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError) as exc:
+            raise ValueError(f"目标目录的 sessions.json 无法读取或已损坏：{scrub_home_dir(str(exc))}") from exc
+        if not isinstance(parsed, list):
+            raise ValueError("目标目录的 sessions.json 格式不正确，无法接入已有作品库。")
+
+    def _commit_storage_pointer(self, effective_target: Path) -> None:
+        state_dir = self._server.storage.state_dir
+        app_dir = get_app_dir(self._server.repo_root)
+        cur_ptr = read_storage_pointer(state_dir, app_dir=app_dir)
+        old_works_str = str(self._server.storage.data_dir)
+        new_works_str = str(effective_target.resolve() if effective_target.exists() else effective_target)
+        new_key = new_works_str.lower() if os.name == "nt" else new_works_str
+
+        raw_recent = [old_works_str, *(cur_ptr.get("recent_works_dirs") or [])]
+        recents: list[str] = []
+        seen: set[str] = {new_key}
+        for entry in raw_recent:
+            s = strip_path_quotes(entry)
+            if not s:
+                continue
+            k = s.lower() if os.name == "nt" else s
+            if k in seen:
+                continue
+            seen.add(k)
+            recents.append(s)
+            if len(recents) >= 5:
+                break
+
+        merged = dict(cur_ptr)
+        merged["works_dir"] = new_works_str
+        merged["recent_works_dirs"] = recents
+        write_storage_pointer(state_dir, merged, app_dir=app_dir)
+
+    def _run_switch_worker(
+        self,
+        effective_target: Path,
+        mode: str,
+        target_lock: SingleInstanceLock,
+    ) -> None:
+        try:
+            if mode == "migrate":
+                self._run_migrate(effective_target)
+            elif mode == "fresh":
+                self._run_fresh(effective_target)
+            elif mode == "connect_existing":
+                self._run_connect_existing(effective_target)
+            else:
+                raise ValueError(f"不支持的切换模式：{mode}")
+
+            if self._cancel.is_set() or self._server._shutdown_event.is_set():
+                raise InterruptedError("已取消切换作品库")
+
+            with self._lock:
+                self._state["progressPct"] = 97
+                self._state["stageText"] = "正在保存新作品库路径指针…"
+
+            self._commit_storage_pointer(effective_target)
+            with self._lock:
+                self._state.update(
+                    running=False,
+                    status="completed",
+                    progressPct=100,
+                    needsRestart=True,
+                    stageText="新作品库已准备就绪，重启 Naiwa Studio 后立即生效（原目录已完整保留作为备份）。",
+                    error=None,
+                    finishedAt=time.time(),
+                )
+        except InterruptedError:
+            with self._lock:
+                self._state.update(
+                    running=False,
+                    status="cancelled",
+                    needsRestart=False,
+                    stageText="已取消目录切换，原作品库与配置保持不变。",
+                    error=None,
+                    finishedAt=time.time(),
+                )
+        except OSError as exc:
+            err_no = getattr(exc, "errno", None)
+            winerr = getattr(exc, "winerror", None)
+            if err_no == errno.ENOSPC or winerr in (39, 112):
+                msg = "目标磁盘空间不足，迁移已中止并自动清理本次写入，原作品库不受影响。"
+            elif isinstance(exc, PermissionError) or err_no in (errno.EACCES, errno.EPERM, errno.EROFS) or winerr in (5, 19, 32, 33):
+                msg = "目标目录写入权限不足或文件被占用，迁移已中止并回滚，原作品库不受影响。"
+            else:
+                msg = f"迁移或切换目录失败（已自动回滚，原目录未改动）：{scrub_home_dir(str(exc))[:200]}"
+            _log.error("Storage switch failed (mode=%s): %s", mode, exc)
+            with self._lock:
+                self._state.update(
+                    running=False,
+                    status="failed",
+                    needsRestart=False,
+                    stageText="目录切换失败，已自动回滚。",
+                    error=msg,
+                    finishedAt=time.time(),
+                )
+        except Exception as exc:
+            msg = scrub_home_dir(str(exc))[:260] or "目录切换失败，已自动回滚。"
+            _log.exception("Storage switch unexpected failure (mode=%s): %s", mode, exc)
+            with self._lock:
+                self._state.update(
+                    running=False,
+                    status="failed",
+                    needsRestart=False,
+                    stageText="目录切换失败，已自动回滚。",
+                    error=msg,
+                    finishedAt=time.time(),
+                )
+        finally:
+            try:
+                target_lock.release()
+            except Exception:
+                pass
+
+
 class NaiwaServer(ThreadingHTTPServer):
     allow_reuse_address = os.name != "nt"
     daemon_threads = True
     block_on_close = False
     request_queue_size = 64
 
-    def __init__(self, server_address: tuple[str, int], repo_root: Path, data_dir: Path | None = None) -> None:
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        repo_root: Path,
+        data_dir: Path | None = None,
+        *,
+        state_dir: Path | None = None,
+        managed_by_env: bool | None = None,
+        works_dir_source: str | None = None,
+    ) -> None:
         self.repo_root = repo_root.resolve()
         self.web_root = (self.repo_root / "app" / "web").resolve()
         self.assets_root = (self.repo_root / "assets").resolve()
         self.presets = load_presets(self.repo_root)
-        self.storage = StudioStorage(self.repo_root, self.presets, data_dir=data_dir)
-        setup_logging(self.storage.data_dir)
+        self.storage = StudioStorage(self.repo_root, self.presets, data_dir=data_dir, state_dir=state_dir)
+
+        if managed_by_env is None or works_dir_source is None:
+            resolved_info = resolve_works_dir_info(self.repo_root, state_root=self.storage.state_dir)
+            matches_resolved = _same_path_key(resolved_info["works_dir"], self.storage.data_dir)
+            self.managed_by_env = (
+                bool(managed_by_env)
+                if managed_by_env is not None
+                else (bool(resolved_info["managed_by_env"]) if matches_resolved else False)
+            )
+            self.works_dir_source = (
+                str(works_dir_source)
+                if works_dir_source is not None
+                else (str(resolved_info["source"]) if matches_resolved else "default")
+            )
+        else:
+            self.managed_by_env = bool(managed_by_env)
+            self.works_dir_source = str(works_dir_source)
+
+        setup_logging(self.storage.state_dir)
         initial_settings = self.storage.get_internal_settings()
         for skey in ("cloud_api_key", "video_api_key", "video_backup_api_key"):
             initial_secret = str(initial_settings.get(skey) or "").strip()
@@ -3580,6 +4347,7 @@ class NaiwaServer(ThreadingHTTPServer):
         self._media_ops_lock = threading.Lock()
         self._media_ops: dict[str, dict[str, Any]] = {}
         self._run_delete_lock = threading.Lock()
+        self.storage_switcher = StorageSwitchManager(self)
         # Bind socket BEFORE spawning background worker thread so port-in-use OSError leaves zero orphan threads
         try:
             super().__init__(server_address, NaiwaRequestHandler)
@@ -3589,19 +4357,371 @@ class NaiwaServer(ThreadingHTTPServer):
         self.jobs = JobManager(self.presets, self.storage, gpu_lock=self.gpu_lock, repo_root=self.repo_root)
         self.video_jobs = VideoJobManager(self.presets, self.storage, repo_root=self.repo_root)
         self.storage.set_extra_referenced_urls_provider(self._get_all_active_referenced_urls)
+        self._cleanup_thread = threading.Thread(
+            target=self._periodic_cleanup_loop,
+            name="naiwa-periodic-cleanup",
+            daemon=True,
+        )
+        self._cleanup_thread.start()
         _log.info(
-            "server started version=%s port=%d data_dir=%s platform=%s python=%s frozen=%s",
+            "server started version=%s port=%d data_dir=%s state_dir=%s platform=%s python=%s frozen=%s",
             APP_VERSION,
             self.server_port,
             self.storage.data_dir,
+            self.storage.state_dir,
             platform.platform(),
             platform.python_version(),
             is_frozen(),
         )
 
+    def _periodic_cleanup_loop(self) -> None:
+        """Lightweight runtime housekeeping every 30 min (B-17); wakes & stops immediately on shutdown."""
+        while not self._shutdown_event.wait(timeout=_PERIODIC_CLEANUP_INTERVAL_SEC):
+            try:
+                if not self.storage_switcher.is_running():
+                    self.storage.run_periodic_cleanup()
+            except Exception as exc:
+                _log.warning("Periodic storage cleanup failed: %s", exc)
+
     def server_close(self) -> None:
         super().server_close()
         shutdown_logging()
+
+    def _resolve_models_dir_for_display(self) -> str:
+        settings = self.storage.get_internal_settings()
+        explicit_m = str(settings.get("local_sdcpp_models_dir") or "").strip()
+        if explicit_m:
+            return explicit_m
+        env_info = _get_cached_environment(
+            self.repo_root,
+            self.storage.data_dir,
+            settings,
+            state_dir=self.storage.state_dir,
+        )
+        sd_mdir = str((env_info.get("sdcpp_models") or {}).get("models_dir") or "").strip()
+        if sd_mdir:
+            return sd_mdir
+        qil_mdir = str((env_info.get("qil_doctor") or {}).get("models_dir") or "").strip()
+        if qil_mdir:
+            return qil_mdir
+        return str(env_info.get("recommended_models_dir") or "").strip()
+
+    def get_storage_info(self) -> dict[str, Any]:
+        prefs = self.storage.get_storage_preferences()
+        disk_info = _setup_manager._detect_disk_recommendation(self.repo_root)
+        return {
+            "worksDir": str(self.storage.data_dir),
+            "stateDir": str(self.storage.state_dir),
+            "modelsDir": self._resolve_models_dir_for_display(),
+            "exportDir": prefs["exportDir"],
+            "askSaveAs": prefs["askSaveAs"],
+            "folderLayout": prefs["folderLayout"],
+            "namingPreset": prefs["namingPreset"],
+            "customNamingTemplate": prefs["customNamingTemplate"],
+            "sampleFilename": prefs["sampleFilename"],
+            "recentWorksDirs": prefs["recentWorksDirs"],
+            "managedByEnv": bool(self.managed_by_env),
+            "worksDirSource": str(self.works_dir_source),
+            "usage": self.storage.get_storage_usage(),
+            "storageHealth": self.storage.get_storage_health(),
+            "drives": list(disk_info.get("drives") or []),
+        }
+
+    def open_managed_folder(self, target: str) -> tuple[bool, str]:
+        """Safely open a managed folder enum (`works|models|logs|export`) without ever creating missing dirs."""
+        clean_target = str(target or "").strip().lower()
+        if clean_target not in _MANAGED_FOLDER_TARGETS:
+            return False, "不支持打开该目录类型（仅支持 works、models、logs、export）"
+
+        folder: Path | None = None
+        if clean_target == "works":
+            folder = self.storage.data_dir
+        elif clean_target == "logs":
+            folder = self.storage.logs_dir
+        elif clean_target == "export":
+            raw_exp = str(read_storage_pointer(self.storage.state_dir).get("export_dir") or "").strip()
+            if not raw_exp:
+                return False, "尚未设置默认导出位置，请先在「设置 → 存储与目录」中选择默认导出文件夹。"
+            folder = Path(raw_exp)
+        elif clean_target == "models":
+            raw_m = self._resolve_models_dir_for_display()
+            if not raw_m:
+                return False, "尚未定位到本地模型目录。"
+            folder = Path(raw_m)
+
+        assert folder is not None
+        try:
+            if not folder.exists() or not folder.is_dir():
+                return False, f"目标目录不存在或所在磁盘未连接：{scrub_home_dir(str(folder))}"
+            if _is_link_or_junction(folder):
+                return False, "出于安全限制，不直接打开符号链接或目录联接。"
+            resolved = folder.resolve()
+            if platform.system() == "Windows":
+                os.startfile(str(resolved), "explore")  # type: ignore[attr-defined]
+            elif platform.system() == "Darwin":
+                subprocess.Popen(["open", str(resolved)])
+            else:
+                subprocess.Popen(["xdg-open", str(resolved)])
+            return True, str(resolved)
+        except OSError as exc:
+            return False, f"无法打开文件夹：{scrub_home_dir(str(exc))}"
+
+    def preflight_storage_target(
+        self,
+        raw_target: str,
+        *,
+        mode: str = "migrate",
+        create_subdir: bool = False,
+    ) -> dict[str, Any]:
+        """Strictly READ-ONLY preflight check (NEVER instantiates StudioStorage or creates stray folders)."""
+        clean_mode = str(mode or "migrate").strip().lower()
+        if clean_mode not in _STORAGE_VALID_MODES:
+            raise ValueError("不支持的切换模式（仅支持 migrate、fresh 或 connect_existing）")
+        if not isinstance(raw_target, str):
+            raise ValueError("targetDir 必须是字符串")
+
+        clean = strip_path_quotes(raw_target)
+        hard_blocks: list[dict[str, str]] = []
+        warnings: list[dict[str, str]] = []
+
+        def _add_block(code: str, message: str) -> None:
+            if not any(b["code"] == code for b in hard_blocks):
+                hard_blocks.append({"code": code, "message": message})
+
+        def _add_warn(code: str, message: str) -> None:
+            if not any(w["code"] == code for w in warnings):
+                warnings.append({"code": code, "message": message})
+
+        current_works_bytes = self._measure_migration_source_bytes()
+        required_migrate_bytes = int(current_works_bytes * 1.15) + 200 * 1024 * 1024
+        has_active_tasks = bool(self.get_active_tasks_summary().get("hasActive"))
+
+        # Hard Block 4a: empty / null / control chars / non-absolute
+        if not clean or "\x00" in clean or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in clean):
+            _add_block("invalid_path", "目标目录路径为空或包含非法字符，请输入有效的完整路径。")
+            return {
+                "ok": False,
+                "targetDir": clean,
+                "effectiveDir": clean,
+                "mode": clean_mode,
+                "hardBlocks": hard_blocks,
+                "warnings": warnings,
+                "existingWorkspace": False,
+                "isNonEmpty": False,
+                "suggestedSubdir": "",
+                "hasActiveTasks": has_active_tasks,
+                "managedByEnv": bool(self.managed_by_env),
+                "currentWorksBytes": current_works_bytes,
+                "requiredMigrateBytes": required_migrate_bytes,
+                "driveFreeBytes": None,
+                "recommendedMode": "migrate",
+            }
+
+        target_path = Path(clean)
+        is_unc = is_unc_path(clean)
+        is_ext_local = is_extended_local_path(clean)
+        if not (target_path.is_absolute() or is_ext_local or is_unc):
+            _add_block("invalid_path", "请填写完整的绝对路径（例如 D:\\NaiwaStudioData）。")
+            return {
+                "ok": False,
+                "targetDir": clean,
+                "effectiveDir": clean,
+                "mode": clean_mode,
+                "hardBlocks": hard_blocks,
+                "warnings": warnings,
+                "existingWorkspace": False,
+                "isNonEmpty": False,
+                "suggestedSubdir": "",
+                "hasActiveTasks": has_active_tasks,
+                "managedByEnv": bool(self.managed_by_env),
+                "currentWorksBytes": current_works_bytes,
+                "requiredMigrateBytes": required_migrate_bytes,
+                "driveFreeBytes": None,
+                "recommendedMode": "migrate",
+            }
+
+        effective_path = (target_path / "NaiwaStudioData") if create_subdir else target_path
+
+        # Hard Block 4b: file collision + leaf or subtree symlink/junction (NO blanket ancestor-junction ban!)
+        try:
+            if effective_path.exists() and not effective_path.is_dir():
+                _add_block("invalid_path", "目标路径已存在同名文件，无法作为作品库文件夹使用。")
+            elif create_subdir and target_path.exists() and not target_path.is_dir():
+                _add_block("invalid_path", "所选上级路径是一个文件而非文件夹，请重新选择目录。")
+        except OSError:
+            pass
+
+        if _is_link_or_junction(effective_path):
+            _add_block("symlink_inside_target", "目标目录本身是符号链接或目录联接，请改选真实文件夹。")
+        elif effective_path.is_dir() and _has_symlink_inside_subtree(effective_path):
+            _add_block("symlink_inside_target", "目标目录内部包含符号链接或目录联接，请先清理或改选其他文件夹。")
+
+        # Hard Blocks 1 & 2: System/protected dirs + App/repo dirs (portable `<exe_dir>/studio_data` exempted)
+        app_dir = get_app_dir(self.repo_root)
+        portable_allow = (app_dir / "studio_data") if is_portable_mode(self.repo_root, app_dir=app_dir) else None
+        if not is_unc:
+            danger_msg = check_dangerous_target_dir(
+                effective_path,
+                repo_root=self.repo_root,
+                app_dir=app_dir,
+                allow_portable_data_dir=portable_allow,
+            )
+            if danger_msg:
+                code = "app_or_repo_dir" if ("代码仓库" in danger_msg or "软件程序" in danger_msg or ".git" in danger_msg) else "system_dir"
+                _add_block(code, danger_msg)
+
+        # Hard Block 3: Overlap with current works_dir (same / descendant / ancestor)
+        try:
+            cur_works_res = _setup_manager._strip_extended_local_prefix(self.storage.data_dir.resolve())
+            eff_res = _setup_manager._strip_extended_local_prefix(effective_path.resolve())
+            if _same_path_key(eff_res, cur_works_res):
+                _add_block("overlap_current", "目标目录与当前作品库相同，无需切换。")
+            elif eff_res.is_relative_to(cur_works_res):
+                _add_block("overlap_current", "目标目录不能位于当前作品库内部（会引发无限递归复制），请选择独立文件夹。")
+            elif cur_works_res.is_relative_to(eff_res):
+                _add_block("overlap_current", "目标目录不能包含当前作品库作为其子目录，请选择平级或独立文件夹。")
+        except (OSError, ValueError):
+            pass
+
+        # Hard Block 3b: Overlap with state_dir root or internal state subdirs (allow state_dir/studio_data!)
+        try:
+            state_res = _setup_manager._strip_extended_local_prefix(self.storage.state_dir.resolve())
+            eff_res_st = _setup_manager._strip_extended_local_prefix(effective_path.resolve())
+            if _same_path_key(eff_res_st, state_res):
+                _add_block("overlap_state", "目标目录不能直接使用应用运行状态根目录，请选择独立文件夹或其中的 studio_data 子目录。")
+            else:
+                for internal_sub in ("webview_cache", "logs", "tmp", "tools", "runtime"):
+                    sub_res = state_res / internal_sub
+                    if _same_path_key(eff_res_st, sub_res) or eff_res_st.is_relative_to(sub_res):
+                        _add_block(
+                            "overlap_state",
+                            f"目标目录不能位于应用内部运行目录（{internal_sub}）内，请改选独立文件夹。",
+                        )
+                        break
+        except (OSError, ValueError):
+            pass
+
+        # Hard Block 5: Live write-probe without creating stray directories
+        probe_dir: Path | None = None
+        if effective_path.exists():
+            if effective_path.is_dir():
+                probe_dir = effective_path
+        else:
+            anc = _nearest_existing_ancestor(effective_path)
+            if anc is not None and anc.is_dir():
+                probe_dir = anc
+
+        if probe_dir is None:
+            _add_block("not_writable", "目标目录所在磁盘未挂载或网络共享不可访问，请检查盘符与连接状态。")
+        else:
+            ok_w, w_err = probe_dir_writable(probe_dir, create=False)
+            if not ok_w:
+                _add_block("not_writable", w_err or "目标目录没有写入权限，请检查权限设置或更换其他目录。")
+
+        # Disk free space check
+        drive_free_bytes: int | None = None
+        if probe_dir is not None:
+            try:
+                drive_free_bytes = int(shutil.disk_usage(probe_dir).free)
+            except OSError:
+                drive_free_bytes = None
+
+        # Hard Block 6: Migration space check (`free < current * 1.15 + 200 MB`)
+        if clean_mode == "migrate" and drive_free_bytes is not None and drive_free_bytes < required_migrate_bytes:
+            need_mb = required_migrate_bytes / (1024 * 1024)
+            free_mb = drive_free_bytes / (1024 * 1024)
+            _add_block(
+                "insufficient_space",
+                f"目标磁盘可用空间不足（需要至少 {need_mb:.0f} MB，当前仅剩余 {free_mb:.0f} MB），请先清理磁盘或更换盘符。",
+            )
+
+        # Workspace detection (read-only)
+        existing_workspace = False
+        is_non_empty = False
+        suggested_subdir = ""
+        try:
+            if effective_path.is_dir() and not _is_link_or_junction(effective_path):
+                existing_workspace = (effective_path / "sessions.json").is_file()
+                if not existing_workspace:
+                    with os.scandir(effective_path) as it:
+                        is_non_empty = next(it, None) is not None
+                    if is_non_empty:
+                        suggested_subdir = str(effective_path / "NaiwaStudioData")
+        except OSError:
+            pass
+
+        # Soft Warning 1: Low space on `fresh` (< 2 GB, or < 5 GB if video configured)
+        if clean_mode == "fresh" and drive_free_bytes is not None:
+            env_snap = _get_cached_environment(
+                self.repo_root,
+                self.storage.data_dir,
+                self.storage.get_internal_settings(),
+                state_dir=self.storage.state_dir,
+            )
+            min_fresh = (5 * 1024**3) if env_snap.get("video_configured") else (2 * 1024**3)
+            if drive_free_bytes < min_fresh:
+                gb_need = 5 if env_snap.get("video_configured") else 2
+                _add_warn(
+                    "low_space",
+                    f"目标磁盘剩余空间偏低（低于 {gb_need} GB），后续保存较多图片或视频时可能很快写满。",
+                )
+
+        # Soft Warning 2: Non-empty non-Naiwa directory
+        if is_non_empty:
+            _add_warn(
+                "non_empty_dir",
+                "目标文件夹内已有其他文件，建议勾选在其中新建「NaiwaStudioData」子文件夹，避免与现有文件混放。",
+            )
+
+        # Soft Warning 3: Cloud-sync directories
+        eff_low = str(effective_path).lower()
+        if any(tok in eff_low for tok in _CLOUD_SYNC_TOKENS):
+            _add_warn(
+                "cloud_sync",
+                "检测到网盘同步目录（如 OneDrive / 百度网盘 / 坚果云等），实时同步可能引起记录文件锁冲突或消耗大量流量。",
+            )
+
+        # Soft Warning 4: Network share or removable drive
+        dtype = _win_drive_type_for_path(str(effective_path))
+        if is_unc or dtype == _DRIVE_REMOTE:
+            _add_warn(
+                "network_drive",
+                "目标位于网络共享或映射盘，网络断连时将无法读写作品（注：FFmpeg 工具与本地模型仍保存在本机固定硬盘）。",
+            )
+        elif dtype == _DRIVE_REMOVABLE:
+            _add_warn(
+                "removable_drive",
+                "目标位于移动磁盘 / U 盘，使用期间请勿直接拔出，拔出后重启可能无法打开该作品库。",
+            )
+
+        # Soft Warning 5: Long Windows base path (> 140 chars)
+        if len(str(effective_path)) > 140:
+            _add_warn(
+                "long_path",
+                "目标目录路径较长（超过 140 个字符），建议选更浅的目录层级，避免部分工具或旧版资源管理器遇到路径长度限制。",
+            )
+
+        return {
+            "ok": len(hard_blocks) == 0,
+            "targetDir": str(target_path),
+            "effectiveDir": str(effective_path),
+            "mode": clean_mode,
+            "hardBlocks": hard_blocks,
+            "warnings": warnings,
+            "existingWorkspace": existing_workspace,
+            "isNonEmpty": is_non_empty,
+            "suggestedSubdir": suggested_subdir,
+            "hasActiveTasks": has_active_tasks,
+            "managedByEnv": bool(self.managed_by_env),
+            "currentWorksBytes": current_works_bytes,
+            "requiredMigrateBytes": required_migrate_bytes,
+            "driveFreeBytes": drive_free_bytes,
+            "recommendedMode": "connect_existing" if existing_workspace else "migrate",
+        }
+
+    def _measure_migration_source_bytes(self) -> int:
+        usage = self.storage.get_storage_usage()
+        return int(usage.get("totalBytes") or 0)
 
     def _on_setup_install_complete(self, status: dict[str, Any]) -> None:
         if not isinstance(status, dict) or str(status.get("status") or "") != "completed":
@@ -3626,6 +4746,9 @@ class NaiwaServer(ThreadingHTTPServer):
             qil_path = str(status.get("qilPath") or "").strip()
             if qil_path:
                 patch["local_qil_path"] = qil_path
+            rt_dir = str(status.get("runtimeDir") or "").strip()
+            if rt_dir:
+                patch["local_qil_runtime_dir"] = rt_dir
             try:
                 cur_mode = str(self.storage.get_internal_settings().get("local_backend_mode") or "auto").strip().lower()
             except Exception:
@@ -3832,6 +4955,9 @@ class NaiwaServer(ThreadingHTTPServer):
         self.video_jobs.shutdown(timeout=max(0.5, deadline - time.monotonic()))
         self.jobs.shutdown(timeout=max(0.2, deadline - time.monotonic()))
         self.setup_runner.shutdown(timeout=max(0.2, deadline - time.monotonic()))
+        self.storage_switcher.shutdown(timeout=max(0.2, deadline - time.monotonic()))
+        if getattr(self, "_cleanup_thread", None) is not None and self._cleanup_thread.is_alive():
+            self._cleanup_thread.join(timeout=0.3)
         if seal_registry:
             registry.seal_and_terminate_all(grace_sec=max(0.2, deadline - time.monotonic()), seal=True)
 
@@ -4125,10 +5251,19 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         except OSError:
             self.close_connection = True
 
-    def _serve_file(self, base_dir: Path, rel_path: str, head_only: bool = False, is_private: bool = False) -> None:
+    def _serve_file(
+        self,
+        base_dir: Path,
+        rel_path: str,
+        head_only: bool = False,
+        is_private: bool = False,
+        already_unquoted: bool = False,
+        no_store: bool = False,
+    ) -> None:
         base_resolved = base_dir.resolve()
         # Normalize backslashes BEFORE stripping leading slashes so Windows UNC (%5C%5Chost%5Cshare) can NEVER reach resolve()
-        clean = urllib.parse.unquote(rel_path).replace("\\", "/").lstrip("/")
+        raw_rel = rel_path if already_unquoted else urllib.parse.unquote(rel_path)
+        clean = raw_rel.replace("\\", "/").lstrip("/")
         parts = clean.split("/") if clean else []
         if (
             not clean
@@ -4170,7 +5305,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.NOT_FOUND, {"error": "文件不存在"}, head_only=head_only)
                 return
             file_size = fstat.st_size
-            if is_private and clean.startswith("tmp/"):
+            if no_store or (is_private and clean.startswith("tmp/")):
                 cache = "no-store"
             elif is_private:
                 cache = "private, max-age=3600"
@@ -4328,9 +5463,43 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
     def _decode_segment(self, raw: str) -> str | None:
         seg = urllib.parse.unquote(raw).strip("/")
-        if not seg or "/" in seg or "\\" in seg or "\x00" in seg or seg in (".", ".."):
+        if not seg or "/" in seg or "\\" in seg or "\x00" in seg or seg.strip() in ("", ".", ".."):
             return None
         return seg
+
+    def _send_storage_os_error(self, exc: OSError, action: str = "保存数据") -> None:
+        """Map storage OSError to actionable HTTP 507 / 403 / 500 without leaking raw home paths (B-09)."""
+        if isinstance(exc, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError)):
+            self.close_connection = True
+            return
+        if getattr(self, "_headers_sent", False):
+            self.close_connection = True
+            return
+        err_no = getattr(exc, "errno", None)
+        winerr = getattr(exc, "winerror", None)
+        raw_msg = str(exc or "").strip()
+        if err_no == errno.ENOSPC or winerr in (39, 112):
+            self._send_json(
+                HTTPStatus.INSUFFICIENT_STORAGE,
+                {"error": "磁盘空间不足，无法保存，请清理空间或更换作品库目录"},
+            )
+            return
+        if (
+            isinstance(exc, PermissionError)
+            or err_no in (errno.EACCES, errno.EPERM, errno.EROFS)
+            or winerr in (5, 19, 32, 33)
+            or "只读保护" in raw_msg
+        ):
+            if "只读保护" in raw_msg and _CJK_RE.search(raw_msg):
+                msg = scrub_home_dir(redact_text(raw_msg))[:300]
+            else:
+                msg = "存储目录或文件没有写入权限（可能是只读目录、被系统防护拦截或文件正被占用），请检查权限或更换作品库目录。"
+            self._send_json(HTTPStatus.FORBIDDEN, {"error": msg})
+            return
+        self._send_json(
+            HTTPStatus.INTERNAL_SERVER_ERROR,
+            {"error": f"{action}时读写本地存储失败，请检查磁盘连接、可用空间和写入权限后重试。"},
+        )
 
     def _parse_request_target(self, *, head_only: bool = False) -> urllib.parse.SplitResult | None:
         raw_target = self.path or ""
@@ -4384,7 +5553,9 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                     self.server.repo_root,
                     self.server.storage.get_internal_settings(),
                     data_dir=self.server.storage.data_dir,
+                    state_dir=self.server.storage.state_dir,
                 )
+                storage_info = self.server.get_storage_info()
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -4393,6 +5564,8 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                         "sessions": self.server.storage.list_sessions(),
                         "settings": settings,
                         "environment": env_info,
+                        "storageInfo": storage_info,
+                        "storageHealth": storage_info["storageHealth"],
                         "activeJobs": self.server.jobs.list_active_jobs(),
                         "activeVideoJobs": self.server.video_jobs.list_active_jobs(),
                     },
@@ -4400,11 +5573,20 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
 
+            if path == "/api/storage/info":
+                self._send_json(HTTPStatus.OK, self.server.get_storage_info(), head_only=head_only)
+                return
+
+            if path == "/api/storage/switch-status":
+                self._send_json(HTTPStatus.OK, self.server.storage_switcher.get_status(), head_only=head_only)
+                return
+
             if path == "/api/setup/inspect":
                 env_info = inspect_environment(
                     self.server.repo_root,
                     self.server.storage.get_internal_settings(),
                     data_dir=self.server.storage.data_dir,
+                    state_dir=self.server.storage.state_dir,
                 )
                 self._send_json(HTTPStatus.OK, env_info, head_only=head_only)
                 return
@@ -4482,12 +5664,31 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 self._serve_file(self.server.assets_root, path[len("/assets/"):], head_only=head_only)
                 return
             if path.startswith("/data/"):
-                resolved_media = self.server.storage.resolve_media_url(path.lstrip("/"))
+                raw_data_url = path.lstrip("/")
+                resolved_media = self.server.storage.resolve_media_url(raw_data_url)
                 if resolved_media is None:
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "文件不存在"}, head_only=head_only)
                     return
-                rel_media = resolved_media.relative_to(self.server.storage.data_dir).as_posix()
-                self._serve_file(self.server.storage.data_dir, rel_media, head_only=head_only, is_private=True)
+                # Route via media_roots[subdir] with already_unquoted=True so `%2520` isn't double-unquoted (N-05)
+                unquoted_parts = urllib.parse.unquote(raw_data_url).strip().replace("\\", "/").lstrip("/").split("/")
+                subdir = unquoted_parts[1] if len(unquoted_parts) >= 3 else ""
+                root_dir = self.server.storage.media_roots.get(subdir)
+                if root_dir is None:
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "文件不存在"}, head_only=head_only)
+                    return
+                root_resolved = root_dir.resolve()
+                if not resolved_media.is_relative_to(root_resolved):
+                    self._send_json(HTTPStatus.NOT_FOUND, {"error": "文件不存在"}, head_only=head_only)
+                    return
+                rel_in_subdir = resolved_media.relative_to(root_resolved).as_posix()
+                self._serve_file(
+                    root_resolved,
+                    rel_in_subdir,
+                    head_only=head_only,
+                    is_private=True,
+                    already_unquoted=True,
+                    no_store=(subdir == "tmp"),
+                )
                 return
             self._serve_file(self.server.web_root, path, head_only=head_only)
         except Exception:
@@ -4535,6 +5736,11 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         "/api/setup/install-local": "_post_setup_install_local",
         "/api/setup/install-ffmpeg": "_post_setup_install_ffmpeg",
         "/api/setup/install-cancel": "_post_setup_install_cancel",
+        "/api/storage/preflight": "_post_storage_preflight",
+        "/api/storage/switch": "_post_storage_switch",
+        "/api/storage/switch-cancel": "_post_storage_switch_cancel",
+        "/api/storage/cleanup": "_post_storage_cleanup",
+        "/api/system/open-folder": "_post_system_open_folder",
     }
 
     _POST_PATTERN_ROUTES: tuple[tuple[Callable[[str], bool], str], ...] = (
@@ -4653,12 +5859,14 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         ffmpeg_exe = find_ffmpeg_executable(
             str(settings.get("ffmpeg_path") or "").strip() or None,
             data_dir=self.server.storage.data_dir,
+            state_dir=self.server.storage.state_dir,
         )
         if ffmpeg_exe is None:
             raise ValueError("尚未安装本地 FFmpeg 工具，请先在「设置」中一键安装 FFmpeg 后再截取 GIF")
 
         gif_name = f"clip_{int(time.time())}_{uuid.uuid4().hex[:8]}.gif"
-        dst_gif = self.server.storage.outputs_dir / gif_name
+        target_subdir = "captioned" if used_captioned else "outputs"
+        dst_gif, gif_url = self.server.storage.allocate_media_path(target_subdir, gif_name)
         expected_fields = (
             {"captionedVideo": src_url}
             if used_captioned
@@ -4670,6 +5878,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             "fps": fps,
             "width": width,
         }
+        bytes_size = 0
         try:
             with self.server._track_media_op("clip_gif", label="截取 GIF", work_ids=[work_id], ref_urls=[src_url]) as (
                 op_id,
@@ -4682,6 +5891,9 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                     start_sec=start_sec,
                     end_sec=end_sec,
                     ffmpeg_path=ffmpeg_exe,
+                    data_dir=self.server.storage.data_dir,
+                    state_dir=self.server.storage.state_dir,
+                    tmp_dir=self.server.storage.tmp_dir,
                     fps=fps,
                     width=width,
                     max_mb=max_mb,
@@ -4689,7 +5901,10 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                     proc_register=proc_reg,
                     job_id=op_id,
                 )
-            gif_url = f"data/outputs/{gif_name}"
+                try:
+                    bytes_size = int(dst_gif.stat().st_size)
+                except OSError:
+                    bytes_size = 0
             target_field = "captionedGif" if used_captioned else "gif"
             updated = self.server.storage.update_work_media_fields(
                 work_id,
@@ -4697,30 +5912,30 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 expected_fields=expected_fields,
             )
         except InterruptedError:
-            dst_gif.unlink(missing_ok=True)
+            unlink_file_with_retry(dst_gif, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             self._send_json(HTTPStatus.CONFLICT, {"error": "截取 GIF 已取消"})
             return
         except WorkStateConflictError as exc:
-            dst_gif.unlink(missing_ok=True)
+            unlink_file_with_retry(dst_gif, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
             return
         except RuntimeError as exc:
-            dst_gif.unlink(missing_ok=True)
+            unlink_file_with_retry(dst_gif, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             raw_msg = str(exc or "").strip()
             if raw_msg and _CJK_RE.search(raw_msg) and not _RAW_HTML_OR_TB_RE.search(raw_msg):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": scrub_home_dir(redact_text(raw_msg))[:400]})
                 return
             raise
         except Exception:
-            dst_gif.unlink(missing_ok=True)
+            unlink_file_with_retry(dst_gif, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             raise
         if updated is None:
-            dst_gif.unlink(missing_ok=True)
+            unlink_file_with_retry(dst_gif, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "作品在保存期间已被删除"})
             return
         self._send_json(
             HTTPStatus.OK,
-            {"gif": gif_url, "item": updated, "bytesSize": dst_gif.stat().st_size},
+            {"gif": gif_url, "item": updated, "bytesSize": bytes_size},
         )
 
     def _post_job_cancel(self, path: str, body: dict[str, Any]) -> None:
@@ -4860,29 +6075,39 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
     def _post_works_export_zip(self, path: str, body: dict[str, Any]) -> None:
         ids = _parse_str_list(body.get("workIds"), "workIds")
-        res_zip = self.server.storage.build_works_zip_file(ids)
-        if isinstance(res_zip, tuple) and len(res_zip) == 3:
-            zip_path, written_count, skipped_count = res_zip
-        else:
-            zip_path, written_count, skipped_count = res_zip, len(ids), 0
+        export_ref_urls: list[str] = []
+        for wid in ids:
+            found_e = self.server.storage.find_work(wid)
+            if found_e:
+                e_item = found_e[2]
+                for ek in ("image", "captionedImage", "video", "gif", "captionedVideo", "captionedGif"):
+                    ev = str(e_item.get(ek) or "").strip()
+                    if ev:
+                        export_ref_urls.append(ev)
+        zip_path: Path | None = None
         try:
-            with open(zip_path, "rb") as fh:
-                file_size = os.fstat(fh.fileno()).st_size
-                self.send_response(HTTPStatus.OK)
-                self._send_security_headers()
-                self.send_header("Content-Type", "application/zip")
-                self.send_header("Content-Length", str(file_size))
-                self.send_header("Content-Disposition", 'attachment; filename="naiwa-studio-pack.zip"')
-                self.send_header("X-Export-Count", str(written_count))
-                self.send_header("X-Skipped-Count", str(skipped_count))
-                self.end_headers()
-                if file_size > 0:
-                    self._stream_open_file_range(fh, 0, file_size - 1)
+            with self.server._track_media_op("export_zip", label="导出作品包", work_ids=ids, ref_urls=export_ref_urls):
+                res_zip = self.server.storage.build_works_zip_file(ids)
+                if isinstance(res_zip, tuple) and len(res_zip) == 3:
+                    zip_path, written_count, skipped_count = res_zip
+                else:
+                    zip_path, written_count, skipped_count = res_zip, len(ids), 0
+                stamp = time.strftime("%Y%m%d-%H%M%S")
+                with open(zip_path, "rb") as fh:
+                    file_size = os.fstat(fh.fileno()).st_size
+                    self.send_response(HTTPStatus.OK)
+                    self._send_security_headers()
+                    self.send_header("Content-Type", "application/zip")
+                    self.send_header("Content-Length", str(file_size))
+                    self.send_header("Content-Disposition", f'attachment; filename="naiwa-pack-{stamp}.zip"')
+                    self.send_header("X-Export-Count", str(written_count))
+                    self.send_header("X-Skipped-Count", str(skipped_count))
+                    self.end_headers()
+                    if file_size > 0:
+                        self._stream_open_file_range(fh, 0, file_size - 1)
         finally:
-            try:
-                zip_path.unlink(missing_ok=True)
-            except OSError:
-                pass
+            if zip_path is not None:
+                unlink_file_with_retry(zip_path, retries=6, base_delay=0.03, missing_ok=True, ignore_errors=True)
 
     def _post_diagnostics_export(self, path: str, body: dict[str, Any]) -> None:
         zip_bytes = _build_diagnostics_zip(self.server.repo_root, self.server.storage)
@@ -4963,6 +6188,9 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         except InterruptedError:
             self._send_json(HTTPStatus.CONFLICT, {"error": "配字处理已取消"})
             return
+        except WorkStateConflictError as exc:
+            self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+            return
         except RuntimeError as exc:
             raw_msg = str(exc or "").strip()
             if raw_msg and _CJK_RE.search(raw_msg) and not _RAW_HTML_OR_TB_RE.search(raw_msg):
@@ -4986,8 +6214,8 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         full_name = raw_input if raw_input.startswith("奶") else f"奶{raw_input}"
         if len(full_name) < 2:
             raise ValueError("请在“奶”字后再输入至少 1 个字作为角色名")
-        if len(full_name) > 21 or len(trait) > 300:
-            raise ValueError("角色名不超过 21 字，特征描述不超过 300 字")
+        if len(full_name) > 24 or len(trait) > 300:
+            raise ValueError("角色名不超过 24 字，特征描述不超过 300 字")
         self.server.storage.ensure_custom_character_name_available(full_name)
         base = self.server.presets.get_variant(base_id, strict=True)
         base_sheet = self.server.presets.resolve_path(base["sheet_path"])
@@ -5015,6 +6243,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                         settings=self.server.storage.get_internal_settings(),
                         presets=self.server.presets,
                         tmp_dir=self.server.storage.tmp_dir,
+                        state_dir=self.server.storage.state_dir,
                     )
                     backend.generate_custom_sheet(
                         base_sheet,
@@ -5046,6 +6275,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                         self.server.storage.get_internal_settings(),
                         tmp_dir=self.server.storage.tmp_dir,
                         data_dir=self.server.storage.data_dir,
+                        state_dir=self.server.storage.state_dir,
                     )
                     backend.generate_custom_sheet(
                         base_sheet,
@@ -5057,7 +6287,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                     watch_stop.set()
                     watcher.join(timeout=0.3)
         except CloudAPIError as exc:
-            preview_path.unlink(missing_ok=True)
+            unlink_file_with_retry(preview_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             self._send_json(
                 HTTPStatus.BAD_GATEWAY if exc.status_code >= 500 or exc.category in ("network", "relay", "timeout") else HTTPStatus.BAD_REQUEST,
                 {
@@ -5068,18 +6298,18 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             )
             return
         except InterruptedError as exc:
-            preview_path.unlink(missing_ok=True)
+            unlink_file_with_retry(preview_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": str(exc)})
             return
         except RuntimeError as exc:
-            preview_path.unlink(missing_ok=True)
+            unlink_file_with_retry(preview_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             raw_msg = str(exc or "").strip()
             if raw_msg and _CJK_RE.search(raw_msg) and not _RAW_HTML_OR_TB_RE.search(raw_msg):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": scrub_home_dir(redact_text(raw_msg))[:400]})
                 return
             raise
         except Exception:
-            preview_path.unlink(missing_ok=True)
+            unlink_file_with_retry(preview_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             raise
 
         self._send_json(
@@ -5161,6 +6391,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             self.server.repo_root,
             eff_settings,
             data_dir=self.server.storage.data_dir,
+            state_dir=self.server.storage.state_dir,
         )
         self._send_json(HTTPStatus.OK, env_info)
 
@@ -5712,13 +6943,49 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_json(HTTPStatus.OK, res_video, extra_secrets=scrub_secrets)
 
-    def _post_setup_install_ffmpeg(self, path: str, body: dict[str, Any]) -> None:
-        install_dir = str(body.get("installDir") or "").strip() or None
+    def _validate_installer_target_dir(self, raw_val: Any, field_name: str) -> str:
+        """Enforce string type, dangerous-dir blocklist & non-works_dir boundary on installer dirs (W-07)."""
+        if raw_val is None:
+            return ""
+        if not isinstance(raw_val, str):
+            raise ValueError(f"参数格式错误：{field_name} 必须是字符串")
+        clean = normalize_qil_path_input(raw_val)
+        if not clean:
+            return ""
+        dir_err = describe_models_dir_error(clean)
+        if dir_err:
+            raise ValueError(dir_err)
+        p = Path(clean)
+        danger = check_dangerous_target_dir(
+            p,
+            repo_root=self.server.repo_root,
+            app_dir=get_app_dir(self.server.repo_root),
+        )
+        if danger:
+            raise ValueError(danger)
         try:
-            st = self.server.setup_runner.start_ffmpeg(
-                install_dir=install_dir,
-                data_dir=self.server.storage.data_dir,
-            )
+            resolved_p = _setup_manager._strip_extended_local_prefix(p.resolve())
+            works_res = _setup_manager._strip_extended_local_prefix(self.server.storage.data_dir.resolve())
+            if _same_path_key(resolved_p, works_res) or resolved_p.is_relative_to(works_res):
+                raise ValueError("安全限制：不能将引擎、模型或 FFmpeg 安装到作品库目录内，请选择独立目录")
+        except ValueError:
+            raise
+        except OSError:
+            pass
+        return clean
+
+    def _post_setup_install_ffmpeg(self, path: str, body: dict[str, Any]) -> None:
+        install_dir = self._validate_installer_target_dir(body.get("installDir"), "installDir") or None
+        try:
+            ff_kw: dict[str, Any] = {
+                "install_dir": install_dir,
+                "data_dir": self.server.storage.data_dir,
+            }
+            if _callable_accepts_kwarg(self.server.setup_runner.start_ffmpeg, "state_dir"):
+                ff_kw["state_dir"] = self.server.storage.state_dir
+            if _callable_accepts_kwarg(self.server.setup_runner.start_ffmpeg, "repo_root"):
+                ff_kw["repo_root"] = self.server.repo_root
+            st = self.server.setup_runner.start_ffmpeg(**ff_kw)
         except RuntimeError as exc:
             raw_msg = str(exc or "").strip()
             if "正在关闭" in raw_msg:
@@ -5754,7 +7021,17 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                     raise ValueError(err_msg)
                 eff_settings["local_sdcpp_models_dir"] = probe_md
 
-        env_snap = inspect_environment(self.server.repo_root, eff_settings, data_dir=self.server.storage.data_dir)
+        # Strictly validate explicit target dir params before inspecting/installing (W-07)
+        raw_install_dir = self._validate_installer_target_dir(body.get("installDir"), "installDir")
+        explicit_models_dir = self._validate_installer_target_dir(body.get("modelsDir"), "modelsDir")
+        explicit_runtime_dir = self._validate_installer_target_dir(body.get("runtimeDir"), "runtimeDir")
+
+        env_snap = inspect_environment(
+            self.server.repo_root,
+            eff_settings,
+            data_dir=self.server.storage.data_dir,
+            state_dir=self.server.storage.state_dir,
+        )
         req_engine = str(body.get("engine") or "auto").strip()
         if req_engine not in VALID_LOCAL_BACKEND_MODES:
             raise ValueError("无效的安装引擎类型")
@@ -5765,18 +7042,17 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         )
         source = str(body.get("source") or "mirror").strip()
         speed = str(body.get("speed") or "turbo").strip()
-        raw_install_dir = str(body.get("installDir") or "").strip()
 
         if target_engine == "sdcpp":
             install_base = (
-                normalize_qil_path_input(raw_install_dir)
+                raw_install_dir
                 or str(env_snap.get("recommended_install_dir") or "").strip()
             )
             existing_sd_str = str(env_snap.get("sdcpp_path") or "").strip()
             existing_sd = Path(existing_sd_str) if existing_sd_str and Path(existing_sd_str).is_file() else None
             sd_models_snap = env_snap.get("sdcpp_models") or {}
             models_dir_arg = (
-                str(body.get("modelsDir") or "").strip()
+                explicit_models_dir
                 or str(sd_models_snap.get("models_dir") or "").strip()
                 or None
             )
@@ -5806,7 +7082,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             raise ValueError("尚未定位到本机 qil.exe，请先安装或指定 qil.exe 路径，或切换为低显存兼容引擎安装")
         # Accept either unified installDir (puts BOTH runtime & models on non-C drive!) or explicit modelsDir/runtimeDir
         if raw_install_dir:
-            base_p = Path(normalize_qil_path_input(raw_install_dir))
+            base_p = Path(raw_install_dir)
             models_dir = str(base_p / "models")
             # Reuse existing runtime dir if ComfyUI/deps already exist there; otherwise keep runtime off C: drive too!
             existing_rt = str((env_snap.get("qil_doctor") or {}).get("runtime_dir") or "").strip()
@@ -5818,8 +7094,8 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                     has_existing_rt = False
             runtime_dir = existing_rt if has_existing_rt else str(base_p / "runtime")
         else:
-            models_dir = str(body.get("modelsDir") or env_snap.get("recommended_models_dir") or "").strip()
-            runtime_dir = str(body.get("runtimeDir") or env_snap.get("recommended_runtime_dir") or "").strip()
+            models_dir = explicit_models_dir or str(env_snap.get("recommended_models_dir") or "").strip()
+            runtime_dir = explicit_runtime_dir or str(env_snap.get("recommended_runtime_dir") or "").strip()
         try:
             st = self.server.setup_runner.start(
                 qil,
@@ -5842,6 +7118,79 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
     def _post_setup_install_cancel(self, path: str, body: dict[str, Any]) -> None:
         ok = self.server.setup_runner.cancel()
         self._send_json(HTTPStatus.OK, {"cancelled": ok, "status": self.server.setup_runner.get_status()})
+
+    def _post_storage_preflight(self, path: str, body: dict[str, Any]) -> None:
+        raw_target = body.get("targetDir")
+        if not isinstance(raw_target, str):
+            raise ValueError("targetDir 必须是字符串")
+        raw_mode = body.get("mode", "migrate")
+        if raw_mode is not None and not isinstance(raw_mode, str):
+            raise ValueError("mode 必须是字符串")
+        create_subdir = bool(_parse_optional_bool(body.get("createSubdir"), "createSubdir", False))
+        res = self.server.preflight_storage_target(
+            raw_target,
+            mode=str(raw_mode or "migrate"),
+            create_subdir=create_subdir,
+        )
+        self._send_json(HTTPStatus.OK, res)
+
+    def _post_storage_switch(self, path: str, body: dict[str, Any]) -> None:
+        raw_target = body.get("targetDir")
+        if not isinstance(raw_target, str):
+            raise ValueError("targetDir 必须是字符串")
+        raw_mode = body.get("mode", "migrate")
+        if raw_mode is not None and not isinstance(raw_mode, str):
+            raise ValueError("mode 必须是字符串")
+        create_subdir = bool(_parse_optional_bool(body.get("createSubdir"), "createSubdir", False))
+        status_code, payload = self.server.storage_switcher.start_switch(
+            raw_target,
+            mode=str(raw_mode or "migrate"),
+            create_subdir=create_subdir,
+        )
+        self._send_json(status_code, payload)
+
+    def _post_storage_switch_cancel(self, path: str, body: dict[str, Any]) -> None:
+        cancelled, st = self.server.storage_switcher.cancel()
+        self._send_json(HTTPStatus.OK, {"cancelled": cancelled, "status": st})
+
+    def _post_storage_cleanup(self, path: str, body: dict[str, Any]) -> None:
+        raw_target = body.get("target")
+        if not isinstance(raw_target, str):
+            raise ValueError("target 必须是字符串（tmp 或 trash）")
+        target = raw_target.strip().lower()
+        if target == "tmp":
+            if self.server.get_active_tasks_summary().get("hasActive") or self.server.storage_switcher.is_running():
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {"error": "当前有正在进行的生成、转码或导出任务，请等待完成后再清理临时缓存。"},
+                )
+                return
+            res = self.server.storage.cleanup_tmp()
+        elif target == "trash":
+            res = self.server.storage.empty_trash()
+        else:
+            raise ValueError("不支持的清理对象（仅支持 tmp 或 trash）")
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "ok": True,
+                "target": target,
+                "removedCount": int(res.get("removedCount") or 0),
+                "freedBytes": int(res.get("freedBytes") or 0),
+                "usage": self.server.storage.get_storage_usage(),
+            },
+        )
+
+    def _post_system_open_folder(self, path: str, body: dict[str, Any]) -> None:
+        raw_target = body.get("target")
+        if not isinstance(raw_target, str) or raw_target.strip().lower() not in _MANAGED_FOLDER_TARGETS:
+            raise ValueError("不支持的目录类型（仅支持 works、models、logs、export）")
+        target = raw_target.strip().lower()
+        ok, info = self.server.open_managed_folder(target)
+        if not ok:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"ok": False, "target": target, "error": info})
+            return
+        self._send_json(HTTPStatus.OK, {"ok": True, "target": target, "path": info})
 
     def do_POST(self) -> None:  # noqa: N802
         if not self._verify_local_origin():
@@ -5873,7 +7222,10 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             if getattr(self, "_headers_sent", False):
                 self.close_connection = True
             else:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": scrub_home_dir(str(exc))})
+        except OSError as exc:
+            _log.warning("Storage OSError on POST %s: %s", path, exc)
+            self._send_storage_os_error(exc, "保存数据")
         except Exception:
             _log.exception("Unhandled POST error on %s", path)
             if getattr(self, "_headers_sent", False):
@@ -5894,12 +7246,20 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 invalidate_environment_cache(self.server.repo_root, self.server.storage.data_dir)
                 self._send_json(HTTPStatus.OK, updated)
                 return
+            if parsed.path == "/api/storage/preferences":
+                body = self._read_json_body()
+                self.server.storage.update_storage_preferences(body)
+                self._send_json(HTTPStatus.OK, self.server.get_storage_info())
+                return
             self._send_json(HTTPStatus.NOT_FOUND, {"error": "未知接口"})
         except ValueError as exc:
             if getattr(self, "_headers_sent", False):
                 self.close_connection = True
             else:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": scrub_home_dir(str(exc))})
+        except OSError as exc:
+            _log.warning("Storage OSError on PUT %s: %s", parsed.path, exc)
+            self._send_storage_os_error(exc, "保存设置")
         except Exception:
             _log.exception("Unhandled PUT error on %s", parsed.path)
             if getattr(self, "_headers_sent", False):
@@ -6036,6 +7396,12 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                             {"error": "该角色仍有生图或视频任务正在收尾退出，请稍后再试删除"},
                         )
                         return
+                    if self.server.video_jobs.has_pending_recovery_for_char(cid):
+                        self._send_json(
+                            HTTPStatus.CONFLICT,
+                            {"error": "有待恢复的云端视频任务正在引用该角色素材，请先完成或放弃恢复任务后再删除"},
+                        )
+                        return
                     with self.server.jobs._submit_lock, self.server.video_jobs._submit_lock:
                         ok = self.server.storage.delete_custom_character(cid)
                 finally:
@@ -6052,7 +7418,10 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             if getattr(self, "_headers_sent", False):
                 self.close_connection = True
             else:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": scrub_home_dir(str(exc))})
+        except OSError as exc:
+            _log.warning("Storage OSError on DELETE %s: %s", path, exc)
+            self._send_storage_os_error(exc, "删除数据")
         except Exception:
             _log.exception("Unhandled DELETE error on %s", path)
             if getattr(self, "_headers_sent", False):
@@ -6066,6 +7435,17 @@ def create_server(
     port: int = 8765,
     repo_root: Path | None = None,
     data_dir: Path | None = None,
+    *,
+    state_dir: Path | None = None,
+    managed_by_env: bool | None = None,
+    works_dir_source: str | None = None,
 ) -> NaiwaServer:
     root = (repo_root or Path(__file__).resolve().parent.parent).resolve()
-    return NaiwaServer((host, port), repo_root=root, data_dir=data_dir)
+    return NaiwaServer(
+        (host, port),
+        repo_root=root,
+        data_dir=data_dir,
+        state_dir=state_dir,
+        managed_by_env=managed_by_env,
+        works_dir_source=works_dir_source,
+    )

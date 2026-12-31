@@ -33,6 +33,8 @@
       sessions = boot.sessions || [];
       serverSettings = boot.settings || {};
       environment = boot.environment || null;
+      storageInfo = boot.storageInfo || null;
+      storageHealth = boot.storageHealth || storageInfo?.storageHealth || { ok: true, readonlyFiles: [], corruptFiles: [] };
 
       // Keep active channel strictly within valid channels (local_qwen / cloud_ref)
       const configuredChan = serverSettings.channel;
@@ -49,6 +51,17 @@
         state.speed = serverSettings.quality || "turbo";
         state.submitKey = serverSettings.submit_key || "enter";
         state.autoYieldLight = serverSettings.auto_yield_light !== false;
+        if (typeof serverSettings.composer_deck_collapsed === "boolean") {
+          state.composerDeckCollapsed = serverSettings.composer_deck_collapsed;
+          try { localStorage.setItem("nawa-v2-composer-deck-collapsed", String(state.composerDeckCollapsed)); } catch (_) {}
+        }
+        if (typeof serverSettings.dismissed_update_tag === "string") {
+          state.dismissedUpdateTag = serverSettings.dismissed_update_tag;
+          try {
+            if (state.dismissedUpdateTag) localStorage.setItem("naiwa.dismissedUpdate", state.dismissedUpdateTag);
+            else localStorage.removeItem("naiwa.dismissedUpdate");
+          } catch (_) {}
+        }
 
         $("#setting-keep-versions").checked = serverSettings.keep_versions !== false;
         if ($("#setting-prevent-sleep")) $("#setting-prevent-sleep").checked = serverSettings.prevent_sleep !== false;
@@ -70,6 +83,8 @@
         hydrateCloud: !dirtyCloud,
         hydrateVideo: !dirtyVideo,
       });
+      if (typeof syncStorageSettingsUI === "function") syncStorageSettingsUI();
+      if (typeof syncComposerDeckState === "function") syncComposerDeckState();
       renderAssetsView();
       initCrossTabSync();
 

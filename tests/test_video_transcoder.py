@@ -1716,6 +1716,180 @@ class TestVideoTranscoder(unittest.TestCase):
                 with self.assertRaises(ValueError, msg=f"Expected rejection for case {idx_b}: {bad_m3u8!r}"):
                     _validate_local_m3u8_safety(p_bad)
 
+    def test_wave1_storage_hardening_b06_b07_b24_w10_n01_n02_n07(self) -> None:
+        import inspect
+        import os
+        from unittest.mock import patch
+        from app import video_transcoder as vt
+
+        # 1. B-24: find_ffmpeg_executable checks state_dir before data_dir, and all public APIs accept data_dir & state_dir
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            st_dir = tdir / "state"
+            da_dir = tdir / "data"
+            st_ff = st_dir / "tools" / "ffmpeg" / "ffmpeg.exe"
+            da_ff = da_dir / "tools" / "ffmpeg" / "ffmpeg.exe"
+            st_ff.parent.mkdir(parents=True)
+            da_ff.parent.mkdir(parents=True)
+            st_ff.write_bytes(b"MZ-ST")
+            da_ff.write_bytes(b"MZ-DA")
+            if os.name != "nt":
+                st_ff.chmod(0o755)
+                da_ff.chmod(0o755)
+            with patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("NAIWA_FFMPEG_PATH", None)
+                self.assertEqual(vt.find_ffmpeg_executable(data_dir=da_dir, state_dir=st_dir), st_ff.resolve())
+                self.assertEqual(vt.find_ffmpeg_executable(data_dir=da_dir, state_dir=tdir / "empty_state"), da_ff.resolve())
+
+        for fn in (
+            vt.probe_video_info,
+            vt.remux_hls_to_mp4,
+            vt.ensure_webview_playable_mp4,
+            vt.ensure_audio_track,
+            vt.extract_poster_png,
+            vt.transcode_mp4_to_gif,
+            vt.clip_mp4_to_gif,
+            vt.burn_caption_onto_video,
+        ):
+            sig = inspect.signature(fn)
+            self.assertIn("data_dir", sig.parameters, f"{fn.__name__} missing data_dir")
+            self.assertIn("state_dir", sig.parameters, f"{fn.__name__} missing state_dir")
+
+        exe = find_ffmpeg_executable()
+        if exe is None:
+            self.skipTest("Local ffmpeg executable not available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            src_mp4 = tdir / "src.mp4"
+            _synthesize_test_mp4(exe, src_mp4)
+
+            # 2. B-06: extract_poster_png retries transient PermissionError via replace_file_with_retry
+            real_replace = os.replace
+            rep_state = {"n": 0}
+
+            def _flaky_replace(src_p: object, dst_p: object) -> None:
+                rep_state["n"] += 1
+                if rep_state["n"] == 1:
+                    raise PermissionError("locked by AV")
+                real_replace(src_p, dst_p)  # type: ignore[arg-type]
+
+            with patch("os.replace", side_effect=_flaky_replace), patch("app.fs_utils.time.sleep"):
+                poster_ok = extract_poster_png(src_mp4, tdir / "poster_retry.png", ffmpeg_path=exe)
+            self.assertEqual(rep_state["n"], 2)
+            self.assertTrue(poster_ok.is_file())
+
+            # 3. B-07 & N-01: GIF transcode + burn_caption_onto_video succeed when tmp_dir/overlay path contains `%d` (`100%done`)
+            pct_dir = tdir / "100%done"
+            pct_dir.mkdir()
+            ov_pct = pct_dir / "overlay.png"
+            Image.new("RGBA", (320, 240), (20, 120, 220, 180)).save(ov_pct, "PNG")
+
+            captured_cmds: list[list[str]] = []
+            real_run_ff = vt._run_ffmpeg
+
+            def _spy_ff(cmd: list[str], **kw: object) -> object:
+                captured_cmds.append(list(cmd))
+                return real_run_ff(cmd, **kw)
+
+            with patch.object(vt, "_run_ffmpeg", side_effect=_spy_ff):
+                gif_pct = transcode_mp4_to_gif(
+                    src_mp4,
+                    tdir / "pct_out.gif",
+                    ffmpeg_path=exe,
+                    tmp_dir=pct_dir,
+                    fps=10,
+                    width=200,
+                )
+            self.assertTrue(gif_pct.is_file())
+            pass2_cmd = next(c for c in captured_cmds if "-lavfi" in c)
+            self.assertIn("-pattern_type", pass2_cmd)
+            pt_idx = pass2_cmd.index("-pattern_type")
+            self.assertEqual(pass2_cmd[pt_idx + 1], "none")
+            self.assertEqual(pass2_cmd[pt_idx + 2], "-i")
+            self.assertIn("100%done", pass2_cmd[pt_idx + 3])
+
+            # 4. N-01 + N-07: burn_caption_onto_video with `%d` overlay AND dst_gif avoids double `.tmp` wrapping
+            captured_cmds.clear()
+            with patch.object(vt, "_run_ffmpeg", side_effect=_spy_ff):
+                burned_pct = burn_caption_onto_video(
+                    src_mp4,
+                    ov_pct,
+                    tdir / "burn_pct.mp4",
+                    dst_gif=tdir / "burn_pct.gif",
+                    ffmpeg_path=exe,
+                    tmp_dir=pct_dir,
+                    gif_fps=10,
+                    gif_width=200,
+                )
+            self.assertTrue(burned_pct["mp4"].is_file())
+            self.assertTrue(burned_pct["gif"].is_file())
+            burn_cmd = next(c for c in captured_cmds if "-filter_complex" in c)
+            b_pt_idx = burn_cmd.index("-pattern_type")
+            self.assertEqual(burn_cmd[b_pt_idx + 1], "none")
+            self.assertEqual(burn_cmd[b_pt_idx + 2], "-i")
+            gif_out_arg = next(c[-1] for c in captured_cmds if "-lavfi" in c)
+            self.assertEqual(gif_out_arg.count(".tmp"), 1, f"Double .tmp detected: {gif_out_arg}")
+
+            # 5. W-10: burn_caption_onto_video rolls back existing dst_mp4 cleanly if dst_gif replace fails
+            existing_mp4 = tdir / "existing_target.mp4"
+            existing_mp4.write_bytes(b"ORIGINAL-MP4-CONTENT")
+            fail_gif = tdir / "locked_target.gif"
+
+            def _fail_gif_replace(src_p: Path, dst_p: Path, **kw: object) -> None:
+                if Path(dst_p).resolve() == fail_gif.resolve():
+                    raise PermissionError("GIF locked by viewer")
+                real_replace(src_p, dst_p)
+
+            with patch.object(vt, "replace_file_with_retry", side_effect=_fail_gif_replace):
+                with self.assertRaises(PermissionError):
+                    burn_caption_onto_video(
+                        src_mp4,
+                        ov_pct,
+                        existing_mp4,
+                        dst_gif=fail_gif,
+                        ffmpeg_path=exe,
+                        tmp_dir=pct_dir,
+                        gif_fps=10,
+                        gif_width=200,
+                    )
+            self.assertEqual(existing_mp4.read_bytes(), b"ORIGINAL-MP4-CONTENT")
+            self.assertFalse(fail_gif.exists())
+
+            # Rollback removes newly created dst_mp4 when dst_mp4 did not exist prior to commit
+            new_mp4 = tdir / "brand_new_target.mp4"
+            with patch.object(vt, "replace_file_with_retry", side_effect=_fail_gif_replace):
+                with self.assertRaises(PermissionError):
+                    burn_caption_onto_video(
+                        src_mp4,
+                        ov_pct,
+                        new_mp4,
+                        dst_gif=fail_gif,
+                        ffmpeg_path=exe,
+                        tmp_dir=pct_dir,
+                        gif_fps=10,
+                        gif_width=200,
+                    )
+            self.assertFalse(new_mp4.exists())
+
+            # 6. N-02: remux_hls_to_mp4 succeeds inside a directory containing `#` (`Project #1`) using cwd + relative `-i`
+            hash_hls_dir = tdir / "Project #1" / "hls_job"
+            hash_hls_dir.mkdir(parents=True)
+            subprocess.run(
+                [
+                    str(exe), "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc2=size=160x120:rate=15", "-t", "0.5",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p",
+                    "-hls_time", "0.5", "-hls_playlist_type", "vod",
+                    "-hls_segment_filename", "seg_%03d.ts", "local.m3u8",
+                ],
+                cwd=str(hash_hls_dir),
+                check=True,
+            )
+            out_hash = vt.remux_hls_to_mp4(hash_hls_dir / "local.m3u8", tdir / "hash_out.mp4", ffmpeg_path=exe)
+            self.assertTrue(out_hash.is_file())
+            self.assertGreater(out_hash.stat().st_size, 0)
+
 
 if __name__ == "__main__":
     unittest.main()

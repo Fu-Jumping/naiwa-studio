@@ -2296,6 +2296,174 @@ class TestCloudCoreStage1(unittest.TestCase):
         with self.assertRaises(TimeoutError):
             _decompress_zstd(_timeout_iter(), 1024 * 1024)
 
+    def test_wave1_storage_hardening_w01_b08_n09_w12_n14(self) -> None:
+        import errno as _errno
+        import gzip
+        import io as _io
+        import zipfile
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        from unittest.mock import MagicMock, patch
+        import brotli
+        import zstandard
+
+        from app.cloud_http import append_cloud_audit_record
+        from app.cloud_media import download_media_safely, parse_content_disposition_filename
+        from app.cloud_parsers import _extract_zip_media
+
+        # 1. W-01: download_media_safely blocks gzip/br/zstd decompression bombs in streaming mode (real HTTP)
+        bomb_plain = b"\x00" * (2 * 1024 * 1024)
+        bombs = {
+            "/bomb-gzip": ("gzip", gzip.compress(bomb_plain)),
+            "/bomb-br": ("br", brotli.compress(bomb_plain)),
+            "/bomb-zstd": ("zstd", zstandard.ZstdCompressor().compress(bomb_plain)),
+        }
+
+        class _BombHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_GET(self) -> None:
+                if self.path in bombs:
+                    enc, payload = bombs[self.path]
+                    self.send_response(200)
+                    self.send_header("Content-Type", "video/mp4")
+                    self.send_header("Content-Encoding", enc)
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+                    return
+                self.send_response(404)
+                self.end_headers()
+
+        srv = ThreadingHTTPServer(("127.0.0.1", 0), _BombHandler)
+        t_srv = threading.Thread(target=srv.serve_forever, daemon=True)
+        t_srv.start()
+        try:
+            base_url = f"http://127.0.0.1:{srv.server_address[1]}"
+            for path_k in bombs:
+                dst_b = self.tmp_dir / f"w01_{path_k.strip('/')}.mp4"
+                with self.assertRaisesRegex(RuntimeError, "安全上限"):
+                    download_media_safely(
+                        f"{base_url}{path_k}",
+                        dst_b,
+                        media_kind="video",
+                        allow_loopback=True,
+                        max_bytes=256 * 1024,
+                    )
+                self.assertFalse(dst_b.exists())
+                self.assertEqual(list(self.tmp_dir.glob(f".{dst_b.name}.*.part")), [])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+            t_srv.join(timeout=2.0)
+
+        # 2. B-08: disk-full ENOSPC & disk PermissionError raise immediately with Chinese message & ZERO Range retries
+        open_calls = {"n": 0}
+
+        def _fake_stream_open(*a: Any, **k: Any) -> Any:
+            open_calls["n"] += 1
+            r = MagicMock(
+                status_code=200,
+                headers={"Content-Type": "image/png", "Content-Length": "4096"},
+            )
+            r.iter_content.return_value = iter([b"\x89PNG\r\n\x1a\n" + b"x" * 1024])
+            cm = MagicMock()
+            cm.__enter__.return_value = r
+            cm.__exit__.return_value = False
+            return cm
+
+        class _EnospcFile:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a: Any):
+                return False
+
+            def write(self, data: bytes) -> int:
+                raise OSError(_errno.ENOSPC, "No space left on device")
+
+            def flush(self) -> None:
+                return None
+
+        dst_full = self.tmp_dir / "disk_full.png"
+        with patch("builtins.open", return_value=_EnospcFile()):
+            with self.assertRaisesRegex(RuntimeError, "磁盘空间已满"):
+                download_media_safely(
+                    "https://cdn.example.com/a.png",
+                    dst_full,
+                    media_kind="image",
+                    ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                    stream_opener=_fake_stream_open,
+                )
+        self.assertEqual(open_calls["n"], 1, "Must NOT retry HTTP Range requests on disk-full ENOSPC")
+
+        open_calls["n"] = 0
+
+        class _PermFile(_EnospcFile):
+            def write(self, data: bytes) -> int:
+                raise PermissionError("Read-only folder")
+
+        with patch("builtins.open", return_value=_PermFile()):
+            with self.assertRaisesRegex(RuntimeError, "写入权限"):
+                download_media_safely(
+                    "https://cdn.example.com/b.png",
+                    self.tmp_dir / "disk_ro.png",
+                    media_kind="image",
+                    ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                    stream_opener=_fake_stream_open,
+                )
+        self.assertEqual(open_calls["n"], 1, "Must NOT retry HTTP Range requests on disk PermissionError")
+
+        # 3. N-09: hardened parse_content_disposition_filename
+        self.assertEqual(parse_content_disposition_filename('attachment; filename="CON.mp4"'), "naiwa_CON.mp4")
+        self.assertEqual(parse_content_disposition_filename('attachment; filename="nul"'), "naiwa_nul")
+        self.assertEqual(parse_content_disposition_filename('attachment; filename="com1.tar.gz"'), "naiwa_com1.tar.gz")
+        self.assertEqual(parse_content_disposition_filename('attachment; filename="LPT9.png"'), "naiwa_LPT9.png")
+        ads_san = parse_content_disposition_filename('attachment; filename="vid.mp4:evilstream"')
+        self.assertNotIn(":", ads_san)
+        self.assertEqual(parse_content_disposition_filename('attachment; filename="---evil?.mp4...   "'), "evil.mp4")
+        bidi_san = parse_content_disposition_filename('attachment; filename="a\u202e4pm.png"')
+        self.assertNotIn("\u202e", bidi_san)
+        long_san = parse_content_disposition_filename(f'attachment; filename="{"a" * 180}.mp4"')
+        self.assertLessEqual(len(long_san), 120)
+        self.assertTrue(long_san.endswith(".mp4"))
+        self.assertEqual(
+            parse_content_disposition_filename("attachment; filename*=UTF-8''%E5%A5%B6%E8%9B%99.png"),
+            "奶蛙.png",
+        )
+
+        # 4. W-12: append_cloud_audit_record rotates at max_bytes (keeping .1-.3) and supports state_dir
+        rot_state = self.tmp_dir / "audit_state_rot"
+        for i in range(12):
+            append_cloud_audit_record(
+                None,
+                {"kind": "image", "idx": i, "pad": "x" * 120},
+                state_dir=rot_state,
+                max_bytes=220,
+                backup_count=3,
+            )
+        logs_d = rot_state / "logs"
+        self.assertTrue((logs_d / "cloud_audit.jsonl").is_file())
+        self.assertTrue((logs_d / "cloud_audit.jsonl.1").is_file())
+        self.assertTrue((logs_d / "cloud_audit.jsonl.2").is_file())
+        self.assertTrue((logs_d / "cloud_audit.jsonl.3").is_file())
+        self.assertFalse((logs_d / "cloud_audit.jsonl.4").exists())
+
+        # 5. N-14: _extract_zip_media counts empty dirs and traversal entries BEFORE _MAX_ZIP_ENTRIES
+        zbuf_dirs = _io.BytesIO()
+        with zipfile.ZipFile(zbuf_dirs, "w") as zf:
+            for i in range(40):
+                zf.writestr(f"empty_dir_{i}/", b"")
+        with self.assertRaisesRegex(ValueError, "超过安全上限"):
+            _extract_zip_media(zbuf_dirs.getvalue())
+
+        zbuf_trav = _io.BytesIO()
+        with zipfile.ZipFile(zbuf_trav, "w") as zf:
+            for i in range(40):
+                zf.writestr(f"../escape_{i}.png", b"x")
+        with self.assertRaisesRegex(ValueError, "超过安全上限"):
+            _extract_zip_media(zbuf_trav.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -60,7 +60,7 @@
 ## 四、本地安全与隐私边界设计
 
 1. **回环地址与跨站写操作防护**：服务仅绑定 `127.0.0.1`，所有接口校验 `Host` 头，所有 `POST`/`PUT`/`DELETE` 写接口校验 `Origin` 与 `Sec-Fetch-Site`，并附加 `X-Content-Type-Options: nosniff`、`X-Frame-Options: DENY`、`Referrer-Policy: no-referrer`。
-2. **媒体访问严格白名单**：`/data/` 静态媒体路由仅放行白名单媒体子目录（`outputs`、`captioned`、`uploads`、`custom_chars`、`tmp`）下的图片与音视频扩展名（`.png`/`.jpg`/`.jpeg`/`.webp`/`.gif`/`.mp4`/`.webm`），彻底封堵读取 `settings.json` 等配置的风险。
+2. **媒体访问严格白名单**：`/data/<subdir>/<rel>` 静态媒体路由按 `StudioStorage.media_roots[subdir]`（`outputs`/`captioned`/`uploads`/`custom_chars` 锚定 `works_dir`，`tmp` 锚定 `state_dir`）直接分流，并向 `_serve_file` 传入 `already_unquoted=True` 杜绝含 `%2520` 等编码文件名的二次解码失配（前端 `safeAssetUrl` 同步按路径分段编码，安全支持 `#`、`%`、中文括号与空格），仅放行图片与音视频白名单扩展名（`.png`/`.jpg`/`.jpeg`/`.webp`/`.gif`/`.mp4`/`.webm`），彻底封堵读取 `settings.json` 等配置的风险。
 3. **密钥防泄露与联网安全隔离**：API Key 仅保存在本机隔离配置或 `.env`，对外返回自动脱敏，错误响应自动清洗密钥原文；主接口地址跨域名变更时自动清空旧密钥与未手改的旧备用地址，防止新密钥误发给旧中转站。底层 `app/cloud_http.py` 统一执行无状态 Cookie 禁用（防多密钥串户）、全角/IDNA/云元数据与非常规 IP 拦截及单次地址解析锁定、Windows PAC 代理原始指针释放与前缀解析、Cloudflare Access 环境变量源站白名单（`NAIWA_CF_ACCESS_ALLOWED_ORIGINS`）、跨源重定向敏感请求头剥离（含 `Referer`/`Origin` 及常见平台鉴权头），以及 HLS 源站锁定与本地 `m3u8` 指令白名单校验。
 4. **本地程序路径、模型目录、上传文件与防误删校验**：本地 `qil`/`qil.exe`、`sd-cli`/`sd-cli.exe` 路径与自定义模型权重目录均只允许本机固定硬盘上的绝对路径，拒绝符号链接、目录联接与 UNC 网络共享路径；一键下载 `sd-cli` 压缩包解压时执行路径越界（Zip Slip）防护与字节长度校验；用户上传风格参考图严格限制 15 MB、2500 万像素上限、单边 10000 像素上限及 PNG/JPEG/WEBP 格式校验。作品删除采用 **7 天软删除回收站**（`/api/trash` 支持恢复与引用/任务/符号链接三重核验后的永久清理）；桌面窗口关闭时通过 `app/process_registry.py` 与 `desktop.py` 汇总进行中的生图、视频、转码与安装任务，默认弹出“取消”优先的确认提示。
 5. **公开资产零元数据残留**：`assets/` 下所有公开 PNG 在入库前均剥离内部生成提示词元数据，并通过 `tests/test_repo_hygiene.py` 自动化校验。
@@ -74,4 +74,50 @@
 - **能力表与提示词编译**：`presets/video_models.json` 驱动 4 大平台 / 44 款在服模型与 8 种体态安全微动预设；`app/prompt_compiler.py` 的 `compile_video_prompt()` 独立按体态改写动作并避免与静图 `compile_generation_tasks()` 耦合。
 - **四家云端适配器与安全下载（`app/video_backends.py`）**：覆盖阿里云百炼（`dashscope_wan`，支持 `wan2.7-*`/`wan3.0-*`/`happywan*` 统一 `input.media` 与旧版协议分流）、MiniMax（`minimax_video`，按模型自动路由 H3 V2 与 Hailuo V1）、火山方舟 / BytePlus（`volc_seedance`，支持服务端 `DELETE` 取消）以及 OpenAI `/v1/videos` 兼容接口。远程成片下载统一复用 `app/cloud_http.py` 与 `app/cloud_media.py`，强制公网 IP/SSRF 校验、禁 HTTPS→HTTP 降级、限重定向跳数、跨域剥离敏感请求头与 300 MB 体积上限。
 - **独立视频后台队列（`VideoJobManager`）、恢复面板与分段流播放**：视频任务在独立工作线程运行，绝不占用本地生图 `gpu_lock`，等待出片期间仍可继续画图；未完成的跨会话/切平台记录通过 `/api/video/recovery-jobs` 提供查询、手动重试与放弃能力；本地 HTTP 服务支持 RFC 9110 `Range` 分段流（`200`/`206`/`416`/`HEAD`），保障前端 `<video>` 流畅拖拽进度条与循环播放。
-- **可选按需 LGPL-2.1+ FFmpeg（`app/video_transcoder.py`）**：不随本仓库或 Windows 便携压缩包分发，用户可在设置里按需一键下载至本机数据目录 `tools/ffmpeg/` 或通过 `NAIWA_FFMPEG_PATH` 指定本机二进制（严格执行绝对路径、防 UNC/网络盘/符号链接/目录联接校验与 Windows `CREATE_NO_WINDOW` 无闪烁调用）。安装后支持自动压制 `MP4 + 循环 GIF`、长视频「截取片段转 GIF」、封面提取以及保留原音轨的视频/GIF 逐帧加字；未安装时仍可正常生成、播放和下载 MP4。
+- **可选按需 LGPL-2.1+ FFmpeg（`app/video_transcoder.py`）**：不随本仓库或 Windows 便携压缩包分发，用户可在设置里按需一键下载至本机应用状态目录 `state_dir/tools/ffmpeg/`（同时保留对历史 `<works_dir>/tools/ffmpeg/` 的回退探测）或通过 `NAIWA_FFMPEG_PATH` 指定本机二进制（严格执行绝对路径、防 UNC/网络盘/符号链接/目录联接校验与 Windows `CREATE_NO_WINDOW` 无闪烁调用）。安装后支持自动压制 `MP4 + 循环 GIF`、长视频「截取片段转 GIF」、封面提取以及保留原音轨的视频/GIF 逐帧加字；未安装时仍可正常生成、播放和下载 MP4。
+
+---
+
+## 六、双根存储、路径解析与写入安全架构
+
+为彻底解决作品迁移与 WebView2 文件锁冲突、切换作品库丢失配置、跨盘/Windows 锁写入报错以及大体积视频包导出 OOM 问题，运行时存储采用**双根隔离 + 独立模型目录**架构：
+
+### 1. 双根存储模型（`state_dir` + `works_dir` + `media_roots`）
+
+- **`StudioStorage(repo_root, presets, data_dir=works_dir, state_dir=state_dir)`** 将**固定本机应用状态根（`state_dir`）**与**用户可配置作品库根（`works_dir` / `self.data_dir`）**解耦，并通过 `media_roots` 字典统一路由五类媒体目录：
+  - **归属 `works_dir`（用户可自定义与迁移）**：`outputs/`、`captioned/`、`uploads/`、`custom_chars/`，以及同根元数据 `sessions.json`、`trash.json`、`custom_characters.json`、`cloud_video_jobs.json`。
+  - **归属 `state_dir`（固定本机隔离）**：引导指针 `storage.json`、敏感凭据与引擎配置 `settings.json`（老版本升级时自动从旧 `works_dir/settings.json` 一次性迁移）、Edge WebView2 缓存 `webview_cache/`、滚动日志与云计费审计 `logs/`（含统一收拢的 `desktop_error.log`，诊断包 `_build_diagnostics_zip` 同步允许采集 `state_dir/logs/`）、按需托管工具 `tools/ffmpeg/` 以及本机临时暂存 `tmp/`（隔离画布拼图、提示词文件、视频字幕浮层、HLS 分片、GIF 调色板与下载暂存）。
+  - **独立「本地模型目录」**：约 13–17 GB `Qwen-Image-2.1` 权重与本地运行环境保持独立路径，不混入 `works_dir`。
+- **三模式 `state_dir` 布局**：独立安装版为 `%LOCALAPPDATA%\NaiwaStudio\`；便携模式（`NaiwaStudio.exe` 同级存在 `portable.flag`）为 `<exe_dir>\studio_local\`；源码运行为开发态默认本地状态目录（受 `.gitignore` 严格忽略）。
+
+### 2. 确定性路径解析、`storage.json` 指针与跨进程单实例锁（`app/runtime_paths.py`）
+
+- **唯一路径解析入口 `resolve_works_dir_info()`** 按以下确定性优先级解析作品库路径：
+  1. CLI 参数 `--data-dir <path>`（`start.py` 与 `desktop.py` 均支持）
+  2. 真实 OS 环境变量 `NAIWA_DATA_DIR`
+  3. `.env` 文件中的 `NAIWA_DATA_DIR`——`get_dotenv_candidates()` **严格在解析 `works_dir` 之前加载**，仅检查 `<app_dir>/.env` 与（非便携冻结模式下）`<state_dir>/.env`，彻底移除对自定义数据目录上级 `.env` 的扫描；`start.py` 解析器支持 UTF-8/UTF-16/UTF-32/GB18030 并保留 Windows 尾反斜杠与 UNC 路径
+  4. `<state_dir>/storage.json` 引导指针（由 `write_storage_pointer()` 原子写入，记录 `works_dir`、`recent_works_dirs`、`export_dir`、`ask_save_as`、`folder_layout`、`naming_preset`、`custom_naming_template`）
+  5. 运行模式默认路径（便携模式 `<exe_dir>\studio_data` / 独立安装版 `%LOCALAPPDATA%\NaiwaStudio\studio_data` / 源码开发态默认本地数据目录）
+- **引号剥离、相对路径锚定与便携相对化**：统一剥离首尾成对引号，相对路径一律锚定 `get_app_dir()` 而绝不依赖进程 `cwd`；便携模式下写入 `storage.json` 时自动将位于 `<exe_dir>` 内的路径转为相对路径，保证 U 盘换盘符持续可用；当指针目标缺失或外置盘未挂载时，启动期拒绝静默建空库并触发恢复引导。
+- **跨进程单实例锁 `SingleInstanceLock`**：Windows 下基于规范化 `works_dir` 哈希创建 `CreateMutexW` 互斥体，非 Windows 采用 `flock`/`msvcrt` 文件锁，同时接入 `desktop.py` 与 `start.py`，杜绝桌面端与浏览器/CLI 并发写坏同一作品库。
+
+### 3. Windows 锁韧性与原子写入基础库（`app/fs_utils.py`）
+
+- 集中封装跨模块安全 I/O 原语，消除裸 `os.replace()` / `unlink()` 在 Windows 实时扫描或句柄占用下的偶发失败：
+  - `replace_file_with_retry()` 与 `unlink_file_with_retry()`：针对 `PermissionError` 与 `WinError 5/32/33` 执行指数退避重试；
+  - `cross_drive_atomic_move()`：优先同卷原子 `os.replace`，捕获跨盘 `EXDEV` / `WinError 17` 后自动复制到目标同卷临时文件 + `fsync` + 重试替换 + 安全清理源文件（本地 CLI 引擎可先写本机临时文件再跨盘原子提交至 `works_dir`）；
+  - `atomic_write_bytes()` / `atomic_write_text()`：同目录唯一临时文件 + `flush` + `fsync` + 重试替换；
+  - `probe_dir_writable()`：通过真实创建、`fsync` 与删除探针在启动阶段与前置体检阶段精准识别只读 ACL、受控文件夹访问与磁盘满，彻底避免将存储错误误报为端口占用；
+  - `get_windows_short_path()`：按需为原生 C++ 工具提供 Windows 8.3 短路径兼容辅助。
+- **错误透出与健康状态**：HTTP 写接口（`POST`/`PUT`/`DELETE`）将存储 `OSError` 精准映射为 `507`（磁盘满 `ENOSPC`）、`403`（权限/只读）或经用户目录脱敏的 `500`，并在 `/api/bootstrap` 与 `/api/storage/info` 暴露 `storageHealth`（`readonlyFiles` / `corruptFiles`）。
+
+### 4. 安全目录切换与迁移流水线（`StorageSwitchManager`）
+
+- **严格只读前置体检（`POST /api/storage/preflight`）**：绝不实例化全量 `StudioStorage`（避免触发构造期清理或示例灌入），校验硬拦截项（非法路径、目标内部符号链接/联接、系统/受保护目录、程序/仓库目录、与当前 `works_dir` 或 `state_dir` 重叠、不可写探针失败、迁移空间不足）与软提示项（低空间、非空目录建议自动创建 `NaiwaStudioData` 子目录、常见云盘同步目录、网络/移动盘、长路径），且不误杀合法祖先联接（如 Scoop/Winget/`C:\Users`）与本地扩展长路径 `\\?\C:\...`。
+- **事务化异步切换与干净重启（`POST /api/storage/switch` / `switch-status` / `switch-cancel`）**：切换前强制拦截活跃任务与并发锁，支持 `migrate`（迁移并保留旧目录备份）、`fresh`（全新开始）与 `connect_existing`（直连已有 `sessions.json` 工作区）三模式；迁移期间维护 `.naiwa_migrating.tmp` 清单记录所有新建项，遇满盘、断盘或取消时仅回滚本次新建项，旧目录与原 `storage.json` 保持原封不动；完整性校验通过后原子提交 `storage.json` 并返回 `needsRestart: true`，桌面端通过白名单桥接 `restart_app()` 释放后台队列、单实例锁与常驻本地引擎句柄后拉起新进程生效。
+
+### 5. 按月子目录、流式 ZIP 导出与安全命名
+
+- **可选 `YYYY-MM/` 按月子目录**：`StudioStorage.allocate_media_path()` 依据 `storage.json` 的 `folder_layout`（`flat` | `monthly`）为新生成的 `outputs/` 与 `captioned/` 文件分配路径，兼容历史扁平结构，孤儿清理与伴生 `.json` 删除已同步支持递归安全扫描。
+- **桌面原生另存为、流式 ZIP 与资源管理器定位**：桌面 JS 桥接严格白名单暴露 `save_work_as`、`export_zip_as`、`reveal_work`、`open_managed_folder`、`restart_app`（所有定位与导出方法只接收 `work_id` 或受限目标枚举，绝不接受前端传入原始文件系统路径）；`StudioStorage.stream_works_zip_to_path()` 先做磁盘剩余空间预检，再由 Python 直接流式写入目标同卷临时文件并原子替换，避免多 GB 视频合集导出引发前端 `Blob` OOM 与超时。
+- **安全导出文件名模板**：`build_work_export_filename()` 与 `sanitize_filename_stem()` 统一实现预设与白名单自定义模板（`{date}` `{time}` `{char}` `{style}` `{title}` `{caption}` `{id}`），保留媒体真实扩展名，为带配字作品自动附加 `-orig`/`-cap` 防碰撞，并强制过滤 Windows 非法字符、控制/BiDi 字符、`#?%`、尾部点号空格及保留设备名（主干上限 64 字符）。

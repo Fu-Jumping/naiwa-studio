@@ -20,6 +20,7 @@ import os
 import re
 import struct
 import sys
+import tempfile
 import threading
 import time
 import unicodedata
@@ -44,10 +45,13 @@ from app.backends import (
     _safe_http_stream,
     same_credential_domain,
 )
+from app.fs_utils import cross_drive_atomic_move, replace_file_with_retry, unlink_file_with_retry
 from app.logging_setup import redact_text, register_secret
 from app.runtime_paths import get_resource_root
 
 _ORIG_RESOLVE_SAFE_PUBLIC_IPS = _resolve_safe_public_ips
+_ORIG_DECODE_RESPONSE_CONTENT = cloud_http.decode_response_content
+_ALLOWED_IMMEDIATE_VIDEO_MAGICS = frozenset({"mp4", "webm", "mkv"})
 
 _log = logging.getLogger("naiwa.video_backends")
 
@@ -2266,10 +2270,7 @@ class BaseCloudVideoAdapter:
         except Exception:
             path_str = str(meta_entry.pop("immediate_file_path", "") or "")
             if path_str:
-                try:
-                    Path(path_str).unlink(missing_ok=True)
-                except OSError:
-                    pass
+                unlink_file_with_retry(Path(path_str), retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
             raise
         return self.resume_from_task_id(
             task_id,
@@ -2326,10 +2327,7 @@ class BaseCloudVideoAdapter:
                 return
             path_str = str(meta_ref.pop("immediate_file_path", "") or "")
             if path_str:
-                try:
-                    Path(path_str).unlink(missing_ok=True)
-                except OSError:
-                    pass
+                unlink_file_with_retry(Path(path_str), retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
 
         try:
             while True:
@@ -2481,20 +2479,8 @@ class BaseCloudVideoAdapter:
             local_meta = self._task_meta_store.get(task_id) or {}
             imm_file = str(local_meta.get("immediate_file_path") or "")
             if imm_file and Path(imm_file).is_file():
-                import shutil as _shutil
-
                 out_path = Path(output_mp4_path)
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                try:
-                    os.replace(imm_file, out_path)
-                except OSError:
-                    tmp_copy = out_path.with_name(f".{out_path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.part")
-                    try:
-                        _shutil.copyfile(imm_file, tmp_copy)
-                        os.replace(tmp_copy, out_path)
-                    finally:
-                        tmp_copy.unlink(missing_ok=True)
-                    Path(imm_file).unlink(missing_ok=True)
+                cross_drive_atomic_move(Path(imm_file), out_path, retries=8)
                 local_meta.pop("immediate_file_path", None)
                 if progress_cb:
                     progress_cb(100, 100, "云端视频接收完成")
@@ -3892,21 +3878,115 @@ class OpenAIVideoAdapter(BaseCloudVideoAdapter):
             self._record_task_meta(task_id, dialect="gemini_veo", response_family="gemini_veo")
         return task_id
 
+    def _immediate_video_dir(self) -> Path:
+        if self.tmp_dir is not None:
+            target_dir = Path(self.tmp_dir)
+        else:
+            target_dir = Path(tempfile.gettempdir()) / "naiwa_chatvid"
+        target_dir.mkdir(parents=True, exist_ok=True)
+        return target_dir
+
+    def _validate_immediate_video_magic(self, head: bytes) -> str:
+        magic = cloud_parsers.sniff_magic_bytes(head[:128])
+        if magic not in _ALLOWED_IMMEDIATE_VIDEO_MAGICS:
+            raise CloudAPIError(
+                f"对话视频接口返回的内容未通过视频文件头校验（检测到 {magic}），已拒绝保存。",
+                category="relay",
+            )
+        return magic
+
     def _save_immediate_video_bytes(self, data: bytes) -> Path:
         if not data:
             raise CloudAPIError("对话视频接口返回了空的视频数据。", category="relay")
         if len(data) > MAX_VIDEO_DOWNLOAD_BYTES:
             raise CloudAPIError("对话视频接口返回的视频数据超出安全体积上限。", category="relay")
-        target_dir = Path(self.tmp_dir) if self.tmp_dir is not None else Path(__import__("tempfile").gettempdir())
-        target_dir.mkdir(parents=True, exist_ok=True)
+        self._validate_immediate_video_magic(data)
+        target_dir = self._immediate_video_dir()
         dst = target_dir / f"chatvid_{uuid.uuid4().hex[:12]}.mp4"
         tmp_p = dst.with_name(f".{dst.name}.{uuid.uuid4().hex[:6]}.part")
         try:
-            tmp_p.write_bytes(data)
-            os.replace(tmp_p, dst)
-        finally:
-            tmp_p.unlink(missing_ok=True)
-        return dst
+            with open(tmp_p, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            replace_file_with_retry(tmp_p, dst, retries=8, base_delay=0.04)
+            return dst
+        except BaseException:
+            unlink_file_with_retry(tmp_p, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+            unlink_file_with_retry(dst, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+            raise
+
+    def _stream_chat_video_direct_to_file(
+        self,
+        resp: requests.Response,
+        *,
+        ctype: str,
+        resp_hdrs: dict[str, str],
+        cancel_event: threading.Event | None = None,
+    ) -> Path:
+        """Stream a direct `video/*` response directly to disk in bounded chunks (O(64 KB) RAM + bomb/magic guard)."""
+        target_dir = self._immediate_video_dir()
+        dst = target_dir / f"chatvid_{uuid.uuid4().hex[:12]}.mp4"
+        tmp_p = dst.with_name(f".{dst.name}.{uuid.uuid4().hex[:6]}.part")
+        head_buf = bytearray()
+        magic_verified = False
+        total = 0
+        try:
+            with open(tmp_p, "wb") as fh:
+                for chunk in cloud_http.iter_decoded_response_chunks(
+                    resp,
+                    chunk_size=65536,
+                    max_decompressed_bytes=MAX_VIDEO_DOWNLOAD_BYTES,
+                    idle_timeout=180.0,
+                    cancel_event=cancel_event,
+                ):
+                    if not chunk:
+                        continue
+                    total += len(chunk)
+                    if total > MAX_VIDEO_DOWNLOAD_BYTES:
+                        raise CloudAPIError("对话视频接口返回的视频数据超出安全体积上限。", category="relay")
+                    if not magic_verified:
+                        head_buf.extend(chunk)
+                        if len(head_buf) >= 128:
+                            sniff = cloud_parsers.sniff_magic_bytes(bytes(head_buf[:128]))
+                            if sniff in ("html", "svg", "xml"):
+                                head_txt = cloud_http.decode_bytes_with_charset(bytes(head_buf[:1024]), ctype)
+                                embedded = cloud_http.detect_embedded_error(resp.status_code, resp_hdrs, head_txt, None)
+                                msg = str(embedded["message"]) if embedded else "接口返回了网页而非视频数据"
+                                raise CloudAPIError(
+                                    normalize_video_error(msg, self.provider_id, resp.status_code, self._active_api_key()),
+                                    category=str(embedded.get("category") or "network") if embedded else "network",
+                                    status_code=resp.status_code,
+                                )
+                            self._validate_immediate_video_magic(bytes(head_buf))
+                            fh.write(head_buf)
+                            head_buf.clear()
+                            magic_verified = True
+                    else:
+                        fh.write(chunk)
+                if not magic_verified:
+                    if not head_buf:
+                        raise CloudAPIError("对话视频接口返回了空的视频数据。", category="relay")
+                    sniff = cloud_parsers.sniff_magic_bytes(bytes(head_buf[:128]))
+                    if sniff in ("html", "svg", "xml"):
+                        head_txt = cloud_http.decode_bytes_with_charset(bytes(head_buf[:1024]), ctype)
+                        embedded = cloud_http.detect_embedded_error(resp.status_code, resp_hdrs, head_txt, None)
+                        msg = str(embedded["message"]) if embedded else "接口返回了网页而非视频数据"
+                        raise CloudAPIError(
+                            normalize_video_error(msg, self.provider_id, resp.status_code, self._active_api_key()),
+                            category=str(embedded.get("category") or "network") if embedded else "network",
+                            status_code=resp.status_code,
+                        )
+                    self._validate_immediate_video_magic(bytes(head_buf))
+                    fh.write(head_buf)
+                fh.flush()
+                os.fsync(fh.fileno())
+            replace_file_with_retry(tmp_p, dst, retries=8, base_delay=0.04)
+            return dst
+        except BaseException:
+            unlink_file_with_retry(tmp_p, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+            unlink_file_with_retry(dst, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+            raise
 
     def _submit_chat_video(self, req: VideoGenRequest, model: str, *, cancel_event: threading.Event | None = None) -> str:
         mode = req.mode.lower()
@@ -3941,6 +4021,7 @@ class OpenAIVideoAdapter(BaseCloudVideoAdapter):
                 timeout=180.0,
                 cancel_event=cancel_event,
                 max_decompressed_bytes=MAX_VIDEO_DOWNLOAD_BYTES,
+                return_stream=True,
             )
         except requests.exceptions.ReadTimeout as rt_exc:
             raise CloudAPIError(
@@ -3974,102 +4055,44 @@ class OpenAIVideoAdapter(BaseCloudVideoAdapter):
                 category="network",
             ) from exc
 
-        resp_hdrs = _safe_resp_headers(resp)
-        if 300 <= resp.status_code < 400:
-            loc = _header_ci(resp_hdrs, "location")
-            hint = f"（目标：{redact_text(loc)[:80]}）" if loc else ""
-            raise CloudAPIError(
-                f"{self.provider_id} 接口发生重定向（HTTP {resp.status_code}）{hint}，请直接使用最终接口地址。",
-                category="network",
-                status_code=resp.status_code,
-            )
-        if resp.status_code >= 400:
-            payload = _parse_json_safe(resp)
-            err_msg = _extract_error_message(payload, resp.status_code)
-            cat, ret = cloud_http._classify_error_category(resp.status_code, err_msg)
-            raise CloudAPIError(
-                normalize_video_error(err_msg, self.provider_id, resp.status_code, self._active_api_key()),
-                category=cat,
-                status_code=resp.status_code,
-                retryable=ret,
-            )
+        iso_sess = getattr(resp, "_naiwa_isolated_sess", None)
+        try:
+            with cloud_http.CancellableRequestScope(cancel_event) as scope:
+                scope.attach_response(resp)
+                resp_hdrs = _safe_resp_headers(resp)
+                if 300 <= resp.status_code < 400:
+                    loc = _header_ci(resp_hdrs, "location")
+                    hint = f"（目标：{redact_text(loc)[:80]}）" if loc else ""
+                    raise CloudAPIError(
+                        f"{self.provider_id} 接口发生重定向（HTTP {resp.status_code}）{hint}，请直接使用最终接口地址。",
+                        category="network",
+                        status_code=resp.status_code,
+                    )
+                if resp.status_code >= 400:
+                    payload = _parse_json_safe(resp)
+                    err_msg = _extract_error_message(payload, resp.status_code)
+                    cat, ret = cloud_http._classify_error_category(resp.status_code, err_msg)
+                    raise CloudAPIError(
+                        normalize_video_error(err_msg, self.provider_id, resp.status_code, self._active_api_key()),
+                        category=cat,
+                        status_code=resp.status_code,
+                        retryable=ret,
+                    )
 
-        ctype = _header_ci(resp_hdrs, "content-type")
-        ctype_low = ctype.split(";", 1)[0].strip().lower()
-        decode_kw: dict[str, Any] = {"cancel_event": cancel_event}
-        if ctype_low.startswith("video/") or ctype_low in ("", "application/octet-stream", "binary/octet-stream"):
-            decode_kw["max_decompressed_bytes"] = MAX_VIDEO_DOWNLOAD_BYTES
-        raw_bytes = cloud_http.decode_response_content(resp, **decode_kw)
-        sniff_kind = cloud_parsers.sniff_magic_bytes(raw_bytes[:64])
+                ctype = _header_ci(resp_hdrs, "content-type")
+                ctype_low = ctype.split(";", 1)[0].strip().lower()
+                is_direct_video_ctype = ctype_low.startswith("video/")
+                is_ambiguous_bin_ctype = ctype_low in ("", "application/octet-stream", "binary/octet-stream")
+                decode_patched = cloud_http.decode_response_content is not _ORIG_DECODE_RESPONSE_CONTENT
 
-        # Handle HTML / WAF error pages masquerading as HTTP 200 (VID-15)
-        if ctype_low == "text/html" or sniff_kind in ("html", "svg", "xml"):
-            head_txt = cloud_http.decode_bytes_with_charset(raw_bytes[:1024], ctype)
-            embedded = cloud_http.detect_embedded_error(resp.status_code, resp_hdrs, head_txt, None)
-            msg = str(embedded["message"]) if embedded else "接口返回了网页而非视频数据"
-            raise CloudAPIError(
-                normalize_video_error(msg, self.provider_id, resp.status_code, self._active_api_key()),
-                category=str(embedded.get("category") or "network") if embedded else "network",
-                status_code=resp.status_code,
-            )
-
-        # Direct binary video response (VID-15)
-        if ctype_low.startswith("video/") or sniff_kind in ("mp4", "webm", "mov", "mkv"):
-            saved_path = self._save_immediate_video_bytes(raw_bytes)
-            synth_tid = f"chatvid-{uuid.uuid4().hex[:10]}"
-            self._record_task_meta(
-                synth_tid,
-                dialect="chat_video",
-                response_family="chat_video_inline",
-                immediate_file_path=str(saved_path),
-                resumable=False,
-            )
-            return synth_tid
-
-        if len(raw_bytes) > cloud_http.DEFAULT_MAX_DECOMPRESSED_BYTES:
-            limit_mb = max(1, cloud_http.DEFAULT_MAX_DECOMPRESSED_BYTES // (1024 * 1024))
-            raise RuntimeError(f"响应体积超出安全上限（{limit_mb} MB）。")
-
-        extracted = cloud_parsers.extract_media_candidates(
-            raw_bytes,
-            ctype,
-            resp_hdrs,
-            status_code=resp.status_code,
-            api_base=self.api_base,
-            media_kind="video",
-        )
-        items = extracted.get("items") or []
-        for it in items:
-            if it.get("url"):
-                synth_tid = f"chatvid-{uuid.uuid4().hex[:10]}"
-                with self._state_lock:
-                    self._immediate_urls[synth_tid] = str(it["url"])
-                self._record_task_meta(
-                    synth_tid,
-                    dialect="chat_video",
-                    response_family="chat_video_url",
-                    immediate_url=str(it["url"]),
-                    resumable=True,
-                )
-                return synth_tid
-            if isinstance(it.get("bytes"), (bytes, bytearray)) and it["bytes"]:
-                saved_path = self._save_immediate_video_bytes(bytes(it["bytes"]))
-                synth_tid = f"chatvid-{uuid.uuid4().hex[:10]}"
-                self._record_task_meta(
-                    synth_tid,
-                    dialect="chat_video",
-                    response_family="chat_video_inline",
-                    immediate_file_path=str(saved_path),
-                    resumable=False,
-                )
-                return synth_tid
-            if it.get("data_uri"):
-                d_bytes = cloud_parsers.decode_wild_base64(
-                    str(it["data_uri"]),
-                    max_decoded_bytes=MAX_VIDEO_DOWNLOAD_BYTES,
-                )
-                if d_bytes:
-                    saved_path = self._save_immediate_video_bytes(d_bytes)
+                # Stream direct `video/*` responses straight to disk in bounded chunks (zero 300 MB RAM spike)
+                if is_direct_video_ctype and not decode_patched:
+                    saved_path = self._stream_chat_video_direct_to_file(
+                        resp,
+                        ctype=ctype,
+                        resp_hdrs=resp_hdrs,
+                        cancel_event=cancel_event,
+                    )
                     synth_tid = f"chatvid-{uuid.uuid4().hex[:10]}"
                     self._record_task_meta(
                         synth_tid,
@@ -4079,18 +4102,207 @@ class OpenAIVideoAdapter(BaseCloudVideoAdapter):
                         resumable=False,
                     )
                     return synth_tid
-        cand_tid = str(extracted.get("task_id") or "").strip()
-        # NEVER treat OpenAI chat completion ID (`chatcmpl-*`) as an async video task ID!
-        if cand_tid and not cand_tid.lower().startswith("chatcmpl-"):
-            self._record_task_meta(cand_tid, dialect="newapi_video", response_family="newapi_video")
-            return cand_tid
-        if extracted.get("errors"):
-            raise CloudAPIError(
-                normalize_video_error("; ".join(str(e) for e in extracted["errors"]), self.provider_id, resp.status_code, self._active_api_key()),
-                category="relay",
-                status_code=resp.status_code,
-            )
-        raise CloudAPIError("对话视频接口未返回可下载的视频链接或任务编号。", category="relay")
+
+                # Stream ambiguous binary (`application/octet-stream` / empty ctype): sniff header first;
+                # if valid video container, spill straight to disk; otherwise keep bounded to 32 MB in RAM.
+                if is_ambiguous_bin_ctype and not decode_patched:
+                    first_buf = bytearray()
+                    header_sniffed = False
+                    mem_chunks: list[bytes] = []
+                    mem_total = 0
+                    stream_file_path: Path | None = None
+                    stream_tmp_path: Path | None = None
+                    stream_fh = None
+                    stream_total = 0
+                    try:
+                        for chunk in cloud_http.iter_decoded_response_chunks(
+                            resp,
+                            chunk_size=65536,
+                            max_decompressed_bytes=MAX_VIDEO_DOWNLOAD_BYTES,
+                            idle_timeout=180.0,
+                            cancel_event=cancel_event,
+                        ):
+                            if not chunk:
+                                continue
+                            if stream_fh is not None:
+                                stream_total += len(chunk)
+                                if stream_total > MAX_VIDEO_DOWNLOAD_BYTES:
+                                    raise CloudAPIError("对话视频接口返回的视频数据超出安全体积上限。", category="relay")
+                                stream_fh.write(chunk)
+                                continue
+                            if not header_sniffed:
+                                first_buf.extend(chunk)
+                                if len(first_buf) < 128:
+                                    continue
+                                header_sniffed = True
+                                sniff0 = cloud_parsers.sniff_magic_bytes(bytes(first_buf[:128]))
+                                if sniff0 in _ALLOWED_IMMEDIATE_VIDEO_MAGICS:
+                                    target_dir = self._immediate_video_dir()
+                                    stream_file_path = target_dir / f"chatvid_{uuid.uuid4().hex[:12]}.mp4"
+                                    stream_tmp_path = stream_file_path.with_name(
+                                        f".{stream_file_path.name}.{uuid.uuid4().hex[:6]}.part"
+                                    )
+                                    stream_fh = open(stream_tmp_path, "wb")
+                                    stream_fh.write(first_buf)
+                                    stream_total = len(first_buf)
+                                    first_buf.clear()
+                                    continue
+                                mem_total += len(first_buf)
+                                if mem_total > cloud_http.DEFAULT_MAX_DECOMPRESSED_BYTES:
+                                    limit_mb = max(1, cloud_http.DEFAULT_MAX_DECOMPRESSED_BYTES // (1024 * 1024))
+                                    raise RuntimeError(f"响应体积超出安全上限（{limit_mb} MB）。")
+                                mem_chunks.append(bytes(first_buf))
+                                first_buf.clear()
+                            else:
+                                mem_total += len(chunk)
+                                if mem_total > cloud_http.DEFAULT_MAX_DECOMPRESSED_BYTES:
+                                    limit_mb = max(1, cloud_http.DEFAULT_MAX_DECOMPRESSED_BYTES // (1024 * 1024))
+                                    raise RuntimeError(f"响应体积超出安全上限（{limit_mb} MB）。")
+                                mem_chunks.append(chunk)
+                        if stream_fh is not None:
+                            stream_fh.flush()
+                            os.fsync(stream_fh.fileno())
+                            stream_fh.close()
+                            stream_fh = None
+                            assert stream_tmp_path is not None and stream_file_path is not None
+                            replace_file_with_retry(stream_tmp_path, stream_file_path, retries=8, base_delay=0.04)
+                            synth_tid = f"chatvid-{uuid.uuid4().hex[:10]}"
+                            self._record_task_meta(
+                                synth_tid,
+                                dialect="chat_video",
+                                response_family="chat_video_inline",
+                                immediate_file_path=str(stream_file_path),
+                                resumable=False,
+                            )
+                            return synth_tid
+                    except BaseException:
+                        if stream_fh is not None:
+                            try:
+                                stream_fh.close()
+                            except OSError:
+                                pass
+                        if stream_tmp_path is not None:
+                            unlink_file_with_retry(stream_tmp_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+                        if stream_file_path is not None:
+                            unlink_file_with_retry(stream_file_path, retries=4, base_delay=0.02, missing_ok=True, ignore_errors=True)
+                        raise
+                    raw_bytes = bytes(first_buf) if not header_sniffed else b"".join(mem_chunks)
+                else:
+                    decode_kw: dict[str, Any] = {"cancel_event": cancel_event}
+                    if is_direct_video_ctype or is_ambiguous_bin_ctype:
+                        decode_kw["max_decompressed_bytes"] = MAX_VIDEO_DOWNLOAD_BYTES
+                    raw_bytes = cloud_http.decode_response_content(resp, **decode_kw)
+
+                sniff_kind = cloud_parsers.sniff_magic_bytes(raw_bytes[:128])
+
+                # Handle HTML / WAF error pages masquerading as HTTP 200 (VID-15)
+                if ctype_low == "text/html" or sniff_kind in ("html", "svg", "xml"):
+                    head_txt = cloud_http.decode_bytes_with_charset(raw_bytes[:1024], ctype)
+                    embedded = cloud_http.detect_embedded_error(resp.status_code, resp_hdrs, head_txt, None)
+                    msg = str(embedded["message"]) if embedded else "接口返回了网页而非视频数据"
+                    raise CloudAPIError(
+                        normalize_video_error(msg, self.provider_id, resp.status_code, self._active_api_key()),
+                        category=str(embedded.get("category") or "network") if embedded else "network",
+                        status_code=resp.status_code,
+                    )
+
+                # Direct binary video response (VID-15) — positive magic-byte check ALWAYS required!
+                if is_direct_video_ctype:
+                    saved_path = self._save_immediate_video_bytes(raw_bytes)
+                    synth_tid = f"chatvid-{uuid.uuid4().hex[:10]}"
+                    self._record_task_meta(
+                        synth_tid,
+                        dialect="chat_video",
+                        response_family="chat_video_inline",
+                        immediate_file_path=str(saved_path),
+                        resumable=False,
+                    )
+                    return synth_tid
+
+                if sniff_kind in _ALLOWED_IMMEDIATE_VIDEO_MAGICS:
+                    saved_path = self._save_immediate_video_bytes(raw_bytes)
+                    synth_tid = f"chatvid-{uuid.uuid4().hex[:10]}"
+                    self._record_task_meta(
+                        synth_tid,
+                        dialect="chat_video",
+                        response_family="chat_video_inline",
+                        immediate_file_path=str(saved_path),
+                        resumable=False,
+                    )
+                    return synth_tid
+
+                if len(raw_bytes) > cloud_http.DEFAULT_MAX_DECOMPRESSED_BYTES:
+                    limit_mb = max(1, cloud_http.DEFAULT_MAX_DECOMPRESSED_BYTES // (1024 * 1024))
+                    raise RuntimeError(f"响应体积超出安全上限（{limit_mb} MB）。")
+
+                extracted = cloud_parsers.extract_media_candidates(
+                    raw_bytes,
+                    ctype,
+                    resp_hdrs,
+                    status_code=resp.status_code,
+                    api_base=self.api_base,
+                    media_kind="video",
+                )
+                items = extracted.get("items") or []
+                for it in items:
+                    if it.get("url"):
+                        synth_tid = f"chatvid-{uuid.uuid4().hex[:10]}"
+                        with self._state_lock:
+                            self._immediate_urls[synth_tid] = str(it["url"])
+                        self._record_task_meta(
+                            synth_tid,
+                            dialect="chat_video",
+                            response_family="chat_video_url",
+                            immediate_url=str(it["url"]),
+                            resumable=True,
+                        )
+                        return synth_tid
+                    if isinstance(it.get("bytes"), (bytes, bytearray)) and it["bytes"]:
+                        saved_path = self._save_immediate_video_bytes(bytes(it["bytes"]))
+                        synth_tid = f"chatvid-{uuid.uuid4().hex[:10]}"
+                        self._record_task_meta(
+                            synth_tid,
+                            dialect="chat_video",
+                            response_family="chat_video_inline",
+                            immediate_file_path=str(saved_path),
+                            resumable=False,
+                        )
+                        return synth_tid
+                    if it.get("data_uri"):
+                        d_bytes = cloud_parsers.decode_wild_base64(
+                            str(it["data_uri"]),
+                            max_decoded_bytes=MAX_VIDEO_DOWNLOAD_BYTES,
+                        )
+                        if d_bytes:
+                            saved_path = self._save_immediate_video_bytes(d_bytes)
+                            synth_tid = f"chatvid-{uuid.uuid4().hex[:10]}"
+                            self._record_task_meta(
+                                synth_tid,
+                                dialect="chat_video",
+                                response_family="chat_video_inline",
+                                immediate_file_path=str(saved_path),
+                                resumable=False,
+                            )
+                            return synth_tid
+                cand_tid = str(extracted.get("task_id") or "").strip()
+                # NEVER treat OpenAI chat completion ID (`chatcmpl-*`) as an async video task ID!
+                if cand_tid and not cand_tid.lower().startswith("chatcmpl-"):
+                    self._record_task_meta(cand_tid, dialect="newapi_video", response_family="newapi_video")
+                    return cand_tid
+                if extracted.get("errors"):
+                    raise CloudAPIError(
+                        normalize_video_error("; ".join(str(e) for e in extracted["errors"]), self.provider_id, resp.status_code, self._active_api_key()),
+                        category="relay",
+                        status_code=resp.status_code,
+                    )
+                raise CloudAPIError("对话视频接口未返回可下载的视频链接或任务编号。", category="relay")
+        finally:
+            if iso_sess is not None:
+                cloud_http._close_session_safely(iso_sess)
+            try:
+                resp.close()
+            except Exception:
+                pass
 
     def _submit_duomi_video(self, req: VideoGenRequest, model: str, *, cancel_event: threading.Event | None = None) -> str:
         mode = req.mode.lower()
