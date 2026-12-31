@@ -336,10 +336,22 @@ def _load_cases(cases_path: Path) -> list[dict[str, Any]]:
     return raw
 
 
+def _safe_print(text: str, *, file: Any = None) -> None:
+    stream = sys.stdout if file is None else file
+    if stream is None:
+        return
+    try:
+        print(text, file=stream, flush=True)
+    except UnicodeEncodeError:
+        enc = getattr(stream, "encoding", None) or "ascii"
+        safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe, file=stream, flush=True)
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.limit is not None and args.limit < 0:
-        print(f"错误：--limit 不能为负数（收到 {args.limit}）", file=sys.stderr, flush=True)
+        _safe_print(f"错误：--limit 不能为负数（收到 {args.limit}）", file=sys.stderr)
         return 2
 
     for env_path in get_dotenv_candidates(REPO_ROOT):
@@ -350,7 +362,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         presets.get_quality(quality, strict=True)
     except ValueError as exc:
-        print(f"错误：{exc}", file=sys.stderr, flush=True)
+        _safe_print(f"错误：{exc}", file=sys.stderr)
         return 2
 
     data_dir = get_default_data_dir(REPO_ROOT)
@@ -369,12 +381,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.cases is not None:
         want = {s.strip() for s in args.cases.split(",") if s.strip()}
         if not want:
-            print("错误：--cases 至少需要指定一个有效的用例 ID", file=sys.stderr, flush=True)
+            _safe_print("错误：--cases 至少需要指定一个有效的用例 ID", file=sys.stderr)
             return 2
         available_ids = {str(c["id"]) for c in all_cases}
         unknown = sorted(want - available_ids)
         if unknown:
-            print(f"错误：未找到指定用例 ID：{', '.join(unknown)}", file=sys.stderr, flush=True)
+            _safe_print(f"错误：未找到指定用例 ID：{', '.join(unknown)}", file=sys.stderr)
             return 2
         selected = [c for c in selected if c["id"] in want]
     if args.limit is not None:
@@ -403,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
     for c_idx, case in enumerate(selected, start=1):
         cid = str(case["id"])
         seed = int(case["seed"])
-        print(f"[{c_idx}/{len(selected)}] {cid} ({case.get('desc', '')})", flush=True)
+        _safe_print(f"[{c_idx}/{len(selected)}] {cid} ({case.get('desc', '')})")
         entry: dict[str, Any] = {
             "id": cid,
             "desc": str(case.get("desc") or ""),
@@ -437,7 +449,7 @@ def main(argv: list[str] | None = None) -> int:
         except Exception as exc:
             entry["items"].append({"label": "编译失败", "instruction": "", "image": None, "elapsedSec": 0.0, "error": str(exc)})
             results.append(entry)
-            print(f"  编译失败: {exc}", flush=True)
+            _safe_print(f"  编译失败: {exc}")
             continue
 
         for t_idx, task in enumerate(tasks):
@@ -455,7 +467,7 @@ def main(argv: list[str] | None = None) -> int:
                 t0 = time.monotonic()
                 try:
                     def _prog(cur: int, tot: int, text: str) -> None:
-                        print(f"    [{cur}/{tot}] {text}", flush=True)
+                        _safe_print(f"    [{cur}/{tot}] {text}")
 
                     res = backend.generate_image(
                         task=task,
@@ -467,12 +479,12 @@ def main(argv: list[str] | None = None) -> int:
                     )
                     item["image"] = fname
                     item["elapsedSec"] = round(float(res.elapsed_sec or (time.monotonic() - t0)), 1)
-                    print(f"  完成 -> {out_path.name} ({item['elapsedSec']}s)", flush=True)
+                    _safe_print(f"  完成 -> {out_path.name} ({item['elapsedSec']}s)")
                 except Exception as exc:
                     out_path.unlink(missing_ok=True)
                     item["error"] = str(exc)
                     item["elapsedSec"] = round(time.monotonic() - t0, 1)
-                    print(f"  出图失败: {exc}", flush=True)
+                    _safe_print(f"  出图失败: {exc}")
             entry["items"].append(item)
         results.append(entry)
 
@@ -493,7 +505,7 @@ def main(argv: list[str] | None = None) -> int:
     html_text = _render_compare_html(manifest, prev_dir, prev_manifest)
     html_path = run_dir / "index.html"
     html_path.write_text(html_text, encoding="utf-8")
-    print(f"已生成清单与对照页：{html_path}", flush=True)
+    _safe_print(f"已生成清单与对照页：{html_path}")
     has_errors = any(it.get("error") for entry in results for it in entry.get("items") or [])
     return 1 if has_errors else 0
 

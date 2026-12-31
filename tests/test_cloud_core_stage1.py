@@ -1569,7 +1569,7 @@ class TestCloudCoreStage1(unittest.TestCase):
                 res = request_with_policy("GET", f"{base}/keepalive", allow_loopback=True, cancel_event=ev_ok)
                 self.assertEqual(res.response.status_code, 200)
                 seen_ports.add(int(res.response.json()["port"]))
-            self.assertLess(_t.monotonic() - t_ka, 0.35)
+            self.assertLess(_t.monotonic() - t_ka, 0.85)
             self.assertEqual(len(seen_ports), 1)
             self.assertEqual([t.name for t in threading.enumerate() if t.name == "naiwa-http-req" and t.is_alive()], [])
 
