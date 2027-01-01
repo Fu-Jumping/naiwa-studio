@@ -66,6 +66,35 @@ html {
   scroll-padding-top: calc(var(--header-h) + 20px);
 }
 
+html.is-lightbox-open {
+  overflow: hidden;
+  padding-right: var(--scrollbar-comp, 0px);
+}
+
+main:focus {
+  outline: none;
+}
+
+.skip-link {
+  position: fixed;
+  top: 12px;
+  left: 12px;
+  z-index: 100;
+  padding: 10px 16px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background-color: var(--accent);
+  color: var(--accent-fg);
+  font-size: var(--text-sm);
+  font-weight: 700;
+  transform: translateY(-200%);
+  transition: transform 140ms ease-out;
+}
+
+.skip-link:focus-visible {
+  transform: translateY(0);
+}
+
 img {
   display: block;
   max-width: 100%;
@@ -160,7 +189,7 @@ button {
 }
 
 .site-nav a {
-  padding: 6px 12px;
+  padding: 8px 12px;
   border-radius: var(--radius-sm);
   font-size: var(--text-sm);
   color: var(--text-muted);
@@ -198,6 +227,8 @@ button {
   font-size: var(--text-sm);
   font-weight: 600;
   line-height: 1;
+  min-width: 44px;
+  min-height: 36px;
   padding: 7px 11px;
   border-radius: 7px;
   white-space: nowrap;
@@ -208,6 +239,7 @@ button {
 
 .lang-btn:hover {
   color: var(--text);
+  background-color: var(--surface-elevated);
 }
 
 .lang-btn[aria-pressed="true"] {
@@ -371,6 +403,7 @@ button {
   margin: 0;
   min-width: 0;
   overflow-wrap: break-word;
+  text-wrap: balance;
   font-size: var(--text-h2);
   font-weight: 700;
   line-height: 1.2;
@@ -402,6 +435,7 @@ button {
   color: var(--text-muted);
   font-size: var(--text-sm);
   font-weight: 600;
+  min-height: 38px;
   padding: 9px 16px;
   border-radius: var(--radius-sm);
   white-space: nowrap;
@@ -412,11 +446,16 @@ button {
 
 .tab-btn:hover {
   color: var(--text);
+  background-color: var(--surface-elevated);
 }
 
 .tab-btn[aria-selected="true"] {
   background-color: var(--seg-active);
   color: var(--text);
+}
+
+.preview-panel {
+  border-radius: var(--radius-lg);
 }
 
 .preview-frame {
@@ -515,7 +554,12 @@ button {
   transition: transform 220ms ease-out;
 }
 
-.gallery-item:hover .gallery-media {
+.gallery-item:focus-visible {
+  outline-offset: 4px;
+}
+
+.gallery-item:hover .gallery-media,
+.gallery-item:focus-visible .gallery-media {
   border-color: var(--border-strong);
 }
 
@@ -575,6 +619,7 @@ button {
   margin: 0;
   font-size: var(--text-sm);
   color: var(--text-muted);
+  text-wrap: pretty;
 }
 
 /* Download Steps */
@@ -671,6 +716,7 @@ button {
 .footer-links a {
   display: inline-flex;
   align-items: center;
+  min-height: 40px;
   padding: 8px 14px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
@@ -692,12 +738,16 @@ button {
 .lightbox {
   padding: 0;
   border: 0;
+  border-radius: var(--radius-lg);
   background-color: transparent;
   color: var(--text);
   max-width: min(92vw, 920px);
   max-height: 92vh;
+  max-height: 92dvh;
   width: 100%;
-  overflow: visible;
+  overflow: hidden;
+  overscroll-behavior: contain;
+  box-shadow: var(--shadow-stage);
 }
 
 .lightbox::backdrop {
@@ -710,10 +760,13 @@ button {
   flex-direction: column;
   gap: 14px;
   padding: 18px;
+  max-height: 92vh;
+  max-height: 92dvh;
   border-radius: var(--radius-lg);
   border: 1px solid var(--border-strong);
   background-color: var(--surface);
-  box-shadow: var(--shadow-stage);
+  overflow: hidden;
+  overscroll-behavior: contain;
 }
 
 .lightbox-bar {
@@ -721,6 +774,7 @@ button {
   align-items: center;
   justify-content: space-between;
   gap: 16px;
+  flex-shrink: 0;
 }
 
 .lightbox-caption {
@@ -734,14 +788,18 @@ button {
   grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: 12px;
+  min-height: 0;
+  flex: 1 1 auto;
 }
 
 .lightbox-stage img {
   margin-inline: auto;
   max-width: 100%;
-  max-height: 74vh;
+  max-height: min(74vh, calc(92vh - 108px));
+  max-height: min(74dvh, calc(92dvh - 108px));
   width: auto;
   height: auto;
+  object-fit: contain;
   border-radius: var(--radius-md);
   border: 1px solid var(--border);
   background-color: var(--bg);
@@ -772,7 +830,9 @@ button {
   }
 
   .btn-header-repo {
-    padding: 6px 10px;
+    min-width: 44px;
+    min-height: 44px;
+    padding: 8px;
   }
 }
 
@@ -845,6 +905,7 @@ button {
     top: 50%;
     transform: translateY(-50%);
     z-index: 2;
+    box-shadow: var(--shadow-soft);
   }
 
   #lightbox-prev {
@@ -861,6 +922,18 @@ button {
   }
 }
 
+@media (max-height: 520px) {
+  .lightbox-surface {
+    padding: 12px;
+    gap: 10px;
+  }
+
+  .lightbox-stage img {
+    max-height: calc(92vh - 88px);
+    max-height: calc(92dvh - 88px);
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   html {
     scroll-behavior: auto;
@@ -871,5 +944,10 @@ button {
   *::after {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+  }
+
+  .gallery-item:hover .gallery-media img {
+    transform: none;
   }
 }

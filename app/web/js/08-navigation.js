@@ -3,54 +3,76 @@
   // =========================================================================
   // Navigation, Theme & Settings
   // =========================================================================
+  let _layoutReqSeq = 0;
+  let _schemeReqSeq = 0;
+
+  function _normalizeScheme(scheme) {
+    return scheme === "light" || scheme === "dark" || scheme === "light dark" ? scheme : "light dark";
+  }
+
   function switchView(viewId) {
-    state.view = viewId;
-    if (viewId !== "assets") {
+    const nextView = VIEW_TITLES[viewId] ? viewId : "studio";
+    state.view = nextView;
+    if (nextView !== "assets") {
       state.pendingUploadReturnToStudio = false;
     }
-    if (viewId !== "studio") {
+    if (nextView !== "studio") {
       const stageVid = $("#stage-video");
       if (stageVid && !stageVid.paused) stageVid.pause();
     }
     $$(".sidebar-nav .nav-item").forEach((b) => {
-      const active = b.dataset.view === viewId;
+      const active = b.dataset.view === nextView;
       b.classList.toggle("active", active);
       if (active) b.setAttribute("aria-current", "page");
       else b.removeAttribute("aria-current");
     });
-    $$(".view-pane").forEach((p) => { p.hidden = p.id !== `view-${viewId}`; });
-    $("#active-view-title").textContent = VIEW_TITLES[viewId] || "创作台";
-    $("#titlebar-layout-switch").hidden = viewId !== "studio";
-    if (viewId === "works") renderWorksView();
+    $$(".view-pane").forEach((p) => { p.hidden = p.id !== `view-${nextView}`; });
+    const titleEl = $("#active-view-title");
+    if (titleEl) titleEl.textContent = VIEW_TITLES[nextView] || "创作台";
+    const layoutSwitch = $("#titlebar-layout-switch");
+    if (layoutSwitch) layoutSwitch.hidden = nextView !== "studio";
+    if (nextView === "works") renderWorksView();
   }
 
   function switchAssetTab(tabId) {
-    state.assetTab = tabId;
+    const nextTab = tabId === "styles" ? "styles" : "characters";
+    state.assetTab = nextTab;
     $$("#assets-tab-seg .mini-seg-btn").forEach((b) => {
-      const active = b.dataset.assetTab === tabId;
+      const active = b.dataset.assetTab === nextTab;
       b.classList.toggle("active", active);
       b.setAttribute("aria-selected", String(active));
     });
-    $("#assets-pane-characters").hidden = tabId !== "characters";
-    $("#assets-pane-styles").hidden = tabId !== "styles";
-    $("#open-custom-char-btn").hidden = tabId !== "characters";
-    $("#go-upload-style-btn").hidden = tabId !== "styles";
+    const charPane = $("#assets-pane-characters");
+    const stylePane = $("#assets-pane-styles");
+    const customBtn = $("#open-custom-char-btn");
+    const uploadBtn = $("#go-upload-style-btn");
+    if (charPane) charPane.hidden = nextTab !== "characters";
+    if (stylePane) stylePane.hidden = nextTab !== "styles";
+    if (customBtn) customBtn.hidden = nextTab !== "characters";
+    if (uploadBtn) uploadBtn.hidden = nextTab !== "styles";
   }
 
   function setStudioLayout(layout, save = true) {
     if (save && typeof ensureBootReady === "function" && !ensureBootReady()) return;
     const prev = state.layout;
-    state.layout = layout;
-    $("#view-studio").dataset.layout = layout;
-    $$("#titlebar-layout-switch .mini-seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.layout === layout));
-    $$("[data-layout-card]").forEach((c) => c.classList.toggle("active", c.dataset.layoutCard === layout));
-    if (save) persistSettingPatch({ layout }, () => setStudioLayout(prev, false));
+    const valid = layout === "workbench" ? "workbench" : "chat";
+    const seq = ++_layoutReqSeq;
+    state.layout = valid;
+    const studioView = $("#view-studio");
+    if (studioView) studioView.dataset.layout = valid;
+    $$("#titlebar-layout-switch .mini-seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.layout === valid));
+    $$("[data-layout-card]").forEach((c) => c.classList.toggle("active", c.dataset.layoutCard === valid));
+    if (save) {
+      persistSettingPatch({ layout: valid }, () => {
+        if (seq === _layoutReqSeq) setStudioLayout(prev, false);
+      });
+    }
   }
 
   function getCurrentScheme() {
-    if (serverSettings.color_scheme) return serverSettings.color_scheme;
+    if (serverSettings.color_scheme) return _normalizeScheme(serverSettings.color_scheme);
     try {
-      return localStorage.getItem("nawa-v2-color-scheme") || "light dark";
+      return _normalizeScheme(localStorage.getItem("nawa-v2-color-scheme") || "light dark");
     } catch (_) {
       return "light dark";
     }
@@ -59,7 +81,8 @@
   function applyScheme(scheme, save = false, { broadcast = true } = {}) {
     if (save && typeof ensureBootReady === "function" && !ensureBootReady()) return;
     const prev = getCurrentScheme();
-    const valid = scheme === "light" || scheme === "dark" || scheme === "light dark" ? scheme : "light dark";
+    const valid = _normalizeScheme(scheme);
+    const seq = ++_schemeReqSeq;
     const meta = document.querySelector('meta[name="color-scheme"]');
     if (meta) meta.content = valid;
     try {
@@ -73,26 +96,35 @@
     if (broadcast && typeof broadcastSyncEvent === "function") {
       broadcastSyncEvent("scheme_changed", { scheme: valid });
     }
-    if (save) persistSettingPatch({ color_scheme: valid }, () => applyScheme(prev, false, { broadcast: false }));
+    if (save) {
+      persistSettingPatch({ color_scheme: valid }, () => {
+        if (seq === _schemeReqSeq) applyScheme(prev, false, { broadcast: true });
+      });
+    }
   }
 
   function switchSettingsTab(tabId) {
-    state.activeSettingsTab = tabId;
-    $("#settings-search").value = "";
-    $("#settings-empty-state").hidden = true;
-    $$(".settings-nav-item").forEach((b) => b.classList.toggle("active", b.dataset.settingsTab === tabId));
-    $$(".settings-pane").forEach((p) => { p.hidden = p.dataset.settingsPane !== tabId; });
+    const validTab = SETTINGS_META[tabId] ? tabId : "general";
+    state.activeSettingsTab = validTab;
+    const searchEl = $("#settings-search");
+    if (searchEl) searchEl.value = "";
+    const emptyEl = $("#settings-empty-state");
+    if (emptyEl) emptyEl.hidden = true;
+    $$(".settings-nav-item").forEach((b) => b.classList.toggle("active", b.dataset.settingsTab === validTab));
+    $$(".settings-pane").forEach((p) => { p.hidden = p.dataset.settingsPane !== validTab; });
     $$(".settings-block").forEach((blk) => { blk.hidden = false; });
-    const meta = SETTINGS_META[tabId] || SETTINGS_META.general;
-    $("#settings-section-title").textContent = meta.title;
-    $("#settings-section-desc").textContent = meta.desc;
+    const meta = SETTINGS_META[validTab] || SETTINGS_META.general;
+    const titleEl = $("#settings-section-title");
+    const descEl = $("#settings-section-desc");
+    if (titleEl) titleEl.textContent = meta.title;
+    if (descEl) descEl.textContent = meta.desc;
   }
 
   function setCustomCharStep(step) {
-    $("#custom-char-step1").hidden = step !== 1;
-    $("#custom-char-step2").hidden = step !== 2;
-    $("#cc-step-ind-1").classList.toggle("active", step === 1);
-    $("#cc-step-ind-2").classList.toggle("active", step === 2);
+    if ($("#custom-char-step1")) $("#custom-char-step1").hidden = step !== 1;
+    if ($("#custom-char-step2")) $("#custom-char-step2").hidden = step !== 2;
+    if ($("#cc-step-ind-1")) $("#cc-step-ind-1").classList.toggle("active", step === 1);
+    if ($("#cc-step-ind-2")) $("#cc-step-ind-2").classList.toggle("active", step === 2);
   }
 
   function resetCustomCreator() {
@@ -105,16 +137,19 @@
     state.ccPendingName = "";
     state.ccPendingTrait = "";
     state.ccPreviewUrl = "";
-    $("#new-char-name").value = "";
-    $("#new-char-trait").value = "";
+    if ($("#new-char-name")) $("#new-char-name").value = "";
+    if ($("#new-char-trait")) $("#new-char-trait").value = "";
     $$("[data-base-char]").forEach((b) => b.classList.toggle("active", b.dataset.baseChar === "naiwa"));
-    $("#cc-preview-sheet").hidden = true;
-    $("#cc-preview-sheet").removeAttribute("src");
-    $("#cc-preview-placeholder").hidden = false;
-    $("#cc-preview-summary").textContent = "";
-    $("#cc-back-btn").disabled = false;
-    $("#cc-reroll-btn").disabled = false;
-    $("#cc-confirm-save-btn").disabled = true;
+    const previewSheet = $("#cc-preview-sheet");
+    if (previewSheet) {
+      previewSheet.hidden = true;
+      previewSheet.removeAttribute("src");
+    }
+    if ($("#cc-preview-placeholder")) $("#cc-preview-placeholder").hidden = false;
+    if ($("#cc-preview-summary")) $("#cc-preview-summary").textContent = "";
+    if ($("#cc-back-btn")) $("#cc-back-btn").disabled = false;
+    if ($("#cc-reroll-btn")) $("#cc-reroll-btn").disabled = false;
+    if ($("#cc-confirm-save-btn")) $("#cc-confirm-save-btn").disabled = true;
     setCustomCharStep(1);
   }
 

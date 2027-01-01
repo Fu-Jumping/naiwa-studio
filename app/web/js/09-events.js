@@ -73,7 +73,17 @@
     let isSavingLocalSettings = false;
     let isBatchDeletingWorks = false;
     let isBatchStarringWorks = false;
+    let isBatchStarringRun = false;
     let isDeletingDetailWork = false;
+    let isOpeningLorasDir = false;
+    let isImportingLora = false;
+    let isNativePickerOpen = false;
+    const localLoraWriter = { saving: false, queued: null, confirmed: "" };
+    const localEngineWriter = { saving: false, queued: null, confirmed: "" };
+    let channelSwitchSeq = 0;
+    let speedSwitchSeq = 0;
+    let submitKeySwitchSeq = 0;
+    let queueModeSwitchSeq = 0;
     const deletingRunIds = new Set();
     let cloudTestAbort = null;
     let videoTestAbort = null;
@@ -128,6 +138,10 @@
     const parseCustomHeadersInput = (el, label) => {
       const raw = String(el?.value || "").trim();
       if (!raw) return { ok: true, value: {}, canon: "" };
+      if (typeof _parseCustomHeadersStrict === "function") {
+        const res = _parseCustomHeadersStrict(raw, label);
+        return res.ok ? { ok: true, value: res.value, canon: canonicalizeHeadersObj(res.value) } : res;
+      }
       let parsed;
       try {
         parsed = JSON.parse(raw);
@@ -141,11 +155,18 @@
       for (const [k, v] of Object.entries(parsed)) {
         const key = String(k || "").trim();
         if (!key) continue;
+        if (/[\s:\r\n\x00-\x1f\x7f]/.test(key)) {
+          return { ok: false, error: `${label}中的键名“${key}”不能包含空白、冒号或控制字符` };
+        }
         if (v === null || v === undefined) continue;
         if (typeof v === "object") {
           return { ok: false, error: `${label}中的值必须是文字或数字` };
         }
-        clean[key] = String(v);
+        const valStr = String(v);
+        if (/[\r\n\x00]/.test(valStr)) {
+          return { ok: false, error: `${label}中“${key}”的值不能包含换行或空字符` };
+        }
+        clean[key] = valStr;
       }
       return { ok: true, value: clean, canon: canonicalizeHeadersObj(clean) };
     };
@@ -156,14 +177,27 @@
       return sel?.value === "__custom__" ? (custom?.value || "").trim() : (sel?.value || "").trim();
     };
 
+    const hashKeyMarkerFallback = (raw) => {
+      const s = String(raw || "");
+      if (!s) return "empty";
+      let h = 2166136261;
+      for (let i = 0; i < s.length; i += 1) {
+        h ^= s.charCodeAt(i);
+        h = Math.imul(h, 16777619);
+      }
+      return `len${s.length}_${(h >>> 0).toString(16)}`;
+    };
+
     const getLocalConfigSig = (mode) => {
+      if (typeof computeCloudConfigSignature === "function") {
+        return computeCloudConfigSignature(mode);
+      }
       if (mode === "video") {
         return JSON.stringify({
+          m: "video",
           provider: $("#video-provider-select")?.value || "dashscope_wan",
           dialect: $("#video-dialect-select")?.value || "auto",
           base: ($("#video-url-input")?.value || "").trim(),
-          key: ($("#video-key-input")?.value || "").trim(),
-          keySet: Boolean(serverSettings.video_api_key_set),
           model: getEffectiveSettingsVideoModel(),
           auth: $("#video-auth-mode-select")?.value || "auto",
           pool: $("#video-key-pool-mode-select")?.value || "client_rotate",
@@ -171,20 +205,23 @@
           exact: Boolean($("#video-exact-url-switch")?.checked),
           lan: Boolean($("#video-allow-private-relay-switch")?.checked ?? $("#allow-private-relay-switch")?.checked),
           headers: ($("#video-custom-headers-input")?.value || "").trim(),
+          keySet: Boolean(serverSettings.video_api_key_set),
+          key: hashKeyMarkerFallback(($("#video-key-input")?.value || "").trim()),
         });
       }
       return JSON.stringify({
+        m: "image",
+        protocol: $("#cloud-protocol-select")?.value || "auto",
         base: ($("#cloud-url-input")?.value || "").trim(),
-        key: ($("#cloud-key-input")?.value || "").trim(),
-        keySet: Boolean(serverSettings.cloud_api_key_set),
         model: ($("#cloud-model-input")?.value || "").trim() || "gpt-image-1",
-        proto: $("#cloud-protocol-select")?.value || "auto",
         auth: $("#cloud-auth-mode-select")?.value || "auto",
         pool: $("#cloud-key-pool-mode-select")?.value || "client_rotate",
         backup: ($("#cloud-backup-url-input")?.value || "").trim(),
         exact: Boolean($("#cloud-exact-url-switch")?.checked),
         lan: Boolean($("#allow-private-relay-switch")?.checked),
         headers: ($("#cloud-custom-headers-input")?.value || "").trim(),
+        keySet: Boolean(serverSettings.cloud_api_key_set),
+        key: hashKeyMarkerFallback(($("#cloud-key-input")?.value || "").trim()),
       });
     };
 
@@ -420,9 +457,11 @@
       const obBrowse = $("#onboard-browse-qil-btn");
       if (obBrowse) obBrowse.hidden = typeof api.pick_qil_file !== "function";
       try {
-        const st = await api.get_window_state();
-        if (st && typeof st.nativeSnap === "boolean") hasNativeSnap = st.nativeSnap;
-        if (st && typeof st.maximized === "boolean") updateMaxBtnIcon(st.maximized);
+        if (typeof api.get_window_state === "function") {
+          const st = await api.get_window_state();
+          if (st && typeof st.nativeSnap === "boolean") hasNativeSnap = st.nativeSnap;
+          if (st && typeof st.maximized === "boolean") updateMaxBtnIcon(st.maximized);
+        }
       } catch (_) {}
     };
     window.addEventListener("pywebviewready", syncDesktopWindowChrome);
@@ -439,7 +478,7 @@
     // preserving snappy native double-click maximize/restore!)
     $(".app-titlebar")?.addEventListener("mousedown", (e) => {
       if (e.button !== 0 || e.detail > 1) return;
-      if (!e.target.classList.contains("pywebview-drag-region")) return;
+      if (!e.target?.classList?.contains("pywebview-drag-region")) return;
       const api = getDesktopApi();
       if (!api || !hasNativeSnap || typeof api.start_drag !== "function") return;
       const startX = e.screenX;
@@ -472,14 +511,26 @@
       });
     });
 
-    $("#win-min-btn").addEventListener("click", () => {
+    const callDesktopMethod = (api, name) => {
+      if (!api || typeof api[name] !== "function") return false;
+      try {
+        const ret = api[name]();
+        if (ret && typeof ret.catch === "function") ret.catch(() => {});
+        return true;
+      } catch (_) {
+        return false;
+      }
+    };
+
+    $("#win-min-btn")?.addEventListener("click", () => {
       const api = getDesktopApi();
-      if (api) api.minimize();
+      if (api) callDesktopMethod(api, "minimize");
       else showToast("桌面窗口最小化（浏览器模式请直接折叠标签）");
     });
-    $("#win-max-btn").addEventListener("click", async () => {
+    $("#win-max-btn")?.addEventListener("click", async () => {
       const api = getDesktopApi();
       if (api) {
+        if (typeof api.toggle_maximize !== "function") return;
         try {
           const res = await api.toggle_maximize();
           updateMaxBtnIcon(Boolean(res?.maximized));
@@ -490,15 +541,15 @@
         document.exitFullscreen?.();
       }
     });
-    $("#win-close-btn").addEventListener("click", () => {
+    $("#win-close-btn")?.addEventListener("click", () => {
       const api = getDesktopApi();
-      if (api) api.close();
+      if (api) callDesktopMethod(api, "close");
       else showToast("如需退出本地服务，关闭终端窗口即可");
     });
     $(".app-titlebar")?.addEventListener("dblclick", async (e) => {
-      if (!e.target.classList.contains("pywebview-drag-region")) return;
+      if (!e.target?.classList?.contains("pywebview-drag-region")) return;
       const api = getDesktopApi();
-      if (!api) return;
+      if (!api || typeof api.toggle_maximize !== "function") return;
       try {
         const res = await api.toggle_maximize();
         updateMaxBtnIcon(Boolean(res?.maximized));
@@ -507,14 +558,15 @@
     const openDataDirPill = $("#setting-data-dir-pill");
     openDataDirPill?.addEventListener("click", () => {
       const api = getDesktopApi();
-      if (api) api.open_data_folder();
+      if (api) callDesktopMethod(api, "open_data_folder");
     });
     openDataDirPill?.addEventListener("keydown", (e) => {
+      if (typeof isImeConfirmGuardActive === "function" ? isImeConfirmGuardActive(e, e.currentTarget) : (e.isComposing || e.keyCode === 229)) return;
       if (e.key !== "Enter" && e.key !== " ") return;
       const api = getDesktopApi();
-      if (!api) return;
+      if (!api || typeof api.open_data_folder !== "function") return;
       e.preventDefault();
-      api.open_data_folder();
+      callDesktopMethod(api, "open_data_folder");
     });
 
     $("#dismiss-conflict-banner-btn").addEventListener("click", () => {
@@ -706,29 +758,29 @@
       if (typeof openVideoGenDialog === "function") openVideoGenDialog({ mode: "t2v" });
     });
 
-    $("#multi-focus-lightbox-btn").addEventListener("click", () => {
-      const items = getActiveRun().items || [];
+    $("#multi-focus-lightbox-btn")?.addEventListener("click", () => {
+      const items = getActiveRun()?.items || [];
       const it = items[state.multiFocusIndex];
       if (it) openWorkDetail(it.id, items.map((x) => x.id));
     });
-    $("#multi-focus-star-btn").addEventListener("click", () => {
-      const it = getActiveRun().items[state.multiFocusIndex];
+    $("#multi-focus-star-btn")?.addEventListener("click", () => {
+      const it = getActiveRun()?.items?.[state.multiFocusIndex];
       if (it) toggleWorkStar(it.id);
     });
-    $("#multi-focus-caption-btn").addEventListener("click", () => {
-      const it = getActiveRun().items[state.multiFocusIndex];
+    $("#multi-focus-caption-btn")?.addEventListener("click", () => {
+      const it = getActiveRun()?.items?.[state.multiFocusIndex];
       if (it) openPostCaptionFor(it.id);
     });
     $("#multi-focus-copy-btn")?.addEventListener("click", () => {
-      const it = getActiveRun().items[state.multiFocusIndex];
+      const it = getActiveRun()?.items?.[state.multiFocusIndex];
       if (it) copyImageToClipboard(getWorkDisplayUrl(it));
     });
-    $("#multi-focus-reroll-btn").addEventListener("click", () => {
-      const it = getActiveRun().items[state.multiFocusIndex];
+    $("#multi-focus-reroll-btn")?.addEventListener("click", () => {
+      const it = getActiveRun()?.items?.[state.multiFocusIndex];
       if (it) rerollSingleWorkItem(it.id);
     });
 
-    $("#new-creation-btn").addEventListener("click", async () => {
+    $("#new-creation-btn")?.addEventListener("click", async () => {
       if (!characters.length) {
         showToast("正在等待数据加载，请稍候");
         return;
@@ -737,15 +789,17 @@
         if (!(await startBlankCreation())) return;
         switchView("studio");
         const useChatInput = state.layout === "chat" || window.innerWidth <= 960;
-        (useChatInput ? $("#scene-input") : $("#wb-scene-input")).focus();
+        (useChatInput ? $("#scene-input") : $("#wb-scene-input"))?.focus();
       } catch (err) {
         showToast(err.message);
       }
     });
 
     const syncSceneInput = (val, sourceId) => {
-      if (sourceId !== "scene-input") $("#scene-input").value = val;
-      if (sourceId !== "wb-scene-input") $("#wb-scene-input").value = val;
+      const chatIn = $("#scene-input");
+      const wbIn = $("#wb-scene-input");
+      if (sourceId !== "scene-input" && chatIn) chatIn.value = val;
+      if (sourceId !== "wb-scene-input" && wbIn) wbIn.value = val;
       if (state.creationType === "sticker") {
         state.stickerDraftText = val;
         syncComposerDeckState();
@@ -773,10 +827,16 @@
 
     const setChannel = (ch, save = true) => {
       if (save && typeof ensureBootReady === "function" && !ensureBootReady()) return;
+      const mySeq = save ? ++channelSwitchSeq : channelSwitchSeq;
       const prev = state.channel;
       state.channel = ch;
       syncChannelUI();
-      if (save) persistSettingPatch({ channel: ch }, () => setChannel(prev, false));
+      if (save) {
+        persistSettingPatch({ channel: ch }, () => {
+          if (mySeq !== channelSwitchSeq) return;
+          setChannel(prev, false);
+        });
+      }
     };
     $$("#channel-list .popover-option").forEach((o) => o.addEventListener("click", () => { setChannel(o.dataset.channel); $("#channel-popover").hidePopover?.(); }));
     $("#wb-channel-select").addEventListener("change", (e) => setChannel(e.target.value));
@@ -847,24 +907,26 @@
         if (event.key === "Enter") event.preventDefault();
         return;
       }
-      const wantEnter = state.submitKey === "enter" && event.key === "Enter" && !event.shiftKey;
-      const wantCtrlEnter = state.submitKey === "ctrl-enter" && event.key === "Enter" && (event.ctrlKey || event.metaKey);
+      const wantEnter = state.submitKey === "enter" && event.key === "Enter" && !event.shiftKey && !event.altKey;
+      const wantCtrlEnter = state.submitKey === "ctrl-enter" && event.key === "Enter" && !event.altKey && (event.ctrlKey || event.metaKey);
       if (wantEnter || wantCtrlEnter) {
         event.preventDefault();
         runRealGeneration();
       }
     };
-    $("#scene-input").addEventListener("keydown", handleSubmitKey);
-    $("#wb-scene-input").addEventListener("keydown", handleSubmitKey);
-    $("#custom-style-input").addEventListener("keydown", (e) => {
+    $("#scene-input")?.addEventListener("keydown", handleSubmitKey);
+    $("#wb-scene-input")?.addEventListener("keydown", handleSubmitKey);
+    $("#custom-style-input")?.addEventListener("keydown", (e) => {
       if (e.isComposing || e.keyCode === 229) return;
       if (typeof isImeConfirmGuardActive === "function" && isImeConfirmGuardActive(e, e.currentTarget)) {
         if (e.key === "Enter") e.preventDefault();
         return;
       }
-      if (e.key === "Enter") {
-        e.preventDefault();
-        if (state.submitKey === "enter" || e.ctrlKey || e.metaKey) runRealGeneration();
+      if (e.key === "Enter" && !e.altKey) {
+        if ((state.submitKey === "enter" && !e.shiftKey) || e.ctrlKey || e.metaKey) {
+          e.preventDefault();
+          runRealGeneration();
+        }
       }
     });
 
@@ -880,7 +942,14 @@
     document.addEventListener("keydown", (e) => {
       if ((typeof isImeConfirmGuardActive === "function" ? isImeConfirmGuardActive(e) : (e.isComposing || e.keyCode === 229)) || e.altKey || e.ctrlKey || e.metaKey) return;
       const activeEl = document.activeElement;
-      if (activeEl?.isContentEditable || ["INPUT", "TEXTAREA", "SELECT", "VIDEO"].includes(activeEl?.tagName)) return;
+      if (
+        activeEl?.isContentEditable
+        || ["INPUT", "TEXTAREA", "SELECT", "VIDEO", "AUDIO"].includes(activeEl?.tagName)
+        || activeEl?.closest?.('[contenteditable="true"], [role="textbox"], [role="slider"]')
+      ) {
+        return;
+      }
+      const hasOpenPopover = $$("[popover]:popover-open:not(#app-toast)").length > 0 || Boolean(document.querySelector(".popover-panel:not([hidden])"));
       const topDlg = typeof getTopmostOpenDialog === "function"
         ? getTopmostOpenDialog()
         : (() => {
@@ -888,14 +957,16 @@
             return openDlgs.length ? openDlgs[openDlgs.length - 1] : null;
           })();
       if (topDlg === $("#work-detail-dialog")) {
+        if (hasOpenPopover) return;
         if (e.key === "ArrowLeft") { e.preventDefault(); stepWorkDetail(-1); }
         else if (e.key === "ArrowRight") { e.preventDefault(); stepWorkDetail(1); }
         return;
       }
-      if (state.view !== "studio" || $$("dialog[open]").length > 0 || $$("[popover]:popover-open:not(#app-toast)").length > 0) return;
+      if (state.view !== "studio" || $$("dialog[open]").length > 0 || hasOpenPopover) return;
       const sess = getActiveSession();
       if (!sess || !sess.runs?.length) return;
       const run = getActiveRun();
+      if (!run) return;
       if (run.id === "draft") {
         if (e.key === "ArrowUp" || e.key === "ArrowLeft") {
           e.preventDefault();
@@ -903,7 +974,7 @@
         }
         return;
       }
-      if (run.items.length > 1 && state.multiStageView === "focus" && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
+      if (Array.isArray(run.items) && run.items.length > 1 && state.multiStageView === "focus" && (e.key === "ArrowLeft" || e.key === "ArrowRight")) {
         e.preventDefault();
         state.multiFocusIndex = (state.multiFocusIndex + (e.key === "ArrowRight" ? 1 : -1) + run.items.length) % run.items.length;
         syncStudioUI();
@@ -919,16 +990,16 @@
     });
 
     // Single Stage actions
-    $("#star-run-btn").addEventListener("click", () => {
-      const item = getActiveRun().items[0];
+    $("#star-run-btn")?.addEventListener("click", () => {
+      const item = getActiveRun()?.items?.[0];
       if (item) toggleWorkStar(item.id);
     });
-    $("#open-post-caption-btn").addEventListener("click", () => {
-      const item = getActiveRun().items[0];
+    $("#open-post-caption-btn")?.addEventListener("click", () => {
+      const item = getActiveRun()?.items?.[0];
       if (item) openPostCaptionFor(item.id);
     });
     $("#copy-stage-btn")?.addEventListener("click", () => {
-      const item = getActiveRun().items[0];
+      const item = getActiveRun()?.items?.[0];
       if (item) copyImageToClipboard(getWorkDisplayUrl(item));
     });
 
@@ -956,6 +1027,7 @@
     const deleteCurrentRun = async () => {
       const sess = getActiveSession();
       const run = getActiveRun();
+      if (!run) return;
       if (run.id === "draft") {
         bumpEnhanceToken();
         state.draftVersionSessionId = null;
@@ -1072,8 +1144,10 @@
         showToast(err.message);
       } finally {
         deletingRunIds.delete(deletingRunId);
-        if (delBtn1) delBtn1.disabled = false;
-        if (delBtn2) delBtn2.disabled = false;
+        if (deletingRunIds.size === 0) {
+          if (delBtn1) delBtn1.disabled = false;
+          if (delBtn2) delBtn2.disabled = false;
+        }
         if (deleteSucceeded) {
           let promotedQueue = false;
           if (deletedActiveJob && state.queuedJobIds.length > 0) {
@@ -1104,27 +1178,40 @@
     $("#batch-delete-run-btn").addEventListener("click", deleteCurrentRun);
 
     // Batch Stage actions
-    $("#batch-star-all-btn").addEventListener("click", async () => {
+    $("#batch-star-all-btn")?.addEventListener("click", async () => {
+      if (isBatchStarringRun) return;
       const run = getActiveRun();
-      if (!run.items.length) return;
+      if (!run?.items?.length) return;
       const target = !run.items.every((it) => it.starred);
       const ids = run.items.map((it) => it.id);
+      const btn = $("#batch-star-all-btn");
+      isBatchStarringRun = true;
+      if (btn) btn.disabled = true;
       try {
         await apiJson("/api/works/batch-star", { method: "POST", body: JSON.stringify({ workIds: ids, starred: target }) });
+        ids.forEach((id) => {
+          const live = findWorkById(id);
+          if (live?.item) live.item.starred = target;
+        });
         run.items.forEach((it) => { it.starred = target; });
         lastMultiStageSig = "";
+        lastWorksRenderSig = "";
         syncStudioUI();
-        showToast(target ? `已将整组 ${run.items.length} 张作品全部收藏` : "已取消整组收藏");
+        showToast(target ? `已将整组 ${ids.length} 张作品全部收藏` : "已取消整组收藏");
       } catch (err) {
         showToast(err.message);
+      } finally {
+        isBatchStarringRun = false;
+        if (btn) btn.disabled = false;
       }
     });
-    $("#batch-download-all-btn").addEventListener("click", () => {
+    $("#batch-download-all-btn")?.addEventListener("click", () => {
       const run = getActiveRun();
+      if (!run?.items?.length) return;
       downloadWorksZip(run.items.map((it) => it.id), `naiwa-batch-${run.items.length}.zip`);
     });
     $("#batch-caption-all-btn")?.addEventListener("click", () => {
-      const items = getActiveRun().items || [];
+      const items = getActiveRun()?.items || [];
       if (!items.length) return;
       openPostCaptionFor(items[0].id, { batchIds: items.map((it) => it.id), batchContext: "group" });
     });
@@ -1216,6 +1303,7 @@
         if (btn && formatToolbar.contains(btn)) setTbTabindex(btn);
       });
       formatToolbar.addEventListener("keydown", (e) => {
+        if ((typeof isImeConfirmGuardActive === "function" ? isImeConfirmGuardActive(e, e.currentTarget) : (e.isComposing || e.keyCode === 229)) || e.altKey || e.ctrlKey || e.metaKey) return;
         if (!["ArrowRight", "ArrowLeft", "Home", "End"].includes(e.key)) return;
         const buttons = getTbButtons();
         if (!buttons.length) return;
@@ -1590,6 +1678,10 @@
           clearSvWinListeners();
           const onWinMove = (ev) => {
             if (!svDragging || ev.pointerId !== svPointerId) return;
+            if (!pad.isConnected || !pad.getClientRects().length) {
+              stopSv(null);
+              return;
+            }
             ev.preventDefault();
             updateFromPointer(ev);
           };
@@ -1619,6 +1711,7 @@
         pad.addEventListener("pointercancel", stopSv);
         pad.addEventListener("lostpointercapture", stopSv);
         pad.addEventListener("keydown", (e) => {
+          if ((typeof isImeConfirmGuardActive === "function" ? isImeConfirmGuardActive(e, e.currentTarget) : (e.isComposing || e.keyCode === 229)) || e.altKey || e.ctrlKey || e.metaKey) return;
           const step = e.shiftKey ? 0.01 : 0.04;
           const hsv = customHsvState[channel];
           let changed = false;
@@ -1963,14 +2056,18 @@
 
     // Race-free Backend Prompt Enhancer (scene mode only)
     const doEnhance = async () => {
+      if (typeof ensureBootReady === "function" && !ensureBootReady()) return;
       if (state.creationType === "sticker") return;
       const myToken = ++enhanceToken;
       const startSessionId = state.activeSessionId;
       const startCreationType = state.creationType;
       const startRunId = getActiveRun()?.id || null;
-      const origText = $("#scene-input").value;
-      $("#enhance-btn").disabled = true;
-      $("#wb-enhance-btn").disabled = true;
+      const sceneEl = $("#scene-input");
+      const origText = sceneEl?.value || "";
+      const enhBtn1 = $("#enhance-btn");
+      const enhBtn2 = $("#wb-enhance-btn");
+      if (enhBtn1) enhBtn1.disabled = true;
+      if (enhBtn2) enhBtn2.disabled = true;
       const isStillValid = () => (
         myToken === enhanceToken
         && state.activeSessionId === startSessionId
@@ -1988,7 +2085,7 @@
             worldId: state.styleMode === "world" ? state.worldId : null,
           }),
         });
-        if (!isStillValid() || $("#scene-input").value !== origText) {
+        if (!isStillValid() || ($("#scene-input")?.value || "") !== origText) {
           return;
         }
         syncSceneInput(res.enhanced);
@@ -1998,13 +2095,13 @@
         showToast(err.message);
       } finally {
         if (myToken === enhanceToken) {
-          $("#enhance-btn").disabled = false;
-          $("#wb-enhance-btn").disabled = false;
+          if (enhBtn1) enhBtn1.disabled = false;
+          if (enhBtn2) enhBtn2.disabled = false;
         }
       }
     };
-    $("#enhance-btn").addEventListener("click", doEnhance);
-    $("#wb-enhance-btn").addEventListener("click", doEnhance);
+    $("#enhance-btn")?.addEventListener("click", doEnhance);
+    $("#wb-enhance-btn")?.addEventListener("click", doEnhance);
 
     // Style mode tabs (fully synced both directions!)
     $$(".mode-tab[data-style-mode]").forEach((tab) => {
@@ -2020,29 +2117,34 @@
       });
     });
 
-    $("#apply-custom-style-btn").addEventListener("click", () => {
+    $("#apply-custom-style-btn")?.addEventListener("click", () => {
       state.styleMode = "custom";
-      state.customStyleText = $("#popover-custom-style").value.trim();
-      $("#custom-style-input").value = state.customStyleText;
-      $("#wb-custom-style-input").value = state.customStyleText;
+      state.customStyleText = ($("#popover-custom-style")?.value || "").trim();
+      if ($("#custom-style-input")) $("#custom-style-input").value = state.customStyleText;
+      if ($("#wb-custom-style-input")) $("#wb-custom-style-input").value = state.customStyleText;
       syncStyleModeControls();
-      $("#style-popover").hidePopover?.();
+      $("#style-popover")?.hidePopover?.();
     });
     const onCustomStyle = (v, sourceId) => {
       state.styleMode = "custom";
       state.customStyleText = v;
-      if (sourceId !== "custom-style-input") $("#custom-style-input").value = v;
-      if (sourceId !== "wb-custom-style-input") $("#wb-custom-style-input").value = v;
-      if (sourceId !== "popover-custom-style") $("#popover-custom-style").value = v;
+      if (sourceId !== "custom-style-input" && $("#custom-style-input")) $("#custom-style-input").value = v;
+      if (sourceId !== "wb-custom-style-input" && $("#wb-custom-style-input")) $("#wb-custom-style-input").value = v;
+      if (sourceId !== "popover-custom-style" && $("#popover-custom-style")) $("#popover-custom-style").value = v;
       syncStyleModeControls();
     };
-    $("#custom-style-input").addEventListener("input", (e) => onCustomStyle(e.target.value, "custom-style-input"));
-    $("#wb-custom-style-input").addEventListener("input", (e) => onCustomStyle(e.target.value, "wb-custom-style-input"));
+    $("#custom-style-input")?.addEventListener("input", (e) => onCustomStyle(e.target.value, "custom-style-input"));
+    $("#wb-custom-style-input")?.addEventListener("input", (e) => onCustomStyle(e.target.value, "wb-custom-style-input"));
     $("#popover-custom-style")?.addEventListener("input", (e) => onCustomStyle(e.target.value, "popover-custom-style"));
 
     // Real file upload to `/api/uploads/style-ref` (supports file picker & drag-and-drop)
     const styleRefDropzone = $('.upload-dropzone[for="style-ref-file"]');
     const uploadStyleRefFile = async (file, fileInputEl = null) => {
+      if (typeof ensureBootReady === "function" && !ensureBootReady()) {
+        if (fileInputEl) fileInputEl.value = "";
+        state.pendingUploadReturnToStudio = false;
+        return;
+      }
       if (!file) {
         state.pendingUploadReturnToStudio = false;
         return;
@@ -2088,7 +2190,13 @@
         : { signal: undefined, cleanup: () => {}, didTimeout: () => false };
       try {
         const resp = await fetch("/api/uploads/style-ref", { method: "POST", body: fd, signal: merged.signal });
-        const data = await resp.json().catch(() => ({}));
+        let data = {};
+        try {
+          data = await resp.json();
+        } catch (parseErr) {
+          if (merged.didTimeout() || parseErr?.name === "AbortError") throw parseErr;
+          data = {};
+        }
         if (!resp.ok) throw new Error(data.error || "上传失败");
         if (myUploadSeq !== styleRefUploadSeq || state.activeSessionId !== startSessionId) {
           state.pendingUploadReturnToStudio = false;
@@ -2138,7 +2246,7 @@
       const droppedFile = e.dataTransfer?.files?.[0] || null;
       if (droppedFile) uploadStyleRefFile(droppedFile, $("#style-ref-file"));
     });
-    $("#style-ref-file").addEventListener("change", (e) => {
+    $("#style-ref-file")?.addEventListener("change", (e) => {
       uploadStyleRefFile(e.target.files?.[0] || null, e.target);
     });
 
@@ -2147,27 +2255,32 @@
       state.styleRefUrl = "assets/styles/azure_horizon.jpg";
       state.styleRefName = "晴空微风纯氛围板";
       syncStudioUI();
-      $("#style-popover").hidePopover?.();
+      $("#style-popover")?.hidePopover?.();
       showToast("已载入晴空微风纯氛围板");
     };
-    $("#use-builtin-mood-btn").addEventListener("click", applyMoodBoard);
-    $("#wb-use-mood-board-btn").addEventListener("click", applyMoodBoard);
-    $("#wb-pick-style-ref-btn").addEventListener("click", () => {
+    $("#use-builtin-mood-btn")?.addEventListener("click", applyMoodBoard);
+    $("#wb-use-mood-board-btn")?.addEventListener("click", applyMoodBoard);
+    $("#wb-pick-style-ref-btn")?.addEventListener("click", () => {
       state.pendingUploadReturnToStudio = false;
-      $("#style-ref-file").click();
+      $("#style-ref-file")?.click();
     });
-    $("#go-upload-style-btn").addEventListener("click", () => {
+    $("#go-upload-style-btn")?.addEventListener("click", () => {
       state.pendingUploadReturnToStudio = true;
-      $("#style-ref-file").click();
+      $("#style-ref-file")?.click();
     });
 
     $$("[data-speed]").forEach((b) => {
       b.addEventListener("click", () => {
         if (typeof ensureBootReady === "function" && !ensureBootReady()) return;
+        const mySeq = ++speedSwitchSeq;
         const prev = state.speed;
         state.speed = b.dataset.speed;
         syncStudioUI();
-        persistSettingPatch({ quality: state.speed }, () => { state.speed = prev; syncStudioUI(); });
+        persistSettingPatch({ quality: state.speed }, () => {
+          if (mySeq !== speedSwitchSeq) return;
+          state.speed = prev;
+          syncStudioUI();
+        });
       });
     });
 
@@ -2299,8 +2412,14 @@
       if (!shouldAllowCloseSettings()) return;
       cleanupAndCloseSettings(dlg);
     });
+    let settingsInnerPointerDown = false;
+    $("#settings-dialog")?.addEventListener("pointerdown", (e) => {
+      settingsInnerPointerDown = e.target !== e.currentTarget;
+    });
     $("#settings-dialog")?.addEventListener("click", (e) => {
-      if (e.target !== e.currentTarget) return;
+      const startedInside = settingsInnerPointerDown;
+      settingsInnerPointerDown = false;
+      if (e.target !== e.currentTarget || startedInside) return;
       if (!shouldAllowCloseSettings()) return;
       cleanupAndCloseSettings($("#settings-dialog"));
     });
@@ -2352,19 +2471,25 @@
 
     $$("#setting-scheme-seg .mini-seg-btn").forEach((b) => b.addEventListener("click", () => applyScheme(b.dataset.scheme, true)));
     $$("#setting-submit-key-seg .mini-seg-btn").forEach((b) => b.addEventListener("click", () => {
+      if (typeof ensureBootReady === "function" && !ensureBootReady()) return;
+      const mySeq = ++submitKeySwitchSeq;
       const prev = state.submitKey;
       state.submitKey = b.dataset.submitKey;
       $$("#setting-submit-key-seg .mini-seg-btn").forEach((x) => x.classList.toggle("active", x === b));
       persistSettingPatch({ submit_key: state.submitKey }, () => {
+        if (mySeq !== submitKeySwitchSeq) return;
         state.submitKey = prev;
         $$("#setting-submit-key-seg .mini-seg-btn").forEach((x) => x.classList.toggle("active", x.dataset.submitKey === prev));
       });
     }));
     $$("#setting-queue-seg .mini-seg-btn").forEach((b) => b.addEventListener("click", () => {
+      if (typeof ensureBootReady === "function" && !ensureBootReady()) return;
+      const mySeq = ++queueModeSwitchSeq;
       const prev = serverSettings.queue_mode || "queue";
       const qm = b.dataset.queueMode;
       $$("#setting-queue-seg .mini-seg-btn").forEach((x) => x.classList.toggle("active", x === b));
       persistSettingPatch({ queue_mode: qm }, () => {
+        if (mySeq !== queueModeSwitchSeq) return;
         $$("#setting-queue-seg .mini-seg-btn").forEach((x) => x.classList.toggle("active", x.dataset.queueMode === prev));
       });
     }));
@@ -2391,12 +2516,13 @@
       persistSettingPatch({ auto_yield_light: checked }, () => { state.autoYieldLight = !checked; e.target.checked = !checked; });
     });
 
-    $("#clear-cloud-key-btn").addEventListener("click", async () => {
+    $("#clear-cloud-key-btn")?.addEventListener("click", async () => {
+      const btn = $("#clear-cloud-key-btn");
+      if (!btn || btn.disabled) return;
       if (!window.confirm("确定要清除本地保存的云端 API Key 吗？清除后需重新填写密钥才能使用云端生图。")) return;
       abortCloudTestProbe();
       abortCloudImport();
       if (typeof abortCloudModelFetch === "function") abortCloudModelFetch();
-      const btn = $("#clear-cloud-key-btn");
       btn.disabled = true;
       try {
         serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify({ clear_cloud_api_key: true }) });
@@ -2622,6 +2748,7 @@
       abortCloudTestProbe();
       abortCloudImport();
       if (typeof abortCloudModelFetch === "function") abortCloudModelFetch();
+      if (typeof clearKeyManagerMeta === "function") clearKeyManagerMeta("image");
       const pId = $("#cloud-protocol-select")?.value || "auto";
       const protos = imageModelsCatalog?.protocols || [];
       const meta = protos.find((p) => p.id === pId);
@@ -2657,7 +2784,64 @@
       markCloudTestDirty("image");
     });
 
+    const scheduleCoalescedSetting = async (writer, key, nextVal, { defaultVal = "auto", applyUI, onFinalSuccess, onFinalRollback } = {}) => {
+      if (!writer.saving) {
+        writer.confirmed = serverSettings[key] || defaultVal;
+      }
+      if (!writer.saving && nextVal === writer.confirmed) return;
+      writer.applyUI = applyUI;
+      writer.onFinalSuccess = onFinalSuccess;
+      writer.onFinalRollback = onFinalRollback;
+      if (typeof writer.applyUI === "function") writer.applyUI(nextVal);
+      writer.queued = nextVal;
+      if (writer.saving) return;
+      writer.saving = true;
+      try {
+        while (writer.queued !== null) {
+          const target = writer.queued;
+          writer.queued = null;
+          if (target === writer.confirmed) {
+            if (writer.queued === null && typeof writer.onFinalSuccess === "function") {
+              writer.onFinalSuccess(target, false);
+            }
+            continue;
+          }
+          const ok = await persistSettingPatch({ [key]: target });
+          if (ok) writer.confirmed = target;
+          if (writer.queued !== null) continue;
+          if (ok) {
+            if (typeof writer.onFinalSuccess === "function") writer.onFinalSuccess(target, true);
+          } else {
+            if (typeof writer.applyUI === "function") writer.applyUI(writer.confirmed);
+            if (typeof writer.onFinalRollback === "function") writer.onFinalRollback(writer.confirmed);
+          }
+        }
+      } finally {
+        writer.saving = false;
+      }
+    };
+
+    const MAX_LORA_UPLOAD_BYTES = 512 * 1024 * 1024;
+    const LORA_IMPORT_TIMEOUT_MS = 120000;
+    const createTimeoutSignalSafe = (ms) => {
+      if (typeof _createMergedTimeoutSignal === "function") {
+        return _createMergedTimeoutSignal(null, ms);
+      }
+      const ctrl = new AbortController();
+      let timedOut = false;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        try { ctrl.abort(); } catch (_) {}
+      }, ms);
+      return {
+        signal: ctrl.signal,
+        didTimeout: () => timedOut,
+        cleanup: () => clearTimeout(timer),
+      };
+    };
+
     $("#save-local-settings-btn")?.addEventListener("click", async () => {
+      if (typeof ensureBootReady === "function" && !ensureBootReady()) return;
       if (isSavingLocalSettings) return;
       const btn = $("#save-local-settings-btn");
       isSavingLocalSettings = true;
@@ -2665,13 +2849,15 @@
       const patch = {
         local_backend_mode: getSelectedLocalEngineMode(),
         local_lora_mode: getSelectedLocalLoraMode(),
-        local_qil_path: ($("#local-qil-path-input").value || "").trim(),
+        local_qil_path: ($("#local-qil-path-input")?.value || "").trim(),
         local_sdcpp_path: ($("#local-sdcpp-path-input")?.value || "").trim(),
         local_sdcpp_models_dir: ($("#local-sdcpp-models-dir-input")?.value || "").trim(),
         local_sdcpp_vram_gb: $("#local-sdcpp-vram-select")?.value || "auto",
       };
       try {
         serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify(patch) });
+        if (!localEngineWriter.saving) localEngineWriter.confirmed = serverSettings.local_backend_mode || "auto";
+        if (!localLoraWriter.saving) localLoraWriter.confirmed = serverSettings.local_lora_mode || "auto";
         environment = await apiJson("/api/setup/inspect");
         syncEnvironmentUI({ hydrateLocal: true, hydrateCloud: false, hydrateVideo: false });
         if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
@@ -2684,16 +2870,21 @@
       }
     });
 
-    const pickLocalQilWithNativeDialog = async (autoSave = false) => {
+    const pickLocalQilWithNativeDialog = async (autoSave = false, triggerBtn = null) => {
+      if (typeof ensureBootReady === "function" && !ensureBootReady()) return;
       const api = getDesktopApi();
       if (!api || typeof api.pick_qil_file !== "function") return;
+      if (isNativePickerOpen || triggerBtn?.disabled) return;
+      isNativePickerOpen = true;
+      if (triggerBtn) triggerBtn.disabled = true;
       try {
         const picked = await api.pick_qil_file();
         if (!picked) return;
-        $("#local-qil-path-input").value = picked;
+        const qilInput = $("#local-qil-path-input");
+        if (qilInput) qilInput.value = picked;
         environment = await apiJson("/api/setup/test-engine", {
           method: "POST",
-          body: JSON.stringify({ local_qil_path: picked }),
+          body: JSON.stringify({ local_qil_path: picked, local_lora_mode: getSelectedLocalLoraMode() }),
         });
         if (autoSave) {
           serverSettings = await apiJson("/api/settings", {
@@ -2712,23 +2903,33 @@
         );
       } catch (err) {
         showToast(err.message);
+      } finally {
+        isNativePickerOpen = false;
+        if (triggerBtn) triggerBtn.disabled = false;
       }
     };
-    $("#browse-qil-btn")?.addEventListener("click", () => pickLocalQilWithNativeDialog(true));
-    $("#onboard-browse-qil-btn")?.addEventListener("click", () => pickLocalQilWithNativeDialog(true));
+    $("#browse-qil-btn")?.addEventListener("click", (e) => pickLocalQilWithNativeDialog(true, e.currentTarget));
+    $("#onboard-browse-qil-btn")?.addEventListener("click", (e) => pickLocalQilWithNativeDialog(true, e.currentTarget));
 
-    $("#browse-sdcpp-btn")?.addEventListener("click", async () => {
+    $("#browse-sdcpp-btn")?.addEventListener("click", async (e) => {
+      if (typeof ensureBootReady === "function" && !ensureBootReady()) return;
+      const btn = e.currentTarget || $("#browse-sdcpp-btn");
       const api = getDesktopApi();
       if (!api || typeof api.pick_sdcpp_file !== "function") return;
+      if (isNativePickerOpen || btn?.disabled) return;
+      isNativePickerOpen = true;
+      if (btn) btn.disabled = true;
       try {
         const picked = await api.pick_sdcpp_file();
         if (!picked) return;
-        $("#local-sdcpp-path-input").value = picked;
+        const sdInput = $("#local-sdcpp-path-input");
+        if (sdInput) sdInput.value = picked;
         const mode = getSelectedLocalEngineMode();
         environment = await apiJson("/api/setup/test-engine", {
           method: "POST",
           body: JSON.stringify({
             local_backend_mode: mode,
+            local_lora_mode: getSelectedLocalLoraMode(),
             local_sdcpp_path: picked,
             local_sdcpp_models_dir: ($("#local-sdcpp-models-dir-input")?.value || "").trim(),
             local_sdcpp_vram_gb: $("#local-sdcpp-vram-select")?.value || "auto",
@@ -2743,16 +2944,25 @@
         showToast(environment.sdcpp_ready ? "已定位低显存兼容引擎且权重就绪" : "已定位 sd-cli.exe，请继续补齐模型权重");
       } catch (err) {
         showToast(err.message);
+      } finally {
+        isNativePickerOpen = false;
+        if (btn) btn.disabled = false;
       }
     });
 
-    $("#browse-sdcpp-models-btn")?.addEventListener("click", async () => {
+    $("#browse-sdcpp-models-btn")?.addEventListener("click", async (e) => {
+      if (typeof ensureBootReady === "function" && !ensureBootReady()) return;
+      const btn = e.currentTarget || $("#browse-sdcpp-models-btn");
       const api = getDesktopApi();
       if (!api || typeof api.pick_folder !== "function") return;
+      if (isNativePickerOpen || btn?.disabled) return;
+      isNativePickerOpen = true;
+      if (btn) btn.disabled = true;
       try {
         const picked = await api.pick_folder();
         if (!picked) return;
-        $("#local-sdcpp-models-dir-input").value = picked;
+        const modelsInput = $("#local-sdcpp-models-dir-input");
+        if (modelsInput) modelsInput.value = picked;
         serverSettings = await apiJson("/api/settings", {
           method: "PUT",
           body: JSON.stringify({ local_sdcpp_models_dir: picked }),
@@ -2762,6 +2972,7 @@
           method: "POST",
           body: JSON.stringify({
             local_backend_mode: getSelectedLocalEngineMode(),
+            local_lora_mode: getSelectedLocalLoraMode(),
             local_sdcpp_path: ($("#local-sdcpp-path-input")?.value || "").trim(),
             local_sdcpp_models_dir: picked,
             local_sdcpp_vram_gb: $("#local-sdcpp-vram-select")?.value || "auto",
@@ -2771,76 +2982,106 @@
         showToast("已更新模型权重目录并重新检测");
       } catch (err) {
         showToast(err.message);
+      } finally {
+        isNativePickerOpen = false;
+        if (btn) btn.disabled = false;
       }
     });
 
+    const probeLocalEngineForMode = async (mode, mySeq) => {
+      const ctrl = new AbortController();
+      localEngineProbeAbort = ctrl;
+      try {
+        const freshEnv = await apiJson("/api/setup/test-engine", {
+          method: "POST",
+          signal: ctrl.signal,
+          body: JSON.stringify({
+            local_backend_mode: mode,
+            local_lora_mode: getSelectedLocalLoraMode(),
+            local_qil_path: ($("#local-qil-path-input")?.value || "").trim(),
+            local_sdcpp_path: ($("#local-sdcpp-path-input")?.value || "").trim(),
+            local_sdcpp_models_dir: ($("#local-sdcpp-models-dir-input")?.value || "").trim(),
+            local_sdcpp_vram_gb: $("#local-sdcpp-vram-select")?.value || "auto",
+          }),
+        });
+        if (mySeq !== localEngineProbeSeq || ctrl.signal.aborted) return;
+        environment = freshEnv;
+        syncEnvironmentUI(false);
+      } catch (err) {
+        if (err?.name === "AbortError" || mySeq !== localEngineProbeSeq) return;
+        showToast(err.message);
+      } finally {
+        if (localEngineProbeAbort === ctrl) localEngineProbeAbort = null;
+      }
+    };
+
+    const applyLocalEngineModeUI = (mode) => {
+      $$("#setting-local-engine-seg .mini-seg-btn").forEach((b) => {
+        const active = b.dataset.localEngine === mode;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", String(active));
+      });
+      syncLocalEngineModeVisibility(mode);
+    };
+
     $$("#setting-local-engine-seg .mini-seg-btn").forEach((btn) => {
-      btn.addEventListener("click", async () => {
+      btn.addEventListener("click", () => {
+        if (typeof ensureBootReady === "function" && !ensureBootReady()) return;
         const nextMode = btn.dataset.localEngine || "auto";
-        const prevMode = serverSettings.local_backend_mode || "auto";
         abortLocalEngineProbe();
         const mySeq = localEngineProbeSeq;
-        $$("#setting-local-engine-seg .mini-seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
-        syncLocalEngineModeVisibility(nextMode);
-        const ok = await persistSettingPatch({ local_backend_mode: nextMode }, () => {
-          if (mySeq !== localEngineProbeSeq) return;
-          $$("#setting-local-engine-seg .mini-seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.localEngine === prevMode));
-          syncLocalEngineModeVisibility(prevMode);
+        scheduleCoalescedSetting(localEngineWriter, "local_backend_mode", nextMode, {
+          defaultVal: "auto",
+          applyUI: applyLocalEngineModeUI,
+          onFinalSuccess: (target, changed) => {
+            if (!changed || mySeq !== localEngineProbeSeq) return;
+            probeLocalEngineForMode(target, mySeq);
+          },
         });
-        if (!ok || mySeq !== localEngineProbeSeq) return;
-        const ctrl = new AbortController();
-        localEngineProbeAbort = ctrl;
-        try {
-          const freshEnv = await apiJson("/api/setup/test-engine", {
-            method: "POST",
-            signal: ctrl.signal,
-            body: JSON.stringify({
-              local_backend_mode: nextMode,
-              local_qil_path: ($("#local-qil-path-input")?.value || "").trim(),
-              local_sdcpp_path: ($("#local-sdcpp-path-input")?.value || "").trim(),
-              local_sdcpp_models_dir: ($("#local-sdcpp-models-dir-input")?.value || "").trim(),
-              local_sdcpp_vram_gb: $("#local-sdcpp-vram-select")?.value || "auto",
-            }),
-          });
-          if (mySeq !== localEngineProbeSeq || ctrl.signal.aborted) return;
-          environment = freshEnv;
-          syncEnvironmentUI(false);
-        } catch (err) {
-          if (err?.name === "AbortError" || mySeq !== localEngineProbeSeq) return;
-          showToast(err.message);
-        } finally {
-          if (localEngineProbeAbort === ctrl) localEngineProbeAbort = null;
-        }
       });
     });
 
+    const applyLocalLoraModeUI = (mode) => {
+      $$("#setting-local-lora-seg .mini-seg-btn").forEach((b) => {
+        const active = b.dataset.localLora === mode;
+        b.classList.toggle("active", active);
+        b.setAttribute("aria-pressed", String(active));
+      });
+      syncEnvironmentUI(false);
+    };
+
     $$("#setting-local-lora-seg .mini-seg-btn").forEach((btn) => {
-      btn.addEventListener("click", async () => {
+      btn.addEventListener("click", () => {
+        if (typeof ensureBootReady === "function" && !ensureBootReady()) return;
         const nextMode = btn.dataset.localLora || "auto";
-        const prevMode = serverSettings.local_lora_mode || "auto";
-        $$("#setting-local-lora-seg .mini-seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
-        syncEnvironmentUI(false);
-        const ok = await persistSettingPatch({ local_lora_mode: nextMode }, () => {
-          $$("#setting-local-lora-seg .mini-seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.localLora === prevMode));
-          syncEnvironmentUI(false);
+        scheduleCoalescedSetting(localLoraWriter, "local_lora_mode", nextMode, {
+          defaultVal: "auto",
+          applyUI: applyLocalLoraModeUI,
+          onFinalSuccess: (target, changed) => {
+            if (!changed) return;
+            showToast(target === "auto" ? "已切换为自动优先使用角色专属增强" : "已切换为仅用参考图模式");
+          },
         });
-        if (!ok) return;
-        showToast(nextMode === "auto" ? "已切换为自动优先使用角色专属增强" : "已切换为仅用参考图模式");
       });
     });
 
     $("#open-loras-dir-btn")?.addEventListener("click", async () => {
+      if (typeof ensureBootReady === "function" && !ensureBootReady()) return;
       const btn = $("#open-loras-dir-btn");
+      if (isOpeningLorasDir || btn?.disabled) return;
+      isOpeningLorasDir = true;
       if (btn) btn.disabled = true;
       try {
         const res = await apiJson("/api/setup/open-loras-dir", {
           method: "POST",
           body: JSON.stringify({}),
         });
-        showToast(res.opened ? `已打开增强包目录：${res.loras_dir}` : `增强包目录位置：${res.loras_dir}`);
+        const dirText = res?.loras_dir || "模型目录下的 loras 文件夹";
+        showToast(res?.opened ? `已打开增强包目录：${dirText}` : `增强包目录位置：${dirText}`);
       } catch (err) {
         showToast(err.message);
       } finally {
+        isOpeningLorasDir = false;
         if (btn) btn.disabled = false;
       }
     });
@@ -2849,6 +3090,7 @@
       if (res?.environment) {
         environment = res.environment;
         syncEnvironmentUI(false);
+        if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
       }
       const imp = res?.imported || {};
       const mc = res?.matched_char || null;
@@ -2860,23 +3102,30 @@
     };
 
     $("#import-lora-btn")?.addEventListener("click", async () => {
+      if (typeof ensureBootReady === "function" && !ensureBootReady()) return;
       const btn = $("#import-lora-btn");
+      if (isImportingLora || btn?.disabled) return;
       const api = getDesktopApi();
       if (api && typeof api.pick_lora_file === "function") {
+        if (isNativePickerOpen) return;
+        isImportingLora = true;
+        isNativePickerOpen = true;
+        if (btn) btn.disabled = true;
         try {
           const picked = await api.pick_lora_file();
           if (!picked) return;
-          if (btn) btn.disabled = true;
           showToast("正在校验并导入补丁文件…");
           const res = await apiJson("/api/setup/import-lora", {
             method: "POST",
             body: JSON.stringify({ path: picked }),
-            timeoutMs: 120000,
+            timeoutMs: LORA_IMPORT_TIMEOUT_MS,
           });
           handleLoraImportResult(res);
         } catch (err) {
           showToast(err.message);
         } finally {
+          isNativePickerOpen = false;
+          isImportingLora = false;
           if (btn) btn.disabled = false;
         }
         return;
@@ -2889,11 +3138,38 @@
     });
 
     $("#lora-file-input")?.addEventListener("change", async (e) => {
-      const file = e.target?.files?.[0];
+      const inputEl = e.target;
+      const file = inputEl?.files?.[0];
       if (!file) return;
+      if (typeof ensureBootReady === "function" && !ensureBootReady()) {
+        if (inputEl) inputEl.value = "";
+        return;
+      }
+      if (isImportingLora) {
+        if (inputEl) inputEl.value = "";
+        showToast("正在导入上一份补丁文件，请稍候");
+        return;
+      }
+      if (!/\.safetensors$/i.test(String(file.name || ""))) {
+        if (inputEl) inputEl.value = "";
+        showToast("仅支持导入 .safetensors 格式的角色增强补丁文件");
+        return;
+      }
+      if (!(file.size > 0)) {
+        if (inputEl) inputEl.value = "";
+        showToast("所选补丁文件为空，请重新选择");
+        return;
+      }
+      if (file.size > MAX_LORA_UPLOAD_BYTES) {
+        if (inputEl) inputEl.value = "";
+        showToast("补丁文件超过大小上限（最大 512 MB）");
+        return;
+      }
       const btn = $("#import-lora-btn");
+      isImportingLora = true;
       if (btn) btn.disabled = true;
       showToast(`正在校验并导入 ${file.name}…`);
+      const merged = createTimeoutSignalSafe(LORA_IMPORT_TIMEOUT_MS);
       try {
         const resp = await fetch("/api/setup/import-lora", {
           method: "POST",
@@ -2902,21 +3178,35 @@
             "X-Lora-Filename": encodeURIComponent(file.name),
           },
           body: file,
+          signal: merged.signal,
         });
-        const data = await resp.json().catch(() => ({}));
+        let data = {};
+        try {
+          data = await resp.json();
+        } catch (parseErr) {
+          if (merged.didTimeout() || parseErr?.name === "AbortError") throw parseErr;
+          data = {};
+        }
         if (!resp.ok) {
           throw new Error(data.error || `导入失败（HTTP ${resp.status}）`);
         }
         handleLoraImportResult(data);
       } catch (err) {
-        showToast(err.message || "导入补丁失败");
+        showToast(
+          merged.didTimeout()
+            ? "导入补丁文件超时，请检查文件大小或本地服务状态后重试"
+            : (err?.message || "导入补丁失败")
+        );
       } finally {
+        merged.cleanup();
+        isImportingLora = false;
         if (btn) btn.disabled = false;
-        e.target.value = "";
+        if (inputEl) inputEl.value = "";
       }
     });
 
-    $("#save-engine-settings-btn").addEventListener("click", async () => {
+    $("#save-engine-settings-btn")?.addEventListener("click", async () => {
+      if (typeof ensureBootReady === "function" && !ensureBootReady()) return;
       if (isSavingEngineSettings) return;
       const btn = $("#save-engine-settings-btn");
       const headersParsed = parseCustomHeadersInput($("#cloud-custom-headers-input"), "生图自定义请求头");
@@ -2927,15 +3217,15 @@
       }
       const hadKey = Boolean(serverSettings.cloud_api_key_set);
       const prevBase = (serverSettings.cloud_api_base || "").trim();
-      const nextBase = ($("#cloud-url-input").value || "").trim();
-      const rawKey = ($("#cloud-key-input").value || "").trim();
+      const nextBase = ($("#cloud-url-input")?.value || "").trim();
+      const rawKey = ($("#cloud-key-input")?.value || "").trim();
       const prevBackup = (serverSettings.cloud_backup_base || "").trim();
       const backupVal = ($("#cloud-backup-url-input")?.value || "").trim();
       const scopeChanged = Boolean(prevBase) && extractCredentialScope(prevBase) !== extractCredentialScope(nextBase);
       const preSaveSig = getLocalConfigSig("image");
       const patch = {
         cloud_api_base: nextBase,
-        cloud_model: ($("#cloud-model-input").value || "").trim() || "gpt-image-1",
+        cloud_model: ($("#cloud-model-input")?.value || "").trim() || "gpt-image-1",
         cloud_protocol: $("#cloud-protocol-select")?.value || "auto",
         cloud_auth_mode: $("#cloud-auth-mode-select")?.value || "auto",
         cloud_key_pool_mode: $("#cloud-key-pool-mode-select")?.value || "client_rotate",
@@ -2991,8 +3281,9 @@
       }
     });
 
-    $("#test-engine-btn").addEventListener("click", async () => {
+    $("#test-engine-btn")?.addEventListener("click", async () => {
       const btn = $("#test-engine-btn");
+      if (!btn || btn.disabled) return;
       abortLocalEngineProbe();
       const mySeq = localEngineProbeSeq;
       const ctrl = new AbortController();
@@ -3000,7 +3291,7 @@
       btn.disabled = true;
       try {
         const probeMode = getSelectedLocalEngineMode();
-        const probePath = ($("#local-qil-path-input").value || "").trim();
+        const probePath = ($("#local-qil-path-input")?.value || "").trim();
         const probeSdPath = ($("#local-sdcpp-path-input")?.value || "").trim();
         const probeSdModels = ($("#local-sdcpp-models-dir-input")?.value || "").trim();
         const probeVram = $("#local-sdcpp-vram-select")?.value || "auto";
@@ -3079,10 +3370,11 @@
 
     $("#test-cloud-btn")?.addEventListener("click", async () => {
       const btn = $("#test-cloud-btn");
+      if (!btn || btn.disabled) return;
       const resBox = $("#cloud-test-result");
-      const baseVal = ($("#cloud-url-input").value || "").trim();
-      const modelVal = ($("#cloud-model-input").value || "").trim() || "gpt-image-1";
-      const keyVal = ($("#cloud-key-input").value || "").trim();
+      const baseVal = ($("#cloud-url-input")?.value || "").trim();
+      const modelVal = ($("#cloud-model-input")?.value || "").trim() || "gpt-image-1";
+      const keyVal = ($("#cloud-key-input")?.value || "").trim();
       if (!baseVal) {
         const msg = "请先填写云端接口地址（例如 https://api.openai.com/v1）";
         if (resBox) { resBox.hidden = false; resBox.className = "cloud-test-result err"; resBox.textContent = msg; }
@@ -3382,7 +3674,7 @@
       syncInstallButtonsState(true);
       let started = false;
       try {
-        const customQilPath = ($("#local-qil-path-input").value || "").trim();
+        const customQilPath = ($("#local-qil-path-input")?.value || "").trim();
         const prevSavedPath = (serverSettings.saved_local_qil_path || "").trim();
         if (customQilPath && customQilPath !== prevSavedPath) {
           const updated = await apiJson("/api/settings", {
@@ -3403,10 +3695,10 @@
           method: "POST",
           body: JSON.stringify({
             engine: environment?.preferred_install_engine || "auto",
-            local_qil_path: ($("#local-qil-path-input").value || "").trim(),
+            local_qil_path: ($("#local-qil-path-input")?.value || "").trim(),
             local_sdcpp_path: ($("#local-sdcpp-path-input")?.value || "").trim(),
             local_sdcpp_models_dir: ($("#local-sdcpp-models-dir-input")?.value || "").trim(),
-            installDir: ($("#install-models-dir-input").value || "").trim(),
+            installDir: ($("#install-models-dir-input")?.value || "").trim(),
             source: $("#install-source-select")?.value || "mirror",
             speed: $("#install-speed-select")?.value || "turbo",
           }),
@@ -3724,10 +4016,11 @@
     });
 
     $("#clear-video-key-btn")?.addEventListener("click", async () => {
+      const btn = $("#clear-video-key-btn");
+      if (!btn || btn.disabled) return;
       if (!window.confirm("确定要清除本地保存的视频 API Key 吗？清除后需重新填写密钥才能生成视频。")) return;
       abortVideoTestProbe();
       abortVideoImport();
-      const btn = $("#clear-video-key-btn");
       btn.disabled = true;
       try {
         serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify({ clear_video_api_key: true }) });
@@ -3872,6 +4165,7 @@
     });
     $("#test-video-btn")?.addEventListener("click", async () => {
       const btn = $("#test-video-btn");
+      if (!btn || btn.disabled) return;
       const resBox = $("#video-test-result");
       const provider = $("#video-provider-select")?.value || "dashscope_wan";
       const dialectVal = $("#video-dialect-select")?.value || "auto";
@@ -4065,9 +4359,14 @@
         showToast(`查询 FFmpeg 安装进度失败：${err.message}`);
       }
     };
-    $("#browse-ffmpeg-btn")?.addEventListener("click", async () => {
+    $("#browse-ffmpeg-btn")?.addEventListener("click", async (e) => {
+      if (typeof ensureBootReady === "function" && !ensureBootReady()) return;
+      const btn = e.currentTarget || $("#browse-ffmpeg-btn");
       const api = getDesktopApi();
       if (!api || typeof api.pick_ffmpeg_file !== "function") return;
+      if (isNativePickerOpen || btn?.disabled) return;
+      isNativePickerOpen = true;
+      if (btn) btn.disabled = true;
       try {
         const picked = await api.pick_ffmpeg_file();
         if (!picked) return;
@@ -4076,6 +4375,9 @@
         showToast("已选择 FFmpeg 路径，请点击「保存视频配置」生效");
       } catch (err) {
         showToast(err.message);
+      } finally {
+        isNativePickerOpen = false;
+        if (btn) btn.disabled = false;
       }
     });
     $("#install-ffmpeg-btn")?.addEventListener("click", async () => {
@@ -4121,15 +4423,15 @@
 
     // Video Generation Entry Buttons (4 entry points)
     $("#open-video-gen-stage-btn")?.addEventListener("click", () => {
-      const it = getActiveRun().items?.[0];
+      const it = getActiveRun()?.items?.[0];
       openVideoGenDialog(it && !isVideoWork(it) ? it.id : null);
     });
     $("#open-video-detail-stage-btn")?.addEventListener("click", () => {
-      const it = getActiveRun().items?.[0];
+      const it = getActiveRun()?.items?.[0];
       if (it) openWorkDetail(it.id, [it.id]);
     });
     $("#multi-focus-video-btn")?.addEventListener("click", () => {
-      const it = getActiveRun().items?.[state.multiFocusIndex];
+      const it = getActiveRun()?.items?.[state.multiFocusIndex];
       openVideoGenDialog(it && !isVideoWork(it) ? it.id : null);
     });
     $("#work-detail-video-btn")?.addEventListener("click", () => {
@@ -4140,7 +4442,11 @@
     // Work Detail Video Controls & Pause on Close
     $("#work-detail-dialog")?.addEventListener("close", () => {
       const v = $("#work-detail-video");
-      if (v) v.pause();
+      if (v) {
+        v.pause();
+        if (typeof _unbindDetailVideoStateListeners === "function") _unbindDetailVideoStateListeners(v);
+      }
+      if (typeof _setDetailVideoStatus === "function") _setDetailVideoStatus("idle");
       hideInlineError("clip-gif-inline-error");
     });
     $("#video-gen-dialog")?.addEventListener("close", () => {
@@ -4237,12 +4543,12 @@
       const myOpenSeq = ++onboardOpenSeq;
       userPickedOnboardRoute = false;
       closeDialogSmooth($("#settings-dialog"));
-      $("#onboard-progress-box").hidden = true;
-      $("#start-onboard-btn").disabled = false;
+      if ($("#onboard-progress-box")) $("#onboard-progress-box").hidden = true;
+      if ($("#start-onboard-btn")) $("#start-onboard-btn").disabled = false;
       openDialogModal($("#onboarding-dialog"));
       try {
         const freshEnv = await apiJson("/api/setup/inspect");
-        if (myOpenSeq !== onboardOpenSeq || !$("#onboarding-dialog").open) return;
+        if (myOpenSeq !== onboardOpenSeq || !$("#onboarding-dialog")?.open) return;
         environment = freshEnv;
         syncEnvironmentUI(false);
         const defaultRoute = environment.local_ready
@@ -4254,9 +4560,9 @@
               : "cloud";
         if (!userPickedOnboardRoute) selectOnboardRoute(defaultRoute);
       } catch (err) {
-        if (myOpenSeq !== onboardOpenSeq || !$("#onboarding-dialog").open) return;
-        $("#onboard-scan-gpu").textContent = "检测失败";
-        $("#onboard-scan-engine").textContent = err.message;
+        if (myOpenSeq !== onboardOpenSeq || !$("#onboarding-dialog")?.open) return;
+        if ($("#onboard-scan-gpu")) $("#onboard-scan-gpu").textContent = "检测失败";
+        if ($("#onboard-scan-engine")) $("#onboard-scan-engine").textContent = err.message;
       }
     };
     $("#open-onboarding-btn").addEventListener("click", openOnboarding);
@@ -4380,16 +4686,19 @@
 
     const generateCustomPreview = async () => {
       if (typeof ensureBootReady === "function" && !ensureBootReady()) return;
-      const suffix = $("#new-char-name").value.trim().replace(/^奶/, "").trim();
-      const trait = $("#new-char-trait").value.trim();
+      if (isSavingCustomChar) return;
+      const nameEl = $("#new-char-name");
+      const traitEl = $("#new-char-trait");
+      const suffix = (nameEl?.value || "").trim().replace(/^奶/, "").trim();
+      const trait = (traitEl?.value || "").trim();
       if (!suffix) {
         showToast("请输入有效的角色名称（不能只填空格或单个“奶”字）");
-        $("#new-char-name").focus();
+        nameEl?.focus();
         return;
       }
       if (!trait) {
         showToast("请描述新角色的外形特征");
-        $("#new-char-trait").focus();
+        traitEl?.focus();
         return;
       }
       if (!isChannelConfigured(state.channel)) {
@@ -4516,9 +4825,9 @@
         showToast(err.message);
       } finally {
         isSavingCustomChar = false;
-        $("#cc-back-btn").disabled = false;
-        $("#cc-reroll-btn").disabled = false;
-        $("#cc-confirm-save-btn").disabled = !state.ccPreviewUrl;
+        if ($("#cc-back-btn")) $("#cc-back-btn").disabled = false;
+        if ($("#cc-reroll-btn")) $("#cc-reroll-btn").disabled = false;
+        if ($("#cc-confirm-save-btn")) $("#cc-confirm-save-btn").disabled = !state.ccPreviewUrl;
       }
     });
   }

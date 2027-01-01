@@ -17,6 +17,7 @@
 .pane-header-left,
 .pane-header-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 12px;
 }
@@ -75,6 +76,7 @@
 }
 
 .corner-zoom-btn:hover { background: #ffffff; border-color: rgba(15, 23, 42, 0.32); }
+.corner-zoom-btn:focus-visible { outline: 2px solid #1c222d; outline-offset: 2px; }
 
 .char-card-body,
 .world-card-body {
@@ -85,7 +87,20 @@
   gap: 10px;
 }
 
-.char-card-name { font-weight: 700; font-size: 14.5px; }
+.char-card-name {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 700;
+  font-size: 14.5px;
+}
+
+.char-card-body > .char-card-actions,
+.char-card-body .tool-btn,
+.world-card-body .tool-btn {
+  flex: 0 0 auto;
+}
 
 .world-grid {
   display: grid;
@@ -185,6 +200,7 @@
 .works-batch-left,
 .works-batch-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: 8px;
 }
@@ -213,6 +229,11 @@
   background: var(--shell-bg);
   overflow: clip;
   cursor: pointer;
+}
+
+.work-card-media:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
 }
 
 .work-card-media.is-sticker {

@@ -70,6 +70,7 @@ dialog.app-dialog-caption {
   border-style: dashed;
 }
 
+.caption-layer-pill:disabled,
 .caption-layer-pill.add-layer-btn:disabled {
   opacity: 0.45;
   cursor: not-allowed;
@@ -77,11 +78,13 @@ dialog.app-dialog-caption {
 
 .caption-layer-pill.del-layer-btn {
   color: var(--danger);
-  border-color: rgba(248, 113, 113, 0.35);
+  border-color: rgba(185, 28, 28, 0.32);
+  border-color: light-dark(rgba(185, 28, 28, 0.32), rgba(248, 113, 113, 0.35));
 }
 
 .caption-layer-pill.del-layer-btn:hover {
-  background: rgba(248, 113, 113, 0.12);
+  background: rgba(185, 28, 28, 0.08);
+  background: light-dark(rgba(185, 28, 28, 0.08), rgba(248, 113, 113, 0.12));
 }
 
 .caption-toolbar-btn {
@@ -94,7 +97,8 @@ dialog.app-dialog-caption {
 .tool-btn.has-caption,
 .icon-btn.has-caption {
   border-color: var(--accent);
-  color: var(--accent);
+  color: #8a5300;
+  color: light-dark(#8a5300, var(--brand-yellow));
 }
 
 .tool-btn.has-caption .ph,
@@ -188,6 +192,11 @@ dialog.app-dialog-caption {
   box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.42);
   background: transparent;
   outline: none;
+}
+
+.caption-drag-box:focus-visible {
+  border-color: rgba(255, 255, 255, 0.92);
+  box-shadow: 0 0 0 1px rgba(15, 23, 42, 0.7), 0 0 0 2.5px rgba(255, 255, 255, 0.85);
 }
 
 .caption-drag-box.dragging {
@@ -683,6 +692,12 @@ input.caption-range::-moz-range-thumb {
   background: var(--surface-hover);
 }
 
+.caption-span-chip-main:focus-visible,
+.caption-span-chip-del:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: -2px;
+}
+
 .caption-span-chip-del {
   display: inline-flex;
   align-items: center;
@@ -714,7 +729,8 @@ input.caption-range::-moz-range-thumb {
   border-radius: 999px;
   border: 1px solid var(--accent);
   background: var(--canvas-bg);
-  color: var(--accent);
+  color: #8a5300;
+  color: light-dark(#8a5300, var(--brand-yellow));
   font-size: 11px;
   font-weight: 600;
 }
@@ -1221,7 +1237,7 @@ input.cap-hue-range::-moz-range-thumb {
   inset-inline: 12px;
   padding: 5px 12px;
   border-radius: 7px;
-  background: rgba(15, 18, 21, 0.56);
+  background: rgba(15, 18, 21, 0.76);
   color: #facc15;
   font-size: 16px;
   text-align: center;
@@ -1312,7 +1328,7 @@ input.cap-hue-range::-moz-range-thumb {
     padding: 10px;
   }
 
-  .caption-preview-stage .post-preview-frame img {
+  .caption-preview-stage #post-caption-img {
     max-block-size: min(40dvh, 320px);
   }
 
@@ -1411,6 +1427,9 @@ input.cap-hue-range::-moz-range-thumb {
   translate: 0 0;
   pointer-events: auto;
   max-inline-size: min(380px, calc(100dvw - 32px));
+  max-block-size: min(220px, calc(100dvh - var(--titlebar-h, 46px) - 24px));
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .toast-region > .toast-card.is-stacked {
@@ -1425,7 +1444,15 @@ input.cap-hue-range::-moz-range-thumb {
 }
 
 body:not(:has(dialog[open])):has(#app-toast:is(:popover-open, .\:popover-open)) .studio-error-card:not([hidden]) {
-  margin-block-start: 56px;
+  margin-block-start: 64px;
+}
+
+body:not(:has(dialog[open])):has(#app-toast:is(:popover-open, .\:popover-open):has(.toast-stack-extras)) .studio-error-card:not([hidden]) {
+  margin-block-start: 116px;
+}
+
+body:not(:has(dialog[open])):has(#app-toast:is(:popover-open, .\:popover-open):has(.toast-stack-item:nth-child(2))) .studio-error-card:not([hidden]) {
+  margin-block-start: 168px;
 }
 
 .settings-save-bar {
@@ -1441,11 +1468,18 @@ body:not(:has(dialog[open])):has(#app-toast:is(:popover-open, .\:popover-open)) 
 }
 
 .inline-switch-chip.key-check-all-chip:hover {
-  border-color: var(--amber, var(--border-strong));
+  border-color: var(--accent);
   background: var(--composer-pill-hover);
 }
 
 @media (max-width: 720px) {
+  .update-banner {
+    inset-inline: 12px;
+    inset-block-end: 12px;
+    max-inline-size: none;
+    justify-content: space-between;
+  }
+
   .toast-region {
     inset: calc(var(--titlebar-h, 46px) + 6px) 12px auto 12px;
     align-items: stretch;

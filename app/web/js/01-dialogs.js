@@ -7,18 +7,51 @@
   const toastItems = [];
   let toastUidSeq = 1;
   const openDialogStack = [];
+  const dialogOpenerMap = new WeakMap();
 
   function getTopmostOpenDialog() {
     for (let i = openDialogStack.length - 1; i >= 0; i--) {
       if (openDialogStack[i]?.open) return openDialogStack[i];
       openDialogStack.splice(i, 1);
     }
-    const fallback = $$("dialog.app-dialog[open]");
-    return fallback.length ? fallback[fallback.length - 1] : null;
+    const allOpen = $$("dialog.app-dialog[open]");
+    return allOpen.length ? allOpen[allOpen.length - 1] : null;
+  }
+
+  function _getEffectiveTopmostDialog() {
+    const allOpen = $$("dialog.app-dialog[open]");
+    if (!allOpen.length) return null;
+    for (let i = allOpen.length - 1; i >= 0; i--) {
+      if (!openDialogStack.includes(allOpen[i])) return allOpen[i];
+    }
+    return getTopmostOpenDialog();
+  }
+
+  function _restoreDialogFocus(dialog) {
+    const opener = dialogOpenerMap.get(dialog);
+    dialogOpenerMap.delete(dialog);
+    if (!opener || !opener.isConnected || opener.disabled) return;
+    const active = document.activeElement;
+    if (active && active !== document.body && active !== document.documentElement) return;
+    const topDlg = _getEffectiveTopmostDialog();
+    if (topDlg && !topDlg.contains(opener)) return;
+    if (typeof opener.getClientRects === "function" && opener.getClientRects().length === 0) return;
+    try { opener.focus({ preventScroll: true }); } catch (_) { try { opener.focus(); } catch (__) {} }
   }
 
   function openDialogModal(dialog) {
     if (!dialog || dialog.open) return;
+    const prevActive = document.activeElement;
+    if (
+      prevActive &&
+      prevActive !== document.body &&
+      prevActive !== document.documentElement &&
+      !dialog.contains(prevActive)
+    ) {
+      dialogOpenerMap.set(dialog, prevActive);
+    } else {
+      dialogOpenerMap.delete(dialog);
+    }
     const idx = openDialogStack.indexOf(dialog);
     if (idx >= 0) openDialogStack.splice(idx, 1);
     openDialogStack.push(dialog);
@@ -38,7 +71,7 @@
   function _renderToastStack() {
     const toast = $("#app-toast");
     if (!toast) return;
-    const topDlg = getTopmostOpenDialog();
+    const topDlg = _getEffectiveTopmostDialog();
     const host = topDlg || $("#toast-region");
     if (host && toast.parentElement !== host) {
       host.appendChild(toast);
@@ -56,19 +89,22 @@
     }
 
     const primary = toastItems[0];
-    $("#toast-message").textContent = primary.msg;
+    const msgEl = $("#toast-message");
+    if (msgEl) msgEl.textContent = primary.msg;
     const actBtn = $("#toast-action-btn");
-    if (primary.actionLabel && primary.onAction) {
-      actBtn.textContent = primary.actionLabel;
-      actBtn.hidden = false;
-      actBtn.onclick = () => {
-        const fn = primary.onAction;
-        _dismissToastById(primary.id);
-        fn();
-      };
-    } else {
-      actBtn.hidden = true;
-      actBtn.onclick = null;
+    if (actBtn) {
+      if (primary.actionLabel && primary.onAction) {
+        actBtn.textContent = primary.actionLabel;
+        actBtn.hidden = false;
+        actBtn.onclick = () => {
+          const fn = primary.onAction;
+          _dismissToastById(primary.id);
+          fn();
+        };
+      } else {
+        actBtn.hidden = true;
+        actBtn.onclick = null;
+      }
     }
 
     // Wire primary close button cleanly to dequeue head instead of wiping entire stack
@@ -155,7 +191,7 @@
     if (
       !actionLabel &&
       !options.forceToast &&
-      !getTopmostOpenDialog() &&
+      !_getEffectiveTopmostDialog() &&
       errCard &&
       !errCard.hidden &&
       errMsgEl &&
@@ -164,9 +200,10 @@
       return;
     }
 
-    // De-duplicate exact active message by refreshing its timer
+    // De-duplicate exact active message by refreshing its timer and action callback
     const existing = toastItems.find((t) => t.msg === cleanMsg && t.actionLabel === (actionLabel || ""));
     if (existing) {
+      existing.onAction = typeof onAction === "function" ? onAction : null;
       existing.duration = actionLabel ? 8000 : (options.durationMs || 4400);
       _scheduleToastDismiss(existing, existing.duration);
       _renderToastStack();
@@ -186,13 +223,13 @@
       // Never evict an action toast in favor of a plain info toast (CS-UX-13)
       const plainIdx = toastItems.findIndex((t) => !t.actionLabel);
       const evictIdx = plainIdx >= 0 ? plainIdx : (item.actionLabel ? 0 : -1);
-      if (evictIdx >= 0) {
-        clearTimeout(toastItems[evictIdx].timer);
-        toastItems.splice(evictIdx, 1);
-      } else {
-        clearTimeout(toastItems[0].timer);
-        toastItems.shift();
+      if (evictIdx < 0) {
+        if (typeof document.ariaNotify === "function") document.ariaNotify(cleanMsg);
+        else if ($("#sr-live")) $("#sr-live").textContent = cleanMsg;
+        return;
       }
+      clearTimeout(toastItems[evictIdx].timer);
+      toastItems.splice(evictIdx, 1);
     }
 
     toastItems.push(item);
@@ -248,7 +285,11 @@
     const toast = $("#app-toast");
     const region = $("#toast-region");
     if (!toast || !region) return;
-    const host = getTopmostOpenDialog() || region;
+    const topDlg = _getEffectiveTopmostDialog();
+    const host = topDlg || region;
+    const errCard = $("#studio-error-card");
+    const shouldAvoid = !topDlg && errCard && !errCard.hidden;
+    toast.dataset.avoidErrorCard = shouldAvoid ? "true" : "false";
     if (toast.parentElement !== host) {
       const wasOpen = toast.matches(":popover-open");
       host.appendChild(toast);
@@ -307,6 +348,15 @@
   function setupDialogsAndPopovers() {
     $$("dialog.app-dialog").forEach((dialog) => {
       dialog.addEventListener("cancel", (e) => {
+        if (
+          dialog.id === "post-caption-dialog" &&
+          (Boolean(state?.isApplyingCaption) ||
+            (typeof isApplyingCaption !== "undefined" && Boolean(isApplyingCaption)))
+        ) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          return;
+        }
         if (typeof isImeConfirmGuardActive === "function" && isImeConfirmGuardActive(e, document.activeElement)) {
           e.preventDefault();
           e.stopImmediatePropagation();
@@ -316,10 +366,16 @@
         const idx = openDialogStack.indexOf(dialog);
         if (idx >= 0) openDialogStack.splice(idx, 1);
         restoreToastHost();
+        _restoreDialogFocus(dialog);
       });
       if ("closedBy" in dialog || dialog.getAttribute("closedby") === "none") return;
+      let pointerDownOnBackdrop = false;
+      dialog.addEventListener("pointerdown", (e) => {
+        pointerDownOnBackdrop = e.target === dialog;
+      });
       dialog.addEventListener("click", (e) => {
-        if (e.target === dialog) closeDialogSmooth(dialog);
+        if (e.target === dialog && pointerDownOnBackdrop) closeDialogSmooth(dialog);
+        pointerDownOnBackdrop = false;
       });
     });
 
@@ -366,10 +422,14 @@
     }, true);
 
     $$("[popover].anchored-popover").forEach((pop) => {
+      if (!pop.id) return;
       pop.addEventListener("toggle", (e) => {
         const isOpen = e.newState === "open";
         $$(`[popovertarget="${pop.id}"]`).forEach((t) => t.setAttribute("aria-expanded", "false"));
-        const activeTrigger = activePopoverTriggers.get(pop.id) || $(`[popovertarget="${pop.id}"]`);
+        const savedTrigger = activePopoverTriggers.get(pop.id);
+        const activeTrigger = (savedTrigger && savedTrigger.isConnected)
+          ? savedTrigger
+          : $(`[popovertarget="${pop.id}"]`);
         if (isOpen && activeTrigger) {
           activeTrigger.setAttribute("aria-expanded", "true");
           if (!supportsAnchor) positionPopoverFallback(pop, activeTrigger);
@@ -398,7 +458,7 @@
     }
     const cfg = item?.captionConfig && typeof item.captionConfig === "object" ? item.captionConfig : null;
     let style = cfg?.style || item?.captionStyle || "none";
-    let text = String(cfg?.text !== undefined ? cfg.text : (item?.captionText || "")).trim();
+    let text = String(cfg?.text !== undefined && cfg?.text !== null ? cfg.text : (item?.captionText || "")).trim();
     let subText = String(cfg?.subText || "").trim();
     if ((style === "none" || (!text && !(style === "meme_duet" && subText))) && Array.isArray(cfg?.extraLayers)) {
       const firstExtra = cfg.extraLayers.find((l) => l && l.style && l.style !== "none" && String(l.text || "").trim());
@@ -432,6 +492,7 @@
   function renderConflictBanner() {
     const banner = $("#studio-conflict-banner");
     const list = $("#studio-conflict-list");
+    if (!banner || !list) return;
     const sess = getActiveSession();
     const ctx = typeof getSessionConflict === "function"
       ? getSessionConflict(sess?.id || state.activeSessionId)
@@ -456,24 +517,30 @@
         btn.className = "mini-action-btn";
         btn.textContent = c.override_label || "按原设置重画";
         btn.addEventListener("click", async () => {
-          const targetSid = ctx.sessionId || sess?.id || state.activeSessionId || null;
-          const prevCtx = typeof getSessionConflict === "function"
-            ? getSessionConflict(targetSid)
-            : state.lastConflictContext;
-          const overridePayload = { ...ctx.payload, replaceActive: true, replaceSessionId: targetSid };
-          if (c.override_key === "force_preset_lighting") overridePayload.forcePresetLighting = true;
-          if (c.override_key === "use_base_quality") overridePayload.quality = "base";
-          if (typeof setSessionConflict === "function") setSessionConflict(targetSid, null);
-          else state.lastConflictContext = null;
-          renderConflictBanner();
-          const ok = await runRealGeneration(overridePayload);
-          const curCtx = typeof getSessionConflict === "function"
-            ? getSessionConflict(targetSid)
-            : state.lastConflictContext;
-          if (!ok && !curCtx) {
-            if (typeof setSessionConflict === "function") setSessionConflict(targetSid, prevCtx);
-            else state.lastConflictContext = prevCtx;
+          if (btn.disabled) return;
+          btn.disabled = true;
+          try {
+            const targetSid = ctx.sessionId || sess?.id || state.activeSessionId || null;
+            const prevCtx = typeof getSessionConflict === "function"
+              ? getSessionConflict(targetSid)
+              : state.lastConflictContext;
+            const overridePayload = { ...ctx.payload, replaceActive: true, replaceSessionId: targetSid };
+            if (c.override_key === "force_preset_lighting") overridePayload.forcePresetLighting = true;
+            if (c.override_key === "use_base_quality") overridePayload.quality = "base";
+            if (typeof setSessionConflict === "function") setSessionConflict(targetSid, null);
+            else state.lastConflictContext = null;
             renderConflictBanner();
+            const ok = await runRealGeneration(overridePayload);
+            const curCtx = typeof getSessionConflict === "function"
+              ? getSessionConflict(targetSid)
+              : state.lastConflictContext;
+            if (!ok && !curCtx) {
+              if (typeof setSessionConflict === "function") setSessionConflict(targetSid, prevCtx);
+              else state.lastConflictContext = prevCtx;
+              renderConflictBanner();
+            }
+          } finally {
+            if (btn.isConnected) btn.disabled = false;
           }
         });
         row.appendChild(btn);

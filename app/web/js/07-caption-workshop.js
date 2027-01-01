@@ -4,9 +4,14 @@
   // Post-Caption Workshop (True Pillow Preview, Multi-Layer Drag & Batch)
   // =========================================================================
   function syncAutoCaptionUI() {
-    const apc = state.autoPostCaption;
-    const meta = getCaptionStyleMeta(apc.style);
-    const active = isAutoPostCaptionActive();
+    const apc = state.autoPostCaption && typeof state.autoPostCaption === "object"
+      ? state.autoPostCaption
+      : { style: "none", text: "", subText: "" };
+    const normStyle = normalizeCaptionStyleId(apc.style);
+    const apcText = String(apc.text || "");
+    const apcSub = String(apc.subText || "");
+    const meta = getCaptionStyleMeta(normStyle);
+    const active = normStyle !== "none";
     const trig = $("#auto-caption-trigger");
     const lbl = $("#auto-caption-label");
     const clr = $("#clear-auto-cap-slot-btn");
@@ -15,15 +20,15 @@
     if (clr) clr.hidden = !active;
 
     $$("[data-auto-cap-style]").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.autoCapStyle === apc.style);
+      btn.classList.toggle("active", btn.dataset.autoCapStyle === normStyle);
     });
     const popTxt = $("#auto-cap-text-input");
     if (popTxt) {
-      if (popTxt.value !== apc.text) popTxt.value = apc.text;
+      if (popTxt.value !== apcText) popTxt.value = apcText;
       popTxt.placeholder = meta.sampleText ? `如：${meta.sampleText}` : "输入生成后自动叠加的配字…";
     }
     const popSub = $("#auto-cap-sub-input");
-    if (popSub && popSub.value !== apc.subText) popSub.value = apc.subText;
+    if (popSub && popSub.value !== apcSub) popSub.value = apcSub;
     const popSubWrap = $("#auto-cap-sub-wrap");
     if (popSubWrap) {
       popSubWrap.hidden = !meta.supportsSubText;
@@ -33,34 +38,46 @@
     }
 
     const wbSel = $("#wb-auto-cap-style");
-    if (wbSel && wbSel.value !== apc.style) wbSel.value = apc.style;
+    if (wbSel && wbSel.value !== normStyle) wbSel.value = normStyle;
     const wbFields = $("#wb-auto-cap-fields");
-    if (wbFields) wbFields.hidden = apc.style === "none";
+    if (wbFields) wbFields.hidden = normStyle === "none";
     const wbTxt = $("#wb-auto-cap-text");
     if (wbTxt) {
-      if (wbTxt.value !== apc.text) wbTxt.value = apc.text;
+      if (wbTxt.value !== apcText) wbTxt.value = apcText;
       wbTxt.placeholder = meta.sampleText ? `如：${meta.sampleText}` : "输入成图后自动叠加的文字…";
     }
     const wbSubWrap = $("#wb-auto-cap-sub-wrap");
     const wbSub = $("#wb-auto-cap-sub");
     if (wbSubWrap) wbSubWrap.hidden = !meta.supportsSubText;
     if (wbSub) {
-      if (wbSub.value !== apc.subText) wbSub.value = apc.subText;
+      if (wbSub.value !== apcSub) wbSub.value = apcSub;
       wbSub.placeholder = meta.sampleSubText ? `如：${meta.sampleSubText}` : (meta.subPlaceholder || "副文案 / 下半句反转");
     }
+  }
+
+  function _toFiniteCaptionNum(val, fallback) {
+    if (val === null || val === undefined || val === "") return fallback;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fallback;
   }
 
   function getActiveCaptionLayer() {
     const draft = state.postCapDraft;
     if (!draft) return null;
-    const maxIdx = Array.isArray(draft.extraLayers) ? draft.extraLayers.length : 0;
+    const extras = Array.isArray(draft.extraLayers) ? draft.extraLayers : [];
+    const maxIdx = extras.length;
     if (!Number.isInteger(state.postCapActiveLayerIndex) || state.postCapActiveLayerIndex < 0) {
       state.postCapActiveLayerIndex = 0;
     } else if (state.postCapActiveLayerIndex > maxIdx) {
       state.postCapActiveLayerIndex = maxIdx;
     }
     if (state.postCapActiveLayerIndex === 0) return draft;
-    return draft.extraLayers[state.postCapActiveLayerIndex - 1] || draft;
+    const extra = extras[state.postCapActiveLayerIndex - 1];
+    if (!extra || typeof extra !== "object") {
+      state.postCapActiveLayerIndex = 0;
+      return draft;
+    }
+    return extra;
   }
 
   function cancelCaptionPreview() {
@@ -84,14 +101,23 @@
     const outfitId = String(work?.sess?.outfitPresetId || "");
     const sceneTxt = String(work?.sess?.scene || "");
     const isMultiChar = Array.isArray(work?.item?.charIds) && work.item.charIds.length >= 2;
-    const draft = state.postCapDraft;
-    if (draft?.style === "burst") pool.push(...CAPTION_PHRASES.burst);
-    if (/shuimo|ink|dunhuang|ukiyo|gothic/.test(worldId)) pool.push(...CAPTION_PHRASES.cinema);
-    if (/雨|夜|灯|街|光|窗|雾|夕/.test(sceneTxt)) pool.push(...CAPTION_PHRASES.cinema);
-    if (/喝|吃|茶|咖啡|饮|饭|面|甜|饼/.test(sceneTxt) || /hot_drink|milk_tea|ramen_bowl/.test(outfitId)) pool.push(...CAPTION_PHRASES.food);
+    const activeLayer = getActiveCaptionLayer() || state.postCapDraft;
+    const activeStyle = activeLayer?.style || state.postCapDraft?.style || "none";
+    const phrases = (typeof CAPTION_PHRASES === "object" && CAPTION_PHRASES) ? CAPTION_PHRASES : {};
+    if (activeStyle === "burst") pool.push(...(phrases.burst || []));
+    if (/shuimo|ink|dunhuang|ukiyo|gothic/.test(worldId)) pool.push(...(phrases.cinema || []));
+    if (/雨|夜|灯|街|光|窗|雾|夕/.test(sceneTxt)) pool.push(...(phrases.cinema || []));
+    if (/喝|吃|茶|咖啡|饮|饭|面|甜|饼/.test(sceneTxt) || /hot_drink|milk_tea|ramen_bowl/.test(outfitId)) pool.push(...(phrases.food || []));
     if (/墨镜|cool|叉腰|hips/.test(`${actionId} ${outfitId}`)) pool.push("稳住，其实我也慌", "没空忧伤。", "话放这儿了", "表面风平浪静｜其实很得意");
-    if (isMultiChar || draft?.style === "bubble" || draft?.style === "burst") pool.push(...CAPTION_PHRASES.social);
-    pool.push(...CAPTION_PHRASES.mood, ...CAPTION_PHRASES.work, ...CAPTION_PHRASES.cinema, ...CAPTION_PHRASES.food, ...CAPTION_PHRASES.burst);
+    if (isMultiChar || activeStyle === "bubble" || activeStyle === "burst") pool.push(...(phrases.social || []));
+    pool.push(
+      ...(phrases.mood || []),
+      ...(phrases.work || []),
+      ...(phrases.cinema || []),
+      ...(phrases.food || []),
+      ...(phrases.social || []),
+      ...(phrases.burst || [])
+    );
     return [...new Set(pool)];
   }
 
@@ -109,9 +135,9 @@
   }
 
   function _resetCaptionDragState() {
-    _clearCaptionDragListeners();
     isDraggingCaptionBox = false;
     pendingPreviewAfterDrag = null;
+    _clearCaptionDragListeners();
   }
 
   function _setApplyingCaption(val) {
@@ -119,7 +145,8 @@
     state.isApplyingCaption = Boolean(val);
   }
 
-  function resetCaptionPendingDrop() {
+  function resetCaptionPendingDrop({ restoreComposite = true } = {}) {
+    const hadPending = postCapPendingDrop;
     postCapPendingDrop = false;
     postCapPendingDropMap.clear();
     const spWrap = $("#post-caption-sprites");
@@ -127,11 +154,19 @@
       spWrap.querySelectorAll(".caption-layer-sprite").forEach((el) => { el.style.transform = ""; });
       spWrap.hidden = true;
     }
+    if (hadPending && restoreComposite && postCapPreviewData?.dataUrl) {
+      const imgEl = $("#post-caption-img");
+      if (imgEl && imgEl.src !== postCapPreviewData.dataUrl) {
+        imgEl.src = postCapPreviewData.dataUrl;
+      }
+    }
   }
 
   function syncCaptionBatchUI({ preserveError = false } = {}) {
     const w = findWorkById(state.postCapTargetId);
-    const batchIds = Array.isArray(state.postCapBatchIds) ? state.postCapBatchIds : [];
+    const batchIds = Array.isArray(state.postCapBatchIds)
+      ? [...new Set(state.postCapBatchIds.filter((id) => Boolean(findWorkById(id))))]
+      : [];
     const showBatch = batchIds.length >= 2;
     if (!showBatch) state.postCapApplyAll = false;
     const batchWrap = $("#post-caption-batch-wrap");
@@ -159,7 +194,7 @@
       }
     }
     const clearSpan = $("#clear-post-caption-btn span") || $("#clear-post-caption-btn");
-    if (clearSpan) {
+    if (clearSpan && !isApplyingCaption && !state.isApplyingCaption) {
       clearSpan.textContent = batchActive ? "批量恢复无字" : "恢复无字";
     }
     const inlineErr = $("#caption-inline-error");
@@ -180,10 +215,11 @@
     const bar = $("#post-caption-layers-bar");
     const draft = state.postCapDraft;
     if (!bar || !draft) return;
+    if (!Array.isArray(draft.extraLayers)) draft.extraLayers = [];
     bar.textContent = "";
 
     const primaryMeta = draft.style === "none" ? { icon: "ph-text-t" } : getCaptionStyleMeta(draft.style);
-    const primaryLabel = Array.from(draft.text.trim()).slice(0, 6).join("") || "文字 1";
+    const primaryLabel = Array.from(String(draft.text || "").trim()).slice(0, 6).join("") || "文字 1";
     const primaryBtn = document.createElement("button");
     primaryBtn.type = "button";
     primaryBtn.className = `caption-layer-pill${state.postCapActiveLayerIndex === 0 ? " active" : ""}`;
@@ -199,6 +235,7 @@
     bar.appendChild(primaryBtn);
 
     draft.extraLayers.forEach((layer, idx) => {
+      if (!layer || typeof layer !== "object") return;
       const layerIdx = idx + 1;
       const btn = document.createElement("button");
       btn.type = "button";
@@ -206,7 +243,7 @@
       btn.setAttribute("role", "tab");
       btn.setAttribute("aria-selected", String(state.postCapActiveLayerIndex === layerIdx));
       const meta = getCaptionStyleMeta(layer.style);
-      const shortTxt = Array.from(layer.text.trim()).slice(0, 6).join("") || `文字 ${layerIdx + 1}`;
+      const shortTxt = Array.from(String(layer.text || "").trim()).slice(0, 6).join("") || `文字 ${layerIdx + 1}`;
       btn.innerHTML = `<i class="ph ${safeIconClass(meta.icon, "ph-text-t")}" aria-hidden="true"></i><span>${escHtml(shortTxt)}</span>`;
       btn.addEventListener("click", () => {
         _resetCaptionDragState();
@@ -227,16 +264,26 @@
       _resetCaptionDragState();
       const d = state.postCapDraft;
       if (!d) return;
+      if (!Array.isArray(d.extraLayers)) d.extraLayers = [];
       if (d.style === "none" && d.extraLayers.length === 0) {
         const defs = createDefaultLayerProps("topstroke");
         d.style = "topstroke";
         d.fontFamily = defs.fontFamily;
+        d.fontBold = false;
+        d.fontScale = 1.0;
         d.posX = 0.5;
         d.posY = 0.04;
         d.align = "center";
+        d.textColor = "";
+        d.accentColor = "";
         d.bgOpacity = defs.bgOpacity;
         d.strokeScale = defs.strokeScale;
+        d.textDir = "horizontal";
         d.text = "";
+        d.subText = "";
+        d.textSpans = [];
+        d.subTextSpans = [];
+        state.postCapSelection = null;
         state.postCapActiveLayerIndex = 0;
         state.postCapShowOrig = false;
         syncPostCaptionModal(true, 0);
@@ -245,8 +292,12 @@
       }
       if (d.extraLayers.length >= 4) return;
       const occupied = [];
-      if (d.style !== "none") occupied.push([d.posX, d.posY]);
-      d.extraLayers.forEach((l) => occupied.push([l.posX, l.posY]));
+      if (d.style !== "none") occupied.push([_toFiniteCaptionNum(d.posX, 0.5), _toFiniteCaptionNum(d.posY, 0.5)]);
+      d.extraLayers.forEach((l) => {
+        if (l && typeof l === "object") {
+          occupied.push([_toFiniteCaptionNum(l.posX, 0.5), _toFiniteCaptionNum(l.posY, 0.5)]);
+        }
+      });
       let spot = EXTRA_LAYER_SPOTS[d.extraLayers.length % EXTRA_LAYER_SPOTS.length];
       if (occupied.length > 0) {
         let bestScore = -1;
@@ -301,41 +352,50 @@
       delBtn.addEventListener("click", () => {
         _resetCaptionDragState();
         const d = state.postCapDraft;
-        if (!d || d.extraLayers.length < 1) return;
+        if (!d || !Array.isArray(d.extraLayers) || d.extraLayers.length < 1) return;
+        const clearSpritesDom = () => {
+          const spWrap = $("#post-caption-sprites");
+          if (spWrap) { spWrap.hidden = true; spWrap.textContent = ""; }
+        };
         if (state.postCapActiveLayerIndex === 0) {
           const promoted = d.extraLayers.shift();
-          d.style = promoted.style;
-          d.text = promoted.text;
+          const normPromStyle = normalizeCaptionStyleId(promoted?.style);
+          const promStyle = isOverlayCaptionStyle(normPromStyle) ? normPromStyle : "none";
+          const promDefs = createDefaultLayerProps(promStyle);
+          d.style = promStyle;
+          d.text = String(promoted?.text || "");
           d.subText = "";
-          d.fontFamily = promoted.fontFamily;
-          d.fontBold = Boolean(promoted.fontBold);
-          d.fontScale = promoted.fontScale;
-          d.align = promoted.align;
-          d.posX = promoted.posX;
-          d.posY = promoted.posY;
-          d.textColor = promoted.textColor;
-          d.accentColor = promoted.accentColor;
-          d.bgOpacity = promoted.bgOpacity;
-          d.strokeScale = promoted.strokeScale;
-          d.textDir = promoted.textDir;
+          d.fontFamily = VALID_FONT_IDS.has(promoted?.fontFamily) ? promoted.fontFamily : promDefs.fontFamily;
+          d.fontBold = Boolean(promoted?.fontBold);
+          d.fontScale = Math.max(0.5, Math.min(2.0, _toFiniteCaptionNum(promoted?.fontScale, promDefs.fontScale)));
+          d.align = ["left", "center", "right"].includes(promoted?.align) ? promoted.align : promDefs.align;
+          d.posX = Math.max(0, Math.min(1, _toFiniteCaptionNum(promoted?.posX, promDefs.posX)));
+          d.posY = Math.max(0, Math.min(1, _toFiniteCaptionNum(promoted?.posY, promDefs.posY)));
+          d.textColor = /^#[0-9a-fA-F]{6}$/.test(String(promoted?.textColor || "")) ? String(promoted.textColor).toUpperCase() : "";
+          d.accentColor = /^#[0-9a-fA-F]{6}$/.test(String(promoted?.accentColor || "")) ? String(promoted.accentColor).toUpperCase() : "";
+          d.bgOpacity = Math.max(0, Math.min(1, _toFiniteCaptionNum(promoted?.bgOpacity, promDefs.bgOpacity)));
+          d.strokeScale = Math.max(0, Math.min(2.5, _toFiniteCaptionNum(promoted?.strokeScale, promDefs.strokeScale)));
+          d.textDir = promoted?.textDir === "vertical" ? "vertical" : "horizontal";
           d.frameMode = "append";
-          d.tailDir = promoted.tailDir;
-          d.textSpans = promoted.textSpans || [];
+          d.tailDir = ["down-left", "down-right", "up-left", "up-right", "none"].includes(promoted?.tailDir) ? promoted.tailDir : "down-left";
+          d.textSpans = Array.isArray(promoted?.textSpans) ? promoted.textSpans.map((sp) => ({ ...sp })) : [];
           d.subTextSpans = [];
           postCapPreviewData = null;
           state.postCapPreviewBoxes = [];
           renderCaptionHitboxes([]);
           resetCaptionPendingDrop();
+          clearSpritesDom();
           state.postCapActiveLayerIndex = 0;
           state.postCapSelection = null;
           announceCaption("已删除文字 1");
         } else {
-          const rmIdx = state.postCapActiveLayerIndex - 1;
+          const rmIdx = Math.min(d.extraLayers.length - 1, state.postCapActiveLayerIndex - 1);
           d.extraLayers.splice(rmIdx, 1);
           postCapPreviewData = null;
           state.postCapPreviewBoxes = [];
           renderCaptionHitboxes([]);
           resetCaptionPendingDrop();
+          clearSpritesDom();
           state.postCapActiveLayerIndex = Math.max(0, rmIdx);
           state.postCapSelection = null;
           announceCaption(`已删除文字 ${rmIdx + 2}`);
@@ -356,7 +416,8 @@
   }
 
   function syncCustomColorPanelUI(channel, hexColor) {
-    const cleanHex = String(hexColor || "#FFFFFF").toUpperCase();
+    const rawHex = String(hexColor || "#FFFFFF").trim().toUpperCase();
+    const cleanHex = /^#[0-9A-F]{6}$/.test(rawHex) ? rawHex : "#FFFFFF";
     const hsv = customHsvState[channel] || hexToHsv(cleanHex);
     const pad = $(`#${channel}-color-sv-pad`);
     const thumb = $(`#${channel}-color-sv-thumb`);
@@ -378,7 +439,10 @@
     }
     if (hue && document.activeElement !== hue) hue.value = String(Math.round(hsv.h));
     if (hexSwatch) hexSwatch.style.background = cleanHex;
-    if (hexInput && document.activeElement !== hexInput) hexInput.value = cleanHex;
+    if (hexInput && document.activeElement !== hexInput) {
+      hexInput.removeAttribute("aria-invalid");
+      hexInput.value = cleanHex;
+    }
   }
 
   function renderCaptionColorGrid({
@@ -408,9 +472,11 @@
 
     grid.textContent = "";
 
-    const normSel = selectedHex === "__MIXED__" ? "__MIXED__" : String(selectedHex || "").toUpperCase();
+    const normDefaultRaw = String(defaultHex || "#FFFFFF").trim().toUpperCase();
+    const normDefaultHex = /^#[0-9A-F]{6}$/.test(normDefaultRaw) ? normDefaultRaw : "#FFFFFF";
+    const normSel = selectedHex === "__MIXED__" ? "__MIXED__" : String(selectedHex || "").trim().toUpperCase();
     const isPreset = normSel === "" || presets.includes(normSel);
-    const activeDisplayHex = (normSel && normSel !== "__MIXED__") ? normSel : defaultHex;
+    const activeDisplayHex = (normSel && normSel !== "__MIXED__" && /^#[0-9A-F]{6}$/.test(normSel)) ? normSel : normDefaultHex;
     const isCustomActive = normSel !== "__MIXED__" && !isPreset && /^#[0-9A-F]{6}$/.test(normSel);
 
     const makeSwatch = (colorVal, bgHex, label) => {
@@ -438,7 +504,7 @@
       return btn;
     };
 
-    grid.appendChild(makeSwatch("", defaultHex, defaultLabelText || `默认（${defaultHex}）`));
+    grid.appendChild(makeSwatch("", normDefaultHex, defaultLabelText || `默认（${normDefaultHex}）`));
     presets.forEach((hex) => grid.appendChild(makeSwatch(hex, hex, hex)));
 
     if (previewChip) previewChip.style.background = previewChipHex || activeDisplayHex;
@@ -448,7 +514,11 @@
     if (customHex) customHex.textContent = activeDisplayHex;
 
     // Keep HSV memory synchronized when switching preset/layer unless user is actively dragging
-    if (channel && activeDisplayHex !== hsvToHex(customHsvState[channel].h, customHsvState[channel].s, customHsvState[channel].v)) {
+    if (
+      channel &&
+      (!customHsvState[channel] ||
+        activeDisplayHex !== hsvToHex(customHsvState[channel].h, customHsvState[channel].s, customHsvState[channel].v))
+    ) {
       customHsvState[channel] = hexToHsv(activeDisplayHex);
     }
     if (channel) syncCustomColorPanelUI(channel, activeDisplayHex);
@@ -462,6 +532,7 @@
     const targetText = selInfo.isSub ? draft.subText : layer.text;
     const baseArr = selInfo.isSub ? [...(draft.subTextSpans || [])] : [...(layer.textSpans || [])];
     const cleanCol = colorHexOrEmpty ? String(colorHexOrEmpty).trim().toUpperCase() : "";
+    if (cleanCol && !/^#[0-9A-F]{6}$/.test(cleanCol)) return false;
     // Omit scale/font/bold keys so existing per-char attributes are preserved independently!
     const patched = applyClientSpanPatch(baseArr, targetText, { start: selInfo.start, end: selInfo.end, color: cleanCol });
     if (!patched.ok) return false;
@@ -624,8 +695,10 @@
     const isSub = isPrimary && Boolean(meta.supportsSubText) && sel.field === "sub";
     const textVal = isSub ? draft.subText : layer.text;
     const len = cpLen(textVal);
-    if (!len || sel.start >= sel.end || sel.start >= len) return null;
+    if (!len || !Number.isInteger(sel.start) || !Number.isInteger(sel.end)) return null;
+    const clampedStart = Math.max(0, sel.start);
     const clampedEnd = Math.min(len, sel.end);
+    if (clampedStart >= clampedEnd) return null;
     const spans = isSub ? (draft.subTextSpans || []) : (layer.textSpans || []);
 
     const charScales = new Array(len).fill(1.0);
@@ -633,29 +706,33 @@
     const charFonts = new Array(len).fill("");
     const charBolds = new Array(len).fill(null);
     for (const sp of spans) {
+      if (!sp || !Number.isInteger(sp.start) || !Number.isInteger(sp.end)) continue;
       const s = Math.max(0, Math.min(len, sp.start));
       const e = Math.max(0, Math.min(len, sp.end));
+      const spScale = _toFiniteCaptionNum(sp.scale, null);
+      const spCol = /^#[0-9a-fA-F]{6}$/.test(String(sp.color || "")) ? String(sp.color).toUpperCase() : "";
+      const spFont = VALID_FONT_IDS.has(sp.font) ? sp.font : "";
       for (let i = s; i < e; i++) {
-        if (Number.isFinite(Number(sp.scale))) charScales[i] = Number(sp.scale);
-        if (sp.color) charColors[i] = sp.color;
-        if (sp.font) charFonts[i] = sp.font;
+        if (spScale !== null) charScales[i] = Math.max(0.4, Math.min(2.5, spScale));
+        if (spCol) charColors[i] = spCol;
+        if (spFont) charFonts[i] = spFont;
         if (typeof sp.bold === "boolean") charBolds[i] = sp.bold;
       }
     }
-    const spanScale = charScales[sel.start] ?? 1.0;
-    const firstCol = charColors[sel.start] || "";
+    const spanScale = charScales[clampedStart] ?? 1.0;
+    const firstCol = charColors[clampedStart] || "";
     let firstNonEmpty = firstCol;
     let mixedColor = false;
     const baseLayerFont = layer.fontFamily || "sans";
     const baseLayerBold = Boolean(layer.fontBold);
-    const firstEffFont = charFonts[sel.start] || baseLayerFont;
-    let firstRawFont = charFonts[sel.start] || "";
+    const firstEffFont = charFonts[clampedStart] || baseLayerFont;
+    let firstRawFont = charFonts[clampedStart] || "";
     let mixedFont = false;
     let mixedRawFont = false;
     let allBold = true;
     let anyBold = false;
-    for (let i = sel.start; i < clampedEnd; i++) {
-      if (i > sel.start) {
+    for (let i = clampedStart; i < clampedEnd; i++) {
+      if (i > clampedStart) {
         const ci = charColors[i] || "";
         if (!firstNonEmpty && ci) firstNonEmpty = ci;
         if (ci !== firstCol) mixedColor = true;
@@ -683,9 +760,9 @@
     return {
       field: sel.field,
       isSub,
-      start: sel.start,
+      start: clampedStart,
       end: clampedEnd,
-      snippet: cpSlice(textVal, sel.start, clampedEnd).replace(/\n/g, " "),
+      snippet: cpSlice(textVal, clampedStart, clampedEnd).replace(/\n/g, " "),
       spanScale,
       baseTextHex,
       spanColor,
@@ -696,7 +773,7 @@
       allBold,
       anyBold,
       mixedBold,
-      visualPct: Math.max(50, Math.min(220, Math.round((Number(layer.fontScale) || 1) * spanScale * 100))),
+      visualPct: Math.max(50, Math.min(220, Math.round((_toFiniteCaptionNum(layer.fontScale, 1) || 1) * spanScale * 100))),
     };
   }
 
@@ -725,16 +802,17 @@
       chip.className = "caption-span-chip";
       const snippetRaw = cpSlice(text, sp.start, sp.end).replace(/\n/g, " ");
       const snippetShort = Array.from(snippetRaw).slice(0, 6).join("") + (cpLen(snippetRaw) > 6 ? "…" : "");
-      const hasScale = Math.abs(sp.scale - 1.0) >= 0.01;
-      const visualPct = Math.round((Number(layer.fontScale) || 1) * sp.scale * 100);
+      const spScale = Math.max(0.4, Math.min(2.5, _toFiniteCaptionNum(sp.scale, 1.0)));
+      const hasScale = Math.abs(spScale - 1.0) >= 0.01;
+      const visualPct = Math.round((_toFiniteCaptionNum(layer.fontScale, 1) || 1) * spScale * 100);
 
       const mainBtn = document.createElement("button");
       mainBtn.type = "button";
       mainBtn.className = "caption-span-chip-main";
-      if (sp.color) {
+      if (sp.color && /^#[0-9a-fA-F]{6}$/.test(String(sp.color))) {
         const dot = document.createElement("span");
         dot.className = "caption-span-color-dot";
-        dot.style.background = sp.color;
+        dot.style.background = String(sp.color).toUpperCase();
         dot.setAttribute("aria-hidden", "true");
         mainBtn.appendChild(dot);
       }
@@ -775,6 +853,7 @@
         else layer.textSpans = resetNorm;
         if (
           state.postCapSelection &&
+          state.postCapSelection.layerIndex === state.postCapActiveLayerIndex &&
           state.postCapSelection.field === field &&
           state.postCapSelection.start === sp.start &&
           state.postCapSelection.end === sp.end
@@ -795,11 +874,14 @@
     if (!grid) return;
     grid.textContent = "";
     const layer = getActiveCaptionLayer();
+    const curPosX = layer ? _toFiniteCaptionNum(layer.posX, NaN) : NaN;
+    const curPosY = layer ? _toFiniteCaptionNum(layer.posY, NaN) : NaN;
     CAPTION_POS_PRESETS.forEach((pos) => {
       const btn = document.createElement("button");
       btn.type = "button";
-      const isAct = layer && Math.abs(layer.posX - pos.x) <= 0.16 && Math.abs(layer.posY - pos.y) <= 0.16;
+      const isAct = Boolean(layer && Number.isFinite(curPosX) && Number.isFinite(curPosY) && Math.abs(curPosX - pos.x) <= 0.16 && Math.abs(curPosY - pos.y) <= 0.16);
       btn.className = `caption-pos-dot${isAct ? " active" : ""}`;
+      btn.setAttribute("aria-pressed", String(isAct));
       btn.title = pos.label;
       btn.setAttribute("aria-label", `移到${pos.label}`);
       btn.addEventListener("click", () => {
@@ -838,28 +920,37 @@
 
   function applyCaptionPhrase(phrase) {
     const cur = getActiveCaptionLayer();
-    if (!cur || !phrase) return;
+    const phraseStr = String(phrase || "");
+    if (!cur || !phraseStr) return;
     const isPrimary = state.postCapActiveLayerIndex === 0;
     if (isPrimary && cur.style === "none") {
       const defs = createDefaultLayerProps("redbar");
       cur.style = "redbar";
       cur.fontFamily = defs.fontFamily;
+      cur.fontBold = false;
+      cur.fontScale = 1.0;
       cur.posX = defs.posX;
       cur.posY = defs.posY;
       cur.align = defs.align;
+      cur.textColor = "";
+      cur.accentColor = "";
       cur.bgOpacity = defs.bgOpacity;
       cur.strokeScale = defs.strokeScale;
+      cur.textDir = "horizontal";
+      cur.subText = "";
+      cur.subTextSpans = [];
     }
-    if (isPrimary && cur.style === "meme_duet" && phrase.includes("｜")) {
-      const [top, bot] = phrase.split("｜");
-      cur.text = (top || "").trim();
-      cur.subText = (bot || "").trim();
+    if (isPrimary && cur.style === "meme_duet" && phraseStr.includes("｜")) {
+      const sepIdx = phraseStr.indexOf("｜");
+      cur.text = phraseStr.slice(0, sepIdx).trim();
+      cur.subText = phraseStr.slice(sepIdx + 1).replace(/｜/g, "\n").trim();
       cur.subTextSpans = [];
     } else {
-      cur.text = phrase.replace(/｜/g, "\n");
+      cur.text = phraseStr.replace(/｜/g, "\n");
     }
     cur.textSpans = [];
     state.postCapSelection = null;
+    resetCaptionPendingDrop();
     state.postCapShowOrig = false;
     syncPostCaptionModal(true, 0);
   }
@@ -898,14 +989,22 @@
     if (!src) return Promise.resolve(null);
     return new Promise((resolve) => {
       const img = new Image();
+      let settled = false;
+      const done = (val) => {
+        if (settled) return;
+        settled = true;
+        img.onload = null;
+        img.onerror = null;
+        resolve(val);
+      };
       img.onload = () => {
         if (typeof img.decode === "function") {
-          img.decode().catch(() => {}).finally(() => resolve(src));
+          img.decode().catch(() => {}).finally(() => done(src));
         } else {
-          resolve(src);
+          done(src);
         }
       };
-      img.onerror = () => resolve(null);
+      img.onerror = () => done(null);
       img.src = src;
     });
   }
@@ -916,7 +1015,7 @@
     wrap.textContent = "";
     if (!Array.isArray(boxes)) return;
     boxes.forEach((box) => {
-      if (!box.draggable || !box.spriteDataUrl) return;
+      if (!box || !box.draggable || !box.spriteDataUrl || !Number.isInteger(box.layerIndex)) return;
       const safeSprite = safePreviewImageUrl(box.spriteDataUrl, "");
       if (!safeSprite) return;
       const img = document.createElement("img");
@@ -925,10 +1024,14 @@
       img.alt = "";
       img.draggable = false;
       img.src = safeSprite;
-      const sx = Number.isFinite(Number(box.sx)) ? Number(box.sx) : box.x;
-      const sy = Number.isFinite(Number(box.sy)) ? Number(box.sy) : box.y;
-      const sw = Number.isFinite(Number(box.sw)) ? Number(box.sw) : box.w;
-      const sh = Number.isFinite(Number(box.sh)) ? Number(box.sh) : box.h;
+      const bx = Math.max(0, Math.min(1, _toFiniteCaptionNum(box.x, 0)));
+      const by = Math.max(0, Math.min(1, _toFiniteCaptionNum(box.y, 0)));
+      const bw = Math.max(0, Math.min(1, _toFiniteCaptionNum(box.w, 0.1)));
+      const bh = Math.max(0, Math.min(1, _toFiniteCaptionNum(box.h, 0.1)));
+      const sx = Math.max(0, Math.min(1, _toFiniteCaptionNum(box.sx, bx)));
+      const sy = Math.max(0, Math.min(1, _toFiniteCaptionNum(box.sy, by)));
+      const sw = Math.max(0, Math.min(1, _toFiniteCaptionNum(box.sw, bw)));
+      const sh = Math.max(0, Math.min(1, _toFiniteCaptionNum(box.sh, bh)));
       img.style.left = `${(sx * 100).toFixed(4)}%`;
       img.style.top = `${(sy * 100).toFixed(4)}%`;
       img.style.width = `${(sw * 100).toFixed(4)}%`;
@@ -952,29 +1055,48 @@
   function renderCaptionHitboxes(boxes) {
     const container = $("#post-caption-hitboxes");
     if (!container) return;
+    const activeEl = document.activeElement;
+    const prevFocusedLayerIdx = (
+      activeEl &&
+      container.contains(activeEl) &&
+      activeEl.classList?.contains("caption-drag-box") &&
+      activeEl.dataset?.layerIndex !== undefined
+    )
+      ? activeEl.dataset.layerIndex
+      : null;
+    _resetCaptionDragState();
     container.textContent = "";
     if (state.postCapShowOrig || !Array.isArray(boxes) || !boxes.length) return;
 
+    let refocusBtn = null;
     boxes.forEach((box) => {
-      if (!box.draggable) return;
+      if (!box || !box.draggable || !Number.isInteger(box.layerIndex) || box.layerIndex < 0) return;
       const resolveLiveLayer = () => {
         const d = state.postCapDraft;
         if (!d) return null;
         if (box.layerIndex === 0) return d.style !== "none" ? d : null;
-        return d.extraLayers?.[box.layerIndex - 1] || null;
+        const extra = Array.isArray(d.extraLayers) ? d.extraLayers[box.layerIndex - 1] : null;
+        return extra && typeof extra === "object" ? extra : null;
       };
       const initialLayer = resolveLiveLayer();
       if (!initialLayer) return;
+      const bx = Math.max(0, Math.min(1, _toFiniteCaptionNum(box.x, 0)));
+      const by = Math.max(0, Math.min(1, _toFiniteCaptionNum(box.y, 0)));
+      const bw = Math.max(0, Math.min(1, _toFiniteCaptionNum(box.w, 0.1)));
+      const bh = Math.max(0, Math.min(1, _toFiniteCaptionNum(box.h, 0.1)));
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `caption-drag-box${box.layerIndex === state.postCapActiveLayerIndex ? " active" : ""}`;
       btn.dataset.layerIndex = String(box.layerIndex);
-      btn.style.left = `${(box.x * 100).toFixed(3)}%`;
-      btn.style.top = `${(box.y * 100).toFixed(3)}%`;
-      btn.style.width = `${Math.max(4, box.w * 100).toFixed(3)}%`;
-      btn.style.height = `${Math.max(4, box.h * 100).toFixed(3)}%`;
+      btn.style.left = `${(bx * 100).toFixed(3)}%`;
+      btn.style.top = `${(by * 100).toFixed(3)}%`;
+      btn.style.width = `${Math.max(4, Math.min(100, bw * 100)).toFixed(3)}%`;
+      btn.style.height = `${Math.max(4, Math.min(100, bh * 100)).toFixed(3)}%`;
       const layerLabel = `文字 ${box.layerIndex + 1}`;
       btn.setAttribute("aria-label", `${layerLabel}，方向键微调位置或拖拽移动`);
+      if (prevFocusedLayerIdx !== null && btn.dataset.layerIndex === prevFocusedLayerIdx) {
+        refocusBtn = btn;
+      }
       const pendingDrop = postCapPendingDrop ? postCapPendingDropMap.get(box.layerIndex) : null;
       if (pendingDrop && (pendingDrop.dx !== 0 || pendingDrop.dy !== 0)) {
         btn.style.transform = `translate3d(${pendingDrop.dx.toFixed(1)}px, ${pendingDrop.dy.toFixed(1)}px, 0)`;
@@ -986,7 +1108,7 @@
 
       const finishDrag = (e, commit) => {
         _clearCaptionDragListeners();
-        if (!$("#post-caption-dialog")?.open) {
+        if (!$("#post-caption-dialog")?.open || !btn.isConnected) {
           if (dragState) {
             try { if (btn.hasPointerCapture?.(dragState.pointerId)) btn.releasePointerCapture(dragState.pointerId); } catch (_) {}
           }
@@ -1087,7 +1209,7 @@
       };
 
       btn.addEventListener("pointerdown", (e) => {
-        if (e.button !== 0) return;
+        if (e.button !== 0 || isDraggingCaptionBox || dragState) return;
         if (!Number.isFinite(e.clientX) || !Number.isFinite(e.clientY)) return;
         const liveLayer = resolveLiveLayer();
         if (!liveLayer) return;
@@ -1113,12 +1235,8 @@
         }
         const imgW = imgRect.width;
         const imgH = imgRect.height;
-        const bx = Number.isFinite(Number(box.x)) ? Number(box.x) : 0;
-        const by = Number.isFinite(Number(box.y)) ? Number(box.y) : 0;
-        const bw = Number.isFinite(Number(box.w)) ? Number(box.w) : 0.1;
-        const bh = Number.isFinite(Number(box.h)) ? Number(box.h) : 0.1;
-        const mx = Number.isFinite(Number(box.mx)) ? Number(box.mx) : 0.02;
-        const my = Number.isFinite(Number(box.my)) ? Number(box.my) : 0.02;
+        const mx = Math.max(0, Math.min(0.5, _toFiniteCaptionNum(box.mx, 0.02)));
+        const my = Math.max(0, Math.min(0.5, _toFiniteCaptionNum(box.my, 0.02)));
         const minLeft = mx * imgW;
         const maxLeft = Math.max(minLeft, (1 - mx - bw) * imgW);
         const minTop = my * imgH;
@@ -1126,8 +1244,8 @@
         const curPending = postCapPendingDrop ? postCapPendingDropMap.get(box.layerIndex) : null;
         const baseDx = curPending ? curPending.dx : 0;
         const baseDy = curPending ? curPending.dy : 0;
-        const safePosX = Number.isFinite(Number(liveLayer.posX)) ? Math.max(0, Math.min(1, Number(liveLayer.posX))) : 0.5;
-        const safePosY = Number.isFinite(Number(liveLayer.posY)) ? Math.max(0, Math.min(1, Number(liveLayer.posY))) : 0.5;
+        const safePosX = Math.max(0, Math.min(1, _toFiniteCaptionNum(liveLayer.posX, 0.5)));
+        const safePosY = Math.max(0, Math.min(1, _toFiniteCaptionNum(liveLayer.posY, 0.5)));
         dragState = {
           pointerId: e.pointerId,
           startX: e.clientX,
@@ -1152,6 +1270,7 @@
         };
         btn.classList.add("dragging");
         _clearCaptionDragListeners();
+        const activePointerId = e.pointerId;
         const onWinPointerMove = (ev) => handleDragMove(ev);
         const onWinPointerUp = (ev) => {
           if (!dragState || ev.pointerId !== dragState.pointerId) return;
@@ -1167,6 +1286,8 @@
           window.removeEventListener("pointerup", onWinPointerUp);
           window.removeEventListener("pointercancel", onWinPointerCancel);
           window.removeEventListener("blur", onWinBlur);
+          btn.classList.remove("dragging");
+          try { if (btn.hasPointerCapture?.(activePointerId)) btn.releasePointerCapture(activePointerId); } catch (_) {}
         };
         window.addEventListener("pointermove", onWinPointerMove);
         window.addEventListener("pointerup", onWinPointerUp);
@@ -1188,7 +1309,7 @@
         finishDrag(e, false);
       });
       btn.addEventListener("lostpointercapture", (e) => {
-        if (!dragState || (e?.pointerId !== undefined && e.pointerId !== dragState.pointerId)) return;
+        if (!isDraggingCaptionBox || !dragState || (e?.pointerId !== undefined && e.pointerId !== dragState.pointerId)) return;
         finishDrag(e, false);
       });
 
@@ -1196,11 +1317,13 @@
         const liveLayer = resolveLiveLayer();
         if (!liveLayer) return;
         const step = e.shiftKey ? 0.01 : 0.04;
+        const baseX = Math.max(0, Math.min(1, _toFiniteCaptionNum(liveLayer.posX, 0.5)));
+        const baseY = Math.max(0, Math.min(1, _toFiniteCaptionNum(liveLayer.posY, 0.5)));
         let changed = false;
-        if (e.key === "ArrowLeft") { liveLayer.posX = Math.max(0, Math.round((liveLayer.posX - step) * 1000) / 1000); changed = true; }
-        else if (e.key === "ArrowRight") { liveLayer.posX = Math.min(1, Math.round((liveLayer.posX + step) * 1000) / 1000); changed = true; }
-        else if (e.key === "ArrowUp") { liveLayer.posY = Math.max(0, Math.round((liveLayer.posY - step) * 1000) / 1000); changed = true; }
-        else if (e.key === "ArrowDown") { liveLayer.posY = Math.min(1, Math.round((liveLayer.posY + step) * 1000) / 1000); changed = true; }
+        if (e.key === "ArrowLeft") { liveLayer.posX = Math.max(0, Math.round((baseX - step) * 1000) / 1000); changed = true; }
+        else if (e.key === "ArrowRight") { liveLayer.posX = Math.min(1, Math.round((baseX + step) * 1000) / 1000); changed = true; }
+        else if (e.key === "ArrowUp") { liveLayer.posY = Math.max(0, Math.round((baseY - step) * 1000) / 1000); changed = true; }
+        else if (e.key === "ArrowDown") { liveLayer.posY = Math.min(1, Math.round((baseY + step) * 1000) / 1000); changed = true; }
         if (changed) {
           e.preventDefault();
           e.stopPropagation();
@@ -1213,6 +1336,9 @@
 
       container.appendChild(btn);
     });
+    if (refocusBtn && $("#post-caption-dialog")?.open) {
+      try { refocusBtn.focus({ preventScroll: true }); } catch (_) {}
+    }
   }
 
   function _getWorkCaptionCoverUrl(item) {
@@ -1224,9 +1350,13 @@
   }
 
   function releaseCaptionDialogMemory() {
+    closeCaptionFlyouts();
+    cancelCaptionPreview();
     _resetCaptionDragState();
+    state.postCapSelection = null;
+    state.postCapPreviewBoxes = [];
     postCapPreviewData = null;
-    resetCaptionPendingDrop();
+    resetCaptionPendingDrop({ restoreComposite: false });
     const imgEl = $("#post-caption-img");
     if (imgEl) imgEl.removeAttribute("src");
     const spWrap = $("#post-caption-sprites");
@@ -1240,7 +1370,8 @@
 
   function scheduleCaptionPreview(delayMs = 140) {
     if (isDraggingCaptionBox) {
-      pendingPreviewAfterDrag = { delayMs };
+      const prevDelay = pendingPreviewAfterDrag?.delayMs;
+      pendingPreviewAfterDrag = { delayMs: prevDelay !== undefined ? Math.min(prevDelay, delayMs) : delayMs };
       return;
     }
     cancelCaptionPreview();
@@ -1255,9 +1386,15 @@
 
     if (state.postCapShowOrig || !isCaptionDraftActive(draft)) {
       postCapPreviewData = null;
-      resetCaptionPendingDrop();
+      resetCaptionPendingDrop({ restoreComposite: false });
       if (spriteWrap) { spriteWrap.hidden = true; spriteWrap.textContent = ""; }
-      if (imgEl && imgEl.getAttribute("src") !== origUrl) imgEl.src = origUrl;
+      if (imgEl) {
+        if (origUrl) {
+          if (imgEl.getAttribute("src") !== origUrl) imgEl.src = origUrl;
+        } else {
+          imgEl.removeAttribute("src");
+        }
+      }
       if (ovEl) { ovEl.hidden = true; ovEl.textContent = ""; }
       const inlineErr = $("#caption-inline-error");
       if (inlineErr && !inlineErr.hidden && /实时预览生成失败|暂无封面帧/.test(String(inlineErr.textContent || ""))) {
@@ -1279,7 +1416,7 @@
       const localAbort = new AbortController();
       postCapPreviewAbort = localAbort;
       postCapLoadingTimer = setTimeout(() => {
-        if (mySeq === postCapPreviewSeq && !postCapPendingDrop && $("#post-caption-loading")) {
+        if (mySeq === postCapPreviewSeq && !postCapPendingDrop && !isDraggingCaptionBox && $("#post-caption-loading")) {
           $("#post-caption-loading").hidden = false;
         }
       }, 180);
@@ -1290,16 +1427,18 @@
           body: JSON.stringify(reqPayload),
         });
         if (mySeq !== postCapPreviewSeq || state.postCapTargetId !== targetId || !$("#post-caption-dialog")?.open || state.postCapShowOrig) return;
+        if (!res || typeof res !== "object") {
+          throw new Error("预览响应异常");
+        }
 
         const nextSrc = safePreviewImageUrl(res.dataUrl, origUrl) || origUrl;
         const boxes = Array.isArray(res.boxes) ? res.boxes : [];
         const plateUrl = safePreviewImageUrl(res.plateDataUrl, "");
-        const spritePromises = boxes
-          .filter((b) => b.draggable && b.spriteDataUrl)
-          .map((b) => {
-            const safeSp = safePreviewImageUrl(b.spriteDataUrl, "");
-            return safeSp ? preloadPreviewImage(safeSp) : Promise.resolve(null);
-          });
+        const draggableBoxes = boxes.filter((b) => b && b.draggable);
+        const spritePromises = draggableBoxes.map((b) => {
+          const safeSp = safePreviewImageUrl(b.spriteDataUrl, "");
+          return safeSp ? preloadPreviewImage(safeSp) : Promise.resolve(null);
+        });
 
         const [decodedMain, decodedPlate, ...decodedSprites] = await Promise.all([
           preloadPreviewImage(nextSrc),
@@ -1308,15 +1447,18 @@
         ]);
         if (mySeq !== postCapPreviewSeq || state.postCapTargetId !== targetId || !$("#post-caption-dialog")?.open || state.postCapShowOrig || isDraggingCaptionBox) return;
 
-        if (decodedMain && imgEl) {
-          const allSpritesReady = Boolean(decodedPlate) && decodedSprites.every(Boolean) && spritePromises.length > 0;
+        if (!decodedMain) {
+          throw new Error("预览图解码失败");
+        }
+        if (imgEl) {
+          const allSpritesReady = Boolean(decodedPlate) && draggableBoxes.length > 0 && decodedSprites.every(Boolean);
           postCapPreviewData = {
             dataUrl: decodedMain,
             plateDataUrl: decodedPlate || "",
             boxes,
             spriteUrlsReady: allSpritesReady,
           };
-          resetCaptionPendingDrop();
+          resetCaptionPendingDrop({ restoreComposite: false });
           imgEl.src = decodedMain;
           if (spriteWrap) {
             spriteWrap.hidden = true;
@@ -1335,6 +1477,7 @@
       } catch (err) {
         if (
           err?.name === "AbortError" ||
+          localAbort.signal.aborted ||
           mySeq !== postCapPreviewSeq ||
           state.postCapTargetId !== targetId ||
           !$("#post-caption-dialog")?.open ||
@@ -1342,9 +1485,12 @@
           isDraggingCaptionBox
         ) return;
         postCapPreviewData = null;
-        resetCaptionPendingDrop();
+        resetCaptionPendingDrop({ restoreComposite: false });
         if (spriteWrap) { spriteWrap.hidden = true; spriteWrap.textContent = ""; }
-        if (imgEl) imgEl.src = origUrl;
+        if (imgEl) {
+          if (origUrl) imgEl.src = origUrl;
+          else imgEl.removeAttribute("src");
+        }
         state.postCapPreviewBoxes = [];
         renderCaptionHitboxes([]);
         // UI-09: Surface preview errors clearly instead of silently swallowing them over a fallback demo image
@@ -1376,12 +1522,14 @@
       showToast("正在合成配字，请稍候完成后再切换作品");
       return;
     }
+    const capDlg = $("#post-caption-dialog");
     const w = findWorkById(workId);
-    if (!w) return;
+    if (!capDlg || !w || !w.item) return;
     const stageVid = $("#stage-video");
     if (stageVid && !stageVid.paused) stageVid.pause();
     const detailVid = $("#work-detail-video");
     if (detailVid && !detailVid.paused) detailVid.pause();
+    closeCaptionFlyouts();
     cancelCaptionPreview();
     _resetCaptionDragState();
     state.postCapPendingCloseAfterApply = false;
@@ -1398,7 +1546,7 @@
     state.postCapPreviewBoxes = [];
     state.postCapSelection = null;
     postCapPreviewData = null;
-    resetCaptionPendingDrop();
+    resetCaptionPendingDrop({ restoreComposite: false });
     ["#text-color-custom-panel", "#accent-color-custom-panel"].forEach((s) => { const p = $(s); if (p) p.hidden = true; });
     ["#text-color-custom-toggle", "#accent-color-custom-toggle"].forEach((s) => { const b = $(s); if (b) b.setAttribute("aria-expanded", "false"); });
     const spWrap = $("#post-caption-sprites");
@@ -1408,8 +1556,7 @@
     const ovEl = $("#post-caption-overlay");
     if (ovEl) { ovEl.hidden = true; ovEl.textContent = ""; }
 
-    const capDlg = $("#post-caption-dialog");
-    if (capDlg && !capDlg.dataset.coreHooksBound) {
+    if (!capDlg.dataset.coreHooksBound) {
       capDlg.dataset.coreHooksBound = "1";
       capDlg.addEventListener("close", releaseCaptionDialogMemory);
       capDlg.addEventListener("cancel", (ev) => {
@@ -1425,24 +1572,17 @@
     }
     clearInlineModalError("caption-inline-error");
     const coverUrl = _getWorkCaptionCoverUrl(w.item);
-    $("#post-caption-img").src = coverUrl;
-
-    const batchWrap = $("#post-caption-batch-wrap");
-    const batchSwitch = $("#post-caption-apply-all-switch");
-    const batchLabel = $("#post-caption-apply-all-label");
-    if (batchWrap && batchSwitch && batchLabel) {
-      const showBatch = state.postCapBatchIds.length >= 2;
-      batchWrap.hidden = !showBatch;
-      batchSwitch.checked = state.postCapApplyAll;
-      batchLabel.textContent = state.postCapBatchContext === "group"
-        ? `同步应用到本组 ${state.postCapBatchIds.length} 张`
-        : `同步应用到已选 ${state.postCapBatchIds.length} 张`;
+    const capImg = $("#post-caption-img");
+    if (capImg) {
+      if (coverUrl) capImg.src = coverUrl;
+      else capImg.removeAttribute("src");
     }
+
     syncCaptionBatchUI();
 
     renderCaptionPhraseCats();
     renderCaptionPhrases();
-    openDialogModal($("#post-caption-dialog"));
+    openDialogModal(capDlg);
     syncPostCaptionModal(true, 0);
   }
 
@@ -1450,6 +1590,7 @@
     const draft = state.postCapDraft;
     if (!draft) return;
     const layer = getActiveCaptionLayer();
+    if (!layer) return;
     const isPrimary = state.postCapActiveLayerIndex === 0;
     const meta = getCaptionStyleMeta(layer.style);
 
@@ -1457,14 +1598,15 @@
     state.postCapText = draft.text;
 
     renderCaptionLayerBar();
-    const hasExtraActive = draft.extraLayers.some((l) => l && l.style !== "none");
+    const extras = Array.isArray(draft.extraLayers) ? draft.extraLayers : [];
+    const hasExtraActive = extras.some((l) => l && l.style !== "none");
     if (state.postCapActiveLayerIndex === 0 && draft.style === "none" && hasExtraActive && !lastPrimaryWasNone) {
       showToast("主层已设为无配字，其他文字图层仍会保留；如需全部清空请点「恢复无字」");
     }
     lastPrimaryWasNone = draft.style === "none";
     const layerTag = $("#caption-editing-layer-label");
     if (layerTag) {
-      const hasMultiple = draft.extraLayers.length >= 1;
+      const hasMultiple = extras.length >= 1;
       if (state.postCapActiveLayerIndex === 0 && draft.style === "none" && hasExtraActive) {
         layerTag.hidden = false;
         layerTag.textContent = "主层无配字 · 仍保留其他图层";
@@ -1591,9 +1733,10 @@
       if (scaleVal) scaleVal.textContent = `${scalePct}%`;
 
       const strokeInput = $("#post-caption-stroke");
-      const strokePct = Math.round((Number.isFinite(Number(layer.strokeScale)) ? Number(layer.strokeScale) : (meta.defaultStrokeScale ?? 0)) * 100);
+      const rawStroke = _toFiniteCaptionNum(layer.strokeScale, meta.defaultStrokeScale ?? 0);
+      const strokePct = Math.max(0, Math.min(250, Math.round(rawStroke * 100)));
       if (strokeInput) {
-        strokeInput.value = String(Math.max(0, Math.min(250, strokePct)));
+        strokeInput.value = String(strokePct);
         syncRangeTrackVars(strokeInput);
       }
       const strokeVal = $("#post-caption-stroke-val");
@@ -1622,9 +1765,9 @@
       const hideOpacity = layer.style === "topstroke" || layer.style === "meme_duet";
       if (opRow) opRow.hidden = hideOpacity;
       const opInput = $("#post-caption-opacity");
-      const opPct = Math.round((Number(layer.bgOpacity ?? meta.defaultBgOpacity)) * 100);
+      const opPct = Math.max(0, Math.min(100, Math.round(_toFiniteCaptionNum(layer.bgOpacity, meta.defaultBgOpacity) * 100)));
       if (opInput) {
-        opInput.value = String(Math.max(0, Math.min(100, opPct)));
+        opInput.value = String(opPct);
         syncRangeTrackVars(opInput);
       }
       const opVal = $("#post-caption-opacity-val");
@@ -1644,6 +1787,10 @@
     const applySpan = applyBtn?.querySelector("span") || applyBtn;
     const prevBtnText = applySpan ? applySpan.textContent : "";
     let transcodeIncremented = false;
+    let applySucceeded = false;
+    let shouldCloseAfterApply = false;
+    let postApplySyncIds = null;
+    let postApplyToastMsg = "";
 
     try {
       _setApplyingCaption(true);
@@ -1651,7 +1798,9 @@
       cancelCaptionPreview();
       clearInlineModalError("caption-inline-error");
 
-      const batchIds = [...(state.postCapBatchIds || [])];
+      const batchIds = Array.isArray(state.postCapBatchIds)
+        ? [...new Set(state.postCapBatchIds.filter((id) => Boolean(findWorkById(id))))]
+        : [];
       const useBatch = Boolean(state.postCapApplyAll && batchIds.length >= 2);
       if (applyBtn) applyBtn.disabled = true;
       if (clearBtn) clearBtn.disabled = true;
@@ -1676,13 +1825,14 @@
           timeoutMs: hasVideoTarget ? 180000 : 60000,
           body: JSON.stringify({ workIds: batchIds, ...payload }),
         });
-        const items = Array.isArray(res.items) ? res.items : [];
+        const items = Array.isArray(res?.items) ? res.items : [];
         items.forEach((updatedItem) => {
+          if (!updatedItem || !updatedItem.id) return;
           const w = findWorkById(updatedItem.id);
           if (w) Object.assign(w.item, updatedItem);
         });
-        const updatedCount = Number.isFinite(Number(res.updated)) ? Number(res.updated) : items.length;
-        const skippedIds = Array.isArray(res.skippedIds) ? res.skippedIds : [];
+        const updatedCount = _toFiniteCaptionNum(res?.updated, items.length);
+        const skippedIds = Array.isArray(res?.skippedIds) ? res.skippedIds : [];
         if (updatedCount === 0) {
           const msg = skippedIds.length > 0
             ? `未能更新任何作品（${skippedIds.length} 张作品已不存在或已跳过）`
@@ -1699,28 +1849,22 @@
           state.detailShowOrig = false;
           syncWorkDetailDialog();
         }
-        if (state.postCapTargetId === targetId) {
-          _setApplyingCaption(false);
-          await closeDialogSmooth($("#post-caption-dialog"), { force: true });
-        }
-        if (typeof broadcastSyncEvent === "function") {
-          broadcastSyncEvent("sessions_changed", { workIds: items.map((it) => it.id) });
-        }
+        applySucceeded = true;
+        shouldCloseAfterApply = state.postCapTargetId === targetId;
+        postApplySyncIds = items.filter((it) => it && it.id).map((it) => it.id);
         const skipNote = skippedIds.length > 0 ? `（另有 ${skippedIds.length} 张已跳过）` : "";
-        showToast(
-          payload.captionConfig
-            ? `已批量为 ${updatedCount} 张作品合成配字${skipNote}`
-            : `已批量清除 ${updatedCount} 张作品的配字${skipNote}`
-        );
+        postApplyToastMsg = payload.captionConfig
+          ? `已批量为 ${updatedCount} 张作品合成配字${skipNote}`
+          : `已批量清除 ${updatedCount} 张作品的配字${skipNote}`;
       } else {
         const updated = await apiJson(`/api/works/${encodeURIComponent(targetId)}/caption`, {
           method: "POST",
           timeoutMs: hasVideoTarget ? 180000 : 60000,
           body: JSON.stringify(payload),
         });
-        const resolvedId = updated.id || targetId;
+        const resolvedId = updated?.id || targetId;
         const w = findWorkById(resolvedId);
-        if (w) Object.assign(w.item, updated);
+        if (w && updated && typeof updated === "object") Object.assign(w.item, updated);
         lastMultiStageSig = "";
         lastWorksRenderSig = "";
         renderHistory();
@@ -1729,17 +1873,13 @@
           state.detailShowOrig = false;
           syncWorkDetailDialog();
         }
-        if (state.postCapTargetId === targetId) {
-          _setApplyingCaption(false);
-          await closeDialogSmooth($("#post-caption-dialog"), { force: true });
-        }
-        if (typeof broadcastSyncEvent === "function") {
-          broadcastSyncEvent("sessions_changed", { workIds: [resolvedId] });
-        }
-        if (isVideoWork(updated)) {
-          showToast(updated.captionedVideo ? "已合成视频配字（下载即为带字视频）" : "已清除视频配字");
+        applySucceeded = true;
+        shouldCloseAfterApply = state.postCapTargetId === targetId;
+        postApplySyncIds = [resolvedId];
+        if (updated && isVideoWork(updated)) {
+          postApplyToastMsg = updated.captionedVideo ? "已合成视频配字（下载即为带字视频）" : "已清除视频配字";
         } else {
-          showToast(updated.captionedImage ? "已合成后期配字（下载即为带字成图）" : "已清除后期配字");
+          postApplyToastMsg = updated?.captionedImage ? "已合成后期配字（下载即为带字成图）" : "已清除后期配字";
         }
       }
     } catch (err) {
@@ -1769,9 +1909,18 @@
         if ($("#post-caption-dialog")?.open) {
           closeDialogSmooth($("#post-caption-dialog"), { force: true });
         }
-      } else if ($("#post-caption-dialog")?.open && state.postCapTargetId === targetId) {
+      } else if (!shouldCloseAfterApply && $("#post-caption-dialog")?.open && state.postCapTargetId === targetId) {
         syncCaptionBatchUI({ preserveError: true });
       }
+    }
+    if (shouldCloseAfterApply && state.postCapTargetId === targetId) {
+      closeDialogSmooth($("#post-caption-dialog"), { force: true });
+    }
+    if (applySucceeded) {
+      if (postApplySyncIds && typeof broadcastSyncEvent === "function") {
+        broadcastSyncEvent("sessions_changed", { workIds: postApplySyncIds });
+      }
+      if (postApplyToastMsg) showToast(postApplyToastMsg);
     }
   }
 

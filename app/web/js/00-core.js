@@ -382,7 +382,8 @@
 
   function utf16ToCpOffset(str, utf16Idx) {
     const s = String(str || "");
-    const target = Math.max(0, Math.min(s.length, utf16Idx));
+    const rawIdx = Number(utf16Idx);
+    const target = Number.isFinite(rawIdx) ? Math.max(0, Math.min(s.length, rawIdx)) : 0;
     let cp = 0;
     for (let i = 0; i < target; ) {
       const code = s.codePointAt(i);
@@ -394,9 +395,11 @@
 
   function cpToUtf16Offset(str, cpIdx) {
     const s = String(str || "");
+    const rawCp = Number(cpIdx);
+    const target = Number.isFinite(rawCp) ? Math.max(0, rawCp) : 0;
     let cp = 0;
     let i = 0;
-    while (i < s.length && cp < cpIdx) {
+    while (i < s.length && cp < target) {
       const code = s.codePointAt(i);
       i += code > 0xFFFF ? 2 : 1;
       cp += 1;
@@ -422,7 +425,12 @@
       const e = Math.max(0, Math.min(len, seg.end));
       if (s >= e) continue;
 
-      const hasScale = seg.scale !== undefined && seg.scale !== null && Number.isFinite(Number(seg.scale));
+      const hasScale =
+        seg.scale !== undefined &&
+        seg.scale !== null &&
+        typeof seg.scale !== "boolean" &&
+        String(seg.scale).trim() !== "" &&
+        Number.isFinite(Number(seg.scale));
       const scaleVal = hasScale ? Math.max(0.4, Math.min(2.5, Number(seg.scale))) : null;
 
       let hasColor = false;
@@ -527,10 +535,11 @@
     const leadCp = leadMatch ? cpLen(leadMatch[0]) : 0;
     const tLen = cpLen(trimmed);
     const shifted = rawSpans
+      .filter((sp) => sp && typeof sp === "object" && Number.isInteger(sp.start) && Number.isInteger(sp.end))
       .map((sp) => {
         const item = {
-          start: Math.max(0, Math.min(tLen, (sp.start || 0) - leadCp)),
-          end: Math.max(0, Math.min(tLen, (sp.end || 0) - leadCp)),
+          start: Math.max(0, Math.min(tLen, sp.start - leadCp)),
+          end: Math.max(0, Math.min(tLen, sp.end - leadCp)),
           scale: sp.scale,
         };
         if (sp.color) item.color = sp.color;
@@ -571,6 +580,7 @@
       next.push(entry);
     };
     for (const sp of spans) {
+      if (!sp || typeof sp !== "object" || !Number.isInteger(sp.start) || !Number.isInteger(sp.end)) continue;
       const s = sp.start;
       const e = sp.end;
       if (e <= prefix) {
@@ -763,26 +773,38 @@
   async function apiJson(url, options = {}) {
     const { timeoutMs = DEFAULT_API_TIMEOUT_MS, signal: externalSignal, headers, ...restOpts } = options || {};
     const merged = _createMergedTimeoutSignal(externalSignal, timeoutMs);
+    const isFormData = typeof FormData !== "undefined" && restOpts.body instanceof FormData;
+    const baseHeaders = isFormData ? {} : { "Content-Type": "application/json" };
     const opts = {
-      headers: { "Content-Type": "application/json", ...(headers || {}) },
+      headers: { ...baseHeaders, ...(headers || {}) },
       ...restOpts,
       signal: merged.signal,
     };
     try {
       const resp = await fetch(url, opts);
-      const data = await resp.json().catch(() => ({}));
+      let data;
+      try {
+        data = await resp.json();
+      } catch (parseErr) {
+        if (merged.didTimeout() || externalSignal?.aborted || parseErr?.name === "AbortError") {
+          throw parseErr;
+        }
+        data = {};
+      }
+      const obj = data && typeof data === "object" ? data : {};
       if (!resp.ok) {
-        const err = new Error(data.error || `请求失败（HTTP ${resp.status}）`);
+        const err = new Error(obj.error || `请求失败（HTTP ${resp.status}）`);
         err.status = resp.status;
-        err.category = data.errorCategory || data.error_category || "";
-        err.traceIds = data.traceIds || data.trace_ids || null;
-        err.data = data;
+        err.category = obj.errorCategory || obj.error_category || "";
+        err.traceIds = obj.traceIds || obj.trace_ids || null;
+        err.data = obj;
         throw err;
       }
       return data;
     } catch (err) {
-      if (merged.didTimeout()) {
+      if (merged.didTimeout() && !externalSignal?.aborted) {
         const timeoutErr = new Error("请求超时，请检查本地服务或网络连接后重试");
+        timeoutErr.name = "TimeoutError";
         timeoutErr.category = "timeout";
         timeoutErr.isTimeout = true;
         timeoutErr.traceIds = null;
@@ -818,20 +840,55 @@
     return false;
   }
 
+  let _wakeLockPending = null;
+  let _wakeLockEpoch = 0;
+
   async function acquireWakeLockIfEnabled() {
-    if (serverSettings.prevent_sleep === false || !navigator.wakeLock?.request) return;
+    if (
+      serverSettings.prevent_sleep === false ||
+      !navigator.wakeLock?.request ||
+      document.visibilityState !== "visible"
+    ) {
+      return;
+    }
+    if (wakeLockSentinel) return;
+    if (_wakeLockPending) {
+      await _wakeLockPending;
+      return;
+    }
+    const myEpoch = _wakeLockEpoch;
+    const pending = (async () => {
+      try {
+        const sentinel = await navigator.wakeLock.request("screen");
+        if (
+          myEpoch !== _wakeLockEpoch ||
+          serverSettings.prevent_sleep === false ||
+          document.visibilityState !== "visible"
+        ) {
+          try { await sentinel.release(); } catch (_) {}
+          return;
+        }
+        wakeLockSentinel = sentinel;
+        sentinel.addEventListener("release", () => {
+          if (wakeLockSentinel === sentinel) wakeLockSentinel = null;
+        });
+      } catch (_) {}
+    })();
+    _wakeLockPending = pending;
     try {
-      if (!wakeLockSentinel) {
-        wakeLockSentinel = await navigator.wakeLock.request("screen");
-        wakeLockSentinel.addEventListener("release", () => { wakeLockSentinel = null; });
-      }
-    } catch (_) {}
+      await pending;
+    } finally {
+      if (_wakeLockPending === pending) _wakeLockPending = null;
+    }
   }
 
   async function releaseWakeLock() {
-    if (!wakeLockSentinel) return;
-    try { await wakeLockSentinel.release(); } catch (_) {}
+    _wakeLockEpoch += 1;
+    _wakeLockPending = null;
+    const sentinel = wakeLockSentinel;
     wakeLockSentinel = null;
+    if (!sentinel) return;
+    try { await sentinel.release(); } catch (_) {}
   }
 
   function releaseWakeLockIfIdle() {
@@ -871,6 +928,56 @@
     return true;
   }
 
+  let _sessionsSyncSeq = 0;
+  let _settingsSyncSeq = 0;
+
+  function _applyFreshSessionsSnapshot(freshSessions, removedWorkIds = []) {
+    if (typeof pruneDeletedRunAndWorkState === "function") {
+      pruneDeletedRunAndWorkState(removedWorkIds, freshSessions);
+    }
+    mergeSessionsFromServer(freshSessions);
+    if (!sessions.length) {
+      state.activeSessionId = null;
+    } else if (!sessions.some((s) => s.id === state.activeSessionId)) {
+      state.activeSessionId = sessions[0].id;
+      if (typeof loadSessionIntoState === "function") loadSessionIntoState(sessions[0], { preserveDraft: false });
+    }
+    lastMultiStageSig = "";
+    lastWorksRenderSig = "";
+    if (typeof renderHistory === "function") renderHistory();
+    if (typeof syncStudioUI === "function") syncStudioUI();
+    if (state.view === "works" && typeof renderWorksView === "function") renderWorksView();
+    if ($("#work-detail-dialog")?.open && typeof syncWorkDetailDialog === "function") syncWorkDetailDialog();
+  }
+
+  function _applyFreshSettingsSnapshot(freshSettings, freshEnv) {
+    // Evaluate per-section dirty states against the OLD baseline before overwriting serverSettings
+    const dirtyLocal = typeof isSettingsDirty === "function" ? isSettingsDirty("local") : false;
+    const dirtyCloud = typeof isSettingsDirty === "function" ? isSettingsDirty("cloud") : false;
+    const dirtyVideo = typeof isSettingsDirty === "function" ? isSettingsDirty("video") : false;
+    if (freshSettings) {
+      if (typeof applyServerSettingsToUI === "function") {
+        applyServerSettingsToUI(freshSettings, { broadcast: false });
+      } else {
+        serverSettings = freshSettings;
+        if (freshSettings.color_scheme && typeof applyScheme === "function") {
+          applyScheme(freshSettings.color_scheme, false, { broadcast: false });
+        }
+        if (freshSettings.channel && (freshSettings.channel === "local_qwen" || freshSettings.channel === "cloud_ref")) {
+          state.channel = freshSettings.channel;
+        }
+      }
+    }
+    if (freshEnv) environment = freshEnv;
+    if (typeof syncEnvironmentUI === "function") {
+      syncEnvironmentUI({
+        hydrateLocal: !dirtyLocal,
+        hydrateCloud: !dirtyCloud,
+        hydrateVideo: !dirtyVideo,
+      });
+    }
+  }
+
   async function _processCrossTabSyncEvent(msg) {
     const t = msg.type;
     if (t === "scheme_changed" && msg.payload?.scheme) {
@@ -884,21 +991,10 @@
       msg.payload.restoredWorkIds.forEach((id) => state.deletedWorkIds.delete(id));
     }
     if (t === "sessions_changed" || t === "works_deleted" || t === "trash_changed") {
+      const seq = ++_sessionsSyncSeq;
       const resSess = await apiJson("/api/sessions", { timeoutMs: 15000 }).catch(() => null);
-      if (resSess && Array.isArray(resSess.sessions)) {
-        if (typeof pruneDeletedRunAndWorkState === "function") {
-          pruneDeletedRunAndWorkState(msg.payload?.workIds || [], resSess.sessions);
-        }
-        mergeSessionsFromServer(resSess.sessions);
-        if (sessions.length && !sessions.some((s) => s.id === state.activeSessionId)) {
-          state.activeSessionId = sessions[0].id;
-          if (typeof loadSessionIntoState === "function") loadSessionIntoState(sessions[0], { preserveDraft: false });
-        }
-        lastMultiStageSig = "";
-        lastWorksRenderSig = "";
-        if (typeof renderHistory === "function") renderHistory();
-        if (typeof syncStudioUI === "function") syncStudioUI();
-        if ($("#work-detail-dialog")?.open && typeof syncWorkDetailDialog === "function") syncWorkDetailDialog();
+      if (seq === _sessionsSyncSeq && resSess && Array.isArray(resSess.sessions)) {
+        _applyFreshSessionsSnapshot(resSess.sessions, msg.payload?.workIds || []);
       }
       if (typeof refreshTrashPanelIfOpen === "function") {
         refreshTrashPanelIfOpen();
@@ -907,34 +1003,13 @@
       }
     }
     if (t === "settings_changed") {
+      const seq = ++_settingsSyncSeq;
       const [freshSettings, freshEnv] = await Promise.all([
         apiJson("/api/settings", { timeoutMs: 15000 }).catch(() => null),
         apiJson("/api/setup/inspect", { timeoutMs: 15000 }).catch(() => null),
       ]);
-      // Evaluate per-section dirty states against the OLD baseline before overwriting serverSettings
-      const dirtyLocal = typeof isSettingsDirty === "function" ? isSettingsDirty("local") : false;
-      const dirtyCloud = typeof isSettingsDirty === "function" ? isSettingsDirty("cloud") : false;
-      const dirtyVideo = typeof isSettingsDirty === "function" ? isSettingsDirty("video") : false;
-      if (freshSettings) {
-        if (typeof applyServerSettingsToUI === "function") {
-          applyServerSettingsToUI(freshSettings, { broadcast: false });
-        } else {
-          serverSettings = freshSettings;
-          if (freshSettings.color_scheme && typeof applyScheme === "function") {
-            applyScheme(freshSettings.color_scheme, false, { broadcast: false });
-          }
-          if (freshSettings.channel && (freshSettings.channel === "local_qwen" || freshSettings.channel === "cloud_ref")) {
-            state.channel = freshSettings.channel;
-          }
-        }
-      }
-      if (freshEnv) environment = freshEnv;
-      if (typeof syncEnvironmentUI === "function") {
-        syncEnvironmentUI({
-          hydrateLocal: !dirtyLocal,
-          hydrateCloud: !dirtyCloud,
-          hydrateVideo: !dirtyVideo,
-        });
+      if (seq === _settingsSyncSeq && (freshSettings || freshEnv)) {
+        _applyFreshSettingsSnapshot(freshSettings, freshEnv);
       }
     }
     if (t === "recovery_changed" && typeof loadRecoveryJobs === "function") {
@@ -961,7 +1036,16 @@
     if (!msg || typeof msg !== "object" || msg.sender === TAB_INSTANCE_ID) return;
     if (!_recordSyncKey(msg)) return;
     const t = msg.type;
-    const existing = syncEventQueue.find((m) => m.type === t);
+    let existingIdx = -1;
+    for (let i = syncEventQueue.length - 1; i >= 0; i -= 1) {
+      if (syncEventQueue[i].type === t) {
+        existingIdx = i;
+        break;
+      }
+    }
+    const hasInterveningConflict = existingIdx >= 0 && (t === "works_deleted" || t === "trash_changed") &&
+      syncEventQueue.slice(existingIdx + 1).some((m) => m.type === "works_deleted" || m.type === "trash_changed");
+    const existing = existingIdx >= 0 && !hasInterveningConflict ? syncEventQueue[existingIdx] : null;
     if (existing) {
       if (t === "works_deleted") {
         const mergedIds = new Set([
@@ -1020,47 +1104,18 @@
       if (now - lastTabSyncAt < 3000) return;
       lastTabSyncAt = now;
       if (hasAnyLongRunningTask()) acquireWakeLockIfEnabled();
+      const sessSeq = ++_sessionsSyncSeq;
+      const settingsSeq = ++_settingsSyncSeq;
       const [resSess, freshSettings, freshEnv] = await Promise.all([
         apiJson("/api/sessions", { timeoutMs: 15000 }).catch(() => null),
         apiJson("/api/settings", { timeoutMs: 15000 }).catch(() => null),
         apiJson("/api/setup/inspect", { timeoutMs: 15000 }).catch(() => null),
       ]);
-      if (resSess && Array.isArray(resSess.sessions)) {
-        mergeSessionsFromServer(resSess.sessions);
-        if (sessions.length && !sessions.some((s) => s.id === state.activeSessionId)) {
-          state.activeSessionId = sessions[0].id;
-          if (typeof loadSessionIntoState === "function") loadSessionIntoState(sessions[0], { preserveDraft: false });
-        }
-        lastMultiStageSig = "";
-        if (typeof renderHistory === "function") renderHistory();
-        if (typeof syncStudioUI === "function") syncStudioUI();
+      if (sessSeq === _sessionsSyncSeq && resSess && Array.isArray(resSess.sessions)) {
+        _applyFreshSessionsSnapshot(resSess.sessions, []);
       }
-      if (freshSettings || freshEnv) {
-        // Evaluate per-section dirty states against the OLD baseline before overwriting serverSettings
-        const dirtyLocal = typeof isSettingsDirty === "function" ? isSettingsDirty("local") : false;
-        const dirtyCloud = typeof isSettingsDirty === "function" ? isSettingsDirty("cloud") : false;
-        const dirtyVideo = typeof isSettingsDirty === "function" ? isSettingsDirty("video") : false;
-        if (freshSettings) {
-          if (typeof applyServerSettingsToUI === "function") {
-            applyServerSettingsToUI(freshSettings, { broadcast: false });
-          } else {
-            serverSettings = freshSettings;
-            if (freshSettings.color_scheme && typeof applyScheme === "function") {
-              applyScheme(freshSettings.color_scheme, false, { broadcast: false });
-            }
-            if (freshSettings.channel && (freshSettings.channel === "local_qwen" || freshSettings.channel === "cloud_ref")) {
-              state.channel = freshSettings.channel;
-            }
-          }
-        }
-        if (freshEnv) environment = freshEnv;
-        if (typeof syncEnvironmentUI === "function") {
-          syncEnvironmentUI({
-            hydrateLocal: !dirtyLocal,
-            hydrateCloud: !dirtyCloud,
-            hydrateVideo: !dirtyVideo,
-          });
-        }
+      if (settingsSeq === _settingsSyncSeq && (freshSettings || freshEnv)) {
+        _applyFreshSettingsSnapshot(freshSettings, freshEnv);
       }
     });
     window.addEventListener("beforeunload", (ev) => {
@@ -1591,6 +1646,13 @@
     };
   }
 
+  function _finiteOr(val, fallback) {
+    if (val === null || val === undefined || typeof val === "boolean") return fallback;
+    if (typeof val === "string" && val.trim() === "") return fallback;
+    const n = Number(val);
+    return Number.isFinite(n) ? n : fallback;
+  }
+
   function cloneCaptionConfig(rawCfg, fallbackStyle = "none", fallbackText = "") {
     const src = rawCfg && typeof rawCfg === "object" ? rawCfg : {};
     const style = normalizeCaptionStyleId(src.style || fallbackStyle || "none");
@@ -1607,21 +1669,21 @@
             text: lText,
             fontFamily: ["sans", "serif", "kaiti", "modern"].includes(l?.fontFamily) ? l.fontFamily : lb.fontFamily,
             fontBold: Boolean(l?.fontBold),
-            fontScale: Number.isFinite(Number(l?.fontScale)) ? Math.max(0.5, Math.min(2.0, Number(l.fontScale))) : 1.0,
+            fontScale: Math.max(0.5, Math.min(2.0, _finiteOr(l?.fontScale, 1.0))),
             align: ["left", "center", "right"].includes(l?.align) ? l.align : lb.align,
-            posX: Number.isFinite(Number(l?.posX)) ? Math.max(0, Math.min(1, Number(l.posX))) : lb.posX,
-            posY: Number.isFinite(Number(l?.posY)) ? Math.max(0, Math.min(1, Number(l.posY))) : lb.posY,
+            posX: Math.max(0, Math.min(1, _finiteOr(l?.posX, lb.posX))),
+            posY: Math.max(0, Math.min(1, _finiteOr(l?.posY, lb.posY))),
             textColor: /^#[0-9a-fA-F]{6}$/.test(String(l?.textColor || "")) ? String(l.textColor).toUpperCase() : "",
             accentColor: /^#[0-9a-fA-F]{6}$/.test(String(l?.accentColor || "")) ? String(l.accentColor).toUpperCase() : "",
-            bgOpacity: Number.isFinite(Number(l?.bgOpacity)) ? Math.max(0, Math.min(1, Number(l.bgOpacity))) : lb.bgOpacity,
-            strokeScale: Number.isFinite(Number(l?.strokeScale)) ? Math.max(0, Math.min(2.5, Number(l.strokeScale))) : lb.strokeScale,
+            bgOpacity: Math.max(0, Math.min(1, _finiteOr(l?.bgOpacity, lb.bgOpacity))),
+            strokeScale: Math.max(0, Math.min(2.5, _finiteOr(l?.strokeScale, lb.strokeScale))),
             textDir: l?.textDir === "vertical" ? "vertical" : "horizontal",
             tailDir: ["down-left", "down-right", "up-left", "up-right", "none"].includes(l?.tailDir) ? l.tailDir : "down-left",
             textSpans: normalizeClientSpans(l?.textSpans, lText),
           };
         })
       : [];
-    const mainText = src.text !== undefined ? String(src.text || "") : String(fallbackText || "");
+    const mainText = src.text !== undefined && src.text !== null ? String(src.text) : String(fallbackText || "");
     const mainSub = String(src.subText || "");
     return {
       style,
@@ -1629,14 +1691,14 @@
       subText: mainSub,
       fontFamily: ["sans", "serif", "kaiti", "modern"].includes(src.fontFamily) ? src.fontFamily : base.fontFamily,
       fontBold: Boolean(src.fontBold),
-      fontScale: Number.isFinite(Number(src.fontScale)) ? Math.max(0.5, Math.min(2.0, Number(src.fontScale))) : 1.0,
+      fontScale: Math.max(0.5, Math.min(2.0, _finiteOr(src.fontScale, 1.0))),
       align: ["left", "center", "right"].includes(src.align) ? src.align : base.align,
-      posX: Number.isFinite(Number(src.posX)) ? Math.max(0, Math.min(1, Number(src.posX))) : base.posX,
-      posY: Number.isFinite(Number(src.posY)) ? Math.max(0, Math.min(1, Number(src.posY))) : base.posY,
+      posX: Math.max(0, Math.min(1, _finiteOr(src.posX, base.posX))),
+      posY: Math.max(0, Math.min(1, _finiteOr(src.posY, base.posY))),
       textColor: /^#[0-9a-fA-F]{6}$/.test(String(src.textColor || "")) ? String(src.textColor).toUpperCase() : "",
       accentColor: /^#[0-9a-fA-F]{6}$/.test(String(src.accentColor || "")) ? String(src.accentColor).toUpperCase() : "",
-      bgOpacity: Number.isFinite(Number(src.bgOpacity)) ? Math.max(0, Math.min(1, Number(src.bgOpacity))) : base.bgOpacity,
-      strokeScale: Number.isFinite(Number(src.strokeScale)) ? Math.max(0, Math.min(2.5, Number(src.strokeScale))) : base.strokeScale,
+      bgOpacity: Math.max(0, Math.min(1, _finiteOr(src.bgOpacity, base.bgOpacity))),
+      strokeScale: Math.max(0, Math.min(2.5, _finiteOr(src.strokeScale, base.strokeScale))),
       textDir: src.textDir === "vertical" ? "vertical" : "horizontal",
       frameMode: src.frameMode === "overlay" ? "overlay" : "append",
       tailDir: ["down-left", "down-right", "up-left", "up-right", "none"].includes(src.tailDir) ? src.tailDir : "down-left",
@@ -1667,14 +1729,14 @@
           text: resolved.text,
           fontFamily: l.fontFamily,
           fontBold: Boolean(l.fontBold),
-          fontScale: Math.max(0.5, Math.min(2.0, Number(l.fontScale) || 1.0)),
+          fontScale: Math.max(0.5, Math.min(2.0, _finiteOr(l.fontScale, 1.0))),
           align: l.align,
-          posX: Math.round(Math.max(0, Math.min(1, Number(l.posX))) * 10000) / 10000,
-          posY: Math.round(Math.max(0, Math.min(1, Number(l.posY))) * 10000) / 10000,
+          posX: Math.round(Math.max(0, Math.min(1, _finiteOr(l.posX, lDef.defaultPos[0]))) * 10000) / 10000,
+          posY: Math.round(Math.max(0, Math.min(1, _finiteOr(l.posY, lDef.defaultPos[1]))) * 10000) / 10000,
           textColor: l.textColor || "",
           accentColor: l.accentColor || "",
-          bgOpacity: Math.round(Math.max(0, Math.min(1, Number(l.bgOpacity))) * 1000) / 1000,
-          strokeScale: Math.round(Math.max(0, Math.min(2.5, Number.isFinite(Number(l.strokeScale)) ? Number(l.strokeScale) : (lDef.defaultStrokeScale ?? 0))) * 1000) / 1000,
+          bgOpacity: Math.round(Math.max(0, Math.min(1, _finiteOr(l.bgOpacity, lDef.defaultBgOpacity))) * 1000) / 1000,
+          strokeScale: Math.round(Math.max(0, Math.min(2.5, _finiteOr(l.strokeScale, lDef.defaultStrokeScale ?? 0))) * 1000) / 1000,
           textDir: l.textDir === "vertical" ? "vertical" : "horizontal",
           tailDir: l.tailDir || "down-left",
           textSpans: hasRealText ? trimSpansForPayload(l.text, l.textSpans) : [],
@@ -1699,14 +1761,14 @@
       subText: supportsSub ? resolvedPrimary.subText : "",
       fontFamily: cfg.fontFamily,
       fontBold: Boolean(cfg.fontBold),
-      fontScale: Math.max(0.5, Math.min(2.0, Number(cfg.fontScale) || 1.0)),
+      fontScale: Math.max(0.5, Math.min(2.0, _finiteOr(cfg.fontScale, 1.0))),
       align: cfg.align,
-      posX: Math.round(Math.max(0, Math.min(1, Number(cfg.posX))) * 10000) / 10000,
-      posY: Math.round(Math.max(0, Math.min(1, Number(cfg.posY))) * 10000) / 10000,
+      posX: Math.round(Math.max(0, Math.min(1, _finiteOr(cfg.posX, pDef.defaultPos[0]))) * 10000) / 10000,
+      posY: Math.round(Math.max(0, Math.min(1, _finiteOr(cfg.posY, pDef.defaultPos[1]))) * 10000) / 10000,
       textColor: cfg.textColor || "",
       accentColor: cfg.accentColor || "",
-      bgOpacity: Math.round(Math.max(0, Math.min(1, Number(cfg.bgOpacity))) * 1000) / 1000,
-      strokeScale: Math.round(Math.max(0, Math.min(2.5, Number.isFinite(Number(cfg.strokeScale)) ? Number(cfg.strokeScale) : (pDef.defaultStrokeScale ?? 0))) * 1000) / 1000,
+      bgOpacity: Math.round(Math.max(0, Math.min(1, _finiteOr(cfg.bgOpacity, pDef.defaultBgOpacity))) * 1000) / 1000,
+      strokeScale: Math.round(Math.max(0, Math.min(2.5, _finiteOr(cfg.strokeScale, pDef.defaultStrokeScale ?? 0))) * 1000) / 1000,
       textDir: cfg.textDir === "vertical" ? "vertical" : "horizontal",
       frameMode: cfg.frameMode === "overlay" ? "overlay" : "append",
       tailDir: cfg.tailDir || "down-left",

@@ -32,17 +32,17 @@
   --border-strong-dark: rgba(255, 255, 255, 0.15);
   --border-focus-light: rgba(15, 23, 42, 0.28);
   --border-focus-dark: rgba(255, 255, 255, 0.28);
-  --focus-ring-light: rgba(15, 23, 42, 0.2);
-  --focus-ring-dark: rgba(255, 255, 255, 0.22);
+  --focus-ring-light: rgba(15, 23, 42, 0.5);
+  --focus-ring-dark: rgba(255, 255, 255, 0.45);
   --focus-halo-light: rgba(15, 23, 42, 0.06);
   --focus-halo-dark: rgba(255, 255, 255, 0.07);
   --text-light: #141820;
   --text-dark: #eef2f6;
   --text-muted-light: #5c6677;
   --text-muted-dark: #929dab;
-  /* Single Unified Brand Milk-Yellow (#f2cf5b) for buttons & dark surfaces; crisp high-contrast gold on light surfaces */
+  /* Single Unified Brand Milk-Yellow (#f2cf5b) for buttons & dark surfaces; high-contrast deep gold (#8c6200, >= 4.5:1) on light surfaces */
   --brand-yellow: #f2cf5b;
-  --accent-light: #b07d00;
+  --accent-light: #8c6200;
   --accent-dark: var(--brand-yellow);
   --accent-bg-light: var(--brand-yellow);
   --accent-bg-dark: var(--brand-yellow);
@@ -65,7 +65,7 @@
   --seg-sub-fg-dark: #eef2f6;
   --switch-on-light: var(--brand-yellow);
   --switch-on-dark: var(--brand-yellow);
-  --ok-light: #15803d;
+  --ok-light: #166534;
   --ok-dark: #6dd47e;
   --amber-light: var(--brand-yellow);
   --amber-dark: var(--brand-yellow);
@@ -195,6 +195,96 @@
     --composer-focus-c1: var(--composer-focus-c1-dark);
     --composer-focus-c2: var(--composer-focus-c2-dark);
     --composer-slot-shadow-c: var(--composer-slot-shadow-c-dark);
+  }
+
+  @supports not (color: light-dark(white, black)) {
+    &:has(> head > meta[name="color-scheme"][content="light"]) {
+      --shell-bg: var(--shell-bg-light);
+      --canvas-bg: var(--canvas-bg-light);
+      --surface: var(--surface-light);
+      --surface-hover: var(--surface-hover-light);
+      --border: var(--border-light);
+      --border-strong: var(--border-strong-light);
+      --border-focus: var(--border-focus-light);
+      --focus-ring: var(--focus-ring-light);
+      --focus-halo: var(--focus-halo-light);
+      --text: var(--text-light);
+      --text-muted: var(--text-muted-light);
+      --accent: var(--accent-light);
+      --accent-bg: var(--accent-bg-light);
+      --accent-bg-hover: var(--accent-bg-hover-light);
+      --accent-fg: var(--accent-fg-light);
+      --seg-track-bg: var(--seg-track-bg-light);
+      --seg-active-bg: var(--seg-active-bg-light);
+      --seg-active-fg: var(--seg-active-fg-light);
+      --seg-active-shadow: var(--seg-active-shadow-light);
+      --seg-sub-bg: var(--seg-sub-bg-light);
+      --seg-sub-fg: var(--seg-sub-fg-light);
+      --switch-on: var(--switch-on-light);
+      --ok: var(--ok-light);
+      --amber: var(--amber-light);
+      --danger: var(--danger-light);
+      --canvas-shadow: var(--shadow-light);
+      --scrollbar-thumb: #9aa3b2;
+      --composer-tray-bg: var(--composer-tray-bg-light);
+      --composer-slot-bg: var(--composer-slot-bg-light);
+      --composer-slot-hover: var(--composer-slot-hover-light);
+      --composer-slot-active: var(--composer-slot-active-light);
+      --composer-main-bg: var(--composer-main-bg-light);
+      --composer-pill-bg: var(--composer-pill-bg-light);
+      --composer-pill-hover: var(--composer-pill-hover-light);
+      --composer-tile-bg: var(--composer-tile-bg-light);
+      --composer-shadow-c1: var(--composer-shadow-c1-light);
+      --composer-shadow-c2: var(--composer-shadow-c2-light);
+      --composer-focus-ring-c: var(--composer-focus-ring-c-light);
+      --composer-focus-c1: var(--composer-focus-c1-light);
+      --composer-focus-c2: var(--composer-focus-c2-light);
+      --composer-slot-shadow-c: var(--composer-slot-shadow-c-light);
+    }
+
+    &:has(> head > meta[name="color-scheme"][content="dark"]) {
+      --shell-bg: var(--shell-bg-dark);
+      --canvas-bg: var(--canvas-bg-dark);
+      --surface: var(--surface-dark);
+      --surface-hover: var(--surface-hover-dark);
+      --border: var(--border-dark);
+      --border-strong: var(--border-strong-dark);
+      --border-focus: var(--border-focus-dark);
+      --focus-ring: var(--focus-ring-dark);
+      --focus-halo: var(--focus-halo-dark);
+      --text: var(--text-dark);
+      --text-muted: var(--text-muted-dark);
+      --accent: var(--accent-dark);
+      --accent-bg: var(--accent-bg-dark);
+      --accent-bg-hover: var(--accent-bg-hover-dark);
+      --accent-fg: var(--accent-fg-dark);
+      --seg-track-bg: var(--seg-track-bg-dark);
+      --seg-active-bg: var(--seg-active-bg-dark);
+      --seg-active-fg: var(--seg-active-fg-dark);
+      --seg-active-shadow: var(--seg-active-shadow-dark);
+      --seg-sub-bg: var(--seg-sub-bg-dark);
+      --seg-sub-fg: var(--seg-sub-fg-dark);
+      --switch-on: var(--switch-on-dark);
+      --ok: var(--ok-dark);
+      --amber: var(--amber-dark);
+      --danger: var(--danger-dark);
+      --canvas-shadow: var(--shadow-dark);
+      --scrollbar-thumb: #4b5565;
+      --composer-tray-bg: var(--composer-tray-bg-dark);
+      --composer-slot-bg: var(--composer-slot-bg-dark);
+      --composer-slot-hover: var(--composer-slot-hover-dark);
+      --composer-slot-active: var(--composer-slot-active-dark);
+      --composer-main-bg: var(--composer-main-bg-dark);
+      --composer-pill-bg: var(--composer-pill-bg-dark);
+      --composer-pill-hover: var(--composer-pill-hover-dark);
+      --composer-tile-bg: var(--composer-tile-bg-dark);
+      --composer-shadow-c1: var(--composer-shadow-c1-dark);
+      --composer-shadow-c2: var(--composer-shadow-c2-dark);
+      --composer-focus-ring-c: var(--composer-focus-ring-c-dark);
+      --composer-focus-c1: var(--composer-focus-c1-dark);
+      --composer-focus-c2: var(--composer-focus-c2-dark);
+      --composer-slot-shadow-c: var(--composer-slot-shadow-c-dark);
+    }
   }
 
   @supports (color: light-dark(white, black)) {

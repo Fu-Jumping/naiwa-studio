@@ -26,15 +26,15 @@
   ];
 
   const GALLERY = [
-    { src: "assets/showcase/oil_pond_naiwa.webp", nameKey: "gallery.g0Name", styleKey: "gallery.g0Style" },
-    { src: "assets/showcase/azure_xiaonaiwa.webp", nameKey: "gallery.g1Name", styleKey: "gallery.g1Style" },
-    { src: "assets/showcase/felt_naidan.webp", nameKey: "gallery.g2Name", styleKey: "gallery.g2Style" },
-    { src: "assets/showcase/ramen_ukiyoe_naiwa.webp", nameKey: "gallery.g3Name", styleKey: "gallery.g3Style" },
-    { src: "assets/showcase/shuimo_naishu.webp", nameKey: "gallery.g4Name", styleKey: "gallery.g4Style" },
-    { src: "assets/showcase/picnic_group.webp", nameKey: "gallery.g5Name", styleKey: "gallery.g5Style" },
-    { src: "assets/showcase/shuimo_sunglasses_xiaonaiwa.webp", nameKey: "gallery.g6Name", styleKey: "gallery.g6Style" },
-    { src: "assets/showcase/clay_nap_naifen.webp", nameKey: "gallery.g7Name", styleKey: "gallery.g7Style" },
-    { src: "assets/showcase/riso_cafe_naiwa.webp", nameKey: "gallery.g8Name", styleKey: "gallery.g8Style" },
+    { src: "assets/showcase/oil_pond_naiwa.webp", nameKey: "gallery.g0Name", styleKey: "gallery.g0Style", altKey: "gallery.g0Alt" },
+    { src: "assets/showcase/azure_xiaonaiwa.webp", nameKey: "gallery.g1Name", styleKey: "gallery.g1Style", altKey: "gallery.g1Alt" },
+    { src: "assets/showcase/felt_naidan.webp", nameKey: "gallery.g2Name", styleKey: "gallery.g2Style", altKey: "gallery.g2Alt" },
+    { src: "assets/showcase/ramen_ukiyoe_naiwa.webp", nameKey: "gallery.g3Name", styleKey: "gallery.g3Style", altKey: "gallery.g3Alt" },
+    { src: "assets/showcase/shuimo_naishu.webp", nameKey: "gallery.g4Name", styleKey: "gallery.g4Style", altKey: "gallery.g4Alt" },
+    { src: "assets/showcase/picnic_group.webp", nameKey: "gallery.g5Name", styleKey: "gallery.g5Style", altKey: "gallery.g5Alt" },
+    { src: "assets/showcase/shuimo_sunglasses_xiaonaiwa.webp", nameKey: "gallery.g6Name", styleKey: "gallery.g6Style", altKey: "gallery.g6Alt" },
+    { src: "assets/showcase/clay_nap_naifen.webp", nameKey: "gallery.g7Name", styleKey: "gallery.g7Style", altKey: "gallery.g7Alt" },
+    { src: "assets/showcase/riso_cafe_naiwa.webp", nameKey: "gallery.g8Name", styleKey: "gallery.g8Style", altKey: "gallery.g8Alt" },
   ];
 
   const I18N = {
@@ -42,6 +42,7 @@
       "meta.title": "Naiwa Studio 奶蛙抽象梗图工作台",
       "meta.desc": "离线免费画高清奶家族梗图与表情包，三视图锁形象、不锁死背景、配字与生图分离。",
       "nav.aria": "主导航",
+      "nav.skip": "跳到正文",
       "nav.preview": "界面实拍",
       "nav.features": "核心亮点",
       "nav.gallery": "样图画廊",
@@ -78,22 +79,31 @@
       "gallery.desc": "全部由内置标准三视图与原创风格参考板直出，点击任意作品可放大查看。",
       "gallery.g0Name": "大奶蛙",
       "gallery.g0Style": "印象派厚涂",
+      "gallery.g0Alt": "大奶蛙 印象派厚涂池塘垂钓",
       "gallery.g1Name": "小奶蛙",
       "gallery.g1Style": "晴空微风",
+      "gallery.g1Alt": "小奶蛙 晴空微风湖面听歌",
       "gallery.g2Name": "奶蛋",
       "gallery.g2Style": "羊毛毡手作",
+      "gallery.g2Alt": "奶蛋 羊毛毡手作山坡晒太阳",
       "gallery.g3Name": "大奶蛙",
       "gallery.g3Style": "浮世绘木刻",
+      "gallery.g3Alt": "大奶蛙 浮世绘木刻深夜拉面摊",
       "gallery.g4Name": "奶鼠",
       "gallery.g4Style": "写意水墨",
+      "gallery.g4Alt": "奶鼠 写意水墨观远山",
       "gallery.g5Name": "大奶蛙与奶粉",
       "gallery.g5Style": "柔雾晨光多人同框",
+      "gallery.g5Alt": "大奶蛙与奶粉 柔雾晨光多人同框野餐",
       "gallery.g6Name": "小奶蛙",
       "gallery.g6Style": "写意水墨戴墨镜",
+      "gallery.g6Alt": "小奶蛙 写意水墨戴墨镜叉腰",
       "gallery.g7Name": "奶粉",
       "gallery.g7Style": "黏土定格打盹",
+      "gallery.g7Alt": "奶粉 黏土定格壁炉旁裹毛毯打盹",
       "gallery.g8Name": "大奶蛙",
       "gallery.g8Style": "孔版复古印咖啡馆",
+      "gallery.g8Alt": "大奶蛙 孔版复古印咖啡馆喝奶茶",
       "cast.title": "内置 8 位奶家族标准角色",
       "cast.desc": "每位角色都配好标准三视图，也支持在软件里两步自创专属新角色入库。",
       "cast.c0Name": "大奶蛙",
@@ -134,6 +144,7 @@
       "meta.title": "Naiwa Studio | Local Meme & Character Workbench",
       "meta.desc": "Generate crisp Naiwa family memes and stickers offline for free with reference-locked characters, unlocked backgrounds, and local caption rendering.",
       "nav.aria": "Primary navigation",
+      "nav.skip": "Skip to main content",
       "nav.preview": "Interface",
       "nav.features": "Features",
       "nav.gallery": "Gallery",
@@ -170,22 +181,31 @@
       "gallery.desc": "Generated directly from built-in turnaround sheets and original style boards. Click any image to inspect full size.",
       "gallery.g0Name": "Big Naiwa",
       "gallery.g0Style": "Impressionist Oil",
+      "gallery.g0Alt": "Big Naiwa fishing by a pond in impressionist oil style",
       "gallery.g1Name": "Little Naiwa",
       "gallery.g1Style": "Azure Horizon",
+      "gallery.g1Alt": "Little Naiwa listening to music by a bright lake",
       "gallery.g2Name": "Naidan",
       "gallery.g2Style": "Needle Felt Craft",
+      "gallery.g2Alt": "Naidan sunbathing on a hillside in needle felt craft style",
       "gallery.g3Name": "Big Naiwa",
       "gallery.g3Style": "Ukiyo-e Woodblock",
+      "gallery.g3Alt": "Big Naiwa at a late-night ramen stall in ukiyo-e woodblock style",
       "gallery.g4Name": "Naishu",
       "gallery.g4Style": "Ink Wash",
+      "gallery.g4Alt": "Naishu gazing at distant mountains in ink wash style",
       "gallery.g5Name": "Big Naiwa & Naifen",
       "gallery.g5Style": "Pastel Mist Group",
+      "gallery.g5Alt": "Big Naiwa and Naifen having a picnic in soft morning mist",
       "gallery.g6Name": "Little Naiwa",
       "gallery.g6Style": "Ink Wash Sunglasses",
+      "gallery.g6Alt": "Little Naiwa wearing sunglasses with hands on hips in ink wash style",
       "gallery.g7Name": "Naifen",
       "gallery.g7Style": "Clay Stop-Motion Nap",
+      "gallery.g7Alt": "Naifen napping wrapped in a blanket beside a fireplace in clay stop-motion style",
       "gallery.g8Name": "Big Naiwa",
       "gallery.g8Style": "Risograph Cafe",
+      "gallery.g8Alt": "Big Naiwa drinking milk tea in a risograph retro cafe",
       "cast.title": "8 built-in Naiwa family characters",
       "cast.desc": "Each character includes a standard turnaround sheet, and you can also create custom family members in two steps.",
       "cast.c0Name": "Big Naiwa",
@@ -228,6 +248,8 @@
   let currentPreviewIndex = 0;
   let currentGalleryIndex = 0;
   let lastTriggerEl = null;
+  let scrollLocked = false;
+  let backdropPointerDown = false;
 
   const headerEl = document.getElementById("site-header");
   const langButtons = Array.prototype.slice.call(document.querySelectorAll(".lang-btn"));
@@ -287,21 +309,39 @@
     }
   }
 
+  function lockPageScroll() {
+    if (scrollLocked) return;
+    const scrollbarGap = Math.max(0, window.innerWidth - rootEl.clientWidth);
+    rootEl.style.setProperty("--scrollbar-comp", scrollbarGap + "px");
+    rootEl.classList.add("is-lightbox-open");
+    scrollLocked = true;
+  }
+
+  function unlockPageScroll() {
+    if (!scrollLocked) return;
+    rootEl.classList.remove("is-lightbox-open");
+    rootEl.style.removeProperty("--scrollbar-comp");
+    scrollLocked = false;
+  }
+
   function updateLightboxContent() {
     const item = GALLERY[currentGalleryIndex];
     if (!item || !lightboxImage || !lightboxCaption) return;
     const label = formatGalleryLabel(currentGalleryIndex);
     lightboxImage.src = item.src;
-    lightboxImage.alt = label;
+    lightboxImage.alt = t(item.altKey) || label;
     lightboxCaption.textContent = label;
   }
 
   function openLightbox(index, triggerEl) {
     if (!lightbox || typeof lightbox.showModal !== "function") return;
-    lastTriggerEl = triggerEl || document.activeElement;
+    if (!lightbox.open) {
+      lastTriggerEl = triggerEl || document.activeElement;
+    }
     currentGalleryIndex = ((index % GALLERY.length) + GALLERY.length) % GALLERY.length;
     updateLightboxContent();
     if (!lightbox.open) {
+      lockPageScroll();
       lightbox.showModal();
     }
   }
@@ -355,14 +395,6 @@
           el.setAttribute(attr, val);
         }
       });
-    });
-
-    galleryButtons.forEach(function (btn) {
-      const idx = parseInt(btn.getAttribute("data-gallery-index") || "0", 10);
-      const img = btn.querySelector("img");
-      if (img && !isNaN(idx)) {
-        img.alt = formatGalleryLabel(idx);
-      }
     });
 
     setPreview(currentPreviewIndex, false);
@@ -432,13 +464,23 @@
   }
 
   if (lightbox) {
+    lightbox.addEventListener("pointerdown", function (ev) {
+      backdropPointerDown = ev.target === lightbox;
+    });
     lightbox.addEventListener("click", function (ev) {
-      if (ev.target === lightbox) {
+      if (ev.target === lightbox && backdropPointerDown) {
         closeLightbox();
       }
+      backdropPointerDown = false;
+    });
+    lightbox.addEventListener("cancel", function (ev) {
+      ev.preventDefault();
+      closeLightbox();
     });
     lightbox.addEventListener("close", function () {
-      if (lastTriggerEl && typeof lastTriggerEl.focus === "function") {
+      backdropPointerDown = false;
+      unlockPageScroll();
+      if (lastTriggerEl && document.contains(lastTriggerEl) && typeof lastTriggerEl.focus === "function") {
         lastTriggerEl.focus();
       }
       lastTriggerEl = null;

@@ -160,11 +160,36 @@
   gap: 8px;
 }
 
-.titlebar-right-group { gap: 10px; }
+.titlebar-left-group {
+  min-inline-size: 0;
+}
+
+.titlebar-right-group {
+  gap: 10px;
+  flex: 0 0 auto;
+}
 
 .view-title {
   font-weight: 600;
   font-size: 14px;
+  white-space: nowrap;
+}
+
+#open-engine-btn {
+  max-inline-size: 220px;
+  min-inline-size: 0;
+}
+
+#engine-label {
+  min-inline-size: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+@media (max-width: 960px) {
+  #open-engine-btn {
+    max-inline-size: 150px;
+  }
 }
 
 /* Compact Rounded-Rect Desktop Window Controls */
@@ -173,6 +198,7 @@
   align-items: center;
   gap: 4px;
   padding-inline-start: 4px;
+  flex: 0 0 auto;
 }
 
 .win-btn {
@@ -204,6 +230,7 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+  flex: 0 0 auto;
   inline-size: 32px;
   block-size: 32px;
   border-radius: 9px;
@@ -265,16 +292,15 @@
 
 .pill-btn .ph { font-size: 15px; }
 
-.pill-btn:hover {
+.pill-btn:hover:not(:disabled):not([aria-disabled="true"]) {
   background: var(--surface-hover);
   border-color: var(--border-focus);
 }
 
-.pill-btn.active {
-  background: var(--seg-sub-bg);
-  color: var(--seg-sub-fg);
-  border-color: transparent;
-  font-weight: 600;
+.pill-btn:disabled,
+.pill-btn[aria-disabled="true"] {
+  opacity: 0.45;
+  cursor: not-allowed;
 }
 
 .pill-btn-accent {
@@ -361,6 +387,7 @@
 }
 
 .status-dot {
+  flex: 0 0 auto;
   inline-size: 7px;
   block-size: 7px;
   border-radius: 999px;

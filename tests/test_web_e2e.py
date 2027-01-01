@@ -1451,6 +1451,15 @@ class TestWebE2E(unittest.TestCase):
                     with tab1.expect_response("**/api/jobs/rec_live_002", timeout=5000):
                         tab1.locator("#recovery-jobs-list button", has_text="重试恢复").click()
                     self.assertTrue(any("rec_live_002" in u for u in recovery_polls), f"Expected poll for rec_live_002, got {recovery_polls}")
+                    tab1.unroute("**/api/jobs/rec_live_002", _poll_rec)
+                    tab1.route(
+                        "**/api/jobs/rec_live_002",
+                        lambda r: r.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps({"id": "rec_live_002", "status": "cancelled"}),
+                        ),
+                    )
 
                     # --- Fix 6: Escape with open popover='auto' inside #settings-dialog does NOT close settings ---
                     tab1.evaluate("() => document.querySelector('#channel-popover')?.showPopover()")
@@ -3057,6 +3066,381 @@ class TestWebE2E(unittest.TestCase):
                     arg=deleted_wid,
                     timeout=8000,
                 )
+            finally:
+                if ctx is not None:
+                    ctx.close()
+                browser.close()
+
+        self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
+        self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
+        self.assertEqual(failed_reqs, [], f"HTTP >=400 requests: {failed_reqs}")
+
+    def test_wave5_lora_ui_a11y_contrast_and_race_regressions(self) -> None:
+        import time as _w5_time
+
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        failed_reqs: list[str] = []
+        expect_mock_err: dict[str, bool] = {"patch": False}
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            ctx = None
+            try:
+                ctx = browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="light")
+                page = ctx.new_page()
+                page.on(
+                    "console",
+                    lambda m: console_errors.append(m.text)
+                    if m.type == "error" and not (expect_mock_err["patch"] and "500" in m.text)
+                    else None,
+                )
+                page.on("pageerror", lambda e: page_errors.append(str(e)))
+                page.on(
+                    "response",
+                    lambda r: failed_reqs.append(f"{r.status} {r.url}")
+                    if r.status >= 400 and not (expect_mock_err["patch"] and r.status == 500 and "/api/settings" in r.url)
+                    else None,
+                )
+
+                page.goto(self.url, wait_until="networkidle")
+                page.wait_for_function(
+                    "() => typeof state !== 'undefined' && typeof environment !== 'undefined' && Boolean(environment)",
+                    timeout=8000,
+                )
+
+                # 1. HTML semantics: 7 mini-seg groups have role="group"+aria-label, LoRA controls annotated, zero empty href=""
+                a11y = page.evaluate(
+                    """() => {
+                      const segIds = [
+                        'wb-speed-seg', 'setting-queue-seg', 'setting-submit-key-seg',
+                        'setting-scheme-seg', 'setting-local-engine-seg', 'setting-speed-seg',
+                        'setting-local-lora-seg'
+                      ];
+                      const badSegs = segIds.filter((id) => {
+                        const el = document.getElementById(id);
+                        return !el || el.getAttribute('role') !== 'group' || !(el.getAttribute('aria-label') || '').trim();
+                      });
+                      const emptyHrefs = [...document.querySelectorAll('a[href=""]')].map((a) => a.id);
+                      const loraStatusLive = document.getElementById('setting-lora-status-text')?.getAttribute('aria-live');
+                      const loraInputLabel = document.getElementById('lora-file-input')?.getAttribute('aria-label') || '';
+                      const loraPressed = [...document.querySelectorAll('#setting-local-lora-seg .mini-seg-btn')].map((b) => [b.dataset.localLora, b.getAttribute('aria-pressed')]);
+                      return { badSegs, emptyHrefs, loraStatusLive, loraInputLabel, loraPressed };
+                    }"""
+                )
+                self.assertEqual(a11y["badSegs"], [])
+                self.assertEqual(a11y["emptyHrefs"], [])
+                self.assertEqual(a11y["loraStatusLive"], "polite")
+                self.assertTrue(a11y["loraInputLabel"].strip())
+                self.assertEqual(dict(a11y["loraPressed"]), {"auto": "true", "off": "false"})
+
+                # 2. Light-mode .status-pill.ok contrast >= 4.5:1 (Settings Engine tab + Onboarding)
+                page.locator("#open-engine-btn").click()
+                page.wait_for_function("() => document.querySelector('#settings-dialog')?.open === true", timeout=5000)
+                page.locator('[data-settings-tab="engine"]').click()
+                page.wait_for_function("() => !document.querySelector('[data-settings-pane=\"engine\"]')?.hidden", timeout=5000)
+                contrast_info = page.evaluate(
+                    """() => {
+                      const parseRgb = (s) => {
+                        const m = String(s || '').match(/rgba?\\((\\d+(?:\\.\\d+)?),\\s*(\\d+(?:\\.\\d+)?),\\s*(\\d+(?:\\.\\d+)?)(?:,\\s*(\\d+(?:\\.\\d+)?))?\\)/);
+                        return m ? { r: +m[1], g: +m[2], b: +m[3], a: m[4] === undefined ? 1 : +m[4] } : null;
+                      };
+                      const blend = (fg, bg) => ({
+                        r: fg.r * fg.a + bg.r * (1 - fg.a),
+                        g: fg.g * fg.a + bg.g * (1 - fg.a),
+                        b: fg.b * fg.a + bg.b * (1 - fg.a),
+                        a: 1,
+                      });
+                      const lum = (c) => {
+                        const ch = (v) => {
+                          const s = v / 255;
+                          return s <= 0.03928 ? s / 12.92 : Math.pow((s + 0.055) / 1.055, 2.4);
+                        };
+                        return 0.2126 * ch(c.r) + 0.7152 * ch(c.g) + 0.0722 * ch(c.b);
+                      };
+                      const pill = document.querySelector('[data-settings-pane="engine"] .status-pill.ok');
+                      if (!pill) return { missing: true };
+                      const fg = parseRgb(getComputedStyle(pill).color);
+                      let bg = { r: 255, g: 255, b: 255, a: 1 };
+                      const chain = [];
+                      let el = pill;
+                      while (el && el.nodeType === 1) {
+                        chain.push(el);
+                        el = el.parentElement;
+                      }
+                      for (const node of chain.reverse()) {
+                        const c = parseRgb(getComputedStyle(node).backgroundColor);
+                        if (c && c.a > 0) bg = blend(c, bg);
+                      }
+                      const l1 = Math.max(lum(fg), lum(bg));
+                      const l2 = Math.min(lum(fg), lum(bg));
+                      return { missing: false, fg, bg, ratio: (l1 + 0.05) / (l2 + 0.05) };
+                    }"""
+                )
+                self.assertFalse(contrast_info["missing"])
+                self.assertGreaterEqual(contrast_info["ratio"], 4.5, f"Light .status-pill.ok contrast too low: {contrast_info}")
+
+                # 3. Character LoRA status hydration order & non-misleading empty+off text + engine switch refresh
+                lora_sync = page.evaluate(
+                    """() => {
+                      const prevEnv = { ...environment };
+                      const prevMode = serverSettings.local_lora_mode;
+                      environment = { ...environment, installed_loras: {}, lora_total_variants: 8, sdcpp_ready: true };
+                      serverSettings.local_lora_mode = 'off';
+                      syncEnvironmentUI({ hydrateLocal: true, hydrateCloud: false, hydrateVideo: false });
+                      const emptyOffText = document.querySelector('#setting-lora-status-text')?.textContent || '';
+                      const emptyOffBadge = document.querySelector('#setting-lora-badge')?.textContent || '';
+                      const emptyOffPressed = document.querySelector('#setting-local-lora-seg [data-local-lora="off"]')?.getAttribute('aria-pressed');
+                      environment = {
+                        ...environment,
+                        installed_loras: { naiwa: { char_id: 'naiwa', char_name: '大奶蛙', filename: 'naiwa.safetensors' } },
+                        sdcpp_ready: true,
+                      };
+                      serverSettings.local_lora_mode = 'auto';
+                      syncEnvironmentUI({ hydrateLocal: true, hydrateCloud: false, hydrateVideo: false });
+                      syncLocalEngineModeVisibility('qil');
+                      const qilText = document.querySelector('#setting-lora-status-text')?.textContent || '';
+                      const qilBadge = document.querySelector('#setting-lora-badge')?.textContent || '';
+                      syncLocalEngineModeVisibility('sdcpp');
+                      const sdReadyBadge = document.querySelector('#setting-lora-badge')?.textContent || '';
+                      const sdReadyOk = document.querySelector('#setting-lora-badge')?.classList.contains('ok');
+                      // Restore
+                      environment = prevEnv;
+                      serverSettings.local_lora_mode = prevMode;
+                      syncEnvironmentUI({ hydrateLocal: true, hydrateCloud: false, hydrateVideo: false });
+                      return { emptyOffText, emptyOffBadge, emptyOffPressed, qilText, qilBadge, sdReadyBadge, sdReadyOk };
+                    }"""
+                )
+                self.assertIn("暂未安装补丁", lora_sync["emptyOffText"])
+                self.assertIn("仅用参考图", lora_sync["emptyOffText"])
+                self.assertEqual(lora_sync["emptyOffBadge"], "未安装")
+                self.assertEqual(lora_sync["emptyOffPressed"], "true")
+                self.assertIn("自动推荐", lora_sync["qilText"])
+                self.assertIn("已导入 1/8", lora_sync["qilBadge"])
+                self.assertEqual(lora_sync["sdReadyBadge"], "已就绪 1/8")
+                self.assertTrue(lora_sync["sdReadyOk"])
+
+                # 4. Rapid-click coalescing on #setting-local-lora-seg & #setting-local-engine-seg (final click MUST probe final engine!)
+                orig_settings = page.evaluate("() => ({ ...serverSettings })")
+                engine_probes: list[str] = []
+                lora_puts: list[str] = []
+                held_settings: list[object] = []
+
+                def _intercept_settings(route):
+                    req = route.request
+                    if req.method == "PUT":
+                        try:
+                            body = json.loads(req.post_data or "{}")
+                        except Exception:
+                            body = {}
+                        if "local_lora_mode" in body:
+                            lora_puts.append(str(body["local_lora_mode"]))
+                            route.fulfill(
+                                status=200,
+                                content_type="application/json",
+                                body=json.dumps({**orig_settings, **body}),
+                            )
+                            return
+                        if "local_backend_mode" in body:
+                            held_settings.append((route, body))
+                            return
+                    route.continue_()
+
+                def _intercept_probe(route):
+                    try:
+                        body = json.loads(route.request.post_data or "{}")
+                    except Exception:
+                        body = {}
+                    engine_probes.append(str(body.get("local_backend_mode", "")))
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({"ok": True, "local_backend_mode": body.get("local_backend_mode", "auto")}),
+                    )
+
+                page.route("**/api/settings", _intercept_settings)
+                page.route("**/api/setup/test-engine", _intercept_probe)
+                try:
+                    page.evaluate(
+                        """() => {
+                          document.querySelector('#setting-local-lora-seg [data-local-lora="off"]').click();
+                          document.querySelector('#setting-local-lora-seg [data-local-lora="auto"]').click();
+                        }"""
+                    )
+                    page.wait_for_function(
+                        "() => document.querySelector('#setting-local-lora-seg [data-local-lora=\"auto\"]')?.getAttribute('aria-pressed') === 'true'",
+                        timeout=5000,
+                    )
+                    page.wait_for_timeout(150)
+
+                    # Rapid engine clicks: sdcpp -> qil while first PUT is held
+                    page.locator('#setting-local-engine-seg [data-local-engine="sdcpp"]').click()
+                    deadline_s = _w5_time.monotonic() + 5.0
+                    while not held_settings and _w5_time.monotonic() < deadline_s:
+                        page.wait_for_timeout(20)
+                    page.locator('#setting-local-engine-seg [data-local-engine="qil"]').click()
+                    # Release first PUT (sdcpp), then fulfill second PUT (qil)
+                    r1, b1 = held_settings.pop(0)
+                    r1.fulfill(status=200, content_type="application/json", body=json.dumps({**orig_settings, **b1}))
+                    deadline_s2 = _w5_time.monotonic() + 5.0
+                    while not held_settings and _w5_time.monotonic() < deadline_s2:
+                        page.wait_for_timeout(20)
+                    r2, b2 = held_settings.pop(0)
+                    r2.fulfill(status=200, content_type="application/json", body=json.dumps({**orig_settings, **b2}))
+                    deadline_p = _w5_time.monotonic() + 5.0
+                    while not engine_probes and _w5_time.monotonic() < deadline_p:
+                        page.wait_for_timeout(20)
+                finally:
+                    for r, _b in held_settings:
+                        try:
+                            r.continue_()
+                        except Exception:
+                            pass
+                    page.unroute("**/api/settings", _intercept_settings)
+                    page.unroute("**/api/setup/test-engine", _intercept_probe)
+                self.assertEqual(engine_probes, ["qil"], f"Final engine click must trigger probe for 'qil', got {engine_probes}")
+                self.assertIn("off", lora_puts)
+                self.assertEqual(lora_puts[-1], "auto")
+
+                # 5. LoRA file input invalid extension guard (client-side rejects without POST)
+                lora_req_cnt = {"n": 0}
+                page.route("**/api/setup/import-lora", lambda r: (lora_req_cnt.__setitem__("n", lora_req_cnt["n"] + 1), r.abort()))
+                try:
+                    page.locator("#lora-file-input").set_input_files(
+                        {"name": "bad_patch.txt", "mimeType": "text/plain", "buffer": b"hello"}
+                    )
+                    page.wait_for_function(
+                        "() => (document.querySelector('#app-toast')?.textContent || '').includes('.safetensors')",
+                        timeout=4000,
+                    )
+                finally:
+                    page.unroute("**/api/setup/import-lora")
+                self.assertEqual(lora_req_cnt["n"], 0)
+
+                # 6. Plaintext API key must NOT appear in state.lastCloudTestSig / computeCloudConfigSignature()
+                sig_check = page.evaluate(
+                    """() => {
+                      const prev = document.querySelector('#cloud-key-input')?.value || '';
+                      document.querySelector('#cloud-key-input').value = 'sk-super-secret-w5-token-999';
+                      const sig = computeCloudConfigSignature('image');
+                      document.querySelector('#cloud-key-input').value = prev;
+                      return { hasPlain: sig.includes('sk-super-secret-w5-token-999'), sigLen: sig.length };
+                    }"""
+                )
+                self.assertFalse(sig_check["hasPlain"])
+                self.assertGreater(sig_check["sigLen"], 20)
+
+                # 7. persistSettingPatch key-scoped rollback: older failure MUST NOT clobber newer confirmed key
+                expect_mock_err["patch"] = True
+                held_patch: list[object] = []
+
+                def _patch_race(route):
+                    req = route.request
+                    if req.method == "PUT":
+                        body = json.loads(req.post_data or "{}")
+                        if "keep_versions" in body:
+                            held_patch.append(route)
+                            return
+                        route.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps({**orig_settings, "keep_versions": False, "prevent_sleep": False, **body}),
+                        )
+                        return
+                    route.continue_()
+
+                page.route("**/api/settings", _patch_race)
+                try:
+                    page.evaluate(
+                        """() => {
+                          window._w5OldRollback = false;
+                          serverSettings.keep_versions = true;
+                          serverSettings.prevent_sleep = true;
+                          window._w5P1 = persistSettingPatch({ keep_versions: false }, () => { window._w5OldRollback = true; });
+                          window._w5P2 = persistSettingPatch({ prevent_sleep: false });
+                        }"""
+                    )
+                    deadline_pr = _w5_time.monotonic() + 5.0
+                    while not held_patch and _w5_time.monotonic() < deadline_pr:
+                        page.wait_for_timeout(20)
+                    page.evaluate("() => window._w5P2")
+                    held_patch.pop(0).fulfill(status=500, content_type="application/json", body='{"error":"模拟保存失败"}')
+                    page.evaluate("() => Promise.allSettled([window._w5P1, window._w5P2])")
+                    race_res = page.evaluate(
+                        "() => ({ keep: serverSettings.keep_versions, sleep: serverSettings.prevent_sleep, rb: window._w5OldRollback })"
+                    )
+                finally:
+                    for r in held_patch:
+                        try:
+                            r.continue_()
+                        except Exception:
+                            pass
+                    page.unroute("**/api/settings", _patch_race)
+                    expect_mock_err["patch"] = False
+                self.assertTrue(race_res["keep"])
+                self.assertFalse(race_res["sleep"], "Older failed patch clobbered newer confirmed key")
+                self.assertTrue(race_res["rb"])
+                page.evaluate("(orig) => { serverSettings = { ...orig }; applyServerSettingsToUI(); syncEnvironmentUI({ hydrateLocal: true, hydrateCloud: true, hydrateVideo: true }); }", orig_settings)
+
+                page.locator("#close-settings-btn").click()
+                page.wait_for_function("() => !document.querySelector('#settings-dialog')?.open", timeout=5000)
+
+                # 8. Work Detail lightbox renders Character LoRA metadata + tooltip title
+                detail_lora = page.evaluate(
+                    """() => {
+                      const s = sessions.find((x) => x.id === 's_rainy');
+                      const it = s.runs[0].items[0];
+                      const prev = it.loraUsed;
+                      it.loraUsed = { charName: '大奶蛙', filename: 'naiwa_v2.safetensors', weight: 0.85 };
+                      openWorkDetail(it.id);
+                      const meta = document.querySelector('#work-detail-meta');
+                      const html = meta?.innerHTML || '';
+                      const title = meta?.querySelector('span[title*="naiwa_v2.safetensors"]')?.getAttribute('title') || '';
+                      it.loraUsed = prev;
+                      return { html, title };
+                    }"""
+                )
+                self.assertIn("大奶蛙专属增强（零参考图）", detail_lora["html"])
+                self.assertIn("naiwa_v2.safetensors", detail_lora["title"])
+                self.assertIn("0.85", detail_lora["title"])
+                page.locator('#work-detail-dialog [data-close-dialog="work-detail-dialog"]').first.click()
+                page.wait_for_function("() => !document.querySelector('#work-detail-dialog')?.open", timeout=5000)
+
+                # 9. Compact 1024x700 workbench zero overflow + landscape video artwork-frame not shrunk
+                page.set_viewport_size({"width": 1024, "height": 700})
+                page.locator("#history-list [data-session-id='s_rainy']").click()
+                page.evaluate("() => { switchView('studio'); setStudioLayout('workbench', false); }")
+                page.wait_for_function("() => { const f = document.querySelector('#artwork-frame'); return Boolean(f && !f.hidden && f.getBoundingClientRect().width > 0); }", timeout=5000)
+                page.wait_for_timeout(120)
+                compact_overflow = page.evaluate("() => document.documentElement.scrollWidth > document.documentElement.clientWidth")
+                self.assertFalse(compact_overflow, "Horizontal overflow on 1024x700 workbench")
+
+                page.set_viewport_size({"width": 1440, "height": 900})
+                page.wait_for_timeout(80)
+                layout_check = page.evaluate(
+                    """() => {
+                      const frame = document.querySelector('#artwork-frame');
+                      const img = document.querySelector('#stage-image');
+                      const vid = document.querySelector('#stage-video');
+                      const prevImgH = img?.hidden, prevVidH = vid?.hidden, prevVidW = vid?.style.width || '', prevCls = frame?.classList.contains('is-empty-stage');
+                      frame?.classList.remove('is-empty-stage');
+                      if (img) img.hidden = true;
+                      if (vid) { vid.hidden = false; vid.style.width = '640px'; }
+                      const vidModeMatchesEmpty = frame ? frame.matches(':has(#stage-image[hidden]):has(#stage-video[hidden])') : true;
+                      const vidModeWidth = frame ? frame.getBoundingClientRect().width : 0;
+                      if (vid) { vid.style.width = prevVidW; vid.hidden = true; }
+                      const emptyModeMatches = frame ? frame.matches(':has(#stage-image[hidden]):has(#stage-video[hidden])') : false;
+                      const emptyModeHeight = frame ? frame.getBoundingClientRect().height : 0;
+                      if (img) img.hidden = prevImgH;
+                      if (vid) vid.hidden = prevVidH;
+                      if (prevCls) frame?.classList.add('is-empty-stage');
+                      return { vidModeMatchesEmpty, vidModeWidth, emptyModeMatches, emptyModeHeight };
+                    }"""
+                )
+                self.assertFalse(layout_check["vidModeMatchesEmpty"], "Video-visible stage must not match empty-stage rule")
+                self.assertGreater(layout_check["vidModeWidth"], 500, f"Landscape video frame shrunk to empty-stage box: {layout_check}")
+                self.assertTrue(layout_check["emptyModeMatches"])
+                self.assertGreater(layout_check["emptyModeHeight"], 100)
             finally:
                 if ctx is not None:
                     ctx.close()

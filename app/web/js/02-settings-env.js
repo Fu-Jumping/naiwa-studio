@@ -3,42 +3,126 @@
   // =========================================================================
   // Settings & Environment Sync
   // =========================================================================
+  const _settingPatchKeySeqs = Object.create(null);
+  let _settingPatchSeq = 0;
+
   async function persistSettingPatch(patch, onRollback = null) {
+    const keys = Object.keys(patch || {});
     const prev = { ...serverSettings };
+    const mySeq = ++_settingPatchSeq;
+    keys.forEach((k) => { _settingPatchKeySeqs[k] = mySeq; });
     Object.assign(serverSettings, patch);
     try {
       const updated = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify(patch) });
-      serverSettings = updated;
+      const merged = updated && typeof updated === "object" ? { ...updated } : { ...serverSettings };
+      // Preserve optimistic values for keys superseded by a newer in-flight patch
+      Object.keys(_settingPatchKeySeqs).forEach((k) => {
+        if (_settingPatchKeySeqs[k] > mySeq && Object.prototype.hasOwnProperty.call(serverSettings, k)) {
+          merged[k] = serverSettings[k];
+        }
+      });
+      serverSettings = merged;
       if (typeof broadcastSyncEvent === "function") {
-        broadcastSyncEvent("settings_changed", { keys: Object.keys(patch || {}) });
+        broadcastSyncEvent("settings_changed", { keys });
       }
       return true;
     } catch (err) {
-      serverSettings = prev;
-      if (onRollback) onRollback(prev);
+      // Roll back only keys still owned by this patch; preserve unrelated or newer edits
+      let hasSuperseded = false;
+      keys.forEach((k) => {
+        if (_settingPatchKeySeqs[k] === mySeq) {
+          if (Object.prototype.hasOwnProperty.call(prev, k)) serverSettings[k] = prev[k];
+          else delete serverSettings[k];
+        } else if ((_settingPatchKeySeqs[k] || 0) > mySeq) {
+          hasSuperseded = true;
+        }
+      });
+      if (onRollback && !hasSuperseded) onRollback(prev);
       showToast(`保存设置失败：${err.message}`);
       return false;
     }
   }
 
+  function _normalizeLocalEngineMode(val) {
+    return val === "qil" || val === "sdcpp" ? val : "auto";
+  }
+
+  function _normalizeLocalLoraMode(val) {
+    return val === "off" ? "off" : "auto";
+  }
+
   function getSelectedLocalEngineMode() {
-    return document.querySelector("#setting-local-engine-seg .mini-seg-btn.active")?.dataset.localEngine
+    const raw = document.querySelector("#setting-local-engine-seg .mini-seg-btn.active")?.dataset.localEngine
       || serverSettings.local_backend_mode
       || "auto";
+    return _normalizeLocalEngineMode(raw);
   }
 
   function getSelectedLocalLoraMode() {
-    return document.querySelector("#setting-local-lora-seg .mini-seg-btn.active")?.dataset.localLora
+    const raw = document.querySelector("#setting-local-lora-seg .mini-seg-btn.active")?.dataset.localLora
       || serverSettings.local_lora_mode
       || "auto";
+    return _normalizeLocalLoraMode(raw);
+  }
+
+  function syncLocalLoraStatusUI(engineModeOverride = null) {
+    if (!environment) return;
+    const loraStatusEl = $("#setting-lora-status-text");
+    const loraDirEl = $("#setting-lora-dir-note");
+    const loraBadge = $("#setting-lora-badge");
+    const rawInstalled = environment.installed_loras;
+    const installedLoras = rawInstalled && typeof rawInstalled === "object" && !Array.isArray(rawInstalled) ? rawInstalled : {};
+    const loraItems = Object.values(installedLoras).filter((it) => it && typeof it === "object");
+    const loraCount = loraItems.length;
+    const loraTotal = Math.max(loraCount, Number(environment.lora_total_variants) || 8);
+    const curLoraMode = getSelectedLocalLoraMode();
+    const curEngMode = engineModeOverride ? _normalizeLocalEngineMode(engineModeOverride) : getSelectedLocalEngineMode();
+    if (loraStatusEl) {
+      if (loraCount > 0) {
+        const names = loraItems.map((it) => it.char_name || it.char_id || "角色").join("、");
+        if (curLoraMode === "off") {
+          loraStatusEl.textContent = `已安装 ${loraCount}/${loraTotal} 个角色（${names}），当前已暂停使用`;
+        } else if (curEngMode === "qil") {
+          loraStatusEl.textContent = `已安装 ${loraCount}/${loraTotal} 个角色（${names}），将运行引擎设为「自动推荐」或「低显存兼容」即可生效`;
+        } else if (!environment.sdcpp_ready) {
+          loraStatusEl.textContent = `已安装 ${loraCount}/${loraTotal} 个角色（${names}），安装低显存兼容引擎后自动生效`;
+        } else {
+          loraStatusEl.textContent = `已就绪 ${loraCount}/${loraTotal} 个角色（${names}），单人出图自动启用零参考图增强`;
+        }
+      } else if (curLoraMode === "off") {
+        loraStatusEl.textContent = "暂未安装补丁，当前已设为仅用参考图模式";
+      } else {
+        loraStatusEl.textContent = "暂未安装补丁，当前使用参考图模式；导入 .safetensors 补丁后自动生效";
+      }
+    }
+    if (loraDirEl) {
+      loraDirEl.textContent = environment.loras_dir
+        ? `增强包目录：${environment.loras_dir}`
+        : "增强包目录：将自动创建于模型目录下的 loras 文件夹";
+    }
+    if (loraBadge) {
+      loraBadge.classList.remove("ok", "warn");
+      if (loraCount > 0 && curLoraMode === "auto" && environment.sdcpp_ready && curEngMode !== "qil") {
+        loraBadge.textContent = `已就绪 ${loraCount}/${loraTotal}`;
+        loraBadge.classList.add("ok");
+      } else if (loraCount > 0 && curLoraMode === "off") {
+        loraBadge.textContent = "已暂停";
+      } else if (loraCount > 0) {
+        loraBadge.textContent = `已导入 ${loraCount}/${loraTotal}`;
+        loraBadge.classList.add("warn");
+      } else {
+        loraBadge.textContent = "未安装";
+      }
+    }
   }
 
   function syncLocalEngineModeVisibility(mode) {
-    const m = mode || getSelectedLocalEngineMode();
+    const m = _normalizeLocalEngineMode(mode || getSelectedLocalEngineMode());
     const qilRow = $("#local-qil-path-row");
     const sdGroup = $("#sdcpp-settings-group");
     if (qilRow) qilRow.hidden = m === "sdcpp";
     if (sdGroup) sdGroup.hidden = m === "qil";
+    syncLocalLoraStatusUI(m);
   }
 
   function populateCloudProtocolSelect() {
@@ -59,13 +143,16 @@
     const items = (imageModelsCatalog?.protocols && imageModelsCatalog.protocols.length)
       ? imageModelsCatalog.protocols
       : fallback;
+    const prevVal = sel.value;
     sel.textContent = "";
     items.forEach((p) => {
+      if (!p || !p.id) return;
       const opt = document.createElement("option");
       opt.value = p.id;
       opt.textContent = p.label || p.id;
       sel.appendChild(opt);
     });
+    _setSelectValueSafe(sel, prevVal || serverSettings.cloud_protocol || "auto", "auto");
   }
 
   const _endpointPreviewTimers = { image: null, video: null };
@@ -93,11 +180,17 @@
   function clearKeyManagerMeta(mode = "all") {
     const modes = mode === "all" ? ["image", "video"] : [mode];
     modes.forEach((m) => {
-      if (Array.isArray(_keyManagerMeta[m])) _keyManagerMeta[m].length = 0;
+      if (Array.isArray(_keyManagerMeta[m])) {
+        _keyManagerMeta[m].forEach((slot) => {
+          if (slot && typeof slot === "object") slot.raw = "";
+        });
+        _keyManagerMeta[m].length = 0;
+      }
       const isVid = m === "video";
       const panel = $(isVid ? "#video-key-manager-panel" : "#cloud-key-manager-panel");
       const trigBtn = $(isVid ? "#video-key-manager-btn" : "#cloud-key-manager-btn");
       if (panel) {
+        panel.querySelectorAll("input").forEach((inp) => { inp.value = ""; });
         panel.textContent = "";
         panel.hidden = true;
       }
@@ -161,13 +254,18 @@
     if (!obj || typeof obj !== "object" || Array.isArray(obj)) {
       return typeof objOrRaw === "string" ? `__INVALID__:${objOrRaw.trim()}` : "{}";
     }
+    const invalidToken = () => (typeof objOrRaw === "string" ? `__INVALID__:${objOrRaw.trim()}` : `__INVALID__:${JSON.stringify(obj)}`);
     const sorted = {};
-    Object.keys(obj)
-      .filter((k) => String(k).trim())
-      .sort()
-      .forEach((k) => {
-        sorted[String(k).trim()] = String(obj[k] ?? "");
-      });
+    const keys = Object.keys(obj).map((k) => [k, String(k).trim()]).filter(([, tk]) => tk);
+    keys.sort((a, b) => a[1].localeCompare(b[1]));
+    for (const [origK, tk] of keys) {
+      const v = obj[origK];
+      if (v === null || v === undefined) continue;
+      if (typeof v === "object") return invalidToken();
+      const sv = String(v);
+      if (/[\r\n:\s]/.test(tk) || /[\r\n]/.test(sv)) return invalidToken();
+      sorted[tk] = sv;
+    }
     return JSON.stringify(sorted);
   }
 
@@ -425,7 +523,7 @@
           signal: ac.signal,
           timeoutMs: 8000,
         });
-        if (mySeq !== _endpointPreviewSeqs[mode] || !res?.url) return;
+        if (ac.signal.aborted || mySeq !== _endpointPreviewSeqs[mode] || !res?.url) return;
         const shownUrl = String(res.url).replace(/%7Bprompt%7D/gi, "{prompt}");
         _endpointPreviewCache[mode] = shownUrl;
         previewEl.textContent = `实际请求预览：${shownUrl}${extraNote}`;
@@ -488,7 +586,7 @@
     if (isVideo) {
       return JSON.stringify({
         m: "video",
-        provider: $("#video-provider-select")?.value || "",
+        provider: $("#video-provider-select")?.value || "dashscope_wan",
         dialect: $("#video-dialect-select")?.value || "auto",
         base: ($("#video-url-input")?.value || "").trim(),
         model: _getSettingsVideoModelVal(),
@@ -496,8 +594,9 @@
         pool: $("#video-key-pool-mode-select")?.value || "client_rotate",
         backup: ($("#video-backup-url-input")?.value || "").trim(),
         exact: Boolean($("#video-exact-url-switch")?.checked),
-        lan: Boolean($("#video-allow-private-relay-switch")?.checked),
+        lan: Boolean($("#video-allow-private-relay-switch")?.checked ?? $("#allow-private-relay-switch")?.checked),
         headers: ($("#video-custom-headers-input")?.value || "").trim(),
+        keySet: Boolean(serverSettings.video_api_key_set),
         key: _hashKeyMarker(($("#video-key-input")?.value || "").trim()),
       });
     }
@@ -505,13 +604,14 @@
       m: "image",
       protocol: $("#cloud-protocol-select")?.value || "auto",
       base: ($("#cloud-url-input")?.value || "").trim(),
-      model: ($("#cloud-model-input")?.value || "").trim(),
+      model: ($("#cloud-model-input")?.value || "").trim() || "gpt-image-1",
       auth: $("#cloud-auth-mode-select")?.value || "auto",
       pool: $("#cloud-key-pool-mode-select")?.value || "client_rotate",
       backup: ($("#cloud-backup-url-input")?.value || "").trim(),
       exact: Boolean($("#cloud-exact-url-switch")?.checked),
       lan: Boolean($("#allow-private-relay-switch")?.checked),
       headers: ($("#cloud-custom-headers-input")?.value || "").trim(),
+      keySet: Boolean(serverSettings.cloud_api_key_set),
       key: _hashKeyMarker(($("#cloud-key-input")?.value || "").trim()),
     });
   }
@@ -541,8 +641,8 @@
     const checkCloud = scope === "all" || scope === "cloud";
     const checkVideo = scope === "all" || scope === "video";
     if (checkLocal) {
-      if (getSelectedLocalEngineMode() !== (serverSettings.local_backend_mode || "auto")) return true;
-      if (getSelectedLocalLoraMode() !== (serverSettings.local_lora_mode || "auto")) return true;
+      if (getSelectedLocalEngineMode() !== _normalizeLocalEngineMode(serverSettings.local_backend_mode || "auto")) return true;
+      if (getSelectedLocalLoraMode() !== _normalizeLocalLoraMode(serverSettings.local_lora_mode || "auto")) return true;
       if ($("#local-qil-path-input") && ($("#local-qil-path-input").value || "").trim() !== (serverSettings.saved_local_qil_path || "")) return true;
       if ($("#local-sdcpp-path-input") && ($("#local-sdcpp-path-input").value || "").trim() !== (serverSettings.saved_local_sdcpp_path || "")) return true;
       if ($("#local-sdcpp-models-dir-input") && ($("#local-sdcpp-models-dir-input").value || "").trim() !== (serverSettings.saved_local_sdcpp_models_dir || "")) return true;
@@ -565,7 +665,10 @@
       }
     }
     if (checkVideo) {
-      const savedProvId = serverSettings.video_provider || getDefaultVideoProviderMeta()?.id || $("#video-provider-select")?.value || "";
+      const rawSavedProvId = serverSettings.video_provider || "";
+      const savedProvId = (rawSavedProvId && getVideoProviderMeta(rawSavedProvId))
+        ? rawSavedProvId
+        : (getDefaultVideoProviderMeta()?.id || $("#video-provider-select")?.value || "");
       if ($("#video-provider-select") && ($("#video-provider-select").value || "") !== savedProvId) return true;
       const savedProvMeta = getVideoProviderMeta(savedProvId);
       if ($("#video-url-input") && ($("#video-url-input").value || "").trim() !== (serverSettings.video_api_base || (savedProvMeta?.default_api_base || ""))) return true;
@@ -610,10 +713,17 @@
     for (const [k, v] of Object.entries(parsed)) {
       const key = String(k || "").trim();
       if (!key || v === null || v === undefined) continue;
+      if (/[\r\n:\s]/.test(key)) {
+        return { ok: false, error: `${label}中的键名不能包含空格、冒号或换行` };
+      }
       if (typeof v === "object") {
         return { ok: false, error: `${label}中的值必须是文字或数字` };
       }
-      clean[key] = String(v);
+      const strVal = String(v);
+      if (/[\r\n]/.test(strVal)) {
+        return { ok: false, error: `${label}中的值不能包含换行符` };
+      }
+      clean[key] = strVal;
     }
     return { ok: true, value: clean };
   }
@@ -723,8 +833,8 @@
         signal: ac.signal,
       });
       if (ac.signal.aborted || mySeq !== _cloudModelFetchSeq) return;
-      if (!res.ok) {
-        const msg = res.message || "拉取模型列表失败";
+      if (!res || !res.ok) {
+        const msg = res?.message || "拉取模型列表失败";
         if (resBox) { resBox.hidden = false; resBox.className = "cloud-test-result err"; resBox.textContent = msg; }
         showToast(msg);
         return;
@@ -739,10 +849,10 @@
       if (isVideo) state.lastFetchedVideoModels = models;
       else state.lastFetchedCloudModels = models;
 
-      const b = res.model_buckets || {};
-      const imgCount = Array.isArray(b.image) ? b.image.length : Number(b.image || 0);
-      const vidCount = Array.isArray(b.video) ? b.video.length : Number(b.video || 0);
-      const chatCount = Array.isArray(b.chat) ? b.chat.length : Number(b.chat || 0);
+      const b = res.model_buckets && typeof res.model_buckets === "object" ? res.model_buckets : {};
+      const imgCount = Array.isArray(b.image) ? b.image.length : (Number(b.image) || 0);
+      const vidCount = Array.isArray(b.video) ? b.video.length : (Number(b.video) || 0);
+      const chatCount = Array.isArray(b.chat) ? b.chat.length : (Number(b.chat) || 0);
       const dl = $(isVideo ? "#video-models-datalist" : "#cloud-models-datalist");
       if (dl) {
         dl.textContent = "";
@@ -757,9 +867,11 @@
           ...models.filter((m) => isInBucket(m)),
           ...models.filter((m) => !isInBucket(m)),
         ];
+        const seenIds = new Set();
         ordered.forEach((m) => {
           const mid = modelIdOf(m);
-          if (!mid) return;
+          if (!mid || seenIds.has(mid)) return;
+          seenIds.add(mid);
           const opt = document.createElement("option");
           opt.value = mid;
           dl.appendChild(opt);
@@ -806,7 +918,8 @@
     if (!panel || !keyInput) return;
 
     const slots = _keyManagerMeta[mode];
-    const probeResults = isVideo ? (state.lastVideoKeyResults || []) : (state.lastCloudKeyResults || []);
+    const rawProbes = isVideo ? state.lastVideoKeyResults : state.lastCloudKeyResults;
+    const probeResults = Array.isArray(rawProbes) ? rawProbes : [];
     const activeKeys = _splitRawKeyInput(keyInput.value);
 
     // Reconcile slot list in place against activeKeys so duplicates keep exact row order
@@ -970,6 +1083,8 @@
     addIn.type = "password";
     addIn.className = "popover-input";
     addIn.placeholder = "粘贴一把新密钥…";
+    addIn.autocomplete = "off";
+    addIn.spellcheck = false;
     addIn.style.flex = "1";
     const addBtn = document.createElement("button");
     addBtn.type = "button";
@@ -978,17 +1093,22 @@
     addBtn.addEventListener("click", () => {
       const tokens = _splitRawKeyInput(addIn.value);
       if (!tokens.length) return;
-      const existingRaw = new Set(slots.map((s) => s.raw));
+      const existingByRaw = new Map(slots.map((s) => [s.raw, s]));
       let added = 0;
+      let hasDisabledDup = false;
       tokens.forEach((tok) => {
-        if (!existingRaw.has(tok)) {
-          slots.push({ uid: _keySlotUidSeq++, raw: tok, enabled: true, note: "" });
-          existingRaw.add(tok);
+        const hit = existingByRaw.get(tok);
+        if (!hit) {
+          const slot = { uid: _keySlotUidSeq++, raw: tok, enabled: true, note: "" };
+          slots.push(slot);
+          existingByRaw.set(tok, slot);
           added += 1;
+        } else if (hit.enabled === false) {
+          hasDisabledDup = true;
         }
       });
       if (!added) {
-        showToast("这把密钥已在列表中");
+        showToast(hasDisabledDup ? "这把密钥已在列表中（当前已停用，勾选即可重新启用）" : "这把密钥已在列表中");
         return;
       }
       addIn.value = "";
@@ -1026,7 +1146,8 @@
         row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--border);border-radius:10px;margin-block-end:6px;";
         const meta = document.createElement("div");
         meta.style.cssText = "display:flex;flex-direction:column;gap:2px;min-inline-size:0;flex:1;";
-        const tsStr = job.submittedAt ? new Date(job.submittedAt * 1000).toLocaleString() : "时间未知";
+        const subNum = Number(job.submittedAt);
+        const tsStr = Number.isFinite(subNum) && subNum > 0 ? new Date(subNum * 1000).toLocaleString() : "时间未知";
         const liveStatus = String(job.liveStatus || "pending");
         const isLiveActive = liveStatus === "running" || liveStatus === "queued";
         const isUnrecoverable = job.recoverable === false;
@@ -1052,21 +1173,22 @@
         retryBtn.textContent = liveStatus === "running" ? "恢复中…" : (liveStatus === "queued" ? "排队中…" : "重试恢复");
         retryBtn.disabled = isLiveActive || isUnrecoverable || (Boolean(job.expired) && !job.hasLocalMp4);
         retryBtn.addEventListener("click", async () => {
+          if (!job.jobId || retryBtn.disabled) return;
           retryBtn.disabled = true;
           try {
             const ret = await apiJson(`/api/video/recovery-jobs/${encodeURIComponent(job.jobId)}/retry`, { method: "POST", body: "{}" });
             const jobObj = ret?.job || (ret?.id ? ret : null);
             if (jobObj) {
-              trackVideoJob(jobObj, Date.now());
+              if (typeof trackVideoJob === "function") trackVideoJob(jobObj, Date.now());
               if (typeof ensureOptimisticRunInSession === "function") {
                 ensureOptimisticRunInSession(jobObj, { kind: "video", focus: state.activeSessionId === jobObj.sessionId });
               }
-              acquireWakeLockIfEnabled();
+              if (typeof acquireWakeLockIfEnabled === "function") acquireWakeLockIfEnabled();
               if (typeof syncStudioUI === "function") syncStudioUI();
-              ensureVideoPolling();
+              if (typeof ensureVideoPolling === "function") ensureVideoPolling();
             }
             showToast(ret?.message || "已重新拉起视频恢复轮询");
-            broadcastSyncEvent("recovery_changed", {});
+            if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("recovery_changed", {});
             loadRecoveryJobs({ silent: true });
           } catch (err) {
             showToast(err.message);
@@ -1079,7 +1201,7 @@
         delBtn.className = "pill-btn";
         delBtn.textContent = "放弃";
         delBtn.addEventListener("click", async () => {
-          if (delBtn.disabled) return;
+          if (!job.jobId || delBtn.disabled) return;
           if (!window.confirm(`确定放弃并移除待恢复任务“${job.label || job.jobId}”吗？`)) return;
           delBtn.disabled = true;
           try {
@@ -1088,19 +1210,19 @@
             if (typeof _dropTrackedVideoJob === "function") _dropTrackedVideoJob(job.jobId);
             const resSess = await apiJson("/api/sessions", { timeoutMs: 15000 }).catch(() => null);
             if (resSess && Array.isArray(resSess.sessions)) {
-              mergeSessionsFromServer(resSess.sessions);
+              if (typeof mergeSessionsFromServer === "function") mergeSessionsFromServer(resSess.sessions);
               lastMultiStageSig = "";
               lastWorksRenderSig = "";
               if (typeof renderHistory === "function") renderHistory();
               if (typeof syncStudioUI === "function") syncStudioUI();
-              broadcastSyncEvent("sessions_changed", {});
+              if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("sessions_changed", {});
             } else if (typeof cleanupOptimisticRunInSession === "function") {
               cleanupOptimisticRunInSession(tracked?.sessionId || job.sessionId, tracked?.runId || job.runId);
               if (typeof renderHistory === "function") renderHistory();
               if (typeof syncStudioUI === "function") syncStudioUI();
             }
             showToast("已移除待恢复视频任务");
-            broadcastSyncEvent("recovery_changed", {});
+            if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("recovery_changed", {});
             loadRecoveryJobs({ silent: true });
           } catch (err) {
             delBtn.disabled = false;
@@ -1161,7 +1283,8 @@
         const meta = document.createElement("div");
         meta.style.cssText = "display:flex;align-items:center;gap:10px;min-inline-size:0;flex:1;";
         const thumbUrl = firstWork ? getWorkDisplayUrl(firstWork) : VIDEO_PLACEHOLDER_POSTER;
-        const remainDays = entry.expiresAt ? Math.max(0, Math.ceil((entry.expiresAt - nowSec) / 86400)) : 7;
+        const expNum = Number(entry.expiresAt);
+        const remainDays = Number.isFinite(expNum) && expNum > 0 ? Math.max(0, Math.ceil((expNum - nowSec) / 86400)) : 7;
         const itemCount = Array.isArray(entry.items) ? entry.items.length : 0;
         const isMultiRun = entry.kind === "run" && itemCount > 1;
         const kindNote = isMultiRun ? ` · 整组版本 · 共 ${itemCount} 张` : "";
@@ -1193,13 +1316,13 @@
             const restoredWorkIds = (Array.isArray(entry.items) ? entry.items : []).map((it) => it?.id).filter(Boolean);
             restoredWorkIds.forEach((id) => state.deletedWorkIds.delete(id));
             if (Array.isArray(ret?.sessions)) {
-              mergeSessionsFromServer(ret.sessions);
+              if (typeof mergeSessionsFromServer === "function") mergeSessionsFromServer(ret.sessions);
               lastMultiStageSig = "";
               lastWorksRenderSig = "";
-              renderHistory();
-              syncStudioUI();
+              if (typeof renderHistory === "function") renderHistory();
+              if (typeof syncStudioUI === "function") syncStudioUI();
             }
-            broadcastSyncEvent("trash_changed", { restoredWorkIds });
+            if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("trash_changed", { restoredWorkIds });
             showToast("已恢复到原创作会话");
             loadTrashItems({ silent: true });
           } catch (err) {
@@ -1217,7 +1340,7 @@
           purgeBtn.disabled = true;
           try {
             await apiJson(`/api/trash/${encodeURIComponent(entry.id)}`, { method: "DELETE" });
-            broadcastSyncEvent("trash_changed", {});
+            if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("trash_changed", {});
             showToast("已永久删除");
             loadTrashItems({ silent: true });
           } catch (err) {
@@ -1248,13 +1371,17 @@
     const sdInput = $("#local-sdcpp-path-input");
     const sdModelsInput = $("#local-sdcpp-models-dir-input");
     const sdVramSel = $("#local-sdcpp-vram-select");
-    const mode = serverSettings.local_backend_mode || "auto";
+    const mode = _normalizeLocalEngineMode(serverSettings.local_backend_mode || "auto");
     $$("#setting-local-engine-seg .mini-seg-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.localEngine === mode);
+      const isActive = btn.dataset.localEngine === mode;
+      btn.classList.toggle("active", isActive);
+      btn.setAttribute("aria-pressed", String(isActive));
     });
-    const loraMode = serverSettings.local_lora_mode || "auto";
+    const loraMode = _normalizeLocalLoraMode(serverSettings.local_lora_mode || "auto");
     $$("#setting-local-lora-seg .mini-seg-btn").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.localLora === loraMode);
+      const isActive = btn.dataset.localLora === loraMode;
+      btn.classList.toggle("active", isActive);
+      btn.setAttribute("aria-pressed", String(isActive));
     });
     if (qilInput) {
       qilInput.value = serverSettings.saved_local_qil_path || "";
@@ -1309,6 +1436,7 @@
         ? `已配置密钥（${serverSettings.cloud_api_key_masked}），留空则保持不变`
         : "请输入 API Key（未配置）";
     }
+    clearKeyManagerMeta("image");
     if (clearKeyBtn) clearKeyBtn.hidden = !serverSettings.cloud_api_key_set;
   }
 
@@ -1342,21 +1470,24 @@
       environment.sdcpp_entry_igpu_warning && effEngine !== "qil" && !/核显|集成显卡/.test(statusTextBase)
         ? "（入门核显本地生图极慢且易超时，建议优先使用云端接口）"
         : "";
-    $("#setting-gpu-status-text").textContent = `${statusTextBase}${igpuInlineWarn}`;
+    const gpuStatusEl = $("#setting-gpu-status-text");
+    if (gpuStatusEl) gpuStatusEl.textContent = `${statusTextBase}${igpuInlineWarn}`;
 
     const badge = $("#setting-local-badge");
-    badge.classList.remove("ok", "warn");
-    if (environment.local_ready) {
-      badge.textContent = effEngine === "sdcpp" ? "低显存已就绪" : "已就绪";
-      badge.classList.add("ok");
-    } else if (prefEngine === "sdcpp" && environment.sdcpp_eligible) {
-      badge.textContent = environment.sdcpp_found ? "待补齐模型" : "可安装低显存版";
-      badge.classList.add("warn");
-    } else if (environment.qil_found) {
-      badge.textContent = "待补齐模型";
-      badge.classList.add("warn");
-    } else {
-      badge.textContent = "未检测到";
+    if (badge) {
+      badge.classList.remove("ok", "warn");
+      if (environment.local_ready) {
+        badge.textContent = effEngine === "sdcpp" ? "低显存已就绪" : "已就绪";
+        badge.classList.add("ok");
+      } else if (prefEngine === "sdcpp" && environment.sdcpp_eligible) {
+        badge.textContent = environment.sdcpp_found ? "待补齐模型" : "可安装低显存版";
+        badge.classList.add("warn");
+      } else if (environment.qil_found) {
+        badge.textContent = "待补齐模型";
+        badge.classList.add("warn");
+      } else {
+        badge.textContent = "未检测到";
+      }
     }
 
     const chkEl = $("#setting-qil-checklist");
@@ -1419,7 +1550,7 @@
             probs.push("当前系统内存低于 16 GB，使用低显存兼容引擎时出图可能明显变慢");
           }
         } else {
-          probs.push(...(doc?.problems || []));
+          probs.push(...(Array.isArray(doc?.problems) ? doc.problems : []));
           if (environment.sdcpp_entry_igpu_warning && effEngine !== "qil") {
             probs.push("检测到入门级核显，本地生图极慢且易超时，强烈建议优先使用云端接口");
           }
@@ -1433,7 +1564,8 @@
       }
       const chkGrid = $("#local-doctor-checklist");
       if (chkGrid) {
-        const list = needSdcppInstall ? (sdModels?.checklist || []) : (doc?.checklist || []);
+        const rawList = needSdcppInstall ? sdModels?.checklist : doc?.checklist;
+        const list = Array.isArray(rawList) ? rawList : [];
         chkGrid.textContent = "";
         if (list.length > 0) {
           list.forEach((it) => {
@@ -1479,73 +1611,40 @@
         : "留空自动探测本机 FFmpeg";
     }
 
-    const loraStatusEl = $("#setting-lora-status-text");
-    const loraDirEl = $("#setting-lora-dir-note");
-    const loraBadge = $("#setting-lora-badge");
-    const installedLoras = environment.installed_loras || {};
-    const loraItems = Object.values(installedLoras);
-    const loraCount = loraItems.length;
-    const loraTotal = Number(environment.lora_total_variants || 8);
-    const curLoraMode = getSelectedLocalLoraMode();
-    const curEngMode = getSelectedLocalEngineMode();
-    if (loraStatusEl) {
-      if (loraCount > 0) {
-        const names = loraItems.map((it) => it.char_name || it.char_id).join("、");
-        if (curLoraMode === "off") {
-          loraStatusEl.textContent = `已安装 ${loraCount}/${loraTotal} 个角色（${names}），当前已暂停使用`;
-        } else if (curEngMode === "qil") {
-          loraStatusEl.textContent = `已安装 ${loraCount}/${loraTotal} 个角色（${names}），将运行引擎设为「自动推荐」或「低显存兼容」即可生效`;
-        } else if (!environment.sdcpp_ready) {
-          loraStatusEl.textContent = `已安装 ${loraCount}/${loraTotal} 个角色（${names}），安装低显存兼容引擎后自动生效`;
-        } else {
-          loraStatusEl.textContent = `已就绪 ${loraCount}/${loraTotal} 个角色（${names}），单人出图自动启用零参考图增强`;
-        }
-      } else {
-        loraStatusEl.textContent = "暂未安装补丁，当前使用参考图模式；导入 .safetensors 补丁后自动生效";
-      }
-    }
-    if (loraDirEl) {
-      loraDirEl.textContent = environment.loras_dir
-        ? `增强包目录：${environment.loras_dir}`
-        : "增强包目录：将自动创建于模型目录下的 loras 文件夹";
-    }
-    if (loraBadge) {
-      loraBadge.classList.remove("ok", "warn");
-      if (loraCount > 0 && curLoraMode === "auto" && environment.sdcpp_ready && curEngMode !== "qil") {
-        loraBadge.textContent = `已就绪 ${loraCount}/${loraTotal}`;
-        loraBadge.classList.add("ok");
-      } else if (loraCount > 0 && curLoraMode === "off") {
-        loraBadge.textContent = "已暂停";
-      } else if (loraCount > 0) {
-        loraBadge.textContent = `已导入 ${loraCount}/${loraTotal}`;
-        loraBadge.classList.add("warn");
-      } else {
-        loraBadge.textContent = "未安装";
-      }
-    }
+    if (doHydrateLocal) hydrateLocalEngineInputsFromSettings();
+    syncLocalLoraStatusUI();
 
-    $("#setting-data-dir-pill").textContent = environment.data_dir || "_local/studio_data";
+    const dataDirPill = $("#setting-data-dir-pill");
+    if (dataDirPill) dataDirPill.textContent = environment.data_dir || "_local/studio_data";
 
-    $("#onboard-scan-gpu").textContent = primaryGpu.detected
-      ? `${primaryGpu.name} · ${primaryGpu.vram_gb && !primaryGpu.vram_capped_4gb ? `${primaryGpu.vram_gb} GB` : "Vulkan 兼容"}${ramNote}`
-      : `无可用显卡${ramNote}`;
-    $("#onboard-scan-disk").textContent = `${disk.recommended_drive || "默认目录"}（剩余 ${disk.recommended_free_gb ?? "--"} GB）`;
+    const scanGpuEl = $("#onboard-scan-gpu");
+    if (scanGpuEl) {
+      scanGpuEl.textContent = primaryGpu.detected
+        ? `${primaryGpu.name} · ${primaryGpu.vram_gb && !primaryGpu.vram_capped_4gb ? `${primaryGpu.vram_gb} GB` : "Vulkan 兼容"}${ramNote}`
+        : `无可用显卡${ramNote}`;
+    }
+    const scanDiskEl = $("#onboard-scan-disk");
+    if (scanDiskEl) {
+      scanDiskEl.textContent = `${disk.recommended_drive || "默认目录"}（剩余 ${disk.recommended_free_gb ?? "--"} GB）`;
+    }
     const scanEng = $("#onboard-scan-engine");
-    if (environment.local_ready) {
-      scanEng.textContent = effEngine === "sdcpp" ? "低显存兼容引擎与权重已就绪" : "本地千问与权重已就绪";
-      scanEng.classList.add("ok-text");
-    } else if (prefEngine === "sdcpp" && environment.sdcpp_eligible) {
-      scanEng.textContent = environment.sdcpp_found ? "已找到 sd-cli.exe（待下载权重）" : "可一键安装低显存兼容版";
-      scanEng.classList.remove("ok-text");
-    } else if (environment.qil_found) {
-      scanEng.textContent = "已找到 qil.exe（待下载模型）";
-      scanEng.classList.remove("ok-text");
-    } else if (environment.cloud_configured) {
-      scanEng.textContent = "已配置云端多图参考接口";
-      scanEng.classList.add("ok-text");
-    } else {
-      scanEng.textContent = "尚未配置本地或云端引擎（请按下方路线完成配置）";
-      scanEng.classList.remove("ok-text");
+    if (scanEng) {
+      if (environment.local_ready) {
+        scanEng.textContent = effEngine === "sdcpp" ? "低显存兼容引擎与权重已就绪" : "本地千问与权重已就绪";
+        scanEng.classList.add("ok-text");
+      } else if (prefEngine === "sdcpp" && environment.sdcpp_eligible) {
+        scanEng.textContent = environment.sdcpp_found ? "已找到 sd-cli.exe（待下载权重）" : "可一键安装低显存兼容版";
+        scanEng.classList.remove("ok-text");
+      } else if (environment.qil_found) {
+        scanEng.textContent = "已找到 qil.exe（待下载模型）";
+        scanEng.classList.remove("ok-text");
+      } else if (environment.cloud_configured) {
+        scanEng.textContent = "已配置云端多图参考接口";
+        scanEng.classList.add("ok-text");
+      } else {
+        scanEng.textContent = "尚未配置本地或云端引擎（请按下方路线完成配置）";
+        scanEng.classList.remove("ok-text");
+      }
     }
 
     const onboardLocalBadge = $("#onboard-local-badge");
@@ -1573,7 +1672,6 @@
       onboardCloudBadge.classList.toggle("ok", !!environment.cloud_configured);
     }
 
-    if (doHydrateLocal) hydrateLocalEngineInputsFromSettings();
     if (doHydrateCloud) hydrateCloudEngineInputsFromSettings();
     if (doHydrateVideo) hydrateVideoSettingsInputs();
     syncChannelUI();
@@ -1585,13 +1683,21 @@
     const providers = videoModelsCatalog?.providers || [];
     [provSel, vgenProvSel].forEach((sel) => {
       if (!sel) return;
+      const prevVal = sel.value;
       sel.textContent = "";
       providers.forEach((p) => {
+        if (!p || !p.id) return;
         const opt = document.createElement("option");
         opt.value = p.id;
         opt.textContent = p.label || p.id;
         sel.appendChild(opt);
       });
+      if (providers.length) {
+        const fallbackId = sel.id === "video-provider-select"
+          ? (serverSettings.video_provider || providers[0].id)
+          : (state.vgenProvider || providers[0].id);
+        _setSelectValueSafe(sel, prevVal || fallbackId, providers[0].id);
+      }
     });
     syncVideoSettingsProviderControls();
   }
@@ -1733,7 +1839,7 @@
         opt.textContent = d.label || d.id;
         dialectSel.appendChild(opt);
       });
-      dialectSel.value = keepModel ? (serverSettings.video_dialect || "auto") : "auto";
+      _setSelectValueSafe(dialectSel, keepModel ? (serverSettings.video_dialect || "auto") : "auto", "auto");
     }
 
     if (modelSel) {
@@ -1789,12 +1895,14 @@
     const vLanSw = $("#video-allow-private-relay-switch");
     const vHdrIn = $("#video-custom-headers-input");
     if (!provSel) return;
-    if (serverSettings.video_provider) provSel.value = serverSettings.video_provider;
-    if (urlInput) urlInput.value = serverSettings.video_api_base || getVideoProviderMeta(provSel.value)?.default_api_base || "";
+    const defaultProvId = getDefaultVideoProviderMeta()?.id || "";
+    _setSelectValueSafe(provSel, serverSettings.video_provider || defaultProvId, defaultProvId);
+    const effProvId = provSel.value || defaultProvId;
+    if (urlInput) urlInput.value = serverSettings.video_api_base || getVideoProviderMeta(effProvId)?.default_api_base || "";
     syncVideoSettingsProviderControls({ keepBase: true, keepModel: true });
-    if (dialectSel && provSel.value === "openai_video") dialectSel.value = serverSettings.video_dialect || "auto";
-    if (authSel) authSel.value = serverSettings.video_auth_mode || "auto";
-    if (poolSel) poolSel.value = serverSettings.video_key_pool_mode || "client_rotate";
+    if (dialectSel && provSel.value === "openai_video") _setSelectValueSafe(dialectSel, serverSettings.video_dialect || "auto", "auto");
+    if (authSel) _setSelectValueSafe(authSel, serverSettings.video_auth_mode || "auto", "auto");
+    if (poolSel) _setSelectValueSafe(poolSel, serverSettings.video_key_pool_mode || "client_rotate", "client_rotate");
     if (backupInput) backupInput.value = serverSettings.video_backup_base || "";
     if (exactSw) exactSw.checked = Boolean(serverSettings.video_exact_url);
     if (vLanSw) vLanSw.checked = Boolean(serverSettings.allow_private_cloud_relay);
@@ -1805,6 +1913,7 @@
         ? `已配置密钥（${serverSettings.video_api_key_masked}），留空则保持不变`
         : "请输入视频 API Key（未配置）";
     }
+    clearKeyManagerMeta("video");
     if (clearBtn) clearBtn.hidden = !serverSettings.video_api_key_set;
     if (ffInput) {
       ffInput.value = serverSettings.saved_ffmpeg_path || "";
@@ -1835,8 +1944,10 @@
         ? `当前引擎：${info.titlebar}（已就绪，点击切换或配置）`
         : `当前引擎：${info.titlebar}（尚未配置完成，点击立即配置）`;
     }
-    $("#chat-channel-label").textContent = info.short;
-    $("#wb-channel-select").value = state.channel;
+    const chatChanLabel = $("#chat-channel-label");
+    if (chatChanLabel) chatChanLabel.textContent = info.short;
+    const wbChanSel = $("#wb-channel-select");
+    if (wbChanSel) wbChanSel.value = state.channel;
     $$("#channel-list .popover-option").forEach((o) => o.classList.toggle("active", o.dataset.channel === state.channel));
     $$("[data-engine-choice]").forEach((c) => c.classList.toggle("active", c.dataset.engineChoice === state.channel));
   }
@@ -1911,7 +2022,7 @@
           parts.push(state.styleRefName ? state.styleRefName.slice(0, 10) : "风格参考图");
         }
         const scoped = getStyleScopedScenes();
-        const preset = scoped.find((p) => p.id === state.scenePresetId);
+        const preset = Array.isArray(scoped) ? scoped.find((p) => p.id === state.scenePresetId) : null;
         if (preset && preset.id !== "free") parts.push(preset.label);
       }
       const action = actionPresets.find((a) => a.id === state.actionPresetId);
@@ -1924,7 +2035,7 @@
 
   function renderComposerCharStrip(chars) {
     const strip = $("#composer-char-strip");
-    if (!strip) return;
+    if (!strip || !Array.isArray(chars)) return;
     strip.textContent = "";
     chars.forEach((ch) => {
       const card = document.createElement("div");
@@ -1982,25 +2093,30 @@
     const world = getWorld(state.worldId);
     const styleThumb = $("#chip-style-thumb");
     const styleLabel = $("#chip-style-label");
+    const customStyleInline = $("#custom-style-inline");
     if (state.styleMode === "world") {
-      styleThumb.src = safeAssetUrl(world.board_path);
-      styleThumb.hidden = false;
-      styleLabel.textContent = world.name;
-      $("#custom-style-inline").hidden = true;
+      if (styleThumb) {
+        styleThumb.src = safeAssetUrl(world.board_path);
+        styleThumb.hidden = false;
+      }
+      if (styleLabel) styleLabel.textContent = world.name;
+      if (customStyleInline) customStyleInline.hidden = true;
     } else if (state.styleMode === "custom") {
-      styleThumb.hidden = true;
-      styleLabel.textContent = state.customStyleText ? state.customStyleText.slice(0, 8) : "自定义风格";
-      $("#custom-style-inline").hidden = state.creationType === "sticker";
+      if (styleThumb) styleThumb.hidden = true;
+      if (styleLabel) styleLabel.textContent = state.customStyleText ? state.customStyleText.slice(0, 8) : "自定义风格";
+      if (customStyleInline) customStyleInline.hidden = state.creationType === "sticker";
     } else {
       if (state.styleRefUrl) {
-        styleThumb.src = safeAssetUrl(state.styleRefUrl);
-        styleThumb.hidden = false;
-        styleLabel.textContent = state.styleRefName ? state.styleRefName.slice(0, 8) : "风格参考图";
+        if (styleThumb) {
+          styleThumb.src = safeAssetUrl(state.styleRefUrl);
+          styleThumb.hidden = false;
+        }
+        if (styleLabel) styleLabel.textContent = state.styleRefName ? state.styleRefName.slice(0, 8) : "风格参考图";
       } else {
-        styleThumb.hidden = true;
-        styleLabel.textContent = "未选参考图";
+        if (styleThumb) styleThumb.hidden = true;
+        if (styleLabel) styleLabel.textContent = "未选参考图";
       }
-      $("#custom-style-inline").hidden = true;
+      if (customStyleInline) customStyleInline.hidden = true;
     }
 
     // Sync BOTH Workbench style tabs AND Chat style popover tabs + ARIA!
@@ -2009,9 +2125,12 @@
       b.classList.toggle("active", active);
       b.setAttribute("aria-selected", String(active));
     });
-    $("#wb-style-world-box").hidden = state.styleMode !== "world";
-    $("#wb-style-custom-box").hidden = state.styleMode !== "custom";
-    $("#wb-style-ref-box").hidden = state.styleMode !== "ref";
+    const wbWorldBox = $("#wb-style-world-box");
+    const wbCustomBox = $("#wb-style-custom-box");
+    const wbRefBox = $("#wb-style-ref-box");
+    if (wbWorldBox) wbWorldBox.hidden = state.styleMode !== "world";
+    if (wbCustomBox) wbCustomBox.hidden = state.styleMode !== "custom";
+    if (wbRefBox) wbRefBox.hidden = state.styleMode !== "ref";
 
     $$(".mode-tab[data-style-mode]").forEach((tab) => {
       const active = tab.dataset.styleMode === state.styleMode;

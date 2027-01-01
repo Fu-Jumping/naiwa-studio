@@ -59,8 +59,12 @@
   transition: background-color 140ms ease-out, border-color 140ms ease-out, box-shadow 140ms ease-out, scale 120ms ease-out;
 }
 
-:where(button, .tool-btn):active {
+:where(button, .tool-btn):not(:disabled):not([aria-disabled="true"]):active {
   scale: 0.97;
+}
+
+:where(button, .tool-btn):disabled {
+  cursor: not-allowed;
 }
 
 /* Sliding Toggle Switch */
@@ -166,5 +170,10 @@ input.toggle-switch-sm:checked::after {
   background: var(--surface);
   font-size: 12px;
   font-weight: 600;
+}
+
+.toast-action-btn:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-focus);
 }
 

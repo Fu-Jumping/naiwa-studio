@@ -65,14 +65,21 @@
       }
     }
     state.activeJob = chosen || null;
-    state.jobStartedAt = chosen ? (imageJobStartedAts.get(chosen.id) || 0) : 0;
+    state.jobStartedAt = chosen
+      ? (imageJobStartedAts.get(chosen.id) || (Number(chosen.createdAt) > 0 ? Math.round(Number(chosen.createdAt) * 1000) : 0))
+      : 0;
   }
 
   function trackImageJob(job, startedAt = 0) {
     if (!job || !job.id) return;
     if (!isJobRunningStatus(job)) return;
+    let tracked = job;
+    if (job.cancelRequested === true || state.cancellingJobIds?.has(job.id)) {
+      state.cancellingJobIds?.add(job.id);
+      tracked = { ...job, status: "cancelling", stageText: job.stageText || "正在取消…" };
+    }
     const map = _ensureActiveImageJobsMap();
-    map.set(job.id, job);
+    map.set(job.id, tracked);
     if (!imageJobStartedAts.has(job.id)) {
       const fromServer = Number(job.createdAt) > 0 ? Math.round(Number(job.createdAt) * 1000) : 0;
       imageJobStartedAts.set(job.id, startedAt || fromServer || Date.now());
@@ -88,7 +95,7 @@
     map.delete(jobId);
     imageJobFailCounts.delete(jobId);
     imageJobStartedAts.delete(jobId);
-    state.cancellingJobIds.delete(jobId);
+    state.cancellingJobIds?.delete(jobId);
     syncLegacyActiveImageJob();
     releaseWakeLockIfIdle();
   }
@@ -131,9 +138,11 @@
     state.activeSessionId = sessionId;
     const target = sessions.find((s) => s.id === sessionId);
     if (target) {
-      const idx = runId ? target.runs.findIndex((r) => r.id === runId) : -1;
-      target.activeRunIndex = idx >= 0 ? idx : Math.min(fallbackIdx || 0, Math.max(0, target.runs.length - 1));
-      loadSessionIntoState(target);
+      const runs = Array.isArray(target.runs) ? target.runs : [];
+      const idx = runId ? runs.findIndex((r) => r.id === runId) : -1;
+      target.activeRunIndex = idx >= 0 ? idx : Math.max(0, Math.min(fallbackIdx || 0, Math.max(0, runs.length - 1)));
+      if (typeof loadSessionIntoState === "function") loadSessionIntoState(target);
+      if (typeof saveTabSessionSnapshot === "function") saveTabSessionSnapshot();
       switchView("studio");
     }
   }
@@ -225,14 +234,24 @@
       : (spec?.default_resolution || resolutions[0]);
     const resCap = getModelMaxDurationForRes(spec, resolution);
     const hasDiscrete = Array.isArray(spec?.allowed_durations) && spec.allowed_durations.length > 0;
-    let durationSec = Number.isFinite(Number(prev.durationSec)) ? Math.round(Number(prev.durationSec)) : (Number(spec?.default_duration) || 5);
+    const rawPrevDur = prev.durationSec;
+    const hasValidPrevDur =
+      rawPrevDur !== "" &&
+      rawPrevDur !== null &&
+      rawPrevDur !== undefined &&
+      typeof rawPrevDur !== "boolean" &&
+      Number.isFinite(Number(rawPrevDur)) &&
+      Number(rawPrevDur) > 0;
+    let durationSec = hasValidPrevDur ? Math.round(Number(rawPrevDur)) : (Number(spec?.default_duration) || 5);
     if (hasDiscrete) {
-      const list = spec.allowed_durations.map((x) => Number(x));
-      const allowedByRes = resCap !== null ? list.filter((x) => x <= resCap) : list;
-      const validList = allowedByRes.length ? allowedByRes : [list[0]];
-      if (!validList.includes(durationSec)) {
-        const defD = Number(spec?.default_duration);
-        durationSec = validList.includes(defD) ? defD : validList[0];
+      const list = spec.allowed_durations.map((x) => Number(x)).filter((x) => Number.isFinite(x) && x > 0);
+      if (list.length > 0) {
+        const allowedByRes = resCap !== null ? list.filter((x) => x <= resCap) : list;
+        const validList = allowedByRes.length ? allowedByRes : [list[0]];
+        if (!validList.includes(durationSec)) {
+          const defD = Number(spec?.default_duration);
+          durationSec = validList.includes(defD) ? defD : validList[0];
+        }
       }
     } else {
       const minD = Number(spec?.min_duration) || 1;
@@ -509,7 +528,8 @@
         );
         apiJson("/api/sessions", { timeoutMs: 15000 })
           .then((resSess) => {
-            mergeSessionsFromServer(resSess.sessions, wasDraft && !userSwitchedAway ? job.sessionId : null, wasDraft && !userSwitchedAway ? job.runId : null);
+            const canFocusQueued = wasDraft && !userSwitchedAway && state.activeSessionId === job.sessionId && !state.draftVersionSessionId;
+            mergeSessionsFromServer(resSess.sessions, canFocusQueued ? job.sessionId : null, canFocusQueued ? job.runId : null);
             renderHistory();
             syncStudioUI();
           })
@@ -517,28 +537,27 @@
         return true;
       }
 
-      if (!isReplaceMode && isCloudJob && cancelledSet.size && !hasRunningLocal && state.queuedJobIds.length > 0) {
+      if (isCloudJob && !hasRunningLocal && Array.isArray(state.queuedJobIds) && state.queuedJobIds.length > 0) {
         _advanceLocalQueueImmediately();
       }
 
       // Register job immediately in activeImageJobs + insert optimistic run BEFORE awaiting /api/sessions
       trackImageJob(job, Date.now());
       _setSessionError(conflictSid, null);
-      state.deletedWorkIds.clear();
       acquireWakeLockIfEnabled();
       if (wasDraft && !userSwitchedAway) state.draftVersionSessionId = null;
+      const optIsBatch = payload.genMode === "batch" && Array.isArray(payload.charIds) && payload.charIds.length >= 2;
+      const optKind = job.totalCount > 1 ? (optIsBatch ? "batch" : "multi") : "single";
       if (!userSwitchedAway && job.sessionId) {
         state.activeSessionId = job.sessionId;
         if (!job.rerollWorkId) {
           if (typeof ensureOptimisticRunInSession === "function") {
-            const optKind = job.totalCount > 1 ? (isBatchOutputActive() ? "batch" : "multi") : "single";
             ensureOptimisticRunInSession(job, { kind: optKind, focus: true });
           }
           state.multiStageView = "grid";
           state.multiFocusIndex = 0;
         }
       } else if (!job.rerollWorkId && typeof ensureOptimisticRunInSession === "function") {
-        const optKind = job.totalCount > 1 ? (isBatchOutputActive() ? "batch" : "multi") : "single";
         ensureOptimisticRunInSession(job, { kind: optKind, focus: false });
       }
       syncLegacyActiveImageJob();
@@ -550,7 +569,8 @@
       // Refresh sessions independently so transient /api/sessions errors never lose tracking
       try {
         const resSess = await apiJson("/api/sessions", { timeoutMs: 15000 });
-        mergeSessionsFromServer(resSess.sessions, userSwitchedAway ? null : job.sessionId, userSwitchedAway ? null : job.runId);
+        const canFocus = !userSwitchedAway && state.activeSessionId === job.sessionId && !state.draftVersionSessionId;
+        mergeSessionsFromServer(resSess.sessions, canFocus ? job.sessionId : null, canFocus ? job.runId : null);
         lastMultiStageSig = "";
         renderHistory();
         syncStudioUI();
@@ -568,14 +588,15 @@
         });
       }
       const errSid = submittedSessionId || state.activeSessionId || "";
+      const errMsg = err?.message || "提交生成任务失败";
       _setSessionError(errSid, {
         sessionId: errSid,
-        category: err.category || "config",
-        message: err.message || "提交生成任务失败",
-        traceIds: err.traceIds || null,
+        category: err?.category || "config",
+        message: errMsg,
+        traceIds: err?.traceIds || null,
       });
       syncStudioUI();
-      showToast(err.message);
+      showToast(errMsg);
       return false;
     } finally {
       state.isSubmitting = false;
@@ -584,7 +605,11 @@
 
   async function rerollSingleWorkItem(workId) {
     const w = findWorkById(workId);
-    if (!w) return false;
+    if (!w || isVideoWork(w.item)) return false;
+    if (typeof getActiveRerollJobForWork === "function" && getActiveRerollJobForWork(workId)) {
+      showToast("该作品正在重抽中，请等待本次完成");
+      return false;
+    }
     const origCharIds = Array.isArray(w.item.charIds) && w.item.charIds.length
       ? [...w.item.charIds]
       : (w.item.charId ? [w.item.charId] : []);
@@ -652,10 +677,22 @@
     for (const j of imgMap.values()) {
       if (j && j.channel !== "cloud_ref" && isJobRunningStatus(j)) return null;
     }
-    const nextJobId = state.queuedJobIds.shift();
+    const qSessMap = _getQueuedJobSessionIdsMap();
+    let nextJobId = null;
+    while (state.queuedJobIds.length > 0) {
+      const candidate = state.queuedJobIds.shift();
+      if (!candidate) continue;
+      if (imgMap.has(candidate)) {
+        queuedJobRunIds.delete(candidate);
+        if (qSessMap) qSessMap.delete(candidate);
+        continue;
+      }
+      nextJobId = candidate;
+      break;
+    }
+    if (!nextJobId) return null;
     const nextRunId = queuedJobRunIds.get(nextJobId) || null;
     queuedJobRunIds.delete(nextJobId);
-    const qSessMap = _getQueuedJobSessionIdsMap();
     const nextSessionId = qSessMap ? (qSessMap.get(nextJobId) || null) : null;
     if (qSessMap) qSessMap.delete(nextJobId);
     const placeholder = {
@@ -724,10 +761,11 @@
       _setSessionError(job.sessionId || "", null);
       const chName = CHANNEL_LABELS[job.channel]?.short || "生图引擎";
       const jobRatio = job.ratio || state.ratio;
+      const doneCount = job.completedCount ?? (Array.isArray(job.items) ? job.items.length : 0);
       const msg = (job.rerollWorkId
         ? "已重抽该候选作品"
         : job.totalCount > 1
-          ? `已完成 ${job.completedCount} 张作品生成（${chName}）`
+          ? `已完成 ${doneCount} 张作品生成（${chName}）`
           : `已生成新作品（${chName} · ${jobRatio}）`) + warnNote;
       if ((!stayedOnJobSession || !shouldFocusRun) && job.sessionId) {
         showToast(msg, "去查看", () => _jumpToSessionRun(job.sessionId, job.runId, job.activeRunIndex));
@@ -769,6 +807,11 @@
     if (!imgMap.has(jobId) && state.activeJob?.id === jobId && isJobRunningStatus(state.activeJob)) {
       trackImageJob(state.activeJob, state.jobStartedAt || Date.now());
     }
+    if (!imageJobStartedAts.has(jobId)) {
+      const existing = imgMap.get(jobId);
+      const fromServer = Number(existing?.createdAt) > 0 ? Math.round(Number(existing.createdAt) * 1000) : 0;
+      imageJobStartedAts.set(jobId, fromServer || state.jobStartedAt || Date.now());
+    }
 
     const tick = async () => {
       imagePollTimers.delete(jobId);
@@ -782,8 +825,10 @@
 
         if (isJobRunningStatus(job)) {
           const prev = imgMap.get(job.id);
+          if (job.cancelRequested === true) state.cancellingJobIds?.add(job.id);
           const isCancelling =
-            state.cancellingJobIds.has(job.id) ||
+            job.cancelRequested === true ||
+            state.cancellingJobIds?.has(job.id) ||
             (prev?.status === "cancelling" && job.status === "running");
           const merged = isCancelling
             ? { ...job, status: "cancelling", stageText: "正在取消…" }
@@ -799,13 +844,17 @@
         let itemsChanged = false;
         if (needsInitialSync) {
           needsInitialSync = false;
-          if (!job.rerollWorkId && job.sessionId && state.activeSessionId === job.sessionId && job.runId) {
-            const s = sessions.find((x) => x.id === job.sessionId);
-            const rIdx = s ? s.runs.findIndex((r) => r.id === job.runId) : -1;
-            if (s && rIdx >= 0) {
-              s.activeRunIndex = rIdx;
-              state.multiStageView = "grid";
-              state.multiFocusIndex = 0;
+          if (!job.rerollWorkId && job.sessionId && state.activeSessionId === job.sessionId && job.runId && state.draftVersionSessionId !== job.sessionId) {
+            const curRun = getActiveRun();
+            const hasCurVideo = Boolean(curRun?.id && curRun.id !== job.runId && getActiveVideoJobForRun(curRun.id));
+            if (!hasCurVideo) {
+              const s = sessions.find((x) => x.id === job.sessionId);
+              const rIdx = s ? s.runs.findIndex((r) => r.id === job.runId) : -1;
+              if (s && rIdx >= 0) {
+                s.activeRunIndex = rIdx;
+                state.multiStageView = "grid";
+                state.multiFocusIndex = 0;
+              }
             }
           }
           itemsChanged = true;
@@ -836,18 +885,27 @@
         if (job.items && job.items.length > 0) {
           if (job.rerollWorkId) {
             const w = findWorkById(job.rerollWorkId);
-            if (w && job.items[0] && w.item.image !== job.items[0].image) {
-              Object.assign(w.item, job.items[0]);
+            const freshItem = job.items[0];
+            if (
+              w &&
+              freshItem &&
+              (w.item.image !== freshItem.image ||
+                w.item.captionedImage !== freshItem.captionedImage ||
+                w.item.seed !== freshItem.seed ||
+                w.item.elapsedSec !== freshItem.elapsedSec)
+            ) {
+              Object.assign(w.item, freshItem);
               itemsChanged = true;
             }
           } else {
             const targetSess = sessions.find((s) => s.id === job.sessionId);
-            const targetRun = targetSess?.runs.find((r) => r.id === job.runId);
+            const targetRun = targetSess?.runs?.find((r) => r.id === job.runId);
             if (targetRun) {
+              if (!Array.isArray(targetRun.items)) targetRun.items = [];
               const existingIds = new Set(targetRun.items.map((it) => it.id));
               const addedIds = [];
               for (const fresh of job.items) {
-                if (!existingIds.has(fresh.id) && !state.deletedWorkIds.has(fresh.id)) {
+                if (fresh && fresh.id && !existingIds.has(fresh.id) && !state.deletedWorkIds.has(fresh.id)) {
                   targetRun.items.push(fresh);
                   existingIds.add(fresh.id);
                   addedIds.push(fresh.id);
@@ -896,7 +954,7 @@
           if (typeof saveTabSessionSnapshot === "function") saveTabSessionSnapshot();
           renderHistory();
           syncStudioUI();
-          showToast(`查询生成进度中断：${err.message}`);
+          showToast(`查询生成进度中断：${err?.message || "连接异常"}`);
           return;
         }
       } finally {
@@ -981,17 +1039,19 @@
     }
     const targetImgJob = reqJobId
       ? imgMap.get(reqJobId)
-      : (_getActiveImageJobForRun(run?.id) || state.activeJob);
+      : (_getActiveImageJobForRun(run?.id)
+        || (typeof getActiveRerollJobForRun === "function" ? getActiveRerollJobForRun(run) : null)
+        || (run?.id && run.id !== "empty" && run.id !== "draft" && state.activeJob?.runId === run.id ? state.activeJob : null));
     if (!targetImgJob || !targetImgJob.id) return;
     const jid = targetImgJob.id;
     // CS-EDGE-07: Prevent double-click duplicate cancel requests
-    if (state.cancellingJobIds.has(jid)) return;
-    state.cancellingJobIds.add(jid);
+    if (state.cancellingJobIds?.has(jid)) return;
+    state.cancellingJobIds?.add(jid);
     syncStudioUI();
     try {
       const res = await apiJson(`/api/jobs/${encodeURIComponent(jid)}/cancel`, { method: "POST", body: "{}" });
       if (res?.cancelled === false) {
-        state.cancellingJobIds.delete(jid);
+        state.cancellingJobIds?.delete(jid);
         showToast("任务已结束或正在收尾");
       } else {
         // CS-UX-02: Mark cancelling locally so immediate re-submit won't silently join dying queue
@@ -1006,9 +1066,9 @@
       }
       syncStudioUI();
     } catch (err) {
-      state.cancellingJobIds.delete(jid);
+      state.cancellingJobIds?.delete(jid);
       syncStudioUI();
-      showToast(err.message);
+      showToast(err?.message || "取消任务失败");
     }
   }
 
@@ -1084,12 +1144,14 @@
     let curDur = Number.isFinite(rawCurDur) ? rawCurDur : fallbackDur;
 
     if (hasDiscrete) {
-      const list = spec.allowed_durations.map((x) => Number(x));
-      const allowedByRes = resDurCap !== null ? list.filter((x) => x <= resDurCap) : list;
-      const validList = allowedByRes.length ? allowedByRes : [list[0]];
-      if (!validList.includes(curDur)) {
-        const defD = Number(spec.default_duration);
-        curDur = validList.includes(defD) ? defD : validList[0];
+      const list = spec.allowed_durations.map((x) => Number(x)).filter((x) => Number.isFinite(x) && x > 0);
+      if (list.length > 0) {
+        const allowedByRes = resDurCap !== null ? list.filter((x) => x <= resDurCap) : list;
+        const validList = allowedByRes.length ? allowedByRes : [list[0]];
+        if (!validList.includes(curDur)) {
+          const defD = Number(spec.default_duration);
+          curDur = validList.includes(defD) ? defD : validList[0];
+        }
       }
       state.vgenDurationSec = curDur;
       $$("#vgen-dur-chips [data-vgen-dur]").forEach((b) => {
@@ -1189,7 +1251,7 @@
         const warnTag = est.highCostWarning ? " · 长视频或高价档位，请确认后提交" : "";
         costText.textContent = `预估参考费用：${rawPart}${est.note ? `（${est.note}）` : ""}${warnTag}`;
       } else {
-        costText.textContent = `${est.note}${est.highCostWarning ? " · 当前为长视频档位，请注意费用" : ""}`;
+        costText.textContent = `${est.note || "当前模型暂无法估算参考费用"}${est.highCostWarning ? " · 当前为长视频档位，请注意费用" : ""}`;
       }
     }
   }
@@ -1228,7 +1290,7 @@
     staticWorks.forEach((w) => {
       const opt = document.createElement("option");
       opt.value = w.id;
-      opt.textContent = `${w.charName} · ${w.sess.title}`.slice(0, 28);
+      opt.textContent = `${w.charName} · ${w.sess?.title || ""}`.slice(0, 28);
       lastSel.appendChild(opt);
     });
     if (prevVal && prevVal !== excludeWorkId && staticWorks.some((w) => w.id === prevVal)) {
@@ -1320,7 +1382,9 @@
       btn.classList.toggle("active", m === state.vgenMode);
     });
 
-    const srcWork = state.vgenSourceWorkId ? findWorkById(state.vgenSourceWorkId) : null;
+    let srcWork = state.vgenSourceWorkId ? findWorkById(state.vgenSourceWorkId) : null;
+    if (srcWork && isVideoWork(srcWork.item)) srcWork = null;
+    if (!srcWork && state.vgenSourceWorkId) state.vgenSourceWorkId = null;
     const mediaSec = $("#vgen-media-section");
     const firstWrap = $("#vgen-first-frame-wrap");
     const firstTag = $("#vgen-first-frame-tag");
@@ -1358,10 +1422,15 @@
         statics.forEach((w) => {
           const opt = document.createElement("option");
           opt.value = w.id;
-          opt.textContent = `${w.charName} · ${w.sess.title}`.slice(0, 28);
+          opt.textContent = `${w.charName} · ${w.sess?.title || ""}`.slice(0, 28);
           firstSel.appendChild(opt);
         });
-        firstSel.value = state.vgenSourceWorkId || "";
+        const validSrc = Boolean(state.vgenSourceWorkId && statics.some((w) => w.id === state.vgenSourceWorkId));
+        if (!validSrc && state.vgenSourceWorkId) {
+          state.vgenSourceWorkId = null;
+          srcWork = null;
+        }
+        firstSel.value = validSrc ? state.vgenSourceWorkId : "";
         firstSel.hidden = false;
       } else if (firstSel) {
         firstSel.hidden = true;
@@ -1610,7 +1679,7 @@
     ordered.forEach((w) => {
       const lbl = document.createElement("label");
       lbl.className = "vgen-r2v-ref-item";
-      const labelText = `${w.charName} · ${w.sess.title}`;
+      const labelText = `${w.charName} · ${w.sess?.title || ""}`;
       lbl.dataset.searchText = labelText.toLowerCase();
       const cb = document.createElement("input");
       cb.type = "checkbox";
@@ -1651,7 +1720,12 @@
       const curItem = getActiveRun().items?.[0];
       if (curItem && !isVideoWork(curItem)) resolvedId = curItem.id;
     }
-    if (requestedMode === "t2v") resolvedId = null;
+    if (requestedMode === "t2v") {
+      resolvedId = null;
+    } else if (resolvedId) {
+      const srcCheck = findWorkById(resolvedId);
+      if (!srcCheck || isVideoWork(srcCheck.item)) resolvedId = null;
+    }
 
     state.vgenSourceWorkId = resolvedId || null;
     state.vgenMode = requestedMode || (resolvedId ? "i2v" : "t2v");
@@ -1785,8 +1859,8 @@
     if (!job || !job.id) return;
     if (!isJobRunningStatus(job)) return;
     let tracked = job;
-    if (job.cancelRequested === true) {
-      state.cancellingJobIds.add(job.id);
+    if (job.cancelRequested === true || state.cancellingJobIds?.has(job.id)) {
+      state.cancellingJobIds?.add(job.id);
       tracked = { ...job, status: "cancelling", stageText: job.stageText || "正在取消…" };
     }
     state.activeVideoJobs.set(job.id, tracked);
@@ -1803,7 +1877,7 @@
     state.activeVideoJobs.delete(jobId);
     videoJobFailCounts.delete(jobId);
     videoJobStartedAts.delete(jobId);
-    state.cancellingJobIds.delete(jobId);
+    state.cancellingJobIds?.delete(jobId);
     syncLegacyActiveVideoJob();
     releaseWakeLockIfIdle();
   }
@@ -1852,7 +1926,7 @@
     lastWorksRenderSig = "";
     renderHistory();
     syncStudioUI();
-    if ($("#work-detail-dialog").open) syncWorkDetailDialog();
+    if ($("#work-detail-dialog")?.open) syncWorkDetailDialog();
 
     if (job.status === "completed") {
       _setSessionError(job.sessionId || "", null);
@@ -1866,7 +1940,9 @@
       } else {
         showToast(msg);
       }
-      broadcastSyncEvent("sessions_changed", { sessionId: job.sessionId || "" });
+      if (typeof broadcastSyncEvent === "function") {
+        broadcastSyncEvent("sessions_changed", { sessionId: job.sessionId || "" });
+      }
     } else if (job.status === "cancelled") {
       showToast("已取消云端视频任务" + _formatWarningsNote(job.warnings));
     } else if (job.status === "failed") {
@@ -1893,6 +1969,11 @@
 
   function _startVideoPollSlot(jid) {
     if (!jid || videoPollTimers.has(jid) || videoPollAborts.has(jid)) return;
+    if (!videoJobStartedAts.has(jid)) {
+      const existing = state.activeVideoJobs?.get(jid);
+      const fromServer = Number(existing?.createdAt) > 0 ? Math.round(Number(existing.createdAt) * 1000) : 0;
+      videoJobStartedAts.set(jid, fromServer || state.videoJobStartedAt || Date.now());
+    }
     const myEpoch = (videoPollEpochs.get(jid) || 0) + 1;
     videoPollEpochs.set(jid, myEpoch);
 
@@ -1907,10 +1988,10 @@
         videoJobFailCounts.set(jid, 0);
         if (isJobRunningStatus(job)) {
           const prev = state.activeVideoJobs.get(jid);
-          if (job.cancelRequested === true) state.cancellingJobIds.add(jid);
+          if (job.cancelRequested === true) state.cancellingJobIds?.add(jid);
           const isCancelling =
             job.cancelRequested === true ||
-            state.cancellingJobIds.has(jid) ||
+            state.cancellingJobIds?.has(jid) ||
             (prev?.status === "cancelling" && job.status === "running");
           const merged = isCancelling
             ? { ...job, status: "cancelling", stageText: "正在取消…" }
@@ -1950,7 +2031,7 @@
           if (typeof saveTabSessionSnapshot === "function") saveTabSessionSnapshot();
           renderHistory();
           syncStudioUI();
-          showToast(`查询视频进度中断：${err.message}`);
+          showToast(`查询视频进度中断：${err?.message || "连接异常"}`);
           return;
         }
       } finally {
@@ -2008,7 +2089,10 @@
     }
     // CS-VID-11: Optional seed & watermark fields (null-safe)
     const seedRaw = String($("#vgen-seed-input")?.value || "").trim();
-    if (seedRaw && /^\d+$/.test(seedRaw)) guardPayload.seed = Number(seedRaw);
+    if (seedRaw && /^\d+$/.test(seedRaw)) {
+      const seedNum = Number(seedRaw);
+      if (Number.isSafeInteger(seedNum)) guardPayload.seed = seedNum;
+    }
     const wmEl = $("#vgen-watermark-switch");
     if (wmEl) guardPayload.watermark = Boolean(wmEl.checked);
 
@@ -2070,7 +2154,7 @@
       syncStudioUI();
       ensureVideoPolling();
       await closeDialogSmooth($("#video-gen-dialog"));
-      if ($("#work-detail-dialog").open) await closeDialogSmooth($("#work-detail-dialog"));
+      if ($("#work-detail-dialog")?.open) await closeDialogSmooth($("#work-detail-dialog"));
       const costHint = est.known ? ` · 预估 ¥${est.estimatedCny.toFixed(2)}` : "";
       showToast(`已提交视频任务（${model} · ${guardPayload.durationSec}s${costHint}）`);
 
@@ -2114,8 +2198,9 @@
         showToast("任务已提交并开始生成，正在后台刷新列表");
       })();
     } catch (err) {
-      setInlineModalError("video-gen-inline-error", err.message, { retryLabel: "重试", onRetry: () => submitVideoGeneration() });
-      showToast(err.message);
+      const errMsg = err?.message || "提交视频任务失败";
+      setInlineModalError("video-gen-inline-error", errMsg, { retryLabel: "重试", onRetry: () => submitVideoGeneration() });
+      showToast(errMsg);
     } finally {
       state.isSubmittingVideo = false;
       // FE-CONTRACT-06: Always recompute submit button disabled state via updateVgenDynamicReadouts()!
@@ -2127,13 +2212,13 @@
     const job = targetJob || getActiveVideoJobForRun(getActiveRun()?.id) || state.activeVideoJob;
     if (!job || !job.id) return;
     // CS-EDGE-07: Prevent double-click duplicate cancel POSTs
-    if (state.cancellingJobIds.has(job.id)) return;
-    state.cancellingJobIds.add(job.id);
+    if (state.cancellingJobIds?.has(job.id)) return;
+    state.cancellingJobIds?.add(job.id);
     syncStudioUI();
     try {
       const res = await apiJson(`/api/jobs/${encodeURIComponent(job.id)}/cancel`, { method: "POST", body: "{}" });
       if (res?.cancelled === false) {
-        state.cancellingJobIds.delete(job.id);
+        state.cancellingJobIds?.delete(job.id);
         showToast("任务已结束或正在收尾");
       } else {
         const cur = state.activeVideoJobs.get(job.id);
@@ -2145,9 +2230,9 @@
       }
       syncStudioUI();
     } catch (err) {
-      state.cancellingJobIds.delete(job.id);
+      state.cancellingJobIds?.delete(job.id);
       syncStudioUI();
-      showToast(err.message);
+      showToast(err?.message || "取消视频任务失败");
     }
   }
 

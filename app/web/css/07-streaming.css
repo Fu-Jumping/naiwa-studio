@@ -50,6 +50,11 @@
   border-color: transparent;
 }
 
+.progress-cancel-btn:focus-visible {
+  outline: 2px solid var(--brand-yellow);
+  outline-offset: 2px;
+}
+
 .progress-cancel-btn:disabled,
 .mini-action-btn:disabled {
   opacity: 0.6;
@@ -59,9 +64,10 @@
 .streaming-banner {
   inline-size: 100%;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px 10px;
   padding: 7px 12px;
   border-radius: 11px;
   border: 1px solid var(--border-strong);
@@ -76,6 +82,7 @@
   align-items: center;
   gap: 9px;
   min-inline-size: 0;
+  overflow-wrap: anywhere;
 }
 
 .streaming-banner-right {
@@ -102,6 +109,7 @@
 
 .settings-save-bar {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
@@ -144,6 +152,8 @@
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
 }
 
 .wb-ref-preview-row {
@@ -184,12 +194,26 @@
   content: "重抽中…";
   position: absolute;
   inset: 0;
+  z-index: 3;
   background: rgba(13, 15, 19, 0.72);
   color: #ffffff;
   font-size: 12.5px;
   font-weight: 700;
   display: grid;
   place-items: center;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pending-slot-media {
+    animation: none;
+    background: var(--surface);
+  }
+  .spinner-sm {
+    animation: none;
+  }
+  .streaming-progress-mini-fill {
+    transition: none;
+  }
 }
 
 .cc-preview-placeholder {

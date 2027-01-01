@@ -3,18 +3,28 @@
   // =========================================================================
   // Server-Persisted Work Operations (Star, Delete, Caption, ZIP Export)
   // =========================================================================
+  const starringWorkIds = new Set();
+
   async function toggleWorkStar(workId) {
+    if (!workId || starringWorkIds.has(workId)) return;
     const w = findWorkById(workId);
     if (!w) return;
+    starringWorkIds.add(workId);
     try {
       const updated = await apiJson(`/api/works/${encodeURIComponent(workId)}/star`, { method: "POST", body: "{}" });
-      w.item.starred = updated.starred;
+      if (state.deletedWorkIds.has(workId)) return;
+      const nextStarred = Boolean(updated?.starred);
+      const live = findWorkById(workId);
+      if (live) live.item.starred = nextStarred;
       lastMultiStageSig = "";
+      lastWorksRenderSig = "";
       syncStudioUI();
-      if ($("#work-detail-dialog").open && state.activeDetailWorkId === workId) syncWorkDetailDialog();
-      showToast(w.item.starred ? "已收藏到作品库" : "已取消收藏");
+      if ($("#work-detail-dialog")?.open && state.activeDetailWorkId === workId) syncWorkDetailDialog();
+      showToast(nextStarred ? "已收藏到作品库" : "已取消收藏");
     } catch (err) {
-      showToast(err.message);
+      showToast(err?.message || "操作收藏失败");
+    } finally {
+      starringWorkIds.delete(workId);
     }
   }
 
@@ -63,19 +73,27 @@
         }
         return false;
       })();
-      const prevSessTitle = getActiveSession()?.title;
+      const prevSess = getActiveSession();
+      const prevSessId = prevSess?.id || null;
+      const prevSessTitle = prevSess?.title;
       const res = await apiJson(`/api/works/${encodeURIComponent(workId)}`, { method: "DELETE" });
       state.deletedWorkIds.add(workId);
-      pruneDeletedRunAndWorkState([workId], res.sessions);
-      mergeSessionsFromServer(res.sessions);
+      if (Array.isArray(res?.sessions)) {
+        pruneDeletedRunAndWorkState([workId], res.sessions);
+        mergeSessionsFromServer(res.sessions);
+      } else {
+        pruneDeletedRunAndWorkState([workId]);
+      }
       if (!sessions.some((s) => s.id === state.activeSessionId)) {
         state.activeSessionId = sessions[0]?.id || null;
-        loadSessionIntoState(sessions[0]);
-      } else if (getActiveSession()?.title !== prevSessTitle) {
+        if (sessions[0]) loadSessionIntoState(sessions[0]);
+        else syncStudioUI();
+      } else if (getActiveSession()?.id === prevSessId && getActiveSession()?.title !== prevSessTitle) {
         loadSessionIntoState(getActiveSession());
       }
-      if (state.draftVersionSessionId && !getActiveSession()?.runs?.length) {
-        state.draftVersionSessionId = null;
+      if (state.draftVersionSessionId) {
+        const draftSess = sessions.find((s) => s.id === state.draftVersionSessionId);
+        if (!draftSess || !draftSess.runs?.length) state.draftVersionSessionId = null;
       }
       state.worksSelectedIds.delete(workId);
       if (state.detailContextIds) {
@@ -85,6 +103,9 @@
       lastWorksRenderSig = "";
       renderHistory();
       syncStudioUI();
+      if ($("#work-detail-dialog")?.open && state.activeDetailWorkId && state.activeDetailWorkId !== workId) {
+        syncWorkDetailDialog();
+      }
       if (typeof refreshTrashPanelIfOpen === "function") refreshTrashPanelIfOpen();
       broadcastSyncEvent("works_deleted", { workIds: [workId] });
       broadcastSyncEvent("trash_changed", { workIds: [workId] });
@@ -102,20 +123,44 @@
       }
       return true;
     } catch (err) {
-      showToast(err.message);
+      showToast(err?.message || "删除作品失败");
       return false;
     } finally {
       deletingWorkIds.delete(workId);
     }
   }
 
+  function _sanitizeDownloadFilename(rawName, fallback) {
+    const cleaned = String(rawName || "")
+      .replace(/[\\/:*?"<>|\x00-\x1f\x7f]+/g, "_")
+      .replace(/\.{2,}/g, ".")
+      .trim();
+    return cleaned || fallback;
+  }
+
+  function _parseContentDispositionFilename(disp, fallback) {
+    const header = String(disp || "");
+    const starMatch = header.match(/filename\*\s*=\s*UTF-8''([^;\r\n]+)/i);
+    if (starMatch) {
+      try {
+        return _sanitizeDownloadFilename(decodeURIComponent(starMatch[1].trim()), fallback);
+      } catch (_) {}
+    }
+    const quotedMatch = header.match(/filename\s*=\s*"([^"]+)"/i);
+    if (quotedMatch) return _sanitizeDownloadFilename(quotedMatch[1], fallback);
+    const bareMatch = header.match(/filename\s*=\s*([^;\r\n]+)/i);
+    if (bareMatch) return _sanitizeDownloadFilename(bareMatch[1], fallback);
+    return fallback;
+  }
+
   async function downloadWorksZip(workIds, filename = "naiwa-studio-pack.zip") {
-    if (!workIds.length) {
+    if (!Array.isArray(workIds) || !workIds.length) {
       showToast("没有可导出的作品");
       return;
     }
     if (isExportingWorksZip) return;
     isExportingWorksZip = true;
+    const safeFilename = _sanitizeDownloadFilename(filename, "naiwa-studio-pack.zip");
     const exportBtns = [$("#works-batch-export-btn"), $("#batch-download-all-btn")].filter(Boolean);
     const prevStates = exportBtns.map((b) => ({ btn: b, disabled: b.disabled }));
     exportBtns.forEach((b) => { b.disabled = true; });
@@ -131,7 +176,7 @@
       });
       if (!resp.ok) {
         const errData = await resp.json().catch(() => ({}));
-        throw new Error(errData.error || "打包下载失败");
+        throw new Error(errData.error || `打包下载失败（HTTP ${resp.status}）`);
       }
       const rawExported = resp.headers.get("X-Export-Count");
       const rawSkipped = resp.headers.get("X-Skipped-Count");
@@ -146,7 +191,7 @@
       try {
         const a = document.createElement("a");
         a.href = url;
-        a.download = filename;
+        a.download = safeFilename;
         document.body.appendChild(a);
         a.click();
         a.remove();
@@ -159,7 +204,9 @@
         showToast(`已打包下载 ${exportedCount} 张作品（ZIP）`);
       }
     } catch (err) {
-      showToast(merged.didTimeout() ? "打包下载超时，请稍后重试" : err.message);
+      if (merged.didTimeout()) showToast("打包下载超时，请稍后重试");
+      else if (err?.name === "AbortError") showToast("已取消打包下载");
+      else showToast(err?.message || "打包下载失败");
     } finally {
       merged.cleanup();
       isExportingWorksZip = false;
@@ -190,12 +237,12 @@
       });
       if (!resp.ok) {
         const errData = await resp.json().catch(() => ({}));
-        throw new Error(errData.error || "导出诊断信息失败");
+        throw new Error(errData.error || `导出诊断信息失败（HTTP ${resp.status}）`);
       }
-      const disp = resp.headers.get("Content-Disposition") || "";
-      const match = disp.match(/filename="([^"]+)"/i);
-      const rawName = match ? match[1].replace(/[\\/]+/g, "_").trim() : "";
-      const filename = rawName || "naiwa-diagnostics.zip";
+      const filename = _parseContentDispositionFilename(
+        resp.headers.get("Content-Disposition"),
+        "naiwa-diagnostics.zip"
+      );
       const blob = await resp.blob();
       const url = URL.createObjectURL(blob);
       try {
@@ -210,7 +257,9 @@
       }
       showToast("已导出诊断信息，可发给开发者排查问题");
     } catch (err) {
-      showToast(merged.didTimeout() ? "导出诊断信息超时，请稍后重试" : (err.message || "导出诊断信息失败"));
+      if (merged.didTimeout()) showToast("导出诊断信息超时，请稍后重试");
+      else if (err?.name === "AbortError") showToast("已取消导出诊断信息");
+      else showToast(err?.message || "导出诊断信息失败");
     } finally {
       merged.cleanup();
       isExportingDiagnostics = false;
@@ -219,20 +268,34 @@
   }
 
   function reuseWorkInStudio(workId) {
+    if (!workId) return;
     const w = findWorkById(workId);
-    if (!w) return;
+    if (!w) {
+      showToast("未找到该作品，可能已被删除");
+      return;
+    }
     if (state.activeSessionId && state.activeSessionId !== w.sess.id && typeof _saveSessionDraftSnapshot === "function") {
       _saveSessionDraftSnapshot(state.activeSessionId);
     }
     state.activeSessionId = w.sess.id;
     w.sess.activeRunIndex = w.runIdx;
     loadSessionIntoState(w.sess, { preserveDraft: false });
+    if (typeof saveTabSessionSnapshot === "function") saveTabSessionSnapshot();
     closeDialogSmooth($("#work-detail-dialog"));
     switchView("studio");
     showToast("已载入该作品参数到创作台");
   }
 
   let lastClipPrefillWorkId = null;
+
+  function _unbindDetailVideoStateListeners(vidEl) {
+    if (!vidEl) return;
+    vidEl.onloadedmetadata = null;
+    vidEl.oncanplay = null;
+    vidEl.onloadstart = null;
+    vidEl.onerror = null;
+    vidEl.dataset.stateBoundKey = "";
+  }
 
   function _setDetailVideoStatus(status, msg = "", retryFn = null) {
     state.detailVideoStatus = status;
@@ -241,7 +304,7 @@
     const wrap = vidEl.parentElement;
     if (!wrap) return;
     let statusEl = wrap.querySelector(".detail-video-status-banner");
-    if (status === "ready" || status === "idle") {
+    if (status === "ready" || status === "idle" || !$("#work-detail-dialog")?.open) {
       if (statusEl) statusEl.remove();
       return;
     }
@@ -281,6 +344,7 @@
     const onErr = () => {
       if (vidEl.dataset.stateBoundKey === stateKey) {
         _setDetailVideoStatus("error", "视频暂无法加载或文件已移动", () => {
+          if (vidEl.dataset.stateBoundKey !== stateKey) return;
           _setDetailVideoStatus("loading", "正在重新加载…");
           vidEl.load();
         });
@@ -293,6 +357,12 @@
   }
 
   function openWorkDetail(workId, contextIds = null) {
+    if (!workId || !findWorkById(workId)) {
+      showToast("未找到该作品，可能已被删除");
+      return;
+    }
+    const dlg = $("#work-detail-dialog");
+    if (!dlg) return;
     const stageVid = $("#stage-video");
     if (stageVid && !stageVid.paused) stageVid.pause();
     state.activeDetailWorkId = workId;
@@ -302,8 +372,8 @@
     clearInlineModalError("clip-gif-inline-error");
     state.detailContextIds =
       Array.isArray(contextIds) && contextIds.length ? [...contextIds] : getFilteredWorks().map((w) => w.id);
+    openDialogModal(dlg);
     syncWorkDetailDialog();
-    openDialogModal($("#work-detail-dialog"));
   }
 
   function syncWorkDetailDialog() {
@@ -315,8 +385,8 @@
     const ids = (state.detailContextIds || []).filter((id) => Boolean(findWorkById(id)));
     state.detailContextIds = ids.length ? ids : [w.id];
     const disableNav = state.detailContextIds.length <= 1;
-    $("#work-prev-btn").disabled = disableNav;
-    $("#work-next-btn").disabled = disableNav;
+    if ($("#work-prev-btn")) $("#work-prev-btn").disabled = disableNav;
+    if ($("#work-next-btn")) $("#work-next-btn").disabled = disableNav;
 
     const isVid = isVideoWork(w.item);
     const hasCapMedia = isVid ? Boolean(w.item.captionedVideo) : Boolean(w.item.captionedImage);
@@ -335,8 +405,8 @@
     const dlBtn = $("#work-detail-download-btn");
     const dlLabel = $("#work-detail-download-label");
 
-    $("#work-detail-title").textContent = `${w.charName} · ${w.sess.title}`;
-    capOverlay.dataset.skipIfRendered = "true";
+    if ($("#work-detail-title")) $("#work-detail-title").textContent = `${w.charName} · ${w.sess?.title || ""}`;
+    if (capOverlay) capOverlay.dataset.skipIfRendered = "true";
 
     if (isVid) {
       const vidUrl = getWorkVideoUrl(w.item, showOrig);
@@ -345,39 +415,51 @@
       if (vidBar) vidBar.hidden = false;
       if (vidBtn) vidBtn.hidden = true;
       if (copyBtn) copyBtn.hidden = true;
-      capOverlay.hidden = true;
-      capOverlay.textContent = "";
+      if (capOverlay) {
+        capOverlay.hidden = true;
+        capOverlay.textContent = "";
+      }
 
       if (state.detailMediaMode === "gif" && gifUrl) {
-        if (vidEl) { vidEl.pause(); vidEl.hidden = true; _setDetailVideoStatus("idle"); }
-        imgEl.src = gifUrl;
-        imgEl.hidden = false;
+        if (vidEl) {
+          vidEl.pause();
+          vidEl.hidden = true;
+          _unbindDetailVideoStateListeners(vidEl);
+          _setDetailVideoStatus("idle");
+        }
+        if (imgEl) {
+          imgEl.src = gifUrl;
+          imgEl.alt = `${w.charName} · GIF 动图`;
+          imgEl.hidden = false;
+        }
       } else {
         state.detailMediaMode = "mp4";
-        imgEl.hidden = true;
+        if (imgEl) imgEl.hidden = true;
         if (vidEl) {
           const stateKey = `${w.id}:${vidUrl}:${showOrig ? "orig" : "cap"}`;
           state.detailVideoStateKey = stateKey;
-          _bindDetailVideoStateListeners(vidEl, stateKey);
-          if (vidEl.dataset.currentSrc !== vidUrl) {
-            if (vidUrl) {
+          if (!vidUrl) {
+            _unbindDetailVideoStateListeners(vidEl);
+            vidEl.removeAttribute("src");
+            vidEl.dataset.currentSrc = "";
+            _setDetailVideoStatus("error", "未找到有效的视频文件路径");
+          } else {
+            _bindDetailVideoStateListeners(vidEl, stateKey);
+            if (vidEl.dataset.currentSrc !== vidUrl) {
               _setDetailVideoStatus("loading", "正在加载视频…");
               vidEl.src = vidUrl;
               vidEl.dataset.currentSrc = vidUrl;
+            } else if (vidEl.error || vidEl.networkState === 3) {
+              _setDetailVideoStatus("error", "视频暂无法加载或文件已移动", () => {
+                if (vidEl.dataset.stateBoundKey !== stateKey) return;
+                _setDetailVideoStatus("loading", "正在重新加载…");
+                vidEl.load();
+              });
+            } else if (vidEl.readyState >= 1) {
+              _setDetailVideoStatus("ready");
             } else {
-              vidEl.removeAttribute("src");
-              vidEl.dataset.currentSrc = "";
-              _setDetailVideoStatus("error", "未找到有效的视频文件路径");
+              _setDetailVideoStatus("loading", "正在加载视频…");
             }
-          } else if (!vidUrl) {
-            _setDetailVideoStatus("error", "未找到有效的视频文件路径");
-          } else if (vidEl.error || vidEl.networkState === 3) {
-            _setDetailVideoStatus("error", "视频暂无法加载或文件已移动", () => {
-              _setDetailVideoStatus("loading", "正在重新加载…");
-              vidEl.load();
-            });
-          } else if (vidEl.readyState === 0) {
-            _setDetailVideoStatus("loading", "正在加载视频…");
           }
           const safePoster = rawPoster ? safeAssetUrl(rawPoster, "") : "";
           if (safePoster) vidEl.poster = safePoster;
@@ -420,29 +502,34 @@
       }
 
       const mp4Dl = getWorkDownloadInfo(w.item, { preferOrig: showOrig, format: "mp4" });
-      if (mp4Dl.href) {
-        dlBtn.href = mp4Dl.href;
-        dlBtn.download = mp4Dl.filename;
-        dlBtn.classList.remove("disabled");
-        dlBtn.removeAttribute("aria-disabled");
-      } else {
-        dlBtn.removeAttribute("href");
-        dlBtn.classList.add("disabled");
-        dlBtn.setAttribute("aria-disabled", "true");
+      if (dlBtn) {
+        if (mp4Dl.href) {
+          dlBtn.href = mp4Dl.href;
+          dlBtn.download = mp4Dl.filename;
+          dlBtn.classList.remove("disabled");
+          dlBtn.removeAttribute("aria-disabled");
+        } else {
+          dlBtn.removeAttribute("href");
+          dlBtn.removeAttribute("download");
+          dlBtn.classList.add("disabled");
+          dlBtn.setAttribute("aria-disabled", "true");
+        }
       }
       if (dlLabel) dlLabel.textContent = mp4Dl.label;
 
       if (dlGifBtn) {
-        dlGifBtn.hidden = !gifUrl;
-        if (gifUrl) {
-          const gifDl = getWorkDownloadInfo(w.item, { preferOrig: showOrig, format: "gif" });
+        const gifDl = gifUrl ? getWorkDownloadInfo(w.item, { preferOrig: showOrig, format: "gif" }) : null;
+        if (gifDl?.href) {
+          dlGifBtn.hidden = false;
           dlGifBtn.href = gifDl.href;
           dlGifBtn.download = gifDl.filename;
           const gifSpan = dlGifBtn.querySelector("span");
           if (gifSpan) gifSpan.textContent = gifDl.label;
           else dlGifBtn.textContent = gifDl.label;
         } else {
+          dlGifBtn.hidden = true;
           dlGifBtn.removeAttribute("href");
+          dlGifBtn.removeAttribute("download");
         }
       }
       if (dlOrigBtn) {
@@ -456,6 +543,7 @@
         } else {
           dlOrigBtn.hidden = true;
           dlOrigBtn.removeAttribute("href");
+          dlOrigBtn.removeAttribute("download");
         }
       }
     } else {
@@ -463,51 +551,66 @@
       if (vidEl) {
         vidEl.pause();
         vidEl.hidden = true;
+        _unbindDetailVideoStateListeners(vidEl);
         vidEl.removeAttribute("src");
         vidEl.dataset.currentSrc = "";
-        vidEl.dataset.stateBoundKey = "";
       }
       if (vidBar) vidBar.hidden = true;
       if (vidBtn) vidBtn.hidden = false;
       if (copyBtn) copyBtn.hidden = false;
-      if (dlGifBtn) { dlGifBtn.hidden = true; dlGifBtn.removeAttribute("href"); }
-      imgEl.hidden = false;
+      if (dlGifBtn) {
+        dlGifBtn.hidden = true;
+        dlGifBtn.removeAttribute("href");
+        dlGifBtn.removeAttribute("download");
+      }
       const dlInfo = getWorkDownloadInfo(w.item, { preferOrig: showOrig });
-      imgEl.src = dlInfo.href;
-      if (showOrig) {
-        capOverlay.hidden = true;
-        capOverlay.textContent = "";
-      } else {
-        applyCaptionOverlay(capOverlay, w.item);
+      if (imgEl) {
+        imgEl.hidden = false;
+        if (dlInfo.href) imgEl.src = dlInfo.href;
+        else imgEl.removeAttribute("src");
+        imgEl.alt = `${w.charName} · ${w.sess?.title || "作品大图"}`;
+      }
+      if (capOverlay) {
+        if (showOrig) {
+          capOverlay.hidden = true;
+          capOverlay.textContent = "";
+        } else {
+          applyCaptionOverlay(capOverlay, w.item);
+        }
       }
       if (dlOrigBtn) {
-        dlOrigBtn.hidden = !hasCapMedia;
         const origLbl = dlOrigBtn.querySelector("span");
         if (origLbl) origLbl.textContent = "下载原图";
-        if (hasCapMedia) {
-          const origDl = getWorkDownloadInfo(w.item, { preferOrig: true });
+        const origDl = hasCapMedia ? getWorkDownloadInfo(w.item, { preferOrig: true }) : null;
+        if (origDl?.href) {
+          dlOrigBtn.hidden = false;
           dlOrigBtn.href = origDl.href;
           dlOrigBtn.download = origDl.filename;
         } else {
+          dlOrigBtn.hidden = true;
           dlOrigBtn.removeAttribute("href");
+          dlOrigBtn.removeAttribute("download");
         }
       }
-      if (dlInfo.href) {
-        dlBtn.href = dlInfo.href;
-        dlBtn.download = dlInfo.filename;
-        dlBtn.classList.remove("disabled");
-        dlBtn.removeAttribute("aria-disabled");
-      } else {
-        dlBtn.removeAttribute("href");
-        dlBtn.classList.add("disabled");
-        dlBtn.setAttribute("aria-disabled", "true");
+      if (dlBtn) {
+        if (dlInfo.href) {
+          dlBtn.href = dlInfo.href;
+          dlBtn.download = dlInfo.filename;
+          dlBtn.classList.remove("disabled");
+          dlBtn.removeAttribute("aria-disabled");
+        } else {
+          dlBtn.removeAttribute("href");
+          dlBtn.removeAttribute("download");
+          dlBtn.classList.add("disabled");
+          dlBtn.setAttribute("aria-disabled", "true");
+        }
       }
       if (dlLabel) dlLabel.textContent = dlInfo.label;
     }
 
     const isRerollingThisWork = _isWorkRerolling(w.id);
     const detailCapBtn = $("#work-detail-caption-btn");
-    $("#work-detail-star-btn").classList.toggle("starred", !!w.item.starred);
+    $("#work-detail-star-btn")?.classList.toggle("starred", !!w.item.starred);
     if (detailCapBtn) {
       detailCapBtn.classList.toggle("has-caption", hasCap);
       detailCapBtn.disabled = isRerollingThisWork;
@@ -545,24 +648,34 @@
     }
     const autoScene = !isVid && w.item.autoScene && w.item.autoScene.label ? w.item.autoScene : null;
     const loraUsed = !isVid && w.item.loraUsed && w.item.loraUsed.charName ? w.item.loraUsed : null;
+    const loraWeightNum = Number(loraUsed?.weight);
+    const loraTitleParts = [];
+    if (loraUsed?.filename) loraTitleParts.push(String(loraUsed.filename));
+    if (Number.isFinite(loraWeightNum) && loraWeightNum > 0) loraTitleParts.push(`权重 ${loraWeightNum}`);
+    const loraTitleAttr = loraTitleParts.length ? ` title="${escHtml(loraTitleParts.join(" · "))}"` : "";
+    const durMetaNum = Number(w.item.durationSec);
+    const elapsedMetaNum = Number(w.item.elapsedSec);
     const extraMeta = [
-      loraUsed ? `<span title="${escHtml(loraUsed.filename || "")}">增强：<strong>${escHtml(loraUsed.charName)}专属增强（零参考图）</strong></span>` : "",
+      loraUsed ? `<span${loraTitleAttr}>增强：<strong>${escHtml(loraUsed.charName)}专属增强（零参考图）</strong></span>` : "",
       autoScene ? `<span title="${escHtml(autoScene.reason || "")}">场景：<strong>${escHtml(autoScene.label)}（自动）</strong></span>` : "",
       isVid && w.item.videoModel ? `<span>模型：<strong>${escHtml(w.item.videoModel)}</strong></span>` : "",
-      isVid && w.item.durationSec ? `<span>时长：<strong>${escHtml(w.item.durationSec)} 秒</strong></span>` : "",
+      isVid && durMetaNum > 0 ? `<span>时长：<strong>${escHtml(durMetaNum)} 秒</strong></span>` : "",
       isVid ? `<span>音轨：<strong>${w.item.hasAudio ? "有声" : "静音"}</strong></span>` : "",
       w.item.seed ? `<span>随机种子：<strong>${escHtml(w.item.seed)}</strong></span>` : "",
-      w.item.elapsedSec ? `<span>耗时：<strong>${escHtml(w.item.elapsedSec)} 秒</strong></span>` : "",
+      elapsedMetaNum > 0 ? `<span>耗时：<strong>${escHtml(elapsedMetaNum)} 秒</strong></span>` : "",
       hasCap ? `<span>配字：<strong>${escHtml(capStyleLabel)}</strong></span>` : "",
     ].join("");
-    const effectiveRatio = w.ratio || w.sess.ratio;
-    $("#work-detail-meta").innerHTML = `
-      <span>角色：<strong>${escHtml(w.charName)}</strong></span>
-      <span>${isVid ? "清晰度" : "风格"}：<strong>${escHtml(isVid ? (w.item.resolution || effectiveRatio) : w.worldName)}</strong></span>
-      <span>比例：<strong>${escHtml(effectiveRatio)}</strong></span>
-      <span>来源：<strong>${escHtml(sourceLabel)}</strong></span>
-      ${extraMeta}
-    `;
+    const effectiveRatio = w.ratio || w.sess?.ratio || "";
+    const metaEl = $("#work-detail-meta");
+    if (metaEl) {
+      metaEl.innerHTML = `
+        <span>角色：<strong>${escHtml(w.charName)}</strong></span>
+        <span>${isVid ? "清晰度" : "风格"}：<strong>${escHtml(isVid ? (w.item.resolution || effectiveRatio) : w.worldName)}</strong></span>
+        <span>比例：<strong>${escHtml(effectiveRatio)}</strong></span>
+        <span>来源：<strong>${escHtml(sourceLabel)}</strong></span>
+        ${extraMeta}
+      `;
+    }
   }
 
   async function clipWorkToGif(explicitWorkId = null) {
@@ -616,8 +729,10 @@
     const startSec = Number(rawStart);
     const endSec = Number(rawEnd);
     const durSec = Number(w.item.durationSec);
-    const width = Number($("#clip-width-select")?.value ?? 480);
-    const fps = Number($("#clip-fps-select")?.value ?? 12);
+    const rawWidth = Number($("#clip-width-select")?.value);
+    const width = Number.isFinite(rawWidth) && rawWidth > 0 ? rawWidth : 480;
+    const rawFps = Number($("#clip-fps-select")?.value);
+    const fps = Number.isFinite(rawFps) && rawFps > 0 ? rawFps : 12;
     if (!Number.isFinite(startSec) || !Number.isFinite(endSec)) {
       setInlineModalError("clip-gif-inline-error", "开始或结束秒数必须是有效数字");
       return;
@@ -633,7 +748,8 @@
     const spanSec = endSec - startSec;
     const minSpan = durSec > 0 && durSec < 0.2 ? Math.max(0.05, durSec * 0.5) : 0.2;
     if (spanSec + 1e-6 < minSpan) {
-      setInlineModalError("clip-gif-inline-error", `截取片段至少需 ${minSpan.toFixed(1)} 秒`);
+      const minSpanLabel = minSpan < 0.1 ? minSpan.toFixed(2) : minSpan.toFixed(1);
+      setInlineModalError("clip-gif-inline-error", `截取片段至少需 ${minSpanLabel} 秒`);
       return;
     }
     if (spanSec > 30.0 + 1e-6) {
@@ -685,8 +801,9 @@
         return;
       }
       const stillViewing = state.activeDetailWorkId === workId && Boolean($("#work-detail-dialog")?.open);
+      const errMsg = err?.message || "截取 GIF 失败";
       if (stillViewing) {
-        setInlineModalError("clip-gif-inline-error", err.message, {
+        setInlineModalError("clip-gif-inline-error", errMsg, {
           retryLabel: "重试",
           onRetry: () => {
             if (state.activeDetailWorkId === workId && $("#work-detail-dialog")?.open) {
@@ -695,7 +812,7 @@
           },
         });
       }
-      showToast(err.message);
+      showToast(errMsg);
     } finally {
       state.activeClippingWorkIds.delete(workId);
       state.isClippingGif = state.activeClippingWorkIds.size > 0;
@@ -711,10 +828,15 @@
 
   function stepWorkDetail(delta) {
     const ids = (state.detailContextIds || []).filter((id) => Boolean(findWorkById(id)));
+    state.detailContextIds = ids;
     if (ids.length <= 1) return;
+    const step = Number.isFinite(Number(delta)) ? Math.trunc(Number(delta)) : 0;
+    if (!step) return;
+    const vidEl = $("#work-detail-video");
+    if (vidEl && !vidEl.paused) vidEl.pause();
     const idx = ids.indexOf(state.activeDetailWorkId);
     const base = idx >= 0 ? idx : 0;
-    const nextIdx = (base + delta + ids.length) % ids.length;
+    const nextIdx = ((base + step) % ids.length + ids.length) % ids.length;
     state.activeDetailWorkId = ids[nextIdx];
     state.detailShowOrig = false;
     state.detailMediaMode = "mp4";

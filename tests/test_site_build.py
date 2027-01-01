@@ -138,6 +138,22 @@ class TestSiteBuild(unittest.TestCase):
         self.assertIn('ev.key === "Home"', js)
         self.assertIn('ev.key === "End"', js)
 
+        # Accessibility & responsive lightbox hardening (skip link, aria-modal, scroll-lock, short-screen rule, bilingual alts)
+        css = (REPO_ROOT / "site" / "styles.css").read_text(encoding="utf-8")
+        self.assertIn('class="skip-link"', html)
+        self.assertIn('aria-modal="true"', html)
+        self.assertIn("is-lightbox-open", js)
+        self.assertIn("html.is-lightbox-open", css)
+        self.assertIn("max-height: 520px", css)
+        for idx in range(9):
+            key = f"gallery.g{idx}Alt"
+            self.assertIn(key, zh_keys)
+            self.assertIn(key, en_keys)
+            self.assertIn(f'alt:{key}', html)
+        self.assertIn("preview.alt0", zh_keys)
+        self.assertIn("preview.alt0", en_keys)
+        self.assertIn("alt:preview.alt0", html)
+
 
 
 if __name__ == "__main__":

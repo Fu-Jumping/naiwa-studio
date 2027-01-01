@@ -49,7 +49,7 @@
     <!-- Unified Frameless Desktop Titlebar + Compact Rounded Window Controls -->
     <header class="app-titlebar pywebview-drag-region">
       <div class="titlebar-brand pywebview-drag-region">
-        <button type="button" id="sidebar-toggle-btn" class="sidebar-toggle-btn" aria-label="折叠或展开侧边栏" aria-expanded="true" title="折叠 / 展开侧边栏">
+        <button type="button" id="sidebar-toggle-btn" class="sidebar-toggle-btn" aria-label="折叠或展开侧边栏" aria-expanded="true" aria-controls="app-sidebar" title="折叠 / 展开侧边栏">
           <i class="ph ph-sidebar-simple" aria-hidden="true"></i>
         </button>
         <div class="brand-lockup pywebview-drag-region">
@@ -86,7 +86,7 @@
             </button>
           </div>
 
-          <div class="window-controls" aria-label="窗口控制">
+          <div class="window-controls" role="group" aria-label="窗口控制">
             <button type="button" class="win-btn" id="win-min-btn" aria-label="最小化窗口" title="最小化">
               <i class="ph ph-minus" aria-hidden="true"></i>
             </button>
@@ -234,7 +234,7 @@
                     <i class="ph ph-arrows-clockwise" aria-hidden="true"></i>
                     <span>再抽</span>
                   </button>
-                  <a class="tool-btn" id="download-orig-stage-btn" href="" download="naiwa-original.png" hidden title="下载无字原图">
+                  <a class="tool-btn" id="download-orig-stage-btn" download="naiwa-original.png" hidden title="下载无字原图">
                     <i class="ph ph-image" aria-hidden="true"></i>
                     <span>原图</span>
                   </a>
@@ -308,7 +308,7 @@
                         <i class="ph ph-arrows-clockwise" aria-hidden="true"></i>
                         <span>单张重抽</span>
                       </button>
-                      <a class="tool-btn" id="multi-focus-download-btn" href="" download="naiwa-pick.png">
+                      <a class="tool-btn" id="multi-focus-download-btn" download="naiwa-pick.png">
                         <i class="ph ph-download-simple" aria-hidden="true"></i>
                         <span>保存此张</span>
                       </a>
@@ -351,7 +351,7 @@
                   <div class="composer-deck-grid" id="composer-deck-grid" data-cols="4">
                     <!-- Style Slot -->
                     <div class="preset-slot active" id="composer-slot-style">
-                      <button type="button" class="slot-main-btn" id="style-picker-trigger" popovertarget="style-popover">
+                      <button type="button" class="slot-main-btn" id="style-picker-trigger" popovertarget="style-popover" aria-expanded="false" aria-controls="style-popover">
                         <img class="slot-thumb" id="chip-style-thumb" src="assets/styles/amber_noir_film.jpg" alt="" width="28" height="28" />
                         <span class="slot-text" id="chip-style-label">琥珀夜胶片</span>
                         <i class="ph ph-caret-down slot-caret" aria-hidden="true"></i>
@@ -360,7 +360,7 @@
 
                     <!-- Scene Preset Slot -->
                     <div class="preset-slot" id="composer-slot-scene">
-                      <button type="button" class="slot-main-btn" id="scene-preset-trigger" popovertarget="scene-preset-popover">
+                      <button type="button" class="slot-main-btn" id="scene-preset-trigger" popovertarget="scene-preset-popover" aria-expanded="false" aria-controls="scene-preset-popover">
                         <span class="slot-icon-tile"><i class="ph ph-mountains" id="chip-scene-icon" aria-hidden="true"></i></span>
                         <span class="slot-text" id="chip-scene-preset-label">自动场景</span>
                         <i class="ph ph-plus slot-plus" aria-hidden="true"></i>
@@ -372,7 +372,7 @@
 
                     <!-- Action & Expression Preset Slot -->
                     <div class="preset-slot" id="composer-slot-action">
-                      <button type="button" class="slot-main-btn" id="action-picker-trigger" popovertarget="action-popover">
+                      <button type="button" class="slot-main-btn" id="action-picker-trigger" popovertarget="action-popover" aria-expanded="false" aria-controls="action-popover">
                         <span class="slot-icon-tile"><i class="ph ph-user" id="chip-action-icon" aria-hidden="true"></i></span>
                         <span class="slot-text" id="chip-action-label">动作与表情</span>
                         <i class="ph ph-plus slot-plus" aria-hidden="true"></i>
@@ -384,7 +384,7 @@
 
                     <!-- Outfit & Prop Preset Slot -->
                     <div class="preset-slot" id="composer-slot-outfit">
-                      <button type="button" class="slot-main-btn" id="outfit-picker-trigger" popovertarget="outfit-popover">
+                      <button type="button" class="slot-main-btn" id="outfit-picker-trigger" popovertarget="outfit-popover" aria-expanded="false" aria-controls="outfit-popover">
                         <span class="slot-icon-tile"><i class="ph ph-t-shirt" id="chip-outfit-icon" aria-hidden="true"></i></span>
                         <span class="slot-text" id="chip-outfit-label">装扮与道具</span>
                         <i class="ph ph-plus slot-plus" aria-hidden="true"></i>
@@ -400,7 +400,7 @@
                     <span class="slot-text" id="composer-deck-summary-text">琥珀夜胶片</span>
                   </button>
 
-                  <button type="button" class="deck-collapse-btn" id="composer-deck-toggle-btn" aria-label="收起预设栏" aria-expanded="true" title="收起 / 展开预设栏">
+                  <button type="button" class="deck-collapse-btn" id="composer-deck-toggle-btn" aria-label="收起预设栏" aria-expanded="true" aria-controls="composer-deck-grid" title="收起 / 展开预设栏">
                     <i class="ph ph-caret-up" aria-hidden="true"></i>
                   </button>
                 </div>
@@ -409,7 +409,7 @@
                 <div class="composer-main-card">
                   <div class="composer-top-row">
                     <div class="char-card-strip" id="composer-char-strip">
-                      <button type="button" class="char-add-btn" id="char-picker-trigger" popovertarget="char-popover" aria-label="选择参考角色" title="选择参考角色">
+                      <button type="button" class="char-add-btn" id="char-picker-trigger" popovertarget="char-popover" aria-expanded="false" aria-controls="char-popover" aria-label="选择参考角色" title="选择参考角色">
                         <i class="ph ph-plus" aria-hidden="true"></i>
                       </button>
                     </div>
@@ -444,32 +444,32 @@
 
                   <div class="composer-toolbar">
                     <div class="toolbar-left">
-                      <button type="button" class="toolbar-btn" id="creation-type-trigger" popovertarget="creation-type-popover" title="切换创作类型">
+                      <button type="button" class="toolbar-btn" id="creation-type-trigger" popovertarget="creation-type-popover" aria-expanded="false" aria-controls="creation-type-popover" title="切换创作类型">
                         <i class="ph ph-image-square" id="chat-creation-type-icon" aria-hidden="true"></i>
                         <span class="param-text" id="chat-creation-type-label">场景画作</span>
                         <i class="ph ph-caret-down param-caret" aria-hidden="true"></i>
                       </button>
 
-                      <button type="button" class="toolbar-btn" id="channel-trigger" popovertarget="channel-popover" title="切换生图引擎">
+                      <button type="button" class="toolbar-btn" id="channel-trigger" popovertarget="channel-popover" aria-expanded="false" aria-controls="channel-popover" title="切换生图引擎">
                         <i class="ph ph-cpu" aria-hidden="true"></i>
                         <span class="param-text" id="chat-channel-label">检测引擎…</span>
                         <i class="ph ph-caret-down param-caret" aria-hidden="true"></i>
                       </button>
 
-                      <button type="button" class="toolbar-btn" id="count-trigger" popovertarget="spec-bundle-popover" title="构图比例、生成质量与张数">
+                      <button type="button" class="toolbar-btn" id="count-trigger" popovertarget="spec-bundle-popover" aria-expanded="false" aria-controls="spec-bundle-popover" title="构图比例、生成质量与张数">
                         <i class="ph ph-frame-corners" aria-hidden="true"></i>
                         <span class="param-text" id="chat-spec-bundle-label">3:4 · 标准精绘 · 1 张</span>
                         <i class="ph ph-caret-down param-caret" aria-hidden="true"></i>
                       </button>
 
-                      <button type="button" class="toolbar-btn" id="mode-trigger" popovertarget="mode-popover" title="切换生成模式">
+                      <button type="button" class="toolbar-btn" id="mode-trigger" popovertarget="mode-popover" aria-expanded="false" aria-controls="mode-popover" title="切换生成模式">
                         <i class="ph ph-image" id="chat-mode-icon" aria-hidden="true"></i>
                         <span class="param-text" id="chat-mode-label">单图</span>
                         <i class="ph ph-caret-down param-caret" aria-hidden="true"></i>
                       </button>
 
                       <div class="toolbar-cap-group" id="toolbar-cap-group">
-                        <button type="button" class="toolbar-btn" id="auto-caption-trigger" popovertarget="auto-caption-popover" title="生图完成后自动叠加后期配字">
+                        <button type="button" class="toolbar-btn" id="auto-caption-trigger" popovertarget="auto-caption-popover" aria-expanded="false" aria-controls="auto-caption-popover" title="生图完成后自动叠加后期配字">
                           <i class="ph ph-text-t" aria-hidden="true"></i>
                           <span class="param-text" id="auto-caption-label">自动配字</span>
                           <i class="ph ph-caret-down param-caret" aria-hidden="true"></i>
@@ -540,7 +540,7 @@
               <div class="wb-section-head">
                 <span class="wb-title">动作与表情</span>
               </div>
-              <button type="button" class="wb-select-trigger" id="wb-action-preset-trigger" popovertarget="wb-action-preset-popover">
+              <button type="button" class="wb-select-trigger" id="wb-action-preset-trigger" popovertarget="wb-action-preset-popover" aria-expanded="false" aria-controls="wb-action-preset-popover">
                 <span class="wb-preset-icon-tile"><i class="ph ph-user" id="wb-action-icon" aria-hidden="true"></i></span>
                 <span id="wb-action-label">自由动作</span>
                 <i class="ph ph-caret-down wb-preset-caret" aria-hidden="true"></i>
@@ -551,7 +551,7 @@
               <div class="wb-section-head">
                 <span class="wb-title">装扮与道具</span>
               </div>
-              <button type="button" class="wb-select-trigger" id="wb-outfit-preset-trigger" popovertarget="wb-outfit-preset-popover">
+              <button type="button" class="wb-select-trigger" id="wb-outfit-preset-trigger" popovertarget="wb-outfit-preset-popover" aria-expanded="false" aria-controls="wb-outfit-preset-popover">
                 <span class="wb-preset-icon-tile"><i class="ph ph-t-shirt" id="wb-outfit-icon" aria-hidden="true"></i></span>
                 <span id="wb-outfit-label">无装扮道具</span>
                 <i class="ph ph-caret-down wb-preset-caret" aria-hidden="true"></i>
@@ -563,20 +563,20 @@
                 <span class="wb-title">画面风格</span>
               </div>
               <div class="segmented-control" id="wb-style-mode-seg" role="tablist" aria-label="画面风格模式">
-                <button type="button" class="seg-btn active" data-wb-style-mode="world" role="tab" aria-selected="true">风格库</button>
-                <button type="button" class="seg-btn" data-wb-style-mode="custom" role="tab" aria-selected="false">自定义</button>
-                <button type="button" class="seg-btn" data-wb-style-mode="ref" role="tab" aria-selected="false">参考图</button>
+                <button type="button" class="seg-btn active" data-wb-style-mode="world" role="tab" aria-selected="true" aria-controls="wb-style-world-box">风格库</button>
+                <button type="button" class="seg-btn" data-wb-style-mode="custom" role="tab" aria-selected="false" aria-controls="wb-style-custom-box">自定义</button>
+                <button type="button" class="seg-btn" data-wb-style-mode="ref" role="tab" aria-selected="false" aria-controls="wb-style-ref-box">参考图</button>
               </div>
 
-              <div id="wb-style-world-box" class="wb-subbox">
+              <div id="wb-style-world-box" class="wb-subbox" role="tabpanel" aria-label="风格库">
                 <div class="wb-world-grid" id="wb-world-grid"></div>
               </div>
 
-              <div id="wb-style-custom-box" class="wb-subbox" hidden>
+              <div id="wb-style-custom-box" class="wb-subbox" role="tabpanel" aria-label="自定义风格" hidden>
                 <textarea id="wb-custom-style-input" class="wb-textarea" rows="2" aria-label="自定义画面风格描述" placeholder="输入色调、光线或镜头质感…"></textarea>
               </div>
 
-              <div id="wb-style-ref-box" class="wb-subbox" hidden>
+              <div id="wb-style-ref-box" class="wb-subbox" role="tabpanel" aria-label="风格参考图" hidden>
                 <div class="wb-ref-preview-row" id="wb-style-ref-preview-wrap" hidden>
                   <img id="wb-style-ref-preview" class="wb-ref-thumb" src="" alt="已选风格参考图" />
                   <span id="wb-style-ref-name" class="wb-ref-name"></span>
@@ -593,7 +593,7 @@
               <div class="wb-section-head">
                 <span class="wb-title" id="wb-scene-section-title">风格场景预设</span>
               </div>
-              <button type="button" class="wb-select-trigger" id="wb-scene-preset-trigger" popovertarget="wb-scene-preset-popover">
+              <button type="button" class="wb-select-trigger" id="wb-scene-preset-trigger" popovertarget="wb-scene-preset-popover" aria-expanded="false" aria-controls="wb-scene-preset-popover">
                 <span class="wb-preset-icon-tile"><i class="ph ph-mountains" id="wb-preset-icon" aria-hidden="true"></i></span>
                 <span id="wb-scene-preset-label">自动场景</span>
                 <i class="ph ph-caret-down wb-preset-caret" aria-hidden="true"></i>
@@ -638,7 +638,7 @@
 
               <div class="wb-row-control">
                 <span class="wb-row-label">生成质量</span>
-                <div class="mini-seg" id="wb-speed-seg">
+                <div class="mini-seg" id="wb-speed-seg" role="group" aria-label="生成质量">
                   <button type="button" class="mini-seg-btn" data-speed="turbo">快速模式</button>
                   <button type="button" class="mini-seg-btn active" data-speed="base">标准精绘</button>
                 </div>
@@ -690,11 +690,11 @@
           <div class="pane-header">
             <div class="pane-header-left">
               <div class="mini-seg" id="assets-tab-seg" role="tablist" aria-label="素材分类">
-                <button type="button" class="mini-seg-btn active" data-asset-tab="characters" role="tab" aria-selected="true">
+                <button type="button" class="mini-seg-btn active" data-asset-tab="characters" role="tab" aria-selected="true" aria-controls="assets-pane-characters">
                   <i class="ph ph-users-three" aria-hidden="true"></i>
                   <span>角色</span>
                 </button>
-                <button type="button" class="mini-seg-btn" data-asset-tab="styles" role="tab" aria-selected="false">
+                <button type="button" class="mini-seg-btn" data-asset-tab="styles" role="tab" aria-selected="false" aria-controls="assets-pane-styles">
                   <i class="ph ph-palette" aria-hidden="true"></i>
                   <span>风格</span>
                 </button>
@@ -712,16 +712,16 @@
             </div>
           </div>
 
-          <div id="assets-pane-characters">
+          <div id="assets-pane-characters" role="tabpanel" aria-label="角色素材">
             <div class="card-grid" id="characters-grid"></div>
           </div>
-          <div id="assets-pane-styles" hidden>
+          <div id="assets-pane-styles" role="tabpanel" aria-label="风格素材" hidden>
             <div class="style-cat-bar" id="style-cat-bar" role="tablist" aria-label="风格门类">
-              <button type="button" class="mini-pill active" data-style-cat="all" role="tab" aria-selected="true">全部</button>
-              <button type="button" class="mini-pill" data-style-cat="photo" role="tab" aria-selected="false">摄影光影</button>
-              <button type="button" class="mini-pill" data-style-cat="painting" role="tab" aria-selected="false">经典绘画</button>
-              <button type="button" class="mini-pill" data-style-cat="print" role="tab" aria-selected="false">版画印刷</button>
-              <button type="button" class="mini-pill" data-style-cat="craft" role="tab" aria-selected="false">材质与未来</button>
+              <button type="button" class="mini-pill active" data-style-cat="all" role="tab" aria-selected="true" aria-controls="worlds-grid">全部</button>
+              <button type="button" class="mini-pill" data-style-cat="photo" role="tab" aria-selected="false" aria-controls="worlds-grid">摄影光影</button>
+              <button type="button" class="mini-pill" data-style-cat="painting" role="tab" aria-selected="false" aria-controls="worlds-grid">经典绘画</button>
+              <button type="button" class="mini-pill" data-style-cat="print" role="tab" aria-selected="false" aria-controls="worlds-grid">版画印刷</button>
+              <button type="button" class="mini-pill" data-style-cat="craft" role="tab" aria-selected="false" aria-controls="worlds-grid">材质与未来</button>
             </div>
             <div class="world-grid" id="worlds-grid"></div>
           </div>
@@ -734,11 +734,11 @@
           <div class="pane-header">
             <div class="pane-header-left">
               <div class="mini-seg" id="works-scope-seg" role="tablist" aria-label="作品范围">
-                <button type="button" class="mini-seg-btn active" data-works-scope="all" role="tab" aria-selected="true">
+                <button type="button" class="mini-seg-btn active" data-works-scope="all" role="tab" aria-selected="true" aria-controls="works-grid">
                   <i class="ph ph-images" aria-hidden="true"></i>
                   <span>全部作品</span>
                 </button>
-                <button type="button" class="mini-seg-btn" data-works-scope="starred" role="tab" aria-selected="false">
+                <button type="button" class="mini-seg-btn" data-works-scope="starred" role="tab" aria-selected="false" aria-controls="works-grid">
                   <i class="ph ph-star" aria-hidden="true"></i>
                   <span>已收藏</span>
                 </button>
@@ -844,19 +844,19 @@
 
   <div id="style-popover" popover="auto" class="anchored-popover">
     <div class="style-mode-tabs" role="tablist" aria-label="风格模式">
-      <button type="button" class="mode-tab active" data-style-mode="world" role="tab" aria-selected="true">风格库</button>
-      <button type="button" class="mode-tab" data-style-mode="custom" role="tab" aria-selected="false">自定义</button>
-      <button type="button" class="mode-tab" data-style-mode="ref" role="tab" aria-selected="false">参考图</button>
+      <button type="button" class="mode-tab active" data-style-mode="world" role="tab" aria-selected="true" aria-controls="style-pane-world">风格库</button>
+      <button type="button" class="mode-tab" data-style-mode="custom" role="tab" aria-selected="false" aria-controls="style-pane-custom">自定义</button>
+      <button type="button" class="mode-tab" data-style-mode="ref" role="tab" aria-selected="false" aria-controls="style-pane-ref">参考图</button>
     </div>
-    <div class="style-tab-pane active" id="style-pane-world">
+    <div class="style-tab-pane active" id="style-pane-world" role="tabpanel" aria-label="风格库">
       <div class="popover-world-grid" id="popover-world-list"></div>
     </div>
-    <div class="style-tab-pane" id="style-pane-custom" hidden>
+    <div class="style-tab-pane" id="style-pane-custom" role="tabpanel" aria-label="自定义风格" hidden>
       <label for="popover-custom-style" class="popover-field-label">描述色调、光线或画面质感</label>
       <textarea id="popover-custom-style" class="popover-textarea" rows="3" placeholder="例：复古港风霓虹胶片、冷绿暗调与细腻胶片颗粒"></textarea>
       <button type="button" class="popover-confirm-btn" id="apply-custom-style-btn">应用风格</button>
     </div>
-    <div class="style-tab-pane" id="style-pane-ref" hidden>
+    <div class="style-tab-pane" id="style-pane-ref" role="tabpanel" aria-label="风格参考图" hidden>
       <label class="upload-dropzone" for="style-ref-file">
         <input type="file" id="style-ref-file" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" hidden />
         <img id="style-ref-preview" class="upload-preview" alt="画风参考预览" hidden />
@@ -1092,7 +1092,7 @@
                     <strong>连续生成行为</strong>
                     <span>上一任务未完成时，新请求加入队列还是替换当前任务</span>
                   </div>
-                  <div class="mini-seg" id="setting-queue-seg">
+                  <div class="mini-seg" id="setting-queue-seg" role="group" aria-label="连续生成行为">
                     <button type="button" class="mini-seg-btn active" data-queue-mode="queue">加入队列</button>
                     <button type="button" class="mini-seg-btn" data-queue-mode="replace">立即替换</button>
                   </div>
@@ -1102,7 +1102,7 @@
                     <strong>发送快捷键</strong>
                     <span>在输入框内触发生成的快捷按键（自动避开输入法选词）</span>
                   </div>
-                  <div class="mini-seg" id="setting-submit-key-seg">
+                  <div class="mini-seg" id="setting-submit-key-seg" role="group" aria-label="发送快捷键">
                     <button type="button" class="mini-seg-btn active" data-submit-key="enter">Enter</button>
                     <button type="button" class="mini-seg-btn" data-submit-key="ctrl-enter">Ctrl+Enter</button>
                   </div>
@@ -1114,24 +1114,24 @@
               <div class="settings-block-title">应用行为</div>
               <div class="settings-card-group">
                 <label class="settings-row">
-                  <div class="settings-row-text">
+                  <span class="settings-row-text">
                     <strong>保留历史版本</strong>
                     <span>重新生成时追加到左侧版本列表，不覆盖旧版本</span>
-                  </div>
+                  </span>
                   <input type="checkbox" switch role="switch" checked class="toggle-switch" id="setting-keep-versions" />
                 </label>
                 <label class="settings-row">
-                  <div class="settings-row-text">
+                  <span class="settings-row-text">
                     <strong>防止系统休眠</strong>
                     <span>批量生成或长耗时渲染期间保持屏幕唤醒</span>
-                  </div>
+                  </span>
                   <input type="checkbox" switch role="switch" checked class="toggle-switch" id="setting-prevent-sleep" />
                 </label>
                 <label class="settings-row">
-                  <div class="settings-row-text">
+                  <span class="settings-row-text">
                     <strong>启动时检查新版本</strong>
                     <span>联网查询官方发布页是否有新版本，仅在右下角轻提示</span>
-                  </div>
+                  </span>
                   <input type="checkbox" switch role="switch" checked class="toggle-switch" id="setting-update-check" />
                 </label>
               </div>
@@ -1148,7 +1148,7 @@
                     <strong>外观模式</strong>
                     <span>默认跟随系统主题，也可手动指定深色或浅色</span>
                   </div>
-                  <div class="mini-seg" id="setting-scheme-seg">
+                  <div class="mini-seg" id="setting-scheme-seg" role="group" aria-label="外观模式">
                     <button type="button" class="mini-seg-btn" data-scheme="light dark">
                       <i class="ph ph-desktop" aria-hidden="true"></i>
                       <span>跟随系统</span>
@@ -1173,10 +1173,10 @@
               <div class="settings-block-title">参数协调规则</div>
               <div class="settings-card-group">
                 <label class="settings-row">
-                  <div class="settings-row-text">
+                  <span class="settings-row-text">
                     <strong>优先遵循场景光线</strong>
                     <span>输入具体时间、天气或光影描述时，优先采用用户光线设定并保留画风质感</span>
-                  </div>
+                  </span>
                   <input type="checkbox" switch role="switch" checked class="toggle-switch" id="setting-auto-yield-light" />
                 </label>
               </div>
@@ -1189,17 +1189,17 @@
               <div class="settings-block-title">默认引擎（生成前可随时切换）</div>
               <div class="engine-mode-grid">
                 <button type="button" class="layout-option-card active" data-engine-choice="local_qwen">
-                  <div class="route-card-head">
+                  <span class="route-card-head">
                     <span class="card-title-row"><i class="ph ph-cpu card-icon-sm" aria-hidden="true"></i><strong>本地模型</strong></span>
                     <span class="status-pill ok">离线免费</span>
-                  </div>
+                  </span>
                   <span>使用本机显卡离线运行，免费且数据保留在本地。</span>
                 </button>
                 <button type="button" class="layout-option-card" data-engine-choice="cloud_ref">
-                  <div class="route-card-head">
+                  <span class="route-card-head">
                     <span class="card-title-row"><i class="ph ph-cloud card-icon-sm" aria-hidden="true"></i><strong>云端接口</strong></span>
                     <span class="status-pill">5–15 秒</span>
-                  </div>
+                  </span>
                   <span>接入支持参考图的云端生图服务，无需独立显卡。</span>
                 </button>
               </div>
@@ -1215,7 +1215,7 @@
                     <span id="setting-qil-checklist" class="settings-diag-note" hidden></span>
                   </div>
                   <div class="settings-row-actions">
-                    <span class="status-pill ok" id="setting-local-badge">检测中</span>
+                    <span class="status-pill" id="setting-local-badge">检测中</span>
                     <button type="button" class="pill-btn" id="test-engine-btn">检测本地引擎</button>
                   </div>
                 </div>
@@ -1224,10 +1224,10 @@
                     <strong>运行引擎</strong>
                     <span>自动推荐按显卡与显存选择；低显存兼容支持 4–6 GB 旧 N 卡、AMD 与 Intel 显卡</span>
                   </div>
-                  <div class="mini-seg" id="setting-local-engine-seg">
-                    <button type="button" class="mini-seg-btn active" data-local-engine="auto">自动推荐</button>
-                    <button type="button" class="mini-seg-btn" data-local-engine="qil">经典引擎</button>
-                    <button type="button" class="mini-seg-btn" data-local-engine="sdcpp">低显存兼容</button>
+                  <div class="mini-seg" id="setting-local-engine-seg" role="group" aria-label="本地运行引擎">
+                    <button type="button" class="mini-seg-btn active" data-local-engine="auto" aria-pressed="true">自动推荐</button>
+                    <button type="button" class="mini-seg-btn" data-local-engine="qil" aria-pressed="false">经典引擎</button>
+                    <button type="button" class="mini-seg-btn" data-local-engine="sdcpp" aria-pressed="false">低显存兼容</button>
                   </div>
                 </div>
                 <div class="settings-row">
@@ -1235,7 +1235,7 @@
                     <strong>生成质量</strong>
                     <span>快速模式约 1–2 分钟，适合快速试稿与批量出图；标准精绘约 2–3 分钟，细节更完整</span>
                   </div>
-                  <div class="mini-seg" id="setting-speed-seg">
+                  <div class="mini-seg" id="setting-speed-seg" role="group" aria-label="本地生成质量">
                     <button type="button" class="mini-seg-btn" data-speed="turbo">快速模式</button>
                     <button type="button" class="mini-seg-btn active" data-speed="base">标准精绘</button>
                   </div>
@@ -1243,11 +1243,11 @@
                 <div class="settings-row">
                   <div class="settings-row-text">
                     <strong>角色专属增强</strong>
-                    <span id="setting-lora-status-text">正在扫描角色专属补丁…</span>
+                    <span id="setting-lora-status-text" aria-live="polite">正在扫描角色专属补丁…</span>
                   </div>
-                  <div class="mini-seg" id="setting-local-lora-seg">
-                    <button type="button" class="mini-seg-btn active" data-local-lora="auto">自动优先</button>
-                    <button type="button" class="mini-seg-btn" data-local-lora="off">仅用参考图</button>
+                  <div class="mini-seg" id="setting-local-lora-seg" role="group" aria-label="角色专属增强">
+                    <button type="button" class="mini-seg-btn active" data-local-lora="auto" aria-pressed="true">自动优先</button>
+                    <button type="button" class="mini-seg-btn" data-local-lora="off" aria-pressed="false">仅用参考图</button>
                   </div>
                 </div>
                 <div class="settings-row">
@@ -1264,7 +1264,7 @@
                       <i class="ph ph-upload-simple" aria-hidden="true"></i>
                       <span>导入补丁文件</span>
                     </button>
-                    <input type="file" id="lora-file-input" accept=".safetensors" hidden />
+                    <input type="file" id="lora-file-input" accept=".safetensors" aria-label="导入角色专属补丁文件（.safetensors）" hidden />
                   </div>
                 </div>
                 <div class="settings-row settings-row-col" id="local-qil-path-row">
@@ -1348,7 +1348,7 @@
               <div class="settings-block-head">
                 <div class="settings-block-title">云端接口配置</div>
                 <div class="settings-row-actions">
-                  <button type="button" class="pill-btn" id="toggle-cloud-import-btn" title="从 cURL、Cherry Studio、ChatBox、NextChat 或 .env 一键导入">
+                  <button type="button" class="pill-btn" id="toggle-cloud-import-btn" aria-expanded="false" aria-controls="cloud-import-box" title="从 cURL、Cherry Studio、ChatBox、NextChat 或 .env 一键导入">
                     <i class="ph ph-clipboard-text" aria-hidden="true"></i>
                     <span>粘贴导入</span>
                   </button>
@@ -1483,12 +1483,12 @@
                 <div class="settings-row settings-row-col">
                   <div class="settings-key-head">
                     <label for="video-provider-select" class="wb-row-label">视频平台</label>
-                    <button type="button" class="mini-action-btn" id="toggle-video-import-btn" aria-expanded="false">粘贴导入配置</button>
+                    <button type="button" class="mini-action-btn" id="toggle-video-import-btn" aria-expanded="false" aria-controls="video-import-box">粘贴导入配置</button>
                   </div>
                   <select id="video-provider-select" class="native-select"></select>
                 </div>
                 <div class="settings-row settings-row-col cloud-import-box" id="video-import-box" hidden>
-                  <label for="video-import-textarea" class="wb-row-label">粘贴 cURL / Cherry Studio / ChatBox / NextChat / .env 配置文本</label>
+                  <label for="video-import-textarea" class="wb-row-label">五合一配置粘贴框（cURL / cherrystudio:// / chatbox:// / NextChat / .env）</label>
                   <textarea id="video-import-textarea" class="popover-input cloud-import-textarea" rows="3" placeholder="在此粘贴中转站提供的 cURL 命令、链接或 .env 行…"></textarea>
                   <div class="settings-save-bar">
                     <button type="button" class="pill-btn" id="cancel-video-import-btn">取消</button>
@@ -1738,7 +1738,7 @@
                 <i class="ph ph-shuffle" aria-hidden="true"></i>
                 <span>随机一句</span>
               </button>
-              <button type="button" class="mini-action-btn caption-icon-btn" id="open-caption-inspire-btn" popovertarget="caption-inspire-popover" aria-expanded="false">
+              <button type="button" class="mini-action-btn caption-icon-btn" id="open-caption-inspire-btn" popovertarget="caption-inspire-popover" aria-expanded="false" aria-controls="caption-inspire-popover">
                 <i class="ph ph-sparkle" aria-hidden="true"></i>
                 <span>灵感库</span>
                 <i class="ph ph-caret-down" aria-hidden="true"></i>
@@ -1802,13 +1802,13 @@
 
           <!-- Row 2: Two Independent Color Picker Trigger Buttons -->
           <div class="caption-color-triggers">
-            <button type="button" class="caption-color-trigger" id="text-color-picker-trigger" popovertarget="text-color-popover" aria-expanded="false">
+            <button type="button" class="caption-color-trigger" id="text-color-picker-trigger" popovertarget="text-color-popover" aria-expanded="false" aria-controls="text-color-popover">
               <span class="caption-color-preview-chip" id="text-color-preview-chip" aria-hidden="true"></span>
               <span class="caption-color-trigger-name" id="post-caption-text-color-label">文字色</span>
               <span class="caption-color-trigger-val" id="text-color-value-label">默认</span>
               <i class="ph ph-caret-down chip-caret" aria-hidden="true"></i>
             </button>
-            <button type="button" class="caption-color-trigger" id="accent-color-picker-trigger" popovertarget="accent-color-popover" aria-expanded="false">
+            <button type="button" class="caption-color-trigger" id="accent-color-picker-trigger" popovertarget="accent-color-popover" aria-expanded="false" aria-controls="accent-color-popover">
               <span class="caption-color-preview-chip" id="accent-color-preview-chip" aria-hidden="true"></span>
               <span class="caption-color-trigger-name" id="post-caption-accent-label">底框色</span>
               <span class="caption-color-trigger-val" id="accent-color-value-label">默认</span>
@@ -2066,15 +2066,15 @@
           <i class="ph ph-sparkle" aria-hidden="true"></i>
           <span>同款再创作</span>
         </button>
-        <a class="tool-btn" id="work-detail-download-orig-btn" href="" download="naiwa-original.png" hidden>
+        <a class="tool-btn" id="work-detail-download-orig-btn" download="naiwa-original.png" hidden>
           <i class="ph ph-image" aria-hidden="true"></i>
           <span>下载原图</span>
         </a>
-        <a class="tool-btn" id="work-detail-download-gif-btn" href="" download="naiwa-work.gif" hidden>
+        <a class="tool-btn" id="work-detail-download-gif-btn" download="naiwa-work.gif" hidden>
           <i class="ph ph-gif" aria-hidden="true"></i>
           <span>下载 GIF</span>
         </a>
-        <a class="tool-btn tool-btn-accent" id="work-detail-download-btn" href="" download="naiwa-work.png">
+        <a class="tool-btn tool-btn-accent" id="work-detail-download-btn" download="naiwa-work.png">
           <i class="ph ph-download-simple" aria-hidden="true"></i>
           <span id="work-detail-download-label">下载原图</span>
         </a>
@@ -2180,17 +2180,17 @@
       </div>
       <div class="onboard-routes">
         <button type="button" class="layout-option-card active" data-onboard-route="local">
-          <div class="route-card-head">
+          <span class="route-card-head">
             <span class="card-title-row"><i class="ph ph-cpu card-icon-sm" aria-hidden="true"></i><strong>本地模型</strong></span>
-            <span class="status-pill ok" id="onboard-local-badge">检测中</span>
-          </div>
+            <span class="status-pill" id="onboard-local-badge">检测中</span>
+          </span>
           <span>离线免费运行本机千问模型；如尚未定位程序或缺少权重，可一步配置或补齐。</span>
         </button>
         <button type="button" class="layout-option-card" data-onboard-route="cloud">
-          <div class="route-card-head">
+          <span class="route-card-head">
             <span class="card-title-row"><i class="ph ph-cloud card-icon-sm" aria-hidden="true"></i><strong>云端接口</strong></span>
             <span class="status-pill" id="onboard-cloud-badge">轻薄本首选</span>
-          </div>
+          </span>
           <span>无需独立显卡，填入 API Key 并连通测试通过后即可 5–15 秒出高清图。</span>
         </button>
       </div>
@@ -2246,11 +2246,11 @@
           <span class="wb-row-label">视频平台</span>
           <select id="vgen-provider-select" class="native-select"></select>
         </label>
-        <label class="vgen-field">
-          <span class="wb-row-label">视频模型</span>
+        <div class="vgen-field">
+          <label for="vgen-model-select" class="wb-row-label">视频模型</label>
           <select id="vgen-model-select" class="native-select"></select>
-          <input type="text" id="vgen-custom-model-input" class="popover-input" placeholder="输入自定义模型名称" hidden />
-        </label>
+          <input type="text" id="vgen-custom-model-input" class="popover-input" aria-label="自定义视频模型名称" placeholder="输入自定义模型名称" hidden />
+        </div>
       </div>
 
       <div id="vgen-domain-warn" class="cloud-test-result err vgen-warn-row" hidden role="alert">

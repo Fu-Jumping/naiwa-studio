@@ -26,11 +26,14 @@
     inset: auto;
     margin: 0;
   }
+  [popover].wb-popover {
+    inline-size: min(308px, calc(100dvw - 24px));
+  }
 }
 
-[popover].compact-popover { inline-size: 240px; }
-[popover].ratio-popover { inline-size: 248px; }
-[popover].count-popover { inline-size: 204px; }
+[popover].compact-popover { inline-size: min(240px, calc(100dvw - 24px)); }
+[popover].ratio-popover { inline-size: min(248px, calc(100dvw - 24px)); }
+[popover].count-popover { inline-size: min(204px, calc(100dvw - 24px)); }
 [popover].bundle-popover { inline-size: min(296px, calc(100dvw - 24px)); }
 [popover].outfit-popover { inline-size: min(400px, calc(100dvw - 24px)); }
 
@@ -94,7 +97,7 @@
     margin: 6px 0 0 0;
     position-area: block-end span-inline-start;
     position-try-fallbacks: flip-block, flip-inline;
-    inline-size: 308px;
+    inline-size: min(308px, calc(100dvw - 24px));
   }
 }
 
@@ -118,6 +121,10 @@
 .popover-title { font-weight: 700; font-size: 13px; }
 
 .mini-action-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
   padding: 4px 9px;
   border-radius: 8px;
   border: 1px solid var(--border-strong);
@@ -186,6 +193,11 @@
   color: var(--text-muted);
   font-size: 12px;
   font-weight: 600;
+}
+
+.mode-tab:hover:not(.active) {
+  color: var(--text);
+  background: var(--surface-hover);
 }
 
 .mode-tab.active {
@@ -288,6 +300,15 @@
   font-size: 13px;
 }
 
+.popover-confirm-btn:hover:not(:disabled) {
+  background: var(--accent-bg-hover);
+}
+
+.popover-confirm-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
 .upload-dropzone {
   display: flex;
   flex-direction: column;
@@ -302,6 +323,13 @@
   color: var(--text-muted);
   text-align: center;
   cursor: pointer;
+}
+
+.upload-dropzone:hover,
+.upload-dropzone:focus-within {
+  border-color: var(--border-focus);
+  background: var(--surface-hover);
+  color: var(--text);
 }
 
 .upload-preview { max-inline-size: 100%; max-block-size: 120px; border-radius: 7px; object-fit: cover; }
@@ -363,6 +391,11 @@
   color: var(--text-muted);
   font-size: 12px;
   font-weight: 600;
+}
+
+.seg-btn:hover:not(.active) {
+  color: var(--text);
+  background: var(--surface-hover);
 }
 
 .seg-btn.active {
@@ -428,6 +461,7 @@ dialog.app-dialog[open] {
   display: grid;
   grid-template-columns: 224px minmax(0, 1fr);
   block-size: 100%;
+  min-block-size: 0;
 }
 
 .settings-rail {
@@ -438,6 +472,7 @@ dialog.app-dialog[open] {
   flex-direction: column;
   gap: 12px;
   min-block-size: 0;
+  min-inline-size: 0;
 }
 
 .settings-search-wrap {
@@ -451,7 +486,10 @@ dialog.app-dialog[open] {
   color: var(--text-muted);
 }
 
-.settings-search-wrap:focus-within { border-color: var(--border-focus); }
+.settings-search-wrap:focus-within {
+  border-color: var(--border-focus);
+  box-shadow: 0 0 0 2px var(--focus-halo);
+}
 
 .settings-search-input {
   inline-size: 100%;
@@ -520,6 +558,7 @@ dialog.app-dialog[open] {
   display: flex;
   flex-direction: column;
   min-block-size: 0;
+  min-inline-size: 0;
   background: var(--canvas-bg);
 }
 
@@ -533,7 +572,7 @@ dialog.app-dialog[open] {
 
 .settings-main-head h2 { margin: 0; font-size: 20px; font-weight: 700; }
 .settings-subtitle { margin: 4px 0 0; font-size: 13px; color: var(--text-muted); }
-.settings-main-scroll { padding: 4px 26px 26px; }
+.settings-main-scroll { padding: 4px 26px 26px; min-block-size: 0; }
 .settings-pane { display: flex; flex-direction: column; gap: 20px; }
 .settings-pane[hidden] { display: none; }
 .settings-block { display: flex; flex-direction: column; gap: 10px; }
@@ -584,16 +623,18 @@ dialog.app-dialog[open] {
 
 .settings-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 10px 16px;
   padding: 14px 16px;
   border-block-end: 1px solid var(--border);
 }
 
 .settings-row:last-child { border-block-end: none; }
 .settings-row-col { flex-direction: column; align-items: stretch; gap: 6px; }
-.settings-row-text { display: flex; flex-direction: column; gap: 2px; }
+.settings-row-text { display: flex; flex-direction: column; gap: 2px; min-inline-size: 0; flex: 1 1 200px; }
+.settings-row > .mini-seg { flex-shrink: 0; }
 .settings-row-text strong { font-size: 13.5px; font-weight: 600; }
 .settings-row-text span { font-size: 12.5px; color: var(--text-muted); }
 
@@ -639,6 +680,7 @@ dialog.app-dialog[open] {
   border: 1px solid var(--border);
   font-size: 12.5px;
   color: var(--text-muted);
+  overflow-wrap: anywhere;
 }
 
 .work-detail-meta strong { color: var(--text); }
@@ -653,6 +695,15 @@ dialog.app-dialog[open] {
   display: flex;
   align-items: center;
   gap: 8px;
+}
+
+.detail-footer-left,
+.detail-footer-right {
+  flex-wrap: wrap;
+}
+
+.dialog-header-actions {
+  flex-shrink: 0;
 }
 
 .step-indicator-bar {
@@ -702,6 +753,7 @@ dialog.app-dialog[open] {
   block-size: 56px;
   object-fit: contain;
   border-radius: 8px;
+  border: 1px solid var(--border);
   background: #ffffff;
   padding: 4px;
 }
@@ -715,6 +767,7 @@ dialog.app-dialog[open] {
 
 .cc-preview-box {
   background: #ffffff;
+  border: 1px solid var(--border);
   border-radius: 12px;
   padding: 12px;
   display: grid;
@@ -736,11 +789,12 @@ dialog.app-dialog[open] {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 10px;
   padding: 15px 18px;
   border-block-end: 1px solid var(--border);
 }
 
-.dialog-header h2 { margin: 0; font-size: 15.5px; font-weight: 700; }
+.dialog-header h2 { margin: 0; font-size: 15.5px; font-weight: 700; min-inline-size: 0; overflow-wrap: anywhere; }
 
 .dialog-body {
   padding: 16px 18px;
@@ -774,6 +828,7 @@ dialog.app-dialog[open] {
 
 .dialog-footer {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: 8px;
   padding: 13px 18px;
@@ -797,11 +852,12 @@ dialog.app-dialog[open] {
 .onboard-scan-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; }
 .scan-item { display: flex; flex-direction: column; gap: 3px; }
 .scan-k { font-size: 11.5px; color: var(--text-muted); }
-.scan-v { font-size: 13px; }
+.scan-v { font-size: 13px; overflow-wrap: anywhere; }
 .ok-text { color: var(--ok); }
 
 .route-card-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   inline-size: 100%;
@@ -819,15 +875,20 @@ dialog.app-dialog[open] {
 }
 
 .status-pill.ok {
-  border-color: rgba(109, 212, 126, 0.35);
+  border-color: rgba(22, 101, 52, 0.3);
+  border-color: light-dark(rgba(22, 101, 52, 0.3), rgba(109, 212, 126, 0.35));
   color: var(--ok);
-  background: rgba(109, 212, 126, 0.1);
+  background: rgba(22, 101, 52, 0.08);
+  background: light-dark(rgba(22, 101, 52, 0.08), rgba(109, 212, 126, 0.1));
 }
 
 .status-pill.warn {
-  border-color: rgba(242, 207, 91, 0.45);
-  color: var(--accent);
-  background: rgba(242, 207, 91, 0.1);
+  border-color: rgba(138, 83, 0, 0.34);
+  border-color: light-dark(rgba(138, 83, 0, 0.34), rgba(242, 207, 91, 0.45));
+  color: #8a5300;
+  color: light-dark(#8a5300, var(--brand-yellow));
+  background: rgba(180, 83, 9, 0.09);
+  background: light-dark(rgba(180, 83, 9, 0.09), rgba(242, 207, 91, 0.1));
 }
 
 .status-dot.warn {
@@ -836,6 +897,7 @@ dialog.app-dialog[open] {
 
 .settings-block-head {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
@@ -862,6 +924,12 @@ dialog.app-dialog[open] {
 }
 
 @media (max-width: 720px) {
+  .settings-main-head {
+    padding: 16px 16px 10px;
+  }
+  .settings-main-scroll {
+    padding: 4px 16px 18px;
+  }
   .input-with-action {
     flex-wrap: wrap;
   }
@@ -912,15 +980,19 @@ dialog.app-dialog[open] {
 }
 
 .cloud-test-result.ok {
-  border-color: rgba(109, 212, 126, 0.35);
+  border-color: rgba(22, 101, 52, 0.3);
+  border-color: light-dark(rgba(22, 101, 52, 0.3), rgba(109, 212, 126, 0.35));
   color: var(--ok);
-  background: rgba(109, 212, 126, 0.08);
+  background: rgba(22, 101, 52, 0.08);
+  background: light-dark(rgba(22, 101, 52, 0.08), rgba(109, 212, 126, 0.08));
 }
 
 .cloud-test-result.err {
-  border-color: rgba(248, 113, 113, 0.38);
+  border-color: rgba(185, 28, 28, 0.34);
+  border-color: light-dark(rgba(185, 28, 28, 0.34), rgba(248, 113, 113, 0.38));
   color: var(--danger);
-  background: rgba(248, 113, 113, 0.08);
+  background: rgba(185, 28, 28, 0.07);
+  background: light-dark(rgba(185, 28, 28, 0.07), rgba(248, 113, 113, 0.08));
 }
 
 .route-card-head .status-pill { flex-shrink: 0; white-space: nowrap; }
@@ -982,9 +1054,11 @@ dialog.app-dialog[open] {
 }
 
 .doc-chip.ok {
-  border-color: rgba(109, 212, 126, 0.35);
+  border-color: rgba(22, 101, 52, 0.3);
+  border-color: light-dark(rgba(22, 101, 52, 0.3), rgba(109, 212, 126, 0.35));
   color: var(--ok);
-  background: rgba(109, 212, 126, 0.08);
+  background: rgba(22, 101, 52, 0.08);
+  background: light-dark(rgba(22, 101, 52, 0.08), rgba(109, 212, 126, 0.08));
 }
 
 .onboard-progress-box {
@@ -998,7 +1072,7 @@ dialog.app-dialog[open] {
 }
 
 .onboard-progress-box[hidden] { display: none; }
-.onboard-progress-head { display: flex; justify-content: space-between; font-size: 12.5px; font-weight: 600; }
+.onboard-progress-head { display: flex; justify-content: space-between; gap: 8px; min-inline-size: 0; font-size: 12.5px; font-weight: 600; overflow-wrap: anywhere; }
 .onboard-track {
   inline-size: 100%;
   background: var(--border-strong);
@@ -1056,6 +1130,8 @@ dialog.app-dialog[open] {
   *, *::before, *::after {
     transition-duration: 0.01ms !important;
     animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    scroll-behavior: auto !important;
   }
 }
 
@@ -1208,9 +1284,12 @@ dialog.app-dialog[open] {
 }
 
 .vgen-cost-bar.warn {
-  border-color: rgba(245, 158, 11, 0.45);
-  background: rgba(245, 158, 11, 0.12);
-  color: light-dark(#9a5b00, #f59e0b);
+  border-color: rgba(138, 83, 0, 0.34);
+  border-color: light-dark(rgba(138, 83, 0, 0.34), rgba(245, 158, 11, 0.45));
+  background: rgba(180, 83, 9, 0.09);
+  background: light-dark(rgba(180, 83, 9, 0.09), rgba(245, 158, 11, 0.12));
+  color: #8a5300;
+  color: light-dark(#8a5300, #f59e0b);
 }
 
 .vgen-r2v-refs-list {
@@ -1233,6 +1312,16 @@ dialog.app-dialog[open] {
   font-size: 12px;
   color: var(--text);
   cursor: pointer;
+}
+
+.vgen-r2v-ref-item:hover {
+  background: var(--surface-hover);
+  border-color: var(--border-focus);
+}
+
+.vgen-r2v-ref-item:focus-within {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 1px;
 }
 
 .vgen-r2v-ref-item:has(input:checked) {
@@ -1296,9 +1385,11 @@ dialog.app-dialog[open] {
 
 /* Persistent Cloud Diagnostic Error Card & Advanced Compatibility Controls */
 .status-pill.err {
-  border-color: rgba(248, 113, 113, 0.42);
+  border-color: rgba(185, 28, 28, 0.34);
+  border-color: light-dark(rgba(185, 28, 28, 0.34), rgba(248, 113, 113, 0.42));
   color: var(--danger);
-  background: rgba(248, 113, 113, 0.12);
+  background: rgba(185, 28, 28, 0.08);
+  background: light-dark(rgba(185, 28, 28, 0.08), rgba(248, 113, 113, 0.12));
 }
 
 .studio-error-card {
@@ -1314,7 +1405,8 @@ dialog.app-dialog[open] {
   padding: 10px 12px;
   margin-block-end: 10px;
   border-radius: 12px;
-  border: 1px solid rgba(248, 113, 113, 0.4);
+  border: 1px solid rgba(185, 28, 28, 0.34);
+  border-color: light-dark(rgba(185, 28, 28, 0.34), rgba(248, 113, 113, 0.4));
   background: var(--surface);
   color: var(--text);
 }
@@ -1367,10 +1459,10 @@ dialog.app-dialog[open] {
   color: var(--text);
 }
 
-.mini-action-btn {
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+.settings-advanced-details > summary:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
+  border-radius: 6px;
 }
 
 .wb-row-label,
@@ -1422,9 +1514,12 @@ dialog.app-dialog[open] {
 }
 
 .cloud-test-result.warn {
-  border-color: rgba(242, 207, 91, 0.45);
-  color: var(--accent);
-  background: rgba(242, 207, 91, 0.1);
+  border-color: rgba(138, 83, 0, 0.34);
+  border-color: light-dark(rgba(138, 83, 0, 0.34), rgba(242, 207, 91, 0.45));
+  color: #8a5300;
+  color: light-dark(#8a5300, var(--brand-yellow));
+  background: rgba(180, 83, 9, 0.09);
+  background: light-dark(rgba(180, 83, 9, 0.09), rgba(242, 207, 91, 0.1));
 }
 
 .empty-stage-t2v-btn {
@@ -1496,8 +1591,10 @@ dialog.app-dialog[open] {
   padding: 8px 12px;
   margin: 0 18px 8px;
   border-radius: 10px;
-  border: 1px solid rgba(248, 113, 113, 0.42);
-  background: rgba(248, 113, 113, 0.1);
+  border: 1px solid rgba(185, 28, 28, 0.34);
+  border-color: light-dark(rgba(185, 28, 28, 0.34), rgba(248, 113, 113, 0.42));
+  background: rgba(185, 28, 28, 0.08);
+  background: light-dark(rgba(185, 28, 28, 0.08), rgba(248, 113, 113, 0.1));
   color: var(--danger);
   font-size: 12.5px;
   line-height: 1.4;
