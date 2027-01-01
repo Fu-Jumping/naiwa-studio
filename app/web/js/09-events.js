@@ -2664,6 +2664,7 @@
       if (btn) btn.disabled = true;
       const patch = {
         local_backend_mode: getSelectedLocalEngineMode(),
+        local_lora_mode: getSelectedLocalLoraMode(),
         local_qil_path: ($("#local-qil-path-input").value || "").trim(),
         local_sdcpp_path: ($("#local-sdcpp-path-input")?.value || "").trim(),
         local_sdcpp_models_dir: ($("#local-sdcpp-models-dir-input")?.value || "").trim(),
@@ -2813,6 +2814,108 @@
       });
     });
 
+    $$("#setting-local-lora-seg .mini-seg-btn").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const nextMode = btn.dataset.localLora || "auto";
+        const prevMode = serverSettings.local_lora_mode || "auto";
+        $$("#setting-local-lora-seg .mini-seg-btn").forEach((b) => b.classList.toggle("active", b === btn));
+        syncEnvironmentUI(false);
+        const ok = await persistSettingPatch({ local_lora_mode: nextMode }, () => {
+          $$("#setting-local-lora-seg .mini-seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.localLora === prevMode));
+          syncEnvironmentUI(false);
+        });
+        if (!ok) return;
+        showToast(nextMode === "auto" ? "已切换为自动优先使用角色专属增强" : "已切换为仅用参考图模式");
+      });
+    });
+
+    $("#open-loras-dir-btn")?.addEventListener("click", async () => {
+      const btn = $("#open-loras-dir-btn");
+      if (btn) btn.disabled = true;
+      try {
+        const res = await apiJson("/api/setup/open-loras-dir", {
+          method: "POST",
+          body: JSON.stringify({}),
+        });
+        showToast(res.opened ? `已打开增强包目录：${res.loras_dir}` : `增强包目录位置：${res.loras_dir}`);
+      } catch (err) {
+        showToast(err.message);
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+
+    const handleLoraImportResult = (res) => {
+      if (res?.environment) {
+        environment = res.environment;
+        syncEnvironmentUI(false);
+      }
+      const imp = res?.imported || {};
+      const mc = res?.matched_char || null;
+      if (mc) {
+        showToast(`已导入「${mc.char_name}」专属增强补丁（${imp.size_mb ?? 0} MB）`);
+      } else {
+        showToast(`已导入 ${imp.filename || "补丁文件"}，但文件名未匹配内置角色前缀`);
+      }
+    };
+
+    $("#import-lora-btn")?.addEventListener("click", async () => {
+      const btn = $("#import-lora-btn");
+      const api = getDesktopApi();
+      if (api && typeof api.pick_lora_file === "function") {
+        try {
+          const picked = await api.pick_lora_file();
+          if (!picked) return;
+          if (btn) btn.disabled = true;
+          showToast("正在校验并导入补丁文件…");
+          const res = await apiJson("/api/setup/import-lora", {
+            method: "POST",
+            body: JSON.stringify({ path: picked }),
+            timeoutMs: 120000,
+          });
+          handleLoraImportResult(res);
+        } catch (err) {
+          showToast(err.message);
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+        return;
+      }
+      const fileInput = $("#lora-file-input");
+      if (fileInput) {
+        fileInput.value = "";
+        fileInput.click();
+      }
+    });
+
+    $("#lora-file-input")?.addEventListener("change", async (e) => {
+      const file = e.target?.files?.[0];
+      if (!file) return;
+      const btn = $("#import-lora-btn");
+      if (btn) btn.disabled = true;
+      showToast(`正在校验并导入 ${file.name}…`);
+      try {
+        const resp = await fetch("/api/setup/import-lora", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/octet-stream",
+            "X-Lora-Filename": encodeURIComponent(file.name),
+          },
+          body: file,
+        });
+        const data = await resp.json().catch(() => ({}));
+        if (!resp.ok) {
+          throw new Error(data.error || `导入失败（HTTP ${resp.status}）`);
+        }
+        handleLoraImportResult(data);
+      } catch (err) {
+        showToast(err.message || "导入补丁失败");
+      } finally {
+        if (btn) btn.disabled = false;
+        e.target.value = "";
+      }
+    });
+
     $("#save-engine-settings-btn").addEventListener("click", async () => {
       if (isSavingEngineSettings) return;
       const btn = $("#save-engine-settings-btn");
@@ -2906,6 +3009,7 @@
           signal: ctrl.signal,
           body: JSON.stringify({
             local_backend_mode: probeMode,
+            local_lora_mode: getSelectedLocalLoraMode(),
             local_qil_path: probePath,
             local_sdcpp_path: probeSdPath,
             local_sdcpp_models_dir: probeSdModels,

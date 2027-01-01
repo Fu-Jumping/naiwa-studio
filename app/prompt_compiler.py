@@ -2034,3 +2034,80 @@ def compile_cloud_instruction(
     else:
         prefix = "请根据以下描述全新创作一张完整插画（参考图仅用于锁定角色五官特征与画风质感，切勿原样照搬三视图排版或保留空白底图）："
     return f"{prefix}{cleaned}"
+
+
+_BACK_VIEW_KEYWORDS: tuple[str, ...] = ("背影", "背对镜头", "背对着镜头", "背面", "从背后看", "背身")
+_LOOKBACK_KEYWORDS: tuple[str, ...] = ("回眸", "回头", "侧头", "转身", "看镜头")
+
+
+def compile_local_lora_instruction(
+    task: CompiledTask,
+    *,
+    trigger_word: str,
+    char_anchor: str = "",
+) -> str:
+    """Compile a zero-reference Chinese prompt for local Qwen-Image-2.1 character LoRA inference.
+
+    Preserves `compile_task()` snapshots untouched, strips `<imageN>` and reference-sheet phrasing,
+    relaxes front-belly / front-face clauses on back-view prompts so the torso never twists skinny,
+    prepends the LoRA trigger word and concise character identity anchor, and keeps all 4-slot
+    style, scene, action, outfit, and sticker instructions intact.
+    """
+    trig = str(trigger_word or "").strip()
+    text = str(task.instruction or "").strip()
+    cleaned = _strip_ref_language(text) if text else ""
+    anchor_clean = _strip_ref_language(str(char_anchor or "").strip()) if char_anchor else ""
+    anchor_clean = anchor_clean.strip(" ，,；;。")
+
+    # Zero-ref pink-elephant fix: avoid naming forbidden "挂环吊饰" (keychain loop) which
+    # text-only diffusion tends to literally draw on top of the character's head.
+    cleaned = cleaned.replace("轮廓完整绝不把头顶变成挂环吊饰", "头顶光滑圆润无多余配件、轮廓完整")
+    cleaned = cleaned.replace("绝不把头顶变成挂环吊饰", "头顶光滑圆润无多余配件")
+
+    # Material override de-confliction: when the user asks for tactile/blocky media
+    # (LEGO bricks, crochet yarn, felt, papercut, clay, pixel art), avoid forcing "光滑"
+    # smooth vinyl skin so the character fully adopts the requested craft/brick texture.
+    _tactile_media = ("乐高", "积木", "像素", "16-Bit", "毛线", "钩针", "羊毛毡", "剪纸", "纸雕", "折纸", "黏土", "粘土")
+    if any(kw in cleaned for kw in _tactile_media):
+        cleaned = cleaned.replace("与圆润光滑卡通面部", "与标志性软萌卡通神态（材质纹理与整幅画面统一）")
+        cleaned = cleaned.replace("光滑无鼻卡通脸", "无鼻软萌卡通神态")
+        cleaned = cleaned.replace("头顶光滑圆润无多余配件", "头顶圆润完整无多余配件")
+
+    # Back-view de-confliction: avoid forcing front cream belly (and front face on pure back views)
+    # when the user explicitly asks for a back view, preventing twisted/skinny torso distortion.
+    is_back_view = any(kw in cleaned for kw in _BACK_VIEW_KEYWORDS)
+    if is_back_view:
+        has_lookback = any(kw in cleaned for kw in _LOOKBACK_KEYWORDS)
+        belly_pat = r"浅[米粉]白(?:肚皮|胸肚)[、，,]?"
+        cleaned = re.sub(belly_pat, "", cleaned)
+        anchor_clean = re.sub(belly_pat, "", anchor_clean)
+        if not has_lookback:
+            cleaned = re.sub(
+                r"保持标志性宽眼距[^；。]+(?:卡通面部|卡通脸)[，,]?",
+                "保持圆润饱满梨形背影轮廓（自然背对镜头，不强行扭转露正脸或正面肚皮），",
+                cleaned,
+            )
+        else:
+            cleaned = re.sub(
+                r"(保持标志性宽眼距[^；。]+(?:卡通面部|卡通脸))",
+                r"保持饱满圆润梨形身躯不拉瘦，侧脸柔和自然（不强行扭转露出正面肚皮），\1",
+                cleaned,
+                count=1,
+            )
+        cleaned = re.sub(r"[、，,]{2,}", "，", cleaned)
+        anchor_clean = re.sub(r"[、，,]{2,}", "，", anchor_clean)
+
+    is_white_sticker = _is_white_sticker_task(task, text)
+    parts: list[str] = []
+    if trig:
+        parts.append(trig)
+    if anchor_clean:
+        # Avoid repeating the exact anchor text when already embedded in cleaned instruction
+        anchor_head = anchor_clean.split("，", 1)[0].strip()
+        if anchor_clean not in cleaned and (not anchor_head or anchor_head not in cleaned[:36]):
+            parts.append(anchor_clean)
+    if is_white_sticker and "纯白" not in cleaned and "白色背景" not in cleaned:
+        parts.append("纯净纯白色无缝背景（#FFFFFF），居中完整绘制单个表情包角色")
+    if cleaned:
+        parts.append(cleaned)
+    return "，".join(p.strip(" ，,；;") for p in parts if p and p.strip(" ，,；;"))

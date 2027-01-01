@@ -77,6 +77,7 @@
 - **配字与生图分开**：10 套梗图模板，最多 5 条文字自由拖放，支持中文竖排、划词改字号/颜色/字体与批量配字；也支持给 MP4 视频与循环 GIF 加字并保留原音轨，文字由本地渲染，不会糊成乱码，并始终保留无字原图。
 - **本地作品库与防误删**：作品与收藏全部保存在本机，可筛选、批量管理、一键打包 ZIP；删除作品先进入 **7 天软删除回收站**，可随时恢复或二次核验后彻底删除，减少误删付费图片或视频的风险。
 - **两条生图路线**：本地 `Qwen-Image-2.1` 完全离线免费（8 GB+ N 卡用经典引擎，4–6 GB 旧 N 卡及 AMD / Intel 显卡用低显存兼容引擎，共用同一套约 13.3 GB 权重）；没有独显也可接入 **10 种云端协议模式**（OpenAI `/images/edits` 与 `/images/generations`、硅基流动、火山方舟 / BytePlus Seedream、智谱 CogView、OpenRouter / 聊天包装出图、Google Gemini 原生与 `/v1beta` 反代、阿里云百炼 / QwenCloud 国际版万相与千问图像、BFL Flux、Fal.ai、远端 ComfyUI 与 Pollinations），并支持统一端点实时预览、只读模型列表同步、多密钥轮换与粘贴导入。详见 [生图引擎配置](#-生图引擎配置界面体检--一键安装--env-均可)。
+- **角色专属增强（可选本地 Character LoRA）**：支持按角色外挂独立 `.safetensors` 专属补丁（单角色约 80 MB，不随仓库内置、按需自行导入）。装好对应角色补丁后，单人出图默认自动走「零参考图本地增强」路线（经 `sd-cli.exe` 前向挂接），大幅放开大幅度动作、多角度背影/俯仰构图、跨画风迁移与图中简体汉字清晰度；在 **「设置 → 生图引擎 → 角色专属增强」** 中可随时切回原版三视图参考、一键打开补丁目录或安全导入新补丁，多人同框与未装补丁的角色会自动走原版参考图，互不冲突，作品详情中会明确标记所用模式。
 - **云端视频与动图创作**：支持将任意静图作品一键「转视频」或纯文字创作视频，内置 **4 大平台 / 44 款 2026 年主流在服模型**（阿里云百炼通义万相 16 款、MiniMax 海螺视频 14 款、火山方舟 Seedance 12 款、OpenAI `/v1/videos` 兼容接口 2 款）与 **8 种体态安全微动预设**，覆盖图生视频（`I2V`）、首尾帧（`FL2V`）、多图参考（`R2V`）和文生视频（`T2V`）。**时长全由用户自定**（1–45 秒按所选模型原生范围开放）：短片（默认 `≤ 8` 秒）自动生成 `MP4 + 循环 GIF` 双格式，长片先出带音轨 `MP4` 并在作品详情内提供「截取片段转 GIF」工具；视频任务走独立后台通道，等待出片期间仍可继续画图，并提供**待恢复视频任务面板**（支持查看、重试或放弃未完成的跨会话/切平台记录）与桌面关闭任务退出确认保护；运行依赖保持轻量（`Pillow`、`requests` 及代理/证书/解压组件 `PySocks`、`truststore`、`brotli`、`zstandard`，无重量级 AI 框架）。
 - **出问题好排查**：内置自动脱敏的本地运行日志，设置里可一键导出诊断包；有新版本时右下角轻提示，可随时关闭。
 
@@ -96,6 +97,8 @@
 | `naigou` | **奶狗** | 四足 | 棕色垂耳、棕褐爪尖、浅米白胸肚与上翘暖黄狗尾 | 孔版复古印 |
 | `naimao` | **奶猫** | 四足 | 尖猫耳、宽眼距绿圆眼与优雅弯翘长猫尾 | 浮世绘木刻 |
 | `naifen` | **奶粉** | 双足 | 柔粉色圆润身躯配深灰手脚与浅粉白肚皮 | 柔雾晨光 |
+
+> 提示：角色预设（`presets/variants.json`）已支持声明可选 `lora` 字段（目前 `naiwa` 大奶蛙已预配置触发词与文件前缀规则），社区或个人训练的新角色专属补丁只需放入 `loras/` 目录即可自动识别。
 
 ### 2. 18 套原创艺术风格库（`presets/styles.json`）
 
@@ -165,6 +168,7 @@ python start.py --no-browser --port 8765
   - 在 **「本地引擎设置 → 运行引擎」** 中可选 **「自动推荐 / 经典引擎 / 低显存兼容」**，顶层仍保持简洁的双通道入口。
   - **经典引擎（`qil.exe`）**：自动运行 `qil doctor` 逐项核对 7 个运行组件与模型权重、检测 NVIDIA 显卡显存/驱动版本（需 580+）与硬盘剩余空间；支持一键将运行环境与权重安装到非 C 盘目录。
   - **低显存兼容引擎（`sd-cli.exe`）**：自动识别 AMD / Intel Vulkan 显卡、4–6 GB 或旧驱动 N 卡以及系统内存容量，支持手动指定或自动复用经典引擎的模型目录、手动调节显存上限（自动估算 / 3.5 / 4 / 5 / 6 / 8 GB），并提供纯 Python 断点续传一键安装（约 13.3 GB，支持 `hf-mirror` 国内镜像，不占 C 盘，免装 Python/CUDA/ComfyUI）。
+  - **角色专属增强（可选 `LoRA` 补丁）**：在 **「设置 → 生图引擎 → 角色专属增强」** 可切换 **「自动（推荐）/ 关闭」**、打开本机 `<模型目录>/loras/`（未配模型目录时落到 `<数据目录>/loras/`）或直接导入 `.safetensors` 补丁文件（导入时自动校验文件头与角色前缀，单文件上限 512 MB）。
 - **云端接口**：内置 **10 种协议模式**（自动识别、OpenAI 多图编辑与通用文生图、硅基流动、火山方舟 / BytePlus Seedream、智谱 CogView、OpenRouter / 聊天包装出图、Google Gemini 原生与 `/v1beta` 反代、阿里云百炼 / QwenCloud 国际版新旧图像接口、BFL Flux、Fal.ai、远端 ComfyUI、Pollinations），支持粘贴导入（cURL / `.env` / JSON）、统一端点实时预览（含复制与恢复默认）、只读拉取模型列表、多密钥轮换池以及零费用 **「测试云端连通」** 按钮（校验接口地址、模型可用性与 API Key 有效性；`Pollinations` 等免密配置可直接测试）。
 - **云端视频接口与可选 FFmpeg**：在 **「设置 → 生图引擎 → 视频接口配置」** 可选择阿里云百炼、MiniMax、火山方舟或 OpenAI 兼容视频接口与具体模型，内置统一端点预览、零费用测试视频连通按钮（使用 `happywan`、`happywan-prime` 或 `wan3.0-video` 时按提示填入百炼工作空间专属域名）以及待恢复视频任务管理入口；同时支持按需一键安装精简版 LGPL-2.1+ FFmpeg（用于转 GIF、长片截片段与视频加字，未安装时仍可正常生成并播放 MP4）。
 - **`.env` 预设**：也可将 [`.env.example`](.env.example) 复制为 `.env` 进行预设（完整可选变量含 `NAIWA_SDCPP_BACKEND`、`NAIWA_DISABLE_UPDATE_CHECK`，以及 `NAIWA_CF_ACCESS_CLIENT_ID`、`NAIWA_CF_ACCESS_CLIENT_SECRET`、`NAIWA_CF_ACCESS_ALLOWED_ORIGINS`——这三个 Cloudflare Access 变量当前仅用于下载生成结果媒体文件，且必须同时配置 `NAIWA_CF_ACCESS_ALLOWED_ORIGINS` 允许名单，留空不会向任何域名发送）：
@@ -284,5 +288,6 @@ python tools/visual_regression/run.py --limit 1
 - 本项目代码、原创配置与原创风格参考板以 [GNU AGPL-3.0](LICENSE) 开源。
 - 第三方内置/随包组件（`Phosphor Icons` 图标库，以及打包时可选附带的 `qil.exe` 与 `stable-diffusion.cpp` / `ggml`）均遵循 **MIT License**；Windows 独立便携包内同时附带运行所需的 Python 依赖（如 `requests` Apache-2.0、`pywebview` BSD-3-Clause、`Pillow` MIT-CMU、`PySocks` BSD-3-Clause、`truststore` MIT、`brotli` MIT、`zstandard` BSD-3-Clause、`PyInstaller` GPLv2+ 引导程序豁免条款等），完整版本与版权声明见 [THIRD_PARTY_LICENSES.txt](THIRD_PARTY_LICENSES.txt)。
 - 用户按需下载的 `Qwen-Image-2.1` 模型权重不随仓库分发，其使用遵循 **Alibaba Qwen Research License（非商业研究授权）**。
+- 用户自行训练或按需导入的基于 `Qwen-Image-2.1` 的角色专属 LoRA 补丁（`.safetensors`）同样不随本仓库分发，其使用须一并遵循 **Alibaba Qwen Research License（仅限个人学习与非商业研究）**。
 - 用户按需下载的可选 **FFmpeg**（`BtbN/FFmpeg-Builds` 精简 LGPL 构建版）遵循 **GNU LGPL-2.1+**，不随本仓库或 Windows 便携包分发；用户自行配置的云端视频接口（阿里云百炼、MiniMax、火山方舟、OpenAI 兼容接口）属于第三方服务，受各平台各自使用条款约束。
 - **非商业二次创作声明**：本项目仅用于开源技术研究与个人非商业娱乐表情包创作，请勿用于商标抢注、未经授权的商业授权或商业盈利运营。

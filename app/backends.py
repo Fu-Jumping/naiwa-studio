@@ -45,7 +45,7 @@ from app import cloud_http, cloud_image_profiles as cip, cloud_media, cloud_pars
 from app.logging_setup import redact_text, register_secret
 from app.presets_loader import PresetBundle
 from app.process_registry import get_global_process_registry, terminate_process_tree
-from app.prompt_compiler import CompiledTask, compile_cloud_instruction
+from app.prompt_compiler import CompiledTask, compile_cloud_instruction, compile_local_lora_instruction
 from app.setup_manager import (
     _probe_comfyui,
     collect_sdcpp_model_search_dirs,
@@ -259,6 +259,7 @@ class GenerationResult:
     reference_strategy: str
     warnings: list[str] | None = None
     trace_ids: dict[str, str] | None = None
+    lora_used: dict[str, Any] | None = None
 
 
 class CloudAPIError(RuntimeError):
@@ -698,6 +699,7 @@ class LocalQwenBackend:
         progress_cb: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
         proc_register: ProcRegisterCallback | None = None,
+        zero_ref_lora: bool = False,
     ) -> tuple[int, int]:
         env = dict(os.environ)
         env["PYTHONUNBUFFERED"] = "1"
@@ -1116,6 +1118,8 @@ class LocalSDCppBackend:
         vram_budget_gb: float,
         backend: str | None = None,
         disable_prefix_cache: bool = False,
+        lora_model_dir: Path | None = None,
+        lora_apply_mode: str | None = None,
     ) -> list[str]:
         vram_arg = f"{vram_budget_gb:g}"
         cmd = [
@@ -1141,6 +1145,9 @@ class LocalSDCppBackend:
         ]
         if backend:
             cmd.extend(["--backend", backend])
+        if lora_model_dir is not None:
+            cmd.extend(["--lora-model-dir", str(lora_model_dir)])
+            cmd.extend(["--lora-apply-mode", (lora_apply_mode or "forward")])
         if disable_prefix_cache:
             cmd.extend(["--model-args", "qwen_image_2_1_prefix_cache=0"])
         if sigmas:
@@ -1179,6 +1186,7 @@ class LocalSDCppBackend:
         progress_cb: ProgressCallback | None = None,
         cancel_event: threading.Event | None = None,
         proc_register: ProcRegisterCallback | None = None,
+        zero_ref_lora: bool = False,
     ) -> tuple[int, int]:
         if cancel_event and cancel_event.is_set():
             raise InterruptedError("已取消当前本地生图任务")
@@ -1210,7 +1218,7 @@ class LocalSDCppBackend:
         prog_lock = threading.Lock()
         max_reported_pct = [0]
         phase_state = ["loading"]
-        phase_label = ["正在装载低显存模型与参考图"]
+        phase_label = ["正在装载低显存模型与角色增强补丁" if zero_ref_lora else "正在装载低显存模型与参考图"]
         last_reader_emit_t = [0.0]
         collected_logs: list[str] = []
         reader_thread: threading.Thread | None = None
@@ -1326,8 +1334,9 @@ class LocalSDCppBackend:
                             with prog_lock:
                                 cur_phase = phase_state[0]
                             if _SDCPP_PHASE_RANK.get(cur_phase, 0) < _SDCPP_PHASE_RANK["encoding"]:
-                                _advance_phase("encoding", "正在理解提示词与参考图特征")
-                                _emit_pct(14, "正在理解提示词与参考图特征…", from_reader=True)
+                                enc_lbl = "正在理解提示词与角色增强特征" if zero_ref_lora else "正在理解提示词与参考图特征"
+                                _advance_phase("encoding", enc_lbl)
+                                _emit_pct(14, f"{enc_lbl}…", from_reader=True)
                         elif "sampling started" in low:
                             with prog_lock:
                                 cur_phase = phase_state[0]
@@ -1465,17 +1474,32 @@ class LocalSDCppBackend:
         cancel_event: threading.Event | None = None,
         proc_register: ProcRegisterCallback | None = None,
         preserve_full_ref: bool = False,
+        lora_spec: dict[str, Any] | None = None,
     ) -> GenerationResult:
         sdcpp, models = self._require_sdcpp_and_models()
         vram_budget = self._resolve_vram_budget_gb()
-        est_input_images = (
-            len(task.reference_images)
-            if task.reference_strategy == "direct_style_embed"
-            else 1 + len(task.reference_images)
-        )
-        preflight_err = check_sdcpp_vram_preflight(vram_budget, est_input_images, len(task.target_char_ids))
-        if preflight_err:
-            raise ValueError(preflight_err)
+        use_lora = isinstance(lora_spec, dict) and bool(str(lora_spec.get("path") or "").strip())
+        lora_path: Path | None = None
+        lora_weight = 0.8
+        lora_used_meta: dict[str, Any] | None = None
+        if use_lora:
+            assert lora_spec is not None
+            lora_path = Path(str(lora_spec["path"])).resolve()
+            if not lora_path.is_file():
+                raise RuntimeError(f"角色专属增强补丁文件不存在：{lora_path.name}")
+            if any(ch in lora_path.stem for ch in (":", "<", ">", "\r", "\n")):
+                raise ValueError(f"角色专属增强补丁文件名包含不支持的字符：{lora_path.name}")
+            raw_w = float(lora_spec.get("weight", 0.8))
+            lora_weight = max(0.05, min(2.0, raw_w))
+        else:
+            est_input_images = (
+                len(task.reference_images)
+                if task.reference_strategy == "direct_style_embed"
+                else 1 + len(task.reference_images)
+            )
+            preflight_err = check_sdcpp_vram_preflight(vram_budget, est_input_images, len(task.target_char_ids))
+            if preflight_err:
+                raise ValueError(preflight_err)
 
         dit_path, steps, sigmas = self._select_dit_and_schedule(models, quality)
         use_seed = _normalize_local_seed(seed)
@@ -1485,17 +1509,39 @@ class LocalSDCppBackend:
 
         tmp_files: list[Path] = []
         try:
-            image_inputs, tmp_files = _prepare_local_reference_inputs(
-                task,
-                self.tmp_dir,
-                crop_user_style_ref=True,
-            )
+            if use_lora and lora_path is not None:
+                assert lora_spec is not None
+                # Strict zero-reference mode: avoids 8 GB VRAM thrashing and frontal pose lock-in
+                image_inputs: list[Path] = []
+                trigger_word = str(lora_spec.get("trigger_word") or "").strip()
+                char_anchor = str(lora_spec.get("char_anchor") or "").strip()
+                char_name = str(lora_spec.get("char_name") or "").strip()
+                lora_body = compile_local_lora_instruction(
+                    task,
+                    trigger_word=trigger_word,
+                    char_anchor=char_anchor,
+                )
+                prompt_text = f"<lora:{lora_path.stem}:{lora_weight:g}> {lora_body}"
+                lora_used_meta = {
+                    "charId": str(lora_spec.get("char_id") or (task.target_char_ids[0] if task.target_char_ids else "")),
+                    "charName": char_name or task.label,
+                    "filename": lora_path.name,
+                    "weight": round(lora_weight, 2),
+                    "triggerWord": trigger_word,
+                }
+            else:
+                image_inputs, tmp_files = _prepare_local_reference_inputs(
+                    task,
+                    self.tmp_dir,
+                    crop_user_style_ref=True,
+                )
+                prompt_text = task.instruction
             width, height = int(task.canvas_size[0]), int(task.canvas_size[1])
 
             self.tmp_dir.mkdir(parents=True, exist_ok=True)
             prompt_file = self.tmp_dir / f"sd_prompt_{uuid.uuid4().hex[:8]}.txt"
-            safe_instruction = str(task.instruction or "").replace("\x00", "")
-            prompt_file.write_text(safe_instruction, encoding="utf-8")
+            safe_prompt = str(prompt_text or "").replace("\x00", "")
+            prompt_file.write_text(safe_prompt, encoding="utf-8")
             tmp_files.append(prompt_file)
 
             output_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1516,12 +1562,25 @@ class LocalSDCppBackend:
                 vram_budget_gb=vram_budget,
                 backend=preferred_backend,
                 disable_prefix_cache=(vram_budget <= 6.0 and len(image_inputs) >= 2),
+                lora_model_dir=(lora_path.parent if lora_path is not None else None),
+                lora_apply_mode=("forward" if lora_path is not None else None),
             )
 
             if progress_cb:
-                progress_cb(2, 100, f"正在唤醒低显存兼容引擎（显存上限 {vram_budget:g} GB）…")
+                if lora_used_meta:
+                    progress_cb(
+                        2,
+                        100,
+                        f"已启用「{lora_used_meta['charName']}」专属增强（零参考图，显存上限 {vram_budget:g} GB）…",
+                    )
+                else:
+                    progress_cb(2, 100, f"正在唤醒低显存兼容引擎（显存上限 {vram_budget:g} GB）…")
 
-            est_sec = (130.0 if steps <= 8 else 320.0) * (1.25 if len(image_inputs) >= 4 else 1.0)
+            est_sec = (
+                (95.0 if steps <= 20 else 180.0)
+                if lora_used_meta
+                else ((130.0 if steps <= 8 else 320.0) * (1.25 if len(image_inputs) >= 4 else 1.0))
+            )
             w, h = self._run_sdcpp_command(
                 sdcpp=sdcpp,
                 cmd=cmd,
@@ -1531,6 +1590,7 @@ class LocalSDCppBackend:
                 progress_cb=progress_cb,
                 cancel_event=cancel_event,
                 proc_register=proc_register,
+                zero_ref_lora=bool(lora_used_meta),
             )
             return GenerationResult(
                 output_path=output_path,
@@ -1539,7 +1599,8 @@ class LocalSDCppBackend:
                 height=h,
                 elapsed_sec=round(time.time() - t0, 1),
                 channel_used="local_qwen",
-                reference_strategy=task.reference_strategy,
+                reference_strategy=("character_lora_zero_ref" if lora_used_meta else task.reference_strategy),
+                lora_used=lora_used_meta,
             )
         finally:
             for tf in tmp_files:

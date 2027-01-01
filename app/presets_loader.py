@@ -636,6 +636,24 @@ def load_presets(repo_root: Path) -> PresetBundle:
         def_style = v.get("default_style")
         if not def_style or def_style not in style_ids:
             raise ValueError(f"角色 {vid} 的 default_style 无效：{def_style}")
+        lora_cfg = v.get("lora")
+        if lora_cfg is not None:
+            lctx = f"角色 {vid} 的 lora"
+            ld = _require_dict(lora_cfg, lctx)
+            trig = ld.get("trigger_word")
+            if not isinstance(trig, str) or not trig.strip():
+                raise ValueError(f"{lctx}.trigger_word 必须为非空字符串")
+            w = ld.get("default_weight", 0.8)
+            if not _is_finite_num(w) or not (0.0 < float(w) <= 2.0):
+                raise ValueError(f"{lctx}.default_weight 必须在 (0, 2.0] 范围内：{w!r}")
+            prefixes = _require_list(ld.get("file_prefixes"), f"{lctx}.file_prefixes")
+            for p_item in prefixes:
+                if not isinstance(p_item, str) or not p_item.strip():
+                    raise ValueError(f"{lctx}.file_prefixes 包含空或非字符串项：{p_item!r}")
+            if "base_model" in ld and (not isinstance(ld["base_model"], str) or not ld["base_model"].strip()):
+                raise ValueError(f"{lctx}.base_model 必须为非空字符串")
+            if "license_note" in ld and not isinstance(ld["license_note"], str):
+                raise ValueError(f"{lctx}.license_note 必须是字符串")
 
     _require_non_empty_str(custom_template.get("prefix_zh"), "variants.json.custom_template.prefix_zh")
     base_opts = _require_list(custom_template.get("base_options"), "variants.json.custom_template.base_options")

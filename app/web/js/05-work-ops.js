@@ -544,7 +544,9 @@
       }
     }
     const autoScene = !isVid && w.item.autoScene && w.item.autoScene.label ? w.item.autoScene : null;
+    const loraUsed = !isVid && w.item.loraUsed && w.item.loraUsed.charName ? w.item.loraUsed : null;
     const extraMeta = [
+      loraUsed ? `<span title="${escHtml(loraUsed.filename || "")}">增强：<strong>${escHtml(loraUsed.charName)}专属增强（零参考图）</strong></span>` : "",
       autoScene ? `<span title="${escHtml(autoScene.reason || "")}">场景：<strong>${escHtml(autoScene.label)}（自动）</strong></span>` : "",
       isVid && w.item.videoModel ? `<span>模型：<strong>${escHtml(w.item.videoModel)}</strong></span>` : "",
       isVid && w.item.durationSec ? `<span>时长：<strong>${escHtml(w.item.durationSec)} 秒</strong></span>` : "",

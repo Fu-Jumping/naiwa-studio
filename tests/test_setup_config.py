@@ -150,6 +150,7 @@ class TestSetupConfiguration(unittest.TestCase):
         with (
             mock.patch.object(setup_manager, "_detect_gpu", return_value=fake_gpu),
             mock.patch.object(setup_manager, "find_qil_executable", return_value=None),
+            mock.patch.object(setup_manager, "find_sdcpp_executable", return_value=None),
         ):
             env = setup_manager.inspect_environment(REPO_ROOT, settings={}, data_dir=self.data_dir)
             self.assertTrue(env["can_run_local"])
@@ -170,6 +171,7 @@ class TestSetupConfiguration(unittest.TestCase):
         with (
             mock.patch.object(setup_manager, "_detect_gpu", return_value=fake_gpu),
             mock.patch.object(setup_manager, "find_qil_executable", return_value=fake_qil),
+            mock.patch.object(setup_manager, "find_sdcpp_executable", return_value=None),
             mock.patch.object(setup_manager, "inspect_qil_doctor", return_value=partial_doc),
         ):
             env2 = setup_manager.inspect_environment(REPO_ROOT, settings={}, data_dir=self.data_dir)

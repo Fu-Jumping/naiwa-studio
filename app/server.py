@@ -54,16 +54,22 @@ from app.prompt_compiler import CompileRequest, compile_generation_tasks, compil
 from app.runtime_paths import is_frozen
 from app import setup_manager as _setup_manager
 from app.setup_manager import (
+    MAX_LORA_FILE_BYTES,
     VALID_LOCAL_BACKEND_MODES,
+    VALID_LOCAL_LORA_MODES,
     VALID_SDCPP_VRAM_OPTIONS,
     LocalSetupRunner,
     describe_models_dir_error,
     describe_qil_path_error,
     describe_sdcpp_path_error,
     find_qil_executable,
+    import_lora_from_bytes,
+    import_lora_from_local_path,
+    import_lora_from_stream,
     inspect_environment,
     normalize_qil_path_input,
     normalize_sdcpp_path_input,
+    open_local_folder,
     test_cloud_connection,
 )
 from app.storage import (
@@ -164,6 +170,7 @@ def _terminate_procs_parallel(
 def _env_settings_sig(settings: dict[str, Any]) -> tuple[Any, ...]:
     return (
         str(settings.get("local_backend_mode") or "auto").strip(),
+        str(settings.get("local_lora_mode") or "auto").strip(),
         str(settings.get("local_qil_path") or "").strip(),
         str(settings.get("local_sdcpp_path") or "").strip(),
         str(settings.get("local_sdcpp_models_dir") or "").strip(),
@@ -238,6 +245,42 @@ def _create_local_backend(
     if env_info.get("effective_local_engine") == "sdcpp":
         return LocalSDCppBackend(settings, tmp_dir, presets=presets, env_info=env_info)
     return LocalQwenBackend(settings, tmp_dir, presets=presets)
+
+
+def _resolve_unit_lora_spec(
+    repo_root: Path,
+    data_dir: Path,
+    settings: dict[str, Any],
+    presets: PresetBundle,
+    task: Any,
+    style_mode: str,
+    env_info: dict[str, Any] | None = None,
+) -> dict[str, Any] | None:
+    """Return installed character LoRA spec when a local single-character task is eligible, else None."""
+    if str(settings.get("local_lora_mode") or "auto").strip() != "auto":
+        return None
+    if str(settings.get("local_backend_mode") or "auto").strip() == "qil":
+        return None
+    if style_mode == "ref":
+        return None
+    target_ids = list(getattr(task, "target_char_ids", None) or [])
+    if len(target_ids) != 1:
+        return None
+    char_id = str(target_ids[0] or "").strip()
+    builtin_variant = next((v for v in presets.variants if v.get("id") == char_id), None)
+    if not builtin_variant or not isinstance(builtin_variant.get("lora"), dict):
+        return None
+    env = env_info if env_info is not None else _get_cached_environment(repo_root, data_dir, settings)
+    if not env.get("sdcpp_ready"):
+        return None
+    installed = env.get("installed_loras") or {}
+    hit = installed.get(char_id)
+    if not isinstance(hit, dict):
+        return None
+    lora_path = Path(str(hit.get("path") or ""))
+    if not lora_path.is_file():
+        return None
+    return copy.deepcopy(hit)
 
 VALID_CHANNELS = {"local_qwen", "cloud_ref"}
 VALID_STYLE_MODES = {"world", "custom", "ref"}
@@ -1187,6 +1230,7 @@ class JobManager:
             # Fail fast before canceling active jobs or allocating empty run slots on low-VRAM overflow
             vram_advisories: list[dict[str, str]] = []
             preflight_warnings: list[str] = []
+            lora_specs_by_task: list[dict[str, Any] | None] = [None] * len(tasks)
             if channel == "local_qwen" and tasks:
                 local_mode = str(settings.get("local_backend_mode") or "auto").strip()
                 env_info = (
@@ -1194,6 +1238,16 @@ class JobManager:
                     if local_mode != "qil"
                     else None
                 )
+                for t_idx, t in enumerate(tasks):
+                    lora_specs_by_task[t_idx] = _resolve_unit_lora_spec(
+                        self.repo_root,
+                        self.storage.data_dir,
+                        settings,
+                        self.presets,
+                        t,
+                        norm_style_mode,
+                        env_info=env_info,
+                    )
                 eff_engine = (
                     "sdcpp"
                     if local_mode == "sdcpp"
@@ -1206,7 +1260,10 @@ class JobManager:
                         if (raw_vram in VALID_SDCPP_VRAM_OPTIONS and raw_vram != "auto")
                         else float((env_info or {}).get("sdcpp_recommended_vram_gb") or 3.5)
                     )
-                    for t in tasks:
+                    for t_idx, t in enumerate(tasks):
+                        if lora_specs_by_task[t_idx] is not None:
+                            # Character LoRA always runs strictly zero-reference (0 input images)
+                            continue
                         total_input_images = (
                             len(t.reference_images)
                             if t.reference_strategy == "direct_style_embed"
@@ -1263,14 +1320,15 @@ class JobManager:
 
             units: list[dict[str, Any]] = []
             actual_count = 1 if reroll_work_id else gen_count
-            for task in tasks:
+            for t_idx, task in enumerate(tasks):
+                task_lora = lora_specs_by_task[t_idx]
                 for k in range(actual_count):
                     lbl = (
                         f"{task.label} · #{k + 1}"
                         if (gen_mode == "batch" and actual_count > 1)
                         else (f"方案 #{k + 1}" if (gen_mode != "batch" and actual_count > 1) else task.label)
                     )
-                    units.append({"task": task, "label": lbl, "variation_idx": k})
+                    units.append({"task": task, "label": lbl, "variation_idx": k, "lora_spec": task_lora})
 
             total_count = len(units)
             conflicts: list[dict[str, str]] = []
@@ -1333,7 +1391,11 @@ class JobManager:
                 "stageText": f"已加入队列（共 {total_count} 张）…",
                 "items": [],
                 "conflictsResolved": conflicts,
-                "referenceStrategy": tasks[0].reference_strategy if tasks else "blank_canvas_first",
+                "referenceStrategy": (
+                    "character_lora_zero_ref"
+                    if (units and all(u.get("lora_spec") is not None for u in units))
+                    else (tasks[0].reference_strategy if tasks else "blank_canvas_first")
+                ),
                 "warnings": list(preflight_warnings),
                 "error": None,
                 "errorCategory": None,
@@ -1665,6 +1727,7 @@ class JobManager:
             return
 
         backend = self._make_backend(channel)
+        lora_sdcpp_backend: LocalSDCppBackend | None = None
 
         for idx, unit in enumerate(units):
             if cancel_ev.is_set():
@@ -1672,11 +1735,13 @@ class JobManager:
                 return
 
             task = unit["task"]
+            unit_lora = unit.get("lora_spec") if channel == "local_qwen" else None
             with self._lock:
                 job["currentIndex"] = idx + 1
                 job["stepCurrent"] = 0
                 job["stepTotal"] = 100
-                job["stageText"] = f"正在绘制第 {idx + 1}/{len(units)} 张（{unit['label']}）…"
+                lora_tag = " · 专属增强" if unit_lora else ""
+                job["stageText"] = f"正在绘制第 {idx + 1}/{len(units)} 张（{unit['label']}{lora_tag}）…"
 
             def on_progress(cur: int, tot: int, text: str, i: int = idx) -> None:
                 with self._lock:
@@ -1717,14 +1782,38 @@ class JobManager:
                                 terminate_process_tree(proc, grace_sec=0.5)
 
                     try:
-                        res = backend.generate_image(
-                            task=task,
-                            output_path=out_path,
-                            quality=quality,
-                            progress_cb=on_progress,
-                            cancel_event=cancel_ev,
-                            proc_register=_proc_register,
-                        )
+                        if unit_lora:
+                            if isinstance(backend, LocalSDCppBackend):
+                                active_backend: Any = backend
+                            else:
+                                if lora_sdcpp_backend is None:
+                                    cur_settings = self.storage.get_internal_settings()
+                                    cur_env = _get_cached_environment(self.repo_root, self.storage.data_dir, cur_settings)
+                                    lora_sdcpp_backend = LocalSDCppBackend(
+                                        cur_settings,
+                                        self.storage.tmp_dir,
+                                        presets=self.presets,
+                                        env_info=cur_env,
+                                    )
+                                active_backend = lora_sdcpp_backend
+                            res = active_backend.generate_image(
+                                task=task,
+                                output_path=out_path,
+                                quality=quality,
+                                progress_cb=on_progress,
+                                cancel_event=cancel_ev,
+                                proc_register=_proc_register,
+                                lora_spec=unit_lora,
+                            )
+                        else:
+                            res = backend.generate_image(
+                                task=task,
+                                output_path=out_path,
+                                quality=quality,
+                                progress_cb=on_progress,
+                                cancel_event=cancel_ev,
+                                proc_register=_proc_register,
+                            )
                     finally:
                         _proc_register(None)
                         self.gpu_lock.release()
@@ -1751,6 +1840,7 @@ class JobManager:
                 return
 
             img_url = f"data/outputs/{out_name}"
+            res_lora_used = dict(res.lora_used) if getattr(res, "lora_used", None) else None
             if job["rerollWorkId"]:
                 try:
                     updated = self.storage.replace_work_image(
@@ -1763,6 +1853,7 @@ class JobManager:
                             "strategy": res.reference_strategy,
                             "charIds": list(task.target_char_ids),
                             "autoScene": dict(task.auto_scene) if task.auto_scene else None,
+                            "loraUsed": res_lora_used,
                         },
                     )
                 except Exception:
@@ -1797,6 +1888,8 @@ class JobManager:
                 }
                 if task.auto_scene:
                     item_obj["autoScene"] = dict(task.auto_scene)
+                if res_lora_used:
+                    item_obj["loraUsed"] = res_lora_used
                 cap_path: Path | None = None
                 if post_caption:
                     try:
@@ -4535,6 +4628,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         "/api/setup/install-local": "_post_setup_install_local",
         "/api/setup/install-ffmpeg": "_post_setup_install_ffmpeg",
         "/api/setup/install-cancel": "_post_setup_install_cancel",
+        "/api/setup/open-loras-dir": "_post_setup_open_loras_dir",
     }
 
     _POST_PATTERN_ROUTES: tuple[tuple[Callable[[str], bool], str], ...] = (
@@ -5124,6 +5218,11 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             if mode not in VALID_LOCAL_BACKEND_MODES:
                 raise ValueError("无效的本地运行引擎选项")
             eff_settings["local_backend_mode"] = mode
+        if "local_lora_mode" in body and isinstance(body.get("local_lora_mode"), str):
+            lmode = body["local_lora_mode"].strip()
+            if lmode not in VALID_LOCAL_LORA_MODES:
+                raise ValueError("无效的角色专属增强开关选项")
+            eff_settings["local_lora_mode"] = lmode
         if "local_sdcpp_vram_gb" in body and body.get("local_sdcpp_vram_gb") is not None:
             vram_val = str(body["local_sdcpp_vram_gb"]).strip()
             if vram_val not in VALID_SDCPP_VRAM_OPTIONS:
@@ -5843,6 +5942,79 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         ok = self.server.setup_runner.cancel()
         self._send_json(HTTPStatus.OK, {"cancelled": ok, "status": self.server.setup_runner.get_status()})
 
+    def _post_setup_open_loras_dir(self, path: str, body: dict[str, Any]) -> None:
+        internal = self.server.storage.get_internal_settings()
+        env_snap = inspect_environment(self.server.repo_root, internal, data_dir=self.server.storage.data_dir)
+        target_dir = Path(str(env_snap.get("loras_dir") or (self.server.storage.data_dir / "loras")))
+        opened = open_local_folder(target_dir)
+        self._send_json(HTTPStatus.OK, {"opened": opened, "loras_dir": str(target_dir)})
+
+    def _post_setup_import_lora(self, path: str) -> None:
+        internal = self.server.storage.get_internal_settings()
+        env_snap = inspect_environment(self.server.repo_root, internal, data_dir=self.server.storage.data_dir)
+        target_dir = Path(str(env_snap.get("loras_dir") or (self.server.storage.data_dir / "loras")))
+        ctype = (self.headers.get("Content-Type") or "").strip().lower()
+
+        if "application/octet-stream" in ctype:
+            raw_len = self.headers.get("Content-Length") or "0"
+            try:
+                length = int(raw_len.strip())
+            except ValueError:
+                raise ValueError("无效的上传大小请求头")
+            if length <= 0 or length > MAX_LORA_FILE_BYTES:
+                raise ValueError(f"补丁文件大小超出限制（上限 {MAX_LORA_FILE_BYTES // (1024 * 1024)} MB）")
+            raw_fname = urllib.parse.unquote(str(self.headers.get("X-Lora-Filename") or "").strip())
+            if not raw_fname:
+                raise ValueError("缺少补丁文件名请求头")
+            imported = import_lora_from_stream(raw_fname, self.rfile, length, target_dir)
+        elif "multipart/form-data" in ctype:
+            raw_len = self.headers.get("Content-Length") or "0"
+            try:
+                length = int(raw_len.strip())
+            except ValueError:
+                raise ValueError("无效的上传大小请求头")
+            if length <= 0 or length > (MAX_LORA_FILE_BYTES + 2 * 1024 * 1024):
+                raise ValueError(f"补丁文件大小超出限制（上限 {MAX_LORA_FILE_BYTES // (1024 * 1024)} MB）")
+            raw_body = self.rfile.read(length)
+            safe_ctype = (self.headers.get("Content-Type") or "").replace("\r", "").replace("\n", "")
+            msg = BytesParser(policy=email_default_policy).parsebytes(
+                f"Content-Type: {safe_ctype}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8") + raw_body
+            )
+            file_bytes = None
+            file_name = ""
+            if msg.is_multipart():
+                for part in msg.iter_parts():
+                    if part.get_content_disposition() == "form-data" and part.get_filename():
+                        file_name = part.get_filename()
+                        file_bytes = part.get_payload(decode=True)
+                        break
+            if not file_bytes or not file_name:
+                raise ValueError("缺少上传的 .safetensors 补丁文件")
+            imported = import_lora_from_bytes(file_name, file_bytes, target_dir)
+        else:
+            body = self._read_json_body()
+            src_path = str(body.get("path") or "").strip()
+            if not src_path:
+                raise ValueError("请提供要导入的本地 .safetensors 补丁文件路径")
+            imported = import_lora_from_local_path(src_path, target_dir)
+
+        invalidate_environment_cache(self.server.repo_root, self.server.storage.data_dir)
+        fresh_env = inspect_environment(self.server.repo_root, internal, data_dir=self.server.storage.data_dir)
+        matched_char: dict[str, Any] | None = None
+        imported_resolved = str(Path(imported["path"]).resolve()).lower()
+        for cid, info in (fresh_env.get("installed_loras") or {}).items():
+            if str(Path(str(info.get("path") or "")).resolve()).lower() == imported_resolved:
+                matched_char = {"char_id": cid, "char_name": info.get("char_name") or cid}
+                break
+        self._send_json(
+            HTTPStatus.OK,
+            {
+                "imported": imported,
+                "matched_char": matched_char,
+                "environment": fresh_env,
+            },
+        )
+
     def do_POST(self) -> None:  # noqa: N802
         if not self._verify_local_origin():
             return
@@ -5854,6 +6026,9 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         try:
             if path == "/api/uploads/style-ref":
                 self._post_upload_style_ref(path)
+                return
+            if path == "/api/setup/import-lora":
+                self._post_setup_import_lora(path)
                 return
 
             body = self._read_json_body()

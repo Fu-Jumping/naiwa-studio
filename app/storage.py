@@ -88,6 +88,7 @@ DEFAULT_VIDEO_PROVIDER = "dashscope_wan"
 DEFAULT_VIDEO_API_BASE = "https://dashscope.aliyuncs.com/api/v1"
 DEFAULT_VIDEO_MODEL = "wan2.6-i2v-flash"
 VALID_LOCAL_BACKEND_MODES = {"auto", "qil", "sdcpp"}
+VALID_LOCAL_LORA_MODES = {"auto", "off"}
 VALID_SDCPP_VRAM_OPTIONS = {"auto", "3.5", "4", "5", "6", "8"}
 
 VALID_LAYOUTS = {"chat", "workbench"}
@@ -1120,6 +1121,8 @@ class StudioStorage:
             out["quality"] = raw["quality"]
         if isinstance(raw.get("local_backend_mode"), str) and raw["local_backend_mode"] in VALID_LOCAL_BACKEND_MODES:
             out["local_backend_mode"] = raw["local_backend_mode"]
+        if isinstance(raw.get("local_lora_mode"), str) and raw["local_lora_mode"] in VALID_LOCAL_LORA_MODES:
+            out["local_lora_mode"] = raw["local_lora_mode"]
         if str(raw.get("local_sdcpp_vram_gb") or "").strip() in VALID_SDCPP_VRAM_OPTIONS:
             out["local_sdcpp_vram_gb"] = str(raw["local_sdcpp_vram_gb"]).strip()
         if str(raw.get("cloud_protocol") or "").strip() in VALID_CLOUD_PROTOCOLS:
@@ -1256,6 +1259,7 @@ class StudioStorage:
             "channel": self.presets.defaults.get("channel", "local_qwen"),
             "quality": self.presets.defaults.get("quality", "turbo"),
             "local_backend_mode": "auto",
+            "local_lora_mode": "auto",
             "local_qil_path": "",
             "local_sdcpp_path": "",
             "local_sdcpp_models_dir": "",
@@ -1859,7 +1863,7 @@ class StudioStorage:
         allowed = {
             "layout", "color_scheme", "submit_key", "queue_mode", "keep_versions",
             "prevent_sleep", "auto_yield_light", "channel", "quality",
-            "local_backend_mode", "local_qil_path", "local_sdcpp_path", "local_sdcpp_models_dir",
+            "local_backend_mode", "local_lora_mode", "local_qil_path", "local_sdcpp_path", "local_sdcpp_models_dir",
             "local_sdcpp_vram_gb", "local_endpoint",
             "cloud_api_base", "cloud_backup_base", "cloud_model",
             "cloud_protocol", "cloud_auth_mode", "cloud_key_pool_mode",
@@ -2261,6 +2265,10 @@ class StudioStorage:
                 elif k == "local_backend_mode":
                     if not isinstance(v, str) or v not in VALID_LOCAL_BACKEND_MODES:
                         raise ValueError("无效的本地运行引擎选项")
+                    cand[k] = v
+                elif k == "local_lora_mode":
+                    if not isinstance(v, str) or v not in VALID_LOCAL_LORA_MODES:
+                        raise ValueError("无效的角色专属增强开关选项")
                     cand[k] = v
                 elif k == "local_sdcpp_vram_gb":
                     sval = str(v).strip()

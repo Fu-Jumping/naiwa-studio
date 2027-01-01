@@ -1205,7 +1205,7 @@
               </div>
             </div>
 
-            <div class="settings-block" data-search-text="本地 显卡 质量 快速 标准精绘 qil 路径 模型 安装">
+            <div class="settings-block" data-search-text="本地 显卡 质量 快速 标准精绘 qil 路径 模型 安装 角色专属增强 补丁 LoRA">
               <div class="settings-block-title">本地引擎设置</div>
               <div class="settings-card-group">
                 <div class="settings-row">
@@ -1238,6 +1238,33 @@
                   <div class="mini-seg" id="setting-speed-seg">
                     <button type="button" class="mini-seg-btn" data-speed="turbo">快速模式</button>
                     <button type="button" class="mini-seg-btn active" data-speed="base">标准精绘</button>
+                  </div>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-row-text">
+                    <strong>角色专属增强</strong>
+                    <span id="setting-lora-status-text">正在扫描角色专属补丁…</span>
+                  </div>
+                  <div class="mini-seg" id="setting-local-lora-seg">
+                    <button type="button" class="mini-seg-btn active" data-local-lora="auto">自动优先</button>
+                    <button type="button" class="mini-seg-btn" data-local-lora="off">仅用参考图</button>
+                  </div>
+                </div>
+                <div class="settings-row">
+                  <div class="settings-row-text">
+                    <span id="setting-lora-dir-note" class="settings-diag-note">增强包目录：未检测到</span>
+                  </div>
+                  <div class="settings-row-actions">
+                    <span class="status-pill" id="setting-lora-badge">未安装</span>
+                    <button type="button" class="pill-btn" id="open-loras-dir-btn">
+                      <i class="ph ph-folder-open" aria-hidden="true"></i>
+                      <span>打开增强包目录</span>
+                    </button>
+                    <button type="button" class="pill-btn" id="import-lora-btn">
+                      <i class="ph ph-upload-simple" aria-hidden="true"></i>
+                      <span>导入补丁文件</span>
+                    </button>
+                    <input type="file" id="lora-file-input" accept=".safetensors" hidden />
                   </div>
                 </div>
                 <div class="settings-row settings-row-col" id="local-qil-path-row">

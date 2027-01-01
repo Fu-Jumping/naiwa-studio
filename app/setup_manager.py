@@ -47,7 +47,11 @@ KNOWN_MODEL_DIRS: tuple[str, ...] = (
 ALLOWED_QIL_NAMES = {"qil", "qil.exe"}
 ALLOWED_SDCPP_NAMES = {"sd-cli", "sd-cli.exe"}
 VALID_LOCAL_BACKEND_MODES = {"auto", "qil", "sdcpp"}
+VALID_LOCAL_LORA_MODES = {"auto", "off"}
 VALID_SDCPP_VRAM_OPTIONS = {"auto", "3.5", "4", "5", "6", "8"}
+MAX_LORA_FILE_BYTES = 512 * 1024 * 1024  # 512 MB upper bound for character LoRA safetensors
+_MAX_SAFETENSORS_HEADER_BYTES = 64 * 1024 * 1024
+_UNSAFE_LORA_STEM_CHARS = frozenset(':/\\<>"|?*\r\n\t\x00')
 DRIVE_FIXED = 3
 DRIVE_REMOTE = 4
 
@@ -521,6 +525,361 @@ def inspect_sdcpp_models(search_dirs: list[Path | str]) -> dict[str, Any]:
         "checklist": checklist,
         "download_text": f"{missing_bytes / (1024**3):.1f} GB" if missing_bytes > 0 else "",
     }
+
+
+def _is_safe_lora_filename(name: str) -> bool:
+    clean = str(name or "").strip()
+    if not clean or len(clean) > 180 or "/" in clean or "\\" in clean or ".." in clean:
+        return False
+    if any(ch in _UNSAFE_LORA_STEM_CHARS or ord(ch) < 0x20 for ch in clean):
+        return False
+    if _is_unsafe_win_filename(clean):
+        return False
+    if not clean.lower().endswith(".safetensors"):
+        return False
+    stem = clean[: -len(".safetensors")]
+    return bool(stem.strip())
+
+
+def sanitize_lora_filename(raw_name: str) -> str:
+    """Produce a safe `.safetensors` filename with zero path separators or sd-cli `<lora:...>` delimiters."""
+    base = Path(str(raw_name or "")).name.strip()
+    if not base.lower().endswith(".safetensors"):
+        raise ValueError("补丁文件必须是 .safetensors 格式")
+    stem = base[: -len(".safetensors")].strip()
+    cleaned_chars = [
+        "_" if (ch in _UNSAFE_LORA_STEM_CHARS or ord(ch) < 0x20) else ch
+        for ch in stem
+    ]
+    safe_stem = "".join(cleaned_chars).strip(" .")[:140]
+    if not safe_stem or ".." in safe_stem:
+        raise ValueError("补丁文件名不合法，请使用英文字母、数字、下划线或连字符命名")
+    candidate = f"{safe_stem}.safetensors"
+    if not _is_safe_lora_filename(candidate):
+        raise ValueError("补丁文件名包含系统保留名称或非法字符，请重命名后重试")
+    return candidate
+
+
+def is_valid_safetensors_file(path: Path) -> bool:
+    """Fast header validation confirming a real `.safetensors` archive (8-byte LE header length + JSON object)."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            return False
+        st = path.stat()
+        if st.st_size < 16 or st.st_size > MAX_LORA_FILE_BYTES:
+            return False
+        with path.open("rb") as fh:
+            len_bytes = fh.read(8)
+            if len(len_bytes) != 8:
+                return False
+            header_len = int.from_bytes(len_bytes, "little", signed=False)
+            if header_len < 2 or header_len > _MAX_SAFETENSORS_HEADER_BYTES or (8 + header_len) > st.st_size:
+                return False
+            header_raw = fh.read(header_len)
+            if len(header_raw) != header_len:
+                return False
+        parsed = json.loads(header_raw.decode("utf-8"))
+        return isinstance(parsed, dict)
+    except (OSError, UnicodeDecodeError, ValueError):
+        return False
+
+
+def resolve_primary_loras_dir(
+    models_dir: str | Path | None = None,
+    data_dir: Path | None = None,
+) -> Path:
+    """Resolve the canonical `<models_dir>/loras` storage path, falling back to `<data_dir>/loras`."""
+    clean_md = normalize_qil_path_input(models_dir)
+    if clean_md and _is_safe_models_dir(clean_md):
+        return Path(clean_md).resolve() / "loras"
+    base_data = (data_dir or get_default_data_dir(get_app_dir())).resolve()
+    return base_data / "loras"
+
+
+def collect_lora_search_dirs(
+    custom_models_dir: str | None = None,
+    qil_models_dir: str | None = None,
+    sdcpp_models_dir: str | None = None,
+    data_dir: Path | None = None,
+) -> list[Path]:
+    """Build ordered, deduplicated list of existing `loras/` folders to scan for character LoRAs."""
+    candidates: list[Path] = []
+    for raw in (sdcpp_models_dir, custom_models_dir, qil_models_dir):
+        clean = normalize_qil_path_input(raw)
+        if clean:
+            candidates.append(Path(clean) / "loras")
+    for mdir in collect_sdcpp_model_search_dirs(
+        custom_models_dir=custom_models_dir,
+        qil_models_dir=qil_models_dir,
+    ):
+        candidates.append(mdir / "loras")
+    if data_dir is not None:
+        candidates.append(Path(data_dir) / "loras")
+
+    out: list[Path] = []
+    seen: set[str] = set()
+    for cand in candidates:
+        try:
+            if cand.is_symlink() or not cand.is_dir():
+                continue
+            resolved = cand.resolve()
+            key = str(resolved).lower()
+            if key not in seen:
+                seen.add(key)
+                out.append(resolved)
+        except OSError:
+            continue
+    return out
+
+
+def _stem_matches_lora_prefix(stem: str, prefix: str) -> bool:
+    """Boundary-aware prefix check so `naiwa` never false-matches `xiaonaiwa`."""
+    s = str(stem or "").strip().lower()
+    p = str(prefix or "").strip().lower()
+    if not s or not p:
+        return False
+    return s == p or s.startswith(f"{p}-") or s.startswith(f"{p}_") or s.startswith(f"{p}.")
+
+
+def _load_variants_for_lora_scan(repo_root: Path) -> list[dict[str, Any]]:
+    for cand in (
+        repo_root / "presets" / "variants.json",
+        Path(__file__).resolve().parent.parent / "presets" / "variants.json",
+    ):
+        try:
+            if cand.is_file():
+                raw = json.loads(cand.read_text(encoding="utf-8"))
+                items = raw.get("variants")
+                if isinstance(items, list):
+                    return [v for v in items if isinstance(v, dict)]
+        except (OSError, ValueError):
+            continue
+    return []
+
+
+def scan_installed_character_loras(
+    variants: list[dict[str, Any]],
+    search_dirs: list[Path | str],
+) -> dict[str, dict[str, Any]]:
+    """Scan `loras/` directories and map each supported built-in character ID to its best valid LoRA file."""
+    dirs: list[Path] = []
+    for d in search_dirs:
+        if not d:
+            continue
+        try:
+            p = Path(d)
+            if not p.is_symlink() and p.is_dir():
+                dirs.append(p.resolve())
+        except OSError:
+            continue
+    if not dirs:
+        return {}
+
+    lora_variants: list[tuple[str, dict[str, Any], dict[str, Any], list[str]]] = []
+    for v in variants:
+        if not isinstance(v, dict):
+            continue
+        cid = str(v.get("id") or "").strip()
+        lcfg = v.get("lora")
+        if not cid or not isinstance(lcfg, dict):
+            continue
+        prefixes = [str(p).strip() for p in (lcfg.get("file_prefixes") or []) if isinstance(p, str) and p.strip()]
+        if not prefixes:
+            continue
+        # Match longer / more specific prefixes first
+        prefixes.sort(key=len, reverse=True)
+        lora_variants.append((cid, v, lcfg, prefixes))
+    if not lora_variants:
+        return {}
+
+    best_by_char: dict[str, tuple[tuple[int, int, float], dict[str, Any]]] = {}
+    for dir_idx, ldir in enumerate(dirs):
+        try:
+            entries = sorted(ldir.iterdir(), key=lambda x: x.name.lower())
+        except OSError:
+            continue
+        for entry in entries:
+            if not _is_safe_lora_filename(entry.name):
+                continue
+            if not is_valid_safetensors_file(entry):
+                continue
+            stem = entry.stem
+            try:
+                st = entry.stat()
+                resolved = entry.resolve()
+            except OSError:
+                continue
+            for cid, v, lcfg, prefixes in lora_variants:
+                matched_len = 0
+                for pref in prefixes:
+                    if _stem_matches_lora_prefix(stem, pref):
+                        matched_len = len(pref)
+                        break
+                if matched_len <= 0:
+                    continue
+                # Priority: earlier search dir -> longer prefix match -> newer mtime
+                rank = (-dir_idx, matched_len, float(st.st_mtime))
+                prev = best_by_char.get(cid)
+                if prev is None or rank > prev[0]:
+                    weight_val = float(lcfg.get("default_weight", 0.8))
+                    best_by_char[cid] = (
+                        rank,
+                        {
+                            "char_id": cid,
+                            "char_name": str(v.get("name") or cid),
+                            "path": str(resolved),
+                            "filename": resolved.name,
+                            "stem": resolved.stem,
+                            "size_mb": round(st.st_size / (1024 * 1024), 1),
+                            "trigger_word": str(lcfg.get("trigger_word") or "").strip(),
+                            "weight": round(weight_val, 2),
+                            "char_anchor": str(v.get("identity_anchor") or "").strip(),
+                            "base_model": str(lcfg.get("base_model") or "Qwen-Image-2.1"),
+                            "license_note": str(lcfg.get("license_note") or ""),
+                        },
+                    )
+    return {cid: info for cid, (_, info) in best_by_char.items()}
+
+
+def import_lora_from_local_path(src_path: str | Path, target_dir: Path) -> dict[str, Any]:
+    """Safely validate and copy a local `.safetensors` LoRA file into `target_dir`."""
+    raw = normalize_qil_path_input(src_path)
+    if not raw or "\x00" in raw or raw.startswith(("\\\\", "//")):
+        raise ValueError("请选择本机硬盘上的有效 .safetensors 补丁文件")
+    src = Path(raw)
+    if not src.is_absolute() or src.drive.startswith("\\\\") or _has_junction_or_unc_ancestor(src):
+        raise ValueError("安全限制：不支持网络共享路径或目录联接中的补丁文件")
+    if src.drive and _win_drive_type(f"{src.drive}\\") == DRIVE_REMOTE:
+        raise ValueError("安全限制：不支持网络映射盘上的补丁文件，请先复制到本机硬盘")
+    if not src.exists() or src.is_dir():
+        raise ValueError("找不到指定的补丁文件，请确认路径是否正确")
+    if not is_valid_safetensors_file(src):
+        raise ValueError("该文件不是有效的 .safetensors 模型补丁（文件损坏、为空或格式不符）")
+    safe_name = sanitize_lora_filename(src.name)
+
+    if not _is_safe_models_dir(str(target_dir)):
+        raise ValueError("目标增强包目录不安全或无效")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dst = (target_dir.resolve() / safe_name).resolve()
+    if not dst.is_relative_to(target_dir.resolve()):
+        raise ValueError("目标补丁文件名越界")
+
+    src_resolved = src.resolve()
+    if src_resolved != dst:
+        tmp_dst = target_dir.resolve() / f".{safe_name}.{os.getpid()}.{time.time_ns()}.part"
+        try:
+            shutil.copyfile(src_resolved, tmp_dst)
+            if not is_valid_safetensors_file(tmp_dst):
+                raise ValueError("复制后的补丁文件校验失败，请重试")
+            os.replace(tmp_dst, dst)
+        finally:
+            tmp_dst.unlink(missing_ok=True)
+
+    st = dst.stat()
+    return {
+        "filename": dst.name,
+        "path": str(dst),
+        "size_mb": round(st.st_size / (1024 * 1024), 1),
+        "loras_dir": str(target_dir.resolve()),
+    }
+
+
+def import_lora_from_bytes(filename: str, raw_bytes: bytes, target_dir: Path) -> dict[str, Any]:
+    """Safely validate and save uploaded `.safetensors` bytes into `target_dir`."""
+    safe_name = sanitize_lora_filename(filename)
+    if not raw_bytes or len(raw_bytes) < 16:
+        raise ValueError("上传的补丁文件为空或过小")
+    if len(raw_bytes) > MAX_LORA_FILE_BYTES:
+        raise ValueError(f"补丁文件超过大小上限（最大 {MAX_LORA_FILE_BYTES // (1024 * 1024)} MB）")
+    if not _is_safe_models_dir(str(target_dir)):
+        raise ValueError("目标增强包目录不安全或无效")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dst = (target_dir.resolve() / safe_name).resolve()
+    if not dst.is_relative_to(target_dir.resolve()):
+        raise ValueError("目标补丁文件名越界")
+
+    tmp_dst = target_dir.resolve() / f".{safe_name}.{os.getpid()}.{time.time_ns()}.part"
+    try:
+        tmp_dst.write_bytes(raw_bytes)
+        if not is_valid_safetensors_file(tmp_dst):
+            raise ValueError("上传文件不是有效的 .safetensors 模型补丁（文件头部校验失败）")
+        os.replace(tmp_dst, dst)
+    finally:
+        tmp_dst.unlink(missing_ok=True)
+
+    st = dst.stat()
+    return {
+        "filename": dst.name,
+        "path": str(dst),
+        "size_mb": round(st.st_size / (1024 * 1024), 1),
+        "loras_dir": str(target_dir.resolve()),
+    }
+
+
+def import_lora_from_stream(
+    filename: str,
+    reader: Any,
+    content_length: int,
+    target_dir: Path,
+) -> dict[str, Any]:
+    """Stream-copy an uploaded `.safetensors` file in chunks straight to disk and validate its header."""
+    safe_name = sanitize_lora_filename(filename)
+    if content_length < 16:
+        raise ValueError("上传的补丁文件为空或过小")
+    if content_length > MAX_LORA_FILE_BYTES:
+        raise ValueError(f"补丁文件超过大小上限（最大 {MAX_LORA_FILE_BYTES // (1024 * 1024)} MB）")
+    if not _is_safe_models_dir(str(target_dir)):
+        raise ValueError("目标增强包目录不安全或无效")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    dst = (target_dir.resolve() / safe_name).resolve()
+    if not dst.is_relative_to(target_dir.resolve()):
+        raise ValueError("目标补丁文件名越界")
+
+    tmp_dst = target_dir.resolve() / f".{safe_name}.{os.getpid()}.{time.time_ns()}.part"
+    remaining = int(content_length)
+    written = 0
+    try:
+        with tmp_dst.open("wb") as fh:
+            while remaining > 0:
+                chunk = reader.read(min(1024 * 1024, remaining))
+                if not chunk:
+                    break
+                fh.write(chunk)
+                written += len(chunk)
+                remaining -= len(chunk)
+        if written < 16 or remaining > 0:
+            raise ValueError("上传数据不完整，请重试")
+        if not is_valid_safetensors_file(tmp_dst):
+            raise ValueError("上传文件不是有效的 .safetensors 模型补丁（文件头部校验失败）")
+        os.replace(tmp_dst, dst)
+    finally:
+        tmp_dst.unlink(missing_ok=True)
+
+    st = dst.stat()
+    return {
+        "filename": dst.name,
+        "path": str(dst),
+        "size_mb": round(st.st_size / (1024 * 1024), 1),
+        "loras_dir": str(target_dir.resolve()),
+    }
+
+
+def open_local_folder(target_dir: Path) -> bool:
+    """Create (if needed) and open a validated local folder in the OS file explorer."""
+    if not _is_safe_models_dir(str(target_dir)):
+        raise ValueError("目标目录路径不合法或位于受限制位置")
+    target_dir.mkdir(parents=True, exist_ok=True)
+    resolved = target_dir.resolve()
+    try:
+        if os.name == "nt":
+            os.startfile(str(resolved))  # type: ignore[attr-defined]
+        elif platform.system() == "Darwin":
+            subprocess.Popen(["open", str(resolved)])
+        else:
+            subprocess.Popen(["xdg-open", str(resolved)])
+        return True
+    except OSError:
+        return False
 
 
 def _translate_doctor_problem(raw_problem: str) -> str:
@@ -3557,6 +3916,9 @@ def inspect_environment(
     local_backend_mode = str(cfg.get("local_backend_mode") or "auto").strip()
     if local_backend_mode not in VALID_LOCAL_BACKEND_MODES:
         local_backend_mode = "auto"
+    local_lora_mode = str(cfg.get("local_lora_mode") or "auto").strip()
+    if local_lora_mode not in VALID_LOCAL_LORA_MODES:
+        local_lora_mode = "auto"
     vram_override = str(cfg.get("local_sdcpp_vram_gb") or "auto").strip()
     if vram_override not in VALID_SDCPP_VRAM_OPTIONS:
         vram_override = "auto"
@@ -3845,6 +4207,23 @@ def inspect_environment(
     )
 
     effective_data_dir = (data_dir or get_default_data_dir(repo_root)).resolve()
+    primary_models_for_loras = (
+        str(sdcpp_models.get("models_dir") or "").strip()
+        or str(cfg.get("local_sdcpp_models_dir") or "").strip()
+        or qil_models_dir
+        or (rec_models_dir if Path(rec_models_dir).is_dir() else "")
+    )
+    primary_loras_dir = resolve_primary_loras_dir(primary_models_for_loras or None, data_dir=effective_data_dir)
+    lora_search_dirs = collect_lora_search_dirs(
+        custom_models_dir=str(cfg.get("local_sdcpp_models_dir") or "").strip() or None,
+        qil_models_dir=qil_models_dir or None,
+        sdcpp_models_dir=str(sdcpp_models.get("models_dir") or "").strip() or None,
+        data_dir=effective_data_dir,
+    )
+    variants_for_lora = _load_variants_for_lora_scan(repo_root)
+    installed_loras = scan_installed_character_loras(variants_for_lora, lora_search_dirs)
+    lora_engine_ready = bool(sdcpp_ready and local_backend_mode != "qil")
+
     return {
         "os": f"{platform.system()} {platform.release()}",
         "gpu": gpu,
@@ -3853,6 +4232,7 @@ def inspect_environment(
         "disk": disk,
         "can_run_local": can_run_local,
         "local_backend_mode": local_backend_mode,
+        "local_lora_mode": local_lora_mode,
         "effective_local_engine": effective_local_engine,
         "preferred_install_engine": preferred_install_engine,
         "qil_found": qil_found,
@@ -3871,6 +4251,12 @@ def inspect_environment(
         "sdcpp_entry_igpu_warning": sdcpp_entry_igpu_warning,
         "nvidia_driver_too_old": nvidia_driver_too_old,
         "old_nv_driver_fallback": old_nv_driver_fallback,
+        "loras_dir": str(primary_loras_dir),
+        "lora_search_dirs": [str(d) for d in lora_search_dirs],
+        "installed_loras": installed_loras,
+        "lora_ready_count": len(installed_loras),
+        "lora_total_variants": len(variants_for_lora),
+        "lora_engine_ready": lora_engine_ready,
         "models_ready": models_ready,
         "local_ready": local_ready,
         "qil_path": str(qil_path) if qil_path else None,

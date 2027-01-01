@@ -27,6 +27,12 @@
       || "auto";
   }
 
+  function getSelectedLocalLoraMode() {
+    return document.querySelector("#setting-local-lora-seg .mini-seg-btn.active")?.dataset.localLora
+      || serverSettings.local_lora_mode
+      || "auto";
+  }
+
   function syncLocalEngineModeVisibility(mode) {
     const m = mode || getSelectedLocalEngineMode();
     const qilRow = $("#local-qil-path-row");
@@ -536,6 +542,7 @@
     const checkVideo = scope === "all" || scope === "video";
     if (checkLocal) {
       if (getSelectedLocalEngineMode() !== (serverSettings.local_backend_mode || "auto")) return true;
+      if (getSelectedLocalLoraMode() !== (serverSettings.local_lora_mode || "auto")) return true;
       if ($("#local-qil-path-input") && ($("#local-qil-path-input").value || "").trim() !== (serverSettings.saved_local_qil_path || "")) return true;
       if ($("#local-sdcpp-path-input") && ($("#local-sdcpp-path-input").value || "").trim() !== (serverSettings.saved_local_sdcpp_path || "")) return true;
       if ($("#local-sdcpp-models-dir-input") && ($("#local-sdcpp-models-dir-input").value || "").trim() !== (serverSettings.saved_local_sdcpp_models_dir || "")) return true;
@@ -1245,6 +1252,10 @@
     $$("#setting-local-engine-seg .mini-seg-btn").forEach((btn) => {
       btn.classList.toggle("active", btn.dataset.localEngine === mode);
     });
+    const loraMode = serverSettings.local_lora_mode || "auto";
+    $$("#setting-local-lora-seg .mini-seg-btn").forEach((btn) => {
+      btn.classList.toggle("active", btn.dataset.localLora === loraMode);
+    });
     if (qilInput) {
       qilInput.value = serverSettings.saved_local_qil_path || "";
       qilInput.placeholder = environment?.qil_path
@@ -1466,6 +1477,51 @@
       ffInput.placeholder = environment.ffmpeg_path
         ? `自动检测到：${environment.ffmpeg_path}`
         : "留空自动探测本机 FFmpeg";
+    }
+
+    const loraStatusEl = $("#setting-lora-status-text");
+    const loraDirEl = $("#setting-lora-dir-note");
+    const loraBadge = $("#setting-lora-badge");
+    const installedLoras = environment.installed_loras || {};
+    const loraItems = Object.values(installedLoras);
+    const loraCount = loraItems.length;
+    const loraTotal = Number(environment.lora_total_variants || 8);
+    const curLoraMode = getSelectedLocalLoraMode();
+    const curEngMode = getSelectedLocalEngineMode();
+    if (loraStatusEl) {
+      if (loraCount > 0) {
+        const names = loraItems.map((it) => it.char_name || it.char_id).join("、");
+        if (curLoraMode === "off") {
+          loraStatusEl.textContent = `已安装 ${loraCount}/${loraTotal} 个角色（${names}），当前已暂停使用`;
+        } else if (curEngMode === "qil") {
+          loraStatusEl.textContent = `已安装 ${loraCount}/${loraTotal} 个角色（${names}），将运行引擎设为「自动推荐」或「低显存兼容」即可生效`;
+        } else if (!environment.sdcpp_ready) {
+          loraStatusEl.textContent = `已安装 ${loraCount}/${loraTotal} 个角色（${names}），安装低显存兼容引擎后自动生效`;
+        } else {
+          loraStatusEl.textContent = `已就绪 ${loraCount}/${loraTotal} 个角色（${names}），单人出图自动启用零参考图增强`;
+        }
+      } else {
+        loraStatusEl.textContent = "暂未安装补丁，当前使用参考图模式；导入 .safetensors 补丁后自动生效";
+      }
+    }
+    if (loraDirEl) {
+      loraDirEl.textContent = environment.loras_dir
+        ? `增强包目录：${environment.loras_dir}`
+        : "增强包目录：将自动创建于模型目录下的 loras 文件夹";
+    }
+    if (loraBadge) {
+      loraBadge.classList.remove("ok", "warn");
+      if (loraCount > 0 && curLoraMode === "auto" && environment.sdcpp_ready && curEngMode !== "qil") {
+        loraBadge.textContent = `已就绪 ${loraCount}/${loraTotal}`;
+        loraBadge.classList.add("ok");
+      } else if (loraCount > 0 && curLoraMode === "off") {
+        loraBadge.textContent = "已暂停";
+      } else if (loraCount > 0) {
+        loraBadge.textContent = `已导入 ${loraCount}/${loraTotal}`;
+        loraBadge.classList.add("warn");
+      } else {
+        loraBadge.textContent = "未安装";
+      }
     }
 
     $("#setting-data-dir-pill").textContent = environment.data_dir || "_local/studio_data";

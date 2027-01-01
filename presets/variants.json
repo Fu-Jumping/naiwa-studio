@@ -11,7 +11,14 @@
       "sample_image": "assets/showcase/oil_pond_naiwa.png",
       "identity_anchor": "大奶蛙，暖黄圆润体型、浅米白肚皮、棕褐手脚与五官位置严格忠实参考图",
       "anatomy_hint": "双足直立站姿或坐姿，圆短双臂自然持物或下垂",
-      "default_style": "amber_noir_film"
+      "default_style": "amber_noir_film",
+      "lora": {
+        "trigger_word": "naiwa_frog",
+        "default_weight": 0.8,
+        "file_prefixes": ["naiwa-big-frog-qwen21", "naiwa_frog", "naiwa"],
+        "base_model": "Qwen-Image-2.1",
+        "license_note": "基于 Qwen-Image-2.1 训练（Qwen Research License，仅限个人学习与非商业研究）"
+      }
     },
     {
       "id": "xiaonaiwa",

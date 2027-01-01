@@ -902,6 +902,12 @@ class DesktopWindowAPI:
             file_types=("FFmpeg 动图工具 (*.exe)", "所有文件 (*.*)") if os.name == "nt" else ("所有文件 (*.*)",),
         )
 
+    def pick_lora_file(self) -> str:
+        """Open a native OS file picker so users can import a `.safetensors` character LoRA patch."""
+        return self._pick_single_file(
+            file_types=("角色增强补丁 (*.safetensors)", "所有文件 (*.*)") if os.name == "nt" else ("角色增强补丁 (*.safetensors)", "所有文件 (*.*)"),
+        )
+
     def _pick_single_file(self, file_types: tuple[str, ...]) -> str:
         if self._window is None:
             return ""
@@ -955,6 +961,7 @@ _JS_BRIDGE_ALLOWED_METHODS: frozenset[str] = frozenset(
         "pick_qil_file",
         "pick_sdcpp_file",
         "pick_ffmpeg_file",
+        "pick_lora_file",
         "pick_folder",
     }
 )
@@ -1027,6 +1034,9 @@ def _create_js_bridge(api: DesktopWindowAPI) -> Any:
     def pick_ffmpeg_file(self: Any) -> str:
         return api.pick_ffmpeg_file()
 
+    def pick_lora_file(self: Any) -> str:
+        return api.pick_lora_file()
+
     def pick_folder(self: Any) -> str:
         return api.pick_folder()
 
@@ -1057,6 +1067,7 @@ def _create_js_bridge(api: DesktopWindowAPI) -> Any:
         pick_qil_file,
         pick_sdcpp_file,
         pick_ffmpeg_file,
+        pick_lora_file,
         pick_folder,
     ):
         namespace[fn.__name__] = _isolate_bridge_method(fn)
@@ -1119,6 +1130,9 @@ def _create_js_bridge_functions(api: DesktopWindowAPI) -> tuple[Callable[..., An
     def pick_ffmpeg_file() -> str:
         return api.pick_ffmpeg_file()
 
+    def pick_lora_file() -> str:
+        return api.pick_lora_file()
+
     def pick_folder() -> str:
         return api.pick_folder()
 
@@ -1138,13 +1152,14 @@ def _create_js_bridge_functions(api: DesktopWindowAPI) -> tuple[Callable[..., An
             pick_qil_file,
             pick_sdcpp_file,
             pick_ffmpeg_file,
+            pick_lora_file,
             pick_folder,
         )
     )
 
 
 def _expose_js_bridge(window: Any, api: DesktopWindowAPI) -> bool:
-    """Register the 14 isolated allowlisted API functions on `window` via exact-match `window.expose()`."""
+    """Register the 15 isolated allowlisted API functions on `window` via exact-match `window.expose()`."""
     expose_fn = getattr(window, "expose", None)
     if callable(expose_fn):
         expose_fn(*_create_js_bridge_functions(api))
