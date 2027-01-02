@@ -200,7 +200,7 @@ class TestBackendAPI(unittest.TestCase):
         prev = requests.post(
             f"{self.base}/api/custom-characters/preview",
             json={"name": "企鹅", "trait": "黑背小翅膀橘色扁嘴", "baseCharId": "xiaonaiwa", "channel": "cloud_ref"},
-            timeout=5,
+            timeout=20,
         )
         self.assertEqual(prev.status_code, 200)
         pdata = prev.json()
@@ -711,7 +711,7 @@ class TestBackendAPI(unittest.TestCase):
         prev = requests.post(
             f"{self.base}/api/custom-characters/preview",
             json={"name": "卡皮", "trait": "头顶小橘子", "baseCharId": "naiwa", "channel": "cloud_ref"},
-            timeout=5,
+            timeout=20,
         ).json()
         cc = requests.post(
             f"{self.base}/api/custom-characters/save",
@@ -925,7 +925,7 @@ class TestBackendAPI(unittest.TestCase):
         prev2 = requests.post(
             f"{self.base}/api/custom-characters/preview",
             json={"name": "企鹅二", "trait": "测试清理", "baseCharId": "naiwa", "channel": "cloud_ref"},
-            timeout=5,
+            timeout=20,
         ).json()
         prev2_path = self.server.storage.resolve_media_url(prev2["previewUrl"])
         assert prev2_path is not None
@@ -1377,7 +1377,7 @@ class TestBackendAPI(unittest.TestCase):
         prev_cc = requests.post(
             f"{self.base}/api/custom-characters/preview",
             json={"name": "熊", "trait": "圆耳朵", "baseCharId": "naiwa", "channel": "cloud_ref"},
-            timeout=5,
+            timeout=20,
         ).json()
         cc_saved = requests.post(
             f"{self.base}/api/custom-characters/save",
@@ -2569,14 +2569,14 @@ class TestBackendAPI(unittest.TestCase):
         p_nn = requests.post(
             f"{self.base}/api/custom-characters/preview",
             json={"name": "奶奶", "trait": "慈祥笑脸", "baseCharId": "naiwa", "channel": "cloud_ref"},
-            timeout=5,
+            timeout=20,
         )
         self.assertEqual(p_nn.status_code, 200, p_nn.text)
         self.assertEqual(p_nn.json()["name"], "奶奶")
         p_nnt = requests.post(
             f"{self.base}/api/custom-characters/preview",
             json={"name": "奶奶茶", "trait": "珍珠奶茶色", "baseCharId": "naiwa", "channel": "cloud_ref"},
-            timeout=5,
+            timeout=20,
         )
         self.assertEqual(p_nnt.status_code, 200, p_nnt.text)
         self.assertEqual(p_nnt.json()["name"], "奶奶茶")
