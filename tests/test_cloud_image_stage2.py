@@ -2028,8 +2028,8 @@ class TestCloudImageStage2(unittest.TestCase):
         cjk_prompt = cjk_dir / "p.txt"
         cjk_prompt.write_text("hi", encoding="utf-8")
         with (
-            patch("app.backends.os.name", "nt"),
-            patch("app.backends.get_windows_short_path", side_effect=lambda p: f"C:\\SHORT\\{Path(p).name}") as m_short,
+            patch("app.backends._is_windows", return_value=True),
+            patch("app.backends.get_windows_short_path", side_effect=lambda p: f"C:\\SHORT\\{p.name}") as m_short,
         ):
             built_cmd = sd_be._build_sdcpp_cmd(
                 sdcpp=qil_dir / "sd-cli.exe",

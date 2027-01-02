@@ -2320,31 +2320,39 @@ class StudioStorage:
         clean = strip_path_quotes(raw_path)
         if not clean:
             return ""
+        is_win_abs = len(clean) >= 3 and clean[0].isalpha() and clean[1] == ":" and clean[2] in ("\\", "/")
         p = Path(clean)
-        if not p.is_absolute():
+        if not p.is_absolute() and not is_win_abs:
             cand = (self.state_dir / p).resolve()
             if cand.is_file():
                 return str(cand)
             cand_legacy = (self.data_dir / p).resolve()
             if cand_legacy.is_file():
                 return str(cand_legacy)
-            return clean
-        try:
-            if p.is_file():
-                return clean
-        except OSError:
-            pass
+        else:
+            try:
+                if p.is_file():
+                    return clean
+            except OSError:
+                pass
         # Auto-reanchor managed `<old_root>/tools/ffmpeg/<exe>` into current `state_dir/tools/ffmpeg/`
-        parts_low = [seg.lower() for seg in p.parts]
-        if len(parts_low) >= 3 and parts_low[-3] == "tools" and parts_low[-2] == "ffmpeg":
-            exe_name = p.name
+        segs = [seg for seg in clean.replace("\\", "/").split("/") if seg]
+        segs_low = [seg.lower() for seg in segs]
+        if len(segs_low) >= 3 and segs_low[-3] == "tools" and segs_low[-2] == "ffmpeg":
+            exe_name = segs[-1]
+            exe_candidates = [exe_name]
+            if exe_name.lower() == "ffmpeg.exe":
+                exe_candidates.append("ffmpeg")
+            elif exe_name.lower() == "ffmpeg":
+                exe_candidates.append("ffmpeg.exe")
             for root in (self.state_dir, self.data_dir):
-                cand = root / "tools" / "ffmpeg" / exe_name
-                try:
-                    if cand.is_file():
-                        return str(cand.resolve())
-                except OSError:
-                    continue
+                for cname in exe_candidates:
+                    cand = root / "tools" / "ffmpeg" / cname
+                    try:
+                        if cand.is_file():
+                            return str(cand.resolve())
+                    except OSError:
+                        continue
         return clean
 
     # ---- Settings ----

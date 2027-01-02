@@ -192,6 +192,8 @@ def _resolve_pointer_entry_on_load(raw_path: str, app_dir: Path) -> str:
         p = _expand_user_safe(clean)
         if not p.is_absolute():
             return str((app_dir / p).resolve())
+        if p.exists():
+            return str(p.resolve())
         return str(p)
     except OSError:
         return clean

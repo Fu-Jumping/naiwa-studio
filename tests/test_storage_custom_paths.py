@@ -46,8 +46,8 @@ class TestTwoRootStorageCore(unittest.TestCase):
         iso_dir = self.root / "isolated"
         st_iso = StudioStorage(REPO_ROOT, self.presets, data_dir=iso_dir)
         self.assertEqual(st_iso.state_dir, st_iso.data_dir)
-        self.assertEqual(st_iso.tmp_dir, iso_dir / "tmp")
-        self.assertEqual(st_iso._settings_file, iso_dir / "settings.json")
+        self.assertEqual(st_iso.tmp_dir, (iso_dir / "tmp").resolve())
+        self.assertEqual(st_iso._settings_file, (iso_dir / "settings.json").resolve())
 
         # 2. Two-root split + one-time legacy settings.json migration (B-16)
         works_dir = self.root / "works_drive"
@@ -753,7 +753,7 @@ class TestStorageCustomPathsHTTP(unittest.TestCase):
         ).json()
         self.assertTrue(pf_w2["ok"])
         self.assertTrue(pf_w2["isNonEmpty"])
-        self.assertEqual(Path(pf_w2["suggestedSubdir"]), non_empty / "NaiwaStudioData")
+        self.assertEqual(Path(pf_w2["suggestedSubdir"]).resolve(), (non_empty / "NaiwaStudioData").resolve())
         self.assertTrue(any(w["code"] == "non_empty_dir" for w in pf_w2["warnings"]), pf_w2)
 
         # Soft Warning 3: cloud-sync path (OneDrive / 百度网盘)

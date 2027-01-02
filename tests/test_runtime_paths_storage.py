@@ -223,7 +223,7 @@ class TestRuntimePathsAndStart(unittest.TestCase):
                     },
                 )
                 loaded_ptr = runtime_paths.read_storage_pointer(state_std)
-                self.assertEqual(Path(loaded_ptr["works_dir"]), ptr_works.resolve())
+                self.assertEqual(Path(loaded_ptr["works_dir"]).resolve(), ptr_works.resolve())
                 self.assertEqual(len(loaded_ptr["recent_works_dirs"]), 5)
                 self.assertEqual(loaded_ptr["folder_layout"], "monthly")
                 self.assertTrue(loaded_ptr["ask_save_as"])

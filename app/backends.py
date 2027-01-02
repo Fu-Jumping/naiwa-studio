@@ -36,7 +36,7 @@ import time
 import urllib.parse
 import uuid
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 from typing import Any, Callable
 
 import requests
@@ -263,10 +263,14 @@ def _sanitize_qil_prompt_arg(raw_prompt: str) -> str:
     return safe
 
 
+def _is_windows() -> bool:
+    return os.name == "nt"
+
+
 def _sdcpp_cli_path(path: str | Path) -> str:
     """Convert existing non-ASCII Windows paths to 8.3 short paths for native ANSI `sd-cli.exe`."""
     s = str(path)
-    if os.name != "nt" or not s or s.isascii():
+    if not _is_windows() or not s or s.isascii():
         return s
     return get_windows_short_path(Path(s))
 
@@ -274,12 +278,12 @@ def _sdcpp_cli_path(path: str | Path) -> str:
 def _sdcpp_cli_output_path(path: Path) -> str:
     """Convert parent directory of an upcoming ASCII output filename to Windows 8.3 short path when needed."""
     s = str(path)
-    if os.name != "nt" or not s or s.isascii():
+    if not _is_windows() or not s or s.isascii():
         return s
     if path.exists():
         return get_windows_short_path(path)
     if path.parent.exists():
-        return str(Path(get_windows_short_path(path.parent)) / path.name)
+        return str(PureWindowsPath(get_windows_short_path(path.parent)) / path.name)
     return s
 
 
