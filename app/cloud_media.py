@@ -29,7 +29,7 @@ from app.cloud_http import (
     strip_sensitive_headers,
     validate_target_url,
 )
-from app.cloud_parsers import _unescape_url_entities, normalize_float_image_to_l, sniff_magic_bytes
+from app.cloud_parsers import _unescape_url_entities, convert_int16_to_i, normalize_float_image_to_l, sniff_magic_bytes
 
 _ORIG_RESOLVE_SAFE_PUBLIC_IPS = resolve_safe_public_ips
 
@@ -927,10 +927,10 @@ def decode_and_save_image_atomic(
                 im = im.convert("RGB")
             elif im.mode in ("I;16", "I;16L", "I;16B", "I;16N", "I"):
                 trans_val = im.info.get("transparency")
-                if isinstance(trans_val, bytes) and len(trans_val) == 2:
+                if isinstance(trans_val, (bytes, bytearray)) and len(trans_val) == 2:
                     byte_order = "little" if im.mode == "I;16L" else (sys.byteorder if im.mode == "I;16N" else "big")
                     trans_val = int.from_bytes(trans_val, byte_order)
-                im_i = im.convert("I") if im.mode != "I" else im
+                im_i = convert_int16_to_i(im)
                 _lo, hi = im_i.getextrema()
                 scale = (1.0 / 256.0) if hi > 255 else 1.0
                 im_l = im_i.point(lambda v, sc=scale: v * sc).convert("L")

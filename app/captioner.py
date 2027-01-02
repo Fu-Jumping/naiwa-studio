@@ -8,6 +8,7 @@ import math
 import os
 import re
 import struct
+import sys
 import tempfile
 import threading
 import time
@@ -16,6 +17,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps, UnidentifiedImageError
+
+from app.cloud_parsers import convert_int16_to_i
 
 OVERLAY_CAPTION_STYLES = {"redbar", "topstroke", "bottom_sub", "bubble", "burst"}
 FRAME_CAPTION_STYLES = {"whitebar", "blackbar", "polaroid", "meme_duet"}
@@ -3820,7 +3823,7 @@ def _parse_int_trns(trns: Any, mode: str) -> int | None:
     if isinstance(trns, int) and not isinstance(trns, bool):
         return trns
     if isinstance(trns, (bytes, bytearray)) and len(trns) == 2:
-        return int.from_bytes(trns, "little" if mode == "I;16L" else "big")
+        return int.from_bytes(trns, "little" if mode == "I;16L" else (sys.byteorder if mode == "I;16N" else "big"))
     return None
 
 
@@ -3829,7 +3832,7 @@ def _convert_int_image_to_rgba(im: Image.Image) -> Image.Image:
     mode = im.mode
     trns = im.info.get("transparency")
     if mode.startswith("I;16"):
-        i_im = im.convert("I")
+        i_im = convert_int16_to_i(im)
         l_im = i_im.point(lambda p: p * (1.0 / 256.0)).convert("L")
         l_im.info.pop("transparency", None)
         trns_val = _parse_int_trns(trns, mode)

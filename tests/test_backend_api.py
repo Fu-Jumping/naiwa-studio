@@ -2991,14 +2991,32 @@ class TestBackendAPI(unittest.TestCase):
         self.assertEqual(r_cc_bad.status_code, 400)
         self.assertIn("损坏", r_cc_bad.json()["error"])
 
-        with mock.patch("app.backends.LocalQwenBackend.generate_custom_sheet", side_effect=RuntimeError("未在本机检测到本地千问生图程序（qil.exe）。")):
-            r_cc_prev = requests.post(
-                f"{self.base}/api/custom-characters/preview",
-                json={"name": "奶缺引擎", "trait": "测试", "baseCharId": "naiwa", "channel": "local_qwen"},
-                timeout=5,
-            )
-        self.assertEqual(r_cc_prev.status_code, 400)
-        self.assertIn("qil.exe", r_cc_prev.json()["error"])
+        prev_backend_mode = self.server.storage.get_internal_settings().get("local_backend_mode", "auto")
+        try:
+            self.server.storage.update_settings({"local_backend_mode": "qil"})
+            with mock.patch("app.backends.LocalQwenBackend.generate_custom_sheet", side_effect=RuntimeError("未在本机检测到本地千问生图程序（qil.exe）。")):
+                r_cc_prev = requests.post(
+                    f"{self.base}/api/custom-characters/preview",
+                    json={"name": "奶缺引擎", "trait": "测试", "baseCharId": "naiwa", "channel": "local_qwen"},
+                    timeout=5,
+                )
+            self.assertEqual(r_cc_prev.status_code, 400)
+            self.assertIn("qil.exe", r_cc_prev.json()["error"])
+
+            self.server.storage.update_settings({"local_backend_mode": "sdcpp"})
+            with (
+                mock.patch.object(srv_mod, "_get_cached_environment", return_value={"effective_local_engine": "sdcpp", "sdcpp_ready": False}),
+                mock.patch("app.backends.LocalSDCppBackend.generate_custom_sheet", side_effect=RuntimeError("未在本机检测到低显存兼容引擎（sd-cli.exe）。")),
+            ):
+                r_cc_sd = requests.post(
+                    f"{self.base}/api/custom-characters/preview",
+                    json={"name": "奶缺低显存", "trait": "测试", "baseCharId": "naiwa", "channel": "local_qwen"},
+                    timeout=5,
+                )
+            self.assertEqual(r_cc_sd.status_code, 400)
+            self.assertIn("sd-cli.exe", r_cc_sd.json()["error"])
+        finally:
+            self.server.storage.update_settings({"local_backend_mode": prev_backend_mode})
 
         # 5. Sealed setup_runner returns 503 instead of 500 on /api/setup/install-ffmpeg
         with mock.patch.object(self.server.setup_runner, "start_ffmpeg", side_effect=RuntimeError("软件正在关闭，已拒绝启动新的本地安装任务")):

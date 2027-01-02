@@ -2132,6 +2132,26 @@ class TestVideoAdapters(unittest.TestCase):
         im_16n = Image.new("I;16N", (8, 8), 256)
         im_16n.info["transparency"] = (256).to_bytes(2, _sys.byteorder)
         self.assertEqual(_prepare_video_rgb_image(im_16n, "i16n.tif").getpixel((0, 0)), (255, 255, 255))
+        im_16n_mix = Image.new("I;16N", (8, 8), 32768)
+        im_16n_mix.putpixel((0, 0), 256)
+        im_16n_mix.info["transparency"] = (256).to_bytes(2, _sys.byteorder)
+        mix_video = _prepare_video_rgb_image(im_16n_mix, "i16n_mix.tif")
+        self.assertEqual(mix_video.getpixel((0, 0)), (255, 255, 255))
+        self.assertTrue(125 <= mix_video.getpixel((4, 4))[0] <= 130)
+
+        from app import backends as _be_mod, captioner as _cap_mod, cloud_parsers as _cp_mod, storage as _st_mod
+
+        mix_i = _cp_mod.convert_int16_to_i(im_16n_mix)
+        self.assertEqual(mix_i.getpixel((0, 0)), 256)
+        self.assertEqual(mix_i.getpixel((4, 4)), 32768)
+        for helper_name, helper_fn in (
+            ("backends._composite_white_rgb", _be_mod._composite_white_rgb),
+            ("captioner._convert_int_image_to_rgba", _cap_mod._convert_int_image_to_rgba),
+            ("storage._composite_to_white_rgb", _st_mod._composite_to_white_rgb),
+        ):
+            out_mix = helper_fn(im_16n_mix.copy())
+            self.assertEqual(out_mix.getpixel((0, 0))[:3], (255, 255, 255), helper_name)
+            self.assertTrue(125 <= out_mix.getpixel((4, 4))[0] <= 130, f"{helper_name}: {out_mix.getpixel((4, 4))}")
         rgba_src = Image.new("RGBA", (16, 16), (0, 0, 0, 0))
         rgba_src.paste((200, 50, 50, 255), (4, 4, 12, 12))
         p_rgba = rgba_src.quantize(colors=16)

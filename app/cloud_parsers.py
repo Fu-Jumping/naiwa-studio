@@ -2091,6 +2091,21 @@ def normalize_float_image_to_l(im: Image.Image) -> Image.Image:
     return im_l
 
 
+def convert_int16_to_i(im: Image.Image) -> Image.Image:
+    """Convert 16-bit integer modes (including Pillow 12+ ``I;16N``) to 32-bit ``I`` without 8-bit clamping.
+
+    In Pillow 12.x, ``Image.convert("I")`` on ``I;16N`` falls back through ``getmodebase("I;16N") == "L"``
+    and silently clamps values > 255 to 255. Re-wrapping raw native-endian bytes as ``I;16L`` / ``I;16B``
+    preserves the full 0..65535 range.
+    """
+    if im.mode == "I":
+        return im
+    if im.mode == "I;16N":
+        explicit_mode = "I;16L" if sys.byteorder == "little" else "I;16B"
+        im = Image.frombytes(explicit_mode, im.size, im.tobytes())
+    return im.convert("I")
+
+
 def inspect_image_quality(
     raw_bytes: bytes,
     *,
@@ -2163,10 +2178,10 @@ def inspect_image_quality(
     def _frame_lum_stats(frame: Image.Image) -> tuple[float, float]:
         if frame.mode in ("I;16", "I;16L", "I;16B", "I;16N", "I"):
             trans_val = frame.info.get("transparency")
-            if isinstance(trans_val, bytes) and len(trans_val) == 2:
+            if isinstance(trans_val, (bytes, bytearray)) and len(trans_val) == 2:
                 byte_order = "little" if frame.mode == "I;16L" else (sys.byteorder if frame.mode == "I;16N" else "big")
                 trans_val = int.from_bytes(trans_val, byte_order)
-            im_i = frame.convert("I") if frame.mode != "I" else frame
+            im_i = convert_int16_to_i(frame)
             _lo, hi = im_i.getextrema()
             scale = (1.0 / 256.0) if hi > 255 else 1.0
             im_l = im_i.point(lambda v, sc=scale: v * sc).convert("L")

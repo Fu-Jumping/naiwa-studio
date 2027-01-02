@@ -26,7 +26,7 @@ from typing import Any
 from PIL import Image, ImageChops, ImageOps, ImageStat
 
 from app import cloud_http
-from app.cloud_parsers import normalize_float_image_to_l
+from app.cloud_parsers import convert_int16_to_i, normalize_float_image_to_l
 
 MIN_REF_IMAGE_EDGE = 15
 MIN_PROTECTED_SHORT_EDGE = 768
@@ -991,10 +991,10 @@ def _encode_ref_bytes(
         was_int_mode = im.mode in ("I;16", "I;16L", "I;16B", "I;16N", "I", "F")
         if im.mode in ("I;16", "I;16L", "I;16B", "I;16N", "I"):
             trans_val = im.info.get("transparency")
-            if isinstance(trans_val, bytes) and len(trans_val) == 2:
+            if isinstance(trans_val, (bytes, bytearray)) and len(trans_val) == 2:
                 byte_order = "little" if im.mode == "I;16L" else (sys.byteorder if im.mode == "I;16N" else "big")
                 trans_val = int.from_bytes(trans_val, byte_order)
-            im_i = im.convert("I") if im.mode != "I" else im
+            im_i = convert_int16_to_i(im)
             _lo, hi = im_i.getextrema()
             scale = (1.0 / 256.0) if hi > 255 else 1.0
             im_l = im_i.point(lambda v, sc=scale: v * sc).convert("L")

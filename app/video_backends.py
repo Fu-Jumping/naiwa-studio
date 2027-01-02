@@ -964,7 +964,7 @@ def _prepare_video_rgb_image(raw: Image.Image, src_name: str) -> Image.Image:
         return out
 
     if mode.startswith("I;16"):
-        i_im = im.convert("I")
+        i_im = cloud_parsers.convert_int16_to_i(im)
         l_im = i_im.point(lambda p: p * (1.0 / 256.0)).convert("L")
         trns_val: int | None = None
         if isinstance(trns, int) and not isinstance(trns, bool):

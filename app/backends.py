@@ -289,10 +289,10 @@ def _composite_white_rgb(im: Image.Image) -> Image.Image:
     im = ImageOps.exif_transpose(im)
     if im.mode in ("I;16", "I;16L", "I;16B", "I;16N", "I"):
         trans_val = im.info.get("transparency")
-        if isinstance(trans_val, bytes) and len(trans_val) == 2:
+        if isinstance(trans_val, (bytes, bytearray)) and len(trans_val) == 2:
             byte_order = "little" if im.mode == "I;16L" else (sys.byteorder if im.mode == "I;16N" else "big")
             trans_val = int.from_bytes(trans_val, byte_order)
-        im_i = im.convert("I") if im.mode != "I" else im
+        im_i = cloud_parsers.convert_int16_to_i(im)
         _lo, hi = im_i.getextrema()
         scale = (1.0 / 256.0) if hi > 255 else 1.0
         im_l = im_i.point(lambda v, sc=scale: v * sc).convert("L")

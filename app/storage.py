@@ -16,6 +16,7 @@ import math
 import os
 import re
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -36,6 +37,7 @@ from app.captioner import (
     render_caption_preview,
     render_captioned_image,
 )
+from app.cloud_parsers import convert_int16_to_i
 from app.logging_setup import register_secret
 from app.presets_loader import PresetBundle
 from app.runtime_paths import get_default_data_dir
@@ -581,14 +583,14 @@ def _composite_to_white_rgb(im: Image.Image) -> Image.Image:
         im.info["transparency"] = orig_trns
     trns = im.info.get("transparency")
     if im.mode.startswith("I;16"):
-        i_im = im.convert("I")
+        i_im = convert_int16_to_i(im)
         l_im = i_im.point(lambda p: p * (1.0 / 256.0)).convert("L")
         l_im.info.pop("transparency", None)
         trns_val: int | None = None
         if isinstance(trns, int) and not isinstance(trns, bool):
             trns_val = trns
         elif isinstance(trns, (bytes, bytearray)) and len(trns) == 2:
-            trns_val = int.from_bytes(trns, "little" if im.mode.endswith("L") else "big")
+            trns_val = int.from_bytes(trns, "little" if im.mode == "I;16L" else (sys.byteorder if im.mode == "I;16N" else "big"))
         if trns_val is not None:
             data = i_im.get_flattened_data() if hasattr(i_im, "get_flattened_data") else i_im.getdata()
             alpha = Image.frombytes("L", i_im.size, bytes(0 if v == trns_val else 255 for v in data))
