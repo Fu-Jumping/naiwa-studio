@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import copy
 import json
+import os
 import shutil
 import tempfile
 import threading
@@ -49,6 +50,8 @@ def _make_fake_sdcpp_env(root: Path) -> tuple[Path, Path, Path]:
     sd_dir.mkdir(parents=True, exist_ok=True)
     fake_sd = sd_dir / "sd-cli.exe"
     fake_sd.write_bytes(b"MZ-fake-sd-cli")
+    if os.name != "nt":
+        fake_sd.chmod(0o755)
 
     models_dir = root / "models"
     for rel in (
