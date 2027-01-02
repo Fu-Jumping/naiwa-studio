@@ -3033,6 +3033,13 @@ class TestWebE2E(unittest.TestCase):
                     while not held_zip_routes and _w4_time.monotonic() < deadline_z:
                         page.wait_for_timeout(30)
                     self.assertEqual(len(held_zip_routes), 1)
+                    held_zip_routes.pop(0).fulfill(  # type: ignore[attr-defined]
+                        status=500,
+                        content_type="application/json",
+                        body='{"error":"模拟打包失败"}',
+                    )
+                    page.wait_for_function("() => document.querySelector('#works-batch-export-btn')?.disabled === false", timeout=5000)
+                    page.wait_for_timeout(50)
                 finally:
                     for r in held_zip_routes:
                         try:
@@ -3045,7 +3052,6 @@ class TestWebE2E(unittest.TestCase):
                             pass
                     page.unroute("**/api/works/export-zip", _track_zip)
                     expect_mock_err["export_zip"] = False
-                page.wait_for_function("() => document.querySelector('#works-batch-export-btn')?.disabled === false", timeout=5000)
                 self.assertEqual(zip_reqs["n"], 1, f"Rapid double-click fired {zip_reqs['n']} ZIP export requests")
 
                 # Batch delete 1 work -> open Trash -> restore -> deletedWorkIds must NOT retain restored workId!
