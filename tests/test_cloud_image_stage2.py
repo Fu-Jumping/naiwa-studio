@@ -238,13 +238,11 @@ class _Stage2ImageMockServer:
 class TestCloudImageStage2(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
         self.tmp_dir = Path(self._tmp.name)
         self.out_png = _make_png(self.tmp_dir / "sample_out.png", (64, 64), (40, 180, 120)).read_bytes()
         self.mock = _Stage2ImageMockServer(self.out_png).start()
-
-    def tearDown(self) -> None:
-        self.mock.stop()
-        self._tmp.cleanup()
+        self.addCleanup(self.mock.stop)
 
     def _task(self, refs: list[Path], strategy: str = "blank_canvas_first") -> CompiledTask:
         return CompiledTask(
@@ -1917,6 +1915,978 @@ class TestCloudImageStage2(unittest.TestCase):
                 b_env._poll_async_image(
                     f"{self.mock.base}/tasks/env", {}, allow_loopback=True, cancel_event=None, protocol="dashscope_image", progress_cb=None
                 )
+
+    def test_r1_pkg06_image_profile_regressions(self) -> None:
+        # R1-135: ComfyUI bypassed multi-output node matches output slot/type (LoraLoader MODEL vs CLIP)
+        wf_bypass = {
+            "nodes": [
+                {"id": 1, "type": "CheckpointLoaderSimple", "mode": 0, "inputs": [], "outputs": [{"name": "MODEL", "type": "MODEL"}, {"name": "CLIP", "type": "CLIP"}]},
+                {
+                    "id": 2,
+                    "type": "LoraLoader",
+                    "mode": 4,
+                    "inputs": [
+                        {"name": "model", "type": "MODEL", "link": 1},
+                        {"name": "clip", "type": "CLIP", "link": 2},
+                    ],
+                    "outputs": [
+                        {"name": "MODEL", "type": "MODEL", "links": [3]},
+                        {"name": "CLIP", "type": "CLIP", "links": [4]},
+                    ],
+                },
+                {"id": 3, "type": "KSampler", "mode": 0, "inputs": [{"name": "model", "link": 3}]},
+                {"id": 4, "type": "CLIPTextEncode", "mode": 0, "inputs": [{"name": "clip", "link": 4}], "widgets_values": ["hi"]},
+            ],
+            "links": [
+                [1, 1, 0, 2, 0, "MODEL"],
+                [2, 1, 1, 2, 1, "CLIP"],
+                [3, 2, 0, 3, 0, "MODEL"],
+                [4, 2, 1, 4, 0, "CLIP"],
+            ],
+        }
+        api_bp = cip.convert_comfyui_ui_to_api(wf_bypass)
+        self.assertEqual(api_bp["3"]["inputs"]["model"], ["1", 0])
+        self.assertEqual(api_bp["4"]["inputs"]["clip"], ["1", 1])
+
+        # R1-136: object_info optional link socket (MASK) must NOT shift widgets_values
+        wf_opt_link = {
+            "nodes": [
+                {"id": 1, "type": "GrowMask", "mode": 0, "inputs": [{"name": "mask", "link": None}], "widgets_values": [42]},
+            ],
+            "links": [],
+        }
+        oi_opt = {
+            "GrowMask": {
+                "input": {"required": {}, "optional": {"mask": ["MASK"], "grow_by": ["INT", {"default": 0}]}},
+                "input_order": {"required": [], "optional": ["mask", "grow_by"]},
+            }
+        }
+        api_opt = cip.convert_comfyui_ui_to_api(wf_opt_link, object_info=oi_opt)
+        self.assertNotIn("mask", api_opt["1"]["inputs"])
+        self.assertEqual(api_opt["1"]["inputs"]["grow_by"], 42)
+
+        # R1-137: prompt fallback must NOT overwrite KSampler.negative CLIPTextEncode
+        wf_neg = {
+            "1": {"class_type": "CLIPTextEncode", "inputs": {"text": "bad quality, blurry"}},
+            "2": {"class_type": "CLIPTextEncode", "inputs": {"text": ["99", 0]}},
+            "3": {"class_type": "KSampler", "inputs": {"positive": ["2", 0], "negative": ["1", 0]}},
+        }
+        patched_neg, _ = cip.inject_comfyui_prompt_and_refs(wf_neg, "USER_PROMPT")
+        self.assertEqual(patched_neg["1"]["inputs"]["text"], "bad quality, blurry")
+
+        # R1-172: validate_seedream_params rejects zero & negative dimensions while keeping omitted (0, 0) valid
+        self.assertEqual(cip.validate_seedream_params(), [])
+        self.assertTrue(cip.validate_seedream_params("0x1024"))
+        self.assertTrue(cip.validate_seedream_params("0x0"))
+        self.assertTrue(cip.validate_seedream_params("1024x0"))
+        self.assertTrue(cip.validate_seedream_params(width=-100, height=500))
+        self.assertTrue(cip.validate_seedream_params(width=1024, height=0))
+
+        # R1-173: RefImagePrepCache max_edge=0 does not collapse 100x100 to 15x15; mode "I" >65535 scales without clipping
+        buf_100 = io.BytesIO()
+        Image.new("RGB", (100, 100), (80, 120, 160)).save(buf_100, format="PNG")
+        prep_zero = cip.RefImagePrepCache().prepare(buf_100.getvalue(), max_edge=0)
+        self.assertEqual((prep_zero.width, prep_zero.height), (100, 100))
+        self.assertFalse(prep_zero.padded_min_edge)
+
+        im_hdr_i = Image.new("I", (16, 16), 100000)
+        for x in range(8, 16):
+            for y in range(16):
+                im_hdr_i.putpixel((x, y), 200000)
+        buf_hdr = io.BytesIO()
+        im_hdr_i.save(buf_hdr, format="TIFF")
+        prep_hdr = cip._encode_ref_bytes(buf_hdr.getvalue(), max_edge=512, quality=95, allow_alpha=False, min_edge=15, protect_tall=True)
+        with Image.open(io.BytesIO(prep_hdr.data)) as out_hdr:
+            lo_r, hi_r = out_hdr.convert("L").getextrema()
+            self.assertLess(lo_r, 150)
+            self.assertGreater(hi_r, 240)
+
+        # R1-174: KeyPoolState.mark_failure handles NaN / Inf retry_after with 30s fallback (not 300s)
+        kp = cip.KeyPoolState()
+        kp.mark_failure("s1", "k-nan", "rate_limit", retry_after=float("nan"), now=100.0)
+        kp.mark_failure("s1", "k-inf", "rate_limit", retry_after=float("inf"), now=100.0)
+        self.assertEqual(kp._cooldowns[("s1", kp._key_fp("k-nan"))].cooldown_until, 130.0)
+        self.assertEqual(kp._cooldowns[("s1", kp._key_fp("k-inf"))].cooldown_until, 130.0)
+
+        # R1-176: merge_custom_body case-insensitive protected/core key check
+        merged_ci, warns_ci = cip.merge_custom_body({"model": "m1", "prompt": "p1"}, {"MODEL": "evil", "Prompt": "evil2", "seed": 7})
+        self.assertNotIn("MODEL", merged_ci)
+        self.assertNotIn("Prompt", merged_ci)
+        self.assertEqual(merged_ci["seed"], 7)
+        self.assertEqual(len(warns_ci), 2)
+
+        # R1-177: build_comfyui_url handles bare host:port & optional override_query
+        self.assertEqual(cip.build_comfyui_url("127.0.0.1:8188", "/prompt"), "http://127.0.0.1:8188/prompt")
+        self.assertEqual(cip.build_comfyui_url("localhost:8188", "/prompt"), "http://localhost:8188/prompt")
+        self.assertEqual(
+            cip.build_comfyui_url("http://127.0.0.1:8188?token=abc&path=evil", "/v2/userdata", {"path": "workflows"}, override_query=True),
+            "http://127.0.0.1:8188/v2/userdata?token=abc&path=workflows",
+        )
+
+        # R1-178: compare_semver handles prerelease & build metadata
+        self.assertEqual(cip.compare_semver("0.3.57-rc1", "0.3.57"), -1)
+        self.assertEqual(cip.compare_semver("0.3.57", "0.3.57-rc1"), 1)
+        self.assertEqual(cip.compare_semver("0.3.57-alpha.2", "0.3.57-alpha.10"), -1)
+        self.assertEqual(cip.compare_semver("0.3.57+build.1", "0.3.57"), 0)
+
+        # R1-179: filter_safe_comfyui_workflow_paths rejects colons & control characters
+        safe_wfs = cip.filter_safe_comfyui_workflow_paths(
+            ["ok/wf.json", "C:/evil/a.json", "C:wf.json", "http://evil/a.json", "foo\nbar.json", "a\x7fb.json"]
+        )
+        self.assertEqual(safe_wfs, ["ok/wf.json"])
+
+    def test_r2_pkg03_comfyui_regressions(self) -> None:
+        # R2-047: build_comfyui_url merges path query without double '?' or duplicate token
+        self.assertEqual(
+            cip.build_comfyui_url(
+                "http://127.0.0.1:8188/prompt?token=sec",
+                "/view?filename=a.png",
+                extra_query={"token": "sec"},
+            ),
+            "http://127.0.0.1:8188/view?token=sec&filename=a.png",
+        )
+        self.assertEqual(
+            cip.build_comfyui_url(
+                "http://127.0.0.1:8188/prompt?token=sec",
+                "/view?filename=a.png&type=output",
+                extra_query={"filename": "b.png"},
+                override_query=True,
+            ),
+            "http://127.0.0.1:8188/view?token=sec&type=output&filename=b.png",
+        )
+
+        # R2-050(a): explicit control_after_generate in object_info.input_order must not shift steps/cfg
+        wf_ctrl = {
+            "nodes": [
+                {
+                    "id": 1,
+                    "type": "KSampler",
+                    "mode": 0,
+                    "inputs": [],
+                    "widgets_values": [42, "randomize", 20, 7.5],
+                }
+            ],
+            "links": [],
+        }
+        oi_ctrl = {
+            "KSampler": {
+                "input": {
+                    "required": {
+                        "seed": ["INT", {"default": 0}],
+                        "control_after_generate": [["fixed", "increment", "decrement", "randomize"]],
+                        "steps": ["INT", {"default": 20}],
+                        "cfg": ["FLOAT", {"default": 8.0}],
+                    },
+                    "optional": {},
+                },
+                "input_order": {
+                    "required": ["seed", "control_after_generate", "steps", "cfg"],
+                    "optional": [],
+                },
+            }
+        }
+        api_ctrl = cip.convert_comfyui_ui_to_api(wf_ctrl, object_info=oi_ctrl, seed=777)
+        self.assertEqual(api_ctrl["1"]["inputs"], {"seed": 777, "steps": 20, "cfg": 7.5})
+
+        # Fallback path without object_info also avoids shifting when control_after_generate widget is listed
+        wf_ctrl_fb = {
+            "nodes": [
+                {
+                    "id": 1,
+                    "type": "KSampler",
+                    "mode": 0,
+                    "inputs": [
+                        {"name": "seed", "widget": {"name": "seed"}, "link": None},
+                        {"name": "control_after_generate", "widget": {"name": "control_after_generate"}, "link": None},
+                        {"name": "steps", "widget": {"name": "steps"}, "link": None},
+                        {"name": "cfg", "widget": {"name": "cfg"}, "link": None},
+                    ],
+                    "widgets_values": [42, "fixed", 25, 6.5],
+                }
+            ],
+            "links": [],
+        }
+        api_fb = cip.convert_comfyui_ui_to_api(wf_ctrl_fb)
+        self.assertEqual(api_fb["1"]["inputs"], {"seed": 42, "steps": 25, "cfg": 6.5})
+
+        # R2-050(b): ConditioningConcat traverses conditioning_to/conditioning_from/conditioning_2 without touching negative
+        wf_concat = {
+            "1": {"class_type": "KSampler", "inputs": {"positive": ["2", 0], "negative": ["5", 0]}},
+            "2": {"class_type": "ConditioningConcat", "inputs": {"conditioning_to": ["4", 0], "conditioning_from": ["6", 0]}},
+            "4": {"class_type": "CLIPTextEncode", "inputs": {"text": "old positive"}},
+            "5": {"class_type": "CLIPTextEncode", "inputs": {"text": "keep negative"}},
+            "6": {"class_type": "CLIPTextEncode", "inputs": {"text": "aux positive"}},
+        }
+        patched_c, _ = cip.inject_comfyui_prompt_and_refs(wf_concat, "NEW PROMPT")
+        self.assertEqual(patched_c["4"]["inputs"]["text"], "NEW PROMPT")
+        self.assertEqual(patched_c["5"]["inputs"]["text"], "keep negative")
+
+        # Even when positive upstream text is linked, ConditioningConcat negative branch stays protected
+        wf_concat_linked = {
+            "1": {"class_type": "KSampler", "inputs": {"positive": ["2", 0], "negative": ["3", 0]}},
+            "2": {"class_type": "ConditioningConcat", "inputs": {"conditioning_to": ["4", 0], "conditioning_from": ["6", 0]}},
+            "3": {"class_type": "ConditioningConcat", "inputs": {"conditioning_to": ["5", 0], "conditioning_from": ["7", 0]}},
+            "4": {"class_type": "CLIPTextEncode", "inputs": {"text": ["99", 0]}},
+            "6": {"class_type": "CLIPTextEncode", "inputs": {"text": ["98", 0]}},
+            "5": {"class_type": "CLIPTextEncode", "inputs": {"text": "keep negative 1"}},
+            "7": {"class_type": "CLIPTextEncode", "inputs": {"text": "keep negative 2"}},
+        }
+        patched_cl, _ = cip.inject_comfyui_prompt_and_refs(wf_concat_linked, "NEW PROMPT")
+        self.assertEqual(patched_cl["5"]["inputs"]["text"], "keep negative 1")
+        self.assertEqual(patched_cl["7"]["inputs"]["text"], "keep negative 2")
+
+    def test_r3_pkg02_backends_and_profiles_regressions(self) -> None:
+        # R3-011: ComfyUI _download_cloud_image failure marks billed_or_submitted=True and does NOT failover
+        posted_prompts: list[str] = []
+
+        def _comfy_safe_send(method: str, url: str, **kw: Any):
+            del kw
+            if method == "POST" and "/prompt" in url:
+                posted_prompts.append(url)
+                r = requests.Response()
+                r.status_code = 200
+                r.headers["Content-Type"] = "application/json"
+                r._content = b'{"prompt_id":"pid-comfy-r3"}'
+                return r
+            raise AssertionError(f"Unexpected _safe_send: {method} {url}")
+
+        def _comfy_req_policy(method: str, url: str, **kw: Any):
+            del method, kw
+            r = requests.Response()
+            r.status_code = 200
+            r.headers["Content-Type"] = "application/json"
+            if "/object_info/" in url:
+                r._content = b"{}"
+            elif "/history/pid-comfy-r3" in url:
+                r._content = json.dumps(
+                    {"pid-comfy-r3": {"outputs": {"7": {"images": [{"filename": "out.png", "subfolder": "", "type": "output"}]}}}}
+                ).encode("utf-8")
+            else:
+                r._content = b"{}"
+            return cloud_http.HttpAttemptResult(response=r)
+
+        be_comfy = CloudRefBackend(
+            {
+                "cloud_api_base": "https://comfy1.example.com",
+                "cloud_api_key": "",
+                "cloud_model": "v1-5.safetensors",
+                "cloud_protocol": "comfyui",
+                "cloud_backup_urls": ["https://comfy2.example.com"],
+            }
+        )
+        task_c = self._task([])
+        with patch.object(be_comfy, "_safe_send", side_effect=_comfy_safe_send), patch(
+            "app.backends.cloud_http.request_with_policy", side_effect=_comfy_req_policy
+        ), patch(
+            "app.backends.cloud_media.download_media_safely",
+            side_effect=requests.exceptions.ConnectionError("Connection refused (WinError 10061)"),
+        ):
+            with self.assertRaises(CloudAPIError) as cm_c:
+                be_comfy.generate_image(task_c, self.tmp_dir / "comfy_r3.png")
+        self.assertTrue(cm_c.exception.billed_or_submitted)
+        self.assertEqual(cm_c.exception.category, "network")
+        self.assertEqual(cm_c.exception.trace_ids.get("prompt_id"), "pid-comfy-r3")
+        self.assertEqual(len(posted_prompts), 1)
+
+        # R3-019: _run_openai_edits does NOT retry image[]->image on safety rejection or JSON-only rejection
+        ref1 = _make_png(self.tmp_dir / "r3_ref1.png")
+        ref2 = _make_png(self.tmp_dir / "r3_ref2.png")
+        be_ed = CloudRefBackend(
+            {
+                "cloud_api_base": "https://relay.example.com/v1",
+                "cloud_api_key": "sk-test",
+                "cloud_model": "gpt-image-1",
+                "cloud_protocol": "openai_edits",
+            }
+        )
+        sent_modes_safety: list[Any] = []
+
+        def _send_safety(method: str, url: str, **kw: Any):
+            del method, url
+            if "files" in kw:
+                sent_modes_safety.append([f[0] for f in kw["files"]])
+            else:
+                sent_modes_safety.append("json")
+            r = requests.Response()
+            r.status_code = 400
+            r.headers["Content-Type"] = "application/json"
+            r._content = json.dumps(
+                {"error": {"message": "Your request was rejected by our safety system: image violates policy"}}
+            ).encode("utf-8")
+            return r
+
+        with patch.object(be_ed, "_safe_send", side_effect=_send_safety):
+            with self.assertRaises(CloudAPIError) as cm_saf:
+                be_ed._run_openai_edits(
+                    "https://relay.example.com/v1",
+                    "sk-test",
+                    task_c,
+                    "edit",
+                    "1024x1024",
+                    "high",
+                    [ref1, ref2],
+                    allow_loopback=False,
+                    cancel_event=None,
+                )
+        self.assertEqual(cm_saf.exception.category, "safety")
+        self.assertEqual(sent_modes_safety, [["image[]", "image[]"]])
+
+        sent_modes_json_only: list[Any] = []
+
+        def _send_json_only(method: str, url: str, **kw: Any):
+            del method, url
+            r = requests.Response()
+            r.headers["Content-Type"] = "application/json"
+            if "files" in kw:
+                sent_modes_json_only.append([f[0] for f in kw["files"]])
+                r.status_code = 400
+                r._content = json.dumps(
+                    {"error": {"message": "unsupported media type: expected application/json, missing image field"}}
+                ).encode("utf-8")
+            else:
+                sent_modes_json_only.append("json")
+                r.status_code = 200
+                r._content = json.dumps({"data": [{"b64_json": self.mock.out_b64}]}).encode("utf-8")
+            return r
+
+        with patch.object(be_ed, "_safe_send", side_effect=_send_json_only):
+            be_ed._run_openai_edits(
+                "https://relay.example.com/v1",
+                "sk-test",
+                task_c,
+                "edit",
+                "1024x1024",
+                "high",
+                [ref1, ref2],
+                allow_loopback=False,
+                cancel_event=None,
+            )
+        self.assertEqual(sent_modes_json_only, [["image[]", "image[]"], "json"])
+
+        # R3-020: _run_gemini_native ignores empty/non-image/SVG inlineData stubs and surfaces finishReason safety error
+        be_gem = CloudRefBackend(
+            {
+                "cloud_api_base": "https://generativelanguage.googleapis.com/v1beta",
+                "cloud_api_key": "AIzaTest",
+                "cloud_model": "gemini-2.5-flash-image",
+                "cloud_protocol": "gemini_native",
+            }
+        )
+        for bad_inline in (
+            {"mimeType": "text/plain", "data": ""},
+            {"mimeType": "text/plain", "data": "aGVsbG8="},
+            {"mimeType": "image/svg+xml", "data": "PHN2Zz48L3N2Zz4="},
+            {"mimeType": "image/png", "data": "   "},
+        ):
+            r_gem = requests.Response()
+            r_gem.status_code = 200
+            r_gem.headers["Content-Type"] = "application/json"
+            r_gem._content = json.dumps(
+                {"candidates": [{"finishReason": "BLOCKED", "content": {"parts": [{"inlineData": bad_inline}]}}]}
+            ).encode("utf-8")
+            with patch.object(be_gem, "_safe_send", return_value=r_gem):
+                with self.assertRaises(CloudAPIError) as cm_g:
+                    be_gem._run_gemini_native(
+                        "https://generativelanguage.googleapis.com/v1beta",
+                        "AIzaTest",
+                        task_c,
+                        "draw",
+                        [],
+                        allow_loopback=False,
+                        cancel_event=None,
+                    )
+            self.assertEqual(cm_g.exception.category, "safety")
+
+        # R3-021: Reject dot-segment task_id/prompt_id and unsafe model paths in _run_bfl_or_fal
+        for bad_id in (".", "..", "a/b", "a?b=1", "a#frag", "a%2fb", "bad\x00id"):
+            with self.assertRaises(CloudAPIError) as cm_ds:
+                CloudRefBackend._build_dashscope_poll_url(
+                    "https://dashscope.aliyuncs.com/api/v1/services/aigc/text2image/image-synthesis",
+                    bad_id,
+                )
+            self.assertEqual(cm_ds.exception.category, "relay")
+            self.assertTrue(cm_ds.exception.billed_or_submitted)
+
+        r_bad_pid = requests.Response()
+        r_bad_pid.status_code = 200
+        r_bad_pid.headers["Content-Type"] = "application/json"
+        r_bad_pid._content = b'{"prompt_id":".."}'
+        with patch.object(be_comfy, "_safe_send", return_value=r_bad_pid):
+            with self.assertRaises(CloudAPIError) as cm_pid:
+                be_comfy._run_comfyui(
+                    "https://comfy1.example.com",
+                    "",
+                    task_c,
+                    "test",
+                    42,
+                    allow_loopback=False,
+                    cancel_event=None,
+                    progress_cb=None,
+                )
+        self.assertEqual(cm_pid.exception.category, "relay")
+        self.assertTrue(cm_pid.exception.billed_or_submitted)
+
+        for proto_bf, bad_m in (
+            ("fal_flux", "/fal-ai/flux?admin=1"),
+            ("bfl_flux", "/v1/flux-pro/../admin"),
+            ("fal_flux", "//evil.example/flux"),
+            ("bfl_flux", "flux#frag"),
+        ):
+            be_bf = CloudRefBackend(
+                {
+                    "cloud_api_base": "https://queue.fal.run",
+                    "cloud_api_key": "k",
+                    "cloud_model": bad_m,
+                    "cloud_protocol": proto_bf,
+                }
+            )
+            with self.assertRaises(CloudAPIError) as cm_bf:
+                be_bf._run_bfl_or_fal(
+                    proto_bf,
+                    "https://queue.fal.run",
+                    "k",
+                    task_c,
+                    "draw",
+                    [],
+                    allow_loopback=False,
+                    cancel_event=None,
+                    progress_cb=None,
+                )
+            self.assertEqual(cm_bf.exception.category, "config")
+
+        # R3-027: build_comfyui_url collapses leading // without dropping first path segment
+        self.assertEqual(
+            cip.build_comfyui_url("http://127.0.0.1:8188/prompt", "//view?filename=a.png"),
+            "http://127.0.0.1:8188/view?filename=a.png",
+        )
+        self.assertEqual(
+            cip.build_comfyui_url("http://127.0.0.1:8188/prompt", "//history/123"),
+            "http://127.0.0.1:8188/history/123",
+        )
+
+    def test_r4_pkg02_backends_regressions(self) -> None:
+        from app.backends import same_credential_domain
+
+        task_c = self._task([])
+
+        # R4-007: Expanded multi-tenant hosting and multi-label ccTLD denylists in same_credential_domain
+        cross_tenant_pairs = (
+            ("https://a.azurefd.net/v1", "https://b.azurefd.net/v1"),
+            ("https://a.azureedge.net/v1", "https://b.azureedge.net/v1"),
+            ("https://a.ngrok.dev/v1", "https://b.ngrok.dev/v1"),
+            ("https://a.ngrok.pro/v1", "https://b.ngrok.pro/v1"),
+            ("https://a.qcloud.com/v1", "https://b.qcloud.com/v1"),
+            ("https://a.ondigitalocean.app/v1", "https://b.ondigitalocean.app/v1"),
+            ("https://a.googleusercontent.com/v1", "https://b.googleusercontent.com/v1"),
+            ("https://a.com.my/v1", "https://b.com.my/v1"),
+            ("https://a.com.ph/v1", "https://b.com.ph/v1"),
+            ("https://a.com.eg/v1", "https://b.com.eg/v1"),
+            ("https://a.co.ke/v1", "https://b.co.ke/v1"),
+        )
+        for u1, u2 in cross_tenant_pairs:
+            self.assertFalse(same_credential_domain(u1, u2), msg=f"Must isolate {u1} vs {u2}")
+        self.assertTrue(same_credential_domain("https://api.example.com/v1", "https://backup.example.com/v1"))
+        self.assertTrue(same_credential_domain("https://api.shop.com.my/v1", "https://backup.shop.com.my/v1"))
+
+        # R4-013: _run_gemini_native validates model path segment when exact_url=False (and skips when exact_url=True)
+        for bad_gm in ("../../v1/other?key=evil#frag", "models/..", "gemini/sub", "gemini%2fbad", "gemini\x00", "models/"):
+            be_bad_g = CloudRefBackend(
+                {
+                    "cloud_api_base": "https://generativelanguage.googleapis.com/v1beta",
+                    "cloud_api_key": "AIzaTest",
+                    "cloud_model": bad_gm,
+                    "cloud_protocol": "gemini_native",
+                }
+            )
+            with self.assertRaises(CloudAPIError) as cm_gm:
+                be_bad_g._run_gemini_native(
+                    "https://generativelanguage.googleapis.com/v1beta",
+                    "AIzaTest",
+                    task_c,
+                    "draw",
+                    [],
+                    allow_loopback=False,
+                    cancel_event=None,
+                )
+            self.assertEqual(cm_gm.exception.category, "config")
+
+        be_exact_g = CloudRefBackend(
+            {
+                "cloud_api_base": "https://proxy.example.com/custom/generate",
+                "cloud_api_key": "AIzaTest",
+                "cloud_model": "vendor/gemini?v=2",
+                "cloud_protocol": "gemini_native",
+                "cloud_exact_url": True,
+            }
+        )
+        seen_exact_urls: list[str] = []
+
+        def _ok_gemini_send(method: str, url: str, **_kw: Any) -> requests.Response:
+            del method
+            seen_exact_urls.append(url)
+            r = requests.Response()
+            r.status_code = 200
+            r.headers["Content-Type"] = "application/json"
+            r._content = json.dumps(
+                {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": self.mock.out_b64}}]}}]}
+            ).encode("utf-8")
+            return r
+
+        with patch.object(be_exact_g, "_safe_send", side_effect=_ok_gemini_send):
+            be_exact_g._run_gemini_native(
+                "https://proxy.example.com/custom/generate",
+                "AIzaTest",
+                task_c,
+                "draw",
+                [],
+                allow_loopback=False,
+                cancel_event=None,
+            )
+        self.assertEqual(seen_exact_urls, ["https://proxy.example.com/custom/generate"])
+
+        # R4-038: _run_openai_edits does NOT run JSON or image[]->image fallback on billing/safety/auth/rate_limit errors
+        ref1 = _make_png(self.tmp_dir / "r4_ref1.png")
+        ref2 = _make_png(self.tmp_dir / "r4_ref2.png")
+        be_ed = CloudRefBackend(
+            {
+                "cloud_api_base": "https://relay.example.com/v1",
+                "cloud_api_key": "sk-test",
+                "cloud_model": "gpt-image-1",
+                "cloud_protocol": "openai_edits",
+            }
+        )
+        no_fb_cases = (
+            ("billing", {"error": {"code": "insufficient_quota", "message": "expected application/json: insufficient_quota"}}),
+            ("safety", {"error": {"code": "content_policy_violation", "message": "content_policy_violation; expected json"}}),
+            ("auth", {"error": {"code": "invalid_api_key", "message": "invalid_api_key; expected application/json"}}),
+            ("rate_limit", {"error": {"code": "rate_limit_exceeded", "message": "rate_limit_exceeded for field image[]"}}),
+        )
+        for exp_cat, err_body in no_fb_cases:
+            sent_modes: list[Any] = []
+
+            def _send_err(method: str, url: str, _eb: dict[str, Any] = err_body, _sm: list[Any] = sent_modes, **kw: Any) -> requests.Response:
+                del method, url
+                _sm.append([f[0] for f in kw["files"]] if "files" in kw else "json")
+                r = requests.Response()
+                r.status_code = 400
+                r.headers["Content-Type"] = "application/json"
+                r._content = json.dumps(_eb).encode("utf-8")
+                return r
+
+            with patch.object(be_ed, "_safe_send", side_effect=_send_err):
+                with self.assertRaises(CloudAPIError) as cm_nf:
+                    be_ed._run_openai_edits(
+                        "https://relay.example.com/v1",
+                        "sk-test",
+                        task_c,
+                        "edit",
+                        "1024x1024",
+                        "high",
+                        [ref1, ref2],
+                        allow_loopback=False,
+                        cancel_event=None,
+                    )
+            self.assertEqual(cm_nf.exception.category, exp_cat)
+            self.assertEqual(sent_modes, [["image[]", "image[]"]], msg=f"Must not fallback on {exp_cat}")
+
+        # R4-039: generate_image rejects stub STOP candidates (text/plain empty or image/svg+xml) alongside IMAGE_SAFETY
+        for stub_inline in (
+            {"mimeType": "text/plain", "data": ""},
+            {"mimeType": "image/svg+xml", "data": "PHN2Zz48L3N2Zz4="},
+        ):
+            be_chat = CloudRefBackend(
+                {
+                    "cloud_api_base": "https://relay.example.com/v1",
+                    "cloud_api_key": "sk-test",
+                    "cloud_model": "gemini-2.5-flash-image",
+                    "cloud_protocol": "openai_chat",
+                }
+            )
+            stub_payload = {
+                "choices": [{"message": {"content": f"data:image/png;base64,{self.mock.out_b64}"}}],
+                "candidates": [
+                    {"finishReason": "STOP", "content": {"parts": [{"inlineData": stub_inline}]}},
+                    {"finishReason": "IMAGE_SAFETY", "content": {"parts": []}},
+                ],
+            }
+            raw_stub = json.dumps(stub_payload).encode("utf-8")
+            out_blocked = self.tmp_dir / f"r4_stub_{stub_inline['mimeType'].replace('/', '_').replace('+', '_')}.png"
+            with patch.object(
+                be_chat,
+                "_run_openai_chat",
+                return_value=(raw_stub, "application/json", stub_payload, {"Content-Type": "application/json"}, {}),
+            ):
+                with self.assertRaises(CloudAPIError) as cm_stub:
+                    be_chat.generate_image(task_c, out_blocked)
+            self.assertEqual(cm_stub.exception.category, "safety")
+            self.assertFalse(out_blocked.exists())
+
+        # R4-042: _run_bfl_or_fal allows custom/empty model names when exact_url=True
+        for proto_ex, custom_m in (("fal_flux", "vendor/flux?v=2"), ("bfl_flux", "vendor/flux?v=2"), ("bfl_flux", "")):
+            be_ex = CloudRefBackend(
+                {
+                    "cloud_api_base": "https://proxy.example.com/fixed-endpoint",
+                    "cloud_api_key": "k",
+                    "cloud_model": custom_m,
+                    "cloud_protocol": proto_ex,
+                    "cloud_exact_url": True,
+                }
+            )
+            seen_bf_urls: list[str] = []
+
+            def _ok_bf_send(method: str, url: str, _su: list[str] = seen_bf_urls, **_kw: Any) -> requests.Response:
+                del method
+                _su.append(url)
+                r = requests.Response()
+                r.status_code = 200
+                r.headers["Content-Type"] = "application/json"
+                r._content = json.dumps({"images": [{"url": f"data:image/png;base64,{self.mock.out_b64}"}]}).encode("utf-8")
+                return r
+
+            with patch.object(be_ex, "_safe_send", side_effect=_ok_bf_send):
+                be_ex._run_bfl_or_fal(
+                    proto_ex,
+                    "https://proxy.example.com/fixed-endpoint",
+                    "k",
+                    task_c,
+                    "draw",
+                    [],
+                    allow_loopback=False,
+                    cancel_event=None,
+                    progress_cb=None,
+                )
+            self.assertEqual(seen_bf_urls, ["https://proxy.example.com/fixed-endpoint"])
+
+    def test_r5_pkg02_backends_regressions(self) -> None:
+        from app.backends import same_credential_domain
+
+        task_c = self._task([])
+        ref1 = _make_png(self.tmp_dir / "r5_ref1.png")
+        ref2 = _make_png(self.tmp_dir / "r5_ref2.png")
+
+        # R5-035: same_credential_domain blocks Azure multi-tenant suffixes and sibling ccTLDs
+        for u1, u2 in (
+            ("https://a.openai.azure.com/v1", "https://b.openai.azure.com/v1"),
+            ("https://a.azure-api.net/v1", "https://b.azure-api.net/v1"),
+            ("https://a.org.my/v1", "https://b.org.my/v1"),
+            ("https://a.net.my/v1", "https://b.net.my/v1"),
+            ("https://a.net.ph/v1", "https://b.net.ph/v1"),
+            ("https://a.org.ph/v1", "https://b.org.ph/v1"),
+            ("https://a.edu.eg/v1", "https://b.edu.eg/v1"),
+            ("https://a.or.ke/v1", "https://b.or.ke/v1"),
+        ):
+            self.assertFalse(same_credential_domain(u1, u2), msg=f"Must isolate {u1} vs {u2}")
+        self.assertTrue(same_credential_domain("https://a.openai.azure.com/v1", "https://a.openai.azure.com/v2"))
+        self.assertTrue(same_credential_domain("https://api.orgA.org.my/v1", "https://bak.orgA.org.my/v1"))
+
+        # R5-004 (sites 6 & 7): _run_dashscope_image and _run_comfyui reject boolean/non-string task_id/prompt_id
+        be_ds = CloudRefBackend(
+            {
+                "cloud_api_base": "https://dashscope.aliyuncs.com/api/v1",
+                "cloud_api_key": "sk-ds",
+                "cloud_model": "wanx2.1-t2i-turbo",
+                "cloud_protocol": "dashscope_image",
+            }
+        )
+        r_ds_bool = requests.Response()
+        r_ds_bool.status_code = 200
+        r_ds_bool.headers["Content-Type"] = "application/json"
+        r_ds_bool._content = json.dumps({"output": {"task_id": True}}).encode("utf-8")
+        with (
+            patch.object(be_ds, "_safe_send", return_value=r_ds_bool),
+            patch.object(be_ds, "_poll_async_image", side_effect=AssertionError("must not poll True task_id")),
+        ):
+            be_ds._run_dashscope_image(
+                "https://dashscope.aliyuncs.com/api/v1",
+                "sk-ds",
+                task_c,
+                "draw",
+                "1024*1024",
+                [],
+                allow_loopback=False,
+                cancel_event=None,
+                progress_cb=None,
+            )
+
+        r_ds_fb = requests.Response()
+        r_ds_fb.status_code = 200
+        r_ds_fb.headers["Content-Type"] = "application/json"
+        r_ds_fb._content = json.dumps({"output": {"task_id": True}, "task_id": "real_ds_img_1"}).encode("utf-8")
+        polled_ds_urls: list[str] = []
+        with (
+            patch.object(be_ds, "_safe_send", return_value=r_ds_fb),
+            patch.object(
+                be_ds,
+                "_poll_async_image",
+                side_effect=lambda u, *a, **k: (
+                    polled_ds_urls.append(u),
+                    {"bytes": b"{}", "ctype": "application/json", "payload": {}, "headers": {}, "traces": {}},
+                )[1],
+            ),
+        ):
+            be_ds._run_dashscope_image(
+                "https://dashscope.aliyuncs.com/api/v1",
+                "sk-ds",
+                task_c,
+                "draw",
+                "1024*1024",
+                [],
+                allow_loopback=False,
+                cancel_event=None,
+                progress_cb=None,
+            )
+        self.assertEqual(len(polled_ds_urls), 1)
+        self.assertTrue(polled_ds_urls[0].endswith("/tasks/real_ds_img_1"))
+
+        be_cf = CloudRefBackend(
+            {
+                "cloud_api_base": "http://127.0.0.1:8188",
+                "cloud_api_key": "",
+                "cloud_model": "model.safetensors",
+                "cloud_protocol": "comfyui",
+            }
+        )
+        r_cf_bool = requests.Response()
+        r_cf_bool.status_code = 200
+        r_cf_bool.headers["Content-Type"] = "application/json"
+        r_cf_bool._content = json.dumps({"prompt_id": True}).encode("utf-8")
+        with (
+            patch.object(be_cf, "_safe_send", return_value=r_cf_bool),
+            patch("app.cloud_http.request_with_policy", side_effect=AssertionError("must not poll /history/True")),
+        ):
+            be_cf._run_comfyui(
+                "http://127.0.0.1:8188",
+                "",
+                task_c,
+                "draw",
+                42,
+                allow_loopback=True,
+                cancel_event=None,
+                progress_cb=None,
+            )
+
+        # R5-006: generate_image does NOT forward primary cloud_custom_headers to unrelated backup host
+        be_fo = CloudRefBackend(
+            {
+                "cloud_api_base": "https://primary.example.com/v1",
+                "cloud_backup_base": "https://unrelated-backup.other.net/v1",
+                "cloud_api_key": "sk-primary-secret",
+                "cloud_backup_api_key": "sk-backup-secret",
+                "cloud_model": "gpt-image-1",
+                "cloud_protocol": "openai_generations",
+                "cloud_custom_headers": {
+                    "X-Tenant-Id": "secret-tenant-A",
+                    "Ocp-Apim-Subscription-Key": "azure-sub-key-1234",
+                },
+            }
+        )
+        seen_fo: list[tuple[str, dict[str, str]]] = []
+
+        def _fake_fo_send(method: str, url: str, **kw: Any) -> requests.Response:
+            del method
+            hdrs = dict(kw.get("headers") or {})
+            seen_fo.append((url, hdrs))
+            r = requests.Response()
+            r.headers["Content-Type"] = "application/json"
+            if "primary.example.com" in url:
+                r.status_code = 429
+                r._content = json.dumps({"error": {"code": "insufficient_quota", "message": "quota exceeded"}}).encode("utf-8")
+            else:
+                r.status_code = 200
+                r._content = json.dumps({"data": [{"b64_json": self.mock.out_b64}]}).encode("utf-8")
+            return r
+
+        out_fo = self.tmp_dir / "r5_failover.png"
+        with (
+            patch("app.cloud_http.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            patch.object(be_fo, "_safe_send", side_effect=_fake_fo_send),
+        ):
+            be_fo.generate_image(task_c, out_fo)
+        self.assertEqual(len(seen_fo), 2)
+        self.assertIn("primary.example.com", seen_fo[0][0])
+        self.assertEqual(seen_fo[0][1].get("X-Tenant-Id"), "secret-tenant-A")
+        self.assertEqual(seen_fo[0][1].get("Ocp-Apim-Subscription-Key"), "azure-sub-key-1234")
+        self.assertIn("unrelated-backup.other.net", seen_fo[1][0])
+        self.assertEqual(seen_fo[1][1].get("Authorization"), "Bearer sk-backup-secret")
+        self.assertNotIn("X-Tenant-Id", seen_fo[1][1])
+        self.assertNotIn("Ocp-Apim-Subscription-Key", seen_fo[1][1])
+
+        # R5-008: OpenAI edits/generations/chat do NOT strip optional params on billing/safety 400 errors
+        be_ed = CloudRefBackend(
+            {
+                "cloud_api_base": "https://relay.example.com/v1",
+                "cloud_api_key": "sk-test",
+                "cloud_model": "gpt-image-1",
+                "cloud_protocol": "openai_edits",
+            }
+        )
+        for exp_cat, err_body in (
+            ("billing", {"error": {"code": "insufficient_quota", "message": "quality is not supported (insufficient_quota)"}}),
+            ("safety", {"error": {"code": "content_policy_violation", "message": "quality is not supported (content_policy_violation)"}}),
+        ):
+            ed_calls: list[int] = []
+
+            def _send_ed_block(method: str, url: str, _eb: dict[str, Any] = err_body, _c: list[int] = ed_calls, **_kw: Any) -> requests.Response:
+                del method, url
+                _c.append(1)
+                r = requests.Response()
+                r.status_code = 400
+                r.headers["Content-Type"] = "application/json"
+                r._content = json.dumps(_eb).encode("utf-8")
+                return r
+
+            with patch.object(be_ed, "_safe_send", side_effect=_send_ed_block):
+                with self.assertRaises(CloudAPIError) as cm_e8:
+                    be_ed._run_openai_edits(
+                        "https://relay.example.com/v1", "sk-test", task_c, "edit", "1024x1024", "high", [ref1],
+                        allow_loopback=False, cancel_event=None,
+                    )
+            self.assertEqual(cm_e8.exception.category, exp_cat)
+            self.assertEqual(len(ed_calls), 1)
+
+        be_gen = CloudRefBackend(
+            {
+                "cloud_api_base": "https://relay.example.com/v1",
+                "cloud_api_key": "sk-test",
+                "cloud_model": "gpt-image-1",
+                "cloud_protocol": "openai_generations",
+            }
+        )
+        gen_calls: list[int] = []
+
+        def _send_gen_block(method: str, url: str, **_kw: Any) -> requests.Response:
+            del method, url
+            gen_calls.append(1)
+            r = requests.Response()
+            r.status_code = 400
+            r.headers["Content-Type"] = "application/json"
+            r._content = json.dumps({"error": {"code": "insufficient_quota", "message": "quality is not supported"}}).encode("utf-8")
+            return r
+
+        with patch.object(be_gen, "_safe_send", side_effect=_send_gen_block):
+            with self.assertRaises(CloudAPIError) as cm_g8:
+                be_gen._run_openai_generations(
+                    "https://relay.example.com/v1", "sk-test", task_c, "draw", "1024x1024", "high", [],
+                    allow_loopback=False, cancel_event=None,
+                )
+        self.assertEqual(cm_g8.exception.category, "billing")
+        self.assertEqual(len(gen_calls), 1)
+
+        be_or = CloudRefBackend(
+            {
+                "cloud_api_base": "https://openrouter.ai/api/v1",
+                "cloud_api_key": "sk-or",
+                "cloud_model": "google/gemini-2.5-flash-image",
+                "cloud_protocol": "openai_chat",
+            }
+        )
+        chat_calls: list[int] = []
+
+        def _send_chat_block(method: str, url: str, **_kw: Any) -> requests.Response:
+            del method, url
+            chat_calls.append(1)
+            r = requests.Response()
+            r.status_code = 400
+            r.headers["Content-Type"] = "application/json"
+            r._content = json.dumps({"error": {"code": "insufficient_quota", "message": "modalities is not supported"}}).encode("utf-8")
+            return r
+
+        with patch.object(be_or, "_safe_send", side_effect=_send_chat_block):
+            with self.assertRaises(CloudAPIError) as cm_c8:
+                be_or._run_openai_chat(
+                    "https://openrouter.ai/api/v1", "sk-or", task_c, "draw", [],
+                    allow_loopback=False, cancel_event=None,
+                )
+        self.assertEqual(cm_c8.exception.category, "billing")
+        self.assertEqual(len(chat_calls), 1)
+
+        # R5-029: _run_openai_edits blocks 415 JSON fallback on non-fallback categories, allows genuine 415 fallback
+        for exp_cat, hdrs_415, body_415 in (
+            ("billing", {"Content-Type": "application/json"}, {"error": {"code": "insufficient_quota", "message": "quota exceeded"}}),
+            ("safety", {"Content-Type": "application/json"}, {"error": {"code": "content_policy_violation", "message": "blocked"}}),
+            ("auth", {"Content-Type": "application/json"}, {"error": {"code": "invalid_api_key", "message": "bad key"}}),
+            ("rate_limit", {"Content-Type": "application/json"}, {"error": {"code": "rate_limit_exceeded", "message": "too many requests"}}),
+            ("network", {"Content-Type": "application/json", "cf-mitigated": "challenge"}, {"error": {"message": "challenge"}}),
+        ):
+            modes_415: list[str] = []
+
+            def _send_415_block(
+                method: str,
+                url: str,
+                _h: dict[str, str] = hdrs_415,
+                _b: dict[str, Any] = body_415,
+                _m: list[str] = modes_415,
+                **kw: Any,
+            ) -> requests.Response:
+                del method, url
+                _m.append("multipart" if "files" in kw else "json")
+                r = requests.Response()
+                r.status_code = 415
+                for hk, hv in _h.items():
+                    r.headers[hk] = hv
+                r._content = json.dumps(_b).encode("utf-8")
+                return r
+
+            with patch.object(be_ed, "_safe_send", side_effect=_send_415_block):
+                with self.assertRaises(CloudAPIError) as cm_415:
+                    be_ed._run_openai_edits(
+                        "https://relay.example.com/v1", "sk-test", task_c, "edit", "1024x1024", "high", [ref1, ref2],
+                        allow_loopback=False, cancel_event=None,
+                    )
+            self.assertEqual(cm_415.exception.category, exp_cat)
+            self.assertEqual(modes_415, ["multipart"], msg=f"415 {exp_cat} must not double-submit JSON")
+
+        modes_415_ok: list[str] = []
+
+        def _send_415_ok(method: str, url: str, **kw: Any) -> requests.Response:
+            del method, url
+            mode = "multipart" if "files" in kw else "json"
+            modes_415_ok.append(mode)
+            r = requests.Response()
+            r.headers["Content-Type"] = "application/json"
+            if mode == "multipart":
+                r.status_code = 415
+                r._content = json.dumps({"error": {"message": "Unsupported Media Type"}}).encode("utf-8")
+            else:
+                r.status_code = 200
+                r._content = json.dumps({"data": [{"b64_json": self.mock.out_b64}]}).encode("utf-8")
+            return r
+
+        with patch.object(be_ed, "_safe_send", side_effect=_send_415_ok):
+            be_ed._run_openai_edits(
+                "https://relay.example.com/v1", "sk-test", task_c, "edit", "1024x1024", "high", [ref1],
+                allow_loopback=False, cancel_event=None,
+            )
+        self.assertEqual(modes_415_ok, ["multipart", "json"])
+
+        # R5-010: generate_image rejects RECITATION and BLOCKED Gemini finishReason
+        for fr in ("RECITATION", "BLOCKED"):
+            be_fr = CloudRefBackend(
+                {
+                    "cloud_api_base": "https://relay.example.com/v1",
+                    "cloud_api_key": "sk-test",
+                    "cloud_model": "gemini-2.5-flash-image",
+                    "cloud_protocol": "openai_chat",
+                }
+            )
+            fr_payload = {
+                "choices": [{"message": {"content": f"data:image/png;base64,{self.mock.out_b64}"}}],
+                "candidates": [{"finishReason": fr, "content": {"parts": []}}],
+            }
+            raw_fr = json.dumps(fr_payload).encode("utf-8")
+            out_fr = self.tmp_dir / f"r5_fr_{fr}.png"
+            with (
+                patch("app.cloud_http.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+                patch.object(
+                    be_fr,
+                    "_run_openai_chat",
+                    return_value=(raw_fr, "application/json", fr_payload, {"Content-Type": "application/json"}, {}),
+                ),
+            ):
+                with self.assertRaises(CloudAPIError) as cm_fr:
+                    be_fr.generate_image(task_c, out_fr)
+            self.assertEqual(cm_fr.exception.category, "safety")
+            self.assertFalse(out_fr.exists())
 
 
 if __name__ == "__main__":

@@ -5,13 +5,15 @@
   // =========================================================================
   let _layoutReqSeq = 0;
   let _schemeReqSeq = 0;
+  let _confirmedLayout = null;
+  let _confirmedScheme = null;
 
   function _normalizeScheme(scheme) {
     return scheme === "light" || scheme === "dark" || scheme === "light dark" ? scheme : "light dark";
   }
 
   function switchView(viewId) {
-    const nextView = VIEW_TITLES[viewId] ? viewId : "studio";
+    const nextView = Object.prototype.hasOwnProperty.call(VIEW_TITLES, viewId) ? viewId : "studio";
     state.view = nextView;
     if (nextView !== "assets") {
       state.pendingUploadReturnToStudio = false;
@@ -28,7 +30,7 @@
     });
     $$(".view-pane").forEach((p) => { p.hidden = p.id !== `view-${nextView}`; });
     const titleEl = $("#active-view-title");
-    if (titleEl) titleEl.textContent = VIEW_TITLES[nextView] || "创作台";
+    if (titleEl) titleEl.textContent = Object.prototype.hasOwnProperty.call(VIEW_TITLES, nextView) ? VIEW_TITLES[nextView] : "创作台";
     const layoutSwitch = $("#titlebar-layout-switch");
     if (layoutSwitch) layoutSwitch.hidden = nextView !== "studio";
     if (nextView === "works") renderWorksView();
@@ -54,17 +56,30 @@
 
   function setStudioLayout(layout, save = true) {
     if (save && typeof ensureBootReady === "function" && !ensureBootReady()) return;
-    const prev = state.layout;
     const valid = layout === "workbench" ? "workbench" : "chat";
+    const confirmedFallback = _confirmedLayout || (serverSettings.layout === "workbench" ? "workbench" : (state.layout === "workbench" ? "workbench" : "chat"));
     const seq = ++_layoutReqSeq;
     state.layout = valid;
+    if (!save) _confirmedLayout = valid;
     const studioView = $("#view-studio");
     if (studioView) studioView.dataset.layout = valid;
-    $$("#titlebar-layout-switch .mini-seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.layout === valid));
+    $$("#titlebar-layout-switch .mini-seg-btn").forEach((b) => {
+      const active = b.dataset.layout === valid;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-pressed", String(active));
+    });
     $$("[data-layout-card]").forEach((c) => c.classList.toggle("active", c.dataset.layoutCard === valid));
     if (save) {
-      persistSettingPatch({ layout: valid }, () => {
-        if (seq === _layoutReqSeq) setStudioLayout(prev, false);
+      Promise.resolve(persistSettingPatch({ layout: valid }, (prevConfirmed) => {
+        if (seq === _layoutReqSeq) {
+          const rb = (typeof getConfirmedSetting === "function" ? getConfirmedSetting("layout") : null)
+            || _confirmedLayout
+            || prevConfirmed?.layout
+            || confirmedFallback;
+          setStudioLayout(rb, false);
+        }
+      })).then((ok) => {
+        if (ok && seq === _layoutReqSeq) _confirmedLayout = valid;
       });
     }
   }
@@ -80,9 +95,10 @@
 
   function applyScheme(scheme, save = false, { broadcast = true } = {}) {
     if (save && typeof ensureBootReady === "function" && !ensureBootReady()) return;
-    const prev = getCurrentScheme();
+    const confirmedFallback = _confirmedScheme || getCurrentScheme();
     const valid = _normalizeScheme(scheme);
     const seq = ++_schemeReqSeq;
+    if (!save) _confirmedScheme = valid;
     const meta = document.querySelector('meta[name="color-scheme"]');
     if (meta) meta.content = valid;
     try {
@@ -92,19 +108,31 @@
     if (!save && serverSettings && typeof serverSettings === "object") {
       serverSettings.color_scheme = valid;
     }
-    $$("#setting-scheme-seg .mini-seg-btn").forEach((b) => b.classList.toggle("active", b.dataset.scheme === valid));
+    $$("#setting-scheme-seg .mini-seg-btn").forEach((b) => {
+      const active = b.dataset.scheme === valid;
+      b.classList.toggle("active", active);
+      b.setAttribute("aria-pressed", String(active));
+    });
     if (broadcast && typeof broadcastSyncEvent === "function") {
       broadcastSyncEvent("scheme_changed", { scheme: valid });
     }
     if (save) {
-      persistSettingPatch({ color_scheme: valid }, () => {
-        if (seq === _schemeReqSeq) applyScheme(prev, false, { broadcast: true });
+      Promise.resolve(persistSettingPatch({ color_scheme: valid }, (prevConfirmed) => {
+        if (seq === _schemeReqSeq) {
+          const rb = (typeof getConfirmedSetting === "function" ? getConfirmedSetting("color_scheme") : null)
+            || _confirmedScheme
+            || prevConfirmed?.color_scheme
+            || confirmedFallback;
+          applyScheme(rb, false, { broadcast: true });
+        }
+      })).then((ok) => {
+        if (ok && seq === _schemeReqSeq) _confirmedScheme = valid;
       });
     }
   }
 
   function switchSettingsTab(tabId) {
-    const validTab = SETTINGS_META[tabId] ? tabId : "general";
+    const validTab = Object.prototype.hasOwnProperty.call(SETTINGS_META, tabId) ? tabId : "general";
     state.activeSettingsTab = validTab;
     const searchEl = $("#settings-search");
     if (searchEl) searchEl.value = "";
@@ -113,7 +141,7 @@
     $$(".settings-nav-item").forEach((b) => b.classList.toggle("active", b.dataset.settingsTab === validTab));
     $$(".settings-pane").forEach((p) => { p.hidden = p.dataset.settingsPane !== validTab; });
     $$(".settings-block").forEach((blk) => { blk.hidden = false; });
-    const meta = SETTINGS_META[validTab] || SETTINGS_META.general;
+    const meta = Object.prototype.hasOwnProperty.call(SETTINGS_META, validTab) ? SETTINGS_META[validTab] : SETTINGS_META.general;
     const titleEl = $("#settings-section-title");
     const descEl = $("#settings-section-desc");
     if (titleEl) titleEl.textContent = meta.title;

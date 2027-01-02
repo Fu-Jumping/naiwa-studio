@@ -33,14 +33,16 @@ _URL_IN_TEXT_RE = re.compile(
     re.IGNORECASE,
 )
 _SENSITIVE_QUERY_KEYS = frozenset({"key", "api_key", "apikey", "api-key", "access_token", "token"})
-_ASCII_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-|:,./+]{6,}$")
+_ASCII_TOKEN_RE = re.compile(r"^[A-Za-z0-9_\-|:,./+;，；]{6,}$")
 _GEMINI_MODEL_PATH_RE = re.compile(
-    r"/models/([A-Za-z0-9._-]+):(?:stream)?(?:generatecontent|predict|embedcontent)",
+    r"/models/([A-Za-z0-9._-]+):(?:stream)?(?:generatecontent|generateimages|predict|embedcontent)",
     re.IGNORECASE,
 )
 _CURL_LEAF_PATTERNS: tuple[str, ...] = (
     r"/services/aigc/video-generation/video-synthesis",
+    r"/services/aigc/image2video/video-synthesis",
     r"/services/aigc/multimodal-generation/generation",
+    r"/services/aigc/image2image/image-synthesis",
     r"/services/aigc/text2image/image-synthesis",
     r"/images/edits",
     r"/images/generations",
@@ -49,7 +51,7 @@ _CURL_LEAF_PATTERNS: tuple[str, ...] = (
     r"/video_generation",
     r"/videos/generations",
     r"/videos",
-    r"/models/[A-Za-z0-9._-]+:(?:stream)?(?:generatecontent|predict|embedcontent)",
+    r"/models/[A-Za-z0-9._-]+:(?:stream)?(?:generatecontent|generateimages|predict|embedcontent)",
     r"/models",
 )
 _CURL_SKIP_VALUE_FLAGS = frozenset(
@@ -92,6 +94,11 @@ _CURL_SKIP_VALUE_FLAGS = frozenset(
         "--interface",
         "--noproxy",
         "--retry",
+        "--doh-url",
+        "--upload-file",
+        "-T",
+        "--max-redirs",
+        "--limit-rate",
     }
 )
 _MAX_IMPORT_JSON_BYTES = 256 * 1024
@@ -160,6 +167,7 @@ def _extract_and_strip_query_secrets(
     raw = (url or "").strip()
     if not raw or _CTRL_CHAR_RE.search(raw) or "?" not in raw:
         return raw, api_key, auth_mode
+    has_exact_hash = raw.endswith("#")
     try:
         parsed = urllib.parse.urlsplit(raw)
     except ValueError:
@@ -181,6 +189,8 @@ def _extract_and_strip_query_secrets(
     cleaned = urllib.parse.urlunsplit(
         (parsed.scheme, parsed.netloc, parsed.path, urllib.parse.urlencode(kept_q), parsed.fragment)
     )
+    if has_exact_hash and not parsed.fragment:
+        cleaned += "#"
     return cleaned, eff_key, eff_auth
 
 
@@ -191,9 +201,29 @@ def _strip_env_inline_comment(val: str) -> str:
         return ""
     if s[0] in ('"', "'"):
         q = s[0]
-        end = s.find(q, 1)
-        if end != -1:
-            return s[1:end].strip()
+        if q == '"':
+            out: list[str] = []
+            i = 1
+            n = len(s)
+            while i < n:
+                ch = s[i]
+                if ch == "\\" and i + 1 < n:
+                    nxt = s[i + 1]
+                    if nxt in ('"', "\\"):
+                        out.append(nxt)
+                    else:
+                        out.append(ch)
+                        out.append(nxt)
+                    i += 2
+                    continue
+                if ch == '"':
+                    return "".join(out).strip()
+                out.append(ch)
+                i += 1
+        else:
+            end = s.find(q, 1)
+            if end != -1:
+                return s[1:end].strip()
     m = re.search(r"\s+#", s)
     if m:
         s = s[: m.start()].rstrip()
@@ -209,38 +239,85 @@ def _strip_markdown_fences(text: str) -> str:
     return "\n".join(lines).strip()
 
 
-def sanitize_api_key(raw: str) -> dict[str, Any]:
+def sanitize_api_key(raw: str, key_pool_mode: str = "client_rotate") -> dict[str, Any]:
     """Strip whitespace/zero-width/full-width chars, normalize multi-key delimiters & auth prefixes, flag non-ASCII."""
     orig = str(raw or "")
-    cleaned = orig.strip().strip('"').strip("'")
+    cleaned = orig.strip()
+    while len(cleaned) >= 2 and cleaned[0] == cleaned[-1] and cleaned[0] in ('"', "'"):
+        cleaned = cleaned[1:-1].strip()
+    mode = (key_pool_mode or "client_rotate").strip().lower()
     had_ws = False
     had_pool_norm = False
+    had_prefix = False
     if "\r" in cleaned or "\n" in cleaned or _ZERO_WIDTH_RE.search(cleaned) or _FULLWIDTH_SPACE_RE.search(cleaned):
         had_ws = True
     cleaned = _ZERO_WIDTH_RE.sub("", cleaned)
     cleaned = _FULLWIDTH_SPACE_RE.sub("", cleaned)
 
-    # Convert internal newlines/CN commas/semicolons into comma pool separator instead of silently gluing keys together
-    if re.search(r"[\r\n]+", cleaned) or any(sep in cleaned for sep in ("，", ";", "；")):
-        cleaned = re.sub(r"[\r\n]+", ",", cleaned)
-        cleaned = cleaned.replace("，", ",").replace("；", ",").replace(";", ",")
-        had_pool_norm = True
-        had_ws = True
+    if mode != "raw_passthrough":
+        # Split on unescaped pool separators while honoring `\,` / `\\` / `\;` escapes (aligned with split_key_pool)
+        seps = {",", "，", ";", "；", "\r", "\n"}
+        non_comma_seps = {"，", ";", "；", "\r", "\n"}
+        escapable = {"\\", ",", "，", ";", "；"}
+        raw_items: list[str] = []
+        buf: list[str] = []
+        saw_unescaped_sep = False
+        i = 0
+        n = len(cleaned)
+        while i < n:
+            ch = cleaned[i]
+            if ch == "\\" and i + 1 < n and cleaned[i + 1] in escapable:
+                buf.append(ch)
+                buf.append(cleaned[i + 1])
+                i += 2
+                continue
+            if ch in seps:
+                saw_unescaped_sep = True
+                if ch in non_comma_seps:
+                    had_pool_norm = True
+                    had_ws = True
+                raw_items.append("".join(buf))
+                buf = []
+                i += 1
+                continue
+            buf.append(ch)
+            i += 1
+        raw_items.append("".join(buf))
 
-    cleaned = cleaned.strip()
-    had_prefix = False
-    next_cleaned = re.sub(r"^(?:(?:bearer|key|token)[\s\u00a0\u3000]+)+", "", cleaned, flags=re.IGNORECASE)
-    if next_cleaned != cleaned:
-        had_prefix = True
-        cleaned = next_cleaned.strip()
-    cleaned = re.sub(r"\t+", "", cleaned).strip()
-
-    if "," in cleaned:
-        parts = [p.strip() for p in cleaned.split(",") if p.strip()]
-        norm_pool = ",".join(parts)
-        if norm_pool != cleaned:
+        norm_items: list[str] = []
+        for item in raw_items:
+            part = item.strip()
+            if not part:
+                if saw_unescaped_sep:
+                    had_ws = True
+                continue
+            next_part = re.sub(r"^(?:(?:bearer|key|token)[\s\u00a0\u3000]+)+", "", part, flags=re.IGNORECASE)
+            if next_part != part:
+                had_prefix = True
+                part = next_part.strip()
+            if "\t" in part:
+                part = re.sub(r"\t+", "", part).strip()
+                had_ws = True
+            if part != item:
+                had_ws = True
+            if part:
+                norm_items.append(part)
+        norm_pool = ",".join(norm_items)
+        if norm_pool != cleaned and not had_pool_norm and not had_prefix:
             had_ws = True
-            cleaned = norm_pool
+        cleaned = norm_pool
+    else:
+        part = cleaned
+        next_part = re.sub(r"^(?:(?:bearer|key|token)[\s\u00a0\u3000]+)+", "", part, flags=re.IGNORECASE)
+        if next_part != part:
+            had_prefix = True
+            part = next_part.strip()
+        if "\t" in part:
+            part = re.sub(r"\t+", "", part).strip()
+            had_ws = True
+        if part != cleaned and not had_prefix:
+            had_ws = True
+        cleaned = part
 
     bad_chars: list[dict[str, Any]] = []
     for idx, ch in enumerate(cleaned):
@@ -282,12 +359,7 @@ def _redact_url_for_warning(url: str) -> str:
             netloc = "***@" + netloc.rsplit("@", 1)[1]
         if parsed.query:
             red_q = [
-                (
-                    qk,
-                    "***"
-                    if (qk.lower() in _SENSITIVE_QUERY_KEYS or qk.lower() in ("sig", "signature"))
-                    else qv,
-                )
+                (qk, qv if qk.lower() == "api-version" else "***")
                 for qk, qv in urllib.parse.parse_qsl(parsed.query, keep_blank_values=True)
             ]
             query = urllib.parse.urlencode(red_q, safe="*")
@@ -327,8 +399,11 @@ def sanitize_base_url(raw: str, *, exact_url: bool = False) -> dict[str, Any]:
         if orig.endswith("#"):
             warnings.append("已识别末尾 # 号，将严格按原样直连，不自动拼接后缀。")
         else:
-            safe_disp = _redact_url_for_warning(norm) or norm
-            warnings.append(f"已自动修正接口地址为：{safe_disp}")
+            safe_disp = _redact_url_for_warning(norm)
+            if safe_disp:
+                warnings.append(f"已自动修正接口地址为：{safe_disp}")
+            else:
+                warnings.append("已自动修正接口地址格式。")
     return {"url": norm, "exact_url": is_exact, "warnings": warnings}
 
 
@@ -344,6 +419,10 @@ def _infer_protocol_and_auth(url: str, model: str, auth_hint: str = "") -> tuple
     host_low = (parsed.hostname or "").strip().rstrip(".").lower()
     path_low = (parsed.path or "").lower()
     low_m = (model or "").lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
 
     if host_low == "openrouter.ai" or host_low.endswith(".openrouter.ai"):
         return "openai_chat", "bearer"
@@ -374,11 +453,21 @@ def _infer_protocol_and_auth(url: str, model: str, auth_hint: str = "") -> tuple
         return "bfl_flux", "x_key"
     if host_low == "fal.run" or host_low.endswith(".fal.run") or host_low == "fal.ai" or host_low.endswith(".fal.ai"):
         return "fal_queue", "key"
+    if host_low == "pollinations.ai" or host_low.endswith(".pollinations.ai"):
+        return "pollinations", ("none" if auth_mode == "auto" else auth_mode)
+    if port == 8188 or path_low.rstrip("/").endswith("/prompt"):
+        return "comfyui", ("none" if auth_mode == "auto" else auth_mode)
+    if host_low == "open.bigmodel.cn" or host_low.endswith(".bigmodel.cn"):
+        return "openai_generations", ("bearer" if auth_mode == "auto" else auth_mode)
     if re.search(r"/chat/completions(?:/|$)", path_low):
         return "openai_chat", auth_mode
     if re.search(r"/images/edits(?:/|$)", path_low):
         return "openai_edits", auth_mode
-    if re.search(r"/images/generations(?:/|$)", path_low) or any(k in low_m for k in ("dall-e-3", "flux", "sd3", "cogview")):
+    if re.search(r"/images/generations(?:/|$)", path_low):
+        return "openai_generations", auth_mode
+    if re.search(r"/v1beta(?:/|$)", path_low) and "/openai" not in path_low:
+        return "gemini_native", ("x_goog_api_key" if auth_mode == "auto" else auth_mode)
+    if any(k in low_m for k in ("dall-e-3", "flux", "sd3", "cogview")):
         return "openai_generations", auth_mode
     if "dall-e-2" in low_m or "gpt-image" in low_m:
         return "openai_edits", auth_mode
@@ -413,8 +502,7 @@ def _decode_bash_ansi_c_quotes(text: str) -> str:
             out.append(bytes(buf).decode("latin-1"))
         buf.clear()
 
-    def _repl(m: re.Match[str]) -> str:
-        inner = m.group(1)
+    def _decode_inner(inner: str) -> str:
         out: list[str] = []
         raw_byte_buf = bytearray()
         i = 0
@@ -466,17 +554,131 @@ def _decode_bash_ansi_c_quotes(text: str) -> str:
         # Re-quote safely as POSIX single-quoted literal for shlex.split
         return "'" + decoded.replace("'", "'\"'\"'") + "'"
 
-    return re.sub(r"\$'((?:\\.|[^'\\])*)'", _repl, text)
-
-
-def _unescape_powershell_quotes(text: str) -> str:
-    """Convert PowerShell backtick escapes so `shlex.split` preserves literal quotes inside `\"...\"`."""
-    out: list[str] = []
+    # Decode `$'...'` in O(N) ONLY outside existing single/double quotes
+    res: list[str] = []
+    in_sq = False
     in_dq = False
     i = 0
     n = len(text)
     while i < n:
         ch = text[i]
+        if in_sq:
+            res.append(ch)
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\" and i + 1 < n:
+                res.append(ch)
+                res.append(text[i + 1])
+                i += 2
+                continue
+            res.append(ch)
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            res.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            res.append(ch)
+            i += 1
+            continue
+        if ch == "\\" and i + 1 < n:
+            res.append(ch)
+            res.append(text[i + 1])
+            i += 2
+            continue
+        if ch == "$" and i + 1 < n and text[i + 1] == "'":
+            j = i + 2
+            found_end = -1
+            while j < n:
+                if text[j] == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if text[j] == "'":
+                    found_end = j
+                    break
+                j += 1
+            if found_end != -1:
+                res.append(_decode_inner(text[i + 2 : found_end]))
+                i = found_end + 1
+                continue
+            res.append(text[i:])
+            break
+        res.append(ch)
+        i += 1
+    return "".join(res)
+
+
+def _has_powershell_doubled_quotes(text: str) -> bool:
+    """Detect PowerShell doubled-quote JSON strings such as `-d \"{""model"":""flux""}\"` outside single quotes."""
+    in_sq = False
+    in_dq = False
+    dq_start = -1
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\" and i + 1 < n and text[i + 1] in ('"', "\\"):
+                i += 2
+                continue
+            if ch == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    # Two consecutive quotes inside a double-quoted token with JSON punctuation indicates PS `""`
+                    prev_ch = text[i - 1] if i > dq_start + 1 else ""
+                    next_ch = text[i + 2] if i + 2 < n else ""
+                    if prev_ch in ("{", ":", ",", "[") or next_ch in ("}", ":", ",", "]"):
+                        return True
+                    i += 2
+                    continue
+                in_dq = False
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+        elif ch == '"':
+            in_dq = True
+            dq_start = i
+        i += 1
+    return False
+
+
+def _unescape_powershell_quotes(text: str) -> str:
+    """Convert PowerShell backtick and doubled-quote escapes while leaving `'...'` single-quoted literals untouched."""
+    out: list[str] = []
+    in_dq = False
+    in_sq = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_sq:
+            if ch == "'":
+                if i + 1 < n and text[i + 1] == "'":
+                    out.append("'\"'\"'")
+                    i += 2
+                    continue
+                in_sq = False
+            out.append(ch)
+            i += 1
+            continue
+        if not in_dq and ch == "'":
+            in_sq = True
+            out.append(ch)
+            i += 1
+            continue
         if ch == "`" and i + 1 < n:
             j = i + 1
             while j < n and text[j] in (" ", "\t"):
@@ -498,8 +700,100 @@ def _unescape_powershell_quotes(text: str) -> str:
                 out.append("`")
                 i += 2
                 continue
-        if ch == '"' and (i == 0 or text[i - 1] != "\\"):
-            in_dq = not in_dq
+        if in_dq:
+            if ch == '"' and i + 1 < n and text[i + 1] == '"':
+                out.append(r'\"')
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+                out.append('"')
+                i += 1
+                continue
+            if ch == "\\":
+                # Backslash is always literal in PowerShell `"..."`; escape it so POSIX shlex preserves it
+                out.append("\\\\")
+                i += 1
+                continue
+            out.append(ch)
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            out.append('"')
+            i += 1
+            continue
+        out.append(ch)
+        i += 1
+    return "".join(out)
+
+
+def _has_unquoted_cmd_caret_escape(text: str) -> bool:
+    """Return True when CMD-style `^<special>` appears outside POSIX `'...'` and bare `"..."` strings."""
+    in_sq = False
+    in_dq = False
+    i = 0
+    n = len(text)
+    specials = "\"'{}&|<>%\\^"
+    while i < n:
+        ch = text[i]
+        if in_sq:
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if in_dq:
+            if ch == "\\" and i + 1 < n:
+                i += 2
+                continue
+            if ch == '"':
+                in_dq = False
+            i += 1
+            continue
+        if ch == "'":
+            in_sq = True
+            i += 1
+            continue
+        if ch == '"':
+            in_dq = True
+            i += 1
+            continue
+        if ch == "^" and i + 1 < n and text[i + 1] in specials:
+            return True
+        i += 1
+    return False
+
+
+def _unescape_cmd_carets(text: str) -> str:
+    """Unescape CMD caret continuations and escapes while skipping single-quoted Bash tokens."""
+    out: list[str] = []
+    in_sq = False
+    i = 0
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_sq:
+            out.append(ch)
+            if ch == "'":
+                in_sq = False
+            i += 1
+            continue
+        if ch == "'" and (i == 0 or text[i - 1] in (" ", "\t", "\r", "\n", "=")):
+            in_sq = True
+            out.append(ch)
+            i += 1
+            continue
+        if ch == "^" and i + 1 < n:
+            j = i + 1
+            while j < n and text[j] in (" ", "\t"):
+                j += 1
+            if j < n and text[j] in ("\r", "\n"):
+                out.append(" ")
+                i = j + (2 if (text[j] == "\r" and j + 1 < n and text[j + 1] == "\n") else 1)
+                continue
+            out.append(text[i + 1])
+            i += 2
+            continue
         out.append(ch)
         i += 1
     return "".join(out)
@@ -507,26 +801,36 @@ def _unescape_powershell_quotes(text: str) -> str:
 
 def _normalize_curl_shell_syntax(text: str) -> str:
     cleaned = _strip_markdown_fences(text.strip())
-    # Drop leading comment lines before checking prompt prefix
-    lines = [ln for ln in cleaned.splitlines() if not ln.strip().startswith("#")]
-    cleaned = "\n".join(lines).strip()
+    # Drop only leading comment/blank lines before checking prompt prefix
+    raw_lines = cleaned.splitlines()
+    start_idx = 0
+    while start_idx < len(raw_lines):
+        st = raw_lines[start_idx].strip()
+        if not st or st.startswith("#"):
+            start_idx += 1
+        else:
+            break
+    cleaned = "\n".join(raw_lines[start_idx:]).strip()
     cleaned = re.sub(r"^\$\s+", "", cleaned)
 
-    is_powershell = bool(re.search(r"`(?:[ \t]*\r?\n|\"|'|`)", cleaned))
-    is_cmd = (not is_powershell) and bool(
-        re.search(r"\^[ \t]*\r?\n", cleaned)
-        or re.search(r"\^[\"'{}&|<>%\\^]", cleaned)
+    is_powershell = bool(
+        re.search(r"`(?:[ \t]*\r?\n|\"|'|`)", cleaned)
+        or _has_powershell_doubled_quotes(cleaned)
+    )
+    has_cmd_cont = bool(re.search(r"\^[ \t]*\r?\n", cleaned))
+    has_posix_sq = bool(re.search(r"(?:^|[\s=])'[^'\r\n]*'", cleaned))
+    is_cmd = (not is_powershell) and (
+        has_cmd_cont or ((not has_posix_sq) and _has_unquoted_cmd_caret_escape(cleaned))
     )
 
     if is_powershell:
         cleaned = _unescape_powershell_quotes(cleaned)
     if is_cmd:
-        cleaned = re.sub(r"\^[ \t]*\r?\n", " ", cleaned)
-        # Replace CMD caret escapes (`^^` -> `^`, `^X` -> `X`)
-        cleaned = re.sub(r"\^(.)", lambda m: m.group(1), cleaned)
+        cleaned = _unescape_cmd_carets(cleaned)
 
     cleaned = re.sub(r"\\[ \t]*\r?\n", " ", cleaned)
-    cleaned = _decode_bash_ansi_c_quotes(cleaned)
+    if not is_powershell and not is_cmd:
+        cleaned = _decode_bash_ansi_c_quotes(cleaned)
     return cleaned
 
 
@@ -704,11 +1008,27 @@ def _parse_curl(text: str) -> dict[str, Any]:
                     auth_mode = "pruna_model" if model else "apikey"
             continue
 
-        if tok in ("-F", "--form") and i + 1 < len(tokens):
+        saw_form = False
+        is_form_string = False
+        fval = ""
+        if tok in ("-F", "--form", "--form-string") and i + 1 < len(tokens):
+            is_form_string = tok == "--form-string"
             fval = tokens[i + 1]
             i += 2
+            saw_form = True
+        elif tok.startswith(("--form=", "--form-string=")):
+            is_form_string = tok.startswith("--form-string=")
+            fval = tok.split("=", 1)[1]
+            i += 1
+            saw_form = True
+        if saw_form:
             if fval.lower().startswith("model=") and not model:
-                model = fval.split("=", 1)[1].strip().strip('"').strip("'")
+                raw_part = fval.split("=", 1)[1]
+                if not is_form_string:
+                    raw_part = raw_part.split(";", 1)[0]
+                raw_mv = raw_part.strip().strip('"').strip("'")
+                if raw_mv and not raw_mv.startswith(("@", "<")):
+                    model = raw_mv
             continue
         if tok in ("-d", "--data", "--data-raw", "--data-binary", "--data-urlencode", "--json") and i + 1 < len(tokens):
             bval = tokens[i + 1]
@@ -741,31 +1061,37 @@ def _parse_curl(text: str) -> dict[str, Any]:
 
     # Extract `?key=` and ALWAYS strip sensitive query secrets from api_base
     raw_url_for_infer = url
+    orig_api_key, orig_auth_mode = api_key, auth_mode
     stripped_url, api_key, auth_mode = _extract_and_strip_query_secrets(url, api_key, auth_mode)
 
+    is_exact_curl = False
     clean_base = stripped_url
     if stripped_url and not _CTRL_CHAR_RE.search(stripped_url):
         try:
             parsed_u = urllib.parse.urlsplit(stripped_url)
+            is_exact_curl = stripped_url.endswith("#") and not parsed_u.fragment
             if parsed_u.scheme:
                 path_u = parsed_u.path or ""
                 # Extract Gemini model name from `/models/<name>:generateContent` before stripping!
                 m_gem = _GEMINI_MODEL_PATH_RE.search(path_u)
                 if m_gem and not model:
                     model = m_gem.group(1)
-                for pat in _CURL_LEAF_PATTERNS:
-                    m_leaf = re.search(rf"({pat})(?:/|$)", path_u, flags=re.IGNORECASE)
-                    if m_leaf:
-                        path_u = path_u[: m_leaf.start()]
-                        break
-                clean_base = urllib.parse.urlunsplit(
-                    (parsed_u.scheme, parsed_u.netloc, path_u, parsed_u.query, parsed_u.fragment)
-                )
+                if not is_exact_curl:
+                    for pat in _CURL_LEAF_PATTERNS:
+                        m_leaf = re.search(rf"({pat})(?:/|$)", path_u, flags=re.IGNORECASE)
+                        if m_leaf:
+                            path_u = path_u[: m_leaf.start()]
+                            break
+                    clean_base = urllib.parse.urlunsplit(
+                        (parsed_u.scheme, parsed_u.netloc, path_u, parsed_u.query, parsed_u.fragment)
+                    )
         except ValueError:
             clean_base = stripped_url
 
-    base_info = sanitize_base_url(clean_base)
+    base_info = sanitize_base_url(clean_base, exact_url=is_exact_curl)
     safe_u, url_warn = _validate_imported_url(base_info["url"])
+    if not safe_u:
+        api_key, auth_mode = orig_api_key, orig_auth_mode
     key_info = sanitize_api_key(api_key)
     model = _sanitize_model_name(model)
     # Never infer protocol from an unsafe/blocked URL!
@@ -839,11 +1165,14 @@ def _extract_from_json_dict(source_type: str, obj: dict[str, Any]) -> dict[str, 
             raw_model = first_m.strip()
 
     raw_model = _sanitize_model_name(raw_model)
-    stripped_base, raw_key, auth_hint = _extract_and_strip_query_secrets(raw_base, raw_key, "auto")
+    orig_key = raw_key
+    stripped_base, ext_key, auth_hint = _extract_and_strip_query_secrets(raw_base, raw_key, "auto")
     base_info = sanitize_base_url(stripped_base)
     safe_u, url_warn = _validate_imported_url(base_info["url"])
-    key_info = sanitize_api_key(raw_key)
-    proto, auth_mode = _infer_protocol_and_auth(safe_u, raw_model, auth_hint)
+    eff_key = ext_key if safe_u else orig_key
+    eff_auth_hint = auth_hint if safe_u else "auto"
+    key_info = sanitize_api_key(eff_key)
+    proto, auth_mode = _infer_protocol_and_auth(safe_u, raw_model, eff_auth_hint)
     warns = (base_info["warnings"] if safe_u else []) + ([url_warn] if url_warn else []) + key_info["warnings"]
     return {
         "source_type": source_type,
@@ -1025,11 +1354,14 @@ def parse_cloud_import_text(raw_text: str) -> dict[str, Any]:
             or ""
         )
         raw_model = _sanitize_model_name(raw_model)
-        stripped_base, raw_key, auth_hint = _extract_and_strip_query_secrets(raw_base, raw_key, "auto")
+        orig_key = raw_key
+        stripped_base, ext_key, auth_hint = _extract_and_strip_query_secrets(raw_base, raw_key, "auto")
         base_info = sanitize_base_url(stripped_base)
         safe_u, url_warn = _validate_imported_url(base_info["url"])
-        key_info = sanitize_api_key(raw_key)
-        proto, auth_mode = _infer_protocol_and_auth(safe_u, raw_model, auth_hint)
+        eff_key = ext_key if safe_u else orig_key
+        eff_auth_hint = auth_hint if safe_u else "auto"
+        key_info = sanitize_api_key(eff_key)
+        proto, auth_mode = _infer_protocol_and_auth(safe_u, raw_model, eff_auth_hint)
         warns = (base_info["warnings"] if safe_u else []) + ([url_warn] if url_warn else []) + key_info["warnings"]
         return {
             "source_type": "env",
@@ -1051,14 +1383,21 @@ def parse_cloud_import_text(raw_text: str) -> dict[str, Any]:
     joined_plain = "\n".join(cleaned_lines)
     url_match = _URL_IN_TEXT_RE.search(joined_plain)
     raw_base = _trim_plain_url_tail(url_match.group(0)) if url_match else ""
-    if not raw_base and re.search(r"(?:javascript|file|data):", joined_plain, flags=re.IGNORECASE):
-        bad_m = re.search(r"(?:javascript|file|data):[^\s'\"<>]+", joined_plain, flags=re.IGNORECASE)
+    if not raw_base and re.search(r"(?:javascript|file|data|ftp|gopher):", joined_plain, flags=re.IGNORECASE):
+        bad_m = re.search(r"(?:javascript|file|data|ftp|gopher):[^\s'\"<>]+", joined_plain, flags=re.IGNORECASE)
         if bad_m:
             raw_base = bad_m.group(0)
     raw_key = ""
     fallback_candidates: list[str] = []
     for ln in cleaned_lines:
-        km = re.search(r"(?:api[\s_-]*key|密钥|令牌|token|secret)\s*[:：]\s*([^\s，。；（）()【】\[\]]+)", ln, flags=re.IGNORECASE)
+        km = re.search(
+            r"(?:authorization|api[\s_-]*key|密钥|令牌|token|secret)\s*[:：]\s*"
+            r"(?:(?:bearer|key|token)[ \t]+)*"
+            r"([^\s，。；,;（）()【】\[\]]+"
+            r"(?:[ \t]*[,，;；][ \t]*(?:(?:bearer|key|token)[ \t]+)*[^\s，。；,;（）()【】\[\]\u4e00-\u9fff]+)*)",
+            ln,
+            flags=re.IGNORECASE,
+        )
         if km and km.group(1).strip():
             raw_key = km.group(1).strip()
             break
@@ -1066,24 +1405,29 @@ def parse_cloud_import_text(raw_text: str) -> dict[str, Any]:
             continue
         if re.match(r"^(?:接口地址|地址|base[\s_-]*url|url|endpoint)\s*[:：]", ln, flags=re.IGNORECASE):
             continue
-        # Skip obvious Chinese/intro prose lines ending with colon
-        if ln.endswith((":", "：")) or any(ord(ch) > 127 for ch in ln):
+        # Skip obvious Chinese/intro prose lines ending with colon (allow CJK comma/semicolon & zero-width/full-width chars)
+        ln_check = _FULLWIDTH_SPACE_RE.sub("", _ZERO_WIDTH_RE.sub("", ln))
+        if ln_check.endswith((":", "：")) or any(ord(ch) > 127 and ch not in "，；" for ch in ln_check):
             continue
         fallback_candidates.append(ln)
     if not raw_key:
         for cand in fallback_candidates:
-            if _ASCII_TOKEN_RE.match(cand.strip()):
+            cand_check = _FULLWIDTH_SPACE_RE.sub("", _ZERO_WIDTH_RE.sub("", cand)).strip()
+            if _ASCII_TOKEN_RE.match(cand_check):
                 raw_key = cand.strip()
                 break
         if not raw_key and fallback_candidates:
             raw_key = fallback_candidates[0]
     if not raw_base and not raw_key:
         raise ValueError("未能从粘贴文本中识别出接口地址或密钥。")
-    stripped_base, raw_key, auth_hint = _extract_and_strip_query_secrets(raw_base, raw_key, "auto")
+    orig_key = raw_key
+    stripped_base, ext_key, auth_hint = _extract_and_strip_query_secrets(raw_base, raw_key, "auto")
     base_info = sanitize_base_url(stripped_base)
     safe_u, url_warn = _validate_imported_url(base_info["url"])
-    key_info = sanitize_api_key(raw_key)
-    proto, auth_mode = _infer_protocol_and_auth(safe_u, "", auth_hint)
+    eff_key = ext_key if safe_u else orig_key
+    eff_auth_hint = auth_hint if safe_u else "auto"
+    key_info = sanitize_api_key(eff_key)
+    proto, auth_mode = _infer_protocol_and_auth(safe_u, "", eff_auth_hint)
     warns = (base_info["warnings"] if safe_u else []) + ([url_warn] if url_warn else []) + key_info["warnings"]
     return {
         "source_type": "plain_text",

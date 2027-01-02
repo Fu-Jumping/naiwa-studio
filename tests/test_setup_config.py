@@ -9,6 +9,7 @@ import unittest
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Any
 from unittest import mock
 
 import requests
@@ -62,6 +63,19 @@ class _MockCloudAPIHandler(BaseHTTPRequestHandler):
 
 class TestSetupConfiguration(unittest.TestCase):
     def setUp(self) -> None:
+        from app import logging_setup
+
+        with logging_setup._LOCK:
+            orig_secrets = set(logging_setup._SECRETS)
+
+        def _restore_secrets() -> None:
+            with logging_setup._LOCK:
+                logging_setup._SECRETS.clear()
+                logging_setup._SECRETS.update(orig_secrets)
+
+        self.addCleanup(_restore_secrets)
+        self.addCleanup(lambda: setattr(_MockCloudAPIHandler, "mode", "ok"))
+
         self._tmp = tempfile.TemporaryDirectory()
         self.data_dir = Path(self._tmp.name) / "studio_data"
         self.server = create_server(host="127.0.0.1", port=0, repo_root=REPO_ROOT, data_dir=self.data_dir)
@@ -347,7 +361,6 @@ class TestSetupConfiguration(unittest.TestCase):
 
         # --- M11: _win_drive_type checked BEFORE Path.exists() for remote drives ---
         probed_exists: list[str] = []
-        orig_exists = Path.exists
 
         def _track_exists(p_self: Path) -> bool:
             probed_exists.append(str(p_self))
@@ -369,7 +382,6 @@ class TestSetupConfiguration(unittest.TestCase):
             setup_manager.find_qil_executable(None, app_dir=Path(self._tmp.name))
             setup_manager._detect_disk_recommendation(REPO_ROOT)
         self.assertNotIn("Z:\\", probed_exists)
-        _ = orig_exists  # keep reference clarity
 
         # --- M11: _is_safe_models_dir blocks UNC, DRIVE_REMOTE, and symlink ancestors ---
         self.assertFalse(setup_manager._is_safe_models_dir(r"\\evil-server\share\models"))
@@ -417,14 +429,17 @@ class TestSetupConfiguration(unittest.TestCase):
 
         runner = setup_manager.LocalSetupRunner()
         models_dst = Path(self._tmp.name) / "models_l18"
-        with mock.patch.object(setup_manager.subprocess, "Popen", side_effect=_redirect_popen):
-            runner.start(Path(self._tmp.name) / "qil.exe", models_dir=str(models_dst))
-            deadline = time.time() + 5.0
-            while time.time() < deadline:
-                st = runner.get_status()
-                if st["status"] in ("completed", "failed", "cancelled"):
-                    break
-                time.sleep(0.05)
+        try:
+            with mock.patch.object(setup_manager.subprocess, "Popen", side_effect=_redirect_popen):
+                runner.start(Path(self._tmp.name) / "qil.exe", models_dir=str(models_dst))
+                deadline = time.time() + 5.0
+                while time.time() < deadline:
+                    st = runner.get_status()
+                    if st["status"] in ("completed", "failed", "cancelled"):
+                        break
+                    time.sleep(0.05)
+        finally:
+            runner.shutdown(timeout=2.0)
         final_st = runner.get_status()
         self.assertEqual(final_st["status"], "completed")
         self.assertIn("中文权重测试", final_st["lastLine"])
@@ -457,6 +472,14 @@ class TestSetupConfiguration(unittest.TestCase):
         (dir_b / "vae" / "qwen_image_2.1_vae_bf16.safetensors").write_bytes(b"vae")
         # .part file must NOT count as ready
         (dir_a / "diffusion_models" / "qwen_image_2.1_int8_convrot.safetensors.part").write_bytes(b"partial")
+
+        stub_sdcpp_specs = {
+            k: {**v, "expected_bytes": 3}
+            for k, v in setup_manager.SDCPP_MODEL_FILES.items()
+        }
+        sdcpp_spec_patch = mock.patch.dict(setup_manager.SDCPP_MODEL_FILES, stub_sdcpp_specs)
+        sdcpp_spec_patch.start()
+        self.addCleanup(sdcpp_spec_patch.stop)
 
         found = setup_manager.inspect_sdcpp_models([dir_a, dir_b])
         self.assertTrue(found["ready"])
@@ -626,6 +649,8 @@ class TestSetupConfiguration(unittest.TestCase):
         dl_port = dl_srv.server_address[1]
         dl_thread = threading.Thread(target=dl_srv.serve_forever, daemon=True)
         dl_thread.start()
+        runner: setup_manager.LocalSetupRunner | None = None
+        cancel_runner: setup_manager.LocalSetupRunner | None = None
         try:
             install_root = tmp_path / "sdcpp_install"
             # Seed a partial `.part` file for DiT to verify genuine HTTP 206 resume!
@@ -666,6 +691,34 @@ class TestSetupConfiguration(unittest.TestCase):
             )
             self.assertTrue(any("bytes=100-" in h for h in range_headers_seen), f"Expected HTTP 206 resume, got {range_headers_seen}")
 
+            # Cancellation sub-case: cancelling a running install exits cleanly with status="cancelled"
+            cancel_root = tmp_path / "sdcpp_cancel"
+            cancel_runner = setup_manager.LocalSetupRunner()
+            entered = threading.Event()
+
+            def _slow_dl(*_args: object, **_kwargs: object) -> None:
+                entered.set()
+                cancel_runner._cancel.wait(timeout=5.0)
+                if cancel_runner._cancel.is_set():
+                    raise InterruptedError("cancelled")
+
+            with mock.patch.object(cancel_runner, "_download_file_resumable", side_effect=_slow_dl):
+                cancel_runner.start_sdcpp(
+                    install_dir=str(cancel_root),
+                    source="mirror",
+                    speed="turbo",
+                    zip_url_override=f"http://127.0.0.1:{dl_port}/sd-cli.zip",
+                    zip_expected_bytes=len(zip_bytes),
+                )
+                self.assertTrue(entered.wait(timeout=2.0))
+                self.assertTrue(cancel_runner.cancel())
+                deadline_c = time.time() + 4.0
+                while time.time() < deadline_c:
+                    if cancel_runner.get_status()["status"] in ("completed", "failed", "cancelled"):
+                        break
+                    time.sleep(0.02)
+            self.assertEqual(cancel_runner.get_status()["status"], "cancelled")
+
             # Zip Slip archive must be rejected cleanly
             bad_zip = tmp_path / "evil.zip"
             with zipfile.ZipFile(bad_zip, "w") as zf:
@@ -673,14 +726,17 @@ class TestSetupConfiguration(unittest.TestCase):
             with self.assertRaises(ValueError):
                 setup_manager._extract_sdcpp_zip_safe(bad_zip, tmp_path / "extract_bad")
         finally:
+            if runner is not None:
+                runner.shutdown(timeout=2.0)
+            if cancel_runner is not None:
+                cancel_runner.shutdown(timeout=2.0)
             dl_srv.shutdown()
             dl_srv.server_close()
+            dl_thread.join(timeout=2.0)
 
     def test_stage2_bc01_bc02_bc10_bc12_setup_security_and_cleanup(self) -> None:
         import hashlib
-        import io
         import subprocess
-        import time
         import zipfile
 
         tmp_path = Path(self._tmp.name)
@@ -1205,7 +1261,6 @@ class TestSetupConfiguration(unittest.TestCase):
 
     def test_stage3_setup_manager_probes_checksum_zip_and_runner_seal(self) -> None:
         import gzip
-        import hashlib
         import subprocess
         import sys
         import unicodedata
@@ -1302,19 +1357,37 @@ class TestSetupConfiguration(unittest.TestCase):
             wait_dl = time.time() + 4.0
             while time.time() < wait_dl and not pid_file.exists():
                 time.sleep(0.05)
+            self.assertTrue(pid_file.exists(), "grandchild pid file not created in time")
             gc_pid = int(pid_file.read_text(encoding="utf-8").strip())
             setup_manager.LocalSetupRunner._terminate_proc(parent)
-            time.sleep(0.3)
+            poll_dl = time.time() + 2.5
+            while time.time() < poll_dl and parent.poll() is None:
+                time.sleep(0.03)
             self.assertIsNotNone(parent.poll())
             if os.name == "nt":
-                chk = subprocess.run(["tasklist", "/FI", f"PID eq {gc_pid}"], capture_output=True)
-                # tasklist output is localized (e.g. GBK on zh-CN Windows); decode leniently instead of text=True
-                chk_out = chk.stdout.decode("mbcs", errors="replace")
-                self.assertNotIn(str(gc_pid), chk_out)
+                gc_gone = False
+                gc_dl = time.time() + 2.5
+                while time.time() < gc_dl:
+                    chk = subprocess.run(["tasklist", "/FI", f"PID eq {gc_pid}"], capture_output=True)
+                    chk_out = chk.stdout.decode("mbcs", errors="replace")
+                    if str(gc_pid) not in chk_out:
+                        gc_gone = True
+                        break
+                    time.sleep(0.05)
+                self.assertTrue(gc_gone, f"grandchild pid {gc_pid} still alive")
             else:
                 with self.assertRaises(ProcessLookupError):
                     os.kill(gc_pid, 0)
         finally:
+            if parent.poll() is None:
+                try:
+                    setup_manager.LocalSetupRunner._terminate_proc(parent)
+                except OSError:
+                    pass
+            try:
+                parent.wait(timeout=3.0)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
             if gc_pid:
                 if os.name == "nt":
                     subprocess.run(["taskkill", "/F", "/PID", str(gc_pid)], capture_output=True)
@@ -1498,6 +1571,101 @@ class TestSetupConfiguration(unittest.TestCase):
             ok, _cat, _msg = setup_manager._evaluate_bfl_fal_probe_response("bfl_flux", 422, good_body)
             self.assertTrue(ok, f"Should accept {good_body}")
 
+        # R5-002: dashscope_image 400/404 probes inspect error messages for auth errors, route mismatch, and word-boundary task IDs
+        for code, auth_body in (
+            (400, {"code": "InvalidParameter", "message": "Invalid API-key provided"}),
+            (400, {"code": "InvalidParameter", "message": "API key required"}),
+            (400, {"code": "InvalidParameter", "msg": "Invalid API-key"}),
+            (400, {"code": "InvalidParameter", "error": {"message": "Invalid API-key provided"}}),
+            (400, {"code": "InvalidParameter", "message": "Missing API-key"}),
+            (404, {"code": "TaskNotFound", "message": "Invalid API-key provided"}),
+        ):
+            raw_b = json.dumps(auth_body).encode("utf-8")
+            fake_r = mock.MagicMock(status_code=code, headers={}, content=raw_b, _content=raw_b, _naiwa_decoded=True)
+            with mock.patch("app.backends._safe_http_request", return_value=fake_r):
+                res_ds = setup_manager._single_key_cloud_probe(
+                    clean_base="https://dashscope.aliyuncs.com",
+                    probe_url="https://dashscope.aliyuncs.com/api/v1/tasks/00000000-0000-0000-0000-000000000000",
+                    clean_model="wanx2.1-t2i-turbo",
+                    eff_proto="dashscope_image",
+                    raw_auth="bearer",
+                    key_optional=False,
+                    has_query_key=False,
+                    probe_key="sk-ds-bad-12345",
+                    all_secrets=("sk-ds-bad-12345",),
+                    safe_ips=["93.184.216.34"],
+                    allow_loopback=False,
+                    allow_private_lan=False,
+                    is_exact=False,
+                    custom_headers=None,
+                    max_bytes=1024 * 1024,
+                    max_pages=1,
+                )
+            self.assertFalse(res_ds["ok"], f"R5-002 should reject auth error {auth_body}: {res_ds}")
+            self.assertEqual(res_ds["error_category"], "auth", f"R5-002 expected auth category for {auth_body}: {res_ds}")
+
+        for code, route_body in (
+            (404, {"code": "ResourceNotFound", "message": "404 Not Found: route /api/v1/tasks does not exist"}),
+            (404, {"code": "ResourceNotFound", "detail": "endpoint not found"}),
+            (404, {"code": "ResourceNotFound"}),
+            (400, {"code": "InvalidParameter", "message": "unsupported parameter width"}),
+        ):
+            raw_b = json.dumps(route_body).encode("utf-8")
+            fake_r = mock.MagicMock(status_code=code, headers={}, content=raw_b, _content=raw_b, _naiwa_decoded=True)
+            with mock.patch("app.backends._safe_http_request", return_value=fake_r):
+                res_ds = setup_manager._single_key_cloud_probe(
+                    clean_base="https://dashscope.aliyuncs.com",
+                    probe_url="https://dashscope.aliyuncs.com/api/v1/tasks/00000000-0000-0000-0000-000000000000",
+                    clean_model="wanx2.1-t2i-turbo",
+                    eff_proto="dashscope_image",
+                    raw_auth="bearer",
+                    key_optional=False,
+                    has_query_key=False,
+                    probe_key="sk-ds-good-12345",
+                    all_secrets=("sk-ds-good-12345",),
+                    safe_ips=["93.184.216.34"],
+                    allow_loopback=False,
+                    allow_private_lan=False,
+                    is_exact=False,
+                    custom_headers=None,
+                    max_bytes=1024 * 1024,
+                    max_pages=1,
+                )
+            self.assertFalse(res_ds["ok"], f"R5-002 should reject route/generic error {route_body}: {res_ds}")
+            self.assertEqual(res_ds["error_category"], "payload")
+
+        for code, ok_body in (
+            (404, {"code": "TaskNotFound", "message": "Task not found."}),
+            (400, {"code": "InvalidTaskId", "message": "Invalid id"}),
+            (400, {"code": "InvalidParameter.TaskId", "message": "Invalid"}),
+            (400, {"code": "InvalidParameter", "message": "Invalid task_id format"}),
+            (404, {"code": "ResourceNotFound", "message": "Task 00000000-0000-0000-0000-000000000000 not found"}),
+            (400, {"code": "InvalidParameter", "message": "无效的任务ID"}),
+        ):
+            raw_b = json.dumps(ok_body).encode("utf-8")
+            fake_r = mock.MagicMock(status_code=code, headers={}, content=raw_b, _content=raw_b, _naiwa_decoded=True)
+            with mock.patch("app.backends._safe_http_request", return_value=fake_r):
+                res_ds = setup_manager._single_key_cloud_probe(
+                    clean_base="https://dashscope.aliyuncs.com",
+                    probe_url="https://dashscope.aliyuncs.com/api/v1/tasks/00000000-0000-0000-0000-000000000000",
+                    clean_model="wanx2.1-t2i-turbo",
+                    eff_proto="dashscope_image",
+                    raw_auth="bearer",
+                    key_optional=False,
+                    has_query_key=False,
+                    probe_key="sk-ds-good-12345",
+                    all_secrets=("sk-ds-good-12345",),
+                    safe_ips=["93.184.216.34"],
+                    allow_loopback=False,
+                    allow_private_lan=False,
+                    is_exact=False,
+                    custom_headers=None,
+                    max_bytes=1024 * 1024,
+                    max_pages=1,
+                )
+            self.assertTrue(res_ds["ok"], f"R5-002 should accept task probe error {ok_body}: {res_ds}")
+            self.assertIn("百炼生图接口连通成功", res_ds["message"])
+
     def test_zip_rejects_windows_trailing_space_dot_and_reserved_names(self) -> None:
         import zipfile
 
@@ -1667,17 +1835,21 @@ class TestSetupConfiguration(unittest.TestCase):
             self.assertIn(orig_item["label"], labels)
             self.assertEqual(len({it["id"] for it in cur_items}), len(cur_items))
 
-            # 4. Corrupt deletedAt / NaN expiresAt never crash and expire cleanly
-            corrupt_trash = [
-                {"id": "tr_bad_ts", "kind": "work", "deletedAt": "notanumber", "expiresAt": float("nan"), "items": []}
-            ]
-            # Write raw NaN via text to simulate corrupted file
-            st._trash = corrupt_trash
-            listed = st.list_trash_items()
-            self.assertEqual(len(listed), 1)
-            with mock.patch.object(st, "_atomic_write_json", wraps=real_write):
-                purged = st.prune_expired_trash()
-            self.assertEqual(purged, 1)
+            # 4. Raw NaN JSON on disk and non-numeric timestamps are pruned cleanly on reload
+            raw_nan_trash = (
+                '[{"id":"tr_bad_ts","kind":"work","deletedAt":"notanumber","expiresAt":NaN,"items":[]}]'
+            )
+            st._trash_file.write_text(raw_nan_trash, encoding="utf-8")
+            st_nan = StudioStorage(Path(__file__).resolve().parent.parent, presets, data_dir=data_dir)
+            self.assertEqual(st_nan.list_trash_items(), [])
+            self.assertNotIn("NaN", st_nan._trash_file.read_text(encoding="utf-8"))
+            st_nan._trash_file.write_text(
+                '[{"id":"tr_bad_ts","kind":"work","deletedAt":"notanumber","expiresAt":"bad","items":[]}]',
+                encoding="utf-8",
+            )
+            st_bad_ts = StudioStorage(Path(__file__).resolve().parent.parent, presets, data_dir=data_dir)
+            self.assertEqual(st_bad_ts.list_trash_items(), [])
+            st = st_bad_ts
 
             # 5. Startup dedup reconciliation removes exact duplicate trash item already in sessions.json
             dup_trash = [
@@ -1761,12 +1933,13 @@ class TestSetupConfiguration(unittest.TestCase):
         import zipfile
 
         tmp_path = Path(self._tmp.name)
-        seen_events: list[tuple[str, dict]] = []
+        seen_events: list[tuple[str, dict, bool]] = []
 
         def _capture(status: dict) -> None:
-            # Must NOT deadlock on self._lock when callback reads get_status()
+            # Must NOT deadlock on self._lock when callback reads get_status(),
+            # and running must still be True until callback returns (R1-283).
             live = runner.get_status()
-            seen_events.append((str(live.get("engine")), live))
+            seen_events.append((str(status.get("engine")), dict(status), bool(live.get("running"))))
 
         runner = setup_manager.LocalSetupRunner(on_complete=_capture)
 
@@ -1782,7 +1955,8 @@ class TestSetupConfiguration(unittest.TestCase):
                 runner._thread.join(timeout=5.0)
         self.assertEqual(runner.get_status()["status"], "completed", runner.get_status())
         self.assertEqual(len(seen_events), 1)
-        eng, st_qil = seen_events[-1]
+        eng, st_qil, was_still_running = seen_events[-1]
+        self.assertTrue(was_still_running)
         self.assertEqual(eng, "qil")
         self.assertEqual(st_qil["status"], "completed")
         self.assertEqual(st_qil["modelsDir"], str(models_qil))
@@ -1822,9 +1996,6 @@ class TestSetupConfiguration(unittest.TestCase):
         # 3. ffmpeg _run_ffmpeg completion invokes on_complete with accurate ffmpegPath/runtimeDir
         ff_dir = tmp_path / "up04_ffmpeg"
         ff_dir.mkdir()
-        ff_zip = ff_dir / "ffmpeg-lgpl-download.zip"
-        with zipfile.ZipFile(ff_zip, "w") as zf:
-            zf.writestr("bin/ffmpeg.exe", b"MZ-FF")
         ff_events: list[dict] = []
         runner_ff = setup_manager.LocalSetupRunner(on_complete=lambda s: ff_events.append(dict(s)))
 
@@ -2687,6 +2858,897 @@ class TestSetupConfiguration(unittest.TestCase):
             for mode_nm, px_val in (("I;16", 32768), ("I;16B", 32768), ("I;16L", 32768), ("F", 128.0), ("PA", (0, 0)), ("RGBa", (0, 0, 0, 0))):
                 out_m = _composite_to_white_rgb(_PilImg.new(mode_nm, (4, 4), px_val))
                 self.assertEqual(out_m.mode, "RGB", mode_nm)
+
+    def test_r1_pkg04_setup_regressions(self) -> None:
+        import urllib.parse
+
+        tmp_path = Path(self._tmp.name)
+
+        # R1-271: 64+ hop fail-closed on _has_junction_or_unc_ancestor & _is_safe_models_dir
+        deep = Path("C:\\") if os.name == "nt" else Path("/")
+        for i in range(70):
+            deep = deep / f"d{i}"
+        self.assertTrue(setup_manager._has_junction_or_unc_ancestor(deep))
+        self.assertFalse(setup_manager._is_safe_models_dir(str(deep)))
+
+        # R1-271: import_lora_from_local_path re-checks resolved path for UNC/DRIVE_REMOTE
+        real_lora = tmp_path / "naiwa_src.safetensors"
+        hdr = b'{"__metadata__":{"ok":"1"}}'
+        real_lora.write_bytes(len(hdr).to_bytes(8, "little") + hdr + b"\x00" * 16)
+        orig_resolve = Path.resolve
+
+        def _fake_unc_resolve(p_self: Path, *args: object, **kwargs: object) -> Path:
+            if p_self == real_lora:
+                return Path(r"\\evil-host\share\naiwa_src.safetensors")
+            return orig_resolve(p_self, *args, **kwargs)
+
+        with mock.patch.object(Path, "resolve", _fake_unc_resolve):
+            with self.assertRaises(ValueError):
+                setup_manager.import_lora_from_local_path(real_lora, tmp_path / "lora_dst")
+
+        # R1-273 & R1-301a: UTF-8 byte-length cap on CJK stems & colon preserved before basename
+        cjk_name = ("奶" * 100) + ".safetensors"
+        san_cjk = setup_manager.sanitize_lora_filename(cjk_name)
+        self.assertLessEqual(len(san_cjk.encode("utf-8")), 180)
+        self.assertTrue(san_cjk.endswith(".safetensors"))
+        self.assertFalse(setup_manager._is_safe_lora_filename(cjk_name))
+        self.assertEqual(setup_manager.sanitize_lora_filename("naiwa:bad>name.safetensors"), "naiwa_bad_name.safetensors")
+
+        # R1-274: RecursionError guarded & scan matches prefix before reading safetensors header
+        nested_hdr = (b"{" * 2) + b'"a":' + (b"[" * 1200) + (b"]" * 1200) + b"}"
+        deep_lora = tmp_path / "deep_nest.safetensors"
+        deep_lora.write_bytes(len(nested_hdr).to_bytes(8, "little") + nested_hdr + b"\x00" * 16)
+        self.assertFalse(setup_manager.is_valid_safetensors_file(deep_lora))
+
+        scan_dir = tmp_path / "scan_loras"
+        scan_dir.mkdir()
+        (scan_dir / "unrelated_model.safetensors").write_bytes(len(hdr).to_bytes(8, "little") + hdr + b"\x00" * 16)
+        variants = [{"id": "naiwa", "name": "大奶蛙", "identity_anchor": "", "lora": {"file_prefixes": ["naiwa"], "default_weight": "bad"}}]
+        with mock.patch.object(setup_manager, "is_valid_safetensors_file", return_value=True) as m_val:
+            setup_manager.scan_installed_character_loras(variants, [scan_dir])
+            m_val.assert_not_called()
+
+        # R1-275: junction dir rejected in collect_lora_search_dirs / scan_installed_character_loras
+        junc_dir = tmp_path / "junc_loras"
+        junc_dir.mkdir()
+        with mock.patch.object(setup_manager.os.path, "isjunction", return_value=True, create=True):
+            self.assertEqual(setup_manager.scan_installed_character_loras(variants, [junc_dir]), {})
+
+        # R1-276 & R1-277: ComfyUI /prompt?token=x stripped properly; fal_queue rejects traversal
+        comfy_url = setup_manager._build_cloud_probe_url("http://127.0.0.1:8188/prompt?token=x", "", "comfyui", False)
+        self.assertEqual(comfy_url, "http://127.0.0.1:8188/system_stats?token=x")
+        for bad_model in ("fal-ai/../admin", "fal-ai/a?x=1", "fal-ai/a#b", "fal-ai/a\\b", "fal-ai/a b"):
+            with self.assertRaises(ValueError, msg=bad_model):
+                setup_manager._build_cloud_probe_url("https://queue.fal.run", bad_model, "fal_queue", False)
+
+        # R1-278 & R1-280: allow_loopback/allow_private_lan forwarded, RuntimeError caught, api-key alias replaced
+        captured_calls: list[tuple[str, dict[str, Any]]] = []
+
+        def _fake_safe_req(method: str, url: str, **kwargs: Any) -> mock.MagicMock:
+            captured_calls.append((url, kwargs))
+            raise RuntimeError("ssrf blocked")
+
+        with mock.patch("app.backends._safe_http_request", side_effect=_fake_safe_req):
+            err_res = setup_manager._single_key_cloud_probe(
+                clean_base="https://generativelanguage.googleapis.com/v1beta?api-key=OLD1&api_key=OLD2",
+                probe_url="https://generativelanguage.googleapis.com/v1beta/models?api-key=OLD1&api_key=OLD2",
+                clean_model="imagen-3",
+                eff_proto="gemini_native",
+                raw_auth="query_key",
+                key_optional=False,
+                has_query_key=True,
+                probe_key="NEW_KEY_99",
+                all_secrets=("OLD1", "OLD2", "NEW_KEY_99"),
+                safe_ips=["93.184.216.34"],
+                allow_loopback=False,
+                allow_private_lan=True,
+                is_exact=False,
+                custom_headers=None,
+                max_bytes=1024 * 1024,
+                max_pages=2,
+            )
+        self.assertFalse(err_res["ok"])
+        self.assertEqual(err_res["error_category"], "network")
+        self.assertEqual(len(captured_calls), 1)
+        sent_url, sent_kw = captured_calls[0]
+        self.assertEqual(sent_kw["allow_loopback"], False)
+        self.assertEqual(sent_kw["allow_private_lan"], True)
+        qs = urllib.parse.parse_qs(urllib.parse.urlsplit(sent_url).query)
+        self.assertEqual(qs, {"api-key": ["NEW_KEY_99"]})
+
+        # R1-284 & R1-286: HTTP 416 missing Content-Range resets .part; permanent 404 fails immediately without retry;
+        # Accept-Encoding: identity and cancel_event forwarded; 206 cr_total==0 enforces cr_end + 1
+        dl_dir = tmp_path / "dl_r1"
+        dl_dir.mkdir()
+        dst_416 = dl_dir / "f416.bin"
+        part_416 = dst_416.with_suffix(".bin.part")
+        part_416.write_bytes(b"12345")
+        resp_416 = mock.MagicMock()
+        resp_416.__enter__.return_value = resp_416
+        resp_416.status_code = 416
+        resp_416.headers = {"Content-Range": "bytes */999"}
+        runner = setup_manager.LocalSetupRunner()
+        seen_hdrs: list[dict[str, str]] = []
+        seen_cancel_ev: list[Any] = []
+
+        def _cap_stream(_m: str, _u: str, **kw: Any) -> mock.MagicMock:
+            seen_hdrs.append(dict(kw.get("headers") or {}))
+            seen_cancel_ev.append(kw.get("cancel_event"))
+            return resp_416
+
+        with (
+            mock.patch("app.cloud_http.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_stream", side_effect=_cap_stream),
+            mock.patch.object(runner._cancel, "wait", return_value=False),
+        ):
+            with self.assertRaises(RuntimeError):
+                runner._download_file_resumable("https://cdn.example.com/f416.bin", dst_416, 5, "f416", 0, 100, dl_dir)
+        self.assertFalse(dst_416.exists())
+        self.assertFalse(part_416.exists())
+        self.assertEqual(seen_hdrs[0].get("Accept-Encoding"), "identity")
+        self.assertIs(seen_cancel_ev[0], runner._cancel)
+
+        resp_404 = mock.MagicMock()
+        resp_404.__enter__.return_value = resp_404
+        resp_404.status_code = 404
+        resp_404.headers = {}
+        calls_404 = {"n": 0}
+
+        def _stream_404(_m: str, _u: str, **kw: Any) -> mock.MagicMock:
+            calls_404["n"] += 1
+            return resp_404
+
+        with (
+            mock.patch("app.cloud_http.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_stream", side_effect=_stream_404),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_404:
+                runner._download_file_resumable("https://cdn.example.com/miss.bin", dl_dir / "miss.bin", 5, "miss", 0, 100, dl_dir)
+        self.assertIn("404", str(ctx_404.exception))
+        self.assertEqual(calls_404["n"], 1)
+
+        # R1-284: HTTP 206 with cr_total==0 and no Content-Length rejects truncated body < cr_end + 1
+        dst_206_star = dl_dir / "star.bin"
+        part_206_star = dst_206_star.with_suffix(".bin.part")
+        val_206_star = part_206_star.with_suffix(".part.validator")
+        part_206_star.write_bytes(b"01234")
+        val_206_star.write_text('"etag-star"', encoding="utf-8")
+        r_star = mock.MagicMock()
+        r_star.__enter__.return_value = r_star
+        r_star.status_code = 206
+        r_star.headers = {"Content-Range": "bytes 5-9/*", "ETag": '"etag-star"'}
+        r_star.iter_content.return_value = [b"56"]  # short: total 7 < cr_end+1 (10)
+        sizes_after_attempt: list[int] = []
+
+        def _stop_after_first(timeout: float | None = None) -> bool:
+            sizes_after_attempt.append(part_206_star.stat().st_size if part_206_star.is_file() else -1)
+            return True
+
+        with (
+            mock.patch("app.cloud_http.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_stream", return_value=r_star),
+            mock.patch.object(runner._cancel, "wait", side_effect=_stop_after_first),
+        ):
+            with self.assertRaises(InterruptedError):
+                runner._download_file_resumable("https://cdn.example.com/star.bin", dst_206_star, 0, "star", 0, 100, dl_dir)
+        self.assertEqual(sizes_after_attempt, [7])
+        self.assertFalse(dst_206_star.exists())
+
+        # R1-288: FFmpeg checksum exact match ignores spoofed prefix filename
+        bad_dg = "b" * 64
+        good_dg = "a" * 64
+        chk_body = (
+            f"{bad_dg}  evil-{setup_manager.FFMPEG_WIN_LGPL_ZIP_NAME}\n"
+            f"{good_dg}  ./{setup_manager.FFMPEG_WIN_LGPL_ZIP_NAME}\n"
+        ).encode("utf-8")
+        chk_r = mock.MagicMock()
+        chk_r.__enter__.return_value = chk_r
+        chk_r.status_code = 200
+        chk_r.headers = {"Content-Type": "text/plain"}
+        chk_r.iter_content.return_value = [chk_body]
+        with (
+            mock.patch("app.cloud_http.resolve_request_targets", return_value=(True, [""], "")),
+            mock.patch("app.backends._safe_http_stream", return_value=chk_r),
+        ):
+            self.assertEqual(runner._fetch_ffmpeg_checksum_sha256(), good_dg)
+
+        # R1-290 & R1-302: _drive_root_exists swallows OSError; inspect_environment survives OSError on rec_models_dir
+        with mock.patch.object(Path, "exists", side_effect=OSError("WinError 21")):
+            self.assertFalse(setup_manager._drive_root_exists("Q:\\"))
+
+        orig_is_dir = Path.is_dir
+
+        def _boom_rec_is_dir(p_self: Path) -> bool:
+            if "qwen-image-local" in str(p_self):
+                raise OSError("device not ready")
+            return orig_is_dir(p_self)
+
+        with (
+            mock.patch.object(setup_manager, "_detect_gpu", return_value={"detected": False, "name": None, "vram_gb": 0.0, "free_vram_gb": 0.0, "driver_version": None, "vendor": None}),
+            mock.patch.object(setup_manager, "_detect_non_nvidia_gpus", return_value=[]),
+            mock.patch.object(setup_manager, "find_qil_executable", return_value=None),
+            mock.patch.object(setup_manager, "find_sdcpp_executable", return_value=None),
+            mock.patch.object(Path, "is_dir", _boom_rec_is_dir),
+        ):
+            env_safe = setup_manager.inspect_environment(REPO_ROOT, settings={}, data_dir=self.data_dir)
+        self.assertIn("loras_dir", env_safe)
+
+        # R1-305: list_cloud_models video label for DashScope & empty model not coerced in test_cloud_connection
+        ds_vid = setup_manager.list_cloud_models("https://dashscope.aliyuncs.com/api/v1", "sk-ds-1234", protocol="dashscope_image", mode="video")
+        self.assertEqual(ds_vid["protocol_label"], "阿里云百炼视频接口")
+
+        # R1-306: trailing-slash /v1/models/ 404 fallback builds /models (no //models), handles non-JSON 200 & lowercase content-type
+        r404_ts = mock.MagicMock(status_code=404, headers={}, content=b"", _content=b"", _naiwa_decoded=True)
+        r200_txt = mock.MagicMock(status_code=200, headers={"content-type": "text/plain"}, content=b"plain ok", _content=b"plain ok", _naiwa_decoded=True)
+        seen_urls_306: list[str] = []
+
+        def _req_306(_m: str, u: str, **_kw: Any) -> mock.MagicMock:
+            seen_urls_306.append(u)
+            return r404_ts if u.rstrip("/").endswith("/v1/models") else r200_txt
+
+        with (
+            mock.patch("app.cloud_http.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_request", side_effect=_req_306),
+        ):
+            fb_res = setup_manager._single_key_cloud_probe(
+                clean_base="https://api.example.com/v1",
+                probe_url="https://api.example.com/v1/models/",
+                clean_model="",
+                eff_proto="openai_edits",
+                raw_auth="bearer",
+                key_optional=False,
+                has_query_key=False,
+                probe_key="sk-test-306",
+                all_secrets=("sk-test-306",),
+                safe_ips=["93.184.216.34"],
+                allow_loopback=False,
+                allow_private_lan=False,
+                is_exact=False,
+                custom_headers=None,
+                max_bytes=1024 * 1024,
+                max_pages=2,
+            )
+        self.assertEqual(seen_urls_306[-1], "https://api.example.com/models")
+        self.assertFalse(fb_res["ok"])
+        self.assertEqual(fb_res["status_code"], 200)
+
+        # R1-307: _measure_models_downloaded_gb never calls rglob
+        m_dir = tmp_path / "m_307"
+        (m_dir / "diffusion_models").mkdir(parents=True)
+        (m_dir / "diffusion_models" / "a.safetensors").write_bytes(b"1234")
+        with mock.patch.object(Path, "rglob", side_effect=AssertionError("rglob must not be called")):
+            self.assertEqual(setup_manager._measure_models_downloaded_gb(m_dir), 0.0)
+
+        # R1-308: _mkdtemp_near falls back to fallback_dir on PermissionError
+        fb_dir = tmp_path / "fb_308"
+        fb_dir.mkdir()
+        real_mkdtemp = setup_manager.tempfile.mkdtemp
+        calls_mk: list[str] = []
+
+        def _deny_parent(prefix: str = "", dir: str | None = None) -> str:
+            calls_mk.append(str(dir))
+            if len(calls_mk) == 1:
+                raise PermissionError("root read-only")
+            return real_mkdtemp(prefix=prefix, dir=dir)
+
+        with mock.patch.object(setup_manager.tempfile, "mkdtemp", side_effect=_deny_parent):
+            td_fb = setup_manager._mkdtemp_near(tmp_path / "unwritable_parent", fb_dir, ".test_")
+        try:
+            self.assertEqual(td_fb.parent, fb_dir)
+        finally:
+            td_fb.rmdir()
+
+        # R1-309: _commit_staged_files_atomic logs rollback OSError
+        rb_src_dir = tmp_path / "rb_309_src"
+        rb_dst_dir = tmp_path / "rb_309_dst"
+        rb_src_dir.mkdir()
+        rb_dst_dir.mkdir()
+        f1 = rb_src_dir / "a.dll"
+        f2 = rb_src_dir / "app.exe"
+        f1.write_bytes(b"1")
+        f2.write_bytes(b"2")
+        with (
+            mock.patch.object(setup_manager, "_replace_file_with_retry", side_effect=[None, PermissionError("exe locked")]),
+            mock.patch.object(setup_manager, "_unlink_file_with_retry", side_effect=PermissionError("dll locked")),
+            self.assertLogs("naiwa.setup", level="ERROR") as log_ctx,
+        ):
+            with self.assertRaises(PermissionError):
+                setup_manager._commit_staged_files_atomic([f1, f2], rb_dst_dir.resolve(), rb_src_dir.resolve(), exe_staged_name="app.exe")
+        self.assertTrue(any("rollback failed" in msg for msg in log_ctx.output))
+
+        # R1-305 (c): _paginate_gemini_models catches resolve_request_targets errors and caps total model IDs
+        with mock.patch("app.cloud_http.resolve_request_targets", side_effect=RuntimeError("dns boom")):
+            ids_g, _sk_g, trunc_g = setup_manager._paginate_gemini_models(
+                "https://generativelanguage.googleapis.com/v1beta/models",
+                {"models": [{"name": "models/m1"}], "nextPageToken": "p2"},
+                req_kwargs={},
+                allow_loopback=False,
+                allow_private_lan=False,
+                max_pages=4,
+                max_bytes=1024 * 1024,
+                safe_http_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not call")),
+            )
+        self.assertEqual(ids_g, ["m1"])
+        self.assertTrue(trunc_g)
+
+        many_ids = [{"name": f"models/m{i}"} for i in range(setup_manager._MAX_GEMINI_MODEL_IDS + 5)]
+        ids_cap, _sk_cap, trunc_cap = setup_manager._paginate_gemini_models(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            {"models": many_ids, "nextPageToken": "p2"},
+            req_kwargs={},
+            allow_loopback=False,
+            allow_private_lan=False,
+            max_pages=4,
+            max_bytes=1024 * 1024,
+            safe_http_fn=lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not call")),
+        )
+        self.assertTrue(trunc_cap)
+        self.assertGreaterEqual(len(ids_cap), setup_manager._MAX_GEMINI_MODEL_IDS)
+
+    def test_r2_setup_manager_fixes(self) -> None:
+        import io
+        import subprocess
+        import sys
+        from app import cloud_http
+
+        tmp_path = Path(self._tmp.name)
+
+        # 1. R2-064 / R1-272: 1-byte truncated weight yields ready=False and is queued by start_sdcpp()
+        trunc_dir = tmp_path / "r2_trunc_models"
+        (trunc_dir / "vae").mkdir(parents=True)
+        (trunc_dir / "vae" / "qwen_image_2.1_vae_bf16.safetensors").write_bytes(b"x")
+        ins_trunc = setup_manager.inspect_sdcpp_models([trunc_dir])
+        self.assertFalse(ins_trunc["ready"])
+        self.assertEqual(ins_trunc["vae_path"], "")
+        self.assertEqual(ins_trunc["installed_count"], 0)
+        self.assertFalse(ins_trunc["checklist"][2]["ok"])
+
+        fake_sd_r2 = tmp_path / "r2_sd_cli.exe"
+        fake_sd_r2.write_bytes(b"MZ")
+        runner_trunc = setup_manager.LocalSetupRunner()
+        captured_tasks: list[list[tuple]] = []
+
+        def _capture_run_sdcpp(tasks, *args, **kwargs):
+            captured_tasks.append(list(tasks))
+            with runner_trunc._lock:
+                runner_trunc._state.update(running=False, status="completed")
+
+        with mock.patch.object(runner_trunc, "_run_sdcpp", side_effect=_capture_run_sdcpp):
+            st_trunc = runner_trunc.start_sdcpp(
+                install_dir=str(tmp_path / "r2_trunc_install"),
+                models_dir=str(trunc_dir),
+                existing_sdcpp=fake_sd_r2,
+                existing_models={"vae_path": str(trunc_dir / "vae" / "qwen_image_2.1_vae_bf16.safetensors")},
+            )
+            if runner_trunc._thread is not None:
+                runner_trunc._thread.join(timeout=3.0)
+        self.assertEqual(st_trunc["stepsTotal"], 3)
+        self.assertEqual([t[0] for t in captured_tasks[0]], ["dit_turbo", "llm", "vae"])
+
+        # 2. R2-067: exiting _run() must NOT clear a newer self._active_proc
+        runner_race = setup_manager.LocalSetupRunner()
+        sentinel_proc = mock.Mock()
+        orig_popen = subprocess.Popen
+
+        def _fast_popen(cmd, **kwargs):
+            if isinstance(cmd, (list, tuple)) and cmd and str(cmd[0]).lower().endswith("qil.exe"):
+                return orig_popen([sys.executable, "-c", "print('done')"], **kwargs)
+            return orig_popen(cmd, **kwargs)
+
+        def _swap_active_proc(_snap):
+            with runner_race._lock:
+                runner_race._active_proc = sentinel_proc
+
+        runner_race._on_complete = _swap_active_proc
+        with mock.patch.object(setup_manager.subprocess, "Popen", side_effect=_fast_popen):
+            runner_race._run(tmp_path / "qil.exe", str(tmp_path / "r2_race_m"), "", "mirror", "turbo")
+        self.assertIs(runner_race._active_proc, sentinel_proc)
+
+        # 3. R2-076: cancel() during _notify_complete() returns False without mutating stageText
+        runner_fin = setup_manager.LocalSetupRunner()
+        cancel_during_notify: list[bool] = []
+        stage_during_notify: list[str] = []
+
+        def _on_complete_try_cancel(_snap):
+            cancel_during_notify.append(runner_fin.cancel())
+            stage_during_notify.append(runner_fin.get_status()["stageText"])
+
+        runner_fin._on_complete = _on_complete_try_cancel
+        with mock.patch.object(setup_manager.subprocess, "Popen", side_effect=_fast_popen):
+            runner_fin._run(tmp_path / "qil.exe", str(tmp_path / "r2_fin_m"), "", "mirror", "turbo")
+        self.assertEqual(cancel_during_notify, [False])
+        self.assertNotIn("正在取消", stage_during_notify[0])
+        self.assertEqual(runner_fin.get_status()["status"], "completed")
+        self.assertFalse(runner_fin._finalizing)
+
+        # 4. R2-069: cancel during 200 OK header read clears v1 .part & .validator and does not write v2 validator
+        dl_dir = tmp_path / "r2_dl_200"
+        dl_dir.mkdir(parents=True)
+        dst_200 = dl_dir / "w.safetensors"
+        part_200 = dl_dir / "w.safetensors.part"
+        val_200 = dl_dir / "w.safetensors.part.validator"
+        part_200.write_bytes(b"OLD1" * 10)
+        val_200.write_text('"etag-v1"', encoding="utf-8")
+
+        runner_dl = setup_manager.LocalSetupRunner()
+
+        class _CancelOn200Headers(dict):
+            def get(self, key, default=None):
+                if str(key).lower() == "content-length":
+                    runner_dl._cancel.set()
+                return super().get(key, default)
+
+        resp_200 = mock.MagicMock()
+        resp_200.__enter__.return_value = resp_200
+        resp_200.status_code = 200
+        resp_200.headers = _CancelOn200Headers({"Content-Length": "100", "ETag": '"etag-v2"'})
+        resp_200.iter_content.return_value = iter([b"NEW2" * 25])
+        with (
+            mock.patch("app.cloud_http.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_stream", return_value=resp_200),
+        ):
+            with self.assertRaises(InterruptedError):
+                runner_dl._download_file_resumable(
+                    "https://cdn.example.com/w.safetensors", dst_200, 100, "test", 0, 100, dl_dir
+                )
+        self.assertFalse(part_200.exists())
+        self.assertFalse(val_200.exists())
+        self.assertFalse(dst_200.exists())
+
+        # 5. R2-077: 5,000-digit Content-Range / Content-Length rejected cleanly before int()
+        dl_big = tmp_path / "r2_dl_big"
+        dl_big.mkdir(parents=True)
+        dst_big = dl_big / "big.safetensors"
+        part_big = dl_big / "big.safetensors.part"
+        part_big.write_bytes(b"A" * 10)
+        runner_big = setup_manager.LocalSetupRunner()
+
+        resp_big_cr = mock.MagicMock()
+        resp_big_cr.__enter__.return_value = resp_big_cr
+        resp_big_cr.status_code = 206
+        resp_big_cr.headers = {
+            "Content-Range": "bytes 10-" + ("9" * 5000) + "/10000",
+            "Content-Length": "9" * 5000,
+        }
+        with (
+            mock.patch("app.cloud_http.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_stream", return_value=resp_big_cr),
+            mock.patch.object(runner_big._cancel, "wait", return_value=False),
+        ):
+            with self.assertRaises(RuntimeError) as ctx_big:
+                runner_big._download_file_resumable(
+                    "https://cdn.example.com/big.safetensors", dst_big, 10000, "big", 0, 100, dl_big
+                )
+        self.assertNotIn("Exceeds the limit", str(ctx_big.exception))
+        self.assertFalse(part_big.exists())
+
+        # 6. R2-078: 206 resume with mismatched strong ETag clears .part/.validator instead of splicing
+        dl_etag = tmp_path / "r2_dl_etag"
+        dl_etag.mkdir(parents=True)
+        dst_etag = dl_etag / "etag.safetensors"
+        part_etag = dl_etag / "etag.safetensors.part"
+        val_etag = dl_etag / "etag.safetensors.part.validator"
+        part_etag.write_bytes(b"A" * 50)
+        val_etag.write_text('"etag-old"', encoding="utf-8")
+        runner_etag = setup_manager.LocalSetupRunner()
+
+        resp_bad_206 = mock.MagicMock()
+        resp_bad_206.__enter__.return_value = resp_bad_206
+        resp_bad_206.status_code = 206
+        resp_bad_206.headers = {
+            "Content-Range": "bytes 50-99/100",
+            "Content-Length": "50",
+            "ETag": '"etag-new"',
+        }
+        resp_bad_206.iter_content.return_value = iter([b"B" * 50])
+
+        resp_clean_200 = mock.MagicMock()
+        resp_clean_200.__enter__.return_value = resp_clean_200
+        resp_clean_200.status_code = 200
+        resp_clean_200.headers = {"Content-Length": "100", "ETag": '"etag-new"'}
+        resp_clean_200.iter_content.return_value = iter([b"B" * 100])
+
+        with (
+            mock.patch("app.cloud_http.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_stream", side_effect=[resp_bad_206, resp_clean_200]),
+            mock.patch.object(runner_etag._cancel, "wait", return_value=False),
+        ):
+            runner_etag._download_file_resumable(
+                "https://cdn.example.com/etag.safetensors", dst_etag, 100, "etag", 0, 100, dl_etag
+            )
+        self.assertEqual(dst_etag.read_bytes(), b"B" * 100)
+
+        # 7. R2-080: zip download resume does NOT subtract existing_size from unrelated models_dir baseline_gb
+        models_80 = tmp_path / "r2_80_models"
+        sdcpp_80 = tmp_path / "r2_80_sdcpp"
+        models_80.mkdir(parents=True)
+        sdcpp_80.mkdir(parents=True)
+        zip_dst = sdcpp_80 / "sd-cli-win-vulkan.zip"
+        zip_part = sdcpp_80 / "sd-cli-win-vulkan.zip.part"
+        zip_part.write_bytes(b"Z" * 100)
+        runner_80 = setup_manager.LocalSetupRunner()
+        fake_gib = 1024**3
+        resp_zip_206 = mock.MagicMock()
+        resp_zip_206.__enter__.return_value = resp_zip_206
+        resp_zip_206.status_code = 206
+        resp_zip_206.headers = {
+            "Content-Range": f"bytes {fake_gib}-{fake_gib + 99}/{fake_gib + 100}",
+            "Content-Length": "100",
+        }
+        resp_zip_206.iter_content.return_value = iter([b"Z" * 100])
+        real_path_stat = Path.stat
+
+        def _fake_zip_stat(p_self: Path, *a: Any, **kw: Any) -> Any:
+            st_real = real_path_stat(p_self, *a, **kw)
+            if p_self == zip_part:
+                fake_sz = fake_gib if st_real.st_size <= 100 else (fake_gib + 100)
+                return os.stat_result((*st_real[:6], fake_sz, *st_real[7:]))
+            return st_real
+
+        with (
+            mock.patch("app.cloud_http.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_stream", return_value=resp_zip_206),
+            mock.patch.object(setup_manager, "_measure_models_downloaded_gb", return_value=5.0),
+            mock.patch.object(Path, "stat", _fake_zip_stat),
+            mock.patch.object(setup_manager.time, "time", side_effect=[100.0, 101.0, 102.0]),
+        ):
+            runner_80._download_file_resumable(
+                "https://cdn.example.com/sd.zip", zip_dst, fake_gib + 100, "sdzip", 0, 100, models_80
+            )
+        # With existing_size NOT subtracted from unrelated models_dir (5.0 GB), baseline stays 5.0 -> 5.0 + 1.0 = 6.0 GB
+        self.assertEqual(runner_80.get_status()["downloadedGb"], 6.0)
+
+        # 8. R2-074: _single_key_cloud_probe forwards model=clean_model to resolve_default_auth_mode
+        seen_hdrs: list[dict[str, str]] = []
+
+        def _capture_probe_req(_method, _url, **kwargs):
+            seen_hdrs.append(dict(kwargs.get("headers") or {}))
+            return mock.MagicMock(status_code=200, headers={}, content=b'{"models":[]}', _content=b'{"models":[]}', _naiwa_decoded=True)
+
+        with mock.patch("app.backends._safe_http_request", side_effect=_capture_probe_req):
+            setup_manager._single_key_cloud_probe(
+                clean_base="https://relay.example.com",
+                probe_url="https://relay.example.com/v1beta/models",
+                clean_model="gemini-2.5-flash-image",
+                eff_proto="auto",
+                raw_auth="auto",
+                key_optional=False,
+                has_query_key=False,
+                probe_key="gem-key-123456",
+                all_secrets=("gem-key-123456",),
+                safe_ips=["93.184.216.34"],
+                allow_loopback=False,
+                allow_private_lan=False,
+                is_exact=False,
+                custom_headers=None,
+                max_bytes=1024 * 1024,
+                max_pages=2,
+            )
+        self.assertEqual(seen_hdrs[0].get("x-goog-api-key"), "gem-key-123456")
+
+        # 9. R2-075: sibling loopback checks delegate to cloud_http.is_loopback_host()
+        seen_allow_lb: list[bool] = []
+
+        def _spy_resolve(url, *, allow_loopback=False, allow_private_lan=False):
+            seen_allow_lb.append(bool(allow_loopback))
+            return (False, [], "blocked_by_test")
+
+        with mock.patch.object(cloud_http, "resolve_request_targets", side_effect=_spy_resolve):
+            with self.assertRaises(ValueError):
+                setup_manager.list_cloud_models("https://127.0.0.2:8000/v1", "sk-test-12345678")
+            with self.assertRaises(ValueError):
+                setup_manager.test_cloud_connection("https://localhost.:8000/v1", "sk-test-12345678")
+            setup_manager.LocalSetupRunner()._fetch_ffmpeg_checksum_sha256("http://127.0.0.2:8000/checksums.sha256")
+        self.assertEqual(seen_allow_lb, [True, True, True])
+
+        # 10. R2-073: import_lora_from_bytes / local_path / stream fsync before atomic replace
+        lora_dir = tmp_path / "r2_lora_fsync"
+        hdr = json.dumps({"__metadata__": {"ok": "1"}}).encode("utf-8")
+        st_bytes = len(hdr).to_bytes(8, "little") + hdr + b"\x00" * 16
+        fsync_calls: list[int] = []
+        real_fsync = os.fsync
+        with mock.patch.object(setup_manager.os, "fsync", side_effect=lambda fd: (fsync_calls.append(fd), real_fsync(fd))):
+            r_b = setup_manager.import_lora_from_bytes("naiwa_fsync_b.safetensors", st_bytes, lora_dir)
+            src_st = tmp_path / "naiwa_fsync_src.safetensors"
+            src_st.write_bytes(st_bytes)
+            setup_manager.import_lora_from_local_path(src_st, lora_dir)
+            setup_manager.import_lora_from_stream("naiwa_fsync_s.safetensors", io.BytesIO(st_bytes), len(st_bytes), lora_dir)
+        self.assertGreaterEqual(len(fsync_calls), 3)
+        self.assertTrue(Path(r_b["path"]).is_file())
+
+        # 11. R2-086: POSIX open_local_folder detaches & reaps child cleanly
+        posix_dir = tmp_path / "r2_posix_open"
+        fake_proc = mock.Mock()
+        reaped = threading.Event()
+        fake_proc.wait.side_effect = lambda: (reaped.set(), 0)[1]
+        with (
+            mock.patch.object(setup_manager, "_is_safe_models_dir", return_value=True),
+            mock.patch.object(setup_manager.os, "name", "posix"),
+            mock.patch.object(setup_manager.platform, "system", return_value="Linux"),
+            mock.patch.object(setup_manager.subprocess, "Popen", return_value=fake_proc) as m_popen,
+        ):
+            self.assertTrue(setup_manager.open_local_folder(posix_dir))
+        self.assertTrue(reaped.wait(timeout=2.0))
+        _, popen_kw = m_popen.call_args
+        self.assertEqual(popen_kw.get("stdin"), subprocess.DEVNULL)
+        self.assertEqual(popen_kw.get("stdout"), subprocess.DEVNULL)
+        self.assertEqual(popen_kw.get("stderr"), subprocess.DEVNULL)
+        self.assertTrue(popen_kw.get("start_new_session"))
+        self.assertTrue(popen_kw.get("close_fds"))
+
+    def test_r3_setup_manager_fixes(self) -> None:
+        import io
+        from app import cloud_http
+
+        tmp_path = Path(self._tmp.name)
+
+        # 1. R3-051: _is_safe_models_dir & describe_models_dir_error reject existing regular files and subpaths beneath them
+        not_a_dir = tmp_path / "not_a_dir.txt"
+        not_a_dir.write_text("file content", encoding="utf-8")
+        child_under_file = not_a_dir / "child_models"
+        self.assertFalse(setup_manager._is_safe_models_dir(str(not_a_dir)))
+        self.assertFalse(setup_manager._is_safe_models_dir(str(child_under_file)))
+        err_file = setup_manager.describe_models_dir_error(str(not_a_dir))
+        err_child = setup_manager.describe_models_dir_error(str(child_under_file))
+        self.assertIsNotNone(err_file)
+        self.assertIsNotNone(err_child)
+        self.assertIn("文件夹", err_file or "")
+        self.assertIn("文件夹", err_child or "")
+        # Valid directory & non-existent child directory under existing dir stay accepted
+        self.assertTrue(setup_manager._is_safe_models_dir(str(tmp_path)))
+        self.assertTrue(setup_manager._is_safe_models_dir(str(tmp_path / "future_models_sub")))
+        self.assertIsNone(setup_manager.describe_models_dir_error(str(tmp_path / "future_models_sub")))
+        # start_sdcpp refuses regular file path synchronously before spawning background thread
+        with self.assertRaises(ValueError):
+            setup_manager.LocalSetupRunner().start_sdcpp(str(not_a_dir), existing_sdcpp=not_a_dir)
+
+        # 2. R3-052: _fdopen_safe and LoRA import paths close raw fd if os.fdopen raises
+        lora_dir = tmp_path / "r3_fd_guard"
+        lora_dir.mkdir()
+        hdr = json.dumps({"__metadata__": {"ok": "1"}}).encode("utf-8")
+        st_bytes = len(hdr).to_bytes(8, "little") + hdr + b"\x00" * 16
+        src_st = tmp_path / "r3_src.safetensors"
+        src_st.write_bytes(st_bytes)
+        closed_fds: list[int] = []
+        real_close = os.close
+
+        def _spy_close(fd: int) -> None:
+            closed_fds.append(fd)
+            real_close(fd)
+
+        with (
+            mock.patch.object(setup_manager.os, "fdopen", side_effect=OSError("fdopen boom")),
+            mock.patch.object(setup_manager.os, "close", side_effect=_spy_close),
+        ):
+            with self.assertRaises(OSError):
+                setup_manager.import_lora_from_bytes("naiwa_fd_b.safetensors", st_bytes, lora_dir)
+            with self.assertRaises(OSError):
+                setup_manager.import_lora_from_local_path(src_st, lora_dir)
+            with self.assertRaises(OSError):
+                setup_manager.import_lora_from_stream("naiwa_fd_s.safetensors", io.BytesIO(st_bytes), len(st_bytes), lora_dir)
+        self.assertEqual(len(closed_fds), 3)
+
+        # 3. R3-053: _single_key_cloud_probe logs scrubbed debug message when fallback /models probe raises
+        r404_fb = mock.MagicMock(status_code=404, headers={}, content=b"", _content=b"", _naiwa_decoded=True)
+        secret_53 = "sk-r3-probe-fallback-secret-999"
+
+        def _req_53(_m: str, u: str, **_kw: Any) -> mock.MagicMock:
+            if u.rstrip("/").endswith("/v1/models"):
+                return r404_fb
+            raise RuntimeError(f"fallback failed with {secret_53}")
+
+        with (
+            mock.patch("app.cloud_http.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_request", side_effect=_req_53),
+            self.assertLogs("naiwa.setup", level="DEBUG") as cm_53,
+        ):
+            res_53 = setup_manager._single_key_cloud_probe(
+                clean_base="https://api.example.com/v1",
+                probe_url="https://api.example.com/v1/models",
+                clean_model="",
+                eff_proto="openai_edits",
+                raw_auth="bearer",
+                key_optional=False,
+                has_query_key=False,
+                probe_key=secret_53,
+                all_secrets=(secret_53,),
+                safe_ips=["93.184.216.34"],
+                allow_loopback=False,
+                allow_private_lan=False,
+                is_exact=False,
+                custom_headers=None,
+                max_bytes=1024 * 1024,
+                max_pages=2,
+            )
+        self.assertFalse(res_53["ok"])
+        self.assertEqual(res_53["status_code"], 404)
+        joined_logs = "\n".join(cm_53.output)
+        self.assertIn("fallback /models probe failed", joined_logs)
+        self.assertNotIn(secret_53, joined_logs)
+
+        # 4. R3-054: _download_file_resumable delegates loopback origin check to cloud_http.is_loopback_host
+        dl_lb = tmp_path / "r3_dl_lb"
+        dl_lb.mkdir()
+        for lb_url in (
+            "http://127.0.0.2:19999/lb.zip",
+            "http://localhost.:19999/lb.zip",
+            "http://[::ffff:127.0.0.1]:19999/lb.zip",
+        ):
+            seen_lb_flags: list[bool] = []
+            r_ok_lb = mock.MagicMock()
+            r_ok_lb.__enter__.return_value = r_ok_lb
+            r_ok_lb.status_code = 200
+            r_ok_lb.headers = {"Content-Length": "4"}
+            r_ok_lb.iter_content.return_value = iter([b"DATA"])
+
+            def _spy_res_lb(u: str, *, allow_loopback: bool = False, allow_private_lan: bool = False):
+                seen_lb_flags.append(bool(allow_loopback))
+                return (False, ["127.0.0.1"], "")
+
+            dest_lb = dl_lb / f"out_{abs(hash(lb_url))}.zip"
+            with (
+                mock.patch.object(cloud_http, "resolve_request_targets", side_effect=_spy_res_lb),
+                mock.patch("app.backends._safe_http_stream", return_value=r_ok_lb),
+            ):
+                setup_manager.LocalSetupRunner()._download_file_resumable(lb_url, dest_lb, 4, "lb", 0, 100, dl_lb)
+            self.assertEqual(seen_lb_flags, [True], f"allow_loopback should be True for {lb_url}")
+            self.assertEqual(dest_lb.read_bytes(), b"DATA")
+
+        # 5. R3-055: HTTP 206 resume compares matching validator namespace (Last-Modified vs Last-Modified even when 206 adds strong ETag)
+        dl_55 = tmp_path / "r3_dl_55"
+        dl_55.mkdir()
+        dst_55 = dl_55 / "pkg.zip"
+        part_55 = dl_55 / "pkg.zip.part"
+        val_55 = dl_55 / "pkg.zip.part.validator"
+        lm_date = "Wed, 21 Oct 2015 07:28:00 GMT"
+        part_55.write_bytes(b"A" * 50)
+        val_55.write_text(lm_date, encoding="utf-8")
+
+        resp_206_cdn = mock.MagicMock()
+        resp_206_cdn.__enter__.return_value = resp_206_cdn
+        resp_206_cdn.status_code = 206
+        resp_206_cdn.headers = {
+            "Content-Range": "bytes 50-99/100",
+            "Content-Length": "50",
+            "Last-Modified": lm_date,
+            "ETag": '"etag-cdn-edge"',
+        }
+        resp_206_cdn.iter_content.return_value = iter([b"B" * 50])
+
+        with (
+            mock.patch.object(cloud_http, "resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_stream", return_value=resp_206_cdn),
+        ):
+            setup_manager.LocalSetupRunner()._download_file_resumable(
+                "https://cdn.example.com/pkg.zip", dst_55, 100, "pkg", 0, 100, dl_55
+            )
+        self.assertEqual(dst_55.read_bytes(), (b"A" * 50) + (b"B" * 50))
+
+        # 5b. R4-004: HTTP 206 returning weak ETag against a saved strong ETag resets .part/.validator and retries full 200
+        dl_r4_004 = tmp_path / "r4_dl_004"
+        dl_r4_004.mkdir()
+        dst_r4 = dl_r4_004 / "model.bin"
+        part_r4 = dl_r4_004 / "model.bin.part"
+        val_r4 = dl_r4_004 / "model.bin.part.validator"
+        part_r4.write_bytes(b"AAAA")
+        val_r4.write_text('"strong-etag-v1"', encoding="utf-8")
+
+        resp_weak_206 = mock.MagicMock()
+        resp_weak_206.__enter__.return_value = resp_weak_206
+        resp_weak_206.status_code = 206
+        resp_weak_206.headers = {
+            "Content-Range": "bytes 4-7/8",
+            "Content-Length": "4",
+            "ETag": 'W/"strong-etag-v2"',
+        }
+        resp_weak_206.iter_content.return_value = iter([b"BBBB"])
+
+        resp_fresh_200 = mock.MagicMock()
+        resp_fresh_200.__enter__.return_value = resp_fresh_200
+        resp_fresh_200.status_code = 200
+        resp_fresh_200.headers = {"Content-Length": "8", "ETag": '"strong-etag-v2"'}
+        resp_fresh_200.iter_content.return_value = iter([b"CCCCCCCC"])
+
+        seen_req_headers: list[dict[str, str]] = []
+        stream_resps = iter([resp_weak_206, resp_fresh_200])
+
+        def _spy_stream(_method: str, _url: str, **kw: Any) -> Any:
+            seen_req_headers.append(dict(kw.get("headers") or {}))
+            return next(stream_resps)
+
+        runner_r4 = setup_manager.LocalSetupRunner()
+        with (
+            mock.patch.object(cloud_http, "resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_stream", side_effect=_spy_stream),
+            mock.patch.object(runner_r4._cancel, "wait", return_value=False),
+        ):
+            runner_r4._download_file_resumable(
+                "https://cdn.example.com/model.bin", dst_r4, 8, "model", 0, 100, dl_r4_004
+            )
+        self.assertEqual(dst_r4.read_bytes(), b"CCCCCCCC")
+        self.assertFalse(part_r4.exists())
+        self.assertFalse(val_r4.exists())
+        self.assertEqual(len(seen_req_headers), 2)
+        self.assertEqual(seen_req_headers[0].get("If-Range"), '"strong-etag-v1"')
+        self.assertNotIn("Range", seen_req_headers[1])
+        self.assertNotIn("If-Range", seen_req_headers[1])
+
+        # Verify 206 omitting ETag (with saved strong ETag) and 206 returning weak ETag (with saved Last-Modified) still resume
+        dst_no_etag = dl_r4_004 / "no_etag.bin"
+        (dl_r4_004 / "no_etag.bin.part").write_bytes(b"AAAA")
+        (dl_r4_004 / "no_etag.bin.part.validator").write_text('"strong-etag-v1"', encoding="utf-8")
+        resp_206_no_etag = mock.MagicMock()
+        resp_206_no_etag.__enter__.return_value = resp_206_no_etag
+        resp_206_no_etag.status_code = 206
+        resp_206_no_etag.headers = {"Content-Range": "bytes 4-7/8", "Content-Length": "4"}
+        resp_206_no_etag.iter_content.return_value = iter([b"BBBB"])
+        with (
+            mock.patch.object(cloud_http, "resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_stream", return_value=resp_206_no_etag),
+        ):
+            setup_manager.LocalSetupRunner()._download_file_resumable(
+                "https://cdn.example.com/no_etag.bin", dst_no_etag, 8, "no_etag", 0, 100, dl_r4_004
+            )
+        self.assertEqual(dst_no_etag.read_bytes(), b"AAAABBBB")
+
+        dst_lm_weak = dl_r4_004 / "lm_weak.bin"
+        (dl_r4_004 / "lm_weak.bin.part").write_bytes(b"AAAA")
+        (dl_r4_004 / "lm_weak.bin.part.validator").write_text(lm_date, encoding="utf-8")
+        resp_206_lm_weak = mock.MagicMock()
+        resp_206_lm_weak.__enter__.return_value = resp_206_lm_weak
+        resp_206_lm_weak.status_code = 206
+        resp_206_lm_weak.headers = {
+            "Content-Range": "bytes 4-7/8",
+            "Content-Length": "4",
+            "Last-Modified": lm_date,
+            "ETag": 'W/"weak-edge"',
+        }
+        resp_206_lm_weak.iter_content.return_value = iter([b"BBBB"])
+        with (
+            mock.patch.object(cloud_http, "resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_stream", return_value=resp_206_lm_weak),
+        ):
+            setup_manager.LocalSetupRunner()._download_file_resumable(
+                "https://cdn.example.com/lm_weak.bin", dst_lm_weak, 8, "lm_weak", 0, 100, dl_r4_004
+            )
+        self.assertEqual(dst_lm_weak.read_bytes(), b"AAAABBBB")
+
+        # 6. R3-056: resuming .zip.part inside models_dir==target_dir subtracts existing_size (no double-count in downloadedGb)
+        ff_dir = tmp_path / "r3_56_ffmpeg"
+        ff_dir.mkdir()
+        ff_zip = ff_dir / "ffmpeg-lgpl-download.zip"
+        ff_part = ff_dir / "ffmpeg-lgpl-download.zip.part"
+        ff_part.write_bytes(b"F" * 100)
+        runner_56 = setup_manager.LocalSetupRunner()
+        fake_gib = 1024**3
+        resp_ff_206 = mock.MagicMock()
+        resp_ff_206.__enter__.return_value = resp_ff_206
+        resp_ff_206.status_code = 206
+        resp_ff_206.headers = {
+            "Content-Range": f"bytes {fake_gib}-{fake_gib + 99}/{fake_gib + 100}",
+            "Content-Length": "100",
+        }
+        resp_ff_206.iter_content.return_value = iter([b"F" * 100])
+        real_stat = Path.stat
+
+        def _fake_ff_stat(p_self: Path, *a: Any, **kw: Any) -> Any:
+            st_r = real_stat(p_self, *a, **kw)
+            if p_self == ff_part:
+                sz = fake_gib if st_r.st_size <= 100 else (fake_gib + 100)
+                return os.stat_result((*st_r[:6], sz, *st_r[7:]))
+            return st_r
+
+        with (
+            mock.patch.object(cloud_http, "resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
+            mock.patch("app.backends._safe_http_stream", return_value=resp_ff_206),
+            mock.patch.object(Path, "stat", _fake_ff_stat),
+            mock.patch.object(setup_manager.time, "time", side_effect=[100.0, 101.0, 102.0]),
+        ):
+            runner_56._download_file_resumable(
+                "https://cdn.example.com/ffmpeg.zip", ff_zip, fake_gib + 100, "ffmpeg", 0, 100, ff_dir
+            )
+        # _measure_models_downloaded_gb(ff_dir) counted 1.0 GB for ffmpeg-lgpl-download.zip.part; subtracting prevents 2.0 GB double-count
+        self.assertEqual(runner_56.get_status()["downloadedGb"], 1.0)
 
 
 if __name__ == "__main__":

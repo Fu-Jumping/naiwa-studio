@@ -59,7 +59,12 @@ def _wait_proc(proc: subprocess.Popen[Any], timeout: float) -> bool:
         return not _is_proc_alive(proc)
 
 
-def terminate_process_tree(proc: subprocess.Popen[Any] | None, *, grace_sec: float = _DEFAULT_GRACE_SEC) -> None:
+def terminate_process_tree(
+    proc: subprocess.Popen[Any] | None,
+    *,
+    grace_sec: float = _DEFAULT_GRACE_SEC,
+    close_pipes: bool = True,
+) -> None:
     """Terminate a subprocess and its entire descendant tree without raising.
 
     - Windows: invokes `taskkill /F /T /PID <pid>` with `CREATE_NO_WINDOW` while the
@@ -68,7 +73,7 @@ def terminate_process_tree(proc: subprocess.Popen[Any] | None, *, grace_sec: flo
     - POSIX: if `proc` leads its own process group (and is not our own group),
       signals the group via `os.killpg` (`SIGTERM`, then `SIGKILL` after grace);
       otherwise uses `terminate()` / `kill()`.
-    - Always closes stdio pipes safely after waiting.
+    - Closes stdio pipes safely after waiting when `close_pipes=True`.
     """
     if proc is None:
         return
@@ -142,7 +147,8 @@ def terminate_process_tree(proc: subprocess.Popen[Any] | None, *, grace_sec: flo
     except Exception:
         pass
     finally:
-        _close_stdio_pipes(proc)
+        if close_pipes:
+            _close_stdio_pipes(proc)
 
 
 @dataclass(slots=True)
@@ -161,12 +167,18 @@ class ProcessRegistry:
         self._sealed = False
         self._entries: dict[int, _ProcessEntry] = {}
 
-    def register(self, proc: subprocess.Popen[Any], *, kind: str = "generic", job_id: str = "") -> bool:
+    def register(
+        self,
+        proc: subprocess.Popen[Any],
+        *,
+        kind: str = "generic",
+        job_id: str = "",
+        close_pipes: bool = True,
+    ) -> bool:
         """Register an active subprocess. If sealed (shutting down), terminates it and returns False."""
         if proc is None:
             return False
         should_kill = False
-        stale_procs: list[subprocess.Popen[Any]] = []
         norm_kind = str(kind or "generic")
         norm_job = str(job_id or "")
         with self._lock:
@@ -178,7 +190,6 @@ class ProcessRegistry:
                     for key, entry in self._entries.items():
                         if not _is_proc_alive(entry.proc):
                             stale_keys.append(key)
-                            stale_procs.append(entry.proc)
                     for key in stale_keys:
                         del self._entries[key]
                 self._entries[id(proc)] = _ProcessEntry(
@@ -187,10 +198,8 @@ class ProcessRegistry:
                     job_id=norm_job,
                     registered_at=time.monotonic(),
                 )
-        for stale in stale_procs:
-            _close_stdio_pipes(stale)
         if should_kill:
-            terminate_process_tree(proc)
+            terminate_process_tree(proc, close_pipes=close_pipes)
             return False
         return True
 
@@ -205,7 +214,12 @@ class ProcessRegistry:
                 del self._entries[key]
 
     @staticmethod
-    def _terminate_batch(entries: list[_ProcessEntry], *, grace_sec: float) -> int:
+    def _terminate_batch(
+        entries: list[_ProcessEntry],
+        *,
+        grace_sec: float,
+        close_pipes: bool = True,
+    ) -> int:
         if not entries:
             return 0
         alive_procs: list[subprocess.Popen[Any]] = []
@@ -218,21 +232,24 @@ class ProcessRegistry:
 
         for proc in dead_procs:
             try:
-                terminate_process_tree(proc, grace_sec=0.05)
+                terminate_process_tree(proc, grace_sec=0.05, close_pipes=close_pipes)
             except Exception:
                 pass
 
         if len(alive_procs) == 1:
-            terminate_process_tree(alive_procs[0], grace_sec=grace_sec)
+            terminate_process_tree(alive_procs[0], grace_sec=grace_sec, close_pipes=close_pipes)
         elif len(alive_procs) > 1:
             if sys.is_finalizing():
                 for proc in alive_procs:
-                    terminate_process_tree(proc, grace_sec=grace_sec)
+                    terminate_process_tree(proc, grace_sec=grace_sec, close_pipes=close_pipes)
             else:
                 workers = min(len(alive_procs), _MAX_PARALLEL_TERMINATORS)
                 try:
                     with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="naiwa-proc-kill") as pool:
-                        futures = [pool.submit(terminate_process_tree, p, grace_sec=grace_sec) for p in alive_procs]
+                        futures = [
+                            pool.submit(terminate_process_tree, p, grace_sec=grace_sec, close_pipes=close_pipes)
+                            for p in alive_procs
+                        ]
                         for fut in futures:
                             try:
                                 fut.result()
@@ -242,8 +259,8 @@ class ProcessRegistry:
                     pass
                 for proc in alive_procs:
                     if _is_proc_alive(proc):
-                        terminate_process_tree(proc, grace_sec=grace_sec)
-                    else:
+                        terminate_process_tree(proc, grace_sec=grace_sec, close_pipes=close_pipes)
+                    elif close_pipes:
                         _close_stdio_pipes(proc)
         return len(alive_procs)
 
@@ -253,6 +270,7 @@ class ProcessRegistry:
         kind: str | None = None,
         grace_sec: float = _DEFAULT_GRACE_SEC,
         seal: bool = False,
+        close_pipes: bool = True,
     ) -> int:
         """Terminate tracked subprocesses concurrently.
 
@@ -277,9 +295,15 @@ class ProcessRegistry:
                         remove_keys.append(key)
                 for key in remove_keys:
                     del self._entries[key]
-        return self._terminate_batch(targets, grace_sec=grace_sec)
+        return self._terminate_batch(targets, grace_sec=grace_sec, close_pipes=close_pipes)
 
-    def terminate_by_job(self, job_id: str, *, grace_sec: float = _DEFAULT_GRACE_SEC) -> int:
+    def terminate_by_job(
+        self,
+        job_id: str,
+        *,
+        grace_sec: float = _DEFAULT_GRACE_SEC,
+        close_pipes: bool = True,
+    ) -> int:
         """Terminate all tracked subprocesses associated with `job_id`."""
         norm_job = str(job_id or "")
         if not norm_job:
@@ -293,26 +317,22 @@ class ProcessRegistry:
                     remove_keys.append(key)
             for key in remove_keys:
                 del self._entries[key]
-        return self._terminate_batch(targets, grace_sec=grace_sec)
+        return self._terminate_batch(targets, grace_sec=grace_sec, close_pipes=close_pipes)
 
     def active_count(self, *, kind: str | None = None) -> int:
-        """Return count of live registered subprocesses (pruning exited entries and closing their pipes)."""
+        """Return count of live registered subprocesses (pruning exited entries without closing their pipes)."""
         norm_kind = None if kind is None else str(kind)
-        stale_procs: list[subprocess.Popen[Any]] = []
         with self._lock:
             stale_keys: list[int] = []
             count = 0
             for key, entry in self._entries.items():
                 if not _is_proc_alive(entry.proc):
                     stale_keys.append(key)
-                    stale_procs.append(entry.proc)
                     continue
                 if norm_kind is None or entry.kind == norm_kind:
                     count += 1
             for key in stale_keys:
                 del self._entries[key]
-        for proc in stale_procs:
-            _close_stdio_pipes(proc)
         return count
 
     def is_sealed(self) -> bool:
@@ -336,7 +356,7 @@ def get_global_process_registry() -> ProcessRegistry:
 
 def _atexit_cleanup() -> None:
     try:
-        _GLOBAL_REGISTRY.seal_and_terminate_all(grace_sec=0.5)
+        _GLOBAL_REGISTRY.seal_and_terminate_all(grace_sec=0.5, close_pipes=False)
     except Exception:
         pass
 

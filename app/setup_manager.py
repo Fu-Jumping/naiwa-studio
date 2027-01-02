@@ -6,6 +6,7 @@ import codecs
 import csv
 import ctypes
 import hashlib
+import inspect
 import json
 import logging
 import math
@@ -149,28 +150,42 @@ def _win_drive_type(root: str) -> int | None:
         return None
 
 
-def _has_junction_or_unc_ancestor(path: Path) -> bool:
+def _drive_root_exists(root: str) -> bool:
+    try:
+        return Path(root).exists()
+    except OSError:
+        return False
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    s = str(path)
+    try:
+        if os.path.islink(s) or path.is_symlink():
+            return True
+    except OSError:
+        return True
     isjunction = getattr(os.path, "isjunction", None)
+    if isjunction is not None:
+        try:
+            if isjunction(s):
+                return True
+        except OSError:
+            return True
+    return False
+
+
+def _has_junction_or_unc_ancestor(path: Path) -> bool:
     cur = path
     for _ in range(64):
         s = str(cur)
         if s.startswith(("\\\\", "//")):
             return True
-        try:
-            if os.path.islink(s) or cur.is_symlink():
-                return True
-        except OSError:
+        if _is_link_or_junction(cur):
             return True
-        if isjunction is not None:
-            try:
-                if isjunction(s):
-                    return True
-            except OSError:
-                return True
         if cur.parent == cur:
-            break
+            return False
         cur = cur.parent
-    return False
+    return True
 
 
 def normalize_qil_path_input(raw_path: str | Path | None) -> str:
@@ -274,11 +289,27 @@ def describe_models_dir_error(raw_dir: str | Path | None) -> str | None:
     if not clean:
         return None
     if not _is_safe_models_dir(clean):
+        if _check_models_dir_safety(clean) == "not_dir":
+            return "模型目录必须是文件夹路径，不能指向已有文件或位于文件下方"
         return "模型目录必须是本机固定硬盘上的绝对路径（不支持网络共享路径或目录联接）"
     return None
 
 
+def _fdopen_safe(fd: int, mode: str, **kwargs: Any) -> Any:
+    """Wrap `os.fdopen` and close the raw file descriptor if wrapping fails."""
+    try:
+        return os.fdopen(fd, mode, **kwargs)
+    except BaseException:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+
+
 def is_loopback_url(endpoint: str) -> bool:
+    from app import cloud_http
+
     clean = (endpoint or "").strip()
     if not clean or "\x00" in clean:
         return False
@@ -289,7 +320,7 @@ def is_loopback_url(endpoint: str) -> bool:
         return False
     return (
         parsed.scheme in ("http", "https")
-        and parsed.hostname in ("127.0.0.1", "localhost", "::1")
+        and cloud_http.is_loopback_host(clean)
         and parsed.username is None
         and parsed.password is None
         and not parsed.query
@@ -336,7 +367,7 @@ def find_qil_executable(custom_path: str | None = None, app_dir: Path | None = N
             dtype = _win_drive_type(root)
             if dtype is not None and dtype != DRIVE_FIXED:
                 continue
-            if not Path(root).exists():
+            if not _drive_root_exists(root):
                 continue
             candidates.append(f"{root}qwen-image-local\\qil.exe")
             candidates.append(f"{root}qwen-image-local\\out\\qil.exe")
@@ -385,7 +416,7 @@ def find_sdcpp_executable(custom_path: str | None = None, app_dir: Path | None =
             dtype = _win_drive_type(root)
             if dtype is not None and dtype != DRIVE_FIXED:
                 continue
-            if not Path(root).exists():
+            if not _drive_root_exists(root):
                 continue
             candidates.append(f"{root}qwen-image-local\\sdcpp\\sd-cli.exe")
             candidates.append(f"{root}naiwa-models\\sdcpp\\sd-cli.exe")
@@ -420,7 +451,7 @@ def collect_sdcpp_model_search_dirs(
             dtype = _win_drive_type(root)
             if dtype is not None and dtype != DRIVE_FIXED:
                 continue
-            if not Path(root).exists():
+            if not _drive_root_exists(root):
                 continue
             raw_dirs.append(f"{root}qwen-image-local\\models")
             raw_dirs.append(f"{root}naiwa-models\\models")
@@ -443,13 +474,27 @@ def collect_sdcpp_model_search_dirs(
     return out
 
 
+def _weight_file_complete(path: Path, spec: dict[str, Any]) -> bool:
+    """Return True only when `path` is a regular file whose byte size matches `expected_bytes` (or >0 if unpinned)."""
+    try:
+        if not path.is_file():
+            return False
+        size = path.stat().st_size
+    except OSError:
+        return False
+    exp = int(spec.get("expected_bytes") or 0)
+    if exp > 0:
+        return size == exp
+    return size > 0
+
+
 def _find_weight_in_dirs(search_dirs: list[Path], spec: dict[str, Any]) -> Path | None:
     rel = str(spec["rel"])
     fname = str(spec["filename"])
     for base in search_dirs:
         for cand in (base / rel, base / fname):
             try:
-                if cand.is_file() and cand.stat().st_size > 0:
+                if _weight_file_complete(cand, spec):
                     return cand.resolve()
             except OSError:
                 continue
@@ -529,7 +574,7 @@ def inspect_sdcpp_models(search_dirs: list[Path | str]) -> dict[str, Any]:
 
 def _is_safe_lora_filename(name: str) -> bool:
     clean = str(name or "").strip()
-    if not clean or len(clean) > 180 or "/" in clean or "\\" in clean or ".." in clean:
+    if not clean or len(clean.encode("utf-8")) > 180 or "/" in clean or "\\" in clean or ".." in clean:
         return False
     if any(ch in _UNSAFE_LORA_STEM_CHARS or ord(ch) < 0x20 for ch in clean):
         return False
@@ -543,7 +588,7 @@ def _is_safe_lora_filename(name: str) -> bool:
 
 def sanitize_lora_filename(raw_name: str) -> str:
     """Produce a safe `.safetensors` filename with zero path separators or sd-cli `<lora:...>` delimiters."""
-    base = Path(str(raw_name or "")).name.strip()
+    base = re.split(r"[\\/]", str(raw_name or ""))[-1].strip()
     if not base.lower().endswith(".safetensors"):
         raise ValueError("补丁文件必须是 .safetensors 格式")
     stem = base[: -len(".safetensors")].strip()
@@ -552,6 +597,8 @@ def sanitize_lora_filename(raw_name: str) -> str:
         for ch in stem
     ]
     safe_stem = "".join(cleaned_chars).strip(" .")[:140]
+    while safe_stem and len(f"{safe_stem}.safetensors".encode("utf-8")) > 180:
+        safe_stem = safe_stem[:-1].rstrip(" .")
     if not safe_stem or ".." in safe_stem:
         raise ValueError("补丁文件名不合法，请使用英文字母、数字、下划线或连字符命名")
     candidate = f"{safe_stem}.safetensors"
@@ -563,7 +610,7 @@ def sanitize_lora_filename(raw_name: str) -> str:
 def is_valid_safetensors_file(path: Path) -> bool:
     """Fast header validation confirming a real `.safetensors` archive (8-byte LE header length + JSON object)."""
     try:
-        if path.is_symlink() or not path.is_file():
+        if _is_link_or_junction(path) or not path.is_file():
             return False
         st = path.stat()
         if st.st_size < 16 or st.st_size > MAX_LORA_FILE_BYTES:
@@ -580,7 +627,7 @@ def is_valid_safetensors_file(path: Path) -> bool:
                 return False
         parsed = json.loads(header_raw.decode("utf-8"))
         return isinstance(parsed, dict)
-    except (OSError, UnicodeDecodeError, ValueError):
+    except (OSError, UnicodeDecodeError, ValueError, RecursionError):
         return False
 
 
@@ -606,7 +653,7 @@ def collect_lora_search_dirs(
     candidates: list[Path] = []
     for raw in (sdcpp_models_dir, custom_models_dir, qil_models_dir):
         clean = normalize_qil_path_input(raw)
-        if clean:
+        if clean and _is_safe_models_dir(clean):
             candidates.append(Path(clean) / "loras")
     for mdir in collect_sdcpp_model_search_dirs(
         custom_models_dir=custom_models_dir,
@@ -620,7 +667,7 @@ def collect_lora_search_dirs(
     seen: set[str] = set()
     for cand in candidates:
         try:
-            if cand.is_symlink() or not cand.is_dir():
+            if _has_junction_or_unc_ancestor(cand) or _is_link_or_junction(cand) or not cand.is_dir():
                 continue
             resolved = cand.resolve()
             key = str(resolved).lower()
@@ -668,7 +715,7 @@ def scan_installed_character_loras(
             continue
         try:
             p = Path(d)
-            if not p.is_symlink() and p.is_dir():
+            if not _is_link_or_junction(p) and not _has_junction_or_unc_ancestor(p) and p.is_dir():
                 dirs.append(p.resolve())
         except OSError:
             continue
@@ -701,27 +748,41 @@ def scan_installed_character_loras(
         for entry in entries:
             if not _is_safe_lora_filename(entry.name):
                 continue
-            if not is_valid_safetensors_file(entry):
+            if _is_link_or_junction(entry):
                 continue
             stem = entry.stem
-            try:
-                st = entry.stat()
-                resolved = entry.resolve()
-            except OSError:
-                continue
+            matched_variants: list[tuple[str, dict[str, Any], dict[str, Any], int]] = []
             for cid, v, lcfg, prefixes in lora_variants:
                 matched_len = 0
                 for pref in prefixes:
                     if _stem_matches_lora_prefix(stem, pref):
                         matched_len = len(pref)
                         break
-                if matched_len <= 0:
-                    continue
+                if matched_len > 0:
+                    matched_variants.append((cid, v, lcfg, matched_len))
+            if not matched_variants:
+                continue
+            if not is_valid_safetensors_file(entry):
+                continue
+            try:
+                st = entry.stat()
+                resolved = entry.resolve()
+            except OSError:
+                continue
+            for cid, v, lcfg, matched_len in matched_variants:
                 # Priority: earlier search dir -> longer prefix match -> newer mtime
                 rank = (-dir_idx, matched_len, float(st.st_mtime))
                 prev = best_by_char.get(cid)
                 if prev is None or rank > prev[0]:
-                    weight_val = float(lcfg.get("default_weight", 0.8))
+                    raw_weight = lcfg.get("default_weight", 0.8)
+                    try:
+                        if isinstance(raw_weight, bool):
+                            raise ValueError("bool weight")
+                        weight_val = float(raw_weight)
+                        if not math.isfinite(weight_val) or weight_val <= 0.0 or weight_val > 2.0:
+                            weight_val = 0.8
+                    except (TypeError, ValueError):
+                        weight_val = 0.8
                     best_by_char[cid] = (
                         rank,
                         {
@@ -760,27 +821,41 @@ def import_lora_from_local_path(src_path: str | Path, target_dir: Path) -> dict[
     if not _is_safe_models_dir(str(target_dir)):
         raise ValueError("目标增强包目录不安全或无效")
     target_dir.mkdir(parents=True, exist_ok=True)
-    dst = (target_dir.resolve() / safe_name).resolve()
-    if not dst.is_relative_to(target_dir.resolve()):
+    target_resolved = target_dir.resolve()
+    dst = (target_resolved / safe_name).resolve()
+    if not dst.is_relative_to(target_resolved):
         raise ValueError("目标补丁文件名越界")
+    if _is_link_or_junction(target_resolved / safe_name):
+        raise ValueError("安全限制：目标补丁路径不能是符号链接或目录联接")
 
     src_resolved = src.resolve()
+    if str(src_resolved).startswith(("\\\\", "//")) or src_resolved.drive.startswith("\\\\"):
+        raise ValueError("安全限制：不支持网络共享路径或目录联接中的补丁文件")
+    if src_resolved.drive and _win_drive_type(f"{src_resolved.drive}\\") == DRIVE_REMOTE:
+        raise ValueError("安全限制：不支持网络映射盘上的补丁文件，请先复制到本机硬盘")
     if src_resolved != dst:
-        tmp_dst = target_dir.resolve() / f".{safe_name}.{os.getpid()}.{time.time_ns()}.part"
+        tmp_dst = target_resolved / f".{safe_name}.{os.getpid()}.{time.time_ns()}.part"
         try:
-            shutil.copyfile(src_resolved, tmp_dst)
+            fd = os.open(str(tmp_dst), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+            with _fdopen_safe(fd, "wb") as out_fh, open(src_resolved, "rb") as in_fh:
+                shutil.copyfileobj(in_fh, out_fh, length=1024 * 1024)
+                out_fh.flush()
+                os.fsync(out_fh.fileno())
             if not is_valid_safetensors_file(tmp_dst):
                 raise ValueError("复制后的补丁文件校验失败，请重试")
-            os.replace(tmp_dst, dst)
+            _replace_file_with_retry(tmp_dst, dst)
         finally:
-            tmp_dst.unlink(missing_ok=True)
+            try:
+                tmp_dst.unlink(missing_ok=True)
+            except OSError:
+                pass
 
     st = dst.stat()
     return {
         "filename": dst.name,
         "path": str(dst),
         "size_mb": round(st.st_size / (1024 * 1024), 1),
-        "loras_dir": str(target_dir.resolve()),
+        "loras_dir": str(target_resolved),
     }
 
 
@@ -794,25 +869,35 @@ def import_lora_from_bytes(filename: str, raw_bytes: bytes, target_dir: Path) ->
     if not _is_safe_models_dir(str(target_dir)):
         raise ValueError("目标增强包目录不安全或无效")
     target_dir.mkdir(parents=True, exist_ok=True)
-    dst = (target_dir.resolve() / safe_name).resolve()
-    if not dst.is_relative_to(target_dir.resolve()):
+    target_resolved = target_dir.resolve()
+    dst = (target_resolved / safe_name).resolve()
+    if not dst.is_relative_to(target_resolved):
         raise ValueError("目标补丁文件名越界")
+    if _is_link_or_junction(target_resolved / safe_name):
+        raise ValueError("安全限制：目标补丁路径不能是符号链接或目录联接")
 
-    tmp_dst = target_dir.resolve() / f".{safe_name}.{os.getpid()}.{time.time_ns()}.part"
+    tmp_dst = target_resolved / f".{safe_name}.{os.getpid()}.{time.time_ns()}.part"
     try:
-        tmp_dst.write_bytes(raw_bytes)
+        fd = os.open(str(tmp_dst), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        with _fdopen_safe(fd, "wb") as fh:
+            fh.write(raw_bytes)
+            fh.flush()
+            os.fsync(fh.fileno())
         if not is_valid_safetensors_file(tmp_dst):
             raise ValueError("上传文件不是有效的 .safetensors 模型补丁（文件头部校验失败）")
-        os.replace(tmp_dst, dst)
+        _replace_file_with_retry(tmp_dst, dst)
     finally:
-        tmp_dst.unlink(missing_ok=True)
+        try:
+            tmp_dst.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     st = dst.stat()
     return {
         "filename": dst.name,
         "path": str(dst),
         "size_mb": round(st.st_size / (1024 * 1024), 1),
-        "loras_dir": str(target_dir.resolve()),
+        "loras_dir": str(target_resolved),
     }
 
 
@@ -831,15 +916,19 @@ def import_lora_from_stream(
     if not _is_safe_models_dir(str(target_dir)):
         raise ValueError("目标增强包目录不安全或无效")
     target_dir.mkdir(parents=True, exist_ok=True)
-    dst = (target_dir.resolve() / safe_name).resolve()
-    if not dst.is_relative_to(target_dir.resolve()):
+    target_resolved = target_dir.resolve()
+    dst = (target_resolved / safe_name).resolve()
+    if not dst.is_relative_to(target_resolved):
         raise ValueError("目标补丁文件名越界")
+    if _is_link_or_junction(target_resolved / safe_name):
+        raise ValueError("安全限制：目标补丁路径不能是符号链接或目录联接")
 
-    tmp_dst = target_dir.resolve() / f".{safe_name}.{os.getpid()}.{time.time_ns()}.part"
+    tmp_dst = target_resolved / f".{safe_name}.{os.getpid()}.{time.time_ns()}.part"
     remaining = int(content_length)
     written = 0
     try:
-        with tmp_dst.open("wb") as fh:
+        fd = os.open(str(tmp_dst), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+        with _fdopen_safe(fd, "wb") as fh:
             while remaining > 0:
                 chunk = reader.read(min(1024 * 1024, remaining))
                 if not chunk:
@@ -847,21 +936,39 @@ def import_lora_from_stream(
                 fh.write(chunk)
                 written += len(chunk)
                 remaining -= len(chunk)
+            fh.flush()
+            os.fsync(fh.fileno())
         if written < 16 or remaining > 0:
             raise ValueError("上传数据不完整，请重试")
         if not is_valid_safetensors_file(tmp_dst):
             raise ValueError("上传文件不是有效的 .safetensors 模型补丁（文件头部校验失败）")
-        os.replace(tmp_dst, dst)
+        _replace_file_with_retry(tmp_dst, dst)
     finally:
-        tmp_dst.unlink(missing_ok=True)
+        try:
+            tmp_dst.unlink(missing_ok=True)
+        except OSError:
+            pass
 
     st = dst.stat()
     return {
         "filename": dst.name,
         "path": str(dst),
         "size_mb": round(st.st_size / (1024 * 1024), 1),
-        "loras_dir": str(target_dir.resolve()),
+        "loras_dir": str(target_resolved),
     }
+
+
+def _spawn_detached_reaped(cmd: list[str]) -> None:
+    """Spawn a detached POSIX folder-opener with DEVNULL stdio and reap it in a daemon thread."""
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    threading.Thread(target=proc.wait, name="naiwa-open-reaper", daemon=True).start()
 
 
 def open_local_folder(target_dir: Path) -> bool:
@@ -874,9 +981,9 @@ def open_local_folder(target_dir: Path) -> bool:
         if os.name == "nt":
             os.startfile(str(resolved))  # type: ignore[attr-defined]
         elif platform.system() == "Darwin":
-            subprocess.Popen(["open", str(resolved)])
+            _spawn_detached_reaped(["open", str(resolved)])
         else:
-            subprocess.Popen(["xdg-open", str(resolved)])
+            _spawn_detached_reaped(["xdg-open", str(resolved)])
         return True
     except OSError:
         return False
@@ -1289,7 +1396,7 @@ def _detect_disk_recommendation(repo_root: Path) -> dict[str, Any]:
             dtype = _win_drive_type(root)
             if dtype is not None and dtype != DRIVE_FIXED:
                 continue
-            if not Path(root).exists():
+            if not _drive_root_exists(root):
                 continue
             try:
                 usage = shutil.disk_usage(root)
@@ -1350,8 +1457,6 @@ _PROTOCOL_LABELS_ZH: dict[str, str] = {
     "comfyui": "本地 ComfyUI 接口",
     "pollinations": "Pollinations 接口",
 }
-_URL_SECRET_QUERY_KEYS = frozenset({"key", "api_key", "apikey", "token", "access_token", "sig", "signature"})
-_QUERY_CREDENTIAL_KEYS = frozenset({"key", "api_key", "apikey"})
 _ALLOWED_LICENSE_NAMES = frozenset({
     "license",
     "license.txt",
@@ -1373,12 +1478,15 @@ _VID_MODEL_RE = re.compile(
     r"\bluma\b|runway|\bvidu\b|pixverse|\bpika\b|hunyuan-video|cogvideo|\bi2v\b|\bt2v\b|\br2v\b|\bs2v\b)",
     re.IGNORECASE,
 )
-_DASHSCOPE_IMG_PROBE_OK = frozenset(
-    {"tasknotfound", "invalidtaskid", "invalidparameter.taskid", "resourcenotfound", "invalidparameter"}
-)
+_DASHSCOPE_IMG_EXPLICIT_PROBE_OK = frozenset({"tasknotfound", "invalidtaskid", "invalidparameter.taskid"})
+_DASHSCOPE_IMG_BROAD_PROBE_OK = frozenset({"resourcenotfound", "invalidparameter"})
+_DASHSCOPE_IMG_PROBE_OK = _DASHSCOPE_IMG_EXPLICIT_PROBE_OK | _DASHSCOPE_IMG_BROAD_PROBE_OK
+_DASHSCOPE_ROUTE_MISMATCH_TOKENS = ("route", "endpoint", "does not exist", "no such route", "url not found")
+_DASHSCOPE_TASK_ID_RE = re.compile(r"\btask(?:_?id)?\b", re.IGNORECASE)
 _HTML_SNIPPET_RE = re.compile(r"<!doctype|<html\b|<head\b|<body\b|<script\b|<style\b", re.IGNORECASE)
 _PROBE_AUTH_ERR_TOKENS = (
     "invalid api key",
+    "invalid api-key",
     "invalid_api_key",
     "invalid key",
     "invalid token",
@@ -1391,7 +1499,9 @@ _PROBE_AUTH_ERR_TOKENS = (
     "arrearage",
     "insufficient",
     "missing api key",
+    "missing api-key",
     "api key required",
+    "api-key required",
 )
 _MAX_MODEL_LIST_BYTES = 8 * 1024 * 1024
 _MAX_PROBE_BYTES = 2 * 1024 * 1024
@@ -1555,12 +1665,65 @@ def _evaluate_bfl_fal_probe_response(eff_proto: str, code: int, parsed_body: dic
     return False, "payload", f"{label_zh} 返回未识别的响应（HTTP {code}），无法确认地址与密钥是否有效"
 
 
+def _evaluate_dashscope_image_probe_response(code: int, parsed_body: dict[str, Any]) -> tuple[bool, str, str]:
+    """Return `(ok, error_category, message_zh)` for DashScope 400/404 probe responses."""
+    label_zh = _PROTOCOL_LABELS_ZH.get("dashscope_image", "阿里云百炼生图接口")
+    dcode = str(parsed_body.get("code") or "").strip().lower()
+    rejected_codes = (
+        "invalidapikey",
+        "accessdenied",
+        "unauthorized",
+        "arrearage",
+        "accountarrearage",
+        "invalidaccesskey",
+    )
+    parts: list[str] = []
+    nested_codes: list[str] = []
+    for k in ("detail", "error", "message", "msg", "status", "code", "type"):
+        v = parsed_body.get(k)
+        if isinstance(v, str) and v.strip():
+            parts.append(v.strip())
+        elif isinstance(v, dict):
+            sub = _extract_nested_msg_from_json(v)
+            if sub:
+                parts.append(sub)
+            nc = v.get("code")
+            if isinstance(nc, str) and nc.strip():
+                nested_codes.append(nc.strip().lower())
+                parts.append(nc.strip())
+    combined = " ".join(parts).lower()
+
+    if (
+        dcode in rejected_codes
+        or any(nc in rejected_codes for nc in nested_codes)
+        or any(tok in combined for tok in _PROBE_AUTH_ERR_TOKENS)
+    ):
+        return False, "auth", f"服务器可连通，但密钥无效或权限不足（HTTP {code}），请核对密钥"
+
+    if dcode in _DASHSCOPE_IMG_EXPLICIT_PROBE_OK:
+        return True, "", "百炼生图接口连通成功，密钥有效。"
+
+    if dcode in _DASHSCOPE_IMG_BROAD_PROBE_OK:
+        has_route_mismatch = any(ph in combined for ph in _DASHSCOPE_ROUTE_MISMATCH_TOKENS)
+        has_task_indicator = bool(_DASHSCOPE_TASK_ID_RE.search(combined)) or ("任务" in combined)
+        if not has_route_mismatch and has_task_indicator:
+            return True, "", "百炼生图接口连通成功，密钥有效。"
+
+    if code == 404:
+        return False, "payload", f"{label_zh} 地址返回 404（未找到任务查询接口），请检查 Base URL 是否正确"
+    return False, "payload", f"{label_zh} 返回异常参数错误（HTTP {code}），请确认接口地址与密钥是否正确"
+
+
 def _decode_probe_response_text(resp: Any, *, max_bytes: int) -> tuple[str | None, str | None]:
     """Decode compressed response with charset detection; returns `(text, limit_error_zh)`."""
     from app import cloud_http
 
     try:
-        decoded_bytes = cloud_http.decode_response_content(resp, max_decompressed_bytes=max_bytes)
+        decoded_bytes = cloud_http.decode_response_content(
+            resp,
+            max_decompressed_bytes=max_bytes,
+            wall_timeout=30.0,
+        )
     except RuntimeError as exc:
         msg_low = str(exc).lower()
         if any(tok in msg_low for tok in ("上限", "过大", "炸弹", "limit", "exceed", "max", "decompressed", "size")):
@@ -1577,12 +1740,16 @@ def _decode_probe_response_text(resp: Any, *, max_bytes: int) -> tuple[str | Non
     return cloud_http.decode_bytes_with_charset(decoded_bytes[:max_bytes], ct), None
 
 
+_FAL_MODEL_SEG_RE = re.compile(r"^[A-Za-z0-9._:-]+$")
+
+
 def _build_cloud_probe_url(clean_base: str, clean_model: str, eff_proto: str, is_exact: bool) -> str:
     from app import cloud_http
 
     parsed = urllib.parse.urlsplit(clean_base)
     if eff_proto == "comfyui":
-        base_no_prompt = re.sub(r"/prompt/?$", "", clean_base, flags=re.IGNORECASE)
+        new_path = re.sub(r"/prompt/?$", "", parsed.path, flags=re.IGNORECASE)
+        base_no_prompt = urllib.parse.urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, ""))
         return cloud_http.build_endpoint_url(base_no_prompt, "/system_stats", exact_url=is_exact)
     if eff_proto == "gemini_native":
         return cloud_http.build_endpoint_url(clean_base, "/v1beta/models", exact_url=is_exact)
@@ -1595,7 +1762,17 @@ def _build_cloud_probe_url(clean_base: str, clean_model: str, eff_proto: str, is
     if eff_proto == "bfl_flux":
         return cloud_http.build_endpoint_url(clean_base, "/v1/get_result", exact_url=is_exact)
     if eff_proto == "fal_queue":
-        fal_model_path = clean_model.strip("/") if "/" in clean_model else "fal-ai/flux/dev"
+        if "/" in clean_model:
+            if any(ch in clean_model or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in ("\\", "?", "#")) or any(
+                ch.isspace() for ch in clean_model
+            ):
+                raise ValueError("Fal 模型路径包含非法字符")
+            fal_model_path = clean_model.strip("/")
+            segs = fal_model_path.split("/")
+            if not segs or any(not seg or seg in (".", "..") or not _FAL_MODEL_SEG_RE.fullmatch(seg) for seg in segs):
+                raise ValueError("Fal 模型路径包含非法片段或越界字符")
+        else:
+            fal_model_path = "fal-ai/flux/dev"
         return cloud_http.build_endpoint_url(
             clean_base,
             f"/{fal_model_path}/requests/00000000-0000-0000-0000-000000000000/status",
@@ -1632,6 +1809,9 @@ def _merge_sanitized_custom_headers(base_headers: dict[str, str], custom_headers
     return out
 
 
+_MAX_GEMINI_MODEL_IDS = 2000
+
+
 def _paginate_gemini_models(
     probe_url: str,
     first_body: dict[str, Any],
@@ -1643,7 +1823,7 @@ def _paginate_gemini_models(
     max_bytes: int,
     safe_http_fn: Any,
 ) -> tuple[list[str], int, bool]:
-    """Follow Gemini `nextPageToken` pages safely with token-cycle and page-cap guards."""
+    """Follow Gemini `nextPageToken` pages safely with token-cycle, total-ID, and page-cap guards."""
     from app import cloud_http
 
     all_ids, skipped_total = _extract_model_ids_strict(first_body)
@@ -1655,16 +1835,20 @@ def _paginate_gemini_models(
     page_num = 1
 
     while next_tok:
-        if page_num >= max(1, int(max_pages)) or next_tok in seen_tokens:
+        if page_num >= max(1, int(max_pages)) or next_tok in seen_tokens or len(all_ids) >= _MAX_GEMINI_MODEL_IDS:
             truncated = True
             break
         seen_tokens.add(next_tok)
         page_num += 1
-        _up, ips, _br = cloud_http.resolve_request_targets(
-            probe_url,
-            allow_loopback=allow_loopback,
-            allow_private_lan=allow_private_lan,
-        )
+        try:
+            _up, ips, _br = cloud_http.resolve_request_targets(
+                probe_url,
+                allow_loopback=allow_loopback,
+                allow_private_lan=allow_private_lan,
+            )
+        except Exception:
+            truncated = True
+            break
         if not ips:
             truncated = True
             break
@@ -1673,7 +1857,14 @@ def _paginate_gemini_models(
         page_params["pageToken"] = next_tok
         page_kwargs["params"] = page_params
         try:
-            resp_p = safe_http_fn("GET", probe_url, pinned_ip=ips[0], **page_kwargs)
+            resp_p = safe_http_fn(
+                "GET",
+                probe_url,
+                pinned_ip=ips[0],
+                allow_loopback=allow_loopback,
+                allow_private_lan=allow_private_lan,
+                **page_kwargs,
+            )
         except Exception:
             truncated = True
             break
@@ -1696,8 +1887,13 @@ def _paginate_gemini_models(
         skipped_total += page_skipped
         for mid in page_ids:
             if mid not in seen_ids:
+                if len(all_ids) >= _MAX_GEMINI_MODEL_IDS:
+                    truncated = True
+                    break
                 seen_ids.add(mid)
                 all_ids.append(mid)
+        if truncated:
+            break
         raw_next = body_p.get("nextPageToken")
         next_tok = raw_next.strip() if isinstance(raw_next, str) else ""
 
@@ -1741,7 +1937,7 @@ def _single_key_cloud_probe(
         return out
 
     label_zh = _PROTOCOL_LABELS_ZH.get(eff_proto, "云端接口")
-    req_auth_mode = cloud_http.resolve_default_auth_mode(eff_proto, clean_base, raw_auth)
+    req_auth_mode = cloud_http.resolve_default_auth_mode(eff_proto, clean_base, raw_auth, model=clean_model)
     if (key_optional or has_query_key) and not probe_key and raw_auth in ("", "auto"):
         req_auth_mode = "none"
     # Never duplicate ?key= when clean_base already carries a query key
@@ -1752,7 +1948,7 @@ def _single_key_cloud_probe(
             new_pairs: list[tuple[str, str]] = []
             replaced = False
             for pk, pv in p_pairs:
-                if pk.lower() == "key":
+                if pk.lower() in cloud_http.QUERY_CREDENTIAL_KEYS:
                     if not replaced:
                         new_pairs.append((pk, probe_key))
                         replaced = True
@@ -1785,7 +1981,14 @@ def _single_key_cloud_probe(
         req_kwargs: dict[str, Any] = {"headers": hdrs, "timeout": (8.0, 12.0)}
         if qparams:
             req_kwargs["params"] = qparams
-        resp = _safe_http_request("GET", probe_url, pinned_ip=safe_ips[0], **req_kwargs)
+        resp = _safe_http_request(
+            "GET",
+            probe_url,
+            pinned_ip=safe_ips[0],
+            allow_loopback=allow_loopback,
+            allow_private_lan=allow_private_lan,
+            **req_kwargs,
+        )
     except requests.exceptions.SSLError as exc:
         return {
             "ok": False,
@@ -1833,6 +2036,22 @@ def _single_key_cloud_probe(
             "protocol": eff_proto,
             "protocol_label": label_zh,
             "message": _scrub(cloud_http._translate_request_exception(exc, probe_url))[:220],
+        }
+    except (RuntimeError, ValueError) as exc:
+        return {
+            "ok": False,
+            "status_code": 0,
+            "latency_ms": int((time.time() - t0) * 1000),
+            "model_found": False,
+            "models": [],
+            "model_count": 0,
+            "model_buckets": {"image": [], "video": [], "chat": []},
+            "skipped_count": 0,
+            "truncated": False,
+            "error_category": "network",
+            "protocol": eff_proto,
+            "protocol_label": label_zh,
+            "message": _scrub(str(exc) or "云端请求被安全策略拦截或地址无效")[:220],
         }
 
     latency_ms = int((time.time() - t0) * 1000)
@@ -1936,24 +2155,23 @@ def _single_key_cloud_probe(
         }
 
     if eff_proto == "dashscope_image" and code in (400, 404) and isinstance(parsed_body, dict):
-        dcode = str(parsed_body.get("code") or "").strip().lower()
-        rejected_codes = ("invalidapikey", "accessdenied", "unauthorized", "arrearage", "accountarrearage", "invalidaccesskey")
-        if dcode not in rejected_codes and dcode in _DASHSCOPE_IMG_PROBE_OK:
-            return {
-                "ok": True,
-                "status_code": code,
-                "latency_ms": latency_ms,
-                "model_found": False,
-                "models": [],
-                "model_count": 0,
-                "model_buckets": {"image": [], "video": [], "chat": []},
-                "skipped_count": 0,
-                "truncated": False,
-                "protocol": eff_proto,
-                "protocol_label": label_zh,
-                "trace_ids": trace_ids,
-                "message": f"百炼生图接口连通成功（{latency_ms} ms），密钥有效。",
-            }
+        ok_ds, cat_ds, msg_ds = _evaluate_dashscope_image_probe_response(code, parsed_body)
+        return {
+            "ok": ok_ds,
+            "status_code": code,
+            "latency_ms": latency_ms,
+            "model_found": False,
+            "models": [],
+            "model_count": 0,
+            "model_buckets": {"image": [], "video": [], "chat": []},
+            "skipped_count": 0,
+            "truncated": False,
+            "error_category": cat_ds,
+            "protocol": eff_proto,
+            "protocol_label": label_zh,
+            "trace_ids": trace_ids,
+            "message": _scrub(msg_ds.replace("连通成功", f"连通成功（{latency_ms} ms）") if ok_ds else msg_ds),
+        }
 
     if code == 200:
         embedded = cloud_http.detect_embedded_error(code, raw_headers, raw_text, parsed_body)
@@ -2043,7 +2261,7 @@ def _single_key_cloud_probe(
 
     if code == 404:
         if not is_exact and eff_proto in ("openai_edits", "openai_generations", "openai_chat") and probe_url.rstrip("/").lower().endswith("/v1/models"):
-            alt_url = probe_url[: -len("/v1/models")] + "/models"
+            alt_url = probe_url.rstrip("/")[: -len("/v1/models")] + "/models"
             try:
                 _up2, ips2, _br2 = cloud_http.resolve_request_targets(
                     alt_url,
@@ -2051,7 +2269,14 @@ def _single_key_cloud_probe(
                     allow_private_lan=allow_private_lan,
                 )
                 if ips2:
-                    resp2 = _safe_http_request("GET", alt_url, pinned_ip=ips2[0], **req_kwargs)
+                    resp2 = _safe_http_request(
+                        "GET",
+                        alt_url,
+                        pinned_ip=ips2[0],
+                        allow_loopback=allow_loopback,
+                        allow_private_lan=allow_private_lan,
+                        **req_kwargs,
+                    )
                     if resp2.status_code == 200:
                         txt2, lim_err2 = _decode_probe_response_text(resp2, max_bytes=max_bytes)
                         if lim_err2:
@@ -2070,10 +2295,14 @@ def _single_key_cloud_probe(
                                 "protocol_label": label_zh,
                                 "message": _scrub(lim_err2),
                             }
+                        hdrs2 = dict(resp2.headers or {})
+                        ct2 = next(
+                            (str(hv) for hk, hv in hdrs2.items() if str(hk).lower() == "content-type"),
+                            "",
+                        ).lower()
                         try:
                             body2 = json.loads(txt2) if txt2 else None
                         except ValueError:
-                            ct2 = str((resp2.headers or {}).get("Content-Type") or "").lower()
                             if "text/html" in ct2 or _HTML_SNIPPET_RE.search(txt2 or ""):
                                 return {
                                     "ok": False,
@@ -2088,33 +2317,68 @@ def _single_key_cloud_probe(
                                     "error_category": "payload",
                                     "protocol": eff_proto,
                                     "protocol_label": label_zh,
-                                    "trace_ids": cloud_http.extract_trace_ids(dict(resp2.headers or {}), None),
+                                    "trace_ids": cloud_http.extract_trace_ids(hdrs2, None),
                                     "message": "回落访问 /models 返回了网页（HTML）而非 JSON 模型列表，请检查 Base URL 是否正确（通常应以 /v1 结尾）。",
                                 }
                             body2 = None
-                        emb2 = cloud_http.detect_embedded_error(200, dict(resp2.headers or {}), txt2 or "", body2)
-                        if body2 is not None and not emb2:
-                            m_ids2, sk2 = _extract_model_ids_strict(body2)
-                            b2 = _classify_model_buckets(m_ids2)
-                            norm_m = clean_model.removeprefix("models/")
-                            mf2 = norm_m in m_ids2 or clean_model in m_ids2
+                        emb2 = cloud_http.detect_embedded_error(200, hdrs2, txt2 or "", body2)
+                        if emb2:
                             return {
-                                "ok": True,
+                                "ok": False,
                                 "status_code": 200,
                                 "latency_ms": int((time.time() - t0) * 1000),
-                                "model_found": mf2,
-                                "models": m_ids2,
-                                "model_count": len(m_ids2),
-                                "model_buckets": b2,
-                                "skipped_count": sk2,
+                                "model_found": False,
+                                "models": [],
+                                "model_count": 0,
+                                "model_buckets": {"image": [], "video": [], "chat": []},
+                                "skipped_count": 0,
                                 "truncated": False,
+                                "error_category": str(emb2.get("category") or "relay"),
                                 "protocol": eff_proto,
                                 "protocol_label": label_zh,
-                                "trace_ids": cloud_http.extract_trace_ids(dict(resp2.headers or {}), body2),
-                                "message": f"云端连通成功（{int((time.time() - t0) * 1000)} ms，经 /models 确认），密钥有效。",
+                                "trace_ids": cloud_http.extract_trace_ids(hdrs2, body2),
+                                "message": _scrub(emb2.get("message") or "回落访问 /models 返回了隐藏错误内容，未通过连通检查"),
                             }
-            except Exception:
-                pass
+                        if body2 is None:
+                            return {
+                                "ok": False,
+                                "status_code": 200,
+                                "latency_ms": int((time.time() - t0) * 1000),
+                                "model_found": False,
+                                "models": [],
+                                "model_count": 0,
+                                "model_buckets": {"image": [], "video": [], "chat": []},
+                                "skipped_count": 0,
+                                "truncated": False,
+                                "error_category": "payload",
+                                "protocol": eff_proto,
+                                "protocol_label": label_zh,
+                                "trace_ids": cloud_http.extract_trace_ids(hdrs2, None),
+                                "message": "回落访问 /models 返回了非 JSON 内容（HTTP 200），请检查 Base URL 是否正确（通常应以 /v1 结尾）。",
+                            }
+                        m_ids2, sk2 = _extract_model_ids_strict(body2)
+                        b2 = _classify_model_buckets(m_ids2)
+                        norm_m = clean_model.removeprefix("models/")
+                        mf2 = bool(clean_model) and (
+                            norm_m in m_ids2 or clean_model in m_ids2 or f"models/{norm_m}" in m_ids2
+                        )
+                        return {
+                            "ok": True,
+                            "status_code": 200,
+                            "latency_ms": int((time.time() - t0) * 1000),
+                            "model_found": mf2,
+                            "models": m_ids2,
+                            "model_count": len(m_ids2),
+                            "model_buckets": b2,
+                            "skipped_count": sk2,
+                            "truncated": False,
+                            "protocol": eff_proto,
+                            "protocol_label": label_zh,
+                            "trace_ids": cloud_http.extract_trace_ids(hdrs2, body2),
+                            "message": f"云端连通成功（{int((time.time() - t0) * 1000)} ms，经 /models 确认），密钥有效。",
+                        }
+            except Exception as exc:
+                _log.debug("fallback /models probe failed (%s): %s", type(exc).__name__, _scrub(str(exc)))
         return {
             "ok": False,
             "status_code": code,
@@ -2160,6 +2424,7 @@ def list_cloud_models(
     allow_private_lan: bool = False,
     custom_headers: dict[str, str] | None = None,
     max_pages: int = 8,
+    mode: str = "image",
 ) -> dict[str, Any]:
     """Read-only, zero-charge model catalog fetch with pagination, strict parsing & SSRF protection."""
     from app import cloud_http
@@ -2167,6 +2432,7 @@ def list_cloud_models(
     from app.storage import _validate_cloud_base_url
 
     zero_charge_notice = "仅拉取只读模型清单或无副作用元信息，不会发起真实生图或生视频扣费请求。"
+    req_mode = (mode or "image").strip().lower()
     raw_proto = (protocol or "auto").strip().lower()
     raw_auth = (auth_mode or "auto").strip().lower()
     raw_base = (api_base or "").strip()
@@ -2184,6 +2450,15 @@ def list_cloud_models(
 
     eff_proto = cloud_http.resolve_cloud_image_protocol(clean_base, "", raw_proto)
     label_zh = _PROTOCOL_LABELS_ZH.get(eff_proto, "云端接口")
+    if req_mode == "video":
+        if eff_proto == "dashscope_image":
+            label_zh = "阿里云百炼视频接口"
+        elif eff_proto in ("openai_edits", "openai_generations", "openai_chat"):
+            label_zh = "云端视频兼容接口"
+        elif eff_proto == "gemini_native":
+            label_zh = "Gemini 原生接口"
+        elif eff_proto in ("bfl_flux", "fal_queue", "pollinations"):
+            label_zh = "云端视频接口"
     if eff_proto in ("dashscope_image", "bfl_flux", "fal_queue", "comfyui"):
         return {
             "ok": True,
@@ -2210,8 +2485,7 @@ def list_cloud_models(
     key_pool = cloud_http.split_key_pool(clean_key, key_pool_mode)
     probe_key = key_pool[0] if key_pool else clean_key
     probe_url = _build_cloud_probe_url(clean_base, "", eff_proto, is_exact)
-    parsed = urllib.parse.urlsplit(clean_base)
-    allow_loopback = parsed.hostname in ("127.0.0.1", "localhost", "::1")
+    allow_loopback = cloud_http.is_loopback_host(clean_base)
 
     _use_proxy, safe_ips, block_reason = cloud_http.resolve_request_targets(
         probe_url,
@@ -2289,7 +2563,7 @@ def test_cloud_connection(
         allow_query=True,
     )
     clean_key = (api_key or "").strip()
-    clean_model = (model or "gpt-image-1").strip()
+    clean_model = (model or "").strip()
     if not clean_base:
         raise ValueError("请先填写云端接口地址（例如 https://api.openai.com/v1）")
 
@@ -2306,8 +2580,7 @@ def test_cloud_connection(
 
     key_pool = cloud_http.split_key_pool(clean_key, key_pool_mode)
     probe_url = _build_cloud_probe_url(clean_base, clean_model, eff_proto, is_exact)
-    parsed = urllib.parse.urlsplit(clean_base)
-    allow_loopback = parsed.hostname in ("127.0.0.1", "localhost", "::1")
+    allow_loopback = cloud_http.is_loopback_host(clean_base)
 
     _use_proxy, safe_ips, block_reason = cloud_http.resolve_request_targets(
         probe_url,
@@ -2398,19 +2671,19 @@ def test_cloud_connection(
     return out
 
 
-def _is_safe_models_dir(raw_dir: str) -> bool:
+def _check_models_dir_safety(raw_dir: str) -> str:
     clean = normalize_qil_path_input(raw_dir)
     if not clean or "\x00" in clean or clean.startswith(("\\\\", "//")):
-        return False
+        return "unsafe"
     p = Path(clean)
     if not p.is_absolute() or p.drive.startswith("\\\\"):
-        return False
+        return "unsafe"
     if _has_junction_or_unc_ancestor(p):
-        return False
+        return "unsafe"
     if p.drive:
         dtype = _win_drive_type(f"{p.drive}\\")
         if dtype == DRIVE_REMOTE:
-            return False
+            return "unsafe"
     # Resolve the deepest existing ancestor to block symlinks/reparse points leading to UNC or DRIVE_REMOTE
     cur = p
     for _ in range(64):
@@ -2419,18 +2692,24 @@ def _is_safe_models_dir(raw_dir: str) -> bool:
                 resolved = cur.resolve(strict=True)
                 resolved_str = str(resolved)
                 if resolved_str.startswith(("\\\\", "//")) or resolved.drive.startswith("\\\\"):
-                    return False
+                    return "unsafe"
                 if resolved.drive:
                     dtype = _win_drive_type(f"{resolved.drive}\\")
                     if dtype == DRIVE_REMOTE:
-                        return False
-                break
+                        return "unsafe"
+                if not resolved.is_dir():
+                    return "not_dir"
+                return "ok"
         except OSError:
-            return False
+            return "unsafe"
         if cur.parent == cur:
             break
         cur = cur.parent
-    return True
+    return "unsafe"
+
+
+def _is_safe_models_dir(raw_dir: str) -> bool:
+    return _check_models_dir_safety(raw_dir) == "ok"
 
 
 _SETUP_STEP_LABELS = {
@@ -2451,19 +2730,38 @@ def _friendly_setup_step(step_id: str, detail: str) -> str:
     return f"{step_id} {detail}".strip()
 
 
+_MODEL_SCAN_SUBDIRS: tuple[str, ...] = ("diffusion_models", "text_encoders", "vae")
+
+
 def _measure_models_downloaded_gb(models_dir: Path) -> float:
     total = 0
-    if not models_dir.is_dir():
-        return 0.0
     try:
-        for p in models_dir.rglob("*"):
-            if p.is_file() and p.suffix.lower() in (".safetensors", ".part"):
+        if _is_link_or_junction(models_dir) or not models_dir.is_dir():
+            return 0.0
+    except OSError:
+        return 0.0
+    scan_dirs: list[Path] = [models_dir]
+    for sub_name in _MODEL_SCAN_SUBDIRS:
+        sub = models_dir / sub_name
+        try:
+            if not _is_link_or_junction(sub) and sub.is_dir():
+                scan_dirs.append(sub)
+        except OSError:
+            continue
+    for sdir in scan_dirs:
+        try:
+            for p in sdir.iterdir():
+                if _is_link_or_junction(p):
+                    continue
+                if p.suffix.lower() not in (".safetensors", ".part"):
+                    continue
                 try:
-                    total += p.stat().st_size
+                    if p.is_file():
+                        total += p.stat().st_size
                 except OSError:
                     pass
-    except OSError:
-        pass
+        except OSError:
+            pass
     return round(total / (1024**3), 2)
 
 
@@ -2472,6 +2770,7 @@ _MAX_SDCPP_ZIP_FILE_BYTES = 256 * 1024 * 1024
 _MAX_SDCPP_ZIP_TOTAL_BYTES = 512 * 1024 * 1024
 _MAX_SDCPP_ZIP_RATIO = 100.0
 _MAX_UNKNOWN_DOWNLOAD_BYTES = 512 * 1024 * 1024
+_MAX_HTTP_INT_DIGITS = 20
 _CONTENT_RANGE_RE = re.compile(r"^bytes\s+(\d+)-(\d+)/(\d+|\*)$", re.IGNORECASE)
 
 
@@ -2490,15 +2789,28 @@ def _replace_file_with_retry(src: Path, dst: Path, *, attempts: int = 8) -> None
         raise last_err
 
 
-def _sha256_file(path: Path) -> str:
+class _NonRetryableDownloadError(RuntimeError):
+    """Raised when retrying a download cannot succeed (permanent 4xx, SSRF block, size/hash violation)."""
+
+
+def _sha256_file(path: Path, *, cancel_event: threading.Event | None = None) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as fh:
         while True:
+            if cancel_event is not None and cancel_event.is_set():
+                raise InterruptedError("已取消下载校验")
             chunk = fh.read(1024 * 1024)
             if not chunk:
                 break
             h.update(chunk)
     return h.hexdigest().lower()
+
+
+def _mkdtemp_near(preferred_parent: Path, fallback_dir: Path, prefix: str) -> Path:
+    try:
+        return Path(tempfile.mkdtemp(prefix=prefix, dir=str(preferred_parent)))
+    except PermissionError:
+        return Path(tempfile.mkdtemp(prefix=prefix, dir=str(fallback_dir)))
 
 
 def _norm_zip_entry_key(name: str) -> str:
@@ -2535,7 +2847,7 @@ def _commit_staged_files_atomic(
     ordered = [f for f in staged_files if f.name != exe_staged_name] + [
         f for f in staged_files if f.name == exe_staged_name
     ]
-    backup_dir = Path(tempfile.mkdtemp(prefix=".rollback_bak_", dir=str(staging_resolved.parent)))
+    backup_dir = _mkdtemp_near(staging_resolved.parent, dst_resolved, ".rollback_bak_")
     replaced_backups: list[tuple[Path, Path]] = []
     created_targets: list[Path] = []
     try:
@@ -2560,14 +2872,14 @@ def _commit_staged_files_atomic(
             for dst_file in reversed(created_targets):
                 try:
                     _unlink_file_with_retry(dst_file)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    _log.error("rollback failed for %s: %s", dst_file, exc)
             for dst_file, bak_file in reversed(replaced_backups):
                 try:
                     if bak_file.is_file():
                         _replace_file_with_retry(bak_file, dst_file)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    _log.error("rollback failed for %s: %s", dst_file, exc)
             raise
     finally:
         shutil.rmtree(backup_dir, ignore_errors=True)
@@ -2582,14 +2894,15 @@ def _extract_sdcpp_zip_safe(
     cancel_event: threading.Event | None = None,
 ) -> Path:
     """Safely extract a binary archive via staging dir with Zip Slip, Zip-bomb, symlink, cancel & rollback guards."""
-    target_names = allowed_exe_names if allowed_exe_names is not None else ALLOWED_SDCPP_NAMES
+    raw_target_names = allowed_exe_names if allowed_exe_names is not None else ALLOWED_SDCPP_NAMES
+    target_names = {_norm_zip_entry_key(n) for n in raw_target_names}
     if cancel_event is not None and cancel_event.is_set():
         raise InterruptedError("已取消引擎解压")
     if _has_junction_or_unc_ancestor(dst_dir):
         raise ValueError("安全限制：解压目标目录不能经过符号链接、目录联接或网络共享路径")
     dst_dir.mkdir(parents=True, exist_ok=True)
     dst_resolved = dst_dir.resolve()
-    staging_dir = Path(tempfile.mkdtemp(prefix=".sdcpp_extract_", dir=str(dst_resolved.parent)))
+    staging_dir = _mkdtemp_near(dst_resolved.parent, dst_resolved, ".sdcpp_extract_")
     staging_resolved = staging_dir.resolve()
     exe_staged_name: str | None = None
     try:
@@ -2722,8 +3035,9 @@ def _extract_ffmpeg_zip_safe(
         raise ValueError("安全限制：FFmpeg 解压目标目录不能经过符号链接、目录联接或网络共享路径")
     dst_dir.mkdir(parents=True, exist_ok=True)
     dst_resolved = dst_dir.resolve()
-    staging_dir = Path(tempfile.mkdtemp(prefix=".ffmpeg_extract_", dir=str(dst_resolved.parent)))
+    staging_dir = _mkdtemp_near(dst_resolved.parent, dst_resolved, ".ffmpeg_extract_")
     staging_resolved = staging_dir.resolve()
+    norm_allowed_ffmpeg = {_norm_zip_entry_key(n) for n in ALLOWED_FFMPEG_NAMES}
     exe_staged_name: str | None = None
     try:
         seen_names: set[str] = set()
@@ -2763,7 +3077,7 @@ def _extract_ffmpeg_zip_safe(
                     raise ValueError(f"FFmpeg 压缩包包含非法文件名：{info.filename}")
                 norm_key = _norm_zip_entry_key(flat_name)
                 is_license = norm_key in _ALLOWED_LICENSE_NAMES
-                is_wanted = norm_key in ALLOWED_FFMPEG_NAMES or norm_key.endswith(".dll") or is_license
+                is_wanted = norm_key in norm_allowed_ffmpeg or norm_key.endswith(".dll") or is_license
                 if not is_wanted:
                     continue
                 if norm_key in seen_names:
@@ -2794,7 +3108,7 @@ def _extract_ffmpeg_zip_safe(
                                 raise ValueError(f"FFmpeg 压缩包实际解压比异常：{info.filename}")
                         out_fh.write(chunk)
                 staged_files.append(target)
-                if norm_key in ALLOWED_FFMPEG_NAMES:
+                if norm_key in norm_allowed_ffmpeg:
                     is_win = platform.system() == "Windows"
                     if not is_win:
                         target.chmod(target.stat().st_mode | 0o755)
@@ -2868,6 +3182,7 @@ class LocalSetupRunner:
         self._lock = threading.Lock()
         self._cancel = threading.Event()
         self._sealed = False
+        self._finalizing = False
         self._thread: threading.Thread | None = None
         self._active_proc: subprocess.Popen[bytes] | None = None
         self._on_complete = on_complete
@@ -2897,30 +3212,39 @@ class LocalSetupRunner:
         with self._lock:
             return dict(self._state)
 
-    def _notify_complete(self) -> None:
+    def _notify_complete(self, status_snapshot: dict[str, Any] | None = None) -> None:
         cb = self._on_complete
         if not callable(cb):
             return
         try:
-            cb(self.get_status())
+            payload = dict(status_snapshot) if status_snapshot is not None else self.get_status()
+            cb(payload)
         except Exception as exc:
             _log.exception("setup on_complete callback failed: %s", exc)
 
     @staticmethod
-    def _terminate_proc(proc: subprocess.Popen[bytes]) -> None:
-        terminate_process_tree(proc, grace_sec=1.5)
+    def _terminate_proc(
+        proc: subprocess.Popen[bytes],
+        *,
+        grace_sec: float = 1.5,
+        close_pipes: bool = True,
+    ) -> None:
+        if not close_pipes and "close_pipes" in inspect.signature(terminate_process_tree).parameters:
+            terminate_process_tree(proc, grace_sec=grace_sec, close_pipes=False)  # type: ignore[call-arg]
+            return
+        terminate_process_tree(proc, grace_sec=grace_sec)
 
     def cancel(self) -> bool:
         proc: subprocess.Popen[bytes] | None = None
         with self._lock:
-            if not self._state["running"]:
+            if not self._state["running"] or self._finalizing:
                 return False
             self._cancel.set()
             self._state["stageText"] = "正在取消模型安装…"
             proc = self._active_proc
         if proc is not None:
             try:
-                self._terminate_proc(proc)
+                self._terminate_proc(proc, close_pipes=False)
             except OSError:
                 pass
         return True
@@ -2933,7 +3257,7 @@ class LocalSetupRunner:
             th = self._thread
         if proc is not None:
             try:
-                terminate_process_tree(proc, grace_sec=min(1.5, max(0.2, timeout)))
+                self._terminate_proc(proc, grace_sec=min(1.5, max(0.2, timeout)), close_pipes=False)
             except OSError:
                 pass
         if th is not None and th.is_alive():
@@ -2970,6 +3294,7 @@ class LocalSetupRunner:
             if self._state["running"]:
                 raise ValueError(_INSTALL_BUSY_ERROR)
             self._cancel.clear()
+            self._finalizing = False
             self._state = {
                 "running": True,
                 "engine": "qil",
@@ -3040,6 +3365,10 @@ class LocalSetupRunner:
         elif os.name != "nt":
             kwargs["start_new_session"] = True
         proc: subprocess.Popen[bytes] | None = None
+        reader: threading.Thread | None = None
+        reader_fd: int | None = None
+        stop_reader = threading.Event()
+        lines_lock = threading.Lock()
         last_lines: list[str] = []
         done_steps: set[str] = set()
         models_path = Path(models_dir)
@@ -3061,15 +3390,13 @@ class LocalSetupRunner:
             with self._lock:
                 self._active_proc = proc
                 is_sealed_now = self._sealed
-            if not registered_ok or is_sealed_now or self._cancel.is_set():
+            aborted_early = not registered_ok or is_sealed_now or self._cancel.is_set()
+            if aborted_early:
                 self._cancel.set()
-                self._terminate_proc(proc)
+                self._terminate_proc(proc, close_pipes=False)
             assert proc.stdout is not None
-            stop_reader = threading.Event()
 
-            def _read_stream() -> None:
-                assert proc is not None and proc.stdout is not None
-                fd = proc.stdout.fileno()
+            def _read_stream(fd: int) -> None:
                 decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                 buf = ""
 
@@ -3077,21 +3404,24 @@ class LocalSetupRunner:
                     clean = raw_ln.strip()
                     if not clean:
                         return
-                    last_lines.append(clean[:220])
-                    if len(last_lines) > 40:
-                        del last_lines[:15]
+                    with lines_lock:
+                        last_lines.append(clean[:220])
+                        if len(last_lines) > 40:
+                            del last_lines[:15]
                     # Parse qil-cli step markers: `… <id> <detail>`, `✓ <id>`, `· <id> already ...`
                     if clean.startswith(("✓ ", "· ", "… ")):
                         mark = clean[0]
                         rest = clean[2:].strip().split(" ", 1)
                         step_id = rest[0]
                         detail = rest[1].strip() if len(rest) > 1 else ""
-                        if mark in ("✓", "·") and step_id != "ready.":
-                            done_steps.add(step_id)
+                        with lines_lock:
+                            if mark in ("✓", "·") and step_id != "ready.":
+                                done_steps.add(step_id)
+                            steps_count = len(done_steps)
                         friendly = _friendly_setup_step(step_id, detail)
-                        pct = min(96, max(5, int((len(done_steps) / 7.0) * 92) + (4 if mark == "…" else 0)))
+                        pct = min(96, max(5, int((steps_count / 7.0) * 92) + (4 if mark == "…" else 0)))
                         with self._lock:
-                            self._state["stepsDone"] = min(7, len(done_steps))
+                            self._state["stepsDone"] = min(7, steps_count)
                             self._state["progressPct"] = max(self._state["progressPct"], pct)
                             self._state["lastLine"] = clean[:180]
                             self._state["stageText"] = (
@@ -3109,7 +3439,7 @@ class LocalSetupRunner:
 
                             try:
                                 handle = msvcrt.get_osfhandle(fd)
-                            except OSError:
+                            except (OSError, ValueError):
                                 break
                             assert _PEEK_NAMED_PIPE is not None
                             avail = wt.DWORD(0)
@@ -3142,19 +3472,40 @@ class LocalSetupRunner:
                             _consume_line(ln)
                     if buf.strip():
                         _consume_line(buf)
-                except OSError:
+                except (OSError, ValueError):
                     pass
+                finally:
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
 
-            reader = threading.Thread(target=_read_stream, daemon=True)
-            reader.start()
+            if not aborted_early:
+                try:
+                    reader_fd = os.dup(proc.stdout.fileno())
+                except (OSError, ValueError):
+                    reader_fd = None
+                if reader_fd is not None:
+                    reader = threading.Thread(target=_read_stream, args=(reader_fd,), daemon=True)
+                    try:
+                        reader.start()
+                        reader_fd = None
+                    except Exception:
+                        try:
+                            os.close(reader_fd)
+                        except OSError:
+                            pass
+                        reader_fd = None
+                        reader = None
+                        raise
 
             last_disk_tick = 0.0
-            while True:
+            while not aborted_early:
                 if self._cancel.is_set():
-                    self._terminate_proc(proc)
+                    self._terminate_proc(proc, close_pipes=False)
                     break
                 now_t = time.time()
-                if now_t - last_disk_tick >= 1.2:
+                if now_t - last_disk_tick >= 3.0:
                     last_disk_tick = now_t
                     dl_gb = _measure_models_downloaded_gb(models_path)
                     with self._lock:
@@ -3170,11 +3521,13 @@ class LocalSetupRunner:
                     continue
 
             stop_reader.set()
-            reader.join(timeout=1.5)
-            try:
-                proc.stdout.close()
-            except OSError:
-                pass
+            if reader is not None:
+                reader.join(timeout=1.5)
+            if reader is None or not reader.is_alive():
+                try:
+                    proc.stdout.close()
+                except OSError:
+                    pass
 
             if self._cancel.is_set():
                 _log.info("qil setup cancelled")
@@ -3187,25 +3540,34 @@ class LocalSetupRunner:
                     )
             elif proc.returncode == 0:
                 _log.info("qil setup completed")
+                done_dl_gb = _measure_models_downloaded_gb(models_path)
+                done_update = {
+                    "running": False,
+                    "engine": "qil",
+                    "status": "completed",
+                    "progressPct": 100,
+                    "stepsDone": 7,
+                    "downloadedGb": done_dl_gb,
+                    "modelsDir": str(models_path),
+                    "runtimeDir": runtime_dir,
+                    "qilPath": str(qil_path),
+                    "sdcppPath": "",
+                    "ffmpegPath": "",
+                    "stageText": "本地运行环境与模型权重安装完成！",
+                    "finishedAt": time.time(),
+                }
                 with self._lock:
-                    self._state.update(
-                        running=False,
-                        engine="qil",
-                        status="completed",
-                        progressPct=100,
-                        stepsDone=7,
-                        downloadedGb=_measure_models_downloaded_gb(models_path),
-                        modelsDir=str(models_path),
-                        runtimeDir=runtime_dir,
-                        qilPath=str(qil_path),
-                        sdcppPath="",
-                        ffmpegPath="",
-                        stageText="本地运行环境与模型权重安装完成！",
-                        finishedAt=time.time(),
-                    )
-                self._notify_complete()
+                    self._finalizing = True
+                    completed_snapshot = {**self._state, **done_update}
+                try:
+                    self._notify_complete(completed_snapshot)
+                finally:
+                    with self._lock:
+                        self._state.update(done_update)
+                        self._finalizing = False
             else:
-                tail = " | ".join(last_lines[-3:]) or f"exit={proc.returncode}"
+                with lines_lock:
+                    tail = " | ".join(last_lines[-3:]) or f"exit={proc.returncode}"
                 _log.error("qil setup failed rc=%s tail=%s", proc.returncode, tail[:260])
                 with self._lock:
                     self._state.update(
@@ -3226,20 +3588,32 @@ class LocalSetupRunner:
                     finishedAt=time.time(),
                 )
         finally:
+            stop_reader.set()
+            if reader_fd is not None:
+                try:
+                    os.close(reader_fd)
+                except OSError:
+                    pass
+                reader_fd = None
             if proc is not None:
                 if proc.poll() is None:
                     try:
-                        self._terminate_proc(proc)
+                        self._terminate_proc(proc, close_pipes=False)
                     except OSError:
                         pass
+                if reader is not None and reader.is_alive():
+                    reader.join(timeout=1.5)
                 registry.unregister(proc)
-                if proc.stdout is not None:
+                if proc.stdout is not None and (reader is None or not reader.is_alive()):
                     try:
                         proc.stdout.close()
                     except OSError:
                         pass
+            elif reader is not None and reader.is_alive():
+                reader.join(timeout=1.5)
             with self._lock:
-                self._active_proc = None
+                if self._active_proc is proc:
+                    self._active_proc = None
 
     def start_sdcpp(
         self,
@@ -3283,9 +3657,9 @@ class LocalSetupRunner:
             spec = SDCPP_MODEL_FILES[mk]
             already_path = str(existing_map.get(f"{mk}_path") or "").strip()
             dest = Path(clean_models) / str(spec["rel"])
-            if already_path and Path(already_path).is_file() and Path(already_path).stat().st_size > 0:
+            if already_path and _weight_file_complete(Path(already_path), spec):
                 continue
-            if dest.is_file() and dest.stat().st_size > 0:
+            if _weight_file_complete(dest, spec):
                 continue
             tasks.append((mk, str(spec["label"]), dest, int(spec["expected_bytes"])))
 
@@ -3310,6 +3684,7 @@ class LocalSetupRunner:
             if self._state["running"]:
                 raise ValueError(_INSTALL_BUSY_ERROR)
             self._cancel.clear()
+            self._finalizing = False
             self._state = {
                 "running": True,
                 "engine": "sdcpp",
@@ -3359,53 +3734,69 @@ class LocalSetupRunner:
         from app import cloud_http
         from app.backends import _is_loopback_host, _safe_http_stream
 
+        if _has_junction_or_unc_ancestor(dest_path.parent):
+            raise _NonRetryableDownloadError("安全限制：下载目标目录不能经过符号链接、目录联接或网络共享路径")
         dest_path.parent.mkdir(parents=True, exist_ok=True)
         part_path = dest_path.with_suffix(dest_path.suffix + ".part")
         validator_path = part_path.with_suffix(part_path.suffix + ".validator")
+        for leaf in (dest_path, part_path, validator_path):
+            if _is_link_or_junction(leaf):
+                raise _NonRetryableDownloadError(f"安全限制：下载目标文件不能是符号链接或目录联接：{leaf.name}")
         max_attempts = 6
         last_err: Exception | None = None
         pin_sha256 = (expected_sha256 or "").strip().lower()
-        init_host = (urllib.parse.urlparse(url).hostname or "").lower()
-        allow_loopback_origin = init_host in ("127.0.0.1", "localhost", "::1")
+        allow_loopback_origin = cloud_http.is_loopback_host(url)
 
         def _read_validator() -> str:
             try:
-                if validator_path.is_file():
+                if not _is_link_or_junction(validator_path) and validator_path.is_file():
                     return validator_path.read_text(encoding="utf-8").strip()
             except OSError:
                 pass
             return ""
 
         def _write_validator(resp_obj: Any) -> None:
+            if _is_link_or_junction(validator_path):
+                raise _NonRetryableDownloadError("安全限制：校验缓存文件不能是符号链接或目录联接")
             etag = str(resp_obj.headers.get("ETag") or "").strip()
             last_mod = str(resp_obj.headers.get("Last-Modified") or "").strip()
             token = etag if (etag and not etag.startswith("W/")) else last_mod
             if token:
                 try:
-                    validator_path.write_text(token, encoding="utf-8")
+                    validator_path.unlink(missing_ok=True)
+                    vfd = os.open(str(validator_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                    with _fdopen_safe(vfd, "w", encoding="utf-8") as vfh:
+                        vfh.write(token)
                 except OSError:
                     pass
             else:
-                validator_path.unlink(missing_ok=True)
+                try:
+                    validator_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         def _clear_part_and_validator() -> None:
-            part_path.unlink(missing_ok=True)
-            validator_path.unlink(missing_ok=True)
+            for lf in (part_path, validator_path):
+                try:
+                    if not _is_link_or_junction(lf):
+                        lf.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
         def _parse_content_length(raw_val: str | None) -> int:
-            try:
-                return max(0, int((raw_val or "0").strip()))
-            except ValueError:
+            tok = (raw_val or "").strip()
+            if not tok or len(tok) > _MAX_HTTP_INT_DIGITS or not (tok.isascii() and tok.isdigit()):
                 return 0
+            return int(tok)
 
         def _verify_sha256_or_unlink(target: Path) -> None:
             if not pin_sha256:
                 return
-            actual_hash = _sha256_file(target)
+            actual_hash = _sha256_file(target, cancel_event=self._cancel)
             if actual_hash != pin_sha256:
                 target.unlink(missing_ok=True)
                 validator_path.unlink(missing_ok=True)
-                raise RuntimeError(f"文件 SHA-256 校验失败（{dest_path.name}），已移除损坏或被篡改的文件")
+                raise _NonRetryableDownloadError(f"文件 SHA-256 校验失败（{dest_path.name}），已移除损坏或被篡改的文件")
 
         def _open_checked_stream(cur_start_url: str, req_headers: dict[str, str]):
             cur_url = cur_start_url
@@ -3416,7 +3807,7 @@ class LocalSetupRunner:
                     raise InterruptedError("已取消下载")
                 cur_scheme = urllib.parse.urlparse(cur_url).scheme.lower()
                 if prev_scheme == "https" and cur_scheme == "http":
-                    raise RuntimeError("下载地址发生 HTTPS 到 HTTP 降级重定向，已拦截")
+                    raise _NonRetryableDownloadError("下载地址发生 HTTPS 到 HTTP 降级重定向，已拦截")
                 cur_allow_loopback = cur_allow_loopback and _is_loopback_host(cur_url)
                 _use_proxy, safe_ips, block_reason = cloud_http.resolve_request_targets(
                     cur_url,
@@ -3424,7 +3815,7 @@ class LocalSetupRunner:
                     allow_private_lan=False,
                 )
                 if not safe_ips:
-                    raise RuntimeError(block_reason or "下载地址未通过安全校验（已拦截非法或内网地址）")
+                    raise _NonRetryableDownloadError(block_reason or "下载地址未通过安全校验（已拦截非法或内网地址）")
                 prev_scheme = cur_scheme
                 cm = _safe_http_stream(
                     "GET",
@@ -3432,6 +3823,7 @@ class LocalSetupRunner:
                     pinned_ip=safe_ips[0],
                     headers=req_headers,
                     allow_loopback=cur_allow_loopback,
+                    cancel_event=self._cancel,
                     timeout=(15, 60),
                 )
                 resp = cm.__enter__()
@@ -3445,11 +3837,14 @@ class LocalSetupRunner:
                 except BaseException:
                     cm.__exit__(*sys.exc_info())
                     raise
-            raise RuntimeError("下载地址重定向次数过多")
+            raise _NonRetryableDownloadError("下载地址重定向次数过多")
 
         for attempt in range(max_attempts):
             if self._cancel.is_set():
                 raise InterruptedError("已取消下载")
+            for leaf in (dest_path, part_path, validator_path):
+                if _is_link_or_junction(leaf):
+                    raise _NonRetryableDownloadError(f"安全限制：下载目标文件不能是符号链接或目录联接：{leaf.name}")
             existing_size = part_path.stat().st_size if part_path.is_file() else 0
             saved_validator = _read_validator() if existing_size > 0 else ""
             if existing_size > 0 and expected_bytes > 0 and existing_size > expected_bytes:
@@ -3459,9 +3854,11 @@ class LocalSetupRunner:
             if existing_size > 0 and expected_bytes <= 0 and not saved_validator:
                 _clear_part_and_validator()
                 existing_size = 0
-            headers = {"User-Agent": "NaiwaStudio/2.0"}
+            headers = {"User-Agent": "NaiwaStudio/2.0", "Accept-Encoding": "identity"}
             if existing_size > 0:
                 headers["Range"] = f"bytes={existing_size}-"
+                # When expected_bytes > 0 and no strong validator exists, allow resume
+                # because exact final byte count (plus optional SHA-256) is verified before commit.
                 if saved_validator:
                     headers["If-Range"] = saved_validator
 
@@ -3469,13 +3866,14 @@ class LocalSetupRunner:
             try:
                 cm, resp = _open_checked_stream(url, headers)
                 if resp.status_code == 416 and existing_size > 0:
-                    if expected_bytes <= 0:
+                    if expected_bytes <= 0 or existing_size != expected_bytes:
                         _clear_part_and_validator()
                         last_err = RuntimeError("续传范围无效 (HTTP 416)")
                         continue
-                    if existing_size != expected_bytes:
+                    cr_416 = (resp.headers.get("Content-Range") or "").strip()
+                    if not re.fullmatch(rf"bytes\s+\*/{expected_bytes}", cr_416, re.IGNORECASE):
                         _clear_part_and_validator()
-                        last_err = RuntimeError("续传范围无效 (HTTP 416)")
+                        last_err = RuntimeError("续传响应 Content-Range 总大小校验失败 (HTTP 416)")
                         continue
                     _verify_sha256_or_unlink(part_path)
                     _replace_file_with_retry(part_path, dest_path)
@@ -3488,12 +3886,27 @@ class LocalSetupRunner:
                         raise RuntimeError("未发送续传请求却收到 HTTP 206 响应（Content-Range 异常）")
                     content_range = (resp.headers.get("Content-Range") or "").strip()
                     m_cr = _CONTENT_RANGE_RE.fullmatch(content_range)
-                    if not m_cr or int(m_cr.group(1)) != existing_size:
+                    if not m_cr:
                         _clear_part_and_validator()
                         raise RuntimeError("续传响应 Content-Range 偏移不一致，已重置临时文件并重试")
-                    cr_end = int(m_cr.group(2))
-                    cr_total_raw = m_cr.group(3)
-                    cr_total = int(cr_total_raw) if cr_total_raw.isdigit() else 0
+                    cr_start_raw, cr_end_raw, cr_total_raw = m_cr.group(1), m_cr.group(2), m_cr.group(3)
+                    if (
+                        len(cr_start_raw) > _MAX_HTTP_INT_DIGITS
+                        or len(cr_end_raw) > _MAX_HTTP_INT_DIGITS
+                        or (cr_total_raw != "*" and len(cr_total_raw) > _MAX_HTTP_INT_DIGITS)
+                        or not (
+                            cr_start_raw.isascii()
+                            and cr_end_raw.isascii()
+                            and (cr_total_raw == "*" or cr_total_raw.isascii())
+                        )
+                    ):
+                        _clear_part_and_validator()
+                        raise RuntimeError("续传响应 Content-Range 数值超长无效，已重置临时文件并重试")
+                    if int(cr_start_raw) != existing_size:
+                        _clear_part_and_validator()
+                        raise RuntimeError("续传响应 Content-Range 偏移不一致，已重置临时文件并重试")
+                    cr_end = int(cr_end_raw)
+                    cr_total = int(cr_total_raw) if cr_total_raw != "*" else 0
                     if cr_end < existing_size or (cr_total > 0 and cr_end >= cr_total):
                         _clear_part_and_validator()
                         raise RuntimeError("续传响应 Content-Range 范围无效，已重置临时文件并重试")
@@ -3503,7 +3916,19 @@ class LocalSetupRunner:
                     if cr_total > max_allowed_bytes or (cr_end + 1) > max_allowed_bytes:
                         _clear_part_and_validator()
                         decl = cr_total if cr_total > max_allowed_bytes else (cr_end + 1)
-                        raise RuntimeError(f"下载体积超出安全上限（声明 {decl} 字节，上限 {max_allowed_bytes} 字节）")
+                        raise _NonRetryableDownloadError(f"下载体积超出安全上限（声明 {decl} 字节，上限 {max_allowed_bytes} 字节）")
+                    if saved_validator:
+                        resp_etag = str(resp.headers.get("ETag") or "").strip()
+                        resp_last_mod = str(resp.headers.get("Last-Modified") or "").strip()
+                        saved_is_etag = saved_validator.startswith('"')
+                        if saved_is_etag and resp_etag.startswith("W/"):
+                            _clear_part_and_validator()
+                            raise RuntimeError("续传响应返回弱 ETag，无法安全续传，已重置临时文件并重试")
+                        strong_etag = resp_etag if (resp_etag and not resp_etag.startswith("W/")) else ""
+                        resp_validator = strong_etag if saved_is_etag else resp_last_mod
+                        if resp_validator and resp_validator != saved_validator:
+                            _clear_part_and_validator()
+                            raise RuntimeError("续传响应校验标记与本地分片不一致，已重置临时文件并重试")
                     mode = "ab"
                     received = existing_size
                     content_len = _parse_content_length(resp.headers.get("Content-Length"))
@@ -3516,29 +3941,70 @@ class LocalSetupRunner:
                     elif content_len > 0:
                         total_bytes = existing_size + content_len
                     else:
-                        total_bytes = expected_bytes
-                    _write_validator(resp)
+                        total_bytes = max(expected_bytes, cr_end + 1)
+                    if not saved_validator:
+                        _write_validator(resp)
                 elif resp.status_code == 200:
+                    _clear_part_and_validator()
+                    existing_size = 0
                     mode = "wb"
                     received = 0
                     content_len = _parse_content_length(resp.headers.get("Content-Length"))
                     if content_len > max_allowed_bytes:
-                        _clear_part_and_validator()
-                        raise RuntimeError(f"下载体积超出安全上限（声明 {content_len} 字节，上限 {max_allowed_bytes} 字节）")
+                        raise _NonRetryableDownloadError(f"下载体积超出安全上限（声明 {content_len} 字节，上限 {max_allowed_bytes} 字节）")
                     if expected_bytes > 0 and content_len > 0 and content_len != expected_bytes:
-                        _clear_part_and_validator()
                         raise RuntimeError(f"响应文件大小与预期不一致（声明 {content_len} 字节，期望 {expected_bytes} 字节）")
                     total_bytes = content_len if content_len > 0 else expected_bytes
-                    _write_validator(resp)
+                elif 400 <= resp.status_code < 500 and resp.status_code not in (408, 429):
+                    raise _NonRetryableDownloadError(f"下载服务返回不可重试错误 HTTP {resp.status_code}")
                 else:
                     raise RuntimeError(f"下载服务返回 HTTP {resp.status_code}")
 
                 if self._cancel.is_set():
                     raise InterruptedError("已取消下载")
 
+                if _is_link_or_junction(part_path):
+                    raise _NonRetryableDownloadError("安全限制：下载临时文件不能是符号链接或目录联接")
+                subtract_existing = False
+                if existing_size > 0:
+                    try:
+                        if not _is_link_or_junction(models_dir) and not _is_link_or_junction(part_path.parent):
+                            models_resolved = models_dir.resolve()
+                            scanned_dirs = {models_resolved, *(models_resolved / sub for sub in _MODEL_SCAN_SUBDIRS)}
+                            subtract_existing = part_path.parent.resolve() in scanned_dirs
+                    except OSError:
+                        subtract_existing = False
+                baseline_gb = max(
+                    0.0,
+                    _measure_models_downloaded_gb(models_dir) - ((existing_size / (1024**3)) if subtract_existing else 0.0),
+                )
                 last_tick = 0.0
                 oversized = False
-                with open(part_path, mode) as fh:
+                if mode == "wb":
+                    part_path.unlink(missing_ok=True)
+                    try:
+                        pfd = os.open(str(part_path), os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0), 0o600)
+                    except BaseException:
+                        _clear_part_and_validator()
+                        raise
+                    try:
+                        fh_ctx = os.fdopen(pfd, "wb")
+                    except BaseException:
+                        try:
+                            os.close(pfd)
+                        except OSError:
+                            pass
+                        _clear_part_and_validator()
+                        raise
+                    try:
+                        _write_validator(resp)
+                    except BaseException:
+                        fh_ctx.close()
+                        _clear_part_and_validator()
+                        raise
+                else:
+                    fh_ctx = open(part_path, "ab")
+                with fh_ctx as fh:
                     for chunk in resp.iter_content(chunk_size=262_144):
                         if self._cancel.is_set():
                             raise InterruptedError("已取消下载")
@@ -3558,7 +4024,7 @@ class LocalSetupRunner:
                             tot_txt = f" / {total_bytes / (1024 * 1024):.0f} MB" if total_bytes > 0 else ""
                             with self._lock:
                                 self._state["progressPct"] = max(self._state["progressPct"], pct)
-                                self._state["downloadedGb"] = _measure_models_downloaded_gb(models_dir)
+                                self._state["downloadedGb"] = round(baseline_gb + (received / (1024**3)), 2)
                                 self._state["stageText"] = f"正在下载 {label}（{got_mb:.1f} MB{tot_txt}）…"
                                 self._state["lastLine"] = f"download {dest_path.name} {got_mb:.1f}MB"
                     if not oversized:
@@ -3567,7 +4033,7 @@ class LocalSetupRunner:
 
                 if oversized:
                     _clear_part_and_validator()
-                    raise RuntimeError(f"下载体积超出安全上限（已收 {received} 字节，上限 {max_allowed_bytes} 字节）")
+                    raise _NonRetryableDownloadError(f"下载体积超出安全上限（已收 {received} 字节，上限 {max_allowed_bytes} 字节）")
 
                 actual_size = part_path.stat().st_size if part_path.is_file() else 0
                 if expected_bytes > 0 and actual_size != expected_bytes:
@@ -3575,10 +4041,12 @@ class LocalSetupRunner:
                 if total_bytes > 0 and actual_size < total_bytes:
                     raise RuntimeError(f"下载未完成（已收 {actual_size} 字节，期望 {total_bytes} 字节）")
                 _verify_sha256_or_unlink(part_path)
+                if _is_link_or_junction(dest_path):
+                    raise _NonRetryableDownloadError("安全限制：下载目标文件不能是符号链接或目录联接")
                 _replace_file_with_retry(part_path, dest_path)
                 validator_path.unlink(missing_ok=True)
                 return
-            except InterruptedError:
+            except (InterruptedError, _NonRetryableDownloadError):
                 raise
             except Exception as exc:
                 last_err = exc
@@ -3661,24 +4129,32 @@ class LocalSetupRunner:
                         self._state["sdcppPath"] = str(final_sdcpp_exe)
 
             _log.info("sdcpp setup completed steps=%d", total_steps)
+            done_dl_gb = _measure_models_downloaded_gb(models_path)
+            done_update = {
+                "running": False,
+                "engine": "sdcpp",
+                "status": "completed",
+                "progressPct": 100,
+                "stepsDone": total_steps,
+                "stepsTotal": total_steps,
+                "downloadedGb": done_dl_gb,
+                "modelsDir": str(models_path),
+                "runtimeDir": str(sdcpp_dir),
+                "qilPath": "",
+                "sdcppPath": str(final_sdcpp_exe) if final_sdcpp_exe else "",
+                "ffmpegPath": "",
+                "stageText": "低显存兼容引擎与模型权重安装完成！",
+                "finishedAt": time.time(),
+            }
             with self._lock:
-                self._state.update(
-                    running=False,
-                    engine="sdcpp",
-                    status="completed",
-                    progressPct=100,
-                    stepsDone=total_steps,
-                    stepsTotal=total_steps,
-                    downloadedGb=_measure_models_downloaded_gb(models_path),
-                    modelsDir=str(models_path),
-                    runtimeDir=str(sdcpp_dir),
-                    qilPath="",
-                    sdcppPath=str(final_sdcpp_exe) if final_sdcpp_exe else "",
-                    ffmpegPath="",
-                    stageText="低显存兼容引擎与模型权重安装完成！",
-                    finishedAt=time.time(),
-                )
-            self._notify_complete()
+                self._finalizing = True
+                completed_snapshot = {**self._state, **done_update}
+            try:
+                self._notify_complete(completed_snapshot)
+            finally:
+                with self._lock:
+                    self._state.update(done_update)
+                    self._finalizing = False
         except InterruptedError:
             _log.info("sdcpp setup cancelled")
             with self._lock:
@@ -3732,6 +4208,7 @@ class LocalSetupRunner:
             if self._state["running"]:
                 raise ValueError(_INSTALL_BUSY_ERROR)
             self._cancel.clear()
+            self._finalizing = False
             self._state = {
                 "running": True,
                 "engine": "ffmpeg",
@@ -3772,8 +4249,7 @@ class LocalSetupRunner:
         from app.backends import _is_loopback_host, _safe_http_stream
 
         cur_url = checksums_url
-        init_host = (urllib.parse.urlparse(cur_url).hostname or "").lower()
-        allow_loopback_origin = init_host in ("127.0.0.1", "localhost", "::1")
+        allow_loopback_origin = cloud_http.is_loopback_host(cur_url)
         prev_scheme = urllib.parse.urlparse(cur_url).scheme.lower()
         try:
             for _ in range(5):
@@ -3797,6 +4273,7 @@ class LocalSetupRunner:
                     pinned_ip=safe_ips[0],
                     headers={"User-Agent": "NaiwaStudio/2.0"},
                     allow_loopback=cur_allow_loopback,
+                    cancel_event=self._cancel,
                     timeout=(5, 10),
                 ) as resp:
                     if resp.status_code in (301, 302, 303, 307, 308) and resp.headers.get("Location"):
@@ -3817,10 +4294,14 @@ class LocalSetupRunner:
                     body = cloud_http.decode_bytes_with_charset(b"".join(chunks), ct)
                     for line in body.splitlines():
                         parts = line.strip().split()
-                        if len(parts) >= 2 and parts[1].lstrip("*").endswith(FFMPEG_WIN_LGPL_ZIP_NAME):
-                            cand = parts[0].strip().lower()
-                            if re.fullmatch(r"[0-9a-f]{64}", cand):
-                                return cand
+                        if len(parts) >= 2:
+                            fname = parts[1].lstrip("*")
+                            if fname.startswith("./"):
+                                fname = fname[2:]
+                            if fname == FFMPEG_WIN_LGPL_ZIP_NAME:
+                                cand = parts[0].strip().lower()
+                                if re.fullmatch(r"[0-9a-f]{64}", cand):
+                                    return cand
                     return None
         except InterruptedError:
             raise
@@ -3867,23 +4348,30 @@ class LocalSetupRunner:
             zip_path.unlink(missing_ok=True)
             if self._cancel.is_set():
                 raise InterruptedError("已取消 FFmpeg 安装")
+            done_update = {
+                "running": False,
+                "engine": "ffmpeg",
+                "status": "completed",
+                "progressPct": 100,
+                "stepsDone": 1,
+                "stepsTotal": 1,
+                "modelsDir": "",
+                "runtimeDir": str(target_dir),
+                "qilPath": "",
+                "sdcppPath": "",
+                "ffmpegPath": str(exe_path),
+                "stageText": "FFmpeg 安装完成！现在可以使用动图转换、片段裁切与视频加字。",
+                "finishedAt": time.time(),
+            }
             with self._lock:
-                self._state.update(
-                    running=False,
-                    engine="ffmpeg",
-                    status="completed",
-                    progressPct=100,
-                    stepsDone=1,
-                    stepsTotal=1,
-                    modelsDir="",
-                    runtimeDir=str(target_dir),
-                    qilPath="",
-                    sdcppPath="",
-                    ffmpegPath=str(exe_path),
-                    stageText="FFmpeg 安装完成！现在可以使用动图转换、片段裁切与视频加字。",
-                    finishedAt=time.time(),
-                )
-            self._notify_complete()
+                self._finalizing = True
+                completed_snapshot = {**self._state, **done_update}
+            try:
+                self._notify_complete(completed_snapshot)
+            finally:
+                with self._lock:
+                    self._state.update(done_update)
+                    self._finalizing = False
         except InterruptedError:
             zip_path.unlink(missing_ok=True)
             with self._lock:
@@ -4163,7 +4651,7 @@ def inspect_environment(
     sdcpp_bundled = bool(sdcpp_path is not None and sdcpp_path.is_relative_to(base_app_dir))
 
     rec_base_dir = (
-        f"{disk['recommended_drive']}qwen-image-local"
+        str(Path(disk["recommended_drive"]) / "qwen-image-local")
         if platform.system() == "Windows"
         else str(Path.home() / "qwen-image-local")
     )
@@ -4211,7 +4699,7 @@ def inspect_environment(
         str(sdcpp_models.get("models_dir") or "").strip()
         or str(cfg.get("local_sdcpp_models_dir") or "").strip()
         or qil_models_dir
-        or (rec_models_dir if Path(rec_models_dir).is_dir() else "")
+        or (rec_models_dir if _is_dir_safe(rec_models_dir) else "")
     )
     primary_loras_dir = resolve_primary_loras_dir(primary_models_for_loras or None, data_dir=effective_data_dir)
     lora_search_dirs = collect_lora_search_dirs(

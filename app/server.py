@@ -22,6 +22,7 @@ import socket
 import stat
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -63,7 +64,6 @@ from app.setup_manager import (
     describe_qil_path_error,
     describe_sdcpp_path_error,
     find_qil_executable,
-    import_lora_from_bytes,
     import_lora_from_local_path,
     import_lora_from_stream,
     inspect_environment,
@@ -93,6 +93,7 @@ from app.video_backends import (
     test_video_connection,
 )
 from app.video_transcoder import (
+    MAX_GIF_MAX_MB,
     clip_mp4_to_gif,
     ensure_webview_playable_mp4,
     extract_poster_png,
@@ -108,6 +109,7 @@ _log = logging.getLogger("naiwa.server")
 _ENV_CACHE_TTL_SEC = 20.0
 _ENV_CACHE_MAX_ENTRIES = 64
 _ENV_CACHE_LOCK = threading.Lock()
+_ENV_CACHE_GEN = 0
 _ENV_CACHE: dict[tuple[str, str, tuple[Any, ...]], tuple[float, dict[str, Any]]] = {}
 
 
@@ -126,6 +128,14 @@ def _is_link_or_junction(path: Path | os.PathLike[str] | str) -> bool:
                 return True
         except OSError:
             return True
+    elif os.name == "nt":
+        try:
+            attrs = getattr(os.lstat(s), "st_file_attributes", 0)
+            reparse = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+            if attrs & reparse:
+                return True
+        except OSError:
+            return True
     return False
 
 
@@ -135,26 +145,37 @@ def _terminate_procs_parallel(
     grace_sec: float,
     deadline: float,
     prefix: str,
+    close_pipes: bool = True,
 ) -> None:
     """Terminate subprocess trees in parallel with safe sequential fallback during interpreter shutdown."""
     if not procs:
         return
+    term_kwargs: dict[str, Any] = {"grace_sec": grace_sec}
+    if not close_pipes:
+        term_kwargs["close_pipes"] = False
     if len(procs) == 1 or sys.is_finalizing():
         for p in procs:
-            terminate_process_tree(p, grace_sec=grace_sec)
+            terminate_process_tree(p, **term_kwargs)
         return
+    killer: concurrent.futures.ThreadPoolExecutor | None = None
     try:
-        with concurrent.futures.ThreadPoolExecutor(
+        killer = concurrent.futures.ThreadPoolExecutor(
             max_workers=min(len(procs), 8), thread_name_prefix=prefix
-        ) as killer:
-            futs = [killer.submit(terminate_process_tree, p, grace_sec=grace_sec) for p in procs]
-            for fut in futs:
-                try:
-                    fut.result(timeout=max(0.2, deadline - time.monotonic() + 0.5))
-                except Exception:
-                    pass
+        )
+        futs = [killer.submit(terminate_process_tree, p, **term_kwargs) for p in procs]
+        for fut in futs:
+            try:
+                fut.result(timeout=max(0.1, deadline - time.monotonic()))
+            except Exception:
+                pass
     except (RuntimeError, OSError):
         pass
+    finally:
+        if killer is not None:
+            try:
+                killer.shutdown(wait=False, cancel_futures=True)
+            except Exception:
+                pass
     for p in procs:
         poll_fn = getattr(p, "poll", None)
         alive = True
@@ -162,9 +183,123 @@ def _terminate_procs_parallel(
             try:
                 alive = poll_fn() is None
             except Exception:
-                alive = False
+                alive = True
         if alive:
-            terminate_process_tree(p, grace_sec=grace_sec)
+            terminate_process_tree(p, **term_kwargs)
+
+
+def _registry_seal_and_terminate_all(
+    registry: Any,
+    *,
+    kind: str | None = None,
+    grace_sec: float = 1.5,
+    seal: bool = False,
+    close_pipes: bool = False,
+) -> int:
+    try:
+        return registry.seal_and_terminate_all(
+            kind=kind,
+            grace_sec=grace_sec,
+            seal=seal,
+            close_pipes=close_pipes,
+        )
+    except TypeError as exc:
+        if "close_pipes" not in str(exc):
+            raise
+        return registry.seal_and_terminate_all(
+            kind=kind,
+            grace_sec=grace_sec,
+            seal=seal,
+        )
+
+
+def _registry_terminate_by_job(
+    registry: Any,
+    job_id: str,
+    *,
+    grace_sec: float = 1.5,
+    close_pipes: bool = False,
+) -> int:
+    try:
+        return registry.terminate_by_job(
+            job_id,
+            grace_sec=grace_sec,
+            close_pipes=close_pipes,
+        )
+    except TypeError as exc:
+        if "close_pipes" not in str(exc):
+            raise
+        return registry.terminate_by_job(
+            job_id,
+            grace_sec=grace_sec,
+        )
+
+
+def _registry_register(
+    registry: Any,
+    proc: Any,
+    *,
+    kind: str = "generic",
+    job_id: str = "",
+    close_pipes: bool = False,
+) -> bool:
+    try:
+        return bool(
+            registry.register(
+                proc,
+                kind=kind,
+                job_id=job_id,
+                close_pipes=close_pipes,
+            )
+        )
+    except TypeError as exc:
+        if "close_pipes" not in str(exc):
+            raise
+        return bool(registry.register(proc, kind=kind, job_id=job_id))
+
+
+def _canonical_url_key(url: str) -> tuple[str, str | None, str | None, str, int, str, str, str] | None:
+    """Canonical URL key normalizing scheme/host case, trailing dot, default port, and trailing slash."""
+    raw = str(url or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        scheme = (parsed.scheme or "").strip().lower()
+        host = (parsed.hostname or "").strip().rstrip(".").lower()
+        raw_port = parsed.port
+    except ValueError:
+        return None
+    if not scheme or not host or raw_port == 0:
+        return None
+    if raw_port is not None:
+        eff_port = raw_port
+    elif scheme == "https":
+        eff_port = 443
+    elif scheme == "http":
+        eff_port = 80
+    else:
+        eff_port = -1
+    return (
+        scheme,
+        parsed.username,
+        parsed.password,
+        host,
+        eff_port,
+        (parsed.path or "").rstrip("/"),
+        parsed.query or "",
+        parsed.fragment or "",
+    )
+
+
+def _same_canonical_url(a: str, b: str) -> bool:
+    ka = _canonical_url_key(a)
+    kb = _canonical_url_key(b)
+    if ka is not None and kb is not None:
+        return ka == kb
+    sa = str(a or "").strip().rstrip("/")
+    sb = str(b or "").strip().rstrip("/")
+    return bool(sa) and sa == sb
 
 
 def _env_settings_sig(settings: dict[str, Any]) -> tuple[Any, ...]:
@@ -175,6 +310,7 @@ def _env_settings_sig(settings: dict[str, Any]) -> tuple[Any, ...]:
         str(settings.get("local_sdcpp_path") or "").strip(),
         str(settings.get("local_sdcpp_models_dir") or "").strip(),
         str(settings.get("local_sdcpp_vram_gb") or "auto").strip(),
+        str(settings.get("local_sdcpp_backend") or "").strip(),
         str(settings.get("local_endpoint") or "").strip(),
         str(settings.get("cloud_api_base") or "").strip(),
         bool(str(settings.get("cloud_api_key") or "").strip()),
@@ -199,9 +335,12 @@ def _get_cached_environment(repo_root: Path, data_dir: Path, settings: dict[str,
         hit = _ENV_CACHE.get(key)
         if hit is not None and (now - hit[0]) < _ENV_CACHE_TTL_SEC:
             return copy.deepcopy(hit[1])
+        gen = _ENV_CACHE_GEN
     fresh = inspect_environment(repo_root, settings, data_dir=data_dir)
     stored_at = time.monotonic()
     with _ENV_CACHE_LOCK:
+        if _ENV_CACHE_GEN != gen:
+            return fresh
         expired = [k for k, (ts, _) in _ENV_CACHE.items() if (stored_at - ts) >= _ENV_CACHE_TTL_SEC]
         for k in expired:
             _ENV_CACHE.pop(k, None)
@@ -213,13 +352,16 @@ def _get_cached_environment(repo_root: Path, data_dir: Path, settings: dict[str,
 
 
 def invalidate_environment_cache(repo_root: Path | None = None, data_dir: Path | None = None) -> None:
+    global _ENV_CACHE_GEN
     if repo_root is None and data_dir is None:
         with _ENV_CACHE_LOCK:
+            _ENV_CACHE_GEN += 1
             _ENV_CACHE.clear()
         return
     repo_s = str(repo_root.resolve()) if repo_root is not None else None
     data_s = str(data_dir.resolve()) if data_dir is not None else None
     with _ENV_CACHE_LOCK:
+        _ENV_CACHE_GEN += 1
         stale = [
             k for k in _ENV_CACHE
             if (repo_s is None or k[0] == repo_s) and (data_s is None or k[1] == data_s)
@@ -379,14 +521,17 @@ def _parse_finite_timestamp(raw: Any) -> float | None:
     if isinstance(raw, bool) or raw is None:
         return None
     if isinstance(raw, (int, float)):
-        val = float(raw)
+        try:
+            val = float(raw)
+        except OverflowError:
+            return None
     elif isinstance(raw, str):
         s = raw.strip()
         if not s:
             return None
         try:
             val = float(s)
-        except ValueError:
+        except (ValueError, OverflowError):
             return None
     else:
         return None
@@ -401,20 +546,26 @@ def _parse_persisted_duration(raw: Any, default: int = 5) -> int | None:
     if isinstance(raw, bool):
         return None
     if isinstance(raw, (int, float)):
-        val = float(raw)
+        try:
+            val = float(raw)
+        except OverflowError:
+            return None
     elif isinstance(raw, str):
         s = raw.strip()
         if not s:
             return default
         try:
             val = float(s)
-        except ValueError:
+        except (ValueError, OverflowError):
             return None
     else:
         return None
-    if not math.isfinite(val) or val <= 0.0 or val > 300.0:
+    if not math.isfinite(val):
         return None
-    return int(round(val))
+    rounded = int(round(val))
+    if rounded <= 0 or rounded > 300:
+        return None
+    return rounded
 
 
 def _validate_video_ratio(ratio: str, model_spec: dict[str, Any] | None) -> str:
@@ -451,10 +602,10 @@ def _validate_video_resolution(resolution: str, model_spec: dict[str, Any] | Non
 
 
 def _read_file_tail_utf8(path: Path, max_bytes: int = _DIAG_MAX_LOG_BYTES) -> str:
-    size = path.stat().st_size
-    if size <= max_bytes:
-        return path.read_text(encoding="utf-8", errors="replace")
     with open(path, "rb") as fh:
+        size = os.fstat(fh.fileno()).st_size
+        if size <= max_bytes:
+            return fh.read().decode("utf-8", errors="replace")
         fh.seek(max(0, size - max_bytes))
         chunk = fh.read(max_bytes)
     prefix = f"...[日志文件较大（共 {size} 字节），已仅截取末尾 {max_bytes} 字节]...\n"
@@ -544,7 +695,10 @@ def _resolve_endpoint_preview_suffix(
 
         return resolve_dashscope_route(safe_model, has_refs=has_refs).endpoint_suffix
     if pr_low == "pollinations":
-        host_low = (urllib.parse.urlsplit(clean_base).hostname or "").strip().lower()
+        try:
+            host_low = (urllib.parse.urlsplit(clean_base).hostname or "").strip().lower()
+        except ValueError:
+            host_low = ""
         return "/image" if "gen.pollinations.ai" in host_low else "/prompt"
     return _IMAGE_ENDPOINT_SUFFIXES.get(pr_low, "/v1/images/generations")
 
@@ -588,7 +742,7 @@ def _enrich_import_for_video_and_exact(raw_text: str, parsed: dict[str, Any]) ->
     ):
         v_prov, v_dialect = "openai_video", "gemini_veo"
     elif (
-        host_low in ("dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com")
+        host_low in ("dashscope.aliyuncs.com", "dashscope-intl.aliyuncs.com", "maas.qianwenaiapi.com")
         or host_low.endswith(".maas.aliyuncs.com")
         or "/video-generation/video-synthesis" in raw_low
         or "/image2video/video-synthesis" in raw_low
@@ -683,7 +837,10 @@ def _parse_finite_float(
         raise ValueError(f"{field_name} 必须是有效数字")
     if isinstance(raw, bool) or not isinstance(raw, (int, float)):
         raise ValueError(f"{field_name} 必须是有效数字")
-    val = float(raw)
+    try:
+        val = float(raw)
+    except OverflowError as exc:
+        raise ValueError(f"{field_name} 数值超出范围") from exc
     if not math.isfinite(val):
         raise ValueError(f"{field_name} 不能是无穷大或非数字")
     return val
@@ -702,6 +859,8 @@ def _parse_finite_int(
         default=(float(default) if default is not None else None),
         allow_none=allow_none,
     )
+    if isinstance(raw, float) and not val.is_integer():
+        raise ValueError(f"{field_name} 必须是整数")
     return int(val)
 
 
@@ -752,7 +911,7 @@ def _safe_sort_ts(raw: Any) -> float:
         return 0.0
     try:
         val = float(raw)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return 0.0
     return val if math.isfinite(val) else 0.0
 
@@ -867,13 +1026,210 @@ def _snapshot_all_secrets(expanded: list[str]) -> list[str]:
     return merged
 
 
+_SINGLE_TOKEN_AUTH_SCHEMES = (
+    "bearer",
+    "basic",
+    "token",
+    "appcode",
+    "key",
+    "apikey",
+    "hmac",
+    "negotiate",
+    "ntlm",
+    "oauth",
+)
+_MULTI_TOKEN_AUTH_SCHEMES = ("digest", "aws4-hmac-sha256", "hawk", "mac", "signature")
+_ASCII_LOWER_TRANS = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
+
+
+def _read_quote_token(low: str, pos: int) -> str:
+    n = len(low)
+    if pos >= n:
+        return ""
+    ch = low[pos]
+    if ch in "\"'":
+        return ch
+    if ch == "\\":
+        bs = pos
+        while bs < n and low[bs] == "\\":
+            bs += 1
+        if bs < n and low[bs] in "\"'":
+            return low[pos : bs + 1]
+    return ""
+
+
+def _find_matching_quote_end(low: str, start: int, qtok: str, limit: int) -> int:
+    if len(qtok) == 1:
+        pos = start
+        while pos < limit:
+            hit = low.find(qtok, pos, limit)
+            if hit < 0:
+                return -1
+            bs = 0
+            k = hit - 1
+            while k >= start and low[k] == "\\":
+                bs += 1
+                k -= 1
+            if bs % 2 == 0:
+                return hit + 1
+            pos = hit + 1
+        return -1
+    pos = start
+    qlen = len(qtok)
+    while pos < limit:
+        hit = low.find(qtok, pos, limit)
+        if hit < 0:
+            return -1
+        if hit == start or low[hit - 1] != "\\":
+            return hit + qlen
+        pos = hit + qlen
+    return -1
+
+
+def _find_span_boundary_end(low: str, kw: str, start: int) -> int:
+    """Extend a header keyword hit to its value boundary without scanning megabytes of unrelated trailing text."""
+    n = len(low)
+    cur = start
+    # Skip key-closing quote tokens when followed by optional whitespace and ':'/'=' (e.g. JSON "X-API-Key": ...),
+    # or before whitespace for bare scheme keywords (e.g. "Bearer" "secret").
+    probe = cur
+    while probe < n:
+        qt = _read_quote_token(low, probe)
+        if not qt:
+            break
+        probe += len(qt)
+    if probe > cur:
+        ws = probe
+        while ws < n and low[ws] in " \t":
+            ws += 1
+        if ws < n and low[ws] in ":=":
+            cur = ws
+        elif kw in ("bearer", "appcode") and ws > probe:
+            cur = ws
+
+    # Skip separator and whitespace before the value (or auth scheme).
+    while cur < n and low[cur] in ":= \t":
+        cur += 1
+
+    # Record opening quote token(s) before skipping them so quoted values with spaces or multi-backslash
+    # escaped quotes stay inside the span handed to redact_fn.
+    outer_quotes: list[str] = []
+    while cur < n:
+        qt = _read_quote_token(low, cur)
+        if not qt:
+            break
+        if outer_quotes and qt == outer_quotes[-1]:
+            break
+        outer_quotes.append(qt)
+        cur += len(qt)
+
+    # Multi-token header values (Cookie / Set-Cookie / Authorization: Digest|AWS4-HMAC-SHA256|Hawk|MAC|Signature)
+    # run until newline/brace/escaped newline.
+    is_multi_token = kw in ("cookie", "set-cookie")
+    if not is_multi_token and kw in ("authorization", "proxy-authorization"):
+        for ms in _MULTI_TOKEN_AUTH_SCHEMES:
+            if low.startswith(ms, cur):
+                after = cur + len(ms)
+                while after < n:
+                    qt = _read_quote_token(low, after)
+                    if not qt:
+                        break
+                    after += len(qt)
+                if after < n and low[after] in " \t":
+                    is_multi_token = True
+                    break
+    if is_multi_token:
+        best = n
+        for delim in ("\n", "\r", "}", "\\n", "\\r"):
+            hit = low.find(delim, cur)
+            if hit >= 0:
+                cand = hit + len(delim)
+                if cand < best:
+                    best = cand
+        return best
+
+    # Single-token auth/header values: skip optional auth scheme (including quoted schemes like "Bearer"),
+    # then scan to matching closing quote if opened, else stop at first token delimiter.
+    for scheme in _SINGLE_TOKEN_AUTH_SCHEMES:
+        if low.startswith(scheme, cur):
+            after = cur + len(scheme)
+            closed_quotes: list[str] = []
+            while after < n:
+                qt = _read_quote_token(low, after)
+                if not qt:
+                    break
+                closed_quotes.append(qt)
+                after += len(qt)
+            if after < n and low[after] in " \t":
+                for qt in closed_quotes:
+                    if outer_quotes and outer_quotes[-1] == qt:
+                        outer_quotes.pop()
+                cur = after
+                while cur < n and low[cur] in " \t":
+                    cur += 1
+                while cur < n:
+                    qt = _read_quote_token(low, cur)
+                    if not qt:
+                        break
+                    if outer_quotes and qt == outer_quotes[-1]:
+                        break
+                    outer_quotes.append(qt)
+                    cur += len(qt)
+                break
+
+    if outer_quotes:
+        line_cap = n
+        for delim in ("\n", "\r", "}", "\\n", "\\r"):
+            hit = low.find(delim, cur)
+            if hit >= 0 and hit < line_cap:
+                line_cap = hit
+        for qtok in reversed(outer_quotes):
+            q_end = _find_matching_quote_end(low, cur, qtok, line_cap)
+            if q_end >= 0:
+                return q_end
+
+    best = n
+    for delim in (" ", "\t", "\r", "\n", ",", ";", "}", '"', "'", "\\n", "\\r", "\\t", '\\"', "\\'"):
+        hit = low.find(delim, cur)
+        if hit >= 0:
+            cand = hit + len(delim)
+            if cand < best:
+                best = cand
+    return best
+
+
+def _find_line_chunk_cut(low: str, start: int) -> int:
+    """Find a safe line/brace split boundary for oversized multi-line spans."""
+    n = len(low)
+    best = n
+    for delim in ("\n", "\r", "}", "\\n", "\\r"):
+        hit = low.find(delim, start)
+        if hit >= 0:
+            cand = hit + len(delim)
+            if cand < best:
+                best = cand
+    return best
+
+
 def _redact_large_string(obj: str, expanded: list[str], redact_fn: Callable[..., str]) -> str:
-    """Fast-path redaction for >256KB strings without stalling the GIL on multi-megabyte regex scans."""
+    """Fast-path redaction for >256KB strings without stalling the GIL or leaking header/middle slices."""
     from app import logging_setup as _ls
 
     out = obj
     all_secs = _snapshot_all_secrets(expanded)
+    pre_secrets: list[str] = []
+    post_plain_secrets: list[str] = []
+    post_ctx_secrets: list[str] = []
     for sec in all_secs:
+        if _ls._is_key_name_substring(sec):
+            post_ctx_secrets.append(sec)
+        elif len(sec) >= 8:
+            pre_secrets.append(sec)
+        else:
+            post_plain_secrets.append(sec)
+
+    # 1. Replace full non-key-name secrets (len >= 8) BEFORE regexes; never mangle header/JSON key names.
+    for sec in pre_secrets:
         if sec in out:
             out = out.replace(sec, "***")
     if "sk-" in out or "AIza" in out or "FK-" in out or "r8_" in out:
@@ -884,22 +1240,23 @@ def _redact_large_string(obj: str, expanded: list[str], redact_fn: Callable[...,
         out = _ls._JWT_RE.sub("***", out)
     if "://" in out:
         out = _ls._PROXY_URL_CREDS_RE.sub(r"\1***:***@", out)
-    low = out.lower()
+        out = _ls._PROXY_URL_USER_RE.sub(r"\1***@", out)
+    low = out.translate(_ASCII_LOWER_TRANS)
     if "/proxy" in low:
         out = _ls._PROXY_PATH_KEY_RE.sub(r"\1***", out)
-        low = out.lower()
+        low = out.translate(_ASCII_LOWER_TRANS)
     if '\\"' in out:
         out = _ls._ESCAPED_JSON_APIKEY_RE.sub(r"\1***\3", out)
-        low = out.lower()
+        low = out.translate(_ASCII_LOWER_TRANS)
     if '"' in out:
         out = _ls._JSON_APIKEY_RE.sub(r"\1***\3", out)
-        low = out.lower()
+        low = out.translate(_ASCII_LOWER_TRANS)
     if "'" in out:
         out = _ls._PYDICT_APIKEY_RE.sub(r"\1***\3", out)
-        low = out.lower()
+        low = out.translate(_ASCII_LOWER_TRANS)
     if "?" in out or "&" in out or "%3f" in low or "%26" in low or "\\u00" in low:
         out = _ls._QUERY_KEY_RE.sub(r"\1***", out)
-        low = out.lower()
+        low = out.translate(_ASCII_LOWER_TRANS)
 
     hdr_keywords = tuple(
         dict.fromkeys(
@@ -920,45 +1277,55 @@ def _redact_large_string(obj: str, expanded: list[str], redact_fn: Callable[...,
         if kw not in low:
             continue
         pos = 0
-        while True:
+        while pos < n:
             idx = low.find(kw, pos)
             if idx < 0:
                 break
-            spans.append((max(0, idx - 32), min(n, idx + len(kw) + 512)))
-            pos = idx + len(kw)
-            if len(spans) > 256:
-                break
-    if not spans:
-        return out
-    spans.sort()
-    merged_spans: list[list[int]] = []
-    for st, ed in spans:
-        if merged_spans and st <= merged_spans[-1][1]:
-            if ed > merged_spans[-1][1]:
-                merged_spans[-1][1] = ed
-        else:
-            merged_spans.append([st, ed])
-    total_span = sum(ed - st for st, ed in merged_spans)
-    if total_span > _SCRUB_MAX_WINDOW_TOTAL:
-        head_len = min(n, _SCRUB_LARGE_THRESHOLD)
-        tail_start = max(head_len, n - _SCRUB_LARGE_THRESHOLD)
-        if tail_start > head_len:
-            return (
-                redact_fn(out[:head_len], extra_secrets=expanded)
-                + out[head_len:tail_start]
-                + redact_fn(out[tail_start:], extra_secrets=expanded)
-            )
-        return redact_fn(out[:_SCRUB_MAX_WINDOW_TOTAL], extra_secrets=expanded) + out[_SCRUB_MAX_WINDOW_TOTAL:]
-    parts: list[str] = []
-    cursor = 0
-    for st, ed in merged_spans:
-        if st > cursor:
-            parts.append(out[cursor:st])
-        parts.append(redact_fn(out[st:ed], extra_secrets=expanded))
-        cursor = ed
-    if cursor < n:
-        parts.append(out[cursor:])
-    return "".join(parts)
+            st = max(0, idx - 32)
+            ed = _find_span_boundary_end(low, kw, idx + len(kw))
+            spans.append((st, ed))
+            # Advance past the enclosing boundary for this keyword so repeated hits on one line coalesce in O(1)
+            pos = max(idx + len(kw), ed)
+    if spans:
+        spans.sort()
+        merged_spans: list[list[int]] = []
+        for st, ed in spans:
+            if merged_spans and st <= merged_spans[-1][1]:
+                if ed > merged_spans[-1][1]:
+                    merged_spans[-1][1] = ed
+            else:
+                merged_spans.append([st, ed])
+        parts: list[str] = []
+        cursor = 0
+        chunk_target = _SCRUB_LARGE_THRESHOLD
+        for st, ed in merged_spans:
+            if st > cursor:
+                parts.append(out[cursor:st])
+            # Never skip any middle slice; split large spans only on line/brace boundaries so header prefixes stay intact
+            seg_pos = st
+            while seg_pos < ed:
+                if (ed - seg_pos) <= chunk_target:
+                    parts.append(redact_fn(out[seg_pos:ed], extra_secrets=expanded))
+                    break
+                cut = _find_line_chunk_cut(low, seg_pos + chunk_target)
+                if cut >= ed:
+                    parts.append(redact_fn(out[seg_pos:ed], extra_secrets=expanded))
+                    break
+                parts.append(redact_fn(out[seg_pos:cut], extra_secrets=expanded))
+                seg_pos = cut
+            cursor = ed
+        if cursor < n:
+            parts.append(out[cursor:])
+        out = "".join(parts)
+
+    # 3. Apply remaining short secrets safely AFTER header/JSON regex redaction.
+    for sec in post_plain_secrets:
+        if sec in out:
+            out = out.replace(sec, "***")
+    for sec in post_ctx_secrets:
+        if sec in out:
+            out = _ls._mask_context_short_secret(out, sec)
+    return out
 
 
 def _scrub_walk(obj: Any, expanded: list[str], redact_fn: Callable[..., str]) -> Any:
@@ -1132,7 +1499,11 @@ class JobManager:
             self.presets.get_ratio(ratio, strict=True)
 
             scene_text = str(payload.get("scene") or "")[:1000]
-            norm_style_mode = style_mode if style_mode in VALID_STYLE_MODES else "world"
+            norm_style_mode = (
+                "world"
+                if creation_type == "sticker"
+                else (style_mode if style_mode in VALID_STYLE_MODES else "world")
+            )
             scene_preset_id = str(payload.get("scenePresetId") or "free").strip()[:40] or "free"
             if creation_type == "sticker" or norm_style_mode != "world":
                 scene_preset_id = "free"
@@ -1400,6 +1771,7 @@ class JobManager:
                 "error": None,
                 "errorCategory": None,
                 "traceIds": {},
+                "cancelRequested": False,
                 "createdAt": time.time(),
                 "finishedAt": None,
                 "_units": units,
@@ -1407,16 +1779,23 @@ class JobManager:
                 "_replaceRunId": replace_run_id,
                 "_postCaption": post_caption_cfg,
             }
+            shutting_down = False
+            discard_on_shutdown: tuple[str, str] | None = None
             with self._lock:
                 if self._shutdown.is_set():
+                    shutting_down = True
                     if not reroll_work_id and session_id and run_id:
-                        self.storage.discard_empty_run(session_id, run_id)
-                    raise ValueError("服务正在关闭，无法提交新任务")
-                self._prune_terminal_jobs_locked()
-                self._jobs[job_id] = job
-                self._cancels[job_id] = cancel_ev
-                self._set_active_ref_urls(job_id, job_ref_urls)
-                snapshot = self._public_job_locked(job)
+                        discard_on_shutdown = (session_id, run_id)
+                else:
+                    self._prune_terminal_jobs_locked()
+                    self._jobs[job_id] = job
+                    self._cancels[job_id] = cancel_ev
+                    self._set_active_ref_urls(job_id, job_ref_urls)
+                    snapshot = self._public_job_locked(job)
+            if shutting_down:
+                if discard_on_shutdown:
+                    self.storage.discard_empty_run(*discard_on_shutdown)
+                raise ValueError("服务正在关闭，无法提交新任务")
             snapshot["cancelledJobIds"] = cancelled_job_ids
             _log.info(
                 "job queued id=%s channel=%s quality=%s mode=%s count=%d prompt_len=%d",
@@ -1483,6 +1862,7 @@ class JobManager:
             if job["status"] in ("completed", "failed", "cancelled"):
                 return False
             ev.set()
+            job["cancelRequested"] = True
             if job["status"] == "queued":
                 job["status"] = "cancelled"
                 job["stageText"] = "已取消"
@@ -1599,14 +1979,22 @@ class JobManager:
         self._shutdown.set()
         self.cancel_all_pending()
         grace = max(0.2, min(1.5, deadline - time.monotonic()))
-        get_global_process_registry().seal_and_terminate_all(
+        _registry_seal_and_terminate_all(
+            get_global_process_registry(),
             kind="image_local",
             grace_sec=grace,
             seal=False,
+            close_pipes=False,
         )
         with self._proc_lock:
             procs = list(self._active_procs)
-        _terminate_procs_parallel(procs, grace_sec=grace, deadline=deadline, prefix="naiwa-img-kill")
+        _terminate_procs_parallel(
+            procs,
+            grace_sec=grace,
+            deadline=deadline,
+            prefix="naiwa-img-kill",
+            close_pipes=False,
+        )
         self._queue.put(None)
         if self._worker.is_alive():
             self._worker.join(timeout=max(0.2, deadline - time.monotonic()))
@@ -1777,11 +2165,28 @@ class JobManager:
                         if old_proc is not None:
                             registry.unregister(old_proc)
                         if proc is not None:
-                            reg_ok = registry.register(proc, kind="image_local", job_id=job_id)
-                            if (not reg_ok) or should_kill:
-                                terminate_process_tree(proc, grace_sec=0.5)
+                            reg_ok = _registry_register(
+                                registry, proc, kind="image_local", job_id=job_id, close_pipes=False
+                            )
+                            if reg_ok and should_kill:
+                                terminate_process_tree(proc, grace_sec=0.5, close_pipes=False)
 
                     try:
+                        if cancel_ev.is_set():
+                            self._finalize_cancelled(job)
+                            return
+                        if unit_lora:
+                            lora_file = Path(str(unit_lora.get("path") or ""))
+                            if not lora_file.is_file():
+                                invalidate_environment_cache(self.repo_root, self.storage.data_dir)
+                                warn_lora = (
+                                    f"第 {idx + 1} 张角色专属增强补丁文件已不存在（{lora_file.name or '未知文件'}），"
+                                    "已自动切回参考图模式继续生成。"
+                                )
+                                with self._lock:
+                                    job.setdefault("warnings", []).append(warn_lora)
+                                    job["stageText"] = f"正在绘制第 {idx + 1}/{len(units)} 张（{unit['label']} · 参考图模式）…"
+                                unit_lora = None
                         if unit_lora:
                             if isinstance(backend, LocalSDCppBackend):
                                 active_backend: Any = backend
@@ -2025,9 +2430,11 @@ class VideoJobManager:
         if old_proc is not None and old_proc is not proc:
             registry.unregister(old_proc)
         if proc is not None:
-            reg_ok = registry.register(proc, kind="video_ffmpeg", job_id=job_id)
-            if (not reg_ok) or should_kill:
-                terminate_process_tree(proc, grace_sec=0.5)
+            reg_ok = _registry_register(
+                registry, proc, kind="video_ffmpeg", job_id=job_id, close_pipes=False
+            )
+            if reg_ok and should_kill:
+                terminate_process_tree(proc, grace_sec=0.5, close_pipes=False)
 
     def _prune_terminal_jobs_locked(self) -> None:
         terminal = [
@@ -2051,7 +2458,9 @@ class VideoJobManager:
         return pub
 
     def _public_job_locked(self, job: dict[str, Any]) -> dict[str, Any]:
-        return copy.deepcopy({k: v for k, v in job.items() if not k.startswith("_")})
+        pub = copy.deepcopy({k: v for k, v in job.items() if not k.startswith("_")})
+        pub["referencedWorkIds"] = list(job.get("_referencedWorkIds") or [])
+        return pub
 
     def get_job(self, job_id: str) -> dict[str, Any] | None:
         with self._lock:
@@ -2117,8 +2526,8 @@ class VideoJobManager:
         except Exception as exc:
             _log.warning("failed to remove recovery record for cancelled video job %s: %s", job_id, exc)
         if proc_to_kill is not None:
-            terminate_process_tree(proc_to_kill, grace_sec=0.5)
-        get_global_process_registry().terminate_by_job(job_id, grace_sec=0.5)
+            terminate_process_tree(proc_to_kill, grace_sec=0.5, close_pipes=False)
+        _registry_terminate_by_job(get_global_process_registry(), job_id, grace_sec=0.5, close_pipes=False)
         if discard_target:
             self.storage.discard_empty_run(*discard_target)
         return True
@@ -2221,9 +2630,9 @@ class VideoJobManager:
                 status = job.get("status")
                 if status == "queued" and not job.get("remoteTaskId"):
                     queued_unsubmitted_ids.append(jid)
-                elif status == "running" and job.get("submitting") and not job.get("remoteTaskId"):
+                elif status == "running":
                     sub_ev = job.get("_submitDone")
-                    if isinstance(sub_ev, threading.Event):
+                    if isinstance(sub_ev, threading.Event) and not sub_ev.is_set():
                         inflight_submit_events.append((jid, sub_ev))
         for jid in queued_unsubmitted_ids:
             self.cancel_job(jid)
@@ -2240,14 +2649,22 @@ class VideoJobManager:
                     _log.warning("video job %s did not return task_id before shutdown window elapsed", jid)
 
         grace = max(0.2, min(1.5, deadline - time.monotonic()))
-        get_global_process_registry().seal_and_terminate_all(
+        _registry_seal_and_terminate_all(
+            get_global_process_registry(),
             kind="video_ffmpeg",
             grace_sec=grace,
             seal=False,
+            close_pipes=False,
         )
         with self._lock:
             procs = list(self._active_procs.values())
-        _terminate_procs_parallel(procs, grace_sec=grace, deadline=deadline, prefix="naiwa-vid-kill")
+        _terminate_procs_parallel(
+            procs,
+            grace_sec=grace,
+            deadline=deadline,
+            prefix="naiwa-vid-kill",
+            close_pipes=False,
+        )
 
         worker_wait_end = min(deadline, time.monotonic() + 0.8)
         while time.monotonic() < worker_wait_end:
@@ -2281,11 +2698,52 @@ class VideoJobManager:
             # Reject raw HLS playlists saved before remux so recovery never treats .m3u8 text as MP4
             with open(cand, "rb") as fh:
                 head = fh.read(32)
-            if head.lstrip().startswith(b"#EXTM3U"):
+            if head.lstrip(b"\xef\xbb\xbf \t\r\n").startswith(b"#EXTM3U"):
                 return None
             return cand
         except OSError:
             return None
+
+    @staticmethod
+    def _resolve_video_recovery_auth(
+        rec: dict[str, Any],
+        settings: dict[str, Any],
+    ) -> tuple[bool, bool, str, str]:
+        """Select recovery credentials for `rec` without ever leaking primary API key to a backup or unrelated base."""
+        cur_base = str(settings.get("video_api_base") or "").strip().rstrip("/")
+        cur_backup_base = str(settings.get("video_backup_base") or "").strip().rstrip("/")
+        cur_key = str(settings.get("video_api_key") or "").strip()
+        cur_backup_key = str(settings.get("video_backup_api_key") or "").strip()
+        rec_base = str(rec.get("api_base") or "").strip().rstrip("/")
+        task_meta = rec.get("task_meta") if isinstance(rec.get("task_meta"), dict) else {}
+        rec_used_backup = bool(
+            rec.get("used_backup")
+            or rec.get("using_backup")
+            or task_meta.get("used_backup")
+            or task_meta.get("using_backup")
+        )
+        if rec_base:
+            matches_primary = bool(cur_base) and _same_cloud_credential_scope(rec_base, cur_base)
+            matches_backup = bool(cur_backup_base) and _same_cloud_credential_scope(rec_base, cur_backup_base)
+            if not (matches_primary or matches_backup):
+                return False, False, "", "当前视频接口地址与任务提交时的主/备用地址不一致，切回原地址后可恢复"
+            exact_primary = bool(cur_base) and _same_canonical_url(rec_base, cur_base)
+            exact_backup = bool(cur_backup_base) and _same_canonical_url(rec_base, cur_backup_base)
+            if matches_backup and (not matches_primary or rec_used_backup or (exact_backup and not exact_primary)):
+                eff_backup_key = cur_backup_key or (cur_key if matches_primary else "")
+                return True, True, eff_backup_key, ""
+            if rec_used_backup and not matches_backup:
+                return False, True, "", "当前备用视频接口配置已变更，切回原备用地址后可恢复"
+            return True, False, cur_key, ""
+        if not cur_base:
+            return False, False, "", "尚未配置视频接口地址"
+        if rec_used_backup:
+            if not cur_backup_base:
+                return False, True, "", "当前未配置备用视频接口地址，无法恢复备用通道任务"
+            can_share_primary = _same_cloud_credential_scope(cur_base, cur_backup_base)
+            eff_backup_key = cur_backup_key or (cur_key if can_share_primary else "")
+            return True, True, eff_backup_key, ""
+        return True, False, cur_key, ""
 
     def _evaluate_recovery_eligibility(
         self,
@@ -2303,21 +2761,17 @@ class VideoJobManager:
         cur_provider = str(settings.get("video_provider") or "").strip()
         cur_base = str(settings.get("video_api_base") or "").strip().rstrip("/")
         cur_backup_base = str(settings.get("video_backup_base") or "").strip().rstrip("/")
-        cur_key = str(settings.get("video_api_key") or "").strip()
         provider = str(rec.get("provider") or "").strip()
         rec_base = str(rec.get("api_base") or "").strip().rstrip("/")
         rec_auth = str(rec.get("auth_mode") or settings.get("video_auth_mode") or "auto").strip()
         if cur_provider and cur_provider != provider:
             return False, f"当前视频平台（{cur_provider}）与任务原平台（{provider}）不同", False
-        if rec_base:
-            matches_primary = bool(cur_base) and _same_cloud_credential_scope(rec_base, cur_base)
-            matches_backup = bool(cur_backup_base) and _same_cloud_credential_scope(rec_base, cur_backup_base)
-            if not (matches_primary or matches_backup):
-                return False, "当前视频接口地址与任务提交时的主/备用地址不一致，切回原地址后可恢复", False
-        elif not cur_base:
-            return False, "尚未配置视频接口地址", False
-        if not cur_key and not is_video_key_optional(rec_auth, cur_base):
-            return False, "缺少对应的视频 API Key", False
+        scope_ok, using_backup, eff_key, scope_err = self._resolve_video_recovery_auth(rec, settings)
+        if not scope_ok:
+            return False, scope_err, False
+        target_base = rec_base or (cur_backup_base if using_backup else cur_base)
+        if not eff_key and not is_video_key_optional(rec_auth, target_base):
+            return False, ("缺少对应的备用视频 API Key" if using_backup else "缺少对应的视频 API Key"), False
         return True, "", False
 
     def _schedule_recovery_record(self, rec: dict[str, Any], submitted_at: float, duration_sec: int) -> dict[str, Any]:
@@ -2388,6 +2842,7 @@ class VideoJobManager:
         try:
             records = self.storage.list_cloud_video_jobs()
         except Exception:
+            _log.exception("failed to list persisted cloud video jobs during startup recovery")
             return
         if not records:
             return
@@ -2438,6 +2893,7 @@ class VideoJobManager:
         try:
             records = self.storage.list_cloud_video_jobs()
         except Exception:
+            _log.exception("failed to list persisted cloud video jobs for recovery query")
             return []
         now = time.time()
         settings = self.storage.get_internal_settings()
@@ -2596,6 +3052,8 @@ class VideoJobManager:
             gif_width = max(200, min(960, _parse_finite_int(raw_width, "GIF 宽度")))
             raw_max_mb = payload.get("gifMaxMb", 0)
             gif_max_mb = max(0.0, _parse_finite_float(raw_max_mb, "GIF 文件大小上限", default=0.0, allow_none=True))
+            if gif_max_mb > MAX_GIF_MAX_MB:
+                raise ValueError(f"GIF 文件大小上限超出范围（最大 {int(MAX_GIF_MAX_MB)} MB）")
 
             use_orig_image = bool(_parse_optional_bool(payload.get("useOriginalImage"), "useOriginalImage", False))
 
@@ -2853,16 +3311,23 @@ class VideoJobManager:
                     "ffmpegPath": str(settings.get("ffmpeg_path") or "").strip() or None,
                 },
             }
+            shutting_down = False
+            discard_on_shutdown: tuple[str, str] | None = None
             with self._lock:
                 if self._shutdown.is_set():
+                    shutting_down = True
                     if session_id and run_id:
-                        self.storage.discard_empty_run(session_id, run_id)
-                    raise ValueError("服务正在关闭，无法提交视频任务")
-                self._prune_terminal_jobs_locked()
-                self._jobs[job_id] = job
-                self._cancels[job_id] = cancel_ev
-                self._set_active_ref_urls(job_id, referenced_urls)
-                snapshot = self._public_job_locked(job)
+                        discard_on_shutdown = (session_id, run_id)
+                else:
+                    self._prune_terminal_jobs_locked()
+                    self._jobs[job_id] = job
+                    self._cancels[job_id] = cancel_ev
+                    self._set_active_ref_urls(job_id, referenced_urls)
+                    snapshot = self._public_job_locked(job)
+            if shutting_down:
+                if discard_on_shutdown:
+                    self.storage.discard_empty_run(*discard_on_shutdown)
+                raise ValueError("服务正在关闭，无法提交视频任务")
             _log.info("video job queued id=%s provider=%s model=%s mode=%s dur=%ds", job_id, provider, model, mode, duration_sec)
             try:
                 self._pool.submit(self._run_job_guarded, job_id)
@@ -2889,6 +3354,7 @@ class VideoJobManager:
         """Pause a video job cleanly on app shutdown, keeping paid MP4, recovery record & run_id intact (CS-VID-02)."""
         self._cleanup_media_files(poster_path, gif_path)
         should_cancel = False
+        update_patch: dict[str, Any] | None = None
         with self._lock:
             cancel_ev = self._cancels.get(job_id)
             if job.get("status") in ("cancelled", "completed", "failed"):
@@ -2902,13 +3368,28 @@ class VideoJobManager:
                 job.pop("_spec", None)
                 remote_tid = str(job.get("remoteTaskId") or "")
                 if remote_tid:
-                    try:
-                        patch: dict[str, Any] = {"paused_reason": "shutdown"}
-                        if mp4_path is not None and mp4_path.is_file() and mp4_path.stat().st_size > 0:
-                            patch["local_mp4_path"] = mp4_path.name
-                        self.storage.update_cloud_video_job(job_id, patch)
-                    except Exception as exc:
-                        _log.warning("failed to update paused recovery record for %s: %s", job_id, exc)
+                    update_patch = {"paused_reason": "shutdown"}
+        # Perform fsync recovery write outside VideoJobManager._lock (R1-041 / R1-265)
+        if update_patch is not None:
+            try:
+                if mp4_path is not None and mp4_path.is_file() and mp4_path.stat().st_size > 0:
+                    update_patch["local_mp4_path"] = mp4_path.name
+                self.storage.update_cloud_video_job(job_id, update_patch)
+            except Exception as exc:
+                _log.warning("failed to update paused recovery record for %s: %s", job_id, exc)
+            cancelled_after = False
+            with self._lock:
+                cancel_ev = self._cancels.get(job_id)
+                if job.get("status") not in ("cancelled", "completed", "failed") and (
+                    bool(job.get("cancelRequested")) or (cancel_ev is not None and cancel_ev.is_set())
+                ):
+                    cancelled_after = True
+                    should_cancel = True
+            if cancelled_after:
+                try:
+                    self.storage.remove_cloud_video_job(job_id)
+                except Exception as rm_exc:
+                    _log.warning("failed to remove cancelled paused recovery record for %s: %s", job_id, rm_exc)
         if should_cancel:
             if mp4_path is not None:
                 mp4_path.unlink(missing_ok=True)
@@ -2919,7 +3400,8 @@ class VideoJobManager:
         discard_target = None
         err_cat = getattr(exc, "category", None)
         err_traces = getattr(exc, "trace_ids", None) or {}
-        keep_for_recovery = err_cat in ("timeout", "network") or bool(getattr(exc, "retryable", False))
+        retryable_exc = err_cat in ("timeout", "network") or bool(getattr(exc, "retryable", False))
+        keep_for_recovery = False
         cancel_job_obj: dict[str, Any] | None = None
         pause_job_obj: dict[str, Any] | None = None
         with self._lock:
@@ -2927,6 +3409,7 @@ class VideoJobManager:
             cancel_ev = self._cancels.get(job_id)
             if not j:
                 return
+            keep_for_recovery = bool(j.get("remoteTaskId")) and retryable_exc
             j["submitting"] = False
             sub_ev = j.get("_submitDone")
             if isinstance(sub_ev, threading.Event):
@@ -3075,14 +3558,15 @@ class VideoJobManager:
                         allow_private_lan=allow_lan,
                         cancel_event=cancel_ev,
                     )
-                remux_hls_to_mp4(
-                    local_m3u8,
-                    mp4_path,
-                    ffmpeg_path=ffmpeg_exe,
-                    cancel_event=cancel_ev,
-                    proc_register=proc_reg,
-                    job_id=job_id,
-                )
+                remux_kw: dict[str, Any] = {
+                    "ffmpeg_path": ffmpeg_exe,
+                    "cancel_event": cancel_ev,
+                    "proc_register": proc_reg,
+                    "job_id": job_id,
+                }
+                if _callable_accepts_kwarg(remux_hls_to_mp4, "allowed_root"):
+                    remux_kw["allowed_root"] = hls_dir if local_m3u8 != mp4_path else mp4_path.parent
+                remux_hls_to_mp4(local_m3u8, mp4_path, **remux_kw)
             except InterruptedError:
                 mp4_path.unlink(missing_ok=True)
                 if cancel_ev.is_set():
@@ -3243,6 +3727,7 @@ class VideoJobManager:
         char_ids = list(spec.get("charIds") or [self.presets.defaults["char_id"]])
         item_obj = {
             "id": f"wv_{uuid.uuid4().hex[:10]}",
+            "jobId": job_id,
             "mediaType": "video",
             "charId": char_ids[0],
             "charIds": char_ids,
@@ -3278,13 +3763,53 @@ class VideoJobManager:
 
         try:
             appended = self.storage.append_item_to_run(job["sessionId"], job["runId"], item_obj)
-        except Exception:
-            if not self._shutdown.is_set():
+        except Exception as append_exc:
+            if cancel_ev.is_set() or job.get("cancelRequested"):
                 self._cleanup_media_files(mp4_path, poster_path, gif_path)
-            else:
+                self._finalize_cancelled(job)
+                return
+            if self._shutdown.is_set():
                 self._pause_for_shutdown(job_id, job, mp4_path, poster_path=poster_path, gif_path=gif_path)
                 return
-            raise
+            _log.exception("failed to append downloaded video %s to run: %s", mp4_name, append_exc)
+            self._cleanup_media_files(poster_path, gif_path)
+            persisted_local = False
+            try:
+                if mp4_path.is_file() and mp4_path.stat().st_size > 0:
+                    self.storage.update_cloud_video_job(job_id, {"local_mp4_path": mp4_name})
+                    persisted_local = True
+            except Exception as upd_exc:
+                _log.warning("failed to persist local_mp4_path after append error for %s: %s", job_id, upd_exc)
+            if persisted_local:
+                err_msg = (
+                    f"视频已下载但写入本地记录失败，已付费视频已保留于 {mp4_name}"
+                    f"（远端任务编号：{res.task_id}），请释放磁盘空间或重启软件恢复，切勿删除该文件。"
+                )
+            else:
+                err_msg = (
+                    f"视频已下载但写入本地记录及恢复台账均失败，已付费视频文件位于 {mp4_name}"
+                    f"（远端任务编号：{res.task_id}），重启软件无法自动复用本地文件，仅能尝试按远端任务编号重新下载"
+                    "（受 24 小时有效期限制），请尽快释放磁盘空间并手动备份该文件。"
+                )
+            cancelled_after = False
+            with self._lock:
+                if job.get("status") in ("cancelled", "completed", "failed"):
+                    return
+                if cancel_ev.is_set() or bool(job.get("cancelRequested")):
+                    cancelled_after = True
+                else:
+                    job.setdefault("warnings", []).append(err_msg)
+                    job["status"] = "failed"
+                    job["error"] = err_msg
+                    job["stageText"] = err_msg
+                    job["finishedAt"] = time.time()
+                    job.pop("_spec", None)
+                    self._active_procs.pop(job_id, None)
+                    self._clear_active_ref_urls(job_id)
+            if cancelled_after:
+                self._cleanup_media_files(mp4_path, poster_path, gif_path)
+                self._finalize_cancelled(job)
+            return
         if not appended:
             if cancel_ev.is_set():
                 self._cleanup_media_files(mp4_path, poster_path, gif_path)
@@ -3310,8 +3835,19 @@ class VideoJobManager:
                 if rec_sid and rec_rid:
                     try:
                         self.storage.discard_empty_run(rec_sid, rec_rid)
-                    except Exception:
-                        pass
+                    except Exception as disc_exc:
+                        _log.warning(
+                            "failed to discard empty rescue run %s/%s for %s: %s",
+                            rec_sid,
+                            rec_rid,
+                            job_id,
+                            disc_exc,
+                        )
+                try:
+                    if mp4_path.is_file() and mp4_path.stat().st_size > 0:
+                        self.storage.update_cloud_video_job(job_id, {"local_mp4_path": mp4_name})
+                except Exception as upd_exc:
+                    _log.warning("failed to persist rescued local_mp4_path for %s: %s", job_id, upd_exc)
                 err_msg = (
                     f"原会话已删除且自动建档失败，已付费视频已保留于 {mp4_name}"
                     f"（远端任务编号：{res.task_id}），请勿删除该文件。"
@@ -3396,16 +3932,31 @@ class VideoJobManager:
 
         def on_task_submitted(tid: str) -> None:
             task_meta = adapter.export_task_meta(tid) if hasattr(adapter, "export_task_meta") else {}
+            adapter_base = str(getattr(adapter, "api_base", "") or "").strip().rstrip("/")
+            primary_base = str(getattr(adapter, "_primary_base", "") or "").strip().rstrip("/")
+            backup_base = str(getattr(adapter, "backup_base", "") or "").strip().rstrip("/")
+            used_backup = bool(
+                (isinstance(task_meta, dict) and (task_meta.get("used_backup") or task_meta.get("using_backup")))
+                or getattr(adapter, "_using_backup", False)
+                or (
+                    backup_base
+                    and adapter_base
+                    and _same_canonical_url(adapter_base, backup_base)
+                    and not _same_canonical_url(adapter_base, primary_base)
+                )
+            )
             cancelled_now = False
             with self._lock:
                 job["remoteTaskId"] = tid
-                job["submitting"] = False
+                # Keep job["submitting"] = True until save_cloud_video_job finishes (R1-018)
                 job.setdefault("traceIds", {})["body_task_id"] = tid
                 cancelled_now = cancel_ev.is_set() or bool(job.get("cancelRequested"))
                 if cancelled_now:
                     job["warnings"].append(f"取消前请求已送达远端（任务编号：{tid}），已不再自动恢复。")
             if cancelled_now:
                 _log.warning("video job %s returned task_id=%s after cancel; not persisting recovery record", job_id, tid)
+                with self._lock:
+                    job["submitting"] = False
                 submit_done.set()
                 return
             rec: dict[str, Any] = {
@@ -3414,6 +3965,7 @@ class VideoJobManager:
                 "provider": str(job.get("provider") or ""),
                 "model": str(job.get("model") or ""),
                 "api_base": str(getattr(adapter, "api_base", "") or ""),
+                "used_backup": used_backup,
                 "exact_url": bool(getattr(adapter, "exact_url", False)),
                 "dialect": str(getattr(adapter, "dialect", "auto") or "auto"),
                 "auth_mode": str(getattr(adapter, "auth_mode", "auto") or "auto"),
@@ -3439,13 +3991,18 @@ class VideoJobManager:
             if isinstance(task_meta, dict) and "key_index" in task_meta and not isinstance(task_meta.get("key_index"), bool):
                 rec["key_index"] = task_meta["key_index"]
             try:
-                cancelled_after = False
+                cancelled_before_save = False
                 with self._lock:
                     if cancel_ev.is_set() or bool(job.get("cancelRequested")):
+                        cancelled_before_save = True
                         job["warnings"].append(f"取消前请求已送达远端（任务编号：{tid}），已不再自动恢复。")
-                        _log.warning("video job %s cancelled before persisting task_id=%s", job_id, tid)
-                        return
-                    self.storage.save_cloud_video_job(rec)
+                if cancelled_before_save:
+                    _log.warning("video job %s cancelled before persisting task_id=%s", job_id, tid)
+                    return
+                # Perform fsync recovery save outside VideoJobManager._lock (R1-041 / R1-265)
+                self.storage.save_cloud_video_job(rec)
+                cancelled_after = False
+                with self._lock:
                     if cancel_ev.is_set() or bool(job.get("cancelRequested")):
                         cancelled_after = True
                         job["warnings"].append(f"取消前请求已送达远端（任务编号：{tid}），已不再自动恢复。")
@@ -3462,6 +4019,8 @@ class VideoJobManager:
                         f"远端视频任务已提交（任务编号：{tid}），但本地恢复记录保存失败，请勿关闭软件直至下载完成。"
                     )
             finally:
+                with self._lock:
+                    job["submitting"] = False
                 submit_done.set()
 
         spec["_adapter"] = adapter
@@ -3566,13 +4125,46 @@ class VideoJobManager:
             )
         else:
             settings = self.storage.get_internal_settings()
+            scope_ok, using_backup, eff_key, scope_err = self._resolve_video_recovery_auth(rec, settings)
+            if not scope_ok:
+                cancelled_now = False
+                with self._lock:
+                    if job.get("status") in ("cancelled", "completed", "failed"):
+                        return
+                    if cancel_ev.is_set() or job.get("cancelRequested"):
+                        cancelled_now = True
+                    else:
+                        self._recovery_skip_reasons[job_id] = scope_err
+                        job["status"] = "interrupted"
+                        job["error"] = scope_err
+                        job["errorCategory"] = "config"
+                        job["stageText"] = scope_err
+                        job["finishedAt"] = time.time()
+                        self._clear_active_ref_urls(job_id)
+                if cancelled_now:
+                    self._finalize_cancelled(job)
+                return
             eff_settings = dict(settings)
             eff_settings["video_provider"] = str(rec.get("provider") or "")
             eff_settings["video_model"] = str(rec.get("model") or "")
-            if rec.get("api_base"):
-                eff_settings["video_api_base"] = str(rec["api_base"])
-            if "exact_url" in rec:
-                eff_settings["video_exact_url"] = bool(rec["exact_url"])
+            rec_base = str(rec.get("api_base") or "").strip()
+            cur_base = str(settings.get("video_api_base") or "").strip()
+            if using_backup:
+                # Keep primary base distinct so _keys_for_active_base never mistakes backup URL for primary (R1-001/R1-097)
+                eff_settings["video_api_key"] = (
+                    eff_key if (cur_base and rec_base and _same_canonical_url(cur_base, rec_base)) else ""
+                )
+                eff_settings["video_backup_api_key"] = eff_key
+                if rec_base:
+                    eff_settings["video_backup_base"] = rec_base
+                if "exact_url" in rec:
+                    eff_settings["video_backup_exact_url"] = bool(rec["exact_url"])
+            else:
+                eff_settings["video_api_key"] = eff_key
+                if rec_base:
+                    eff_settings["video_api_base"] = rec_base
+                if "exact_url" in rec:
+                    eff_settings["video_exact_url"] = bool(rec["exact_url"])
             if rec.get("dialect"):
                 eff_settings["video_dialect"] = str(rec["dialect"])
             if rec.get("auth_mode"):
@@ -3586,6 +4178,13 @@ class VideoJobManager:
                 data_dir=self.storage.data_dir,
             )
             task_meta = copy.deepcopy(rec["task_meta"]) if isinstance(rec.get("task_meta"), dict) else {}
+            if rec_base:
+                task_meta.setdefault("api_base", rec_base)
+            if "exact_url" in rec:
+                task_meta.setdefault("exact_url", bool(rec["exact_url"]))
+            if using_backup:
+                task_meta["used_backup"] = True
+                task_meta["using_backup"] = True
             if "key_index" not in task_meta and "key_index" in rec and not isinstance(rec.get("key_index"), bool):
                 task_meta["key_index"] = rec["key_index"]
             if task_meta and hasattr(adapter, "import_task_meta"):
@@ -3735,31 +4334,6 @@ class NaiwaServer(ThreadingHTTPServer):
         finally:
             invalidate_environment_cache(self.repo_root, self.storage.data_dir)
 
-    def _make_preview_proc_register(self) -> Callable[[Any | None], None]:
-        last: list[Any] = [None]
-        registry = get_global_process_registry()
-
-        def _reg(proc: Any | None) -> None:
-            old_proc: Any | None = None
-            should_kill = False
-            with self._preview_lock:
-                if last[0] is not None:
-                    old_proc = last[0]
-                    self._preview_procs.discard(old_proc)
-                    last[0] = None
-                if proc is not None:
-                    self._preview_procs.add(proc)
-                    last[0] = proc
-                    should_kill = self._shutdown_event.is_set()
-            if old_proc is not None:
-                registry.unregister(old_proc)
-            if proc is not None:
-                reg_ok = registry.register(proc, kind="preview_local", job_id="preview")
-                if (not reg_ok) or should_kill:
-                    terminate_process_tree(proc, grace_sec=0.5)
-
-        return _reg
-
     def _get_all_active_referenced_urls(self) -> set[str]:
         urls = set(self.video_jobs.get_active_referenced_urls())
         urls.update(self.jobs.get_active_referenced_urls())
@@ -3778,6 +4352,8 @@ class NaiwaServer(ThreadingHTTPServer):
         label: str = "媒体处理",
         work_ids: list[str] | None = None,
         ref_urls: list[str] | set[str] | tuple[str, ...] | None = None,
+        registry_kind: str = "transcode",
+        track_preview: bool = False,
     ) -> Any:
         op_id = f"mjob_{uuid.uuid4().hex[:10]}"
         cancel_ev = threading.Event()
@@ -3786,43 +4362,68 @@ class NaiwaServer(ThreadingHTTPServer):
         registry = get_global_process_registry()
         proc_lock = threading.Lock()
         last_proc: list[Any] = [None]
+        closed = [False]
 
-        def _proc_reg(proc: Any | None) -> None:
+        def _proc_reg(proc: Any | None, *, _closing: bool = False) -> None:
             old_p: Any | None = None
             should_kill = False
             with proc_lock:
+                if _closing:
+                    closed[0] = True
                 if last_proc[0] is not None:
                     old_p = last_proc[0]
                     last_proc[0] = None
-                if proc is not None:
-                    last_proc[0] = proc
+                effective_proc = None if closed[0] else proc
+                if effective_proc is not None:
+                    last_proc[0] = effective_proc
                     should_kill = self._shutdown_event.is_set() or cancel_ev.is_set()
+                if track_preview or _closing:
+                    with self._media_ops_lock:
+                        if _closing:
+                            self._media_ops.pop(op_id, None)
+                            op_entry = None
+                        else:
+                            op_entry = self._media_ops.get(op_id)
+                            if op_entry is not None and track_preview:
+                                op_entry["_proc"] = effective_proc
+                        if track_preview:
+                            with self._preview_lock:
+                                if old_p is not None:
+                                    self._preview_procs.discard(old_p)
+                                if effective_proc is not None and op_entry is not None and last_proc[0] is effective_proc:
+                                    self._preview_procs.add(effective_proc)
             if old_p is not None:
                 registry.unregister(old_p)
-            if proc is not None:
-                reg_ok = registry.register(proc, kind="transcode", job_id=op_id)
-                if (not reg_ok) or should_kill:
-                    terminate_process_tree(proc, grace_sec=0.5)
+            if effective_proc is not None:
+                reg_ok = _registry_register(
+                    registry, effective_proc, kind=registry_kind, job_id=op_id, close_pipes=False
+                )
+                if reg_ok and should_kill:
+                    terminate_process_tree(effective_proc, grace_sec=0.5, close_pipes=False)
+            elif proc is not None and closed[0]:
+                if self._shutdown_event.is_set() or cancel_ev.is_set():
+                    terminate_process_tree(proc, grace_sec=0.5, close_pipes=False)
 
         clean_refs = tuple(
             dict.fromkeys(str(u).strip().lstrip("/") for u in (ref_urls or ()) if isinstance(u, str) and u.strip())
         )
+        op_entry_init: dict[str, Any] = {
+            "id": op_id,
+            "kind": kind,
+            "label": label,
+            "workIds": [str(w) for w in (work_ids or []) if w],
+            "refUrls": clean_refs,
+            "cancelEvent": cancel_ev,
+            "startedAt": time.time(),
+        }
+        if track_preview:
+            op_entry_init["_proc"] = None
         with self._media_ops_lock:
-            self._media_ops[op_id] = {
-                "id": op_id,
-                "kind": kind,
-                "label": label,
-                "workIds": [str(w) for w in (work_ids or []) if w],
-                "refUrls": clean_refs,
-                "cancelEvent": cancel_ev,
-                "startedAt": time.time(),
-            }
+            self._media_ops[op_id] = op_entry_init
         try:
             yield op_id, cancel_ev, _proc_reg
         finally:
-            _proc_reg(None)
-            with self._media_ops_lock:
-                self._media_ops.pop(op_id, None)
+            _proc_reg(None, _closing=True)
 
     def cancel_media_op(self, op_id: str) -> bool:
         with self._media_ops_lock:
@@ -3830,7 +4431,7 @@ class NaiwaServer(ThreadingHTTPServer):
             if info is None:
                 return False
             info["cancelEvent"].set()
-        get_global_process_registry().terminate_by_job(op_id, grace_sec=0.5)
+        _registry_terminate_by_job(get_global_process_registry(), op_id, grace_sec=0.5, close_pipes=False)
         return True
 
     def cancel_media_ops_for_works(self, work_ids: list[str]) -> None:
@@ -3845,34 +4446,42 @@ class NaiwaServer(ThreadingHTTPServer):
                     targets.append(oid)
         registry = get_global_process_registry()
         for oid in targets:
-            registry.terminate_by_job(oid, grace_sec=0.5)
+            _registry_terminate_by_job(registry, oid, grace_sec=0.5, close_pipes=False)
 
     def get_active_tasks_summary(self) -> dict[str, Any]:
         """Unified active-task snapshot aligned with `desktop.py` quit confirmation & `/api/runtime/active-tasks`."""
         img_summary = self.jobs.get_active_tasks_summary()
         vid_summary = self.video_jobs.get_active_tasks_summary()
         setup_st = self.setup_runner.get_status()
-        setup_running = bool(setup_st.get("running")) or str(setup_st.get("state") or "") in ("running", "installing")
+        setup_running = bool(setup_st.get("running")) or str(setup_st.get("status") or "") in ("running", "installing")
         with self._media_ops_lock:
             media_items = [
                 {"id": oid, "kind": info["kind"], "label": info["label"]}
                 for oid, info in self._media_ops.items()
             ]
-        with self._preview_lock:
-            live_previews = 0
-            for p in list(self._preview_procs):
-                poll_fn = getattr(p, "poll", None)
-                if callable(poll_fn):
-                    try:
-                        if poll_fn() is not None:
+            tracked_preview_ids = {
+                id(info["_proc"])
+                for info in self._media_ops.values()
+                if info.get("_proc") is not None
+            }
+            with self._preview_lock:
+                live_previews = 0
+                untracked_live_previews = 0
+                for p in list(self._preview_procs):
+                    poll_fn = getattr(p, "poll", None)
+                    if callable(poll_fn):
+                        try:
+                            if poll_fn() is not None:
+                                continue
+                        except Exception:
                             continue
-                    except Exception:
-                        continue
-                live_previews += 1
+                    live_previews += 1
+                    if id(p) not in tracked_preview_ids:
+                        untracked_live_previews += 1
         img_count = int(img_summary["count"])
         vid_count = int(vid_summary["count"])
         vid_sub = int(vid_summary["submitting"])
-        media_count = len(media_items) + live_previews
+        media_count = len(media_items) + untracked_live_previews
         setup_count = 1 if setup_running else 0
         total_count = img_count + vid_count + media_count + setup_count
         details: list[str] = []
@@ -3912,21 +4521,54 @@ class NaiwaServer(ThreadingHTTPServer):
     def shutdown_workers(self, timeout: float = 5.0, *, seal_registry: bool = False) -> None:
         deadline = time.monotonic() + max(0.5, timeout)
         self._shutdown_event.set()
+        self.jobs._shutdown.set()
+        self.video_jobs._shutdown.set()
         with self._media_ops_lock:
             for info in self._media_ops.values():
                 info["cancelEvent"].set()
-        grace = max(0.2, min(1.5, deadline - time.monotonic()))
         registry = get_global_process_registry()
-        registry.seal_and_terminate_all(kind="preview_local", grace_sec=grace, seal=False)
-        registry.seal_and_terminate_all(kind="transcode", grace_sec=grace, seal=False)
-        with self._preview_lock:
-            preview_procs = list(self._preview_procs)
-        _terminate_procs_parallel(preview_procs, grace_sec=grace, deadline=deadline, prefix="naiwa-prev-kill")
+        proc_grace = max(0.2, min(0.8, (deadline - time.monotonic()) * 0.35))
+        proc_deadline = min(deadline, time.monotonic() + max(0.4, (deadline - time.monotonic()) * 0.45))
+
+        def _stop_preview_and_transcode() -> None:
+            _registry_seal_and_terminate_all(
+                registry,
+                kind="preview_local",
+                grace_sec=proc_grace,
+                seal=False,
+                close_pipes=False,
+            )
+            _registry_seal_and_terminate_all(
+                registry,
+                kind="transcode",
+                grace_sec=proc_grace,
+                seal=False,
+                close_pipes=False,
+            )
+            with self._preview_lock:
+                preview_procs = list(self._preview_procs)
+            _terminate_procs_parallel(
+                preview_procs,
+                grace_sec=proc_grace,
+                deadline=proc_deadline,
+                prefix="naiwa-prev-kill",
+                close_pipes=False,
+            )
+
+        # Stop preview/transcode procs in parallel so they never starve video_jobs persistence budget (R1-008)
+        proc_thread = threading.Thread(target=_stop_preview_and_transcode, name="naiwa-proc-stop", daemon=True)
+        proc_thread.start()
         self.video_jobs.shutdown(timeout=max(0.5, deadline - time.monotonic()))
+        proc_thread.join(timeout=max(0.2, deadline - time.monotonic()))
         self.jobs.shutdown(timeout=max(0.2, deadline - time.monotonic()))
         self.setup_runner.shutdown(timeout=max(0.2, deadline - time.monotonic()))
         if seal_registry:
-            registry.seal_and_terminate_all(grace_sec=max(0.2, deadline - time.monotonic()), seal=True)
+            _registry_seal_and_terminate_all(
+                registry,
+                grace_sec=max(0.2, deadline - time.monotonic()),
+                seal=True,
+                close_pipes=False,
+            )
 
     def server_bind(self) -> None:
         if os.name == "nt" and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
@@ -4044,7 +4686,12 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         if len(cl_vals) != 1:
             return True
         raw_cl = cl_vals[0].strip()
-        return (not _STRICT_DIGITS_RE.fullmatch(raw_cl)) or int(raw_cl) != 0
+        if len(raw_cl) > 12 or not _STRICT_DIGITS_RE.fullmatch(raw_cl):
+            return True
+        try:
+            return int(raw_cl) != 0
+        except ValueError:
+            return True
 
     def _send_security_headers(self) -> None:
         self.send_header("X-Content-Type-Options", "nosniff")
@@ -4172,6 +4819,9 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         if not _STRICT_DIGITS_RE.fullmatch(raw_len):
             self.close_connection = True
             raise ValueError("请求头 Content-Length 必须是非负整数")
+        if len(raw_len) > 12:
+            self.close_connection = True
+            raise ValueError("请求体过大")
         length = int(raw_len)
         if length == 0:
             self._body_consumed = True
@@ -4190,8 +4840,8 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         self._body_consumed = True
         try:
             data = json.loads(raw.decode("utf-8"), parse_constant=_reject_json_constant)
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
-            raise ValueError("请求体不是合法的 UTF-8 JSON 格式") from exc
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+            raise ValueError("请求体嵌套层级过深或不是合法的 UTF-8 JSON 格式") from exc
         if not isinstance(data, dict):
             raise ValueError("请求格式必须是 JSON 对象")
         return data
@@ -4211,17 +4861,18 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, TimeoutError, OSError):
             self.close_connection = True
 
-    def _stream_file_range(self, target: Path, start: int, end: int) -> None:
-        try:
-            with open(target, "rb") as fh:
-                self._stream_open_file_range(fh, start, end)
-        except OSError:
-            self.close_connection = True
-
-    def _serve_file(self, base_dir: Path, rel_path: str, head_only: bool = False, is_private: bool = False) -> None:
+    def _serve_file(
+        self,
+        base_dir: Path,
+        rel_path: str,
+        head_only: bool = False,
+        is_private: bool = False,
+        decode_path: bool = True,
+    ) -> None:
         base_resolved = base_dir.resolve()
         # Normalize backslashes BEFORE stripping leading slashes so Windows UNC (%5C%5Chost%5Cshare) can NEVER reach resolve()
-        clean = urllib.parse.unquote(rel_path).replace("\\", "/").lstrip("/")
+        raw_clean = urllib.parse.unquote(rel_path) if decode_path else rel_path
+        clean = raw_clean.replace("\\", "/").lstrip("/")
         parts = clean.split("/") if clean else []
         if (
             not clean
@@ -4375,7 +5026,8 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             self.close_connection = True
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "仅允许本机回环地址访问"}, head_only=head_only)
             return False
-        if port is not None and port != self.server.server_port:
+        eff_port = port if port is not None else 80
+        if eff_port != self.server.server_port:
             self.close_connection = True
             self._send_json(HTTPStatus.FORBIDDEN, {"error": "Host 端口与当前服务端口不匹配"}, head_only=head_only)
             return False
@@ -4473,6 +5125,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
 
             if path == "/api/bootstrap":
                 settings = self.server.storage.get_public_settings()
+                invalidate_environment_cache(self.server.repo_root, self.server.storage.data_dir)
                 env_info = inspect_environment(
                     self.server.repo_root,
                     self.server.storage.get_internal_settings(),
@@ -4494,6 +5147,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 return
 
             if path == "/api/setup/inspect":
+                invalidate_environment_cache(self.server.repo_root, self.server.storage.data_dir)
                 env_info = inspect_environment(
                     self.server.repo_root,
                     self.server.storage.get_internal_settings(),
@@ -4580,7 +5234,13 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                     self._send_json(HTTPStatus.NOT_FOUND, {"error": "文件不存在"}, head_only=head_only)
                     return
                 rel_media = resolved_media.relative_to(self.server.storage.data_dir).as_posix()
-                self._serve_file(self.server.storage.data_dir, rel_media, head_only=head_only, is_private=True)
+                self._serve_file(
+                    self.server.storage.data_dir,
+                    rel_media,
+                    head_only=head_only,
+                    is_private=True,
+                    decode_path=False,
+                )
                 return
             self._serve_file(self.server.web_root, path, head_only=head_only)
         except Exception:
@@ -4649,11 +5309,16 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "暂不支持 chunked 或 Transfer-Encoding 分块上传"})
                 return
             cl_headers = self.headers.get_all("Content-Length") or []
-            if len(cl_headers) != 1 or not _STRICT_DIGITS_RE.fullmatch(cl_headers[0].strip()):
+            raw_cl = cl_headers[0].strip() if len(cl_headers) == 1 else ""
+            if len(cl_headers) != 1 or not _STRICT_DIGITS_RE.fullmatch(raw_cl):
                 self.close_connection = True
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的上传大小请求头"})
                 return
-            length = int(cl_headers[0].strip())
+            if len(raw_cl) > 12:
+                self.close_connection = True
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "上传文件大小超出限制"})
+                return
+            length = int(raw_cl)
             if length <= 0 or length > 20 * 1024 * 1024:
                 self.close_connection = True
                 self._send_json(HTTPStatus.BAD_REQUEST, {"error": "上传文件大小超出限制"})
@@ -4742,6 +5407,8 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         fps = max(8, min(24, _parse_finite_int(raw_fps, "GIF 帧率", default=12, allow_none=True)))
         width = max(200, min(960, _parse_finite_int(raw_width, "GIF 宽度", default=480, allow_none=True)))
         max_mb = max(0.0, _parse_finite_float(raw_max_mb, "GIF 文件大小上限", default=0.0, allow_none=True))
+        if max_mb > MAX_GIF_MAX_MB:
+            raise ValueError(f"GIF 文件大小上限超出范围（最大 {int(MAX_GIF_MAX_MB)} MB）")
 
         settings = self.server.storage.get_internal_settings()
         ffmpeg_exe = find_ffmpeg_executable(
@@ -4783,6 +5450,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                     proc_register=proc_reg,
                     job_id=op_id,
                 )
+            gif_size = dst_gif.stat().st_size
             gif_url = f"data/outputs/{gif_name}"
             target_field = "captionedGif" if used_captioned else "gif"
             updated = self.server.storage.update_work_media_fields(
@@ -4814,7 +5482,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_json(
             HTTPStatus.OK,
-            {"gif": gif_url, "item": updated, "bytesSize": dst_gif.stat().st_size},
+            {"gif": gif_url, "item": updated, "bytesSize": gif_size},
         )
 
     def _post_job_cancel(self, path: str, body: dict[str, Any]) -> None:
@@ -5091,62 +5759,70 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         try:
             if self.server._shutdown_event.is_set():
                 raise InterruptedError("服务正在关闭，已取消预览生成")
-            if channel == "local_qwen":
-                if not self.server.gpu_lock.acquire(timeout=0.5):
-                    self._send_json(
-                        HTTPStatus.CONFLICT,
-                        {"error": "本地显卡正在执行生图任务，请等待当前任务完成或取消后再生成自创角色预览。"},
-                    )
-                    return
-                proc_reg = self.server._make_preview_proc_register()
-                try:
-                    prompt = self.server.presets.custom_template["sheet_prompt_pattern"].format(
-                        name=full_name, trait=trait
-                    )
-                    backend = _create_local_backend(
-                        repo_root=self.server.repo_root,
-                        data_dir=self.server.storage.data_dir,
-                        settings=self.server.storage.get_internal_settings(),
-                        presets=self.server.presets,
-                        tmp_dir=self.server.storage.tmp_dir,
-                    )
-                    backend.generate_custom_sheet(
-                        base_sheet,
-                        prompt,
-                        preview_path,
-                        cancel_event=self.server._shutdown_event,
-                        proc_register=proc_reg,
-                    )
-                finally:
-                    proc_reg(None)
-                    self.server.gpu_lock.release()
-            else:
-                prompt = self.server.presets.custom_template["sheet_prompt_pattern"].format(
-                    name=full_name, trait=trait
-                )
-                req_cancel = threading.Event()
+            with self.server._track_media_op(
+                "custom_char_preview",
+                label="自创角色预览",
+                registry_kind="preview_local",
+                track_preview=True,
+            ) as (
+                _op_id,
+                op_cancel_ev,
+                media_proc_reg,
+            ):
                 watch_stop = threading.Event()
 
                 def _watch_shutdown() -> None:
                     while not watch_stop.wait(0.1):
                         if self.server._shutdown_event.is_set():
-                            req_cancel.set()
+                            op_cancel_ev.set()
                             return
 
                 watcher = threading.Thread(target=_watch_shutdown, daemon=True)
                 watcher.start()
                 try:
-                    backend = CloudRefBackend(
-                        self.server.storage.get_internal_settings(),
-                        tmp_dir=self.server.storage.tmp_dir,
-                        data_dir=self.server.storage.data_dir,
-                    )
-                    backend.generate_custom_sheet(
-                        base_sheet,
-                        prompt,
-                        preview_path,
-                        cancel_event=req_cancel,
-                    )
+                    if channel == "local_qwen":
+                        if not self.server.gpu_lock.acquire(timeout=0.5):
+                            self._send_json(
+                                HTTPStatus.CONFLICT,
+                                {"error": "本地显卡正在执行生图任务，请等待当前任务完成或取消后再生成自创角色预览。"},
+                            )
+                            return
+                        try:
+                            prompt = self.server.presets.custom_template["sheet_prompt_pattern"].format(
+                                name=full_name, trait=trait
+                            )
+                            backend = _create_local_backend(
+                                repo_root=self.server.repo_root,
+                                data_dir=self.server.storage.data_dir,
+                                settings=self.server.storage.get_internal_settings(),
+                                presets=self.server.presets,
+                                tmp_dir=self.server.storage.tmp_dir,
+                            )
+                            backend.generate_custom_sheet(
+                                base_sheet,
+                                prompt,
+                                preview_path,
+                                cancel_event=op_cancel_ev,
+                                proc_register=media_proc_reg,
+                            )
+                        finally:
+                            media_proc_reg(None)
+                            self.server.gpu_lock.release()
+                    else:
+                        prompt = self.server.presets.custom_template["sheet_prompt_pattern"].format(
+                            name=full_name, trait=trait
+                        )
+                        backend = CloudRefBackend(
+                            self.server.storage.get_internal_settings(),
+                            tmp_dir=self.server.storage.tmp_dir,
+                            data_dir=self.server.storage.data_dir,
+                        )
+                        backend.generate_custom_sheet(
+                            base_sheet,
+                            prompt,
+                            preview_path,
+                            cancel_event=op_cancel_ev,
+                        )
                 finally:
                     watch_stop.set()
                     watcher.join(timeout=0.3)
@@ -5256,6 +5932,9 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 eff_settings["local_sdcpp_models_dir"] = probe_md
             else:
                 eff_settings["local_sdcpp_models_dir"] = ""
+        has_unsaved_override = any(k in body for k in ("local_qil_path", "local_sdcpp_path", "local_sdcpp_models_dir"))
+        if not has_unsaved_override:
+            invalidate_environment_cache(self.server.repo_root, self.server.storage.data_dir)
         env_info = inspect_environment(
             self.server.repo_root,
             eff_settings,
@@ -5332,10 +6011,11 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         if req_pool not in VALID_KEY_POOL_MODES:
             raise ValueError(f"不支持的多密钥模式：{req_pool}")
 
+        san_kw = {"key_pool_mode": req_pool} if _callable_accepts_kwarg(sanitize_api_key, "key_pool_mode") else {}
         raw_key = body.get("cloud_api_key")
         req_key = raw_key.strip() if isinstance(raw_key, str) else ""
         if req_key and not _is_masked_secret_placeholder(req_key):
-            san_pre = sanitize_api_key(req_key)
+            san_pre = sanitize_api_key(req_key, **san_kw)
             if not san_pre["valid"]:
                 raise ValueError("云端 API Key 包含非法或非英文字符，请核对是否误粘贴了中文或特殊符号")
             req_key = san_pre["key"]
@@ -5351,7 +6031,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             else:
                 raise ValueError("接口地址已变更，请先输入新地址对应的 API Key 再测试连通")
         if req_key:
-            san = sanitize_api_key(req_key)
+            san = sanitize_api_key(req_key, **san_kw)
             if not san["valid"]:
                 raise ValueError("云端 API Key 包含非法或非英文字符，请核对是否误粘贴了中文或特殊符号")
             req_key = san["key"]
@@ -5426,6 +6106,12 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             "video_api_key",
             "video_auth_mode",
             "video_key_pool_mode",
+            "video_provider",
+            "video_dialect",
+            "video_model",
+            "provider",
+            "dialect",
+            "model",
             "protocol",
             "auth_mode",
             "key_pool_mode",
@@ -5444,17 +6130,29 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         saved_base = str(internal.get("video_api_base" if is_video else "cloud_api_base") or "").strip().rstrip("/")
         raw_base = body.get("api_base") if "api_base" in body else body.get("video_api_base" if is_video else "cloud_api_base")
         req_base = raw_base.strip().rstrip("/") if isinstance(raw_base, str) else saved_base
-        req_proto = (
-            str(body.get("protocol") or body.get("cloud_protocol") or ("" if is_video else internal.get("cloud_protocol")) or "auto").strip()
-            if not is_video
-            else "auto"
-        )
         req_auth = str(
             body.get("auth_mode")
             or body.get("video_auth_mode" if is_video else "cloud_auth_mode")
             or internal.get("video_auth_mode" if is_video else "cloud_auth_mode")
             or "auto"
         ).strip()
+        if is_video:
+            req_vprov = str(body.get("provider") or body.get("video_provider") or internal.get("video_provider") or "").strip().lower()
+            req_vdialect = str(body.get("dialect") or body.get("video_dialect") or internal.get("video_dialect") or "auto").strip().lower()
+            req_vmodel = str(body.get("model") or body.get("video_model") or internal.get("video_model") or "").strip()
+            if (not req_vdialect or req_vdialect == "auto") and req_vprov in ("", "openai_video"):
+                req_vdialect = OpenAIVideoAdapter._effective_dialect(
+                    SimpleNamespace(
+                        dialect="auto",
+                        default_model=req_vmodel,
+                        api_base=req_base[:-1] if req_base.endswith("#") and req_base != "#" else req_base,
+                        auth_mode=req_auth.lower(),
+                    ),
+                    req_vmodel,
+                )
+            req_proto = "gemini_native" if req_vdialect == "gemini_veo" else "auto"
+        else:
+            req_proto = str(body.get("protocol") or body.get("cloud_protocol") or internal.get("cloud_protocol") or "auto").strip()
         req_pool = str(
             body.get("key_pool_mode")
             or body.get("video_key_pool_mode" if is_video else "cloud_key_pool_mode")
@@ -5489,10 +6187,11 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         if req_pool not in VALID_KEY_POOL_MODES:
             raise ValueError(f"不支持的多密钥模式：{req_pool}")
 
+        san_kw = {"key_pool_mode": req_pool} if _callable_accepts_kwarg(sanitize_api_key, "key_pool_mode") else {}
         raw_key = body.get("api_key") if "api_key" in body else body.get("video_api_key" if is_video else "cloud_api_key")
         req_key = raw_key.strip() if isinstance(raw_key, str) else ""
         if req_key and not _is_masked_secret_placeholder(req_key):
-            san_pre = sanitize_api_key(req_key)
+            san_pre = sanitize_api_key(req_key, **san_kw)
             if not san_pre["valid"]:
                 raise ValueError("API Key 包含非法或非英文字符，请核对后重试")
             req_key = san_pre["key"]
@@ -5512,7 +6211,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             else:
                 raise ValueError("接口地址已变更，请先输入新地址对应的 API Key 再拉取模型列表")
         if req_key:
-            san = sanitize_api_key(req_key)
+            san = sanitize_api_key(req_key, **san_kw)
             if not san["valid"]:
                 raise ValueError("API Key 包含非法或非英文字符，请核对后重试")
             req_key = san["key"]
@@ -5525,6 +6224,8 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             "exact_url": req_exact,
             "allow_private_lan": req_allow_lan,
         }
+        if _callable_accepts_kwarg(list_fn, "mode"):
+            call_kw["mode"] = req_mode
         hdr_key = "video_custom_headers" if is_video else "cloud_custom_headers"
         if hdr_key in body and body[hdr_key] is not None:
             raw_hdr = body[hdr_key]
@@ -5738,10 +6439,11 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         if req_pool not in VALID_KEY_POOL_MODES:
             raise ValueError(f"不支持的多密钥模式：{req_pool}")
 
+        san_kw = {"key_pool_mode": req_pool} if _callable_accepts_kwarg(sanitize_api_key, "key_pool_mode") else {}
         raw_key = body.get("video_api_key")
         req_key = raw_key.strip() if isinstance(raw_key, str) else ""
         if req_key and not _is_masked_secret_placeholder(req_key):
-            san_v_pre = sanitize_api_key(req_key)
+            san_v_pre = sanitize_api_key(req_key, **san_kw)
             if not san_v_pre["valid"]:
                 raise ValueError("视频 API Key 包含非法或非英文字符，请核对是否误粘贴了中文或特殊符号")
             req_key = san_v_pre["key"]
@@ -5757,7 +6459,7 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
             else:
                 raise ValueError("视频接口地址已变更，请先输入新地址对应的 API Key 再测试连通")
         if req_key:
-            san_v = sanitize_api_key(req_key)
+            san_v = sanitize_api_key(req_key, **san_kw)
             if not san_v["valid"]:
                 raise ValueError("视频 API Key 包含非法或非英文字符，请核对是否误粘贴了中文或特殊符号")
             req_key = san_v["key"]
@@ -5812,6 +6514,9 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.OK, res_video, extra_secrets=scrub_secrets)
 
     def _post_setup_install_ffmpeg(self, path: str, body: dict[str, Any]) -> None:
+        if self.server._shutdown_event.is_set():
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "服务正在关闭，无法启动安装"})
+            return
         install_dir = str(body.get("installDir") or "").strip() or None
         try:
             st = self.server.setup_runner.start_ffmpeg(
@@ -5830,6 +6535,9 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.ACCEPTED, st)
 
     def _post_setup_install_local(self, path: str, body: dict[str, Any]) -> None:
+        if self.server._shutdown_event.is_set():
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "服务正在关闭，无法启动安装"})
+            return
         eff_settings = self.server.storage.get_internal_settings()
         if "local_qil_path" in body and isinstance(body.get("local_qil_path"), str):
             probe_qil = normalize_qil_path_input(body["local_qil_path"])
@@ -5838,6 +6546,8 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 if err_msg:
                     raise ValueError(err_msg)
                 eff_settings["local_qil_path"] = probe_qil
+            else:
+                eff_settings["local_qil_path"] = ""
         if "local_sdcpp_path" in body and isinstance(body.get("local_sdcpp_path"), str):
             probe_sd = normalize_sdcpp_path_input(body["local_sdcpp_path"])
             if probe_sd:
@@ -5845,6 +6555,8 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 if err_msg:
                     raise ValueError(err_msg)
                 eff_settings["local_sdcpp_path"] = probe_sd
+            else:
+                eff_settings["local_sdcpp_path"] = ""
         if "local_sdcpp_models_dir" in body and isinstance(body.get("local_sdcpp_models_dir"), str):
             probe_md = normalize_qil_path_input(body["local_sdcpp_models_dir"])
             if probe_md:
@@ -5852,6 +6564,8 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 if err_msg:
                     raise ValueError(err_msg)
                 eff_settings["local_sdcpp_models_dir"] = probe_md
+            else:
+                eff_settings["local_sdcpp_models_dir"] = ""
 
         env_snap = inspect_environment(self.server.repo_root, eff_settings, data_dir=self.server.storage.data_dir)
         req_engine = str(body.get("engine") or "auto").strip()
@@ -5949,53 +6663,232 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
         opened = open_local_folder(target_dir)
         self._send_json(HTTPStatus.OK, {"opened": opened, "loras_dir": str(target_dir)})
 
+    def _validate_upload_content_length(self, max_bytes: int, err_label: str) -> int | None:
+        te_headers = [v.strip() for v in (self.headers.get_all("Transfer-Encoding") or []) if v and v.strip()]
+        if te_headers:
+            self.close_connection = True
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "暂不支持 chunked 或 Transfer-Encoding 分块上传"})
+            return None
+        cl_headers = self.headers.get_all("Content-Length") or []
+        raw_cl = cl_headers[0].strip() if len(cl_headers) == 1 else ""
+        if len(cl_headers) != 1 or not _STRICT_DIGITS_RE.fullmatch(raw_cl):
+            self.close_connection = True
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的上传大小请求头"})
+            return None
+        if len(raw_cl) > 12:
+            self.close_connection = True
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": err_label})
+            return None
+        length = int(raw_cl)
+        if length <= 0 or length > max_bytes:
+            self.close_connection = True
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": err_label})
+            return None
+        return length
+
+    @staticmethod
+    def _stream_multipart_file_part(
+        reader: Any,
+        content_length: int,
+        content_type: str,
+        tmp_dir: Path,
+        max_file_bytes: int,
+    ) -> tuple[str, Path, int]:
+        """Stream the first multipart file part directly to disk without buffering the full body in RAM."""
+        safe_ctype = content_type.replace("\r", "").replace("\n", "")
+        hdr_msg = BytesParser(policy=email_default_policy).parsebytes(
+            f"Content-Type: {safe_ctype}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8")
+        )
+        boundary_str = str(hdr_msg.get_boundary() or "").strip()
+        if not boundary_str or len(boundary_str) > 200 or any(ch in boundary_str for ch in ("\r", "\n", "\x00")):
+            raise ValueError("缺少或非法的 multipart boundary 参数")
+        boundary = boundary_str.encode("latin-1")
+        first_delim = b"--" + boundary
+        next_delim = b"\r\n--" + boundary
+        keep_tail = len(next_delim) + 4
+        remaining = int(content_length)
+        buf = bytearray()
+
+        def _pull(chunk_sz: int = 1024 * 1024) -> None:
+            nonlocal remaining
+            if remaining <= 0:
+                raise ValueError("上传文件传输不完整")
+            chunk = reader.read(min(chunk_sz, remaining))
+            if not chunk:
+                raise ValueError("上传文件传输不完整")
+            buf.extend(chunk)
+            remaining -= len(chunk)
+
+        while True:
+            idx = buf.find(first_delim)
+            if idx >= 0:
+                del buf[: idx + len(first_delim)]
+                break
+            if len(buf) > 65536:
+                raise ValueError("multipart 上传头部无效")
+            _pull(65536)
+
+        while len(buf) < 2:
+            _pull(65536)
+        found_name = ""
+        found_path: Path | None = None
+        found_size = 0
+        tmp_dir.mkdir(parents=True, exist_ok=True)
+        try:
+            if buf.startswith(b"--"):
+                raise ValueError("缺少上传的 .safetensors 补丁文件")
+            if not buf.startswith(b"\r\n"):
+                raise ValueError("multipart 上传格式无效")
+            del buf[:2]
+
+            while True:
+                while True:
+                    hdr_end = buf.find(b"\r\n\r\n")
+                    if hdr_end >= 0:
+                        raw_hdr = bytes(buf[:hdr_end])
+                        del buf[: hdr_end + 4]
+                        break
+                    if len(buf) > 65536:
+                        raise ValueError("multipart 分段请求头过大")
+                    _pull(65536)
+
+                part_hdr = BytesParser(policy=email_default_policy).parsebytes(raw_hdr + b"\r\n\r\n")
+                part_fname = (
+                    str(part_hdr.get_filename() or "")
+                    if part_hdr.get_content_disposition() == "form-data"
+                    else ""
+                )
+                capture = bool(part_fname) and found_path is None
+                part_fh = None
+                part_path: Path | None = None
+                part_size = 0
+                if capture:
+                    tf = tempfile.NamedTemporaryFile(prefix="lora_mp_", suffix=".part", dir=tmp_dir, delete=False)
+                    part_fh = tf
+                    part_path = Path(tf.name)
+                try:
+                    while True:
+                        d_idx = buf.find(next_delim)
+                        if d_idx >= 0:
+                            if part_fh is not None:
+                                piece = bytes(buf[:d_idx])
+                                part_size += len(piece)
+                                if part_size > max_file_bytes:
+                                    raise ValueError(f"补丁文件大小超出限制（上限 {max_file_bytes // (1024 * 1024)} MB）")
+                                part_fh.write(piece)
+                            del buf[: d_idx + len(next_delim)]
+                            break
+                        flush_n = len(buf) - keep_tail
+                        if flush_n > 0:
+                            if part_fh is not None:
+                                part_size += flush_n
+                                if part_size > max_file_bytes:
+                                    raise ValueError(f"补丁文件大小超出限制（上限 {max_file_bytes // (1024 * 1024)} MB）")
+                                part_fh.write(buf[:flush_n])
+                            del buf[:flush_n]
+                        _pull()
+                except BaseException:
+                    if part_fh is not None:
+                        part_fh.close()
+                        part_fh = None
+                    if part_path is not None:
+                        part_path.unlink(missing_ok=True)
+                    raise
+                finally:
+                    if part_fh is not None:
+                        part_fh.close()
+                if capture and part_path is not None:
+                    found_name = part_fname
+                    found_path = part_path
+                    found_size = part_size
+
+                while len(buf) < 2:
+                    _pull(65536)
+                if buf.startswith(b"--"):
+                    # Drain epilogue bytes to keep framing state honest
+                    while remaining > 0:
+                        chunk = reader.read(min(1024 * 1024, remaining))
+                        if not chunk:
+                            raise ValueError("上传文件传输不完整")
+                        remaining -= len(chunk)
+                    break
+                if buf.startswith(b"\r\n"):
+                    del buf[:2]
+                    continue
+                raise ValueError("multipart 上传格式无效")
+
+            if found_path is None or not found_name or found_size <= 0:
+                raise ValueError("缺少上传的 .safetensors 补丁文件")
+            return found_name, found_path, found_size
+        except BaseException:
+            if found_path is not None:
+                found_path.unlink(missing_ok=True)
+            raise
+
     def _post_setup_import_lora(self, path: str) -> None:
+        raw_ctype = (self.headers.get("Content-Type") or "").strip()
+        ctype = raw_ctype.lower()
         internal = self.server.storage.get_internal_settings()
-        env_snap = inspect_environment(self.server.repo_root, internal, data_dir=self.server.storage.data_dir)
-        target_dir = Path(str(env_snap.get("loras_dir") or (self.server.storage.data_dir / "loras")))
-        ctype = (self.headers.get("Content-Type") or "").strip().lower()
 
         if "application/octet-stream" in ctype:
-            raw_len = self.headers.get("Content-Length") or "0"
-            try:
-                length = int(raw_len.strip())
-            except ValueError:
-                raise ValueError("无效的上传大小请求头")
-            if length <= 0 or length > MAX_LORA_FILE_BYTES:
-                raise ValueError(f"补丁文件大小超出限制（上限 {MAX_LORA_FILE_BYTES // (1024 * 1024)} MB）")
+            max_label = f"补丁文件大小超出限制（上限 {MAX_LORA_FILE_BYTES // (1024 * 1024)} MB）"
+            length = self._validate_upload_content_length(MAX_LORA_FILE_BYTES, max_label)
+            if length is None:
+                return
             raw_fname = urllib.parse.unquote(str(self.headers.get("X-Lora-Filename") or "").strip())
             if not raw_fname:
-                raise ValueError("缺少补丁文件名请求头")
-            imported = import_lora_from_stream(raw_fname, self.rfile, length, target_dir)
-        elif "multipart/form-data" in ctype:
-            raw_len = self.headers.get("Content-Length") or "0"
+                self.close_connection = True
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "缺少补丁文件名请求头"})
+                return
+            env_snap = inspect_environment(self.server.repo_root, internal, data_dir=self.server.storage.data_dir)
+            target_dir = Path(str(env_snap.get("loras_dir") or (self.server.storage.data_dir / "loras")))
             try:
-                length = int(raw_len.strip())
+                imported = import_lora_from_stream(raw_fname, self.rfile, length, target_dir)
+            except (TimeoutError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                self.close_connection = True
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "上传请求读取超时或连接中断"})
+                return
             except ValueError:
-                raise ValueError("无效的上传大小请求头")
-            if length <= 0 or length > (MAX_LORA_FILE_BYTES + 2 * 1024 * 1024):
-                raise ValueError(f"补丁文件大小超出限制（上限 {MAX_LORA_FILE_BYTES // (1024 * 1024)} MB）")
-            raw_body = self.rfile.read(length)
-            safe_ctype = (self.headers.get("Content-Type") or "").replace("\r", "").replace("\n", "")
-            msg = BytesParser(policy=email_default_policy).parsebytes(
-                f"Content-Type: {safe_ctype}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8") + raw_body
-            )
-            file_bytes = None
-            file_name = ""
-            if msg.is_multipart():
-                for part in msg.iter_parts():
-                    if part.get_content_disposition() == "form-data" and part.get_filename():
-                        file_name = part.get_filename()
-                        file_bytes = part.get_payload(decode=True)
-                        break
-            if not file_bytes or not file_name:
-                raise ValueError("缺少上传的 .safetensors 补丁文件")
-            imported = import_lora_from_bytes(file_name, file_bytes, target_dir)
+                self.close_connection = True
+                raise
+            self._body_consumed = True
+        elif "multipart/form-data" in ctype:
+            max_label = f"补丁文件大小超出限制（上限 {MAX_LORA_FILE_BYTES // (1024 * 1024)} MB）"
+            length = self._validate_upload_content_length(MAX_LORA_FILE_BYTES + 2 * 1024 * 1024, max_label)
+            if length is None:
+                return
+            env_snap = inspect_environment(self.server.repo_root, internal, data_dir=self.server.storage.data_dir)
+            target_dir = Path(str(env_snap.get("loras_dir") or (self.server.storage.data_dir / "loras")))
+            tmp_part_path: Path | None = None
+            try:
+                file_name, tmp_part_path, part_size = self._stream_multipart_file_part(
+                    self.rfile,
+                    length,
+                    raw_ctype,
+                    self.server.storage.tmp_dir,
+                    MAX_LORA_FILE_BYTES,
+                )
+                self._body_consumed = True
+                with open(tmp_part_path, "rb") as part_fh:
+                    imported = import_lora_from_stream(file_name, part_fh, part_size, target_dir)
+            except (TimeoutError, BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                self.close_connection = True
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "上传请求读取超时或连接中断"})
+                return
+            except ValueError:
+                if not self._body_consumed:
+                    self.close_connection = True
+                raise
+            finally:
+                if tmp_part_path is not None:
+                    tmp_part_path.unlink(missing_ok=True)
         else:
             body = self._read_json_body()
             src_path = str(body.get("path") or "").strip()
             if not src_path:
                 raise ValueError("请提供要导入的本地 .safetensors 补丁文件路径")
+            env_snap = inspect_environment(self.server.repo_root, internal, data_dir=self.server.storage.data_dir)
+            target_dir = Path(str(env_snap.get("loras_dir") or (self.server.storage.data_dir / "loras")))
             imported = import_lora_from_local_path(src_path, target_dir)
 
         invalidate_environment_cache(self.server.repo_root, self.server.storage.data_dir)
@@ -6157,6 +7050,8 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                 if not sid or not rid:
                     self._send_json(HTTPStatus.BAD_REQUEST, {"error": "无效的会话或版本编号"})
                     return
+                is_last_run = False
+                outcome = "not_found"
                 with self.server._run_delete_lock:
                     sess_before = self.server.storage.get_session(sid)
                     runs_before = (sess_before.get("runs") or []) if sess_before else []
@@ -6167,19 +7062,22 @@ class NaiwaRequestHandler(BaseHTTPRequestHandler):
                         for it in ((run_before or {}).get("items") or [])
                         if isinstance(it, dict) and it.get("id")
                     ]
-                    if existed_before and len(runs_before) <= 1 and run_work_ids:
-                        self._send_json(HTTPStatus.BAD_REQUEST, {"error": "当前只剩 1 个版本，无法删除"})
-                        return
-                    if existed_before:
-                        if run_work_ids:
-                            self.server.cancel_media_ops_for_works(run_work_ids)
-                        self.server.jobs.cancel_jobs_for_run(rid)
-                        self.server.video_jobs.cancel_jobs_for_run(rid)
-                    del_run_fn = self.server.storage.delete_run
-                    if _callable_accepts_kwarg(del_run_fn, "hard"):
-                        outcome = del_run_fn(sid, rid, hard=is_hard)
+                    if existed_before and len(runs_before) <= 1:
+                        is_last_run = True
                     else:
-                        outcome = del_run_fn(sid, rid)
+                        if existed_before:
+                            if run_work_ids:
+                                self.server.cancel_media_ops_for_works(run_work_ids)
+                            self.server.jobs.cancel_jobs_for_run(rid)
+                            self.server.video_jobs.cancel_jobs_for_run(rid)
+                        del_run_fn = self.server.storage.delete_run
+                        if _callable_accepts_kwarg(del_run_fn, "hard"):
+                            outcome = del_run_fn(sid, rid, hard=is_hard)
+                        else:
+                            outcome = del_run_fn(sid, rid)
+                if is_last_run:
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": "当前只剩 1 个版本，无法删除"})
+                    return
                 if outcome == "not_found":
                     if existed_before:
                         self._send_json(HTTPStatus.OK, {"deleted": True, "sessions": self.server.storage.list_sessions()})

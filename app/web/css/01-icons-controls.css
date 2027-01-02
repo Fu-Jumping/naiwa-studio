@@ -11,13 +11,25 @@
 }
 
 /* Selected/active/starred/expanded interactive buttons switch their Phosphor icon to SOLID FILL + brand accent! */
-:is(button, a, [role="tab"], [role="option"]):is(.active, [aria-pressed="true"], .starred, [aria-checked="true"], .selected, [aria-expanded="true"]) .ph {
+:is(button, a, [role="tab"], [role="option"]):where(:not(.pill-btn-accent, .tool-btn-accent, .generate-btn)):is(.active, [aria-pressed="true"], .starred, [aria-checked="true"], .selected, [aria-expanded="true"]) .ph {
   font-family: "Phosphor-Fill" !important;
   color: var(--accent);
 }
 
 /* Dark-gray segmented active pills always use exact bright brand milk-yellow (#f2cf5b) icon */
-:is(.mini-seg-btn.active, .pill-btn.active, .pop-char-btn[aria-pressed="true"], .wb-char-btn[aria-pressed="true"], .base-char-btn.active) .ph {
+:is(
+  .mini-seg-btn.active,
+  .pill-btn.active,
+  .popover-option.active,
+  .pop-char-btn[aria-pressed="true"],
+  .wb-char-btn[aria-pressed="true"],
+  .base-char-btn.active,
+  .mini-pill.active,
+  .caption-layer-pill.active,
+  .vgen-motion-btn.active,
+  .caption-align-row .icon-btn-bordered:is(.active, [aria-pressed="true"])
+) .ph,
+#post-caption-bold-btn:is(.active, [aria-pressed="true"]) .ph {
   color: var(--brand-yellow);
 }
 
@@ -64,6 +76,12 @@
 }
 
 :where(button, .tool-btn):disabled {
+  cursor: not-allowed;
+}
+
+input.toggle-switch:disabled,
+input[type="range"]:disabled {
+  opacity: 0.45;
   cursor: not-allowed;
 }
 

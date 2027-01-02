@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import array
 import base64
+from collections import OrderedDict
 import io
 import math
 import os
@@ -108,10 +110,40 @@ _MAX_IMAGE_PIXELS = 25_000_000
 
 _HEX_COLOR_RE = re.compile(r"^#[0-9a-fA-F]{6}$")
 _LINE_BREAK_RE = re.compile(r"\r\n|\r|\x0b|\x0c|\x1c|\x1d|\x1e|\x85|\u2028|\u2029")
+_UNSET = object()
 _FONT_CACHE_LOCK = threading.Lock()
 _FONT_PATH_CACHE: dict[tuple[str, bool], tuple[str, bool] | None] = {}
 _FALLBACK_PATHS_CACHE: dict[str, tuple[str, ...]] = {}
+_FONT_OBJ_CACHE_MAX = 64
+_FALLBACK_FONT_CACHE_MAX = 64
+_NOTDEF_CACHE_MAX = 64
+_GLYPH_PROBE_CACHE_MAX = 2048
+_FONT_OBJ_CACHE: OrderedDict[
+    tuple[str, int, bool],
+    tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool, bool],
+] = OrderedDict()
+_FALLBACK_FONT_CACHE: OrderedDict[
+    tuple[str, int],
+    tuple[tuple[str, ImageFont.FreeTypeFont], ...],
+] = OrderedDict()
+_NOTDEF_CACHE: OrderedDict[Any, tuple[tuple[int, int], bytes]] = OrderedDict()
+_GLYPH_PROBE_CACHE: OrderedDict[tuple[Any, str], bool] = OrderedDict()
 _ORIG_PATH_IS_FILE = Path.is_file
+
+
+def _lru_get(od: OrderedDict[Any, Any], key: Any, default: Any = _UNSET) -> Any:
+    val = od.get(key, _UNSET)
+    if val is not _UNSET:
+        od.move_to_end(key)
+        return val
+    return default
+
+
+def _lru_put(od: OrderedDict[Any, Any], key: Any, value: Any, max_size: int) -> None:
+    od[key] = value
+    od.move_to_end(key)
+    while len(od) > max_size:
+        od.popitem(last=False)
 
 
 def _emoji_font_candidates() -> tuple[str, ...]:
@@ -141,18 +173,39 @@ def _ext_glyph_font_candidates() -> tuple[str, ...]:
     )
 
 
-_ZERO_WIDTH_NON_JOINERS = frozenset({"\u200b", "\u200c", "\ufeff", "\u2060"})
+_ZERO_WIDTH_NON_JOINERS = frozenset(
+    {
+        "\u200b",
+        "\u200c",
+        "\u200e",
+        "\u200f",
+        "\u202a",
+        "\u202b",
+        "\u202c",
+        "\u202d",
+        "\u202e",
+        "\u2060",
+        "\u2066",
+        "\u2067",
+        "\u2068",
+        "\u2069",
+        "\ufeff",
+    }
+)
 _ZERO_WIDTH_FORMAT_CHARS = _ZERO_WIDTH_NON_JOINERS | frozenset({"\u200d"})
+_NON_NEWLINE_CTRL_RE = re.compile(r"[\x01-\x08\x0e-\x1f\x7f-\x9f]+")
 
 
 def _clean_grapheme_for_render(g: str) -> str:
-    """Strip standalone zero-width format chars and dangling leading/trailing ZWJ so Pillow never draws tofu."""
+    """Strip standalone zero-width/BiDi format chars and non-emoji/dangling ZWJ so Pillow never draws tofu."""
     if not g:
         return ""
     if g in _ZERO_WIDTH_FORMAT_CHARS:
         return ""
     if any(ch in _ZERO_WIDTH_FORMAT_CHARS for ch in g):
         g = "".join(ch for ch in g if ch not in _ZERO_WIDTH_NON_JOINERS).strip("\u200d")
+        if "\u200d" in g and not _grapheme_prefers_color_emoji(g):
+            g = g.replace("\u200d", "")
     return g
 
 
@@ -360,10 +413,6 @@ def _font_candidates_with_weight(font_family: str = "sans", bold: bool = False) 
     return sans
 
 
-def _font_candidates(font_family: str = "sans") -> tuple[str, ...]:
-    return tuple(path for path, _ in _font_candidates_with_weight(font_family, bold=False))
-
-
 def _font_supports_cjk(font: ImageFont.FreeTypeFont | ImageFont.ImageFont) -> bool:
     if not isinstance(font, ImageFont.FreeTypeFont):
         return False
@@ -409,17 +458,37 @@ def _font_has_glyph(
 ) -> bool:
     if not isinstance(font, ImageFont.FreeTypeFont):
         return False
-    font_id = _font_cache_id(font, cache) if cache is not None else None
+    font_id = _font_cache_id(font, cache)
     glyph_key = ("__has_glyph__", font_id, ch)
     if cache is not None and glyph_key in cache:
         return bool(cache[glyph_key])
+    use_global = (Path.is_file is _ORIG_PATH_IS_FILE) and isinstance(font_id, tuple) and font_id[0] == "ft"
+    global_glyph_key = (font_id, ch)
+    if use_global:
+        with _FONT_CACHE_LOCK:
+            g_hit = _lru_get(_GLYPH_PROBE_CACHE, global_glyph_key)
+        if g_hit is not _UNSET:
+            ok_val = bool(g_hit)
+            if cache is not None:
+                cache[glyph_key] = ok_val
+            return ok_val
     try:
         notdef_key = ("__notdef__", font_id)
         if cache is not None and notdef_key in cache:
             notdef_size, notdef_bytes = cache[notdef_key]
         else:
-            notdef = font.getmask("\uffff")
-            notdef_size, notdef_bytes = notdef.size, bytes(notdef)
+            g_notdef = _UNSET
+            if use_global:
+                with _FONT_CACHE_LOCK:
+                    g_notdef = _lru_get(_NOTDEF_CACHE, font_id)
+            if g_notdef is not _UNSET:
+                notdef_size, notdef_bytes = g_notdef
+            else:
+                notdef = font.getmask("\uffff")
+                notdef_size, notdef_bytes = notdef.size, bytes(notdef)
+                if use_global:
+                    with _FONT_CACHE_LOCK:
+                        _lru_put(_NOTDEF_CACHE, font_id, (notdef_size, notdef_bytes), _NOTDEF_CACHE_MAX)
             if cache is not None:
                 cache[notdef_key] = (notdef_size, notdef_bytes)
         if len(ch) == 1:
@@ -444,6 +513,9 @@ def _font_has_glyph(
                     ):
                         ok = False
                         break
+        if use_global:
+            with _FONT_CACHE_LOCK:
+                _lru_put(_GLYPH_PROBE_CACHE, global_glyph_key, ok, _GLYPH_PROBE_CACHE_MAX)
         if cache is not None:
             cache[glyph_key] = ok
         return ok
@@ -475,12 +547,25 @@ def _load_fallback_fonts(
     cache_key = ("__fallback__", kind, sz)
     if cache is not None and cache_key in cache:
         return cache[cache_key]
-    loaded: list[tuple[str, ImageFont.FreeTypeFont]] = []
+    use_global = Path.is_file is _ORIG_PATH_IS_FILE
+    global_key = (kind, sz)
+    if use_global:
+        with _FONT_CACHE_LOCK:
+            cached = _lru_get(_FALLBACK_FONT_CACHE, global_key)
+        if cached is not _UNSET:
+            loaded = list(cached)
+            if cache is not None:
+                cache[cache_key] = loaded
+            return loaded
+    loaded = []
     for path in _resolve_fallback_font_paths(kind):
         try:
             loaded.append((path, ImageFont.truetype(path, size=sz)))
         except OSError:
             continue
+    if use_global:
+        with _FONT_CACHE_LOCK:
+            _lru_put(_FALLBACK_FONT_CACHE, global_key, tuple(loaded), _FALLBACK_FONT_CACHE_MAX)
     if cache is not None:
         cache[cache_key] = loaded
     return loaded
@@ -595,6 +680,10 @@ def _clear_font_cache() -> None:
     with _FONT_CACHE_LOCK:
         _FONT_PATH_CACHE.clear()
         _FALLBACK_PATHS_CACHE.clear()
+        _FONT_OBJ_CACHE.clear()
+        _FALLBACK_FONT_CACHE.clear()
+        _NOTDEF_CACHE.clear()
+        _GLYPH_PROBE_CACHE.clear()
 
 
 def _load_font_styled(
@@ -610,6 +699,14 @@ def _load_font_styled(
     cache_key = (fam, sz, is_bold)
     if cache is not None and cache_key in cache:
         return cache[cache_key]
+    use_global = Path.is_file is _ORIG_PATH_IS_FILE
+    if use_global:
+        with _FONT_CACHE_LOCK:
+            g_hit = _lru_get(_FONT_OBJ_CACHE, cache_key)
+        if g_hit is not _UNSET:
+            if cache is not None:
+                cache[cache_key] = g_hit
+            return g_hit
 
     result: tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool, bool] | None = None
     resolved = _resolve_font_candidate(fam, is_bold)
@@ -639,6 +736,9 @@ def _load_font_styled(
         except TypeError:
             result = (ImageFont.load_default(), False, False, False)
 
+    if use_global:
+        with _FONT_CACHE_LOCK:
+            _lru_put(_FONT_OBJ_CACHE, cache_key, result, _FONT_OBJ_CACHE_MAX)
     if cache is not None:
         cache[cache_key] = result
     return result
@@ -728,16 +828,30 @@ def _parse_hex_color(val: Any) -> str:
     return s.upper()
 
 
+def _has_illegal_caption_char(s: str) -> bool:
+    return "\x00" in s or any(0xD800 <= ord(ch) <= 0xDFFF for ch in s)
+
+
 def _clean_text_value(raw: Any, max_len: int, max_lines: int | None = None) -> str:
     if raw is not None and not isinstance(raw, str):
         raise ValueError("配字内容必须是文本")
     s = "" if raw is None else raw
-    if "\x00" in s:
+    if _has_illegal_caption_char(s):
         raise ValueError("配字内容包含非法字符")
-    s = _LINE_BREAK_RE.sub("\n", s).strip()
+    s = _LINE_BREAK_RE.sub("\n", s)
+    s = _NON_NEWLINE_CTRL_RE.sub("", s.replace("\t", " ")).strip()
     if max_lines is not None and s:
         s = "\n".join(s.split("\n")[:max_lines]).strip()
-    return s[:max_len].strip()
+    if max_len <= 0:
+        return ""
+    if len(s) > max_len:
+        cut = 0
+        for _, end in _iter_grapheme_ranges(s):
+            if end > max_len:
+                break
+            cut = end
+        s = s[:cut]
+    return s.strip()
 
 
 def _default_font_for_style(style: str) -> str:
@@ -760,10 +874,16 @@ def _default_stroke_scale_for_style(style: str) -> float:
     return _STYLE_DEFAULT_STROKE_SCALE.get(style, 0.0)
 
 
-def _parse_frame_mode(val: Any) -> str:
+def _parse_optional_str(val: Any, field_name: str) -> str:
     if val is None:
-        return "append"
-    mode = str(val).strip()
+        return ""
+    if not isinstance(val, str):
+        raise ValueError(f"{field_name} 必须是文本")
+    return val.strip()
+
+
+def _parse_frame_mode(val: Any) -> str:
+    mode = _parse_optional_str(val, "frameMode")
     if not mode:
         return "append"
     if mode not in VALID_FRAME_MODES:
@@ -772,17 +892,12 @@ def _parse_frame_mode(val: Any) -> str:
 
 
 def _parse_text_dir(val: Any) -> str:
-    if val is None:
-        return "horizontal"
-    tdir = str(val).strip()
+    tdir = _parse_optional_str(val, "textDir")
     if not tdir:
         return "horizontal"
     if tdir not in VALID_TEXT_DIRS:
         raise ValueError(f"不支持的文字方向：{tdir}")
     return tdir
-
-
-_UNSET = object()
 
 
 def _parse_bool(val: Any, default: bool = False, field_name: str = "fontBold") -> bool:
@@ -941,7 +1056,7 @@ def _normalize_extra_layer(raw: Any, idx: int) -> dict[str, Any] | None:
     if not isinstance(raw, dict):
         raise ValueError("附加文字贴纸必须是对象")
 
-    l_style = str(raw.get("style") or "").strip()
+    l_style = _parse_optional_str(raw.get("style"), "extraLayers.style")
     if l_style not in OVERLAY_CAPTION_STYLES:
         raise ValueError(f"不支持的附加文字贴纸样式：{l_style}")
 
@@ -951,16 +1066,11 @@ def _normalize_extra_layer(raw: Any, idx: int) -> dict[str, Any] | None:
     if raw.get("id") is not None and not isinstance(raw.get("id"), str):
         raise ValueError("附加文字贴纸 id 必须是文本")
     raw_id = "" if raw.get("id") is None else raw.get("id")
-    if "\x00" in raw_id:
+    if _has_illegal_caption_char(raw_id):
         raise ValueError("配字内容包含非法字符")
     l_id = raw_id.strip()[:40] or f"layer_{idx + 1}"
 
-    raw_font = raw.get("fontFamily")
-    font_family = (
-        str(raw_font).strip()
-        if raw_font is not None and str(raw_font).strip()
-        else _default_font_for_style(l_style)
-    )
+    font_family = _parse_optional_str(raw.get("fontFamily"), "fontFamily") or _default_font_for_style(l_style)
     if font_family not in VALID_CAPTION_FONTS:
         raise ValueError(f"不支持的配字字体：{font_family}")
 
@@ -972,12 +1082,7 @@ def _normalize_extra_layer(raw: Any, idx: int) -> dict[str, Any] | None:
     )
     text_dir = _parse_text_dir(raw.get("textDir"))
 
-    raw_align = raw.get("align")
-    align = (
-        str(raw_align).strip()
-        if raw_align is not None and str(raw_align).strip()
-        else _default_align_for_style(l_style)
-    )
+    align = _parse_optional_str(raw.get("align"), "align") or _default_align_for_style(l_style)
     if align not in VALID_CAPTION_ALIGNS:
         raise ValueError(f"不支持的对齐方式：{align}")
 
@@ -992,8 +1097,7 @@ def _normalize_extra_layer(raw: Any, idx: int) -> dict[str, Any] | None:
         3,
     )
 
-    raw_tail = raw.get("tailDir")
-    tail_dir = str(raw_tail).strip() if raw_tail is not None and str(raw_tail).strip() else "down-left"
+    tail_dir = _parse_optional_str(raw.get("tailDir"), "tailDir") or "down-left"
     if tail_dir not in VALID_BUBBLE_TAILS:
         raise ValueError(f"不支持的气泡尖角方向：{tail_dir}")
 
@@ -1030,19 +1134,16 @@ def normalize_caption_config(
         raise ValueError("captionConfig 必须是对象")
     cfg = raw_config if isinstance(raw_config, dict) else {}
 
-    raw_cfg_style = cfg.get("style")
-    eff_style = (
-        str(raw_cfg_style).strip()
-        if raw_cfg_style is not None and str(raw_cfg_style).strip()
-        else str(style or "none").strip()
-    )
+    raw_cfg_style = _parse_optional_str(cfg.get("style"), "style")
+    arg_style = _parse_optional_str(style, "style")
+    eff_style = raw_cfg_style or arg_style or "none"
     if eff_style not in VALID_CAPTION_STYLES:
         raise ValueError(f"不支持的后期配字样式：{eff_style}")
 
     if text is not None and not isinstance(text, str):
         raise ValueError("配字内容必须是文本")
     arg_text_raw = "" if text is None else text
-    if "\x00" in arg_text_raw:
+    if _has_illegal_caption_char(arg_text_raw):
         raise ValueError("配字内容包含非法字符")
     if arg_text_raw.strip() or "text" not in cfg:
         eff_text = _clean_text_value(arg_text_raw, _MAX_TEXT_LEN, max_lines=_MAX_LINES)
@@ -1053,12 +1154,7 @@ def normalize_caption_config(
     text_spans = _normalize_text_spans(cfg.get("textSpans"), len(eff_text))
     sub_text_spans = _normalize_text_spans(cfg.get("subTextSpans"), len(sub_text))
 
-    raw_font = cfg.get("fontFamily")
-    font_family = (
-        str(raw_font).strip()
-        if raw_font is not None and str(raw_font).strip()
-        else _default_font_for_style(eff_style)
-    )
+    font_family = _parse_optional_str(cfg.get("fontFamily"), "fontFamily") or _default_font_for_style(eff_style)
     if font_family not in VALID_CAPTION_FONTS:
         raise ValueError(f"不支持的配字字体：{font_family}")
 
@@ -1077,12 +1173,7 @@ def normalize_caption_config(
     frame_mode = _parse_frame_mode(cfg.get("frameMode"))
     text_dir = _parse_text_dir(cfg.get("textDir"))
 
-    raw_align = cfg.get("align")
-    align = (
-        str(raw_align).strip()
-        if raw_align is not None and str(raw_align).strip()
-        else _default_align_for_style(eff_style)
-    )
+    align = _parse_optional_str(cfg.get("align"), "align") or _default_align_for_style(eff_style)
     if align not in VALID_CAPTION_ALIGNS:
         raise ValueError(f"不支持的对齐方式：{align}")
 
@@ -1097,8 +1188,7 @@ def normalize_caption_config(
         3,
     )
 
-    raw_tail = cfg.get("tailDir")
-    tail_dir = str(raw_tail).strip() if raw_tail is not None and str(raw_tail).strip() else "down-left"
+    tail_dir = _parse_optional_str(cfg.get("tailDir"), "tailDir") or "down-left"
     if tail_dir not in VALID_BUBBLE_TAILS:
         raise ValueError(f"不支持的气泡尖角方向：{tail_dir}")
 
@@ -1308,7 +1398,7 @@ def _fit_font_and_lines(
     stroke_scale: float = 1.0,
     line_gap_ratio: float = 0.24,
     font_family: str = "sans",
-    font_cache: dict[tuple[str, int], tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool]] | None = None,
+    font_cache: dict[Any, Any] | None = None,
 ) -> tuple[ImageFont.ImageFont, bool, int, int, int, list[str]]:
     """Shrink font size smoothly so multi-line captions never overflow narrow, short, or wide canvases."""
     safe_min = max(10, int(min_size))
@@ -1392,7 +1482,10 @@ def _layout_vertical_columns(
                     continue
                 sp_adv = max(4, int(round(font_size * 0.42)))
                 if cur_h + sp_adv > max_h_lim and cur_col:
-                    columns.append(cur_col)
+                    while cur_col and cur_col[-1][0] == " ":
+                        cur_col.pop()
+                    if cur_col:
+                        columns.append(cur_col)
                     cur_col = []
                     cur_h = 0
                     continue
@@ -1417,7 +1510,10 @@ def _layout_vertical_columns(
                 adv = cell_h + char_gap
 
             if cur_col and cur_h + cell_h > max_h_lim:
-                columns.append(cur_col)
+                while cur_col and cur_col[-1][0] == " ":
+                    cur_col.pop()
+                if cur_col:
+                    columns.append(cur_col)
                 cur_col = []
                 cur_h = 0
             cur_col.append((vg, bb, cell_h, adv))
@@ -1456,7 +1552,7 @@ def _fit_vertical_font_and_cols(
     stroke_ratio: float = 0.0,
     stroke_scale: float = 1.0,
     font_family: str = "sans",
-    font_cache: dict[tuple[str, int], tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool]] | None = None,
+    font_cache: dict[Any, Any] | None = None,
 ) -> tuple[
     ImageFont.ImageFont,
     bool,
@@ -1862,6 +1958,9 @@ def _finalize_rich_line(
     # Group adjacent graphemes ONLY when all 4 style attributes AND resolved font match
     grouped: list[tuple[str, float, str, str, bool, str, tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool, bool, bool]]] = []
     for g_txt, g_sc, g_col, g_fnt, g_bld in items:
+        g_txt = _clean_grapheme_for_render(g_txt)
+        if not g_txt:
+            continue
         run_size = max(10, int(round(base_size * g_sc)))
         p_font, p_ft, p_cjk, p_synth = _load_font_styled(run_size, font_family=g_fnt, bold=g_bld, cache=font_cache)
         r_key, r_txt, r_font, r_ft, r_cjk, r_synth, r_color = _resolve_glyph_font(
@@ -2289,8 +2388,11 @@ def _layout_vertical_rich_columns(
                     continue
                 sp_adv = max(4, int(round(g_size * 0.42)))
                 if cur_h + sp_adv > max_h_lim and cur_col:
-                    columns.append(cur_col)
-                    col_widths.append(cur_w)
+                    while cur_col and cur_col[-1]["glyph"] == " ":
+                        cur_col.pop()
+                    if cur_col:
+                        columns.append(cur_col)
+                        col_widths.append(cur_w)
                     cur_col = []
                     cur_h = 0
                     cur_w = base_size
@@ -2318,8 +2420,11 @@ def _layout_vertical_rich_columns(
 
             min_w = max(g_size + outer_sw * 2 + synth_dx, gw)
             if cur_col and cur_h + cell_h > max_h_lim:
-                columns.append(cur_col)
-                col_widths.append(cur_w)
+                while cur_col and cur_col[-1]["glyph"] == " ":
+                    cur_col.pop()
+                if cur_col:
+                    columns.append(cur_col)
+                    col_widths.append(cur_w)
                 cur_col = []
                 cur_h = 0
                 cur_w = min_w
@@ -2659,7 +2764,7 @@ def _rich_max_stroke_pad(blk: dict[str, Any], stroke_scale: float, *, vertical: 
 def _draw_redbar(
     canvas: Image.Image,
     cfg: dict[str, Any],
-    font_cache: dict[tuple[str, int], tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool]],
+    font_cache: dict[Any, Any],
 ) -> tuple[int, int, int, int, int, int]:
     w, h = canvas.size
     short = min(w, h)
@@ -2772,7 +2877,7 @@ def _draw_redbar(
 def _draw_topstroke(
     canvas: Image.Image,
     cfg: dict[str, Any],
-    font_cache: dict[tuple[str, int], tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool]],
+    font_cache: dict[Any, Any],
 ) -> tuple[int, int, int, int, int, int]:
     w, h = canvas.size
     short = min(w, h)
@@ -2846,7 +2951,7 @@ def _draw_topstroke(
 def _draw_bottom_sub(
     canvas: Image.Image,
     cfg: dict[str, Any],
-    font_cache: dict[tuple[str, int], tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool]],
+    font_cache: dict[Any, Any],
 ) -> tuple[int, int, int, int, int, int]:
     w, h = canvas.size
     short = min(w, h)
@@ -3012,7 +3117,7 @@ def _draw_bottom_sub(
 def _draw_bubble(
     canvas: Image.Image,
     cfg: dict[str, Any],
-    font_cache: dict[tuple[str, int], tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool]],
+    font_cache: dict[Any, Any],
 ) -> tuple[int, int, int, int, int, int]:
     w, h = canvas.size
     short = min(w, h)
@@ -3074,7 +3179,6 @@ def _draw_bubble(
 
     left, top = _anchor_pos(w, h, box_w, box_h, margin, margin, float(cfg["posX"]), float(cfg["posY"]))
     body_top = top + tail_h if tail_dir.startswith("up-") else top
-    body_bottom = body_top + body_h
     radius = max(0, min(max(10, int(round(font_size * 0.56))), body_h // 2, body_w // 2))
 
     bg_alpha = _opacity_alpha(float(cfg["bgOpacity"]))
@@ -3102,7 +3206,7 @@ def _draw_bubble(
             p_b = (p_b[0], oy + btop + 1.5)
         return p_a, tip, p_b
 
-    ss = 2
+    ss = 1 if box_w * box_h > 2_000_000 else 2
     pad_ss = border_w + 4
     patch_w = (box_w + pad_ss * 2) * ss
     patch_h = (box_h + pad_ss * 2) * ss
@@ -3161,15 +3265,17 @@ def _draw_bubble(
             kdraw.ellipse([tip[0] - cap_r, tip[1] - cap_r, tip[0] + cap_r, tip[1] + cap_r], fill=255)
 
     shape = Image.new("RGBA", (patch_w, patch_h), (0, 0, 0, 0))
-    fill_layer = Image.new("RGBA", (patch_w, patch_h), fill_rgba)
-    shape.paste(fill_layer, (0, 0), fill_mask)
+    shape.paste(fill_rgba, (0, 0), fill_mask)
     if stroke_mask is not None:
         ink_layer = Image.new("RGBA", (patch_w, patch_h), ink_rgba)
-        shape.alpha_composite(
-            Image.composite(ink_layer, Image.new("RGBA", (patch_w, patch_h), (0, 0, 0, 0)), stroke_mask)
-        )
+        ink_layer.putalpha(stroke_mask)
+        shape.alpha_composite(ink_layer)
 
-    smooth = shape.resize((box_w + pad_ss * 2, box_h + pad_ss * 2), Image.Resampling.LANCZOS)
+    smooth = (
+        shape
+        if ss == 1
+        else shape.resize((box_w + pad_ss * 2, box_h + pad_ss * 2), Image.Resampling.LANCZOS)
+    )
 
     if bg_alpha > 15:
         shadow_a = int(round(78 * (bg_alpha / 255.0)))
@@ -3210,7 +3316,7 @@ def _draw_bubble(
 def _draw_burst(
     canvas: Image.Image,
     cfg: dict[str, Any],
-    font_cache: dict[tuple[str, int], tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool]],
+    font_cache: dict[Any, Any],
 ) -> tuple[int, int, int, int, int, int]:
     """Draw a 2x-supersampled comic starburst callout guaranteed not to pierce its text."""
     w, h = canvas.size
@@ -3329,7 +3435,7 @@ def _draw_burst(
     ink_rgba = (24, 24, 27, 255)
     text_rgba = _hex_to_rgba(cfg["textColor"], (24, 24, 27), 255)
 
-    ss = 2
+    ss = 1 if box_w * box_h > 2_000_000 else 2
     pad_ss = border_w + 4
     patch_w = (box_w + pad_ss * 2) * ss
     patch_h = (box_h + pad_ss * 2) * ss
@@ -3339,8 +3445,7 @@ def _draw_burst(
     ImageDraw.Draw(fill_mask).polygon(poly_ss, fill=255)
 
     shape = Image.new("RGBA", (patch_w, patch_h), (0, 0, 0, 0))
-    fill_layer = Image.new("RGBA", (patch_w, patch_h), fill_rgba)
-    shape.paste(fill_layer, (0, 0), fill_mask)
+    shape.paste(fill_rgba, (0, 0), fill_mask)
 
     if border_w > 0:
         stroke_mask = Image.new("L", (patch_w, patch_h), 0)
@@ -3352,11 +3457,14 @@ def _draw_burst(
         for vx, vy in poly_ss:
             kdraw.ellipse([vx - cap_r, vy - cap_r, vx + cap_r, vy + cap_r], fill=255)
         ink_layer = Image.new("RGBA", (patch_w, patch_h), ink_rgba)
-        shape.alpha_composite(
-            Image.composite(ink_layer, Image.new("RGBA", (patch_w, patch_h), (0, 0, 0, 0)), stroke_mask)
-        )
+        ink_layer.putalpha(stroke_mask)
+        shape.alpha_composite(ink_layer)
 
-    smooth = shape.resize((box_w + pad_ss * 2, box_h + pad_ss * 2), Image.Resampling.LANCZOS)
+    smooth = (
+        shape
+        if ss == 1
+        else shape.resize((box_w + pad_ss * 2, box_h + pad_ss * 2), Image.Resampling.LANCZOS)
+    )
 
     if bg_alpha > 15:
         shadow_a = int(round(82 * (bg_alpha / 255.0)))
@@ -3393,7 +3501,7 @@ def _draw_burst(
 def _draw_overlay_layer(
     canvas: Image.Image,
     cfg: dict[str, Any],
-    font_cache: dict[tuple[str, int], tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool]],
+    font_cache: dict[Any, Any],
 ) -> tuple[int, int, int, int, int, int]:
     style = cfg["style"]
     if style == "redbar":
@@ -3412,7 +3520,7 @@ def _draw_overlay_layer(
 def _draw_whitebar(
     im: Image.Image,
     cfg: dict[str, Any],
-    font_cache: dict[tuple[str, int], tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool]],
+    font_cache: dict[Any, Any],
 ) -> tuple[Image.Image, tuple[int, int, int, int]]:
     w, h = im.size
     short = min(w, h)
@@ -3424,22 +3532,47 @@ def _draw_whitebar(
     base_size = max(18, int(round(short * 0.054 * scale)))
     min_size = max(11, int(round(short * 0.028)))
     max_text_w = max(24, w - pad_x * 2)
-    max_text_h = max(28, int(h * (0.30 if frame_mode == "overlay" else 0.36)))
+    font_bold = bool(cfg.get("fontBold", False))
+
+    if frame_mode == "overlay":
+        bar_h_cap = min(h, max(24, int(round(h * 0.40))))
+        est_pad_y = (
+            min(max(12, int(round(base_size * 0.56))), max(2, (bar_h_cap - min_size) // 2))
+            if bar_h_cap > min_size
+            else 0
+        )
+        max_text_h = max(min_size, min(max(28, int(h * 0.30)), max(10, bar_h_cap - est_pad_y * 2)))
+    else:
+        bar_h_cap = 0
+        max_text_h = max(28, int(h * 0.36))
 
     blk = _fit_horiz_block(
         draw, cfg["text"], cfg.get("textSpans") or None, base_size, min_size, max_text_w, max_text_h,
         stroke_ratio=0.06, stroke_scale=stroke_scale, line_gap_ratio=0.26,
-        font_family=cfg["fontFamily"], font_bold=bool(cfg.get("fontBold", False)), font_cache=font_cache,
+        font_family=cfg["fontFamily"], font_bold=font_bold, font_cache=font_cache,
     )
     font_size, total_text_h = blk["size"], blk["height"]
     pad_y = max(12, int(round(font_size * 0.56)))
     bar_h = total_text_h + pad_y * 2
 
+    if frame_mode == "overlay" and bar_h > bar_h_cap:
+        eff_pad_y = min(pad_y, max(2, (bar_h_cap - min_size) // 2)) if bar_h_cap > min_size else 0
+        refit_max_h = max(min_size, bar_h_cap - eff_pad_y * 2)
+        if total_text_h > refit_max_h:
+            blk = _fit_horiz_block(
+                draw, cfg["text"], cfg.get("textSpans") or None, base_size, min_size, max_text_w, refit_max_h,
+                stroke_ratio=0.06, stroke_scale=stroke_scale, line_gap_ratio=0.26,
+                font_family=cfg["fontFamily"], font_bold=font_bold, font_cache=font_cache,
+            )
+            font_size, total_text_h = blk["size"], blk["height"]
+            pad_y = max(12, int(round(font_size * 0.56)))
+            bar_h = total_text_h + pad_y * 2
+
     text_rgba = _hex_to_rgba(cfg["textColor"], (18, 21, 26), 255)
     stroke_rgba = _contrast_stroke_for_text(text_rgba)
 
     if frame_mode == "overlay":
-        bar_h = min(h, min(max(24, int(round(h * 0.40))), bar_h))
+        bar_h = min(bar_h_cap, bar_h)
         bg_alpha = _opacity_alpha(float(cfg["bgOpacity"]))
         bar_rgba = _hex_to_rgba(cfg["accentColor"], (255, 255, 255), bg_alpha)
         canvas = im.copy()
@@ -3469,7 +3602,7 @@ def _draw_whitebar(
 def _draw_blackbar(
     im: Image.Image,
     cfg: dict[str, Any],
-    font_cache: dict[tuple[str, int], tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool]],
+    font_cache: dict[Any, Any],
 ) -> tuple[Image.Image, tuple[int, int, int, int]]:
     w, h = im.size
     short = min(w, h)
@@ -3483,28 +3616,87 @@ def _draw_blackbar(
 
     base_size = max(17, int(round(short * 0.048 * scale)))
     min_size = max(11, int(round(short * 0.024)))
+    sub_min = max(10, int(round(short * 0.019)))
     font_bold = bool(cfg.get("fontBold", False))
-    m_blk = _fit_horiz_block(
-        draw, cfg["text"], cfg.get("textSpans") or None, base_size, min_size, max_text_w, max(24, int(h * 0.24)),
-        stroke_ratio=0.06, stroke_scale=stroke_scale, line_gap_ratio=0.22,
-        font_family=cfg["fontFamily"], font_bold=font_bold, font_cache=font_cache,
-    )
-    m_size, m_total_h = m_blk["size"], m_blk["height"]
 
-    s_blk = None
-    sub_gap = 0
-    if has_sub:
-        sub_base = max(11, int(round(m_size * 0.64)))
-        sub_min = max(10, int(round(short * 0.019)))
-        s_blk = _fit_horiz_block(
-            draw, cfg["subText"], cfg.get("subTextSpans") or None, sub_base, sub_min, max_text_w, max(18, int(h * 0.14)),
-            stroke_ratio=0.055, stroke_scale=stroke_scale, line_gap_ratio=0.18,
+    if frame_mode == "overlay":
+        bot_h_cap = min(h, max(24, int(round(h * 0.36))))
+        top_h_cap = min(h, max(18, int(round(h * 0.28))))
+        min_text_need = (min_size + sub_min + 4) if has_sub else min_size
+        est_pad_y = (
+            min(
+                max(14, int(round(min(base_size, max(min_size, bot_h_cap // 3)) * 0.56))),
+                max(2, (bot_h_cap - min_text_need) // 2),
+            )
+            if bot_h_cap > min_text_need
+            else 0
+        )
+        avail_h = max(min_size, bot_h_cap - est_pad_y * 2)
+        if has_sub:
+            est_sub_gap = max(4, int(round(min(base_size, max(min_size, avail_h // 3)) * 0.22)))
+            main_max_h = min(max(24, int(h * 0.24)), max(min_size, int(round((avail_h - est_sub_gap) * 0.62))))
+        else:
+            main_max_h = min(max(24, int(h * 0.24)), avail_h)
+    else:
+        bot_h_cap = 0
+        top_h_cap = 0
+        min_text_need = min_size
+        avail_h = 0
+        main_max_h = max(24, int(h * 0.24))
+
+    def _fit_blackbar_blocks(
+        m_budget: int,
+        total_avail: int | None,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, int]:
+        mb = _fit_horiz_block(
+            draw, cfg["text"], cfg.get("textSpans") or None, base_size, min_size, max_text_w, m_budget,
+            stroke_ratio=0.06, stroke_scale=stroke_scale, line_gap_ratio=0.22,
             font_family=cfg["fontFamily"], font_bold=font_bold, font_cache=font_cache,
         )
-        sub_gap = max(4, int(round(m_size * 0.22)))
+        sb = None
+        sg = 0
+        if has_sub:
+            sub_base = max(11, int(round(mb["size"] * 0.64)))
+            sg = max(4, int(round(mb["size"] * 0.22)))
+            sub_budget = max(18, int(h * 0.14))
+            if total_avail is not None:
+                rem_h = total_avail - mb["height"] - sg
+                sub_budget = min(sub_budget, max(sub_min, rem_h))
+            sb = _fit_horiz_block(
+                draw, cfg["subText"], cfg.get("subTextSpans") or None, sub_base, sub_min, max_text_w, sub_budget,
+                stroke_ratio=0.055, stroke_scale=stroke_scale, line_gap_ratio=0.18,
+                font_family=cfg["fontFamily"], font_bold=font_bold, font_cache=font_cache,
+            )
+        return mb, sb, sg
 
-    content_h = m_total_h + (sub_gap + s_blk["height"] if s_blk else 0)
-    pad_y = max(14, int(round(m_size * 0.56)))
+    if frame_mode == "overlay":
+        m_blk, s_blk, sub_gap = _fit_blackbar_blocks(main_max_h, avail_h)
+        m_size, m_total_h = m_blk["size"], m_blk["height"]
+        content_h = m_total_h + (sub_gap + s_blk["height"] if s_blk else 0)
+        pad_y = max(14, int(round(m_size * 0.56)))
+        if content_h + pad_y * 2 > bot_h_cap:
+            eff_pad_y = (
+                min(pad_y, max(2, (bot_h_cap - min_text_need) // 2))
+                if bot_h_cap > min_text_need
+                else 0
+            )
+            refit_avail = max(min_size, bot_h_cap - eff_pad_y * 2)
+            if content_h > refit_avail:
+                refit_m_budget = (
+                    max(min_size, int(round((refit_avail - sub_gap) * 0.60)))
+                    if has_sub
+                    else refit_avail
+                )
+                m_blk, s_blk, sub_gap = _fit_blackbar_blocks(refit_m_budget, refit_avail)
+                m_size, m_total_h = m_blk["size"], m_blk["height"]
+                content_h = m_total_h + (sub_gap + s_blk["height"] if s_blk else 0)
+                pad_y = max(14, int(round(m_size * 0.56)))
+    else:
+        m_blk, s_blk, sub_gap = _fit_blackbar_blocks(main_max_h, None)
+        m_size, m_total_h = m_blk["size"], m_blk["height"]
+        content_h = m_total_h + (sub_gap + s_blk["height"] if s_blk else 0)
+        pad_y = max(14, int(round(m_size * 0.56)))
+
     bottom_bar_h = max(int(round(short * 0.09)), content_h + pad_y * 2)
     top_bar_h = max(int(round(short * 0.075)), int(round(bottom_bar_h * 0.78)))
 
@@ -3514,14 +3706,13 @@ def _draw_blackbar(
     sub_stroke = _contrast_stroke_for_text(sub_rgba)
 
     if frame_mode == "overlay":
-        max_bot = max(24, int(round(h * 0.36)))
-        max_top = max(18, int(round(h * 0.28)))
-        bottom_bar_h = min(h, min(max_bot, bottom_bar_h))
-        top_bar_h = min(h, min(max_top, top_bar_h))
+        bottom_bar_h = min(bot_h_cap, bottom_bar_h)
+        top_bar_h = min(top_h_cap, top_bar_h)
+        top_bar_h = min(top_bar_h, max(0, h - bottom_bar_h))
         bg_alpha = _opacity_alpha(float(cfg["bgOpacity"]))
         bg_rgba = _hex_to_rgba(cfg["accentColor"], (13, 15, 19), bg_alpha)
         canvas = im.copy()
-        if bg_alpha > 0:
+        if bg_alpha > 0 and top_bar_h > 0:
             canvas.alpha_composite(Image.new("RGBA", (w, top_bar_h), bg_rgba), (0, 0))
         bar_layer = Image.new("RGBA", (w, bottom_bar_h), bg_rgba if bg_alpha > 0 else (0, 0, 0, 0))
         eff_pad_x = min(pad_x, max(0, (w - 1) // 2))
@@ -3551,7 +3742,7 @@ def _draw_blackbar(
 def _draw_polaroid(
     im: Image.Image,
     cfg: dict[str, Any],
-    font_cache: dict[tuple[str, int], tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool]],
+    font_cache: dict[Any, Any],
 ) -> tuple[Image.Image, tuple[int, int, int, int]]:
     w, h = im.size
     short = min(w, h)
@@ -3568,30 +3759,74 @@ def _draw_polaroid(
 
     base_size = max(17, int(round(short * 0.050 * scale)))
     min_size = max(11, int(round(short * 0.025)))
+    sub_min = max(10, int(round(short * 0.019)))
     font_bold = bool(cfg.get("fontBold", False))
-    m_blk = _fit_horiz_block(
-        draw, cfg["text"], cfg.get("textSpans") or None, base_size, min_size,
-        max_text_w, max(24, int(h * (0.20 if frame_mode == "overlay" else 0.25))),
-        stroke_ratio=0.06, stroke_scale=stroke_scale, line_gap_ratio=0.22,
-        font_family=cfg["fontFamily"], font_bold=font_bold, font_cache=font_cache,
-    )
-    m_size, m_total_h = m_blk["size"], m_blk["height"]
+    chin_pad_y = max(14, int(round(side_pad * 0.78)))
 
-    s_blk = None
-    sub_gap = 0
-    if has_sub:
-        sub_base = max(11, int(round(m_size * 0.64)))
-        sub_min = max(10, int(round(short * 0.019)))
-        s_blk = _fit_horiz_block(
-            draw, cfg["subText"], cfg.get("subTextSpans") or None, sub_base, sub_min,
-            max_text_w, max(18, int(h * (0.12 if frame_mode == "overlay" else 0.14))),
-            stroke_ratio=0.055, stroke_scale=stroke_scale, line_gap_ratio=0.18,
+    if frame_mode == "overlay":
+        bottom_pad_cap = (min(h, max(36, int(round(h * 0.34)))) // 2) * 2
+        min_text_need = (min_size + sub_min + 5) if has_sub else min_size
+        eff_chin_pad_y = (
+            min(chin_pad_y, max(2, (bottom_pad_cap - min_text_need) // 2))
+            if bottom_pad_cap > min_text_need
+            else 0
+        )
+        avail_h = max(min_size, bottom_pad_cap - eff_chin_pad_y * 2)
+        if has_sub:
+            est_sub_gap = max(5, int(round(min(base_size, max(min_size, avail_h // 3)) * 0.24)))
+            main_max_h = min(max(24, int(h * 0.20)), max(min_size, int(round((avail_h - est_sub_gap) * 0.60))))
+        else:
+            main_max_h = min(max(24, int(h * 0.20)), avail_h)
+    else:
+        bottom_pad_cap = 0
+        avail_h = 0
+        main_max_h = max(24, int(h * 0.25))
+
+    def _fit_polaroid_blocks(
+        m_budget: int,
+        total_avail: int | None,
+    ) -> tuple[dict[str, Any], dict[str, Any] | None, int]:
+        mb = _fit_horiz_block(
+            draw, cfg["text"], cfg.get("textSpans") or None, base_size, min_size,
+            max_text_w, m_budget,
+            stroke_ratio=0.06, stroke_scale=stroke_scale, line_gap_ratio=0.22,
             font_family=cfg["fontFamily"], font_bold=font_bold, font_cache=font_cache,
         )
-        sub_gap = max(5, int(round(m_size * 0.24)))
+        sb = None
+        sg = 0
+        if has_sub:
+            sub_base = max(11, int(round(mb["size"] * 0.64)))
+            sg = max(5, int(round(mb["size"] * 0.24)))
+            sub_budget = max(18, int(h * (0.12 if frame_mode == "overlay" else 0.14)))
+            if total_avail is not None:
+                rem_h = total_avail - mb["height"] - sg
+                sub_budget = min(sub_budget, max(sub_min, rem_h))
+            sb = _fit_horiz_block(
+                draw, cfg["subText"], cfg.get("subTextSpans") or None, sub_base, sub_min,
+                max_text_w, sub_budget,
+                stroke_ratio=0.055, stroke_scale=stroke_scale, line_gap_ratio=0.18,
+                font_family=cfg["fontFamily"], font_bold=font_bold, font_cache=font_cache,
+            )
+        return mb, sb, sg
 
-    content_h = m_total_h + (sub_gap + s_blk["height"] if s_blk else 0)
-    chin_pad_y = max(14, int(round(side_pad * 0.78)))
+    if frame_mode == "overlay":
+        m_blk, s_blk, sub_gap = _fit_polaroid_blocks(main_max_h, avail_h)
+        m_total_h = m_blk["height"]
+        content_h = m_total_h + (sub_gap + s_blk["height"] if s_blk else 0)
+        if content_h > avail_h:
+            refit_m_budget = (
+                max(min_size, int(round((avail_h - sub_gap) * 0.58)))
+                if has_sub
+                else avail_h
+            )
+            m_blk, s_blk, sub_gap = _fit_polaroid_blocks(refit_m_budget, avail_h)
+            m_total_h = m_blk["height"]
+            content_h = m_total_h + (sub_gap + s_blk["height"] if s_blk else 0)
+    else:
+        m_blk, s_blk, sub_gap = _fit_polaroid_blocks(main_max_h, None)
+        m_total_h = m_blk["height"]
+        content_h = m_total_h + (sub_gap + s_blk["height"] if s_blk else 0)
+
     bottom_pad = max(int(round(side_pad * 2.5)), content_h + chin_pad_y * 2)
     bottom_pad = ((bottom_pad + 1) // 2) * 2
 
@@ -3601,7 +3836,7 @@ def _draw_polaroid(
     sub_stroke = _contrast_stroke_for_text(sub_rgba)
 
     if frame_mode == "overlay":
-        bottom_pad = ((min(h, min(max(36, int(round(h * 0.34))), bottom_pad))) // 2) * 2
+        bottom_pad = (min(bottom_pad_cap, bottom_pad) // 2) * 2
         side_pad = max(8, (min(side_pad, int(round(w * 0.14))) // 2) * 2)
         top_pad = max(8, (min(top_pad, int(round(h * 0.14))) // 2) * 2)
         bg_alpha = _opacity_alpha(float(cfg["bgOpacity"]))
@@ -3668,7 +3903,7 @@ def _draw_polaroid(
 def _draw_meme_duet(
     im: Image.Image,
     cfg: dict[str, Any],
-    font_cache: dict[tuple[str, int], tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool]],
+    font_cache: dict[Any, Any],
 ) -> tuple[Image.Image, tuple[int, int, int, int]]:
     canvas = im.copy()
     w, h = canvas.size
@@ -3692,6 +3927,8 @@ def _draw_meme_duet(
     drawn_boxes: list[tuple[int, int, int, int]] = []
     top_text = str(cfg.get("text") or "").strip()
     bot_text = str(cfg.get("subText") or "").strip()
+    if top_text and bot_text:
+        max_zone_h = min(max_zone_h, max(11, (h - 2 * margin_y) // 2))
     font_bold = bool(cfg.get("fontBold", False))
     inner_w = max(1, w - margin_x * 2)
 
@@ -3755,7 +3992,7 @@ def _render_pipeline(
     return_layers: bool = False,
 ) -> tuple[Image.Image, list[dict[str, Any]], Image.Image | None, list[tuple[dict[str, Any], Image.Image | None]]]:
     """Render primary layer (frame or overlay) plus extra overlay stickers on isolated RGBA layers."""
-    font_cache: dict[tuple[str, int], tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool]] = {}
+    font_cache: dict[Any, Any] = {}
     plate_im = im.copy()
     raw_boxes: list[tuple[int, str, str, tuple[int, int, int, int], bool, int, int, Image.Image | None]] = []
 
@@ -3884,13 +4121,29 @@ def _convert_int_image_to_rgba(im: Image.Image) -> Image.Image:
                 l_im = im.point(lambda p, s=scale, o=offset: p * s + o).convert("L")
             l_im.info.pop("transparency", None)
             return l_im.convert("RGBA")
-        # Non-finite extrema (contains +/-Inf or all NaN): sanitize safely pixel-by-pixel
-        data_f = list(im.get_flattened_data() if hasattr(im, "get_flattened_data") else im.getdata())
-        finites = [v for v in data_f if math.isfinite(v)]
-        if not finites:
-            out_bytes = bytes(255 if (math.isinf(v) and v > 0) else 0 for v in data_f)
+        # Non-finite extrema (contains +/-Inf or all NaN): sanitize safely via compact float32 array
+        arr = array.array("f")
+        arr.frombytes(im.tobytes())
+        has_finite = False
+        flo = 0.0
+        fhi = 0.0
+        isfinite = math.isfinite
+        for v in arr:
+            if isfinite(v):
+                if not has_finite:
+                    flo = fhi = v
+                    has_finite = True
+                else:
+                    if v < flo:
+                        flo = v
+                    if v > fhi:
+                        fhi = v
+        out_bytes = bytearray(len(arr))
+        if not has_finite:
+            for idx, v in enumerate(arr):
+                if v > 0.0 and not isfinite(v):
+                    out_bytes[idx] = 255
         else:
-            flo, fhi = min(finites), max(finites)
             if 0.0 <= flo and fhi <= 1.0 and fhi > 0.0:
                 scale, offset = 255.0, 0.5
             elif 0.0 <= flo and fhi <= 255.0:
@@ -3900,13 +4153,15 @@ def _convert_int_image_to_rgba(im: Image.Image) -> Image.Image:
             else:
                 scale = 255.0 / (fhi - flo)
                 offset = -flo * scale + 0.5
-            out_bytes = bytes(
-                0
-                if math.isnan(v) or (math.isinf(v) and v < 0)
-                else (255 if math.isinf(v) else max(0, min(255, int(v * scale + offset))))
-                for v in data_f
-            )
-        return Image.frombytes("L", im.size, out_bytes).convert("RGBA")
+            for idx, v in enumerate(arr):
+                if isfinite(v):
+                    px = int(v * scale + offset)
+                    if px <= 0:
+                        continue
+                    out_bytes[idx] = 255 if px >= 255 else px
+                elif v > 0.0:
+                    out_bytes[idx] = 255
+        return Image.frombytes("L", im.size, bytes(out_bytes)).convert("RGBA")
     return im.convert("RGBA")
 
 
@@ -3963,6 +4218,42 @@ def _parse_dim_int(val: Any, label: str) -> int:
         raise ValueError(f"{label}必须是正整数") from exc
 
 
+class _ImageSizeLimitError(ValueError):
+    """Internal marker so image dimension errors are never rewritten as corrupt-file errors."""
+
+
+def _sanitize_image_transparency(im: Image.Image) -> Image.Image:
+    if "transparency" not in im.info:
+        return im
+    trns = im.info.get("transparency")
+    valid = True
+    if im.mode == "P":
+        if isinstance(trns, bool):
+            valid = False
+        elif isinstance(trns, int):
+            pal = im.getpalette()
+            pal_bands = len(im.palette.mode) if getattr(im, "palette", None) is not None and im.palette.mode else 3
+            max_entries = min(256, len(pal) // max(1, pal_bands)) if pal else 256
+            valid = 0 <= trns < max_entries
+        elif isinstance(trns, (bytes, bytearray)):
+            valid = len(trns) <= 256
+        else:
+            valid = False
+    elif im.mode == "RGB":
+        valid = (
+            isinstance(trns, tuple)
+            and len(trns) == 3
+            and all(isinstance(c, int) and not isinstance(c, bool) and 0 <= c <= 255 for c in trns)
+        )
+    elif im.mode == "L":
+        valid = isinstance(trns, int) and not isinstance(trns, bool) and 0 <= trns <= 255
+    if valid:
+        return im
+    cleaned = im.copy()
+    cleaned.info.pop("transparency", None)
+    return cleaned
+
+
 def _composite_opaque_rgba(src_path: Path) -> Image.Image:
     try:
         with Image.open(src_path) as im_orig:
@@ -3974,8 +4265,9 @@ def _composite_opaque_rgba(src_path: Path) -> Image.Image:
                 or oh > _MAX_IMAGE_SIDE
                 or (ow * oh) > _MAX_IMAGE_PIXELS
             ):
-                raise ValueError("图片尺寸超出安全限制（最大 10000×10000 且不超过 2500 万像素）")
+                raise _ImageSizeLimitError("图片尺寸超出安全限制（最大 10000×10000 且不超过 2500 万像素）")
             im = im_orig
+            sanitized: Image.Image | None = None
             try:
                 try:
                     im = ImageOps.exif_transpose(im_orig)
@@ -3987,24 +4279,30 @@ def _composite_opaque_rgba(src_path: Path) -> Image.Image:
                     rgba = im.convert("LA").convert("RGBA")
                     white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
                     return Image.alpha_composite(white, rgba)
-                if im.mode in ("RGBA", "LA", "PA", "RGBa") or "transparency" in im.info:
-                    rgba = im.convert("RGBA")
+                sanitized = _sanitize_image_transparency(im)
+                if sanitized.mode in ("RGBA", "LA", "PA", "RGBa") or "transparency" in sanitized.info:
+                    rgba = sanitized.convert("RGBA")
                     white = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
                     return Image.alpha_composite(white, rgba)
-                return im.convert("RGBA")
+                return sanitized.convert("RGBA")
             finally:
+                if sanitized is not None and sanitized is not im and sanitized is not im_orig:
+                    try:
+                        sanitized.close()
+                    except Exception:
+                        pass
                 if im is not im_orig:
                     try:
                         im.close()
                     except Exception:
                         pass
-    except ValueError:
-        raise
+    except _ImageSizeLimitError as exc:
+        raise ValueError(str(exc)) from None
     except (FileNotFoundError, PermissionError):
         raise
     except Image.DecompressionBombError as exc:
         raise ValueError("图片尺寸超出安全限制（最大 10000×10000 且不超过 2500 万像素）") from exc
-    except (UnidentifiedImageError, struct.error, SyntaxError, OSError) as exc:
+    except (UnidentifiedImageError, struct.error, SyntaxError, OSError, ValueError, TypeError) as exc:
         raise ValueError("图片文件损坏或格式不受支持") from exc
 
 
@@ -4122,7 +4420,7 @@ def render_caption_overlay_assets(
             "pad_color": "#FFFFFF",
         }
 
-    font_cache: dict[tuple[str, int], tuple[ImageFont.FreeTypeFont | ImageFont.ImageFont, bool, bool]] = {}
+    font_cache: dict[Any, Any] = {}
     base_im = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     p_style = norm_cfg["style"]
     p_text = norm_cfg["text"]

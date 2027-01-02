@@ -3,41 +3,290 @@
   // =========================================================================
   // Settings & Environment Sync
   // =========================================================================
+  const SETTINGS_SECTION_KEYS = {
+    local: [
+      "local_backend_mode",
+      "local_lora_mode",
+      "saved_local_qil_path",
+      "saved_local_sdcpp_path",
+      "saved_local_sdcpp_models_dir",
+      "local_sdcpp_vram_gb",
+    ],
+    cloud: [
+      "cloud_api_base",
+      "cloud_model",
+      "cloud_protocol",
+      "cloud_auth_mode",
+      "cloud_key_pool_mode",
+      "cloud_backup_base",
+      "cloud_exact_url",
+      "allow_private_cloud_relay",
+      "cloud_api_key_set",
+      "cloud_api_key_masked",
+      "cloud_custom_headers",
+    ],
+    video: [
+      "video_provider",
+      "video_api_base",
+      "video_model",
+      "video_dialect",
+      "video_auth_mode",
+      "video_key_pool_mode",
+      "video_backup_base",
+      "video_exact_url",
+      "allow_private_cloud_relay",
+      "video_api_key_set",
+      "video_api_key_masked",
+      "saved_ffmpeg_path",
+      "video_custom_headers",
+    ],
+  };
+
+  const SETTING_PATCH_DERIVED_KEYS = {
+    local_qil_path: ["saved_local_qil_path"],
+    local_sdcpp_path: ["saved_local_sdcpp_path"],
+    local_sdcpp_models_dir: ["saved_local_sdcpp_models_dir"],
+    ffmpeg_path: ["saved_ffmpeg_path"],
+    cloud_api_key: ["cloud_api_key_set", "cloud_api_key_masked", "cloud_api_key_from_env"],
+    clear_cloud_api_key: ["cloud_api_key_set", "cloud_api_key_masked", "cloud_api_key_from_env"],
+    cloud_api_base: ["cloud_api_key_set", "cloud_api_key_masked", "cloud_api_key_from_env"],
+    video_api_key: ["video_api_key_set", "video_api_key_masked", "video_api_key_from_env"],
+    clear_video_api_key: ["video_api_key_set", "video_api_key_masked", "video_api_key_from_env"],
+    video_api_base: ["video_api_key_set", "video_api_key_masked", "video_api_key_from_env"],
+  };
+
+  const SETTING_PATCH_INPUT_ONLY_KEYS = new Set([
+    "local_qil_path",
+    "local_sdcpp_path",
+    "local_sdcpp_models_dir",
+    "ffmpeg_path",
+    "cloud_api_key",
+    "clear_cloud_api_key",
+    "video_api_key",
+    "clear_video_api_key",
+  ]);
+
   const _settingPatchKeySeqs = Object.create(null);
+  const _settingPatchActiveSeqs = Object.create(null);
+  const _settingPatchAppliedSeqs = Object.create(null);
+  const _settingPatchInFlightCounts = Object.create(null);
+  const _confirmedSettings = Object.create(null);
+  const _confirmedSettingsHasKey = Object.create(null);
   let _settingPatchSeq = 0;
 
-  async function persistSettingPatch(patch, onRollback = null) {
-    const keys = Object.keys(patch || {});
-    const prev = { ...serverSettings };
-    const mySeq = ++_settingPatchSeq;
-    keys.forEach((k) => { _settingPatchKeySeqs[k] = mySeq; });
-    Object.assign(serverSettings, patch);
-    try {
-      const updated = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify(patch) });
-      const merged = updated && typeof updated === "object" ? { ...updated } : { ...serverSettings };
-      // Preserve optimistic values for keys superseded by a newer in-flight patch
-      Object.keys(_settingPatchKeySeqs).forEach((k) => {
-        if (_settingPatchKeySeqs[k] > mySeq && Object.prototype.hasOwnProperty.call(serverSettings, k)) {
-          merged[k] = serverSettings[k];
+  function _collectTrackedSettingKeys(keys) {
+    const tracked = new Set();
+    keys.forEach((k) => {
+      if (!k || FORBIDDEN_OBJ_KEYS.has(k)) return;
+      tracked.add(k);
+      const derived = SETTING_PATCH_DERIVED_KEYS[k];
+      if (Array.isArray(derived)) {
+        derived.forEach((dk) => {
+          if (dk && !FORBIDDEN_OBJ_KEYS.has(dk)) tracked.add(dk);
+        });
+      }
+    });
+    return tracked;
+  }
+
+  function _recomputeSettingKeySeq(k) {
+    const activeSet = _settingPatchActiveSeqs[k];
+    let maxSeq = _settingPatchAppliedSeqs[k] || 0;
+    if (activeSet instanceof Set && activeSet.size > 0) {
+      for (const s of activeSet) {
+        if (s > maxSeq) maxSeq = s;
+      }
+    }
+    if (maxSeq > 0) _settingPatchKeySeqs[k] = maxSeq;
+    else delete _settingPatchKeySeqs[k];
+    return maxSeq;
+  }
+
+  function _releaseInFlightSettingKeys(trackedKeys, mySeq) {
+    trackedKeys.forEach((k) => {
+      _settingPatchInFlightCounts[k] = Math.max(0, (_settingPatchInFlightCounts[k] || 1) - 1);
+      if (_settingPatchInFlightCounts[k] === 0) delete _settingPatchInFlightCounts[k];
+      const activeSet = _settingPatchActiveSeqs[k];
+      if (activeSet instanceof Set) {
+        activeSet.delete(mySeq);
+        if (activeSet.size === 0) delete _settingPatchActiveSeqs[k];
+      }
+      _recomputeSettingKeySeq(k);
+    });
+  }
+
+  function _recordConfirmedSetting(key, hasVal, val) {
+    if (!key || FORBIDDEN_OBJ_KEYS.has(key)) return;
+    if (hasVal) {
+      _confirmedSettings[key] = val;
+      _confirmedSettingsHasKey[key] = true;
+    } else {
+      delete _confirmedSettings[key];
+      _confirmedSettingsHasKey[key] = false;
+    }
+  }
+
+  function getConfirmedSetting(key, fallback) {
+    if (!key || FORBIDDEN_OBJ_KEYS.has(key)) return fallback;
+    if ((_settingPatchInFlightCounts[key] || 0) > 0 && Object.prototype.hasOwnProperty.call(_confirmedSettingsHasKey, key)) {
+      return _confirmedSettingsHasKey[key] ? _confirmedSettings[key] : fallback;
+    }
+    if (serverSettings && Object.prototype.hasOwnProperty.call(serverSettings, key)) {
+      return serverSettings[key];
+    }
+    if (_confirmedSettingsHasKey[key]) return _confirmedSettings[key];
+    return fallback;
+  }
+
+  function _mergeServerSettingsSafe(freshSettings, { preserveKeys = null, onlyKeys = null } = {}) {
+    if (!freshSettings || typeof freshSettings !== "object") return serverSettings;
+    const next = assignSafeProps({}, serverSettings);
+    const preserveSet = preserveKeys instanceof Set
+      ? preserveKeys
+      : (Array.isArray(preserveKeys) ? new Set(preserveKeys) : null);
+    const onlySet = onlyKeys instanceof Set
+      ? onlyKeys
+      : (Array.isArray(onlyKeys) ? new Set(onlyKeys) : null);
+    for (const [k, v] of Object.entries(freshSettings)) {
+      if (FORBIDDEN_OBJ_KEYS.has(k)) continue;
+      const inFlight = (_settingPatchInFlightCounts[k] || 0) > 0;
+      if (onlySet && !onlySet.has(k)) {
+        if (!Object.prototype.hasOwnProperty.call(next, k) && !inFlight && !(preserveSet && preserveSet.has(k))) {
+          next[k] = v;
+          _recordConfirmedSetting(k, true, v);
         }
+        continue;
+      }
+      if (preserveSet && preserveSet.has(k)) continue;
+      if (inFlight) continue;
+      next[k] = v;
+      _recordConfirmedSetting(k, true, v);
+    }
+    serverSettings = next;
+    return serverSettings;
+  }
+
+  async function _putSettingsUnified(patch, { signal = null, optimistic = true, mergeAllKeys = false } = {}) {
+    const safePatch = assignSafeProps({}, patch);
+    const keys = Object.keys(safePatch);
+    const trackedKeys = _collectTrackedSettingKeys(keys);
+    const optimisticKeys = optimistic ? keys.filter((k) => !SETTING_PATCH_INPUT_ONLY_KEYS.has(k)) : [];
+    const mySeq = ++_settingPatchSeq;
+    trackedKeys.forEach((k) => {
+      if ((_settingPatchInFlightCounts[k] || 0) === 0) {
+        const had = Object.prototype.hasOwnProperty.call(serverSettings, k);
+        _recordConfirmedSetting(k, had, had ? serverSettings[k] : undefined);
+      }
+      _settingPatchInFlightCounts[k] = (_settingPatchInFlightCounts[k] || 0) + 1;
+      if (!(_settingPatchActiveSeqs[k] instanceof Set)) _settingPatchActiveSeqs[k] = new Set();
+      _settingPatchActiveSeqs[k].add(mySeq);
+      _settingPatchKeySeqs[k] = Math.max(_settingPatchKeySeqs[k] || 0, mySeq);
+    });
+    optimisticKeys.forEach((k) => {
+      serverSettings[k] = safePatch[k];
+    });
+    const opts = { method: "PUT", body: JSON.stringify(safePatch) };
+    if (signal) opts.signal = signal;
+    try {
+      const updated = await apiJson("/api/settings", opts);
+      _releaseInFlightSettingKeys(trackedKeys, mySeq);
+      if (updated && typeof updated === "object") {
+        const keysToApply = new Set();
+        trackedKeys.forEach((k) => {
+          if (mySeq > (_settingPatchAppliedSeqs[k] || 0)) {
+            _settingPatchAppliedSeqs[k] = mySeq;
+          }
+          _recomputeSettingKeySeq(k);
+          if (!Object.prototype.hasOwnProperty.call(updated, k) || FORBIDDEN_OBJ_KEYS.has(k)) return;
+          if ((_settingPatchKeySeqs[k] || 0) <= mySeq) {
+            keysToApply.add(k);
+          } else if ((_settingPatchAppliedSeqs[k] || 0) === mySeq) {
+            _recordConfirmedSetting(k, true, updated[k]);
+          }
+        });
+        if (mergeAllKeys) {
+          const preserveKeys = new Set();
+          Object.keys(_settingPatchKeySeqs).forEach((k) => {
+            if ((_settingPatchKeySeqs[k] || 0) > mySeq && !keysToApply.has(k)) {
+              preserveKeys.add(k);
+            }
+          });
+          _mergeServerSettingsSafe(updated, { preserveKeys });
+        } else {
+          _mergeServerSettingsSafe(updated, { onlyKeys: keysToApply });
+        }
+        keysToApply.forEach((k) => {
+          serverSettings[k] = updated[k];
+          _recordConfirmedSetting(k, true, updated[k]);
+        });
+      } else {
+        optimisticKeys.forEach((k) => {
+          if (mySeq > (_settingPatchAppliedSeqs[k] || 0)) {
+            _settingPatchAppliedSeqs[k] = mySeq;
+          }
+          _recomputeSettingKeySeq(k);
+          if ((_settingPatchKeySeqs[k] || 0) <= mySeq) {
+            _recordConfirmedSetting(k, true, safePatch[k]);
+          }
+        });
+      }
+      return { settings: serverSettings, seq: mySeq, keys };
+    } catch (err) {
+      const wasLatestForKey = new Set();
+      optimisticKeys.forEach((k) => {
+        if ((_settingPatchKeySeqs[k] || 0) === mySeq) wasLatestForKey.add(k);
       });
-      serverSettings = merged;
+      _releaseInFlightSettingKeys(trackedKeys, mySeq);
+      const rolledBackKeys = [];
+      const rollbackSnap = assignSafeProps({}, serverSettings);
+      if (optimistic) {
+        optimisticKeys.forEach((k) => {
+          if (wasLatestForKey.has(k)) {
+            rolledBackKeys.push(k);
+            if (_confirmedSettingsHasKey[k]) {
+              serverSettings[k] = _confirmedSettings[k];
+              rollbackSnap[k] = _confirmedSettings[k];
+            } else {
+              delete serverSettings[k];
+              delete rollbackSnap[k];
+            }
+          }
+        });
+      } else {
+        trackedKeys.forEach((k) => {
+          if (SETTING_PATCH_INPUT_ONLY_KEYS.has(k)) return;
+          if ((_settingPatchInFlightCounts[k] || 0) === 0 && Object.prototype.hasOwnProperty.call(_confirmedSettingsHasKey, k)) {
+            if (_confirmedSettingsHasKey[k]) {
+              serverSettings[k] = _confirmedSettings[k];
+            } else {
+              delete serverSettings[k];
+            }
+          }
+        });
+      }
+      err._rolledBackKeys = rolledBackKeys;
+      err._rollbackSnap = rollbackSnap;
+      throw err;
+    }
+  }
+
+  async function putServerSettingsSequenced(patch, { signal = null } = {}) {
+    const res = await _putSettingsUnified(patch, { signal, optimistic: false, mergeAllKeys: true });
+    return { settings: res.settings, seq: res.seq };
+  }
+
+  async function persistSettingPatch(patch, onRollback = null) {
+    try {
+      const res = await _putSettingsUnified(patch, { optimistic: true, mergeAllKeys: false });
       if (typeof broadcastSyncEvent === "function") {
-        broadcastSyncEvent("settings_changed", { keys });
+        broadcastSyncEvent("settings_changed", { keys: res.keys });
       }
       return true;
     } catch (err) {
-      // Roll back only keys still owned by this patch; preserve unrelated or newer edits
-      let hasSuperseded = false;
-      keys.forEach((k) => {
-        if (_settingPatchKeySeqs[k] === mySeq) {
-          if (Object.prototype.hasOwnProperty.call(prev, k)) serverSettings[k] = prev[k];
-          else delete serverSettings[k];
-        } else if ((_settingPatchKeySeqs[k] || 0) > mySeq) {
-          hasSuperseded = true;
-        }
-      });
-      if (onRollback && !hasSuperseded) onRollback(prev);
+      const rolledBackKeys = Array.isArray(err?._rolledBackKeys) ? err._rolledBackKeys : [];
+      if (onRollback && rolledBackKeys.length > 0) {
+        onRollback(err._rollbackSnap || assignSafeProps({}, serverSettings), rolledBackKeys);
+      }
       showToast(`保存设置失败：${err.message}`);
       return false;
     }
@@ -209,35 +458,6 @@
     return `len${s.length}_${(h >>> 0).toString(16)}`;
   }
 
-  function _parseCustomHeadersText(rawText) {
-    const txt = String(rawText || "").trim();
-    if (!txt) return {};
-    if (txt.startsWith("{")) {
-      try {
-        const obj = JSON.parse(txt);
-        if (obj && typeof obj === "object" && !Array.isArray(obj)) {
-          const out = {};
-          for (const [k, v] of Object.entries(obj)) {
-            if (String(k).trim()) out[String(k).trim()] = String(v ?? "").trim();
-          }
-          return out;
-        }
-      } catch (_) {
-        return {};
-      }
-    }
-    const out = {};
-    txt.split(/\r?\n/).forEach((line) => {
-      const idx = line.indexOf(":");
-      if (idx > 0) {
-        const k = line.slice(0, idx).trim();
-        const v = line.slice(idx + 1).trim();
-        if (k) out[k] = v;
-      }
-    });
-    return out;
-  }
-
   function _canonicalHeadersJson(objOrRaw) {
     if (objOrRaw === null || objOrRaw === undefined) return "{}";
     let obj = objOrRaw;
@@ -255,15 +475,17 @@
       return typeof objOrRaw === "string" ? `__INVALID__:${objOrRaw.trim()}` : "{}";
     }
     const invalidToken = () => (typeof objOrRaw === "string" ? `__INVALID__:${objOrRaw.trim()}` : `__INVALID__:${JSON.stringify(obj)}`);
-    const sorted = {};
-    const keys = Object.keys(obj).map((k) => [k, String(k).trim()]).filter(([, tk]) => tk);
+    const sorted = Object.create(null);
+    const keys = Object.keys(obj)
+      .map((k) => [k, String(k).trim()])
+      .filter(([, tk]) => tk && !FORBIDDEN_OBJ_KEYS.has(tk));
     keys.sort((a, b) => a[1].localeCompare(b[1]));
     for (const [origK, tk] of keys) {
       const v = obj[origK];
       if (v === null || v === undefined) continue;
       if (typeof v === "object") return invalidToken();
       const sv = String(v);
-      if (/[\r\n:\s]/.test(tk) || /[\r\n]/.test(sv)) return invalidToken();
+      if (/[\s:\r\n\x00-\x1f\x7f]/.test(tk) || /[\r\n\x00-\x1f\x7f]/.test(sv)) return invalidToken();
       sorted[tk] = sv;
     }
     return JSON.stringify(sorted);
@@ -283,7 +505,8 @@
   }
 
   function _resolvePreviewCloudProto(rawUrl, modelVal, protoSelVal) {
-    if (protoSelVal && protoSelVal !== "auto") return protoSelVal;
+    const pSel = String(protoSelVal || "auto").trim().toLowerCase();
+    if (pSel && pSel !== "auto") return pSel;
     const baseClean = String(rawUrl || "").trim().replace(/#$/, "");
     const lowM = String(modelVal || "").trim().toLowerCase();
     let parseTarget = baseClean.toLowerCase();
@@ -298,7 +521,7 @@
     let port = "";
     try {
       const u = new URL(parseTarget);
-      host = (u.hostname || "").toLowerCase();
+      host = (u.hostname || "").replace(/\.+$/, "").toLowerCase();
       path = (u.pathname || "").toLowerCase();
       port = u.port || "";
     } catch {
@@ -307,29 +530,39 @@
     const hasV1Seg = /\/v1(?=\/|$)/.test(path);
     const hasV1BetaSeg = /\/v1beta(?=\/|$)/.test(path);
     const isGeminiImageModel = lowM.includes("nano-banana") || (lowM.includes("gemini") && lowM.includes("image"));
+    const pathTrim = path.replace(/\/+$/, "");
 
-    if (path.includes("/compatible-mode")) {
-      return /edit|image-1|gpt-image/.test(lowM) ? "openai_edits" : "openai_generations";
-    }
-    if (host === "openrouter.ai" || host.endsWith(".openrouter.ai") || path.replace(/\/+$/, "").endsWith("/chat/completions")) {
-      return "openai_chat";
-    }
     if (host === "bfl.ai" || host.endsWith(".bfl.ai")) return "bfl_flux";
     if (host === "fal.run" || host.endsWith(".fal.run") || host === "fal.ai" || host.endsWith(".fal.ai")) return "fal_queue";
     if (host === "pollinations.ai" || host.endsWith(".pollinations.ai")) return "pollinations";
-    if (port === "8188" || path.replace(/\/+$/, "").endsWith("/prompt")) return "comfyui";
+    if (host === "openrouter.ai" || host.endsWith(".openrouter.ai")) return "openai_chat";
     if (
-      host === "dashscope.aliyuncs.com" ||
-      host === "dashscope-intl.aliyuncs.com" ||
-      host === "maas.qianwenaiapi.com" ||
-      host.endsWith(".maas.aliyuncs.com")
+      (
+        host === "dashscope.aliyuncs.com" ||
+        host === "dashscope-intl.aliyuncs.com" ||
+        host === "maas.qianwenaiapi.com" ||
+        host.endsWith(".maas.aliyuncs.com")
+      ) &&
+      !path.includes("/compatible-mode")
     ) {
       return "dashscope_image";
     }
+
+    if (path.includes("/compatible-mode")) {
+      if (pathTrim.endsWith("/chat/completions")) return "openai_chat";
+      if (pathTrim.endsWith("/images/generations")) return "openai_generations";
+      if (pathTrim.endsWith("/images/edits")) return "openai_edits";
+      return /edit|image-1|gpt-image/.test(lowM) ? "openai_edits" : "openai_generations";
+    }
+
+    if (pathTrim.endsWith("/chat/completions")) return "openai_chat";
+    if (pathTrim.endsWith("/images/generations")) return "openai_generations";
+    if (pathTrim.endsWith("/images/edits")) return "openai_edits";
+    if (port === "8188" || pathTrim.endsWith("/prompt")) return "comfyui";
     if (host === "siliconflow.cn" || host === "siliconflow.com" || host.endsWith(".siliconflow.cn") || host.endsWith(".siliconflow.com")) {
       return "openai_generations";
     }
-    if (host.startsWith("ark.") || host === "volces.com" || host.endsWith(".volces.com") || host === "bytepluses.com" || host.endsWith(".bytepluses.com")) {
+    if (host === "volces.com" || host.endsWith(".volces.com") || host === "bytepluses.com" || host.endsWith(".bytepluses.com")) {
       return "openai_generations";
     }
     if (host === "open.bigmodel.cn") return "openai_generations";
@@ -339,8 +572,6 @@
       return "gemini_native";
     }
     if (hasV1BetaSeg && !path.includes("/openai")) return "gemini_native";
-    if (path.replace(/\/+$/, "").endsWith("/images/generations")) return "openai_generations";
-    if (path.replace(/\/+$/, "").endsWith("/images/edits")) return "openai_edits";
     if (
       lowM.includes("flux-kontext") &&
       !hasV1Seg &&
@@ -367,15 +598,25 @@
     if (!clean || isExact) return clean;
     const suf = suffix ? (suffix.startsWith("/") ? suffix : `/${suffix}`) : "";
     if (!suf) return clean;
+    const hasScheme = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(clean);
+    let parseInput = clean;
+    let addedTempScheme = false;
+    if (!hasScheme) {
+      const firstSeg = clean.split(/[/?#]/, 1)[0];
+      if (firstSeg && (firstSeg.includes(".") || firstSeg.includes(":") || firstSeg.toLowerCase() === "localhost")) {
+        parseInput = `https://${clean}`;
+        addedTempScheme = true;
+      }
+    }
     try {
-      const u = new URL(clean);
+      const u = new URL(parseInput);
       let bp = u.pathname.replace(/\/{2,}/g, "/").replace(/\/+$/, "");
       const lowBase = bp.toLowerCase();
       const lowSuf = suf.toLowerCase();
       const protoLow = String(protocol || "").toLowerCase();
       const isOpenAiTarget = ["/v1/chat/completions", "/v1/images/generations", "/v1/images/edits"].includes(lowSuf) ||
         ["openai_chat", "openai_generations", "openai_edits"].includes(protoLow);
-      if (u.hostname.toLowerCase() === "generativelanguage.googleapis.com" && /\/v1beta$/.test(lowBase) && !lowBase.includes("/openai") && isOpenAiTarget) {
+      if (u.hostname.replace(/\.+$/, "").toLowerCase() === "generativelanguage.googleapis.com" && /\/v1beta$/.test(lowBase) && !lowBase.includes("/openai") && isOpenAiTarget) {
         bp = `${bp}/openai`;
       }
       const nextLow = bp.toLowerCase();
@@ -401,7 +642,8 @@
         u.pathname = `${bp}${suf}`;
       }
       u.pathname = u.pathname.replace(/\/{2,}/g, "/");
-      return u.toString().replace(/%7Bprompt%7D/gi, "{prompt}");
+      const out = u.toString().replace(/%7Bprompt%7D/gi, "{prompt}");
+      return addedTempScheme ? out.replace(/^https:\/\//i, "") : out;
     } catch {
       return `${clean}${suf}`;
     }
@@ -426,19 +668,45 @@
     return sel?.value === "__custom__" ? (custom?.value || "").trim() : (sel?.value || "").trim();
   }
 
-  function _getEndpointSuffixLocal(mode, { protocol = "auto", provider = "", dialect = "auto", model = "" } = {}) {
+  function _getEndpointSuffixLocal(mode, { protocol = "auto", provider = "", dialect = "auto", model = "", baseUrl = "" } = {}) {
     const safeModel = String(model || "").trim().replace(/^\/+|\/+$/g, "");
+    const lowM = safeModel.toLowerCase();
     if (mode === "video") {
       const dLow = String(dialect || "auto").toLowerCase();
       if (dLow && dLow !== "auto") {
         if (dLow === "kling_video") return "/v1/videos/image2video";
         if (dLow === "gemini_veo") return `/v1beta/models/${safeModel || "veo-2.0-generate-001"}:predictLongRunning`;
-        const dMap = { openai_videos: "/v1/videos", newapi_video: "/v1/video/generations", chat_video: "/v1/chat/completions", duomi_video: "/v1/videos", grsai_video: "/v1/videos", suchuang_video: "/v1/videos" };
+        const dMap = {
+          openai_videos: "/v1/videos",
+          newapi_video: "/v1/video/generations",
+          chat_video: "/v1/chat/completions",
+          duomi_video: "/api/video/generate",
+          grsai_video: "/v1/video/generations",
+          suchuang_video: "/api/video/submit",
+        };
         if (dMap[dLow]) return dMap[dLow];
       }
       const pLow = String(provider || "").toLowerCase();
+      if (pLow === "dashscope_wan") {
+        const spec = typeof getVideoModelMeta === "function" ? getVideoModelMeta("dashscope_wan", safeModel) : null;
+        const isUnified = Boolean(
+          (spec && String(spec.api_schema || "").trim().toLowerCase() === "unified_media") ||
+          lowM.startsWith("wan2.7-") ||
+          lowM.startsWith("wan3.0-") ||
+          lowM.startsWith("happywan")
+        );
+        if (!isUnified && lowM.includes("kf2v")) {
+          return "/api/v1/services/aigc/image2video/video-synthesis";
+        }
+        return "/api/v1/services/aigc/video-generation/video-synthesis";
+      }
       if (pLow === "minimax_video" && /^(minimax-hailuo|i2v-01|t2v-01|s2v-01)/i.test(safeModel)) return "/v1/video_generation";
-      const pMap = { dashscope_wan: "/api/v1/services/aigc/video-generation/video-synthesis", minimax_video: "/v2/video_generation", volc_seedance: "/api/v3/contents/generations/tasks", openai_video: "/v1/videos" };
+      const pMap = {
+        dashscope_wan: "/api/v1/services/aigc/video-generation/video-synthesis",
+        minimax_video: "/v2/video_generation",
+        volc_seedance: "/api/v3/contents/generations/tasks",
+        openai_video: "/v1/videos",
+      };
       return pMap[pLow] || "/v1/videos";
     }
     const prLow = String(protocol || "auto").toLowerCase();
@@ -446,13 +714,36 @@
     if (prLow === "bfl_flux") return `/v1/${safeModel || "flux-pro-1.1"}`;
     if (prLow === "fal_queue") return `/${safeModel || "fal-ai/flux/dev"}`;
     if (prLow === "dashscope_image") {
-      return /qwen-image|wan2\.6-image|edit/i.test(safeModel)
-        ? "/api/v1/services/aigc/multimodal-generation/generation"
-        : "/api/v1/services/aigc/text2image/image-synthesis";
+      if (lowM.includes("qwen-mt-image")) {
+        return "/api/v1/services/aigc/image2image/image-synthesis";
+      }
+      if (["wanx2.1-imageedit", "imageedit", "wan2.5-i2i", "-i2i-", "-i2i", "wanx-i2i"].some((tok) => lowM.includes(tok))) {
+        return "/api/v1/services/aigc/image2image/image-synthesis";
+      }
+      if (["qwen-image", "z-image", "wan2.7-image", "wan2.6-image"].some((tok) => lowM.includes(tok))) {
+        return "/api/v1/services/aigc/multimodal-generation/generation";
+      }
+      if (lowM.includes("edit")) {
+        return "/api/v1/services/aigc/multimodal-generation/generation";
+      }
+      return "/api/v1/services/aigc/text2image/image-synthesis";
     }
-    if (prLow === "pollinations") return "/image/{prompt}";
-    const iMap = { openai_generations: "/v1/images/generations", openai_edits: "/v1/images/edits", openai_chat: "/v1/chat/completions", comfyui: "/prompt" };
-    return iMap[prLow] || "/v1/images/edits";
+    if (prLow === "pollinations") {
+      let hostLow = "";
+      try {
+        const cleanBase = String(baseUrl || "").trim().replace(/#+$/, "");
+        const parsedBase = new URL(cleanBase.includes("://") ? cleanBase : `https://${cleanBase}`);
+        hostLow = (parsedBase.hostname || "").toLowerCase();
+      } catch (_) {}
+      return hostLow.includes("gen.pollinations.ai") ? "/image" : "/prompt";
+    }
+    const iMap = {
+      openai_generations: "/v1/images/generations",
+      openai_edits: "/v1/images/edits",
+      openai_chat: "/v1/chat/completions",
+      comfyui: "/prompt",
+    };
+    return iMap[prLow] || "/v1/images/generations";
   }
 
   function syncEndpointPreview(mode = "image") {
@@ -485,21 +776,20 @@
     // Suppress static preview for protocols whose final route depends dynamically on runtime workflow (CS-UX-16)
     if (!isVideo && !isExact && effProto === "comfyui") {
       cancelEndpointPreviews(mode);
-      const comfyBase = raw.replace(/#+$/, "").replace(/\/+$/, "");
-      const comfyUrl = /\/prompt$/i.test(comfyBase) ? comfyBase : `${comfyBase}/prompt`;
+      const comfyUrl = _localJoinEndpointPreview(raw, "/prompt", { exactUrl: isExact, protocol: "comfyui" });
       _endpointPreviewCache[mode] = comfyUrl;
       previewEl.textContent = `实际请求预览：${comfyUrl}（ComfyUI 将按本地工作流动态提交）`;
       previewEl.hidden = false;
       return;
     }
 
-    const suffix = _getEndpointSuffixLocal(mode, { protocol: effProto, provider: providerVal, dialect: dialectVal, model: modelVal });
+    const suffix = _getEndpointSuffixLocal(mode, { protocol: effProto, provider: providerVal, dialect: dialectVal, model: modelVal, baseUrl: raw });
     const localUrl = _localJoinEndpointPreview(raw, suffix, { exactUrl: isExact, protocol: effProto });
     _endpointPreviewCache[mode] = localUrl;
-    const extraNote = (!isVideo && effProto === "pollinations")
+    const formatExtraNote = (proto) => (!isVideo && proto === "pollinations"
       ? "（实际会附带 width/height/seed/model/nologo 参数）"
-      : "";
-    previewEl.textContent = `实际请求预览：${localUrl}${extraNote}`;
+      : "");
+    previewEl.textContent = `实际请求预览：${localUrl}${formatExtraNote(effProto)}`;
     previewEl.hidden = false;
 
     // Debounced authoritative preview from backend POST /api/setup/preview-endpoint (UI-03)
@@ -516,7 +806,7 @@
       try {
         const body = isVideo
           ? { mode: "video", base_url: raw, provider: providerVal, dialect: dialectVal, model: modelVal, exact_url: isExact }
-          : { mode: "image", base_url: raw, protocol: effProto, model: modelVal, exact_url: isExact };
+          : { mode: "image", base_url: raw, protocol: rawProto, model: modelVal, exact_url: isExact };
         const res = await apiJson("/api/setup/preview-endpoint", {
           method: "POST",
           body: JSON.stringify(body),
@@ -526,7 +816,8 @@
         if (ac.signal.aborted || mySeq !== _endpointPreviewSeqs[mode] || !res?.url) return;
         const shownUrl = String(res.url).replace(/%7Bprompt%7D/gi, "{prompt}");
         _endpointPreviewCache[mode] = shownUrl;
-        previewEl.textContent = `实际请求预览：${shownUrl}${extraNote}`;
+        const resolvedProto = !isVideo ? (res.protocol || effProto) : effProto;
+        previewEl.textContent = `实际请求预览：${shownUrl}${formatExtraNote(resolvedProto)}`;
         previewEl.hidden = false;
       } catch (_) {
         // Keep exact local mirror fallback silently if backend preview endpoint is busy
@@ -595,7 +886,7 @@
         backup: ($("#video-backup-url-input")?.value || "").trim(),
         exact: Boolean($("#video-exact-url-switch")?.checked),
         lan: Boolean($("#video-allow-private-relay-switch")?.checked ?? $("#allow-private-relay-switch")?.checked),
-        headers: ($("#video-custom-headers-input")?.value || "").trim(),
+        headers: _canonicalHeadersJson($("#video-custom-headers-input")?.value || ""),
         keySet: Boolean(serverSettings.video_api_key_set),
         key: _hashKeyMarker(($("#video-key-input")?.value || "").trim()),
       });
@@ -610,28 +901,77 @@
       backup: ($("#cloud-backup-url-input")?.value || "").trim(),
       exact: Boolean($("#cloud-exact-url-switch")?.checked),
       lan: Boolean($("#allow-private-relay-switch")?.checked),
-      headers: ($("#cloud-custom-headers-input")?.value || "").trim(),
+      headers: _canonicalHeadersJson($("#cloud-custom-headers-input")?.value || ""),
       keySet: Boolean(serverSettings.cloud_api_key_set),
       key: _hashKeyMarker(($("#cloud-key-input")?.value || "").trim()),
     });
   }
 
-  function invalidateCloudTestResult(mode = "image") {
+  let _lastFetchedCloudModelsBase = "";
+  let _lastFetchedVideoModelsBase = "";
+
+  function clearFetchedCloudModels(mode = "image") {
+    const isVideo = mode === "video";
+    if (isVideo) {
+      state.lastFetchedVideoModels = [];
+      _lastFetchedVideoModelsBase = "";
+    } else {
+      state.lastFetchedCloudModels = [];
+      _lastFetchedCloudModelsBase = "";
+    }
+    const dl = $(isVideo ? "#video-models-datalist" : "#cloud-models-datalist");
+    if (dl) dl.textContent = "";
+  }
+
+  function invalidateCloudTestResult(mode = "image", { rerenderKeyManager = true } = {}) {
     const isVideo = mode === "video";
     const resBox = $(isVideo ? "#video-test-result" : "#cloud-test-result");
     const lastSig = isVideo ? state.lastVideoTestSig : state.lastCloudTestSig;
+    const lastKeyRes = isVideo ? state.lastVideoKeyResults : state.lastCloudKeyResults;
+    const lastKeyResSig = isVideo ? state.lastVideoKeyResultsSig : state.lastCloudKeyResultsSig;
     const curSig = computeCloudConfigSignature(mode);
-    if (lastSig && curSig !== lastSig) {
+    const testDrifted = Boolean(lastSig && curSig !== lastSig);
+    const keyResultsStale = Boolean(
+      Array.isArray(lastKeyRes) &&
+      lastKeyRes.length > 0 &&
+      ((lastKeyResSig && curSig !== lastKeyResSig) || (!lastKeyResSig && !lastSig))
+    );
+    if (!isVideo) {
+      const curBase = ($("#cloud-url-input")?.value || "").trim();
+      const baseChanged = _lastFetchedCloudModelsBase
+        ? curBase !== _lastFetchedCloudModelsBase
+        : (curBase !== (serverSettings.cloud_api_base || "").trim());
+      if (baseChanged && (Array.isArray(state.lastFetchedCloudModels) && state.lastFetchedCloudModels.length > 0 || $("#cloud-models-datalist")?.childElementCount > 0)) {
+        clearFetchedCloudModels("image");
+      }
+    }
+    if (testDrifted) {
       if (isVideo) {
         state.lastVideoTestSig = "";
         state.lastVideoKeyResults = [];
+        state.lastVideoKeyResultsSig = "";
       } else {
         state.lastCloudTestSig = "";
         state.lastCloudKeyResults = [];
+        state.lastCloudKeyResultsSig = "";
       }
       if (resBox && !resBox.hidden) {
         resBox.className = "cloud-test-result";
         resBox.textContent = "配置已修改，请重新点击测试连通以核验新设置。";
+      }
+    } else if (keyResultsStale) {
+      if (isVideo) {
+        state.lastVideoKeyResults = [];
+        state.lastVideoKeyResultsSig = "";
+      } else {
+        state.lastCloudKeyResults = [];
+        state.lastCloudKeyResultsSig = "";
+      }
+    }
+    if (rerenderKeyManager && (testDrifted || keyResultsStale)) {
+      const kmPanel = $(isVideo ? "#video-key-manager-panel" : "#cloud-key-manager-panel");
+      if (kmPanel && !kmPanel.hidden && typeof renderKeyManagerPanel === "function") {
+        renderKeyManagerPanel(mode);
       }
     }
   }
@@ -713,61 +1053,74 @@
     for (const [k, v] of Object.entries(parsed)) {
       const key = String(k || "").trim();
       if (!key || v === null || v === undefined) continue;
-      if (/[\r\n:\s]/.test(key)) {
-        return { ok: false, error: `${label}中的键名不能包含空格、冒号或换行` };
+      if (FORBIDDEN_OBJ_KEYS.has(key)) continue;
+      if (/[\s:\r\n\x00-\x1f\x7f]/.test(key)) {
+        return { ok: false, error: `${label}中的键名不能包含空格、冒号或控制字符` };
       }
       if (typeof v === "object") {
         return { ok: false, error: `${label}中的值必须是文字或数字` };
       }
       const strVal = String(v);
-      if (/[\r\n]/.test(strVal)) {
-        return { ok: false, error: `${label}中的值不能包含换行符` };
+      if (/[\r\n\x00-\x1f\x7f]/.test(strVal)) {
+        return { ok: false, error: `${label}中的值不能包含换行或控制字符` };
       }
       clean[key] = strVal;
     }
     return { ok: true, value: clean };
   }
 
-  function applyServerSettingsToUI(freshSettings, { broadcast = false } = {}) {
+  function applyServerSettingsToUI(freshSettings, { broadcast = false, preserveKeys = null } = {}) {
     if (!freshSettings || typeof freshSettings !== "object") return;
-    serverSettings = freshSettings;
-    if (freshSettings.color_scheme && typeof applyScheme === "function") {
-      applyScheme(freshSettings.color_scheme, false, { broadcast });
+    const preserveSet = preserveKeys instanceof Set
+      ? preserveKeys
+      : (Array.isArray(preserveKeys) ? new Set(preserveKeys) : null);
+    _mergeServerSettingsSafe(freshSettings, { preserveKeys: preserveSet });
+    const isProtected = (k) => Boolean((_settingPatchInFlightCounts[k] || 0) > 0 || (preserveSet && preserveSet.has(k)));
+    if (!isProtected("color_scheme") && serverSettings.color_scheme && typeof applyScheme === "function") {
+      applyScheme(serverSettings.color_scheme, false, { broadcast });
     }
-    if (freshSettings.layout && typeof setStudioLayout === "function") {
-      setStudioLayout(freshSettings.layout, false);
+    if (!isProtected("layout") && serverSettings.layout && typeof setStudioLayout === "function") {
+      setStudioLayout(serverSettings.layout, false);
     }
-    if (freshSettings.channel && (freshSettings.channel === "local_qwen" || freshSettings.channel === "cloud_ref")) {
-      state.channel = freshSettings.channel;
+    if (!isProtected("channel") && serverSettings.channel && (serverSettings.channel === "local_qwen" || serverSettings.channel === "cloud_ref")) {
+      state.channel = serverSettings.channel;
     }
-    if (freshSettings.quality === "turbo" || freshSettings.quality === "base") {
-      state.speed = freshSettings.quality;
+    if (!isProtected("quality") && (serverSettings.quality === "turbo" || serverSettings.quality === "base")) {
+      state.speed = serverSettings.quality;
     }
-    if (freshSettings.submit_key === "enter" || freshSettings.submit_key === "ctrl-enter") {
-      state.submitKey = freshSettings.submit_key;
+    if (!isProtected("submit_key") && (serverSettings.submit_key === "enter" || serverSettings.submit_key === "ctrl-enter")) {
+      state.submitKey = serverSettings.submit_key;
     }
-    if (typeof freshSettings.auto_yield_light === "boolean") {
-      state.autoYieldLight = freshSettings.auto_yield_light;
+    if (!isProtected("auto_yield_light") && typeof serverSettings.auto_yield_light === "boolean") {
+      state.autoYieldLight = serverSettings.auto_yield_light;
     }
-    if ($("#setting-keep-versions")) {
-      $("#setting-keep-versions").checked = freshSettings.keep_versions !== false;
+    if (!isProtected("keep_versions") && $("#setting-keep-versions")) {
+      $("#setting-keep-versions").checked = serverSettings.keep_versions !== false;
     }
-    if ($("#setting-prevent-sleep")) {
-      $("#setting-prevent-sleep").checked = freshSettings.prevent_sleep !== false;
+    if (!isProtected("prevent_sleep") && $("#setting-prevent-sleep")) {
+      $("#setting-prevent-sleep").checked = serverSettings.prevent_sleep !== false;
     }
-    if ($("#setting-update-check")) {
-      $("#setting-update-check").checked = freshSettings.update_check_enabled !== false;
+    if (!isProtected("update_check_enabled") && $("#setting-update-check")) {
+      $("#setting-update-check").checked = serverSettings.update_check_enabled !== false;
     }
-    if ($("#setting-auto-yield-light")) {
+    if (!isProtected("auto_yield_light") && $("#setting-auto-yield-light")) {
       $("#setting-auto-yield-light").checked = state.autoYieldLight;
     }
-    $$("#setting-submit-key-seg .mini-seg-btn").forEach((x) => {
-      x.classList.toggle("active", x.dataset.submitKey === state.submitKey);
-    });
-    const qMode = freshSettings.queue_mode || "queue";
-    $$("#setting-queue-seg .mini-seg-btn").forEach((x) => {
-      x.classList.toggle("active", x.dataset.queueMode === qMode);
-    });
+    if (!isProtected("submit_key")) {
+      $$("#setting-submit-key-seg .mini-seg-btn").forEach((x) => {
+        const isActive = x.dataset.submitKey === state.submitKey;
+        x.classList.toggle("active", isActive);
+        x.setAttribute("aria-pressed", String(isActive));
+      });
+    }
+    if (!isProtected("queue_mode")) {
+      const qMode = serverSettings.queue_mode || "queue";
+      $$("#setting-queue-seg .mini-seg-btn").forEach((x) => {
+        const isActive = x.dataset.queueMode === qMode;
+        x.classList.toggle("active", isActive);
+        x.setAttribute("aria-pressed", String(isActive));
+      });
+    }
     if (typeof syncChannelUI === "function") syncChannelUI();
     if (typeof syncStudioUI === "function") syncStudioUI();
   }
@@ -805,11 +1158,18 @@
     if (!parsedHeaders.ok) {
       if (resBox) { resBox.hidden = false; resBox.className = "cloud-test-result err"; resBox.textContent = parsedHeaders.error; }
       showToast(parsedHeaders.error);
-      hdrInput?.focus();
+      if (hdrInput) {
+        const det = hdrInput.closest("details");
+        if (det) det.open = true;
+        hdrInput.setAttribute("aria-invalid", "true");
+        try { hdrInput.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (_) {}
+        try { hdrInput.focus(); } catch (_) {}
+      }
       return;
     }
     abortCloudModelFetch();
     const mySeq = _cloudModelFetchSeq;
+    const reqSig = computeCloudConfigSignature(mode);
     const ac = new AbortController();
     _cloudModelFetchAbort = ac;
     _cloudModelFetchBtn = btn || null;
@@ -826,13 +1186,18 @@
         allow_private_cloud_relay: Boolean($(isVideo ? "#video-allow-private-relay-switch" : "#allow-private-relay-switch")?.checked),
         custom_headers: parsedHeaders.value,
       };
+      if (isVideo) {
+        payload.video_provider = $("#video-provider-select")?.value || "dashscope_wan";
+        payload.video_dialect = $("#video-dialect-select")?.value || "auto";
+        payload.video_model = _getSettingsVideoModelVal();
+      }
       const res = await apiJson("/api/setup/list-models", {
         method: "POST",
         body: JSON.stringify(payload),
         timeoutMs: 25000,
         signal: ac.signal,
       });
-      if (ac.signal.aborted || mySeq !== _cloudModelFetchSeq) return;
+      if (ac.signal.aborted || mySeq !== _cloudModelFetchSeq || computeCloudConfigSignature(mode) !== reqSig) return;
       if (!res || !res.ok) {
         const msg = res?.message || "拉取模型列表失败";
         if (resBox) { resBox.hidden = false; resBox.className = "cloud-test-result err"; resBox.textContent = msg; }
@@ -846,8 +1211,13 @@
         return;
       }
       const models = Array.isArray(res.models) ? res.models : [];
-      if (isVideo) state.lastFetchedVideoModels = models;
-      else state.lastFetchedCloudModels = models;
+      if (isVideo) {
+        state.lastFetchedVideoModels = models;
+        _lastFetchedVideoModelsBase = baseVal;
+      } else {
+        state.lastFetchedCloudModels = models;
+        _lastFetchedCloudModelsBase = baseVal;
+      }
 
       const b = res.model_buckets && typeof res.model_buckets === "object" ? res.model_buckets : {};
       const imgCount = Array.isArray(b.image) ? b.image.length : (Number(b.image) || 0);
@@ -904,11 +1274,44 @@
     return `${s.slice(0, 4)}…${s.slice(-4)}`;
   }
 
-  function _splitRawKeyInput(raw) {
-    return String(raw || "")
-      .split(/[,，;\n\r]+/)
+  function _escapeKeyPoolToken(tok, keyPoolMode = "client_rotate") {
+    const s = String(tok || "");
+    if (String(keyPoolMode || "client_rotate").trim().toLowerCase() === "raw_passthrough") {
+      return s;
+    }
+    return s.replace(/([\\,，;；])/g, "\\$1");
+  }
+
+  function _splitRawKeyInput(raw, keyPoolMode = "client_rotate") {
+    const trimmed = String(raw || "").trim();
+    if (!trimmed) return [];
+    if (String(keyPoolMode || "client_rotate").trim().toLowerCase() === "raw_passthrough") {
+      return [trimmed];
+    }
+    const tokens = [];
+    let buf = "";
+    const seps = new Set([",", "，", ";", "；", "\r", "\n"]);
+    const escapable = new Set(["\\", ",", "，", ";", "；"]);
+    for (let i = 0; i < trimmed.length; i += 1) {
+      const ch = trimmed[i];
+      if (ch === "\\" && i + 1 < trimmed.length && escapable.has(trimmed[i + 1])) {
+        buf += trimmed[i + 1];
+        i += 1;
+        continue;
+      }
+      if (seps.has(ch)) {
+        if (buf) {
+          tokens.push(buf);
+          buf = "";
+        }
+        continue;
+      }
+      buf += ch;
+    }
+    if (buf) tokens.push(buf);
+    return tokens
       .map((s) => s.trim())
-      .filter(Boolean);
+      .filter((s) => s && !/^[,，;； \t\r\n]+$/.test(s));
   }
 
   function renderKeyManagerPanel(mode = "image") {
@@ -917,10 +1320,25 @@
     const keyInput = $(isVideo ? "#video-key-input" : "#cloud-key-input");
     if (!panel || !keyInput) return;
 
+    const keyPoolMode = (
+      $(isVideo ? "#video-key-pool-mode-select" : "#cloud-key-pool-mode-select")?.value || "client_rotate"
+    ).trim().toLowerCase();
     const slots = _keyManagerMeta[mode];
     const rawProbes = isVideo ? state.lastVideoKeyResults : state.lastCloudKeyResults;
     const probeResults = Array.isArray(rawProbes) ? rawProbes : [];
-    const activeKeys = _splitRawKeyInput(keyInput.value);
+    const activeKeys = _splitRawKeyInput(keyInput.value, keyPoolMode);
+
+    let focusTarget = null;
+    const activeEl = document.activeElement;
+    if (activeEl && panel.contains(activeEl) && activeEl.dataset?.kmRole) {
+      focusTarget = {
+        role: activeEl.dataset.kmRole,
+        uid: activeEl.dataset.kmUid ? Number(activeEl.dataset.kmUid) : null,
+        idx: activeEl.dataset.kmIdx ? Number(activeEl.dataset.kmIdx) : null,
+        selStart: typeof activeEl.selectionStart === "number" ? activeEl.selectionStart : null,
+        selEnd: typeof activeEl.selectionEnd === "number" ? activeEl.selectionEnd : null,
+      };
+    }
 
     // Reconcile slot list in place against activeKeys so duplicates keep exact row order
     // and unchecked rows stay at their original position until removed, saved, or closed.
@@ -947,11 +1365,21 @@
     nextSlots.forEach((s) => slots.push(s));
 
     const seen = new Set();
-    let activeCursor = 0;
+    const uniqueActiveIdxByRaw = new Map();
+    let uniqueActiveCursor = 0;
+    let enabledCount = 0;
     const rows = slots.map((slot, idx) => {
       const isDup = seen.has(slot.raw);
       seen.add(slot.raw);
-      const activeIdx = slot.enabled !== false ? activeCursor++ : -1;
+      const enabled = slot.enabled !== false;
+      let activeIdx = -1;
+      if (enabled) {
+        enabledCount += 1;
+        if (!uniqueActiveIdxByRaw.has(slot.raw)) {
+          uniqueActiveIdxByRaw.set(slot.raw, uniqueActiveCursor++);
+        }
+        activeIdx = uniqueActiveIdxByRaw.get(slot.raw);
+      }
       const probe = activeIdx >= 0 ? (probeResults[activeIdx] || null) : null;
       return {
         raw: slot.raw,
@@ -959,7 +1387,7 @@
         idx,
         activeIdx,
         isDup,
-        enabled: slot.enabled !== false,
+        enabled,
         note: slot.note || "",
         probe,
       };
@@ -970,7 +1398,6 @@
     head.className = "key-manager-head";
     head.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:8px;margin-block-end:8px;";
     const title = document.createElement("strong");
-    const enabledCount = activeCursor;
     title.textContent = enabledCount === rows.length
       ? `多密钥管理（当前待保存 ${rows.length} 把）`
       : `多密钥管理（已启用 ${enabledCount} / 共 ${rows.length} 把）`;
@@ -1012,41 +1439,54 @@
       panel.appendChild(empty);
     }
 
+    const writeBackActiveKeys = () => {
+      const nextList = slots
+        .filter((s) => s.enabled !== false)
+        .map((s) => _escapeKeyPoolToken(s.raw, keyPoolMode));
+      keyInput.value = keyPoolMode === "raw_passthrough" ? (nextList[0] || "") : nextList.join(", ");
+    };
+
     const syncBackFromSlots = () => {
-      const nextList = slots.filter((s) => s.enabled !== false).map((s) => s.raw);
-      keyInput.value = nextList.join(", ");
-      invalidateCloudTestResult(mode);
+      writeBackActiveKeys();
+      invalidateCloudTestResult(mode, { rerenderKeyManager: false });
       renderKeyManagerPanel(mode);
     };
 
     rows.forEach((r) => {
       const rowEl = document.createElement("div");
       rowEl.className = "key-manager-row";
-      rowEl.style.cssText = "display:grid;grid-template-columns:auto 1fr 110px auto auto;gap:6px;align-items:center;margin-block-end:6px;";
+      rowEl.style.marginBlockEnd = "6px";
       const enCb = document.createElement("input");
       enCb.type = "checkbox";
       enCb.checked = r.enabled;
       enCb.title = "启用或暂存（取消勾选会移出待保存池）";
       enCb.setAttribute("aria-label", `启用密钥 #${r.idx + 1}`);
+      enCb.dataset.kmRole = "toggle";
+      enCb.dataset.kmUid = String(r.uid);
+      enCb.dataset.kmIdx = String(r.idx);
       enCb.addEventListener("change", () => {
         const nextEnabled = enCb.checked;
         if (slots[r.idx]) slots[r.idx].enabled = nextEnabled;
-        const nextList = slots.filter((s) => s.enabled !== false).map((s) => s.raw);
-        keyInput.value = nextList.join(", ");
-        invalidateCloudTestResult(mode);
+        writeBackActiveKeys();
+        invalidateCloudTestResult(mode, { rerenderKeyManager: false });
         if (!nextEnabled) showToast(`已停用 #${r.idx + 1} ${_maskKeyPreview(r.raw)}（保存时不会下发，可随时勾选恢复原位）`);
         renderKeyManagerPanel(mode);
       });
 
       const codeSpan = document.createElement("span");
-      codeSpan.style.cssText = "font-size:12px;font-family:monospace;";
+      codeSpan.style.cssText = "font-size:12px;font-family:monospace;min-inline-size:0;overflow-wrap:anywhere;flex:1 1 120px;";
       codeSpan.textContent = `#${r.idx + 1} ${_maskKeyPreview(r.raw)}${r.isDup ? "（重复）" : ""}`;
 
       const noteIn = document.createElement("input");
       noteIn.type = "text";
       noteIn.className = "popover-input";
       noteIn.placeholder = "备注";
+      noteIn.setAttribute("aria-label", `密钥 #${r.idx + 1} 备注`);
+      noteIn.style.cssText = "inline-size:110px;max-inline-size:100%;flex:0 1 110px;";
       noteIn.value = r.note;
+      noteIn.dataset.kmRole = "note";
+      noteIn.dataset.kmUid = String(r.uid);
+      noteIn.dataset.kmIdx = String(r.idx);
       noteIn.addEventListener("input", () => {
         if (slots[r.idx]) slots[r.idx].note = noteIn.value;
       });
@@ -1067,6 +1507,9 @@
       delBtn.className = "icon-btn icon-btn-sm";
       delBtn.title = "移除此密钥";
       delBtn.setAttribute("aria-label", `移除密钥 #${r.idx + 1}`);
+      delBtn.dataset.kmRole = "delete";
+      delBtn.dataset.kmUid = String(r.uid);
+      delBtn.dataset.kmIdx = String(r.idx);
       delBtn.innerHTML = '<i class="ph ph-trash" aria-hidden="true"></i>';
       delBtn.addEventListener("click", () => {
         slots.splice(r.idx, 1);
@@ -1083,16 +1526,27 @@
     addIn.type = "password";
     addIn.className = "popover-input";
     addIn.placeholder = "粘贴一把新密钥…";
+    addIn.setAttribute("aria-label", isVideo ? "粘贴新增视频密钥" : "粘贴新增生图密钥");
     addIn.autocomplete = "off";
     addIn.spellcheck = false;
     addIn.style.flex = "1";
+    addIn.dataset.kmRole = "add-input";
     const addBtn = document.createElement("button");
     addBtn.type = "button";
     addBtn.className = "pill-btn";
     addBtn.textContent = "添加";
+    addBtn.dataset.kmRole = "add-btn";
     addBtn.addEventListener("click", () => {
-      const tokens = _splitRawKeyInput(addIn.value);
-      if (!tokens.length) return;
+      const tokens = _splitRawKeyInput(addIn.value, keyPoolMode);
+      if (!tokens.length) {
+        showToast("请先粘贴密钥");
+        addIn.focus();
+        return;
+      }
+      if (keyPoolMode === "raw_passthrough" && slots.some((s) => s.enabled !== false)) {
+        showToast("当前为原样透传模式，仅支持单条完整密钥，请先移除或停用现有密钥");
+        return;
+      }
       const existingByRaw = new Map(slots.map((s) => [s.raw, s]));
       let added = 0;
       let hasDisabledDup = false;
@@ -1114,8 +1568,42 @@
       addIn.value = "";
       syncBackFromSlots();
     });
+    addIn.addEventListener("keydown", (e) => {
+      if (e.key !== "Enter") return;
+      if (typeof isImeConfirmGuardActive === "function" && isImeConfirmGuardActive(e, addIn)) return;
+      e.preventDefault();
+      addBtn.click();
+    });
     addBar.append(addIn, addBtn);
     panel.appendChild(addBar);
+
+    if (focusTarget) {
+      let toFocus = null;
+      if (focusTarget.uid !== null) {
+        toFocus = panel.querySelector(`[data-km-role="${focusTarget.role}"][data-km-uid="${focusTarget.uid}"]`);
+      }
+      if (!toFocus && focusTarget.role === "delete") {
+        const delBtns = panel.querySelectorAll('[data-km-role="delete"]');
+        if (delBtns.length > 0 && Number.isInteger(focusTarget.idx)) {
+          toFocus = delBtns[Math.min(focusTarget.idx, delBtns.length - 1)];
+        } else {
+          toFocus = addIn;
+        }
+      }
+      if (!toFocus) {
+        toFocus = panel.querySelector(`[data-km-role="${focusTarget.role}"]`);
+      }
+      if (toFocus) {
+        try { toFocus.focus({ preventScroll: true }); } catch (_) { try { toFocus.focus(); } catch (__) {} }
+        if (
+          focusTarget.selStart !== null &&
+          focusTarget.selEnd !== null &&
+          typeof toFocus.setSelectionRange === "function"
+        ) {
+          try { toFocus.setSelectionRange(focusTarget.selStart, focusTarget.selEnd); } catch (_) {}
+        }
+      }
+    }
   }
 
   async function loadRecoveryJobs({ silent = false } = {}) {
@@ -1142,10 +1630,9 @@
       }
       jobs.forEach((job) => {
         const row = document.createElement("div");
-        row.className = "recovery-job-row";
-        row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--border);border-radius:10px;margin-block-end:6px;";
+        row.className = "recovery-job-row utility-list-row";
         const meta = document.createElement("div");
-        meta.style.cssText = "display:flex;flex-direction:column;gap:2px;min-inline-size:0;flex:1;";
+        meta.className = "utility-list-meta";
         const subNum = Number(job.submittedAt);
         const tsStr = Number.isFinite(subNum) && subNum > 0 ? new Date(subNum * 1000).toLocaleString() : "时间未知";
         const liveStatus = String(job.liveStatus || "pending");
@@ -1166,15 +1653,25 @@
         meta.append(titleEl, subEl);
 
         const acts = document.createElement("div");
-        acts.style.cssText = "display:flex;gap:6px;";
+        acts.className = "utility-list-actions";
         const retryBtn = document.createElement("button");
         retryBtn.type = "button";
         retryBtn.className = "pill-btn pill-btn-accent";
+        retryBtn.style.whiteSpace = "nowrap";
         retryBtn.textContent = liveStatus === "running" ? "恢复中…" : (liveStatus === "queued" ? "排队中…" : "重试恢复");
         retryBtn.disabled = isLiveActive || isUnrecoverable || (Boolean(job.expired) && !job.hasLocalMp4);
+
+        const delBtn = document.createElement("button");
+        delBtn.type = "button";
+        delBtn.className = "pill-btn";
+        delBtn.style.whiteSpace = "nowrap";
+        delBtn.textContent = "放弃";
+
         retryBtn.addEventListener("click", async () => {
-          if (!job.jobId || retryBtn.disabled) return;
+          if (!job.jobId || retryBtn.disabled || delBtn.disabled) return;
+          const prevRetryDisabled = retryBtn.disabled;
           retryBtn.disabled = true;
+          delBtn.disabled = true;
           try {
             const ret = await apiJson(`/api/video/recovery-jobs/${encodeURIComponent(job.jobId)}/retry`, { method: "POST", body: "{}" });
             const jobObj = ret?.job || (ret?.id ? ret : null);
@@ -1192,29 +1689,32 @@
             loadRecoveryJobs({ silent: true });
           } catch (err) {
             showToast(err.message);
-            retryBtn.disabled = false;
+            retryBtn.disabled = prevRetryDisabled;
+            delBtn.disabled = false;
           }
         });
 
-        const delBtn = document.createElement("button");
-        delBtn.type = "button";
-        delBtn.className = "pill-btn";
-        delBtn.textContent = "放弃";
         delBtn.addEventListener("click", async () => {
           if (!job.jobId || delBtn.disabled) return;
           if (!window.confirm(`确定放弃并移除待恢复任务“${job.label || job.jobId}”吗？`)) return;
+          const prevRetryDisabled = retryBtn.disabled;
           delBtn.disabled = true;
+          retryBtn.disabled = true;
           try {
             await apiJson(`/api/video/recovery-jobs/${encodeURIComponent(job.jobId)}`, { method: "DELETE" });
             const tracked = state.activeVideoJobs instanceof Map ? state.activeVideoJobs.get(job.jobId) : null;
             if (typeof _dropTrackedVideoJob === "function") _dropTrackedVideoJob(job.jobId);
+            const sessSeq = typeof nextSessionsSyncSeq === "function" ? nextSessionsSyncSeq() : 0;
             const resSess = await apiJson("/api/sessions", { timeoutMs: 15000 }).catch(() => null);
             if (resSess && Array.isArray(resSess.sessions)) {
-              if (typeof mergeSessionsFromServer === "function") mergeSessionsFromServer(resSess.sessions);
-              lastMultiStageSig = "";
-              lastWorksRenderSig = "";
-              if (typeof renderHistory === "function") renderHistory();
-              if (typeof syncStudioUI === "function") syncStudioUI();
+              if (typeof isLatestSessionsSyncSeq !== "function" || isLatestSessionsSyncSeq(sessSeq)) {
+                if (typeof mergeSessionsFromServer === "function") mergeSessionsFromServer(resSess.sessions);
+                if (typeof markSessionsSyncApplied === "function") markSessionsSyncApplied(sessSeq);
+                lastMultiStageSig = "";
+                lastWorksRenderSig = "";
+                if (typeof renderHistory === "function") renderHistory();
+                if (typeof syncStudioUI === "function") syncStudioUI();
+              }
               if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("sessions_changed", {});
             } else if (typeof cleanupOptimisticRunInSession === "function") {
               cleanupOptimisticRunInSession(tracked?.sessionId || job.sessionId, tracked?.runId || job.runId);
@@ -1226,6 +1726,7 @@
             loadRecoveryJobs({ silent: true });
           } catch (err) {
             delBtn.disabled = false;
+            retryBtn.disabled = prevRetryDisabled;
             showToast(err.message);
           }
         });
@@ -1278,10 +1779,10 @@
       items.forEach((entry) => {
         const firstWork = Array.isArray(entry.items) && entry.items[0] ? entry.items[0] : null;
         const row = document.createElement("div");
-        row.className = "trash-item-row";
-        row.style.cssText = "display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;border:1px solid var(--border);border-radius:10px;margin-block-end:6px;";
+        row.className = "trash-item-row utility-list-row";
         const meta = document.createElement("div");
-        meta.style.cssText = "display:flex;align-items:center;gap:10px;min-inline-size:0;flex:1;";
+        meta.className = "utility-list-meta";
+        meta.style.cssText = "flex-direction:row;align-items:center;gap:10px;";
         const thumbUrl = firstWork ? getWorkDisplayUrl(firstWork) : VIDEO_PLACEHOLDER_POSTER;
         const expNum = Number(entry.expiresAt);
         const remainDays = Number.isFinite(expNum) && expNum > 0 ? Math.max(0, Math.ceil((expNum - nowSec) / 86400)) : 7;
@@ -1294,7 +1795,7 @@
         img.alt = "";
         img.style.cssText = "width:42px;height:42px;border-radius:8px;object-fit:cover;flex-shrink:0;";
         const textWrap = document.createElement("div");
-        textWrap.style.cssText = "display:flex;flex-direction:column;gap:2px;min-inline-size:0;";
+        textWrap.style.cssText = "display:flex;flex-direction:column;gap:2px;min-inline-size:0;flex:1;overflow-wrap:anywhere;";
         const strongEl = document.createElement("strong");
         strongEl.textContent = String(label);
         const subEl = document.createElement("span");
@@ -1304,40 +1805,60 @@
         meta.append(img, textWrap);
 
         const acts = document.createElement("div");
-        acts.style.cssText = "display:flex;gap:6px;";
+        acts.className = "utility-list-actions";
         const restoreBtn = document.createElement("button");
         restoreBtn.type = "button";
         restoreBtn.className = "pill-btn pill-btn-accent";
+        restoreBtn.style.whiteSpace = "nowrap";
         restoreBtn.textContent = "恢复";
+        const purgeBtn = document.createElement("button");
+        purgeBtn.type = "button";
+        purgeBtn.className = "pill-btn";
+        purgeBtn.style.whiteSpace = "nowrap";
+        purgeBtn.textContent = "永久删除";
+
         restoreBtn.addEventListener("click", async () => {
+          if (restoreBtn.disabled || purgeBtn.disabled) return;
           restoreBtn.disabled = true;
+          purgeBtn.disabled = true;
           try {
+            const seq = typeof nextSessionsSyncSeq === "function" ? nextSessionsSyncSeq() : 0;
             const ret = await apiJson(`/api/trash/${encodeURIComponent(entry.id)}/restore`, { method: "POST", body: "{}" });
             const restoredWorkIds = (Array.isArray(entry.items) ? entry.items : []).map((it) => it?.id).filter(Boolean);
             restoredWorkIds.forEach((id) => state.deletedWorkIds.delete(id));
+            let refreshFailed = false;
             if (Array.isArray(ret?.sessions)) {
-              if (typeof mergeSessionsFromServer === "function") mergeSessionsFromServer(ret.sessions);
-              lastMultiStageSig = "";
-              lastWorksRenderSig = "";
-              if (typeof renderHistory === "function") renderHistory();
-              if (typeof syncStudioUI === "function") syncStudioUI();
+              if (typeof isSessionsSyncSuperseded === "function" && isSessionsSyncSuperseded(seq)) {
+                if (typeof scheduleFollowUpSessionsRefresh === "function") {
+                  const ok = await scheduleFollowUpSessionsRefresh();
+                  refreshFailed = !ok;
+                } else {
+                  refreshFailed = true;
+                }
+              } else {
+                if (typeof mergeSessionsFromServer === "function") mergeSessionsFromServer(ret.sessions);
+                if (typeof markSessionsSyncApplied === "function") markSessionsSyncApplied(seq);
+                lastMultiStageSig = "";
+                lastWorksRenderSig = "";
+                if (typeof renderHistory === "function") renderHistory();
+                if (typeof syncStudioUI === "function") syncStudioUI();
+                if (state.view === "works" && typeof renderWorksView === "function") renderWorksView();
+              }
             }
             if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("trash_changed", { restoredWorkIds });
-            showToast("已恢复到原创作会话");
+            showToast(refreshFailed ? "已恢复到原创作会话（列表刷新失败，请稍后刷新查看）" : "已恢复到原创作会话");
             loadTrashItems({ silent: true });
           } catch (err) {
             showToast(err.message);
             restoreBtn.disabled = false;
+            purgeBtn.disabled = false;
           }
         });
-        const purgeBtn = document.createElement("button");
-        purgeBtn.type = "button";
-        purgeBtn.className = "pill-btn";
-        purgeBtn.textContent = "永久删除";
         purgeBtn.addEventListener("click", async () => {
-          if (purgeBtn.disabled) return;
+          if (purgeBtn.disabled || restoreBtn.disabled) return;
           if (!window.confirm(`确定永久删除“${label}”吗？删除后无法恢复。`)) return;
           purgeBtn.disabled = true;
+          restoreBtn.disabled = true;
           try {
             await apiJson(`/api/trash/${encodeURIComponent(entry.id)}`, { method: "DELETE" });
             if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("trash_changed", {});
@@ -1345,6 +1866,7 @@
             loadTrashItems({ silent: true });
           } catch (err) {
             purgeBtn.disabled = false;
+            restoreBtn.disabled = false;
             showToast(err.message);
           }
         });
@@ -1761,6 +2283,7 @@
       }
       state.lastVideoTestSig = "";
       state.lastVideoKeyResults = [];
+      state.lastVideoKeyResultsSig = "";
       clearKeyManagerMeta("video");
       if (customModelInput) {
         customModelInput.value = "";
@@ -1768,18 +2291,19 @@
       }
       const dialectReset = $("#video-dialect-select");
       if (dialectReset) dialectReset.value = "auto";
-      // UI-05: Reset previous provider's auth mode, key pool, backup URL, key input, placeholder, clear button, custom headers
+      const matchesSavedProv = Boolean(serverSettings.video_provider && provider.id === serverSettings.video_provider);
+      // UI-05: Reset previous provider's auth mode, key pool, backup URL, key input, placeholder, clear button, custom headers;
+      // re-hydrate saved values when switching back to the saved provider.
       const authSel = $("#video-auth-mode-select");
-      if (authSel) authSel.value = "auto";
+      if (authSel) _setSelectValueSafe(authSel, matchesSavedProv ? (serverSettings.video_auth_mode || "auto") : "auto", "auto");
       const poolSel = $("#video-key-pool-mode-select");
-      if (poolSel) poolSel.value = "client_rotate";
+      if (poolSel) _setSelectValueSafe(poolSel, matchesSavedProv ? (serverSettings.video_key_pool_mode || "client_rotate") : "client_rotate", "client_rotate");
       const backupIn = $("#video-backup-url-input");
-      if (backupIn) backupIn.value = "";
+      if (backupIn) backupIn.value = matchesSavedProv ? (serverSettings.video_backup_base || "") : "";
       const vHdrIn = $("#video-custom-headers-input");
-      if (vHdrIn) vHdrIn.value = "";
+      if (vHdrIn) vHdrIn.value = matchesSavedProv ? _formatCustomHeadersForInput(serverSettings.video_custom_headers) : "";
       const keyIn = $("#video-key-input");
       const clearBtn = $("#clear-video-key-btn");
-      const matchesSavedProv = Boolean(serverSettings.video_provider && provider.id === serverSettings.video_provider);
       if (keyIn) {
         keyIn.value = "";
         keyIn.placeholder = (matchesSavedProv && serverSettings.video_api_key_set)
@@ -1790,6 +2314,7 @@
     } else if (!keepModel) {
       state.lastVideoTestSig = "";
       state.lastVideoKeyResults = [];
+      state.lastVideoKeyResultsSig = "";
       clearKeyManagerMeta("video");
       if (customModelInput) {
         customModelInput.value = "";
@@ -1843,7 +2368,7 @@
     }
 
     if (modelSel) {
-      const prevModel = keepModel ? (serverSettings.video_model || modelSel.value) : (provider.default_model || "");
+      const prevModel = keepModel ? (serverSettings.video_model || provider.default_model || "") : (provider.default_model || "");
       modelSel.textContent = "";
       const models = provider.models || [];
       models.forEach((m) => {
@@ -1943,12 +2468,17 @@
       engBtn.title = ready
         ? `当前引擎：${info.titlebar}（已就绪，点击切换或配置）`
         : `当前引擎：${info.titlebar}（尚未配置完成，点击立即配置）`;
+      engBtn.setAttribute("aria-label", engBtn.title);
     }
     const chatChanLabel = $("#chat-channel-label");
     if (chatChanLabel) chatChanLabel.textContent = info.short;
     const wbChanSel = $("#wb-channel-select");
     if (wbChanSel) wbChanSel.value = state.channel;
-    $$("#channel-list .popover-option").forEach((o) => o.classList.toggle("active", o.dataset.channel === state.channel));
+    $$("#channel-list .popover-option").forEach((o) => {
+      const isActive = o.dataset.channel === state.channel;
+      o.classList.toggle("active", isActive);
+      o.setAttribute("aria-pressed", String(isActive));
+    });
     $$("[data-engine-choice]").forEach((c) => c.classList.toggle("active", c.dataset.engineChoice === state.channel));
   }
 
@@ -2017,9 +2547,9 @@
         if (state.styleMode === "world") {
           parts.push(getWorld(state.worldId)?.name || "风格库");
         } else if (state.styleMode === "custom") {
-          parts.push(state.customStyleText ? state.customStyleText.slice(0, 10) : "自定义风格");
+          parts.push(state.customStyleText ? cpSlice(state.customStyleText, 0, 10) : "自定义风格");
         } else {
-          parts.push(state.styleRefName ? state.styleRefName.slice(0, 10) : "风格参考图");
+          parts.push(state.styleRefName ? cpSlice(state.styleRefName, 0, 10) : "风格参考图");
         }
         const scoped = getStyleScopedScenes();
         const preset = Array.isArray(scoped) ? scoped.find((p) => p.id === state.scenePresetId) : null;
@@ -2036,6 +2566,14 @@
   function renderComposerCharStrip(chars) {
     const strip = $("#composer-char-strip");
     if (!strip || !Array.isArray(chars)) return;
+    const charPopOpen = Boolean($("#char-popover")?.matches?.(":popover-open"));
+    let prevExpandedCharId = null;
+    let prevExpandedWasAdd = false;
+    if (charPopOpen) {
+      const expBtn = strip.querySelector('[aria-expanded="true"]');
+      if (expBtn?.id === "char-picker-trigger") prevExpandedWasAdd = true;
+      else if (expBtn?.dataset?.charTriggerId) prevExpandedCharId = expBtn.dataset.charTriggerId;
+    }
     strip.textContent = "";
     chars.forEach((ch) => {
       const card = document.createElement("div");
@@ -2044,7 +2582,10 @@
       const trig = document.createElement("button");
       trig.type = "button";
       trig.className = "char-ref-trigger";
+      trig.dataset.charTriggerId = ch.id;
       trig.setAttribute("popovertarget", "char-popover");
+      trig.setAttribute("aria-controls", "char-popover");
+      trig.setAttribute("aria-expanded", "false");
       trig.setAttribute("aria-label", `切换角色：${ch.name}`);
       trig.title = ch.name;
       const img = document.createElement("img");
@@ -2083,10 +2624,23 @@
     addBtn.id = "char-picker-trigger";
     addBtn.className = "char-add-btn";
     addBtn.setAttribute("popovertarget", "char-popover");
+    addBtn.setAttribute("aria-controls", "char-popover");
+    addBtn.setAttribute("aria-expanded", "false");
     addBtn.setAttribute("aria-label", state.genMode === "single" ? "选择参考角色" : "添加参考角色");
     addBtn.title = state.genMode === "single" ? "选择参考角色" : "添加参考角色";
     addBtn.innerHTML = '<i class="ph ph-plus" aria-hidden="true"></i>';
     strip.appendChild(addBtn);
+
+    if (charPopOpen) {
+      const target = prevExpandedWasAdd
+        ? addBtn
+        : (prevExpandedCharId
+          ? Array.from(strip.querySelectorAll(".char-ref-trigger")).find((el) => el.dataset.charTriggerId === prevExpandedCharId)
+          : null) ||
+          strip.querySelector(".char-ref-trigger") ||
+          addBtn;
+      if (target) target.setAttribute("aria-expanded", "true");
+    }
   }
 
   function syncStyleModeControls() {
@@ -2103,7 +2657,7 @@
       if (customStyleInline) customStyleInline.hidden = true;
     } else if (state.styleMode === "custom") {
       if (styleThumb) styleThumb.hidden = true;
-      if (styleLabel) styleLabel.textContent = state.customStyleText ? state.customStyleText.slice(0, 8) : "自定义风格";
+      if (styleLabel) styleLabel.textContent = state.customStyleText ? cpSlice(state.customStyleText, 0, 8) : "自定义风格";
       if (customStyleInline) customStyleInline.hidden = state.creationType === "sticker";
     } else {
       if (state.styleRefUrl) {
@@ -2111,7 +2665,7 @@
           styleThumb.src = safeAssetUrl(state.styleRefUrl);
           styleThumb.hidden = false;
         }
-        if (styleLabel) styleLabel.textContent = state.styleRefName ? state.styleRefName.slice(0, 8) : "风格参考图";
+        if (styleLabel) styleLabel.textContent = state.styleRefName ? cpSlice(state.styleRefName, 0, 8) : "风格参考图";
       } else {
         if (styleThumb) styleThumb.hidden = true;
         if (styleLabel) styleLabel.textContent = "未选参考图";

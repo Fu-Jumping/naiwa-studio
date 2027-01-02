@@ -2478,6 +2478,774 @@ class TestPromptCompiler(unittest.TestCase):
             manifest = json.loads(next(out_nb.glob("*/manifest.json")).read_text(encoding="utf-8"))
             self.assertEqual(manifest["cases"][0]["items"][0]["referenceStrategy"], "custom_single_canvas")
 
+    def test_r1_presets_loader_edge_validation(self) -> None:
+        from dataclasses import replace as dc_replace
+        from app.presets_loader import VALID_GEN_MODES
+        from app.prompt_compiler import _VALID_GEN_MODES
+
+        # R1-232: cross-module VALID_GEN_MODES equality
+        self.assertEqual(VALID_GEN_MODES, _VALID_GEN_MODES)
+
+        # R1-233: unresolved repo_root and NUL byte in resolve_path
+        rel_bundle = dc_replace(self.presets, repo_root=Path("."))
+        resolved = rel_bundle.resolve_path("presets/styles.json")
+        self.assertTrue(resolved.is_file())
+        with self.assertRaises(ValueError):
+            self.presets.resolve_path("presets/styles.json\x00")
+
+        # R1-235: get_action and get_outfit honor defaults when strict=False
+        custom_defaults = dict(self.presets.defaults, action_id="wave_hello", outfit_id="cool_sunglasses")
+        def_bundle = dc_replace(self.presets, defaults=custom_defaults)
+        self.assertEqual(def_bundle.get_action("nonexistent_act")["id"], "wave_hello")
+        self.assertEqual(def_bundle.get_outfit("nonexistent_out")["id"], "cool_sunglasses")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_root = Path(tmp)
+            shutil.copytree(REPO_ROOT / "presets", tmp_root / "presets")
+
+            # R1-233: UTF-8 BOM JSON file loads cleanly
+            styles_p = tmp_root / "presets" / "styles.json"
+            orig_styles = styles_p.read_text(encoding="utf-8")
+            try:
+                styles_p.write_text(orig_styles, encoding="utf-8-sig")
+                bom_bundle = load_presets(tmp_root)
+                self.assertEqual(len(bom_bundle.styles), len(self.presets.styles))
+            finally:
+                styles_p.write_text(orig_styles, encoding="utf-8")
+
+            def _expect_fail(fname: str, mutator, label: str = "") -> None:
+                p = tmp_root / "presets" / fname
+                orig = p.read_text(encoding="utf-8")
+                try:
+                    data = json.loads(orig)
+                    mutator(data)
+                    p.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+                    with self.assertRaises(ValueError, msg=f"Expected ValueError ({label}) for {fname}"):
+                        load_presets(tmp_root)
+                finally:
+                    p.write_text(orig, encoding="utf-8")
+
+            # R1-208: image_models strict case/padding & non-empty netloc
+            _expect_fail("image_models.json", lambda d: d["protocols"][0].__setitem__("id", " auto "), "padded proto id")
+            _expect_fail("image_models.json", lambda d: d["protocols"][0].__setitem__("default_auth_mode", "BEARER"), "upper auth")
+            _expect_fail("image_models.json", lambda d: d["protocols"][0].__setitem__("default_api_base", "http://"), "empty netloc")
+            _expect_fail("image_models.json", lambda d: d["defaults"].__setitem__("protocol", "AUTO"), "upper default proto")
+            _expect_fail("image_models.json", lambda d: d["defaults"].__setitem__("api_base", "https://"), "default empty netloc")
+
+            # R1-209: video_models padded default IDs rejected
+            _expect_fail("video_models.json", lambda d: d["providers"][0].__setitem__("default_model", " wan2.6-i2v-flash "), "padded default_model")
+            _expect_fail("video_models.json", lambda d: d["defaults"].__setitem__("provider", " dashscope_wan "), "padded default provider")
+            _expect_fail("video_models.json", lambda d: d["defaults"].__setitem__("model", " wan2.6-i2v-flash "), "padded default model")
+            _expect_fail("video_models.json", lambda d: d["defaults"].__setitem__("motion_preset_id", " gentle_blink "), "padded default motion")
+
+            # R1-210: video_models.defaults 4 cross-field checks against def_vspec
+            _expect_fail("video_models.json", lambda d: d["defaults"].__setitem__("mode", "t2v"), "mode not supported by wan2.6-i2v-flash")
+            def _mut_mdr(d: dict) -> None:
+                d["defaults"]["provider"] = "minimax_video"
+                d["defaults"]["model"] = "MiniMax-Hailuo-2.3"
+                d["defaults"]["resolution"] = "1080P"
+                d["defaults"]["duration_sec"] = 10
+            _expect_fail("video_models.json", _mut_mdr, "duration exceeds max_duration_by_resolution")
+            def _mut_ratio(d: dict) -> None:
+                d["defaults"]["provider"] = "volc_seedance"
+                d["defaults"]["model"] = "doubao-seedance-1-5-pro-251215"
+                d["defaults"]["resolution"] = "720p"
+                d["defaults"]["ratio"] = "2:3"
+            _expect_fail("video_models.json", _mut_ratio, "ratio not in supported_ratios")
+            _expect_fail("video_models.json", lambda d: d["defaults"].__setitem__("generate_audio", "false"), "non-bool generate_audio")
+            def _mut_audio_unsupported(d: dict) -> None:
+                d["defaults"]["model"] = "wan2.2-i2v-flash"
+                d["defaults"]["resolution"] = "480P"
+                d["defaults"]["duration_sec"] = 5
+                d["defaults"]["generate_audio"] = True
+            _expect_fail("video_models.json", _mut_audio_unsupported, "generate_audio true without toggle support")
+
+            # R1-211: sheet_prompt_pattern .format() validation
+            _expect_fail(
+                "variants.json",
+                lambda d: d["custom_template"].__setitem__("sheet_prompt_pattern", "{name}{trait}{unknown}"),
+                "extra placeholder",
+            )
+            _expect_fail(
+                "variants.json",
+                lambda d: d["custom_template"].__setitem__("sheet_prompt_pattern", "{name}{trait}{stray"),
+                "stray brace",
+            )
+
+            # R1-234: padded IDs, case-colliding video model IDs, duplicate resolutions
+            _expect_fail("variants.json", lambda d: d["variants"][0].__setitem__("id", " naiwa "), "padded variant id")
+            def _mut_dup_vm(d: dict) -> None:
+                clone = dict(d["providers"][0]["models"][0])
+                clone["id"] = clone["id"].upper()
+                d["providers"][0]["models"].append(clone)
+            _expect_fail("video_models.json", _mut_dup_vm, "case-colliding video model id")
+            def _mut_dup_res(d: dict) -> None:
+                d["providers"][0]["models"][0]["resolutions"] = ["720P", "720p"]
+            _expect_fail("video_models.json", _mut_dup_res, "case-colliding resolutions")
+
+            # R1-236 & R1-237: slots non-str, falsy non-list categories, index-0 checks, missing category, unhashable enum values
+            _expect_fail("styles.json", lambda d: d["styles"][0]["slots"].__setitem__("lighting", 123), "non-str slot")
+            _expect_fail("actions.json", lambda d: d.__setitem__("categories", False), "falsy non-list categories")
+            _expect_fail("outfits.json", lambda d: d.__setitem__("categories", ""), "empty string categories")
+            _expect_fail("actions.json", lambda d: d["actions"][0].__setitem__("style_id", "azure_horizon"), "actions[0] style_id")
+            _expect_fail("outfits.json", lambda d: d["outfits"][0].__setitem__("char_id", "naiwa"), "outfits[0] char_id")
+            _expect_fail("actions.json", lambda d: d["actions"][1].pop("category"), "missing action category")
+            _expect_fail("outfits.json", lambda d: d["outfits"][1].pop("category"), "missing outfit category")
+            _expect_fail("params.json", lambda d: d["defaults"].__setitem__("gen_mode", []), "unhashable gen_mode")
+            _expect_fail("params.json", lambda d: d["defaults"].__setitem__("channel", {}), "unhashable channel")
+
+            # R1-240: asset path traversal & lora.file_prefixes traversal
+            _expect_fail("styles.json", lambda d: d["styles"][0].__setitem__("board_path", "../escape.jpg"), "board_path traversal")
+            _expect_fail("styles.json", lambda d: d["styles"][0].__setitem__("sample_image", "../escape.png"), "style sample_image traversal")
+            _expect_fail("variants.json", lambda d: d["variants"][0].__setitem__("thumb_path", "../escape.png"), "thumb_path traversal")
+            _expect_fail("variants.json", lambda d: d["variants"][0]["lora"].__setitem__("file_prefixes", ["../evil"]), "lora prefix traversal")
+
+    def test_r1_prompt_compiler_regressions(self) -> None:
+        from app import prompt_compiler as pc
+        from app.prompt_compiler import (
+            _adapt_scene_text_for_anatomy,
+            compile_cloud_instruction,
+            compile_local_lora_instruction,
+            compile_video_prompt,
+        )
+
+        # R1-243: unused constants removed
+        for removed in ("NIGHT_LIGHTING_KEYWORDS", "DAY_LIGHTING_KEYWORDS", "FLAT_MEDIA_STYLES", "NON_PHOTO_MATERIAL_STYLES"):
+            self.assertFalse(hasattr(pc, removed), f"Unused constant {removed} should be removed")
+
+        # R1-213: compile_video_prompt(mode="t2v") strips reference-image wording
+        v_t2v = compile_video_prompt(self.presets, ["naiwa"], mode="t2v")
+        self.assertNotIn("参考图", v_t2v["prompt"])
+        self.assertNotIn("严格忠实参考图", v_t2v["prompt"])
+
+        # R1-214 & R1-241: mixed biped + armless fl2v scopes tail clause to specific character
+        v_fl2v = compile_video_prompt(self.presets, ["naiwa", "naidan"], mode="fl2v", motion_preset_id="happy_bounce")
+        self.assertIn("奶蛋严格保持无手臂光滑圆润体态", v_fl2v["prompt"])
+        self.assertNotIn("，严格保持无手臂光滑圆润体态", v_fl2v["prompt"])
+
+        # R1-215: compile_cloud_instruction(supports_refs=False) deduplicates & strips ref wording in char_anchors
+        naiwa = self.presets.get_variant("naiwa", strict=True)
+        t_cloud = compile_generation_tasks(
+            CompileRequest(char_ids=["naiwa"], scene_text="海边散步", style_id="azure_horizon"),
+            self.presets,
+        )[0]
+        cloud_p = compile_cloud_instruction(
+            t_cloud,
+            protocol="openai_generations",
+            supports_refs=False,
+            char_anchors=[naiwa["identity_anchor"]],
+        )
+        self.assertNotIn("严格忠实参考图", cloud_p)
+        self.assertNotIn("参考图", cloud_p)
+        self.assertNotIn("角色外观特征：", cloud_p)
+
+        # R1-216, R1-250, R1-251 & R1-241: compile_local_lora_instruction
+        t_clay_back = compile_generation_tasks(
+            CompileRequest(char_ids=["naiwa"], scene_text="背影站在海边", style_id="clay_stopmotion"),
+            self.presets,
+        )[0]
+        p_clay_back = compile_local_lora_instruction(
+            t_clay_back,
+            trigger_word="naiwa_frog\r\n\x00\u202e",
+            char_anchor=naiwa["identity_anchor"] + "\n\x00\u200b",
+        )
+        self.assertIn("背影轮廓", p_clay_back)
+        self.assertNotIn("\r", p_clay_back)
+        self.assertNotIn("\n", p_clay_back)
+        self.assertNotIn("\x00", p_clay_back)
+        self.assertNotIn("\u202e", p_clay_back)
+        self.assertNotIn("\u200b", p_clay_back)
+
+        t_closed_back = compile_generation_tasks(
+            CompileRequest(char_ids=["naiwa"], scene_text="背影闭眼站在海边", style_id="amber_noir_film"),
+            self.presets,
+        )[0]
+        p_closed_back = compile_local_lora_instruction(
+            t_closed_back,
+            trigger_word="naiwa_frog",
+            char_anchor=naiwa["identity_anchor"],
+        )
+        self.assertIn("背影轮廓", p_closed_back)
+        self.assertNotIn("可爱小嘴表情", p_closed_back)
+
+        t_16bit = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                style_mode="custom",
+                custom_style_text="16-bit pixel art style",
+                scene_text="海边散步",
+            ),
+            self.presets,
+        )[0]
+        p_16bit = compile_local_lora_instruction(t_16bit, trigger_word="naiwa_frog")
+        self.assertNotIn("圆润光滑卡通面部", p_16bit)
+
+        # R1-241: clay_stopmotion + clay_campsite yields night lighting & drops contradictory 无松树蘑菇
+        campsite_txt = next(sc["text"] for sc in self.presets.scenes if sc["id"] == "clay_campsite")
+        t_camp = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                style_mode="world",
+                style_id="clay_stopmotion",
+                scene_preset_id="clay_campsite",
+                scene_text=campsite_txt,
+            ),
+            self.presets,
+        )[0]
+        self.assertEqual(t_camp.reference_strategy, "custom_single_canvas")
+        self.assertEqual(t_camp.canvas_color, (24, 28, 36))
+        self.assertNotIn("无松树蘑菇", t_camp.instruction)
+
+        # R1-242: sticker mode no longer flags bare 咖啡 or 标本 as scene locations
+        t_coffee = compile_generation_tasks(
+            CompileRequest(char_ids=["naiwa"], creation_type="sticker", scene_text="手里端着冰咖啡微笑"),
+            self.presets,
+        )[0]
+        self.assertNotIn("严格忽略上述文字中的地点", t_coffee.instruction)
+
+        # R1-244: hand-verb rewrite negation guards
+        naidan = self.presets.get_variant("naidan", strict=True)
+        for neg_txt in ("没有拿着杯子", "不想打伞", "没有双手拿着杯子", "不要手里撑着伞"):
+            adapted, notices = _adapt_scene_text_for_anatomy(neg_txt, [naidan])
+            self.assertEqual(adapted, neg_txt)
+            self.assertEqual(notices, [])
+
+        # R1-245: naimao + ramen_bowl does not suggest carrying hot bowl in mouth
+        t_cat_ramen = compile_generation_tasks(
+            CompileRequest(char_ids=["naimao"], outfit_preset_id="ramen_bowl", style_id="ukiyoe_woodblock"),
+            self.presets,
+        )[0]
+        self.assertIn("物品稳放地面不悬空", t_cat_ramen.instruction)
+        self.assertNotIn("用嘴自然轻衔", t_cat_ramen.instruction)
+
+        # R1-247: monochrome ref wording matches character anatomy
+        cyano_ref = REPO_ROOT / "assets" / "styles" / "cyanotype_blueprint.jpg"
+        t_mono_arm = compile_generation_tasks(
+            CompileRequest(char_ids=["naidan"], style_mode="ref", style_ref_path=cyano_ref, scene_text="草地散步"),
+            self.presets,
+        )[0]
+        self.assertNotIn("手脚", t_mono_arm.instruction)
+        self.assertIn("包括躯干、肚皮与双眼", t_mono_arm.instruction)
+
+        t_mono_quad = compile_generation_tasks(
+            CompileRequest(char_ids=["naigou"], style_mode="ref", style_ref_path=cyano_ref, scene_text="草地散步"),
+            self.presets,
+        )[0]
+        self.assertNotIn("手脚", t_mono_quad.instruction)
+        self.assertIn("包括躯干、肚皮、四肢与双眼", t_mono_quad.instruction)
+
+        # R2-009: non-prop body-part raises must NOT become detached limbs for armless/quadruped chars,
+        # while real props ("举起杯子", "高高举起奖杯") keep rewriting cleanly.
+        naimao = self.presets.get_variant("naimao", strict=True)
+        naigou = self.presets.get_variant("naigou", strict=True)
+        for pose_txt in ("举起双手欢呼", "高高举起双手欢呼", "举起双臂", "举起左手", "举起右手", "举起一只手", "举起两手"):
+            arm_adapted, _ = _adapt_scene_text_for_anatomy(pose_txt, [naidan])
+            self.assertNotIn("放着双手", arm_adapted)
+            self.assertNotIn("放着双臂", arm_adapted)
+            self.assertNotIn("放着左手", arm_adapted)
+            self.assertNotIn("放着右手", arm_adapted)
+            self.assertNotIn("放着一只手", arm_adapted)
+            self.assertNotIn("放着两手", arm_adapted)
+            for quad_ch in (naimao, naigou):
+                quad_adapted, _ = _adapt_scene_text_for_anatomy(pose_txt, [quad_ch])
+                self.assertNotIn("摆放着双手", quad_adapted)
+                self.assertNotIn("摆放着双臂", quad_adapted)
+                self.assertNotIn("摆放着左手", quad_adapted)
+                self.assertNotIn("摆放着右手", quad_adapted)
+                self.assertNotIn("摆放着一只手", quad_adapted)
+                self.assertNotIn("摆放着两手", quad_adapted)
+        prop_adapted, prop_notices = _adapt_scene_text_for_anatomy("举起杯子庆祝", [naidan])
+        self.assertIn("身旁紧挨着稳稳放着杯子", prop_adapted)
+        self.assertEqual(len(prop_notices), 1)
+        trophy_adapted, _ = _adapt_scene_text_for_anatomy("高高举起奖杯", [naigou])
+        self.assertIn("身前稳稳摆放着奖杯", trophy_adapted)
+
+        # R2-010: extended _NEG_GUARD protects 不能/不会/不用/没用/不想用/不要用/没有用 & nested verb anchors
+        for neg_txt in (
+            "不用筷子吃饭",
+            "不想用筷子吃面",
+            "没用双手捧着碗",
+            "不能高高举起牌子",
+            "不会打伞",
+            "不要用双手捧着碗",
+            "没有用双手捧着碗",
+            "不能高举着牌子",
+            "不使用筷子吃饭",
+            "不要使用筷子",
+            "不能举起双手",
+        ):
+            adapted, notices = _adapt_scene_text_for_anatomy(neg_txt, [naidan])
+            self.assertEqual(adapted, neg_txt, f"negated phrase corrupted: {neg_txt} -> {adapted}")
+            self.assertEqual(notices, [])
+
+        # R3-002: clause-scoped negation protects modifier-separated 筷子 / 右手打伞 / 塑料雨伞打伞 phrases
+        # in single non-biped and mixed-anatomy modes, while preserving positive clauses after delimiters/conjunctions.
+        naiwa = self.presets.get_variant("naiwa", strict=True)
+        for neg_txt in (
+            "不使用竹筷子吃面",
+            "不能用这双筷子吃",
+            "不用木筷子吃饭",
+            "不要用长筷子夹菜",
+            "不要拿这双筷子吃",
+            "没有用木筷子夹菜",
+            "没拿着竹筷子吃",
+            "别拿竹筷子吃",
+            "不敢用筷子吃饭",
+            "不要握起筷子吃",
+            "别夹着木筷子吃",
+            "不能用右手打伞",
+            "不使用塑料雨伞打伞",
+            "不要撑着红伞",
+            "不打伞",
+        ):
+            for grp in ([naidan], [naigou], [naiwa, naidan]):
+                adapted, notices = _adapt_scene_text_for_anatomy(neg_txt, grp)
+                self.assertEqual(adapted, neg_txt, f"negated phrase corrupted ({[c['id'] for c in grp]}): {neg_txt} -> {adapted}")
+                self.assertEqual(notices, [], f"unexpected notice for negated phrase: {neg_txt}")
+
+        # Positive clauses after comma or contrastive conjunctions still adapt cleanly
+        for pos_after_neg, keep_part, expect_adapted in (
+            ("不要撑着红伞，拿着杯子", "不要撑着红伞", "身旁紧挨着稳稳放着杯子"),
+            ("不用木筷子吃面，举起杯子喝汤", "不用木筷子吃面", "身旁紧挨着稳稳放着杯子"),
+            ("不用竹筷子吃面但拿着勺子", "不用竹筷子吃面", "身旁紧挨着稳稳放着勺子"),
+            ("不能用右手打伞却举起奖杯", "不能用右手打伞", "身旁紧挨着稳稳放着奖杯"),
+            ("不使用塑料雨伞打伞而是捧着茶杯", "不使用塑料雨伞打伞", "身旁紧挨着稳稳放着茶杯"),
+        ):
+            adapted, notices = _adapt_scene_text_for_anatomy(pos_after_neg, [naidan])
+            self.assertIn(keep_part, adapted)
+            self.assertIn(expect_adapted, adapted)
+            self.assertEqual(len(notices), 1)
+
+        # Mixed-anatomy group still grounds positive clause after comma while skipping negated clause
+        mix_adapted, mix_notices = _adapt_scene_text_for_anatomy("不用木筷子吃面，举起杯子庆祝", [naiwa, naidan])
+        self.assertEqual(len(mix_notices), 1)
+        self.assertIn("举起", mix_notices[0]["message"])
+        self.assertNotIn("筷子", mix_notices[0]["message"])
+        self.assertIn("绝不长出多余手臂", mix_adapted)
+
+        # Non-negating lexical compounds (特别/迫不及待/未来/不停/不高兴地/在没有人的街上) must NOT suppress adaptation
+        for pos_txt in (
+            "特别开心地举起杯子",
+            "迫不及待地拿起筷子吃拉面",
+            "在未来城市里捧着咖啡",
+            "不停地挥手",
+            "不高兴地拿着杯子",
+            "在没有人的街上打伞",
+        ):
+            adapted, notices = _adapt_scene_text_for_anatomy(pos_txt, [naidan])
+            self.assertNotEqual(adapted, pos_txt, f"positive phrase wrongly suppressed: {pos_txt}")
+            self.assertEqual(len(notices), 1)
+
+        # R4-034: positive idioms & non-governing attributive/adverbial/prior-clause modifiers must still adapt
+        for pos_r4 in (
+            "恨不得立刻打伞",
+            "舍不得地抱着玩偶",
+            "不得了地挥手",
+            "无所不能地举起奖杯",
+            "不要紧地挥手",
+            "不要紧地举起杯子",
+            "不敢相信地捧着咖啡",
+            "绝不认输地挥手",
+            "不会儿就举起杯子",
+            "在禁止通行的路口打伞",
+            "拒绝别人后拿着杯子",
+            "把不要钱的赠品捧着",
+            "不用说他正拿着杯子",
+            "不用担心地捧着茶杯",
+            "不用客气地拿起杯子",
+            "不在乎地挥手",
+        ):
+            adapted, notices = _adapt_scene_text_for_anatomy(pos_r4, [naidan])
+            self.assertNotEqual(adapted, pos_r4, f"R4-034 positive phrase wrongly suppressed: {pos_r4}")
+            self.assertEqual(len(notices), 1, f"R4-034 missing notice for {pos_r4}")
+        for pos_mix in ("恨不得立刻打伞", "不要紧地举起杯子", "不用说他正拿着杯子", "绝不认输地挥手"):
+            mix_a, mix_n = _adapt_scene_text_for_anatomy(pos_mix, [naiwa, naidan])
+            self.assertEqual(len(mix_n), 1, f"R4-034 mixed mode missed notice for {pos_mix}")
+            self.assertIn("绝不长出多余手臂", mix_a)
+
+        # R4-035: negated locative/prepositional clauses stay negated in single & mixed modes
+        for neg_loc in (
+            "不要在下雨的屋檐下撑着伞",
+            "不能在晴朗的湖边打伞",
+            "别在拥挤的地铁里举手",
+            "不要在雨中的街道上打伞",
+            "请勿在教室的走廊里挥手",
+            "禁止在拥挤的车厢内举起双手",
+            "不要在没有人的屋檐下撑着伞",
+            "不能从桌上的碗里拿筷子",
+            "不要对着门前的镜子挥手",
+        ):
+            for grp in ([naidan], [naigou], [naiwa, naidan]):
+                adapted, notices = _adapt_scene_text_for_anatomy(neg_loc, grp)
+                self.assertEqual(
+                    adapted,
+                    neg_loc,
+                    f"R4-035 negated locative corrupted ({[c['id'] for c in grp]}): {neg_loc} -> {adapted}",
+                )
+                self.assertEqual(notices, [], f"R4-035 unexpected notice for {neg_loc}")
+
+        # R5-022: real negated 不用提.../不用管... clauses stay negated while positive idioms still adapt
+        for neg_r5022 in (
+            "不用提着重物挥手",
+            "不用提着袋子打伞",
+            "不用提着水桶举手",
+            "不用提前拿起杯子",
+            "不用管子拿着杯子",
+            "不用提着重物打伞",
+        ):
+            for grp in ([naidan], [naigou], [naiwa, naidan]):
+                adapted, notices = _adapt_scene_text_for_anatomy(neg_r5022, grp)
+                self.assertEqual(
+                    adapted,
+                    neg_r5022,
+                    f"R5-022 negated clause corrupted ({[c['id'] for c in grp]}): {neg_r5022} -> {adapted}",
+                )
+                self.assertEqual(notices, [], f"R5-022 unexpected notice for {neg_r5022}")
+        for pos_r5022 in (
+            "不用提他正拿着杯子",
+            "不用管他直接打伞",
+            "不用说他正拿着杯子",
+        ):
+            adapted, notices = _adapt_scene_text_for_anatomy(pos_r5022, [naidan])
+            self.assertNotEqual(adapted, pos_r5022, f"R5-022 positive idiom wrongly suppressed: {pos_r5022}")
+            self.assertEqual(len(notices), 1, f"R5-022 missing notice for {pos_r5022}")
+
+        # R5-023: clause-leading strong prohibitions with 的/地/后 stay negated; prepositional-lead & non-prohibitions still adapt
+        for neg_r5023 in (
+            "不要让我的猫打伞",
+            "不能用别人的杯子举手",
+            "禁止让你的宠物拿着杯子",
+            "严禁拿别人的东西挥手",
+            "请勿触碰别人的伞打伞",
+            "切勿把我的杯子举起",
+            "不允许拿别人的筷子吃面",
+            "禁止进入禁地打伞",
+            "不要站在湿地挥手",
+            "严禁踩踏草地举手",
+            "请勿在原地挥手",
+            "不能在空地打伞",
+            "禁止雨后打伞",
+            "不要退后挥手",
+            "严禁背后挥手",
+            "请勿饭后拿着杯子",
+            "不准在雨后打伞",
+            "不许之后举起杯子",
+        ):
+            for grp in ([naidan], [naiwa, naidan]):
+                adapted, notices = _adapt_scene_text_for_anatomy(neg_r5023, grp)
+                self.assertEqual(
+                    adapted,
+                    neg_r5023,
+                    f"R5-023 prohibition corrupted ({[c['id'] for c in grp]}): {neg_r5023} -> {adapted}",
+                )
+                self.assertEqual(notices, [], f"R5-023 unexpected notice for {neg_r5023}")
+        for pos_r5023 in (
+            "在禁止通行的路口打伞",
+            "把禁止带走的道具捧着",
+            "绝不认输地挥手",
+            "拒绝别人后拿着杯子",
+        ):
+            adapted, notices = _adapt_scene_text_for_anatomy(pos_r5023, [naidan])
+            self.assertNotEqual(adapted, pos_r5023, f"R5-023 positive modifier wrongly suppressed: {pos_r5023}")
+            self.assertEqual(len(notices), 1, f"R5-023 missing notice for {pos_r5023}")
+
+        # Non-biped mixed rewrite ("不用手") must NOT falsely negate subsequent positive verbs in same clause
+        nb_adapted, nb_notices = _adapt_scene_text_for_anatomy("用筷子吃面还拿着杯子", [naidan, naigou])
+        self.assertIn("低头凑近碗边不用手", nb_adapted)
+        self.assertIn("身旁紧挨着稳稳摆放着杯子", nb_adapted)
+        self.assertEqual(len(nb_notices), 1)
+
+        # R2-011: padded gen_mode / creation_type / style_mode are stripped consistently
+        t_padded = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                gen_mode=" single ",
+                creation_type=" scene ",
+                style_mode=" world ",
+                style_id="pastel_mist",
+                scene_text="草地散步",
+            ),
+            self.presets,
+        )
+        self.assertEqual(len(t_padded), 1)
+        self.assertIn("草地散步", t_padded[0].instruction)
+        t_padded_custom = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa", "naidan"],
+                gen_mode=" batch ",
+                creation_type=" scene ",
+                style_mode=" custom ",
+                custom_style_text="手绘水彩",
+                scene_text="阳光草地",
+            ),
+            self.presets,
+        )
+        self.assertEqual(len(t_padded_custom), 2)
+        self.assertIn("手绘水彩", t_padded_custom[0].instruction)
+
+        # R2-012: back-view belly_pat strips only character anchor prefix, preserving user scene clause verbatim
+        t_back = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                style_mode="world",
+                style_id="pastel_mist",
+                scene_text="背影，保持浅米白肚皮",
+            ),
+            self.presets,
+        )[0]
+        p_back = compile_local_lora_instruction(
+            t_back,
+            trigger_word="naiwa_frog",
+            char_anchor="大奶蛙，浅米白肚皮，圆润体型",
+        )
+        self.assertIn("画面环境与场景：背影，保持浅米白肚皮", p_back)
+        head_before_scene = p_back.split("；画面环境与场景：", 1)[0]
+        self.assertNotIn("浅米白肚皮", head_before_scene)
+        self.assertIn("梨形背影轮廓", p_back)
+
+        # R2-022: unpaired UTF-16 surrogates are stripped by _sanitize_prompt_text
+        from app.prompt_compiler import _sanitize_prompt_text
+
+        self.assertEqual(_sanitize_prompt_text("abc\ud800def\udfffghi"), "abcdefghi")
+        t_surr = compile_generation_tasks(
+            CompileRequest(
+                char_ids=["naiwa"],
+                style_mode="world",
+                style_id="pastel_mist",
+                scene_text="在草地\ud800散步",
+            ),
+            self.presets,
+        )[0]
+        self.assertIn("在草地散步", t_surr.instruction)
+        t_surr.instruction.encode("utf-8")
+
+    def test_r1_storage_core_regressions(self) -> None:
+        import io
+        import threading
+        from unittest import mock
+        from PIL import Image
+        from app import storage as st_mod
+        from app.storage import StudioStorage, _normalize_ref_url, _unlink_link_or_junction
+
+        # R1-254: _normalize_ref_url normalizes backslashes before lstrip
+        self.assertEqual(_normalize_ref_url(r"\data\outputs\a.png"), "data/outputs/a.png")
+
+        # R1-217: _unlink_link_or_junction falls back to rmdir on Windows directory symlinks
+        fake_link = mock.MagicMock(spec=Path)
+        fake_link.__fspath__.return_value = "C:\\fake\\dirlink"
+        fake_link.unlink.side_effect = PermissionError("Access denied")
+        with (
+            mock.patch.object(st_mod.os, "name", "nt"),
+            mock.patch.object(st_mod.os.path, "islink", return_value=True),
+            mock.patch.object(st_mod.os.path, "isjunction", return_value=False, create=True),
+        ):
+            _unlink_link_or_junction(fake_link)
+        fake_link.rmdir.assert_called_once()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            td = Path(tmp)
+            storage = StudioStorage(REPO_ROOT, self.presets, data_dir=td)
+
+            # R1-219: get_run_index scans directly without calling get_session
+            s0 = storage.list_sessions()[0]
+            r0_id = s0["runs"][0]["id"]
+            with mock.patch.object(storage, "get_session", side_effect=AssertionError("must not deepcopy")):
+                self.assertEqual(storage.get_run_index(s0["id"], r0_id), 0)
+                self.assertIsNone(storage.get_run_index(s0["id"], "missing_run"))
+
+            # R1-258: get_internal_settings deepcopies nested custom dicts; save_uploaded_style_ref writes atomically
+            eff1 = storage.get_internal_settings()
+            eff1["cloud_custom_headers"]["X-Mutated"] = "bad"
+            self.assertEqual(storage.get_internal_settings()["cloud_custom_headers"], {})
+            buf = io.BytesIO()
+            Image.new("RGB", (32, 32), (10, 20, 30)).save(buf, "PNG")
+            up = storage.save_uploaded_style_ref("ref.png", buf.getvalue())
+            self.assertTrue(up["url"].startswith("data/uploads/ref_"))
+            self.assertIsNotNone(storage.resolve_media_url(up["url"]))
+
+            # R1-263: toggle_work_star returns deep copy
+            w_id = s0["runs"][0]["items"][0]["id"]
+            starred_copy = storage.toggle_work_star(w_id, True)
+            assert starred_copy is not None
+            starred_copy["label"] = "MUTATED"
+            self.assertNotEqual(storage.find_work(w_id)[2]["label"], "MUTATED")
+
+            # R1-012, R1-221 & R1-222: replace_work_image copies/pops loraUsed AND renders caption outside _lock
+            new_img = storage.outputs_dir / "r1_reroll.png"
+            Image.new("RGB", (64, 64), (100, 150, 200)).save(new_img, "PNG")
+            storage.apply_work_caption(w_id, "burst", "测试字幕")
+            lock_free_in_render: list[bool] = []
+            orig_render = st_mod.render_captioned_image
+
+            def _wrapped_render(*args, **kwargs):
+                probe: list[bool] = []
+                def _try_lock() -> None:
+                    acquired = storage._lock.acquire(blocking=False)
+                    if acquired:
+                        storage._lock.release()
+                    probe.append(acquired)
+                t = threading.Thread(target=_try_lock)
+                t.start()
+                t.join(timeout=2)
+                lock_free_in_render.append(bool(probe and probe[0]))
+                return orig_render(*args, **kwargs)
+
+            lora_meta = {"charId": "naiwa", "weight": 0.8}
+            with mock.patch.object(st_mod, "render_captioned_image", side_effect=_wrapped_render):
+                res1 = storage.replace_work_image(
+                    w_id,
+                    "data/outputs/r1_reroll.png",
+                    extra_fields={"loraUsed": lora_meta},
+                )
+            assert res1 is not None
+            self.assertEqual(lock_free_in_render, [True], "replace_work_image must render outside storage._lock")
+            self.assertEqual(res1["loraUsed"], {"charId": "naiwa", "weight": 0.8})
+            lora_meta["weight"] = 999
+            self.assertEqual(storage.find_work(w_id)[2]["loraUsed"]["weight"], 0.8)
+
+            new_img2 = storage.outputs_dir / "r1_reroll2.png"
+            Image.new("RGB", (64, 64), (120, 130, 140)).save(new_img2, "PNG")
+            res2 = storage.replace_work_image(
+                w_id,
+                "data/outputs/r1_reroll2.png",
+                extra_fields={"loraUsed": None},
+            )
+            assert res2 is not None
+            self.assertNotIn("loraUsed", res2)
+
+            # R1-266: _render_caption_locked tolerates missing "image" key
+            orphan_item = {"id": "w_no_img", "captionStyle": "burst", "captionText": "hi"}
+            self.assertIsNone(storage._render_caption_locked(orphan_item))
+            self.assertEqual(orphan_item["captionedImage"], "")
+
+            # R1-263: save_custom_character returns deep copy
+            preview_sheet = storage.tmp_dir / "custom_preview_sheet.png"
+            Image.new("RGB", (300, 100), (245, 245, 245)).save(preview_sheet, "PNG")
+            saved_char = storage.save_custom_character("奶测试", "测试花纹", "naiwa", preview_sheet)
+            saved_char["name"] = "MUTATED_CHAR"
+            self.assertTrue(all(c["name"] != "MUTATED_CHAR" for c in storage.list_custom_characters()))
+
+            # R1-254: _prune_stale_orphan_outputs fails closed when active-job provider raises
+            old_orphan = storage.outputs_dir / "old_orphan_check.png"
+            old_orphan.write_bytes(b"png")
+            old_ts = 1_000_000.0
+            st_mod.os.utime(old_orphan, (old_ts, old_ts))
+            storage.set_extra_referenced_urls_provider(lambda: (_ for _ in ()).throw(RuntimeError("boom")))
+            try:
+                self.assertEqual(storage._prune_stale_orphan_outputs(max_age_sec=60), 0)
+                self.assertTrue(old_orphan.exists())
+            finally:
+                storage.set_extra_referenced_urls_provider(None)
+
+            # R1-260: update_settings resolves cloud_key_pool_mode before validating cloud_api_key
+            pub_set = storage.update_settings({"cloud_key_pool_mode": "raw_passthrough", "cloud_api_key": "sk-test-123456"})
+            self.assertEqual(pub_set["cloud_key_pool_mode"], "raw_passthrough")
+            self.assertTrue(pub_set["cloud_api_key_set"])
+
+            # R1-218: tampered custom_characters.json with "." / "a/.." rejected & delete_custom_character(".") blocked
+            keep_dir = storage.custom_chars_dir / "custom_vid_char"
+            keep_dir.mkdir(parents=True, exist_ok=True)
+            (keep_dir / "front.png").write_bytes(b"ok")
+            storage._custom_chars_file.write_text(
+                json.dumps([
+                    {"id": ".", "name": "dot"},
+                    {"id": "a/..", "name": "slash"},
+                    {"id": "custom_vid_char", "name": "有效角色"},
+                ]),
+                encoding="utf-8",
+            )
+            reloaded = StudioStorage(REPO_ROOT, self.presets, data_dir=td)
+            self.assertEqual([c["id"] for c in reloaded.list_custom_characters()], ["custom_vid_char"])
+            self.assertFalse(reloaded.delete_custom_character("."))
+            self.assertTrue((keep_dir / "front.png").is_file())
+
+            # R1-256: _backup_corrupt_file refuses symlink/junction and marks read-only
+            fake_json = td / "fake.json"
+            fake_json.write_text("{}", encoding="utf-8")
+            with (
+                mock.patch.object(st_mod, "_is_link_or_junction", return_value=True),
+                mock.patch.object(st_mod.shutil, "copy2", side_effect=AssertionError("must not copy link")),
+            ):
+                self.assertIsNone(storage._backup_corrupt_file(fake_json, "corrupt"))
+                self.assertIn(fake_json, storage._readonly_files)
+
+            # R1-257: sidecar .json preserved when sibling image exists
+            sib_png = storage.outputs_dir / "shared_stem.png"
+            sib_jpg = storage.outputs_dir / "shared_stem.jpg"
+            sib_json = storage.outputs_dir / "shared_stem.json"
+            sib_png.write_bytes(b"png")
+            sib_jpg.write_bytes(b"jpg")
+            sib_json.write_text("{}", encoding="utf-8")
+            with storage._lock:
+                storage._safe_unlink_data_urls_locked(["data/outputs/shared_stem.png"])
+            self.assertFalse(sib_png.exists())
+            self.assertTrue(sib_json.exists(), "sidecar .json must stay while sibling .jpg exists")
+            with storage._lock:
+                storage._safe_unlink_data_urls_locked(["data/outputs/shared_stem.jpg"])
+            self.assertFalse(sib_json.exists(), "sidecar .json removed after last sibling image unlinked")
+
+            # R1-261 & R1-262: quarantine failure preserves cloud_video_jobs.json; whitespace job_id ignored & UnicodeEncodeError safe
+            storage.save_cloud_video_job({"job_id": "   ", "task_id": "t0"})
+            self.assertEqual(storage.list_cloud_video_jobs(), [])
+            ue = UnicodeEncodeError("utf-8", "x", 0, 1, "bad")
+            with mock.patch.object(storage, "_atomic_write_json", side_effect=ue):
+                with self.assertRaisesRegex(ValueError, "tid_unicode"):
+                    storage.save_cloud_video_job({"job_id": "vj1", "task_id": "tid_unicode"})
+
+            raw_jobs = [{"bad": 1}, {"job_id": "vj_ok", "task_id": "t1"}]
+            storage._cloud_video_jobs_file.write_text(json.dumps(raw_jobs), encoding="utf-8")
+            with mock.patch.object(storage, "_quarantine_video_job_records", return_value=False):
+                storage._load_cloud_video_jobs()
+            self.assertEqual(json.loads(storage._cloud_video_jobs_file.read_text(encoding="utf-8")), raw_jobs)
+
+            # R1-223: apply_work_caption and batch_apply_work_caption CAS-check gif & gifClipWindow
+            vid_file = storage.outputs_dir / "vid_cas.mp4"
+            vid_file.write_bytes(b"mp4")
+            gif_file = storage.outputs_dir / "vid_cas_1.gif"
+            gif_file.write_bytes(b"gif")
+            sid_v, rid_v, _, _ = storage.begin_run_in_session(s0["id"], {"kind": "video"})
+            storage.append_item_to_run(
+                sid_v,
+                rid_v,
+                {
+                    "id": "wv_cas_1",
+                    "mediaType": "video",
+                    "video": "data/outputs/vid_cas.mp4",
+                    "gif": "data/outputs/vid_cas_1.gif",
+                    "gifClipWindow": {"startSec": 0.0, "endSec": 2.0},
+                    "image": "",
+                },
+            )
+            created_during_cas: list[Path] = []
+            cas_step = [0]
+
+            def _fake_vid_render(work_id, src_mp4, norm, **kwargs):
+                cas_step[0] += 1
+                p_mp4 = storage.captioned_dir / f"cap_{work_id}_cas.mp4"
+                p_gif = storage.captioned_dir / f"cap_{work_id}_cas.gif"
+                p_png = storage.captioned_dir / f"cap_{work_id}_cas.png"
+                for p in (p_mp4, p_gif, p_png):
+                    p.write_bytes(b"x")
+                created_during_cas.extend([p_mp4, p_gif, p_png])
+                # Simulate concurrent _post_video_clip_gif updating gifClipWindow during Phase 2
+                storage.update_work_media_fields(
+                    work_id,
+                    {"gifClipWindow": {"startSec": float(cas_step[0]), "endSec": float(cas_step[0] + 2)}},
+                )
+                return p_mp4, p_gif, p_png
+
+            with mock.patch.object(storage, "_render_video_caption_files", side_effect=_fake_vid_render):
+                with self.assertRaisesRegex(ValueError, "动图或截取片段"):
+                    storage.apply_work_caption("wv_cas_1", "burst", "字幕")
+            self.assertTrue(all(not p.exists() for p in created_during_cas))
+
+            created_during_cas.clear()
+            with mock.patch.object(storage, "_render_video_caption_files", side_effect=_fake_vid_render):
+                updated, skipped = storage.batch_apply_work_caption(["wv_cas_1"], "burst", "字幕")
+            self.assertEqual(updated, [])
+            self.assertEqual(skipped, ["wv_cas_1"])
+            self.assertTrue(all(not p.exists() for p in created_during_cas))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -117,7 +117,38 @@ def _wait_for_pid_file(pid_file: Path, timeout: float = 5.0) -> int:
     raise AssertionError(f"Grandchild PID file not populated within {timeout}s")
 
 
+def _cleanup_proc(proc: subprocess.Popen[bytes] | None) -> None:
+    if proc is None:
+        return
+    if proc.poll() is None:
+        _force_kill_pid_best_effort(proc.pid)
+    try:
+        proc.wait(timeout=2.0)
+    except Exception:
+        pass
+    for stream in (proc.stdin, proc.stdout, proc.stderr):
+        if stream is not None:
+            try:
+                if not stream.closed:
+                    stream.close()
+            except Exception:
+                pass
+
+
 class TestLoggingAndDiagnostics(unittest.TestCase):
+    def setUp(self) -> None:
+        from app import logging_setup
+
+        with logging_setup._LOCK:
+            orig_secrets = logging_setup._SECRETS.copy()
+
+        def _restore_secrets() -> None:
+            with logging_setup._LOCK:
+                logging_setup._SECRETS.clear()
+                logging_setup._SECRETS.update(orig_secrets)
+
+        self.addCleanup(_restore_secrets)
+
     def tearDown(self) -> None:
         shutdown_logging()
 
@@ -506,21 +537,27 @@ class TestLoggingAndDiagnostics(unittest.TestCase):
                 self.assertFalse(reg.is_sealed())
                 self.assertEqual(reg.active_count(), 0)
 
-                # 6. active_count() closes stdio pipes when pruning exited processes
+                # 6. R2-063: active_count() prunes exited entries WITHOUT closing their stdio pipes
                 done_proc = subprocess.Popen(
                     [sys.executable, "-c", "print('bye')"],
                     stdout=subprocess.PIPE,
                     stderr=subprocess.PIPE,
                 )
-                done_proc.wait(timeout=5.0)
-                self.assertTrue(reg.register(done_proc, kind="setup", job_id="done"))
-                self.assertEqual(reg.active_count(), 0)
-                self.assertTrue(done_proc.stdout is None or done_proc.stdout.closed)
-                self.assertTrue(done_proc.stderr is None or done_proc.stderr.closed)
+                try:
+                    done_proc.wait(timeout=5.0)
+                    self.assertTrue(reg.register(done_proc, kind="setup", job_id="done"))
+                    self.assertEqual(reg.active_count(), 0)
+                    self.assertIsNotNone(done_proc.stdout)
+                    assert done_proc.stdout is not None
+                    self.assertFalse(done_proc.stdout.closed)
+                    self.assertIsNotNone(done_proc.stderr)
+                    assert done_proc.stderr is not None
+                    self.assertFalse(done_proc.stderr.closed)
+                finally:
+                    _cleanup_proc(done_proc)
             finally:
                 for p in (parent, job_a_proc, job_b_proc, late_proc):
-                    if p is not None:
-                        _force_kill_pid_best_effort(p.pid)
+                    _cleanup_proc(p)
                 if grand_pid:
                     _force_kill_pid_best_effort(grand_pid)
 
@@ -623,7 +660,7 @@ class TestLoggingAndDiagnostics(unittest.TestCase):
             self.assertIsNotNone(p2.poll())
         finally:
             for p in (p1, p2):
-                _force_kill_pid_best_effort(p.pid)
+                _cleanup_proc(p)
 
         # 4. _build_diagnostics_zip skips symlinks escaping data_dir & sanitizes NaN in environment
         with tempfile.TemporaryDirectory() as tmp:
@@ -649,7 +686,6 @@ class TestLoggingAndDiagnostics(unittest.TestCase):
                         self.assertNotIn("OUTSIDE_HOST_SECRET_DO_NOT_EXPORT", zf.read(n).decode("utf-8", errors="replace"))
 
     def test_wave2_zero_backup_rollover_and_junction_diag_skip(self) -> None:
-        from unittest import mock
         from app import logging_setup
         from app.presets_loader import load_presets
         from app.server import _build_diagnostics_zip
@@ -746,6 +782,7 @@ class TestLoggingAndDiagnostics(unittest.TestCase):
                     t.start()
                 for t in threads:
                     t.join(timeout=10.0)
+                    self.assertFalse(t.is_alive(), f"Worker thread {t.name} hung during concurrent rollover")
                 self.assertEqual(errors, [])
                 self.assertTrue(lp.is_file())
             finally:
@@ -859,6 +896,456 @@ class TestLoggingAndDiagnostics(unittest.TestCase):
                 self.assertIn("RW_RECOVERED", lp_ro.read_text(encoding="utf-8"))
             finally:
                 h_ro.close()
+
+    def test_r1_logging_redaction_and_process_tree_close_pipes(self) -> None:
+        # 1. R1-269: expand_secret_variants handles ; / ； / ， / newline pools, escaped commas, and combined AK:SK pools
+        semicolon_pool = "keyAlpha1111;keyBeta2222；keyGamma3333，keyDelta4444\nkeyEps5555"
+        vars_semi = expand_secret_variants(semicolon_pool)
+        for token in ("keyAlpha1111", "keyBeta2222", "keyGamma3333", "keyDelta4444", "keyEps5555"):
+            self.assertIn(token, vars_semi)
+        self.assertEqual(redact_text("err keyBeta2222", extra_secrets=(semicolon_pool,)), "err ***")
+
+        combined_aksk = "AK_ONE_1111:SK_ONE_2222,AK_TWO_3333:SK_TWO_4444"
+        vars_aksk = expand_secret_variants(combined_aksk)
+        for token in ("AK_ONE_1111", "SK_ONE_2222", "AK_TWO_3333", "SK_TWO_4444"):
+            self.assertIn(token, vars_aksk)
+        red_aksk = redact_text("a=SK_ONE_2222 b=AK_TWO_3333", extra_secrets=(combined_aksk,))
+        self.assertNotIn("SK_ONE_2222", red_aksk)
+        self.assertNotIn("AK_TWO_3333", red_aksk)
+
+        escaped_pool = r"key\,Comma1111,keyPlain2222"
+        self.assertIn("key,Comma1111", expand_secret_variants(escaped_pool))
+        self.assertIn("keyPlain2222", expand_secret_variants(escaped_pool))
+
+        # 2. R1-297: _ESCAPED_JSON_APIKEY_RE preserves escaped quotes/backslashes inside double-escaped JSON
+        double_esc = r'{\"api_key\": \"abc\\\"SECRET_TAIL_999\"}'
+        red_double_esc = redact_text(double_esc)
+        self.assertNotIn("SECRET_TAIL_999", red_double_esc)
+        self.assertEqual(red_double_esc, r'{\"api_key\": \"***\"}')
+
+        double_esc_bs = r'{\"api_key\": \"abc\\\\\"} keep_me'
+        red_double_esc_bs = redact_text(double_esc_bs)
+        self.assertEqual(red_double_esc_bs, r'{\"api_key\": \"***\"} keep_me')
+
+        # 3. R1-298: single-userinfo proxy URLs redacted while preserving user:pass@ behavior
+        self.assertEqual(redact_text("socks5://secretproxyuser@127.0.0.1:1080"), "socks5://***@127.0.0.1:1080")
+        self.assertEqual(redact_text("http://u1:p2@127.0.0.1:8080"), "http://***:***@127.0.0.1:8080")
+        self.assertEqual(redact_text("https://example.com/a?email=foo@bar.com"), "https://example.com/a?email=foo@bar.com")
+
+        # 4. R1-299: scrub_home_dir does not prefix-match sibling usernames
+        home = str(Path.home()).rstrip("\\/")
+        sibling = f"{home}by\\secret" if os.name == "nt" else f"{home}by/secret"
+        self.assertEqual(scrub_home_dir(sibling), sibling)
+        inside = f"{home}\\secret" if os.name == "nt" else f"{home}/secret"
+        self.assertTrue(scrub_home_dir(inside).startswith("~"))
+        self.assertEqual(scrub_home_dir(f"home={home}\nnext"), "home=~\nnext")
+
+        # 5. R1-103 / R1-281: terminate_process_tree(..., close_pipes=False) leaves pipes open for caller join
+        sleeper = _spawn_simple_sleeper()
+        try:
+            terminate_process_tree(sleeper, grace_sec=1.0, close_pipes=False)
+            self.assertIsNotNone(sleeper.poll())
+            self.assertIsNotNone(sleeper.stdout)
+            assert sleeper.stdout is not None
+            self.assertFalse(sleeper.stdout.closed)
+        finally:
+            _cleanup_proc(sleeper)
+
+    def test_r2_redos_scrub_home_and_process_registry_pipes(self) -> None:
+        from app import logging_setup
+
+        # 1. R2-060: O(N) escaped-JSON redaction completes in <0.1s even on 5,000 trailing backslashes
+        redos_payload = r'{\"api_key\": \"' + (r"\\" * 5000) + "a"
+        t0 = time.monotonic()
+        res_red = redact_text(redos_payload)
+        elapsed_red = time.monotonic() - t0
+        self.assertLess(elapsed_red, 0.1, f"redact_text ReDoS regression: took {elapsed_red:.3f}s")
+        self.assertEqual(res_red, redos_payload)
+
+        t1 = time.monotonic()
+        res_shim = logging_setup._ESCAPED_JSON_APIKEY_RE.sub(r"\1***\3", redos_payload)
+        elapsed_shim = time.monotonic() - t1
+        self.assertLess(elapsed_shim, 0.1, f"_ESCAPED_JSON_APIKEY_RE shim took {elapsed_shim:.3f}s")
+        self.assertEqual(res_shim, redos_payload)
+
+        # Preserve R1-297 masking for escaped quotes, trailing escaped backslashes, and empty values
+        self.assertEqual(redact_text(r'{\"api_key\": \"abc\\\"SECRET_TAIL_999\"}'), r'{\"api_key\": \"***\"}')
+        self.assertEqual(redact_text(r'{\"api_key\": \"abc\\\\\"} keep_me'), r'{\"api_key\": \"***\"} keep_me')
+        self.assertEqual(redact_text(r'{\"api_key\": \"\\\\\"} keep_me'), r'{\"api_key\": \"***\"} keep_me')
+        self.assertEqual(redact_text(r'{\"api_key\": \"\"} keep_me'), r'{\"api_key\": \"\"} keep_me')
+
+        # 2. R2-061: scrub_home_dir handles `:`, `=`, and trailing `.` while keeping sibling names intact
+        home = str(Path.home()).rstrip("\\/")
+        sep = "\\" if os.name == "nt" else "/"
+        self.assertEqual(scrub_home_dir(f"{home}: error"), "~: error")
+        self.assertEqual(scrub_home_dir(f"{home}."), "~.")
+        self.assertEqual(scrub_home_dir(f"{home}="), "~=")
+        self.assertEqual(scrub_home_dir(f"{home}2{sep}file"), f"{home}2{sep}file")
+        self.assertEqual(scrub_home_dir(f"{home}.smith{sep}file"), f"{home}.smith{sep}file")
+
+        # 3. R2-062 & R2-063: ProcessRegistry supports close_pipes=False and active_count() never closes unrelated pipes
+        reg = ProcessRegistry()
+        p_job = _spawn_simple_sleeper()
+        p_all = _spawn_simple_sleeper()
+        p_done = subprocess.Popen(
+            [sys.executable, "-c", "print('ok')"],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            p_done.wait(timeout=5.0)
+            self.assertTrue(reg.register(p_done, kind="local_qwen", job_id="done-qwen"))
+            self.assertEqual(reg.active_count(kind="transcode"), 0)
+            assert p_done.stdout is not None
+            self.assertFalse(p_done.stdout.closed)
+            self.assertIsInstance(p_done.stdout.fileno(), int)
+
+            self.assertTrue(reg.register(p_job, kind="ffmpeg", job_id="job-open-pipes"))
+            self.assertEqual(reg.terminate_by_job("job-open-pipes", grace_sec=1.0, close_pipes=False), 1)
+            self.assertIsNotNone(p_job.poll())
+            assert p_job.stdout is not None
+            self.assertFalse(p_job.stdout.closed)
+
+            self.assertTrue(reg.register(p_all, kind="local_sdcpp", job_id="job-seal-open"))
+            self.assertEqual(reg.seal_and_terminate_all(grace_sec=1.0, close_pipes=False), 1)
+            self.assertIsNotNone(p_all.poll())
+            assert p_all.stdout is not None
+            self.assertFalse(p_all.stdout.closed)
+        finally:
+            for proc in (p_job, p_all, p_done):
+                _cleanup_proc(proc)
+
+    def test_r3_quoted_auth_redaction_and_sealed_register_close_pipes(self) -> None:
+        # 1. R3-048: quoted, single-quoted, \"-escaped, and \'-escaped auth tokens are redacted cleanly
+        payloads = [
+            ('Authorization: Bearer "tok_dq_001"', "tok_dq_001", 'Authorization: Bearer "***"'),
+            ("Authorization: Bearer 'tok_sq_002'", "tok_sq_002", "Authorization: Bearer '***'"),
+            (r'Authorization: Bearer \"tok_edq_003\"', "tok_edq_003", r'Authorization: Bearer \"***\"'),
+            (r"Authorization: Bearer \'tok_esq_004\'", "tok_esq_004", r"Authorization: Bearer \'***\'"),
+            ('Bearer "tok_bare_dq_005"', "tok_bare_dq_005", 'Bearer "***"'),
+            ("Bearer 'tok_bare_sq_006'", "tok_bare_sq_006", "Bearer '***'"),
+            (r'Bearer \"tok_bare_edq_007\"', "tok_bare_edq_007", r'Bearer \"***\"'),
+            (r"Bearer \'tok_bare_esq_008\'", "tok_bare_esq_008", r"Bearer \'***\'"),
+            (r'Authorization: \"tok_raw_edq_009\"', "tok_raw_edq_009", r'Authorization: \"***\"'),
+            (r"Authorization: \'tok_raw_esq_010\'", "tok_raw_esq_010", r"Authorization: \'***\'"),
+            (r'X-API-Key: \"tok_kv_edq_011\"', "tok_kv_edq_011", r'X-API-Key: \"***\"'),
+            (r"X-API-Key: \'tok_kv_esq_012\'", "tok_kv_esq_012", r"X-API-Key: \'***\'"),
+            ('Authorization: "Bearer \\"tok_nested_013\\""', "tok_nested_013", 'Authorization: "Bearer \\"***\\""'),
+            (r'Proxy-Authorization: \"Basic \"tok_proxy_014\"\"', "tok_proxy_014", None),
+        ]
+        for raw, secret, expected in payloads:
+            red = redact_text(raw)
+            self.assertNotIn(secret, red, f"Secret leaked in redact_text({raw!r}) -> {red!r}")
+            if expected is not None:
+                self.assertEqual(red, expected)
+
+        # Nested JSON payloads & >256 KB padded input
+        nested_json = json.dumps({"err": 'HTTP 401 Authorization: Bearer "tok_json_015" X-API-Key: "tok_json_016"'})
+        red_nested = redact_text(nested_json)
+        self.assertNotIn("tok_json_015", red_nested)
+        self.assertNotIn("tok_json_016", red_nested)
+
+        padded_large = ("A" * 270_000) + ' Authorization: Bearer "tok_large_017" ' + r"X-API-Key: \'tok_large_018\'"
+        red_large = redact_text(padded_large)
+        self.assertNotIn("tok_large_017", red_large)
+        self.assertNotIn("tok_large_018", red_large)
+
+        # Empty quoted values should not be mangled
+        self.assertEqual(redact_text('Bearer ""'), 'Bearer ""')
+        self.assertEqual(redact_text(r'Bearer \"\"'), r'Bearer \"\"')
+
+        # 2. R3-049: sealed ProcessRegistry.register(..., close_pipes=False) avoids pipe-close deadlock
+        reg = ProcessRegistry()
+        reg.seal_and_terminate_all(close_pipes=False)
+
+        # (a) close_pipes=False leaves pipes open while still terminating the process
+        p_open = _spawn_simple_sleeper()
+        try:
+            self.assertFalse(reg.register(p_open, kind="ffmpeg", close_pipes=False))
+            self.assertIsNotNone(p_open.poll())
+            assert p_open.stdout is not None
+            self.assertFalse(p_open.stdout.closed)
+        finally:
+            _cleanup_proc(p_open)
+
+        # (b) default close_pipes=True keeps closing pipes when sealed
+        p_closed = _spawn_simple_sleeper()
+        try:
+            self.assertFalse(reg.register(p_closed, kind="ffmpeg"))
+            self.assertIsNotNone(p_closed.poll())
+            assert p_closed.stdout is not None
+            self.assertTrue(p_closed.stdout.closed)
+        finally:
+            _cleanup_proc(p_closed)
+
+        # (c) live deadlock repro: exited parent + sleeping grandchild holding stdout + reader blocked in read1()
+        with tempfile.TemporaryDirectory() as tmp:
+            pid_file = Path(tmp) / "grand.pid"
+            script = (
+                "import pathlib, subprocess, sys\n"
+                f"pid_file = pathlib.Path({str(pid_file)!r})\n"
+                "grand = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                "pid_file.write_text(str(grand.pid), encoding='utf-8')\n"
+            )
+            popen_kw: dict[str, object] = {"stdout": subprocess.PIPE, "stderr": subprocess.PIPE}
+            if os.name == "nt":
+                popen_kw["creationflags"] = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            else:
+                popen_kw["start_new_session"] = True
+            proc_dl = subprocess.Popen([sys.executable, "-c", script], **popen_kw)  # type: ignore[arg-type]
+            grand_pid = 0
+            reader_started = threading.Event()
+            reader_done = threading.Event()
+
+            def _reader() -> None:
+                reader_started.set()
+                try:
+                    assert proc_dl.stdout is not None
+                    while proc_dl.stdout.read1(16384):
+                        pass
+                except Exception:
+                    pass
+                finally:
+                    reader_done.set()
+
+            t_rd = threading.Thread(target=_reader, daemon=True)
+            try:
+                grand_pid = _wait_for_pid_file(pid_file, timeout=5.0)
+                proc_dl.wait(timeout=5.0)
+                t_rd.start()
+                self.assertTrue(reader_started.wait(timeout=2.0))
+                time.sleep(0.05)
+
+                t0 = time.monotonic()
+                reg_ok = reg.register(proc_dl, kind="ffmpeg", close_pipes=False)
+                elapsed = time.monotonic() - t0
+                self.assertFalse(reg_ok)
+                self.assertLess(elapsed, 2.0, f"Sealed register(close_pipes=False) blocked for {elapsed:.3f}s")
+            finally:
+                if grand_pid > 0:
+                    _force_kill_pid_best_effort(grand_pid)
+                t_rd.join(timeout=3.0)
+                _cleanup_proc(proc_dl)
+
+    def test_r4_auth_redaction_and_atexit_close_pipes(self) -> None:
+        from unittest import mock
+        from app import process_registry
+
+        # 1. R4-006: _atexit_cleanup() passes close_pipes=False to avoid pipe-close deadlock on exit
+        with mock.patch.object(process_registry._GLOBAL_REGISTRY, "seal_and_terminate_all") as m_seal:
+            process_registry._atexit_cleanup()
+        m_seal.assert_called_once_with(grace_sec=0.5, close_pipes=False)
+
+        # 2. R4-021: standard/cloud single-token & multi-parameter Authorization schemes redact credentials cleanly
+        r4_021_headers = [
+            "Authorization: ApiKey SECRET_VAL_ABC12345",
+            'Authorization: "ApiKey SECRET_VAL_ABC12345"',
+            "Authorization: HMAC SECRET_VAL_ABC12345",
+            "Authorization: AWS4-HMAC-SHA256 Credential=AKIA123/20250101/us-east-1/s3/aws4_request, SignedHeaders=host, Signature=SECRET_VAL_ABC12345",
+            "Authorization: Negotiate SECRET_VAL_ABC12345",
+            "Authorization: NTLM SECRET_VAL_ABC12345",
+            'Authorization: Hawk id="dh37fgj492je", ts="1353832234", nonce="j4h3g2", mac="SECRET_VAL_ABC12345"',
+            'Authorization: MAC id="h480djs93hd8", ts="1336363200", nonce="dj83hs9s", mac="SECRET_VAL_ABC12345"',
+            "Authorization: OAuth SECRET_VAL_ABC12345",
+            'Authorization: Signature keyId="rsa-key-1", algorithm="rsa-sha256", signature="SECRET_VAL_ABC12345"',
+            "Proxy-Authorization: Negotiate SECRET_VAL_ABC12345",
+        ]
+        for hdr in r4_021_headers:
+            red = redact_text(hdr)
+            self.assertNotIn("SECRET_VAL_ABC12345", red, f"R4-021 leaked in {hdr!r} -> {red!r}")
+        self.assertEqual(redact_text("Authorization: rawAuthTok555"), "Authorization: ***")
+
+        # 3. R4-022: quoted auth schemes and whitespace-containing quoted header values redact completely
+        r4_022_probes = [
+            ('Authorization: "Bearer" "SECRET_VAL_ABC12345"', "SECRET_VAL_ABC12345", 'Authorization: "Bearer" "***"'),
+            ('Authorization: "Bearer" SECRET_VAL_ABC12345', "SECRET_VAL_ABC12345", 'Authorization: "Bearer" ***'),
+            ('Proxy-Authorization: "Basic" "SECRET_VAL_ABC12345"', "SECRET_VAL_ABC12345", 'Proxy-Authorization: "Basic" "***"'),
+            ("Authorization: 'Bearer' 'SECRET_VAL_ABC12345'", "SECRET_VAL_ABC12345", "Authorization: 'Bearer' '***'"),
+            ('authorization="bearer" "SECRET_VAL_ABC12345"', "SECRET_VAL_ABC12345", 'authorization="bearer" "***"'),
+            (r'Authorization: \"Bearer\" \"SECRET_VAL_ABC12345\"', "SECRET_VAL_ABC12345", r'Authorization: \"Bearer\" \"***\"'),
+            ('Authorization: Bearer "foo SECRET_VAL_ABC12345" ok=1', "SECRET_VAL_ABC12345", 'Authorization: Bearer "***" ok=1'),
+            ("Authorization: Bearer 'foo SECRET_VAL_ABC12345' ok=1", "SECRET_VAL_ABC12345", "Authorization: Bearer '***' ok=1"),
+            ('Authorization: "foo SECRET_VAL_ABC12345" ok=1', "SECRET_VAL_ABC12345", 'Authorization: "***" ok=1'),
+            ('X-API-Key: "foo SECRET_VAL_ABC12345" ok=1', "SECRET_VAL_ABC12345", 'X-API-Key: "***" ok=1'),
+            ('Authorization: Bearer "part1 part2"', "part2", 'Authorization: Bearer "***"'),
+            ('Authorization: "Bearer foo SECRET_VAL_ABC12345" ok=1', "SECRET_VAL_ABC12345", 'Authorization: "Bearer ***" ok=1'),
+            ('Authorization: "Digest" username="mufasa", response="SECRET_VAL_ABC12345"', "SECRET_VAL_ABC12345", None),
+        ]
+        for raw, secret, expected in r4_022_probes:
+            red = redact_text(raw)
+            self.assertNotIn(secret, red, f"R4-022 leaked {secret!r} in {raw!r} -> {red!r}")
+            if expected is not None:
+                self.assertEqual(red, expected)
+
+        # Empty quoted values stay untouched
+        for empty_case in ('Bearer ""', r'Bearer \"\"', 'Authorization: Bearer ""', 'Authorization: "Bearer" ""', 'X-API-Key: ""'):
+            self.assertEqual(redact_text(empty_case), empty_case)
+
+        # 4. R4-047: stacked/mixed quotes, quoted scheme tokens, and double-backslash-escaped quotes redact cleanly
+        r4_047_probes = [
+            ('Authorization: Bearer "\'tok_mix_2\'"', "tok_mix_2"),
+            (r'Authorization: Bearer \"\'tok_emix\'\"', "tok_emix"),
+            ("Authorization: Bearer '\"tok_mix_3\"'", "tok_mix_3"),
+            ('X-API-Key: "\'tok_kv_mix\'"', "tok_kv_mix"),
+            (r'X-API-Key: \"\'tok_kv_emix\'\"', "tok_kv_emix"),
+            ('Bearer "\'tok_bare_mix\'"', "tok_bare_mix"),
+            ('Authorization: "\'tok_raw_mix\'"', "tok_raw_mix"),
+            (r'Authorization: \"Bearer\" \"tok_split\"', "tok_split"),
+            ('Authorization: "Bearer" "tok_both_q"', "tok_both_q"),
+            ('Authorization: "Bearer" tok_after_q', "tok_after_q"),
+            (r'Authorization: Bearer \\"tok_dbl_bs\\"', "tok_dbl_bs"),
+            (r'Authorization: Bearer \\"foo tok_dbl_sp\\"', "tok_dbl_sp"),
+        ]
+        for raw, secret in r4_047_probes:
+            red = redact_text(raw)
+            self.assertNotIn(secret, red, f"R4-047 leaked {secret!r} in {raw!r} -> {red!r}")
+        self.assertEqual(redact_text(r'Authorization: Bearer \\"tok_dbl_bs\\"'), r'Authorization: Bearer \\"***\\"')
+
+        # Linear-time ReDoS guard on adversarial backslash / quote payloads
+        for bad_payload in (
+            "Authorization: Bearer " + ("\\" * 30_000) + "X",
+            "Authorization: Bearer " + ("\\" * 30_000) + '"',
+            'Authorization: Bearer "' + ("A" * 30_000),
+            'Authorization: "Bearer ' + ("A" * 30_000),
+            "Authorization: Bearer " + ('\\"' * 10_000) + " ",
+            "Cookie: " + ("\\" * 30_000) + "X",
+            "Cookie: " + ('"' * 30_000),
+            "Authorization: Digest " + ("{" * 30_000),
+        ):
+            t0 = time.monotonic()
+            _ = redact_text(bad_payload)
+            self.assertLess(time.monotonic() - t0, 0.5, "Auth redaction ReDoS regression")
+
+        # 5. R5-016: multi-parameter OAuth/HMAC/ApiKey/Negotiate/NTLM redact all parameters & preserve single-pair quoted boundary
+        r5_016_cases = [
+            'Authorization: OAuth oauth_token="TOPSECRET_TOKEN_XYZ98765", oauth_signature="SIG"',
+            'Proxy-Authorization: OAuth oauth_token="TOPSECRET_TOKEN_XYZ98765", oauth_nonce="1"',
+            'Authorization: "OAuth" oauth_token="TOPSECRET_TOKEN_XYZ98765", oauth_nonce="abc"',
+            'Authorization: OAuth realm="x",oauth_token=TOPSECRET_TOKEN_XYZ98765',
+            'Authorization: HMAC keyId="k1", signature="TOPSECRET_TOKEN_XYZ98765"',
+            'Authorization: ApiKey id="k1", key="TOPSECRET_TOKEN_XYZ98765"',
+            'Authorization: Negotiate k="a", sig="TOPSECRET_TOKEN_XYZ98765"',
+            'Authorization: NTLM k="a", sig="TOPSECRET_TOKEN_XYZ98765"',
+            "Authorization: Negotiate TOPSECRET_TOKEN_XYZ98765",
+            "Authorization: NTLM TOPSECRET_TOKEN_XYZ98765",
+        ]
+        for raw in r5_016_cases:
+            red = redact_text(raw)
+            self.assertNotIn("TOPSECRET_TOKEN_XYZ98765", red, f"R5-016 leaked in {raw!r} -> {red!r}")
+        self.assertEqual(
+            redact_text('Authorization: "ApiKey TOPSECRET_TOKEN_XYZ98765" ok=1'),
+            'Authorization: "ApiKey ***" ok=1',
+        )
+
+        # 6. R5-017: escaped quotes inside quoted schemes and `}` inside paired quotes
+        r5_017_cases = [
+            r'Authorization: "Bearer foo \"TOPSECRET_TOKEN_XYZ98765" ok=1',
+            r"Authorization: 'Bearer foo \'TOPSECRET_TOKEN_XYZ98765' ok=1",
+            r'Authorization: "Bearer foo\\\"TOPSECRET_TOKEN_XYZ98765" ok=1',
+            r'Authorization: Bearer \"foo } TOPSECRET_TOKEN_XYZ98765\" ok=1',
+            r"Authorization: Bearer \'foo } TOPSECRET_TOKEN_XYZ98765\' ok=1",
+            r'Authorization: "Bearer foo } TOPSECRET_TOKEN_XYZ98765" ok=1',
+            r'Authorization: Bearer \\"foo } TOPSECRET_TOKEN_XYZ98765\\" ok=1',
+            r'X-API-Key: \"foo } TOPSECRET_TOKEN_XYZ98765\" ok=1',
+            r'Bearer \"foo } TOPSECRET_TOKEN_XYZ98765\" ok=1',
+        ]
+        for raw in r5_017_cases:
+            red = redact_text(raw)
+            self.assertNotIn("TOPSECRET_TOKEN_XYZ98765", red, f"R5-017 leaked in {raw!r} -> {red!r}")
+            self.assertTrue(red.endswith(" ok=1"), f"R5-017 over-redacted trailing text: {red!r}")
+
+        # 7. R5-018: quote- and brace-aware Digest & Cookie/Set-Cookie redaction
+        r5_018_cases = [
+            'Authorization: Digest uri="/a}b", response="TOPSECRET_TOKEN_XYZ98765"',
+            'Authorization: "Digest" uri="/a}b", response="TOPSECRET_TOKEN_XYZ98765"',
+            "Cookie: meta={1}; sid=TOPSECRET_TOKEN_XYZ98765",
+            'Cookie: a="x", "b"="TOPSECRET_TOKEN_XYZ98765"',
+            'Cookie: a="x", "b=TOPSECRET_TOKEN_XYZ98765',
+            'Set-Cookie: a="x", "b"="TOPSECRET_TOKEN_XYZ98765"',
+            "Set-Cookie: meta={1}; sid=TOPSECRET_TOKEN_XYZ98765",
+            'Authorization: Digest a="x", "b"="TOPSECRET_TOKEN_XYZ98765"',
+            '{"err": "Authorization: Digest uri=\\"/a}b\\", response=\\"TOPSECRET_TOKEN_XYZ98765\\"", "ok": 1}',
+        ]
+        for raw in r5_018_cases:
+            red = redact_text(raw)
+            self.assertNotIn("TOPSECRET_TOKEN_XYZ98765", red, f"R5-018 leaked in {raw!r} -> {red!r}")
+        self.assertEqual(
+            redact_text('{"err": "Cookie: sid=TOPSECRET_TOKEN_XYZ98765", "ok": 1}'),
+            '{"err": "Cookie: ***", "ok": 1}',
+        )
+
+        # 8. R5-019: mixed-quote Python dict repr() and quoted-scheme split tokens in JSON & escaped JSON
+        r5_019_cases = [
+            """{'Authorization': "Digest realm='r', response='TOPSECRET_TOKEN_XYZ98765'"}""",
+            """{'Authorization': "AWS4-HMAC-SHA256 Credential=a'b, Signature=TOPSECRET_TOKEN_XYZ98765"}""",
+            """{'Cookie': "a='1'; sid=TOPSECRET_TOKEN_XYZ98765"}""",
+            """{'X-API-Key': "foo TOPSECRET_TOKEN_XYZ98765"}""",
+            """{'Authorization': "Bearer foo'TOPSECRET_TOKEN_XYZ98765"}""",
+            """{"X-API-Key": 'foo "TOPSECRET_TOKEN_XYZ98765'}""",
+            '{"Authorization": "Bearer" "TOPSECRET_TOKEN_XYZ98765"}',
+            r'{"msg": "{\"Authorization\": \"Bearer\" \"TOPSECRET_TOKEN_XYZ98765\"}"}',
+        ]
+        for raw in r5_019_cases:
+            red = redact_text(raw)
+            self.assertNotIn("TOPSECRET_TOKEN_XYZ98765", red, f"R5-019 leaked in {raw!r} -> {red!r}")
+        for empty_kv in ('{"apiKey": ""}', "{'apiKey': ''}", """{'apiKey': ""}""", """{"apiKey": ''}"""):
+            self.assertEqual(redact_text(empty_kv), empty_kv)
+        self.assertEqual(
+            redact_text('{"Authorization": "Bearer", "other": "visible"}'),
+            '{"Authorization": "***", "other": "visible"}',
+        )
+
+        # 9. R5-037: standalone-scheme lookahead redacts scheme-prefixed tokens and `"Scheme"TOKEN` forms
+        r5_037_cases = [
+            "Authorization: ApiKey-SECRET12345",
+            "Authorization: HMAC-SECRET12345",
+            "Authorization: OAuth-SECRET12345",
+            "Authorization: MAC-SECRET12345",
+            "Authorization: Hawk-SECRET12345",
+            "Authorization: Signature-SECRET12345",
+            "Authorization: NTLM-SECRET12345",
+            "Authorization: Negotiate-SECRET12345",
+            "Authorization: AWS4-HMAC-SHA256-SECRET12345",
+            'Authorization: "ApiKey-SECRET12345"',
+            'Authorization: "HMAC-SECRET12345"',
+            'Authorization: "OAuth-SECRET12345"',
+            'Authorization: "MAC-SECRET12345"',
+            'Authorization: "OAuth/SECRET12345" ok=1',
+            "Authorization: MAC=SECRET12345",
+            "Authorization: oauth.SECRET12345",
+            "Authorization: hmac/SECRET12345",
+            "Bearer ApiKey-SECRET12345",
+            "Bearer HMAC-SECRET12345",
+            "Bearer OAuth-SECRET12345",
+            'Bearer "MAC-SECRET12345"',
+            "Proxy-Authorization: HMAC-SECRET12345",
+            'Proxy-Authorization: "ApiKey-SECRET12345"',
+            "Authorization: Key-SECRET12345",
+            "Authorization: Bearer-SECRET12345",
+            "Authorization: Token-SECRET12345",
+            "Authorization: Basic-SECRET12345",
+            "Authorization: Digest-SECRET12345",
+            "Authorization: Key:SECRET12345",
+            "Authorization: Bearer:SECRET12345",
+            'Authorization: "Bearer"SECRET12345',
+            'Authorization: "Digest"SECRET12345',
+        ]
+        for raw in r5_037_cases:
+            red = redact_text(raw)
+            self.assertNotIn("SECRET12345", red, f"R5-037 leaked in {raw!r} -> {red!r}")
+        for keep_empty in ('Authorization: Bearer ""', 'Authorization: "Bearer" ""', 'Bearer ""'):
+            self.assertEqual(redact_text(keep_empty), keep_empty)
+
+        # Verify live file logging redacts multi-param Proxy-Authorization OAuth verbatim (R5-016)
+        with tempfile.TemporaryDirectory() as tmp_log:
+            log_file = setup_logging(Path(tmp_log))
+            logging.getLogger("naiwa.r5test").warning(
+                'Proxy-Authorization: OAuth oauth_token="TOPSECRET_LOG_XYZ98765", oauth_nonce="1"'
+            )
+            shutdown_logging()
+            log_txt = log_file.read_text(encoding="utf-8")
+            self.assertNotIn("TOPSECRET_LOG_XYZ98765", log_txt)
+            self.assertIn("Proxy-Authorization: OAuth ***", log_txt)
 
 
 if __name__ == "__main__":

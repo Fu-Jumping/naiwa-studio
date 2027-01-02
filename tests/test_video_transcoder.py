@@ -1008,7 +1008,7 @@ class TestVideoTranscoder(unittest.TestCase):
                 patch("app.cloud_media.safe_http_stream", side_effect=lambda _m, u, **_k: _FakeCtx(*enc_payloads[u])),
                 patch("app.cloud_media.resolve_request_targets", return_value=(False, ["93.184.216.34"], "")),
             ):
-                local_enc, has_crypto = download_hls_to_local_dir(enc_m3u8, "https://cdn.example/enc_seg.m3u8", tdir / "dl_enc")
+                _, has_crypto = download_hls_to_local_dir(enc_m3u8, "https://cdn.example/enc_seg.m3u8", tdir / "dl_enc")
                 self.assertTrue(has_crypto)
                 self.assertEqual((tdir / "dl_enc" / "seg_00001.ts").read_bytes(), enc_payloads["https://cdn.example/enc_seg.ts"][1])
 
@@ -1715,6 +1715,427 @@ class TestVideoTranscoder(unittest.TestCase):
                 p_bad.write_text(bad_m3u8, encoding="utf-8")
                 with self.assertRaises(ValueError, msg=f"Expected rejection for case {idx_b}: {bad_m3u8!r}"):
                     _validate_local_m3u8_safety(p_bad)
+
+    def test_r1_pkg03_video_transcoder_regressions(self) -> None:
+        import os
+        import threading
+        from unittest.mock import MagicMock, patch
+        from app.process_registry import get_global_process_registry
+        from app.video_transcoder import (
+            _BoundedPipeBuffer,
+            _replace_with_retry,
+            _run_ffmpeg,
+            _validate_gif_params,
+            ensure_webview_playable_mp4,
+            remux_hls_to_mp4,
+        )
+
+        # R1-103: _BoundedPipeBuffer thread-safe under concurrent append/getbytes
+        buf = _BoundedPipeBuffer(max_bytes=512, head_bytes=128)
+        errs: list[Exception] = []
+
+        def _writer() -> None:
+            try:
+                for i in range(400):
+                    buf.append(f"line-{i:04d}\n".encode("ascii"))
+            except Exception as exc:
+                errs.append(exc)
+
+        def _reader() -> None:
+            try:
+                for _ in range(400):
+                    data = buf.getbytes()
+                    if len(data) > 512:
+                        raise AssertionError(f"buffer exceeded max_bytes: {len(data)}")
+            except Exception as exc:
+                errs.append(exc)
+
+        tw = threading.Thread(target=_writer)
+        tr = threading.Thread(target=_reader)
+        tw.start()
+        tr.start()
+        tw.join(timeout=5.0)
+        tr.join(timeout=5.0)
+        self.assertEqual(errs, [])
+
+        # R1-103 + R1-115: _run_ffmpeg starts reader threads inside try/finally, terminates & cleans up if thread.start fails,
+        # and passes close_pipes=False before joining reader threads
+        fake_stdout = MagicMock()
+        fake_stderr = MagicMock()
+        fake_proc = MagicMock()
+        fake_proc.stdin = None
+        fake_proc.stdout = fake_stdout
+        fake_proc.stderr = fake_stderr
+        fake_proc.poll.return_value = None
+        fake_proc.returncode = -1
+        fake_proc.pid = 999991
+
+        with (
+            patch("app.video_transcoder.subprocess.Popen", return_value=fake_proc),
+            patch("app.video_transcoder._terminate_popen") as mock_term,
+            patch("app.video_transcoder.threading.Thread.start", side_effect=RuntimeError("thread limit")),
+        ):
+            with self.assertRaisesRegex(RuntimeError, "thread limit"):
+                _run_ffmpeg(["ffmpeg", "-version"], wall_timeout=5.0)
+            mock_term.assert_called_once_with(fake_proc, close_pipes=False)
+            fake_stdout.close.assert_called_once()
+            fake_stderr.close.assert_called_once()
+            self.assertNotIn(fake_proc, [e.proc for e in get_global_process_registry()._entries.values()])
+
+        # R1-104: remux_hls_to_mp4 rejects symlinked .m3u8 root and out-of-allowed_root playlist,
+        # and passes validated resolved path directly to FFmpeg without TOCTOU re-resolve
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            iso_dir = tdir / "iso"
+            iso_dir.mkdir()
+            other_dir = tdir / "other"
+            other_dir.mkdir()
+            (other_dir / "secret.ts").write_bytes(b"SECRET")
+            real_m3u8 = other_dir / "real.m3u8"
+            real_m3u8.write_text("#EXTM3U\nsecret.ts\n", encoding="utf-8")
+
+            # Out-of-root rejected when allowed_root is specified
+            with self.assertRaisesRegex(ValueError, "隔离目录"):
+                remux_hls_to_mp4(real_m3u8, tdir / "out.mp4", allowed_root=iso_dir)
+
+            # Symlinked .m3u8 rejected
+            sym_m3u8 = iso_dir / "sym.m3u8"
+            try:
+                sym_m3u8.symlink_to(real_m3u8)
+                with self.assertRaisesRegex(ValueError, "符号链接"):
+                    remux_hls_to_mp4(sym_m3u8, tdir / "out_sym.mp4")
+            except OSError:
+                pass
+
+            # Valid in-root m3u8 passes resolved path directly to FFmpeg without calling _safe_local_ffmpeg_path on src
+            ok_m3u8 = iso_dir / "ok.m3u8"
+            ok_m3u8.write_text("#EXTM3U\nseg0.ts\n", encoding="utf-8")
+            (iso_dir / "seg0.ts").write_bytes(b"TS")
+            seen_cmds: list[list[str]] = []
+
+            def _fake_remux_run(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+                seen_cmds.append(list(cmd))
+                Path(cmd[-1]).write_bytes(b"MP4DATA")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            with (
+                patch("app.video_transcoder._require_ffmpeg", return_value=Path("ffmpeg")),
+                patch("app.video_transcoder._run_ffmpeg", side_effect=_fake_remux_run),
+            ):
+                remux_hls_to_mp4(ok_m3u8, tdir / "out_ok.mp4", allowed_root=iso_dir)
+            self.assertEqual(seen_cmds[0][seen_cmds[0].index("-i") + 1], str(ok_m3u8.resolve()))
+
+        # R1-116: _replace_with_retry retries transient PermissionError / WinError 32
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            src_r = tdir / "a.tmp"
+            dst_r = tdir / "a.mp4"
+            src_r.write_bytes(b"NEW")
+            dst_r.write_bytes(b"OLD")
+            orig_replace = os.replace
+            calls = {"n": 0}
+
+            def _flaky_replace(s: object, d: object) -> None:
+                calls["n"] += 1
+                if calls["n"] < 3:
+                    raise PermissionError("locked")
+                orig_replace(s, d)  # type: ignore[arg-type]
+
+            with (
+                patch("app.video_transcoder.os.replace", side_effect=_flaky_replace),
+                patch("app.video_transcoder.time.sleep"),
+            ):
+                _replace_with_retry(src_r, dst_r)
+            self.assertEqual(calls["n"], 3)
+            self.assertEqual(dst_r.read_bytes(), b"NEW")
+
+        # R1-117: shared monotonic wall_timeout deadline raises TimeoutExpired once expired (no per-pass reset)
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            fake_vid = tdir / "v.mp4"
+            fake_vid.write_bytes(b"MP4")
+            clock = [100.0]
+
+            def _adv_probe(*args: object, **kw: object) -> dict[str, object]:
+                clock[0] += 6.0  # Exceeds total wall_timeout=5.0
+                return {
+                    "width": 320,
+                    "height": 240,
+                    "video_codec": "hevc",
+                    "pix_fmt": "yuv420p",
+                    "audio_codec": "aac",
+                    "has_audio": True,
+                    "container": "mov,mp4",
+                    "duration_sec": 2.0,
+                }
+
+            with (
+                patch("app.video_transcoder.time.monotonic", side_effect=lambda: clock[0]),
+                patch("app.video_transcoder._require_ffmpeg", return_value=Path("ffmpeg")),
+                patch("app.video_transcoder.probe_video_info", side_effect=_adv_probe),
+                patch("app.video_transcoder._run_ffmpeg", side_effect=AssertionError("must not start encoder after deadline")),
+            ):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    ensure_webview_playable_mp4(fake_vid, wall_timeout=5.0)
+
+        # R1-118: ensure_webview_playable_mp4 does NOT treat empty container or substring "xmp4foo" as MP4
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            fake_vid = tdir / "v_ct.mp4"
+            fake_vid.write_bytes(b"DATA")
+            for bad_container in ("", "xmp4foo", "matroska,webm"):
+                fake_info = {
+                    "width": 320,
+                    "height": 240,
+                    "video_codec": "h264",
+                    "pix_fmt": "yuv420p",
+                    "audio_codec": "aac",
+                    "has_audio": True,
+                    "container": bad_container,
+                }
+                with (
+                    patch("app.video_transcoder._require_ffmpeg", return_value=Path("ffmpeg")),
+                    patch("app.video_transcoder.probe_video_info", return_value=fake_info),
+                    patch("app.video_transcoder._run_ffmpeg", return_value=subprocess.CompletedProcess([], 1, "", "no enc")) as mock_run_ct,
+                ):
+                    changed, warnings = ensure_webview_playable_mp4(fake_vid)
+                    self.assertFalse(changed)
+                    self.assertTrue(mock_run_ct.called, f"container={bad_container!r} should trigger transcode")
+                    self.assertTrue(warnings)
+
+        # R1-119: sub-millisecond GIF range rejected instead of truncating to equal -ss/-to
+        with self.assertRaisesRegex(ValueError, "0.001"):
+            _validate_gif_params(12, 480, 0.0, 1.0001, 1.0004)
+        self.assertEqual(_validate_gif_params(12, 480, 0.0, 1.000, 1.001)[3:], (1.0, 1.001))
+
+        # R1-120: clip_mp4_to_gif raises ValueError (not AssertionError) on None bounds
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            for s_arg, e_arg in ((None, 1.0), (0.0, None), (None, None)):
+                with self.assertRaises(ValueError) as none_ctx:
+                    clip_mp4_to_gif(tdir / "x.mp4", tdir / "x.gif", start_sec=s_arg, end_sec=e_arg)  # type: ignore[arg-type]
+                self.assertNotIsInstance(none_ctx.exception, AssertionError)
+
+        # R1-121: burn_caption_onto_video rolls back dst_mp4 when replacing gif_dst fails (both existing and new dst)
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+            src_v = tdir / "src.mp4"
+            src_v.write_bytes(b"SRC")
+            ov_p = tdir / "ov.png"
+            Image.new("RGBA", (320, 240), (0, 0, 0, 0)).save(ov_p, "PNG")
+            probe_stub = {"width": 320, "height": 240, "has_audio": False, "audio_codec": "", "container": "mp4"}
+
+            def _fake_burn_ffmpeg(cmd: list[str], **kw: object) -> subprocess.CompletedProcess[str]:
+                Path(cmd[-1]).write_bytes(b"NEW_MP4_BYTES")
+                return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+            def _fake_gif(mp4_p: Path, gif_out: Path, **kw: object) -> Path:
+                gif_out.write_bytes(b"GIF89a")
+                return gif_out
+
+            # Case 1: existing dst_mp4 restored to ORIGINAL_MP4 on gif replace failure
+            dst_existing = tdir / "out_exist.mp4"
+            dst_existing.write_bytes(b"ORIGINAL_MP4")
+            dst_gif1 = tdir / "out_exist.gif"
+            orig_rwr = _replace_with_retry
+
+            def _fail_on_gif(s: Path, d: Path) -> None:
+                if d == dst_gif1:
+                    raise PermissionError("gif locked")
+                orig_rwr(s, d)
+
+            with (
+                patch("app.video_transcoder._require_ffmpeg", return_value=Path("ffmpeg")),
+                patch("app.video_transcoder.probe_video_info", return_value=probe_stub),
+                patch("app.video_transcoder._run_ffmpeg", side_effect=_fake_burn_ffmpeg),
+                patch("app.video_transcoder.transcode_mp4_to_gif", side_effect=_fake_gif),
+                patch("app.video_transcoder._replace_with_retry", side_effect=_fail_on_gif),
+            ):
+                with self.assertRaises(PermissionError):
+                    burn_caption_onto_video(src_v, ov_p, dst_existing, dst_gif=dst_gif1)
+            self.assertEqual(dst_existing.read_bytes(), b"ORIGINAL_MP4")
+            self.assertFalse(dst_gif1.exists())
+
+            # Case 2: newly created dst_mp4 unlinked on gif replace failure
+            dst_new = tdir / "out_new.mp4"
+            dst_gif2 = tdir / "out_new.gif"
+
+            def _fail_on_gif2(s: Path, d: Path) -> None:
+                if d == dst_gif2:
+                    raise PermissionError("gif locked 2")
+                orig_rwr(s, d)
+
+            with (
+                patch("app.video_transcoder._require_ffmpeg", return_value=Path("ffmpeg")),
+                patch("app.video_transcoder.probe_video_info", return_value=probe_stub),
+                patch("app.video_transcoder._run_ffmpeg", side_effect=_fake_burn_ffmpeg),
+                patch("app.video_transcoder.transcode_mp4_to_gif", side_effect=_fake_gif),
+                patch("app.video_transcoder._replace_with_retry", side_effect=_fail_on_gif2),
+            ):
+                with self.assertRaises(PermissionError):
+                    burn_caption_onto_video(src_v, ov_p, dst_new, dst_gif=dst_gif2)
+            self.assertFalse(dst_new.exists())
+            self.assertFalse(dst_gif2.exists())
+
+    def test_r2_pkg02_hls_hardening_and_burn_same_dst(self) -> None:
+        from unittest.mock import patch
+        from app.video_transcoder import _validate_local_m3u8_safety, download_hls_to_local_dir
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tdir = Path(tmp)
+
+            # R2-035(a)+(b)+(c): out-of-order #EXT-X-MEDIA between #EXT-X-STREAM-INF and URI preserved,
+            # #EXT-X-KEY download capped to 64 KiB, and #EXT-X-DEFINE stripped during rewrite
+            master = tdir / "master_oo.m3u8"
+            master.write_text(
+                "#EXTM3U\n"
+                '#EXT-X-STREAM-INF:BANDWIDTH=2000000,AUDIO="aud"\n'
+                '#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="aud",NAME="Main",DEFAULT=YES,URI="audio/a.m3u8"\n'
+                "video/v.m3u8\n",
+                encoding="utf-8",
+            )
+            key_max_bytes: list[int | None] = []
+
+            def _fake_dl(url: str, out_path: Path, **kw: object) -> dict[str, object]:
+                if url.endswith("v.m3u8"):
+                    out_path.write_text(
+                        "#EXTM3U\n"
+                        '#EXT-X-DEFINE:NAME="x",VALUE="file:///etc/passwd"\n'
+                        '#EXT-X-KEY:METHOD=AES-128,URI="k.key"\n'
+                        "#EXTINF:1,\n"
+                        "seg0.ts\n"
+                        "#EXT-X-ENDLIST\n",
+                        encoding="utf-8",
+                    )
+                    return {"bytes_size": 100, "final_url": url}
+                if url.endswith("a.m3u8"):
+                    out_path.write_text("#EXTM3U\n#EXTINF:1,\na0.aac\n#EXT-X-ENDLIST\n", encoding="utf-8")
+                    return {"bytes_size": 40, "final_url": url}
+                if url.endswith("k.key"):
+                    key_max_bytes.append(kw.get("max_bytes"))  # type: ignore[arg-type]
+                    out_path.write_bytes(b"\x01" * 16)
+                    return {"bytes_size": 16, "final_url": url}
+                out_path.write_bytes(b"\x47" * 188)
+                return {"bytes_size": 188, "final_url": url}
+
+            dl_dir = tdir / "dl_oo"
+            with patch("app.cloud_media.download_media_safely", side_effect=_fake_dl):
+                lm, has_c = download_hls_to_local_dir(master, "https://cdn.example/hls/master.m3u8", dl_dir)
+            self.assertTrue(has_c)
+            self.assertTrue((dl_dir / "audio.m3u8").is_file())
+            self.assertTrue((dl_dir / "video.m3u8").is_file())
+            self.assertEqual(key_max_bytes, [64 * 1024])
+            self.assertNotIn("EXT-X-DEFINE", (dl_dir / "video.m3u8").read_text(encoding="utf-8").upper())
+            self.assertTrue(_validate_local_m3u8_safety(lm))
+
+            # R2-035(c): _validate_local_m3u8_safety rejects #EXT-X-DEFINE and {$var} syntax
+            bad_define = tdir / "bad_define.m3u8"
+            bad_define.write_text(
+                '#EXTM3U\n#EXT-X-DEFINE:NAME="x",VALUE="file:///etc/passwd"\nseg0.ts\n#EXT-X-ENDLIST\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                _validate_local_m3u8_safety(bad_define)
+
+            bad_var = tdir / "bad_var.m3u8"
+            bad_var.write_text("#EXTM3U\n#EXTINF:1,\n{$x}\n#EXT-X-ENDLIST\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                _validate_local_m3u8_safety(bad_var)
+
+            # R2-036: burn_caption_onto_video rejects dst_mp4 == dst_gif up front
+            src_v = tdir / "src.mp4"
+            src_v.write_bytes(b"SRC_MP4")
+            ov_p = tdir / "ov.png"
+            Image.new("RGBA", (64, 64), (0, 0, 0, 0)).save(ov_p, "PNG")
+            same_out = tdir / "same.mp4"
+            with patch("app.video_transcoder._require_ffmpeg", side_effect=AssertionError("must reject before ffmpeg")):
+                with self.assertRaisesRegex(ValueError, "输出动图路径不能与输出视频路径相同"):
+                    burn_caption_onto_video(src_v, ov_p, same_out, dst_gif=same_out)
+            self.assertFalse(same_out.exists())
+
+    def test_r3_pkg02_video_transcoder_regressions(self) -> None:
+        from app.video_transcoder import _DURATION_RE, _validate_local_m3u8_safety
+
+        # R3-044: _DURATION_RE is anchored to line start so Metadata title cannot spoof duration_sec
+        spoofed_stderr = (
+            "Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':\n"
+            "  Metadata:\n"
+            "    title           : Duration: 99:59:59.00\n"
+            "  Duration: 00:00:01.50, start: 0.000000, bitrate: 200 kb/s\n"
+        )
+        m_dur = _DURATION_RE.search(spoofed_stderr)
+        self.assertIsNotNone(m_dur)
+        assert m_dur is not None
+        self.assertEqual(m_dur.groups(), ("00", "00", "01.50"))
+
+        # R3-045: _validate_local_m3u8_safety allows {$ inside #EXTINF titles/comments while still rejecting URI/directives
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            (tdir / "seg_00001.ts").write_bytes(b"\x47" * 188)
+            ok_m3u8 = tdir / "ok_title_var.m3u8"
+            ok_m3u8.write_text(
+                "#EXTM3U\n"
+                "# plain comment {$ignored}\n"
+                "#EXTINF:2.0,clip {$1}\n"
+                "seg_00001.ts\n"
+                "#EXT-X-ENDLIST\n",
+                encoding="utf-8",
+            )
+            self.assertFalse(_validate_local_m3u8_safety(ok_m3u8))
+
+            bad_key_var = tdir / "bad_key_var.m3u8"
+            bad_key_var.write_text(
+                '#EXTM3U\n#EXT-X-KEY:METHOD=AES-128,URI="{$k}"\n#EXTINF:2.0,\nseg_00001.ts\n#EXT-X-ENDLIST\n',
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                _validate_local_m3u8_safety(bad_key_var)
+
+    def test_r5_pkg02_hls_cleanup_preserves_preexisting_and_handles_base_exception(self) -> None:
+        from unittest.mock import patch
+        from app.video_transcoder import _cleanup_quietly, download_hls_to_local_dir
+
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            dest = tdir / "reused_dest"
+            dest.mkdir()
+            preexisting = dest / "seg_00001.ts"
+            preexisting.write_bytes(b"KEEP_EXISTING_SEGMENT")
+
+            pl = tdir / "media.m3u8"
+            pl.write_text("#EXTM3U\n#EXTINF:1,\nseg1.ts\n#EXTINF:1,\nseg2.ts\n#EXT-X-ENDLIST\n", encoding="utf-8")
+
+            # R5-012(a): failing download_media_safely does NOT delete pre-existing seg_00001.ts
+            with patch("app.cloud_media.download_media_safely", side_effect=RuntimeError("boom")):
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    download_hls_to_local_dir(pl, "https://cdn.example/media.m3u8", dest)
+            self.assertTrue(preexisting.is_file())
+            self.assertEqual(preexisting.read_bytes(), b"KEEP_EXISTING_SEGMENT")
+
+            # R5-012(b): BaseException (KeyboardInterrupt) still cleans up newly created files while keeping pre-existing
+            call_n = [0]
+
+            def _dl_then_ki(url: str, out_path: Path, **kw: object) -> dict[str, object]:
+                del url, kw
+                call_n[0] += 1
+                if call_n[0] == 1:
+                    return {"bytes_size": 10, "final_url": "https://cdn.example/seg1.ts"}
+                out_path.write_bytes(b"PARTIAL_NEW")
+                raise KeyboardInterrupt("aborted")
+
+            with patch("app.cloud_media.download_media_safely", side_effect=_dl_then_ki):
+                with self.assertRaises(KeyboardInterrupt):
+                    download_hls_to_local_dir(pl, "https://cdn.example/media.m3u8", dest)
+            self.assertTrue(preexisting.is_file())
+            self.assertEqual(preexisting.read_bytes(), b"KEEP_EXISTING_SEGMENT")
+            self.assertFalse((dest / "seg_00002.ts").exists())
+
+            # R5-012(c): _cleanup_quietly skips symlinks/junctions
+            target_f = tdir / "real_target.txt"
+            target_f.write_text("SAFE", encoding="utf-8")
+            with patch("app.video_transcoder._is_link_or_junction", return_value=True):
+                _cleanup_quietly(target_f)
+            self.assertTrue(target_f.is_file())
 
 
 if __name__ == "__main__":

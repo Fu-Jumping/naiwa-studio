@@ -36,6 +36,12 @@ class TestSiteBuild(unittest.TestCase):
                 with Image.open(img_path) as im:
                     im.verify()
 
+            # favicon-192.png must be composited onto an opaque canvas (no transparent left-edge strip)
+            with Image.open(out_dir / "assets" / "favicon-192.png") as fav:
+                fav_rgba = fav.convert("RGBA")
+                for y in range(0, fav_rgba.height, 16):
+                    self.assertEqual(fav_rgba.getpixel((0, y))[3], 255, f"Transparent left edge in favicon-192.png at y={y}")
+
             # Verify no unresolved placeholders and no broken local references
             site_builder.verify_built_site(out_dir)
 
@@ -64,10 +70,68 @@ class TestSiteBuild(unittest.TestCase):
         if not node:
             self.skipTest("node not installed")
         js_path = REPO_ROOT / "site" / "main.js"
-        res = subprocess.run([node, "--check", str(js_path)], capture_output=True, text=True, check=False)
+        res = subprocess.run(
+            [node, "--check", str(js_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=15,
+            check=False,
+        )
         self.assertEqual(res.returncode, 0, f"JS syntax error: {res.stderr}")
 
+    def test_site_verify_placeholders_and_server_url_helpers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "site_out"
+            site_builder.build_site(out_dir)
+
+            # Legitimate nested braces in JS must NOT trip placeholder verification
+            js_path = out_dir / "main.js"
+            orig_js = js_path.read_text(encoding="utf-8")
+            js_path.write_text(orig_js + "\n/* fn({a:{b:1}}) */\n", encoding="utf-8")
+            site_builder.verify_built_site(out_dir)
+
+            # Unresolved {{TOKEN}} placeholder MUST still fail verification
+            js_path.write_text(orig_js + "\n/* {{UNRESOLVED_TOKEN}} */\n", encoding="utf-8")
+            with self.assertRaises(ValueError):
+                site_builder.verify_built_site(out_dir)
+            js_path.write_text(orig_js, encoding="utf-8")
+
+            # Port 0 binds an ephemeral port and IPv6 host formats with brackets
+            import http.client
+            import http.server
+            import threading
+
+            orig_ext_map = dict(http.server.SimpleHTTPRequestHandler.extensions_map)
+            with site_builder._create_site_server(out_dir, host="127.0.0.1", port=0) as httpd:
+                bound_host, bound_port = httpd.server_address[:2]
+                self.assertGreater(int(bound_port), 0)
+                self.assertEqual(site_builder._format_site_url(str(bound_host), int(bound_port)), f"http://{bound_host}:{bound_port}/")
+
+                # R3-057: .webp assets must be served as image/webp without mutating stdlib extensions_map
+                srv_thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+                srv_thread.start()
+                try:
+                    webp_rel = next((out_dir / "assets").rglob("*.webp")).relative_to(out_dir).as_posix()
+                    conn = http.client.HTTPConnection(str(bound_host), int(bound_port), timeout=5)
+                    try:
+                        conn.request("GET", f"/{webp_rel}")
+                        resp = conn.getresponse()
+                        resp.read()
+                        self.assertEqual(resp.status, 200)
+                        self.assertEqual(resp.headers.get_content_type(), "image/webp")
+                    finally:
+                        conn.close()
+                finally:
+                    httpd.shutdown()
+                    srv_thread.join(timeout=2.0)
+
+            self.assertEqual(http.server.SimpleHTTPRequestHandler.extensions_map, orig_ext_map)
+            self.assertEqual(site_builder._format_site_url("::1", 4173), "http://[::1]:4173/")
+
     def test_site_i18n_keys_complete_and_out_dir_safety(self) -> None:
+        import json
         import re
 
         html = (REPO_ROOT / "site" / "index.html").read_text(encoding="utf-8")
@@ -78,10 +142,37 @@ class TestSiteBuild(unittest.TestCase):
             for pair in attr_spec.split(","):
                 html_keys.add(pair.split(":")[1].strip())
 
-        zh_block = js.split("zh: {", 1)[1].split("    },\n    en: {", 1)[0]
-        en_block = js.split("    en: {", 1)[1].split("    },\n  };", 1)[0]
-        zh_keys = set(re.findall(r'"([^"]+)":', zh_block))
-        en_keys = set(re.findall(r'"([^"]+)":', en_block))
+        node = shutil.which("node")
+        zh_keys: set[str]
+        en_keys: set[str]
+        if node:
+            i18n_match = re.search(r"const\s+I18N\s*=\s*(\{.*?\n\s*\});", js, re.DOTALL)
+            self.assertIsNotNone(i18n_match, "Could not locate I18N object literal in site/main.js")
+            script = (
+                'const appVersion = "0.0.0";\n'
+                f"const I18N = {i18n_match.group(1)};\n"
+                "console.log(JSON.stringify({ zh: Object.keys(I18N.zh), en: Object.keys(I18N.en) }));\n"
+            )
+            res = subprocess.run(
+                [node, "-e", script],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, f"Failed to parse I18N via node: {res.stderr}")
+            parsed = json.loads(res.stdout)
+            zh_keys = set(parsed["zh"])
+            en_keys = set(parsed["en"])
+        else:
+            zh_match = re.search(r"\bzh\s*:\s*\{(.*?)\n\s*\}\s*,\s*\ben\s*:\s*\{", js, re.DOTALL)
+            en_match = re.search(r"\ben\s*:\s*\{(.*?)\n\s*\}\s*,?\s*\n\s*\};", js, re.DOTALL)
+            self.assertIsNotNone(zh_match)
+            self.assertIsNotNone(en_match)
+            zh_keys = set(re.findall(r'^\s*"([^"]+)"\s*:', zh_match.group(1), re.MULTILINE))
+            en_keys = set(re.findall(r'^\s*"([^"]+)"\s*:', en_match.group(1), re.MULTILINE))
 
         self.assertEqual(html_keys - zh_keys, set(), f"Missing zh i18n keys: {html_keys - zh_keys}")
         self.assertEqual(html_keys - en_keys, set(), f"Missing en i18n keys: {html_keys - en_keys}")

@@ -76,10 +76,6 @@
     if (host && toast.parentElement !== host) {
       host.appendChild(toast);
     }
-    // Tag toast when #studio-error-card is visible in the main window (CSS docks toast bottom-right to avoid overlap)
-    const errCard = $("#studio-error-card");
-    const shouldAvoid = !topDlg && errCard && !errCard.hidden;
-    toast.dataset.avoidErrorCard = shouldAvoid ? "true" : "false";
     toast.style.marginBlockStart = "";
 
     if (toastItems.length === 0) {
@@ -240,37 +236,66 @@
     else if ($("#sr-live")) $("#sr-live").textContent = cleanMsg;
   }
 
+  function _ensureInlineModalErrorStructure(el, elId) {
+    let icon = el.querySelector(":scope > i.ph-warning-circle");
+    if (!icon) {
+      icon = document.createElement("i");
+      icon.className = "ph ph-warning-circle";
+      icon.setAttribute("aria-hidden", "true");
+      el.prepend(icon);
+    }
+    let msgSpan = el.querySelector(".dialog-inline-error-msg");
+    if (!msgSpan) {
+      msgSpan = document.createElement("span");
+      msgSpan.className = "dialog-inline-error-msg";
+      icon.after(msgSpan);
+    }
+    let actions = el.querySelector(".dialog-inline-error-actions");
+    if (!actions) {
+      actions = document.createElement("div");
+      actions.className = "dialog-inline-error-actions";
+      el.appendChild(actions);
+    }
+    let closeBtn = actions.querySelector("[data-dismiss-inline-error]");
+    if (!closeBtn) {
+      closeBtn = document.createElement("button");
+      closeBtn.type = "button";
+      closeBtn.className = "icon-btn icon-btn-sm icon-btn-bordered";
+      closeBtn.dataset.dismissInlineError = elId;
+      closeBtn.setAttribute("aria-label", "关闭错误提示");
+      closeBtn.innerHTML = '<i class="ph ph-x" aria-hidden="true"></i>';
+      closeBtn.addEventListener("click", () => clearInlineModalError(elId));
+      actions.appendChild(closeBtn);
+    }
+    return { msgSpan, actions, closeBtn };
+  }
+
   function setInlineModalError(elId, message, { actionLabel = "", onAction = null, retryLabel = "", onRetry = null } = {}) {
     const el = document.getElementById(elId);
     if (!el) return;
-    el.textContent = "";
-    const msgSpan = document.createElement("span");
-    msgSpan.style.flex = "1";
+    const { msgSpan, actions, closeBtn } = _ensureInlineModalErrorStructure(el, elId);
     msgSpan.textContent = String(message || "");
-    el.appendChild(msgSpan);
+    actions.querySelectorAll('[data-dyn-inline-btn="1"]').forEach((btn) => btn.remove());
+    const staticSettingsBtn = actions.querySelector("[data-inline-error-settings]");
+    if (staticSettingsBtn) staticSettingsBtn.hidden = true;
     if (retryLabel && typeof onRetry === "function") {
       const rBtn = document.createElement("button");
       rBtn.type = "button";
       rBtn.className = "mini-action-btn";
+      rBtn.dataset.dynInlineBtn = "1";
       rBtn.textContent = retryLabel;
       rBtn.addEventListener("click", onRetry);
-      el.appendChild(rBtn);
+      actions.insertBefore(rBtn, closeBtn);
     }
     if (actionLabel && typeof onAction === "function") {
       const aBtn = document.createElement("button");
       aBtn.type = "button";
       aBtn.className = "mini-action-btn";
+      aBtn.dataset.dynInlineBtn = "1";
       aBtn.textContent = actionLabel;
       aBtn.addEventListener("click", onAction);
-      el.appendChild(aBtn);
+      actions.insertBefore(aBtn, closeBtn);
     }
-    const closeBtn = document.createElement("button");
-    closeBtn.type = "button";
-    closeBtn.className = "icon-btn icon-btn-sm";
-    closeBtn.setAttribute("aria-label", "关闭错误提示");
-    closeBtn.innerHTML = '<i class="ph ph-x" aria-hidden="true"></i>';
-    closeBtn.addEventListener("click", () => clearInlineModalError(elId));
-    el.appendChild(closeBtn);
     el.hidden = false;
   }
 
@@ -278,7 +303,11 @@
     const el = document.getElementById(elId);
     if (!el) return;
     el.hidden = true;
-    el.textContent = "";
+    const msgSpan = el.querySelector(".dialog-inline-error-msg");
+    if (msgSpan) msgSpan.textContent = "";
+    el.querySelectorAll('[data-dyn-inline-btn="1"]').forEach((btn) => btn.remove());
+    const staticSettingsBtn = el.querySelector("[data-inline-error-settings]");
+    if (staticSettingsBtn) staticSettingsBtn.hidden = true;
   }
 
   function restoreToastHost() {
@@ -287,9 +316,6 @@
     if (!toast || !region) return;
     const topDlg = _getEffectiveTopmostDialog();
     const host = topDlg || region;
-    const errCard = $("#studio-error-card");
-    const shouldAvoid = !topDlg && errCard && !errCard.hidden;
-    toast.dataset.avoidErrorCard = shouldAvoid ? "true" : "false";
     if (toast.parentElement !== host) {
       const wasOpen = toast.matches(":popover-open");
       host.appendChild(toast);
@@ -321,6 +347,15 @@
       (Boolean(state?.isApplyingCaption) ||
         (typeof isApplyingCaption !== "undefined" && Boolean(isApplyingCaption)))
     ) {
+      return Promise.resolve();
+    }
+    if (
+      dialog.id === "custom-char-dialog" &&
+      !opts?.force &&
+      typeof isSavingCustomChar !== "undefined" &&
+      Boolean(isSavingCustomChar)
+    ) {
+      showToast("正在保存自创角色，请稍候完成后再关闭");
       return Promise.resolve();
     }
     if (matchMedia("(prefers-reduced-motion: reduce)").matches || !canTransitionDisplay()) {
@@ -355,6 +390,17 @@
         ) {
           e.preventDefault();
           e.stopImmediatePropagation();
+          showToast("正在合成配字，请稍候完成后再关闭");
+          return;
+        }
+        if (
+          dialog.id === "custom-char-dialog" &&
+          typeof isSavingCustomChar !== "undefined" &&
+          Boolean(isSavingCustomChar)
+        ) {
+          e.preventDefault();
+          e.stopImmediatePropagation();
+          showToast("正在保存自创角色，请稍候完成后再关闭");
           return;
         }
         if (typeof isImeConfirmGuardActive === "function" && isImeConfirmGuardActive(e, document.activeElement)) {

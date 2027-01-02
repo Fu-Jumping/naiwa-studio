@@ -21,6 +21,10 @@ class _FakeWindow:
         self.minimized = False
         self.maximized = False
         self.destroyed = False
+        self.exposed_functions: list[object] = []
+
+    def expose(self, *funcs: object) -> None:
+        self.exposed_functions.extend(funcs)
 
     def minimize(self) -> None:
         self.minimized = True
@@ -165,15 +169,17 @@ class TestDesktopPackaging(unittest.TestCase):
             pwin = _PickerWindow()
             api.attach(pwin)
             try:
-                import webview as real_webview  # type: ignore[import-not-found]
+                import webview.util as real_webview_util  # type: ignore[import-not-found]
                 selected = api.pick_qil_file()
-                parse_fn = getattr(getattr(real_webview, "util", None), "parse_file_type", None)
+                self.assertTrue(pwin.captured_file_types, "pick_qil_file() must pass non-empty file_types")
+                parse_fn = getattr(real_webview_util, "parse_file_type", None)
                 if callable(parse_fn):
                     for ft in pwin.captured_file_types:
                         parse_fn(ft)
             except ImportError:
                 with mock.patch.dict(sys.modules, {"webview": fake_webview}):
                     selected = api.pick_qil_file()
+                self.assertTrue(pwin.captured_file_types, "pick_qil_file() must pass non-empty file_types")
             self.assertEqual(selected, "C:\\qwen-image-local\\qil.exe")
             if os.name == "nt":
                 self.assertTrue(any("(*.exe)" in ft for ft in pwin.captured_file_types), f"Bad filter: {pwin.captured_file_types}")
@@ -190,6 +196,9 @@ class TestDesktopPackaging(unittest.TestCase):
                 srv.server_close()
 
         # --- M10: start.py loads .env NAIWA_DATA_DIR BEFORE calling get_default_data_dir() ---
+        from app.process_registry import get_global_process_registry
+
+        self.addCleanup(get_global_process_registry().reset_for_testing)
         with tempfile.TemporaryDirectory() as tmp_env:
             app_root = Path(tmp_env) / "app"
             app_root.mkdir()
@@ -238,9 +247,30 @@ class TestDesktopPackaging(unittest.TestCase):
         self.assertIn("longPathAware", raw)
 
         if os.name == "nt":
-            mode = win_native_frame.enable_per_monitor_dpi_awareness()
+            import subprocess
+
+            probe = (
+                "from app import win_native_frame; "
+                "mode = win_native_frame.enable_per_monitor_dpi_awareness(); "
+                "queried = win_native_frame.query_process_dpi_awareness(); "
+                "print(f'{mode}|{queried}')"
+            )
+            res = subprocess.run(
+                [sys.executable, "-B", "-c", probe],
+                cwd=str(REPO_ROOT),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=15,
+                check=False,
+            )
+            self.assertEqual(res.returncode, 0, f"DPI probe subprocess failed: {res.stderr}")
+            parts = res.stdout.strip().splitlines()[-1].split("|")
+            self.assertEqual(len(parts), 2, f"Unexpected DPI probe output: {res.stdout!r}")
+            mode, queried = parts
             self.assertIn(mode, ("per_monitor_v2", "per_monitor"))
-            self.assertEqual(win_native_frame.query_process_dpi_awareness(), mode)
+            self.assertEqual(queried, mode)
 
     def test_sdcpp_picker_and_bundle_license_notices(self) -> None:
         import types
@@ -615,7 +645,7 @@ class TestDesktopPackaging(unittest.TestCase):
             self.assertNotIn("ffmpeg", footer.lower())
 
         build_src = (REPO_ROOT / "build_desktop.py").read_text(encoding="utf-8")
-        self.assertIn("REPO_ROOT / 'presets'", build_src)
+        self.assertRegex(build_src, r"""REPO_ROOT\s*/\s*['"]presets['"]""")
         self.assertNotIn('DIST_APP_DIR / "ffmpeg"', build_src)
         self.assertNotIn("ffmpeg.exe", build_src)
 
@@ -712,6 +742,19 @@ class TestDesktopPackaging(unittest.TestCase):
         self.assertIn("file_types", kw)
         if os.name == "nt":
             self.assertTrue(any("*.exe" in ft for ft in kw["file_types"]))
+
+    def test_desktop_pick_lora_file(self) -> None:
+        import desktop
+
+        with tempfile.TemporaryDirectory() as tmp:
+            api = desktop.DesktopWindowAPI(data_dir=Path(tmp))
+            with mock.patch.object(api, "_pick_single_file", return_value=r"D:\models\naiwa_char.safetensors") as m_pick:
+                picked = api.pick_lora_file()
+        self.assertEqual(picked, r"D:\models\naiwa_char.safetensors")
+        m_pick.assert_called_once()
+        kw = m_pick.call_args.kwargs
+        self.assertIn("file_types", kw)
+        self.assertTrue(any("*.safetensors" in ft for ft in kw["file_types"]))
 
     def test_quit_confirmation_blocks_and_allows_close_and_closing_event(self) -> None:
         from app.process_registry import get_global_process_registry
@@ -1089,7 +1132,7 @@ class TestDesktopPackaging(unittest.TestCase):
                 def _confirm(_summary: dict) -> bool:
                     dialog_calls.append(threading.current_thread().name)
                     dialog_entered.set()
-                    release_dialog.wait(timeout=3.0)
+                    release_dialog.wait(timeout=10.0)
                     return choice
 
                 srv = _LocalFakeServer({"video": 1})
@@ -1107,11 +1150,13 @@ class TestDesktopPackaging(unittest.TestCase):
                     t1 = threading.Thread(target=lambda: results.__setitem__("closing", api.handle_closing()), name="closing-event")
                     t2 = threading.Thread(target=lambda: results.__setitem__("close", api.close()), name="api-close")
                     t1.start()
-                    self.assertTrue(dialog_entered.wait(timeout=3.0))
+                    self.assertTrue(dialog_entered.wait(timeout=10.0))
                     t2.start()
                     release_dialog.set()
-                    t1.join(timeout=3.0)
-                    t2.join(timeout=3.0)
+                    t1.join(timeout=10.0)
+                    t2.join(timeout=10.0)
+                    self.assertFalse(t1.is_alive(), "closing-event thread did not finish")
+                    self.assertFalse(t2.is_alive(), "api-close thread did not finish")
 
                     self.assertEqual(len(dialog_calls), 1, f"Expected 1 dialog, got {dialog_calls}")
                     self.assertEqual(results["closing"], choice)
@@ -1402,7 +1447,15 @@ class TestDesktopPackaging(unittest.TestCase):
         m = re.search(r'-c "(import importlib\.metadata[^"]+)"', text)
         self.assertIsNotNone(m, "Could not locate embedded dependency check in 启动NaiwaStudio.bat")
         assert m is not None
-        res = subprocess.run([sys.executable, "-c", m.group(1)], capture_output=True, text=True, check=False)
+        res = subprocess.run(
+            [sys.executable, "-c", m.group(1)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
         self.assertEqual(res.returncode, 0, f"Embedded BAT dep check failed: {res.stderr}")
 
         # On Windows, execute the actual BAT script via cmd.exe inside a folder containing spaces & parens
@@ -1424,7 +1477,7 @@ class TestDesktopPackaging(unittest.TestCase):
                 env = os.environ.copy()
                 env["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{env.get('PATH', '')}"
                 r_browser = subprocess.run(
-                    ["cmd.exe", "/c", str(tdir / "启动NaiwaStudio.bat"), "--browser", "--port", "9000", "--no-browser"],
+                    ["cmd.exe", "/d", "/c", str(tdir / "启动NaiwaStudio.bat"), "--browser", "--port", "9000", "--no-browser"],
                     input="\r\n",
                     text=True,
                     capture_output=True,
@@ -1432,13 +1485,33 @@ class TestDesktopPackaging(unittest.TestCase):
                     errors="replace",
                     env=env,
                     cwd=str(tdir),
+                    timeout=30,
                     check=False,
                 )
                 self.assertEqual(r_browser.returncode, 42, f"BAT --browser failed: {r_browser.stdout}\n{r_browser.stderr}")
                 self.assertIn("START_OK ['--port', '9000', '--no-browser']", r_browser.stdout)
 
-                r_default = subprocess.run(
-                    ["cmd.exe", "/c", str(tdir / "启动NaiwaStudio.bat")],
+                # R1-329: --browser after other flags, >9 args preserved, and --debug routed to desktop.py
+                r_browser_late = subprocess.run(
+                    [
+                        "cmd.exe",
+                        "/d",
+                        "/c",
+                        str(tdir / "启动NaiwaStudio.bat"),
+                        "--port",
+                        "9000",
+                        "--browser",
+                        "a1",
+                        "a2",
+                        "a3",
+                        "a4",
+                        "a5",
+                        "a6",
+                        "a7",
+                        "a8",
+                        "a9",
+                        "a10",
+                    ],
                     input="\r\n",
                     text=True,
                     capture_output=True,
@@ -1446,6 +1519,60 @@ class TestDesktopPackaging(unittest.TestCase):
                     errors="replace",
                     env=env,
                     cwd=str(tdir),
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(r_browser_late.returncode, 42, f"BAT late --browser failed: {r_browser_late.stdout}\n{r_browser_late.stderr}")
+                self.assertIn("a10", r_browser_late.stdout)
+                self.assertNotIn("--browser", r_browser_late.stdout)
+
+                # R2-071: --browser --debug fails cleanly with Chinese error (rc=1)
+                r_conflict = subprocess.run(
+                    ["cmd.exe", "/d", "/c", str(tdir / "启动NaiwaStudio.bat"), "--browser", "--debug"],
+                    input="\r\n",
+                    text=True,
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                    cwd=str(tdir),
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(r_conflict.returncode, 1, f"BAT --browser --debug should exit 1: {r_conflict.stdout}\n{r_conflict.stderr}")
+                self.assertIn("不能与 --browser 同时使用", r_conflict.stdout)
+                self.assertNotIn("START_OK", r_conflict.stdout)
+                self.assertNotIn("DESKTOP_OK", r_conflict.stdout)
+
+                # R2-071: cmd metacharacters like --bad^|x are rejected cleanly without executing `x`
+                bat_quoted = str(tdir / "启动NaiwaStudio.bat")
+                r_inject = subprocess.run(
+                    f'cmd.exe /d /c ""{bat_quoted}" --browser --bad^|x"',
+                    input="\r\n",
+                    text=True,
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                    cwd=str(tdir),
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(r_inject.returncode, 1, f"BAT injection should exit 1: {r_inject.stdout}\n{r_inject.stderr}")
+                self.assertNotIn("is not recognized", r_inject.stderr)
+                self.assertNotIn("START_OK", r_inject.stdout)
+                self.assertNotIn("DESKTOP_OK", r_inject.stdout)
+
+                r_default = subprocess.run(
+                    ["cmd.exe", "/d", "/c", str(tdir / "启动NaiwaStudio.bat")],
+                    input="\r\n",
+                    text=True,
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                    cwd=str(tdir),
+                    timeout=30,
                     check=False,
                 )
                 import importlib.util
@@ -1455,6 +1582,21 @@ class TestDesktopPackaging(unittest.TestCase):
                     self.assertIn("DESKTOP_OK []", r_default.stdout)
                     # Non-zero desktop.py exit must NEVER fall through to start.py
                     self.assertNotIn("START_OK", r_default.stdout)
+
+                    r_debug = subprocess.run(
+                        ["cmd.exe", "/d", "/c", str(tdir / "启动NaiwaStudio.bat"), "--debug", "--port", "18766"],
+                        input="\r\n",
+                        text=True,
+                        capture_output=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        env=env,
+                        cwd=str(tdir),
+                        timeout=30,
+                        check=False,
+                    )
+                    self.assertEqual(r_debug.returncode, 43, f"BAT --debug failed: {r_debug.stdout}\n{r_debug.stderr}")
+                    self.assertIn("DESKTOP_OK ['--debug', '--port', '18766']", r_debug.stdout)
                 else:
                     self.assertEqual(r_default.returncode, 42, f"BAT default failed: {r_default.stdout}\n{r_default.stderr}")
                     self.assertIn("START_OK []", r_default.stdout)
@@ -1473,6 +1615,7 @@ class TestDesktopPackaging(unittest.TestCase):
                     errors="replace",
                     env=env,
                     cwd=str(tdir),
+                    timeout=30,
                     check=False,
                 )
                 self.assertEqual(r_neg.returncode, 42, f"Negative crash exit should fall back to start.py: {r_neg.stdout}\n{r_neg.stderr}")
@@ -1779,7 +1922,6 @@ class TestDesktopPackaging(unittest.TestCase):
 
     def test_wave3_js_bridge_isolation_and_edge_hardening(self) -> None:
         import ctypes
-        import inspect
         import io
         import shutil
         import subprocess
@@ -1792,19 +1934,17 @@ class TestDesktopPackaging(unittest.TestCase):
         registry = get_global_process_registry()
         self.addCleanup(registry.reset_for_testing)
 
-        # 1. JS bridge exposes ONLY the 14 allowlisted methods and blocks internal/private traversal
+        # 1. R2-087: _expose_js_bridge + _LockedEmptyJSAPI expose ONLY the 15 allowlisted functions and block traversal
         with tempfile.TemporaryDirectory() as tmp:
             api = desktop.DesktopWindowAPI(data_dir=Path(tmp))
             win = _FakeWindow()
             api.attach(win)
-            bridge = desktop._create_js_bridge(api)
+            empty_api = desktop._LockedEmptyJSAPI()
+            self.assertEqual(dir(empty_api), [])
+            self.assertTrue(desktop._expose_js_bridge(win, api))
+            exposed_map = {fn.__name__: fn for fn in win.exposed_functions}
 
-            exposed = sorted(
-                name
-                for name in dir(bridge)
-                if not name.startswith("_")
-                and (inspect.ismethod(getattr(bridge, name)) or inspect.isfunction(getattr(bridge, name)))
-            )
+            exposed = sorted(exposed_map.keys())
             self.assertEqual(
                 exposed,
                 [
@@ -1835,9 +1975,10 @@ class TestDesktopPackaging(unittest.TestCase):
                 "_run_graceful_shutdown_once",
                 "_destroy_window_once",
             ):
-                self.assertFalse(hasattr(bridge, forbidden_attr), f"JS bridge must not expose {forbidden_attr}")
-            self.assertTrue(bridge.is_desktop())
-            self.assertTrue(bridge.minimize())
+                self.assertFalse(hasattr(empty_api, forbidden_attr), f"Locked empty JS API must not expose {forbidden_attr}")
+                self.assertNotIn(forbidden_attr, exposed_map)
+            self.assertTrue(exposed_map["is_desktop"]())
+            self.assertTrue(exposed_map["minimize"]())
             self.assertTrue(win.minimized)
 
             # Non-string args and percent-encoded control chars are rejected safely
@@ -2061,6 +2202,7 @@ class TestDesktopPackaging(unittest.TestCase):
                     errors="replace",
                     env=env,
                     cwd=str(Path(tmp)),
+                    timeout=30,
                     check=False,
                 )
                 self.assertEqual(r_sp.returncode, 42, f"Special path BAT failed: {r_sp.stdout}\n{r_sp.stderr}")
@@ -2072,10 +2214,11 @@ class TestDesktopPackaging(unittest.TestCase):
         import re
         import threading
 
-        # 1. Verify _create_js_bridge blocks dunder/__globals__/__builtins__/__class__ traversal
+        # 1. R2-087: Verify _LockedEmptyJSAPI & _expose_js_bridge functions block dunder/__globals__/__builtins__/__class__ traversal
         with tempfile.TemporaryDirectory() as tmp:
             api = desktop.DesktopWindowAPI(data_dir=Path(tmp))
-            bridge = desktop._create_js_bridge(api)
+            empty_api = desktop._LockedEmptyJSAPI()
+            exposed_funcs = {fn.__name__: fn for fn in desktop._create_js_bridge_functions(api)}
 
             def _resolve_nested(obj: object, path: str) -> object:
                 cur: object = obj
@@ -2107,7 +2250,11 @@ class TestDesktopPackaging(unittest.TestCase):
                 "is_desktop.__self__.__class__",
             )
             for attack in traversal_attacks:
-                self.assertIsNone(_resolve_nested(bridge, attack), f"Bridge must block traversal: {attack}")
+                self.assertIsNone(_resolve_nested(empty_api, attack), f"_LockedEmptyJSAPI must block traversal: {attack}")
+            for fn in exposed_funcs.values():
+                for g_attr in ("get", "update", "pop", "clear", "__getitem__"):
+                    self.assertIsNone(getattr(fn.__globals__, g_attr, None))
+                self.assertIsNone(_resolve_nested(fn, "__globals__.__builtins__.get"))
 
             # When real pywebview is installed (Windows & Ubuntu CI), verify live inject_pywebview & js_bridge_call
             try:
@@ -2170,10 +2317,27 @@ class TestDesktopPackaging(unittest.TestCase):
                     "is_desktop.__closure__.__repr__",
                     "is_desktop.__class__.__base__.__subclasses__",
                 )
-                for attack in live_attacks:
-                    eval_ev.clear()
-                    wu.js_bridge_call(win, attack, [{"_confirm_quit_cb": "PWNED", "_serializable": False}], "atk")
-                    self.assertFalse(eval_ev.wait(0.03), f"Live js_bridge_call executed attack: {attack}")
+                spawned_threads: list[threading.Thread] = []
+                real_thread_cls = getattr(wu, "Thread", threading.Thread)
+
+                def _tracking_thread(*args: object, **kwargs: object) -> threading.Thread:
+                    t = real_thread_cls(*args, **kwargs)
+                    spawned_threads.append(t)
+                    return t
+
+                patch_target = (wu, "Thread") if hasattr(wu, "Thread") else (threading, "Thread")
+                with mock.patch.object(*patch_target, side_effect=_tracking_thread):
+                    for attack in live_attacks:
+                        eval_ev.clear()
+                        wu.js_bridge_call(win, attack, [{"_confirm_quit_cb": "PWNED", "_serializable": False}], "atk")
+                for t in spawned_threads:
+                    t.join(timeout=3.0)
+                    self.assertFalse(t.is_alive(), f"Bridge attack thread hung: {t.name}")
+                self.assertEqual(
+                    len(eval_js_calls),
+                    1,
+                    f"Live js_bridge_call executed attack(s): {eval_js_calls[1:]}",
+                )
                 self.assertIs(desktop._confirm_quit_cb, orig_cb)
                 self.assertNotIn("_serializable", win._functions["is_desktop"].__dict__)
 
@@ -2238,6 +2402,767 @@ class TestDesktopPackaging(unittest.TestCase):
             ["orig", "apply_min_size", "set_window_pos", "refresh_layout"],
         )
         self.assertEqual(events_log[1], ("apply_min_size", 144))
+
+    def test_r1_deadlock_shutdown_sync_probe_error_release_url_and_staging(self) -> None:
+        import json
+        import threading
+        import time
+        import build_desktop
+        from app.process_registry import get_global_process_registry
+
+        registry = get_global_process_registry()
+        self.addCleanup(registry.reset_for_testing)
+
+        # 1. R1-268: handle_closing() returns False immediately when api.close() holds _close_in_flight before dialog depth > 0
+        registry.reset_for_testing()
+        confirm_entered = threading.Event()
+        ui_invoke_ready = threading.Event()
+
+        class _BusySrv:
+            def __init__(self) -> None:
+                self.shutdown_calls = 0
+
+            def get_active_tasks_summary(self) -> dict:
+                return {"video": 1}
+
+            def shutdown_workers(self, timeout: float = 3.0, *, seal_registry: bool = False) -> None:
+                self.shutdown_calls += 1
+
+        def _blocking_confirm(_summary: dict) -> bool:
+            confirm_entered.set()
+            # Wait until simulated UI thread has finished handle_closing() and runs our queued Invoke delegate
+            self.assertTrue(ui_invoke_ready.wait(timeout=5.0), "UI thread deadlocked before running Invoke")
+            return True
+
+        with tempfile.TemporaryDirectory() as tmp:
+            srv = _BusySrv()
+            api = desktop.DesktopWindowAPI(
+                data_dir=Path(tmp),
+                server=srv,
+                confirm_quit_cb=_blocking_confirm,
+                persist_grace_sec=0.0,
+            )
+            win = _FakeWindow()
+            api.attach(win)
+            close_res: list[bool] = []
+            t_close = threading.Thread(target=lambda: close_res.append(api.close()), name="r1-268-close")
+            t_close.start()
+            self.assertTrue(confirm_entered.wait(timeout=5.0))
+            # _ui_confirm_dialog_depth is still 0, simulating the window before form.Invoke executes _show_modal
+            self.assertEqual(api._ui_confirm_dialog_depth, 0)
+            self.assertIs(api.handle_closing(), False)
+            ui_invoke_ready.set()
+            t_close.join(timeout=5.0)
+            self.assertFalse(t_close.is_alive(), "api.close() deadlocked")
+            self.assertEqual(close_res, [True])
+            self.assertTrue(win.destroyed)
+            self.assertEqual(srv.shutdown_calls, 1)
+
+        # 2. R1-294: second caller of _run_graceful_shutdown_once blocks until owner finishes shutdown
+        registry.reset_for_testing()
+        sw_entered = threading.Event()
+        sw_release = threading.Event()
+        sw_done = threading.Event()
+
+        class _SlowShutdownSrv:
+            def __init__(self) -> None:
+                self.calls = 0
+                self.saw_seal = False
+
+            def shutdown_workers(self, timeout: float = 3.0, *, seal_registry: bool = False) -> None:
+                self.calls += 1
+                self.saw_seal = seal_registry
+                sw_entered.set()
+                sw_release.wait(timeout=5.0)
+                sw_done.set()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ssrv = _SlowShutdownSrv()
+            api_sd = desktop.DesktopWindowAPI(data_dir=Path(tmp), server=ssrv, persist_grace_sec=0.0)
+            second_returned = threading.Event()
+            t_owner = threading.Thread(target=lambda: api_sd._run_graceful_shutdown_once(timeout=2.0))
+            t_waiter = threading.Thread(
+                target=lambda: (api_sd._run_graceful_shutdown_once(timeout=2.0), second_returned.set())
+            )
+            t_owner.start()
+            self.assertTrue(sw_entered.wait(timeout=5.0))
+            t_waiter.start()
+            self.assertFalse(second_returned.wait(timeout=0.15), "Waiter returned before owner finished shutdown")
+            sw_release.set()
+            t_owner.join(timeout=5.0)
+            t_waiter.join(timeout=5.0)
+            self.assertFalse(t_owner.is_alive())
+            self.assertFalse(t_waiter.is_alive())
+            self.assertTrue(sw_done.is_set())
+            self.assertTrue(second_returned.is_set())
+            self.assertEqual(ssrv.calls, 1)
+            self.assertTrue(ssrv.saw_seal)
+
+        # 3. R1-293: _query_active_tasks_summary logs fallback errors and doesn't cut grace wait short
+        registry.reset_for_testing()
+        shutdown_at: list[float] = []
+
+        class _BrokenProbeSrv:
+            def get_active_tasks_summary(self) -> dict:
+                raise RuntimeError("transient summary failure")
+
+            def shutdown_workers(self, timeout: float = 3.0, *, seal_registry: bool = False) -> None:
+                shutdown_at.append(time.monotonic())
+
+        with self.assertLogs("naiwa.desktop", level="WARNING") as cm:
+            t0 = time.monotonic()
+            desktop._graceful_shutdown_server(_BrokenProbeSrv(), timeout=1.0, persist_grace_sec=0.15)
+        self.assertEqual(len(shutdown_at), 1)
+        self.assertGreaterEqual(shutdown_at[0] - t0, 0.12)
+        self.assertTrue(cm.output)
+
+        # 4. R1-318: open_release_page rejects malformed IPv6 URL and double-encoded traversal/backslash
+        with tempfile.TemporaryDirectory() as tmp:
+            api_url = desktop.DesktopWindowAPI(data_dir=Path(tmp))
+            with mock.patch("desktop.webbrowser.open", return_value=True) as m_open:
+                for bad in (
+                    "https://[bad",
+                    "https://github.com/Fu-Jumping/naiwa-studio/releases/%252e%252e/other",
+                    "https://github.com/Fu-Jumping/naiwa-studio/releases/tag/v1%255cfoo",
+                    "https://github.com:443/Fu-Jumping/naiwa-studio/releases/latest",
+                ):
+                    self.assertFalse(api_url.open_release_page(bad), f"Should reject {bad!r}")
+                m_open.assert_not_called()
+
+        # 5. R1-317: _stage_runtime_assets enforces is_relative_to + preserves subpaths; build_exe rejects os.pathsep
+        with tempfile.TemporaryDirectory() as tmp:
+            fake_repo = Path(tmp) / "repo"
+            (fake_repo / "assets" / "showcase" / "sub").mkdir(parents=True)
+            (fake_repo / "assets" / "showcase" / "sub" / "ok.png").write_bytes(b"PNG")
+            (fake_repo / "presets").mkdir(parents=True)
+            (fake_repo / "presets" / "styles.json").write_text(
+                json.dumps({"styles": [{"sample_image": "assets/showcase/sub/ok.png"}]}),
+                encoding="utf-8",
+            )
+            staged = build_desktop._stage_runtime_assets(fake_repo, Path(tmp) / "stage_ok")
+            self.assertTrue((staged / "showcase" / "sub" / "ok.png").is_file())
+
+            (fake_repo / "presets" / "styles.json").write_text(
+                json.dumps({"styles": [{"sample_image": "assets/showcase/../../escape.png"}]}),
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                build_desktop._stage_runtime_assets(fake_repo, Path(tmp) / "stage_bad")
+
+            bad_assets = Path(tmp) / f"bad{os.pathsep}dir"
+            with (
+                mock.patch.object(build_desktop, "ensure_app_icon", return_value=Path(tmp) / "a.ico"),
+                mock.patch.object(build_desktop, "_stage_runtime_assets", return_value=bad_assets),
+                self.assertRaises(ValueError),
+            ):
+                build_desktop.build_exe(no_bundle_qil=True, no_bundle_sdcpp=True)
+
+    def test_r2_desktop_win_frame_build_start_and_visual_regression(self) -> None:
+        import ctypes
+        import io
+        import subprocess
+        import threading
+        import types
+        import zipfile
+        import build_desktop
+        import start as launcher
+        from app.process_registry import get_global_process_registry
+        from tools.visual_regression import run as vr_run
+
+        registry = get_global_process_registry()
+        self.addCleanup(registry.reset_for_testing)
+
+        # 1. R2-081: WinForms helpers never access form.Handle when IsHandleCreated is False
+        class _UncreatedForm:
+            IsDisposed = False
+            Disposing = False
+            InvokeRequired = False
+            IsHandleCreated = False
+
+            @property
+            def Handle(self):
+                raise AssertionError("form.Handle must not be read before IsHandleCreated")
+
+        with (
+            mock.patch.object(os, "name", "nt"),
+            mock.patch.object(win_native_frame, "get_winforms_instance", return_value=_UncreatedForm()),
+        ):
+            w = _FakeWindow()
+            self.assertFalse(win_native_frame.begin_native_drag(w))
+            self.assertFalse(win_native_frame.begin_native_resize(w, "top"))
+            self.assertEqual(win_native_frame.get_window_hwnd(w), 0)
+            self.assertEqual(win_native_frame.invoke_on_window_ui_thread(w, lambda hwnd: hwnd), (True, 0))
+            self.assertIsNone(win_native_frame.query_native_maximized(w))
+
+        # 2. R2-082: install_native_frameless_snap checks GetLastError when orig == 0
+        if os.name == "nt":
+            class _HandleObj:
+                def __init__(self, val: int) -> None:
+                    self._v = val
+
+                def ToInt64(self) -> int:
+                    return self._v
+
+            class _ReadyForm:
+                IsDisposed = False
+                Disposing = False
+                InvokeRequired = False
+                IsHandleCreated = True
+
+                def __init__(self, val: int) -> None:
+                    self.Handle = _HandleObj(val)
+
+            fake_hwnd_ok = 0x771122
+            fake_hwnd_err = 0x771133
+            self.addCleanup(lambda: win_native_frame._ACTIVE_HOOKS.pop(fake_hwnd_ok, None))
+            self.addCleanup(lambda: win_native_frame._ACTIVE_HOOKS.pop(fake_hwnd_err, None))
+            fake_u32 = mock.Mock()
+            fake_u32.GetWindowLongW.return_value = 0
+            fake_dwm = mock.Mock()
+            with (
+                mock.patch.object(win_native_frame, "_configure_win32_apis", return_value=(fake_u32, fake_dwm)),
+                mock.patch.object(win_native_frame, "_set_wndproc", return_value=0),
+                mock.patch.object(ctypes, "get_last_error", return_value=0),
+                mock.patch.object(win_native_frame, "get_winforms_instance", return_value=_ReadyForm(fake_hwnd_ok)),
+            ):
+                self.assertTrue(win_native_frame.install_native_frameless_snap(_FakeWindow()))
+                self.assertIn(fake_hwnd_ok, win_native_frame._ACTIVE_HOOKS)
+            with (
+                mock.patch.object(win_native_frame, "_configure_win32_apis", return_value=(fake_u32, fake_dwm)),
+                mock.patch.object(win_native_frame, "_set_wndproc", return_value=0),
+                mock.patch.object(ctypes, "get_last_error", return_value=5),
+                mock.patch.object(win_native_frame, "get_winforms_instance", return_value=_ReadyForm(fake_hwnd_err)),
+            ):
+                self.assertFalse(win_native_frame.install_native_frameless_snap(_FakeWindow()))
+                self.assertNotIn(fake_hwnd_err, win_native_frame._ACTIVE_HOOKS)
+
+        # 3. R2-083: build_desktop 4 fixes
+        self.assertEqual(
+            build_desktop._RUNTIME_SHOWCASE_REF_RE.findall('x="assets/showcase/sub/card.png"'),
+            ["assets/showcase/sub/card.png"],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            # (a) fetch_thirdparty_binaries skips disabled downloads
+            qil_buf = io.BytesIO()
+            with zipfile.ZipFile(qil_buf, "w") as zf:
+                zf.writestr("qil.exe", b"MZqil")
+            seen_dl_urls: list[str] = []
+
+            def _spy_dl(url, dest, exp_bytes, label):
+                seen_dl_urls.append(url)
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                dest.write_bytes(qil_buf.getvalue())
+                return "0" * 64
+
+            with mock.patch.object(build_desktop, "_download_verified_zip", side_effect=_spy_dl):
+                fq, fs = build_desktop.fetch_thirdparty_binaries(tp / "tp1", want_qil=True, want_sdcpp=False)
+            self.assertIsNotNone(fq)
+            self.assertIsNone(fs)
+            self.assertEqual(len(seen_dl_urls), 1)
+            self.assertIn("qil", seen_dl_urls[0])
+
+            # (c) ensure_app_icon does not reuse stale ICON_OUT when src_png != ICON_SRC
+            custom_png = tp / "custom.png"
+            Image.new("RGB", (64, 64), (10, 200, 30)).save(custom_png, "PNG")
+            out_ico = tp / "out.ico"
+            Image.new("RGB", (64, 64), (200, 10, 10)).save(out_ico, "ICO", sizes=[(16, 16), (24, 24), (32, 32), (48, 48), (64, 64), (128, 128), (256, 256)])
+            os.utime(custom_png, (1000, 1000))
+            with mock.patch.object(build_desktop, "ICON_OUT", out_ico):
+                old_bytes = out_ico.read_bytes()
+                build_desktop.ensure_app_icon(src_png=custom_png, dst_ico=out_ico)
+                self.assertNotEqual(out_ico.read_bytes(), old_bytes)
+
+            # (d) _stage_runtime_assets refuses symlink/junction target
+            with mock.patch.object(build_desktop, "_is_link_or_junction", return_value=True):
+                with self.assertRaises(ValueError):
+                    build_desktop._stage_runtime_assets(REPO_ROOT, tp / "link_stage")
+
+        # 4. R2-085: _destroy_window_once resets _destroy_dispatched when destroy() raises transiently
+        with tempfile.TemporaryDirectory() as tmp:
+            class _FlakyDestroyWin(_FakeWindow):
+                def __init__(self) -> None:
+                    super().__init__()
+                    self.attempts = 0
+
+                def destroy(self) -> None:
+                    self.attempts += 1
+                    if self.attempts == 1:
+                        raise RuntimeError("transient destroy failure")
+                    self.destroyed = True
+
+            api = desktop.DesktopWindowAPI(data_dir=Path(tmp))
+            fwin = _FlakyDestroyWin()
+            api.attach(fwin)
+            with self.assertLogs("naiwa.desktop", level="WARNING"):
+                self.assertTrue(api.close())
+            self.assertFalse(fwin.destroyed)
+            self.assertTrue(api.close())
+            self.assertEqual(fwin.attempts, 2)
+            self.assertTrue(fwin.destroyed)
+
+        # 5. R2-086: POSIX open_data_folder detaches & reaps child cleanly
+        with tempfile.TemporaryDirectory() as tmp:
+            api = desktop.DesktopWindowAPI(data_dir=Path(tmp))
+            fake_proc = mock.Mock()
+            reaped = threading.Event()
+            fake_proc.wait.side_effect = lambda: (reaped.set(), 0)[1]
+            with (
+                mock.patch.object(desktop.os, "name", "posix"),
+                mock.patch.object(desktop.sys, "platform", "linux"),
+                mock.patch.object(desktop.subprocess, "Popen", return_value=fake_proc) as m_popen,
+            ):
+                self.assertTrue(api.open_data_folder())
+            self.assertTrue(reaped.wait(timeout=2.0))
+            _, pkw = m_popen.call_args
+            self.assertEqual(pkw.get("stdin"), subprocess.DEVNULL)
+            self.assertEqual(pkw.get("stdout"), subprocess.DEVNULL)
+            self.assertEqual(pkw.get("stderr"), subprocess.DEVNULL)
+            self.assertTrue(pkw.get("start_new_session"))
+            self.assertTrue(pkw.get("close_fds"))
+
+        # 6. R2-087: _create_js_bridge removed & desktop.main() errors cleanly if window lacks expose()
+        self.assertFalse(hasattr(desktop, "_create_js_bridge"))
+        registry.reset_for_testing()
+
+        class _NoExposeWin:
+            uid = "no_expose"
+            events = mock.Mock()
+
+        class _QuickSrv87:
+            server_address = ("127.0.0.1", 18792)
+
+            def __init__(self) -> None:
+                self._stop = threading.Event()
+
+            def serve_forever(self) -> None:
+                self._stop.wait(timeout=2.0)
+
+            def shutdown(self) -> None:
+                self._stop.set()
+
+            def shutdown_workers(self, timeout: float = 3.0) -> None:
+                return None
+
+            def server_close(self) -> None:
+                self._stop.set()
+
+        fw_noexp = types.ModuleType("webview")
+        fw_noexp.settings = {}
+        fw_noexp.create_window = lambda **_kw: _NoExposeWin()
+        fw_noexp.start = lambda **_kw: None
+        with tempfile.TemporaryDirectory() as tmp:
+            app_root = Path(tmp) / "app"
+            dd = Path(tmp) / "data"
+            app_root.mkdir()
+            with (
+                mock.patch.dict(sys.modules, {"webview": fw_noexp}),
+                mock.patch.object(desktop, "get_resource_root", return_value=app_root),
+                mock.patch.object(desktop, "get_app_dir", return_value=app_root),
+                mock.patch.object(desktop, "get_default_data_dir", return_value=dd),
+                mock.patch.object(desktop, "get_dotenv_candidates", return_value=[]),
+                mock.patch.object(desktop, "_create_desktop_server", return_value=_QuickSrv87()),
+                mock.patch.object(desktop, "_report_fatal_error") as m_fatal,
+            ):
+                rc_noexp = desktop.main([])
+        self.assertEqual(rc_noexp, 1)
+        m_fatal.assert_called_once()
+        self.assertIn("window.expose", m_fatal.call_args[0][0])
+
+        # 7. R2-090: resolve_port rejects 8_765 / +8765; dotenv rejects unclosed quote & trailing junk
+        with mock.patch.dict(os.environ, {"NAIWA_PORT": "8_765"}, clear=False):
+            with self.assertRaises(ValueError):
+                launcher.resolve_port(None, default_port=8765)
+        with mock.patch.dict(os.environ, {"NAIWA_PORT": "+8765"}, clear=False):
+            with self.assertRaises(ValueError):
+                launcher.resolve_port(None, default_port=8765)
+        with mock.patch.object(sys, "stderr", io.StringIO()), self.assertLogs("naiwa.startup", level="WARNING"):
+            parsed_env = launcher.parse_dotenv_text(
+                'UNCLOSED="C:\\dir\\"\n'
+                'TRAILING="abc"garbage\n'
+                'UNQUOTED_WIN=C:\\qwen-image-local\\qil.exe\n'
+                'OK_COMMENT="abc" # inline comment\n'
+            )
+        self.assertNotIn("UNCLOSED", parsed_env)
+        self.assertNotIn("TRAILING", parsed_env)
+        self.assertEqual(parsed_env["UNQUOTED_WIN"], r"C:\qwen-image-local\qil.exe")
+        self.assertEqual(parsed_env["OK_COMMENT"], "abc")
+
+        # 8. R2-091: start.main() seals process registry even if server.shutdown_workers raises
+        registry.reset_for_testing()
+
+        class _BoomShutdownSrv:
+            server_address = ("127.0.0.1", 19998)
+            closed = False
+
+            def serve_forever(self) -> None:
+                return None
+
+            def shutdown_workers(self, timeout: float = 3.0) -> None:
+                raise RuntimeError("shutdown_workers boom")
+
+            def server_close(self) -> None:
+                self.closed = True
+
+        boom_srv = _BoomShutdownSrv()
+        with tempfile.TemporaryDirectory() as tmp:
+            app_root = Path(tmp) / "app"
+            app_root.mkdir()
+            with (
+                mock.patch.object(launcher, "get_resource_root", return_value=app_root),
+                mock.patch.object(launcher, "get_app_dir", return_value=app_root),
+                mock.patch.object(launcher, "get_default_data_dir", return_value=Path(tmp) / "data"),
+                mock.patch.object(launcher, "get_dotenv_candidates", return_value=[]),
+                mock.patch.object(launcher, "create_server", return_value=boom_srv),
+            ):
+                rc_start = launcher.main(["--port", "0", "--no-browser"])
+        self.assertEqual(rc_start, 0)
+        self.assertTrue(boom_srv.closed)
+        self.assertTrue(registry.is_sealed())
+
+        # 9. R2-093: visual_regression/run.py non-dry-run refuses to run StudioStorage when lock is held
+        with tempfile.TemporaryDirectory() as tmp:
+            dd_lock = Path(tmp) / "locked_studio_data"
+            dd_lock.mkdir()
+            held_lock = desktop._SingleInstanceLock(dd_lock)
+            self.assertTrue(held_lock.acquire())
+            try:
+                err_buf = io.StringIO()
+                with (
+                    mock.patch.object(vr_run, "get_default_data_dir", return_value=dd_lock),
+                    mock.patch.object(vr_run, "StudioStorage", side_effect=AssertionError("must not construct StudioStorage while locked")),
+                    mock.patch.object(sys, "stderr", err_buf),
+                ):
+                    rc_vr = vr_run.main(["--limit", "1", "--out", str(Path(tmp) / "vr_out")])
+                self.assertEqual(rc_vr, 1)
+                self.assertIn("正在使用数据目录", err_buf.getvalue())
+            finally:
+                held_lock.release()
+
+    def test_r3_visual_regression_and_bat_embedded_quotes(self) -> None:
+        import shutil
+        import subprocess
+        from tools.visual_regression import run as vr_run
+
+        # 1. R3-058: _render_compare_html never renders green "提示词一致" when current or previous run errored
+        h_both_err = vr_run._render_compare_html(
+            {"runId": "r2", "cases": [{"id": "c1", "items": [{"label": "a", "instruction": "", "error": "boom2"}]}]},
+            Path("r1"),
+            {"runId": "r1", "cases": [{"id": "c1", "items": [{"label": "a", "instruction": "", "error": "boom1"}]}]},
+        )
+        self.assertNotIn("提示词一致", h_both_err)
+        self.assertIn("存在失败", h_both_err)
+
+        h_prev_err = vr_run._render_compare_html(
+            {"runId": "r2", "cases": [{"id": "c1", "items": [{"label": "a", "instruction": "same", "image": "ok.png"}]}]},
+            Path("r1"),
+            {"runId": "r1", "cases": [{"id": "c1", "items": [{"label": "a", "instruction": "same", "error": "prev_err"}]}]},
+        )
+        self.assertNotIn("提示词一致", h_prev_err)
+        self.assertIn("上一轮存在失败", h_prev_err)
+
+        h_both_ok = vr_run._render_compare_html(
+            {"runId": "r2", "cases": [{"id": "c1", "items": [{"label": "a", "instruction": "same", "image": "ok2.png"}]}]},
+            Path("r1"),
+            {"runId": "r1", "cases": [{"id": "c1", "items": [{"label": "a", "instruction": "same", "image": "ok1.png"}]}]},
+        )
+        self.assertIn("提示词一致", h_both_ok)
+
+        # 2. R3-059: visual_regression cloud_ref passes data_dir=storage.data_dir to CloudRefBackend
+        with tempfile.TemporaryDirectory() as tmp:
+            tp = Path(tmp)
+            dd = tp / "vr_data"
+            out_dir = tp / "vr_out"
+            captured_cloud_kwargs: list[dict[str, object]] = []
+
+            class _FakeCloudRefBackend:
+                def __init__(self, settings, *, tmp_dir=None, data_dir=None) -> None:
+                    captured_cloud_kwargs.append({"tmp_dir": tmp_dir, "data_dir": data_dir})
+
+                def generate(self, *_a, **_kw):
+                    raise RuntimeError("stop after init")
+
+            with (
+                mock.patch.object(vr_run, "get_default_data_dir", return_value=dd),
+                mock.patch.object(vr_run, "CloudRefBackend", _FakeCloudRefBackend),
+            ):
+                rc_59 = vr_run.main(["--channel", "cloud_ref", "--limit", "0", "--out", str(out_dir)])
+            self.assertEqual(rc_59, 0)
+            self.assertEqual(len(captured_cloud_kwargs), 1)
+            self.assertEqual(captured_cloud_kwargs[0]["data_dir"], dd.resolve())
+
+        # 3. R3-060: 启动NaiwaStudio.bat rejects embedded double quotes cleanly with rc=1 & Chinese message (no rc=255 crash)
+        if sys.platform == "win32":
+            bat_src = REPO_ROOT / "启动NaiwaStudio.bat"
+            with tempfile.TemporaryDirectory(prefix="naiwa_r3_bat_") as tmp:
+                tdir = Path(tmp)
+                bat = tdir / "启动NaiwaStudio.bat"
+                shutil.copy2(bat_src, bat)
+                shutil.copy2(REPO_ROOT / "requirements.txt", tdir / "requirements.txt")
+                (tdir / "start.py").write_text(
+                    "import sys; print('START_OK', sys.argv[1:]); raise SystemExit(42)\n",
+                    encoding="utf-8",
+                )
+                (tdir / "desktop.py").write_text(
+                    "import sys; print('DESKTOP_OK', sys.argv[1:]); raise SystemExit(43)\n",
+                    encoding="utf-8",
+                )
+                env = os.environ.copy()
+                env["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{env.get('PATH', '')}"
+
+                bad_cmds = [
+                    ("embed_ab", f'cmd.exe /d /c ""{bat}" --a"b"'),
+                    ("embed_browser", f'cmd.exe /d /c ""{bat}" "--bro"wser"'),
+                    ("embed_dbl_port", f'cmd.exe /d /c ""{bat}" ""--port=9000"'),
+                    ("embed_pwn", f'cmd.exe /d /c ""{bat}" --a"b&echo PWN_SP2"'),
+                    ("embed_eq", f'cmd.exe /d /c ""{bat}" --browser --a=b"c"'),
+                    ("direct_embed", [str(bat), '--a"b']),
+                ]
+                for label, cmd in bad_cmds:
+                    r_bad = subprocess.run(
+                        cmd,
+                        input="\r\n",
+                        text=True,
+                        capture_output=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        env=env,
+                        cwd=str(tdir),
+                        timeout=30,
+                        check=False,
+                    )
+                    self.assertEqual(
+                        r_bad.returncode,
+                        1,
+                        f"[{label}] expected rc=1, got {r_bad.returncode}: out={r_bad.stdout!r} err={r_bad.stderr!r}",
+                    )
+                    self.assertIn("启动参数包含不支持的特殊字符", r_bad.stdout, f"[{label}] missing Chinese error: {r_bad.stdout!r}")
+                    self.assertNotIn("PWN_SP2", r_bad.stdout, f"[{label}] command injection detected!")
+                    self.assertNotIn("START_OK", r_bad.stdout)
+                    self.assertNotIn("DESKTOP_OK", r_bad.stdout)
+
+                # R2-095 routing & cleanly quoted valid args remain intact
+                r_port = subprocess.run(
+                    f'cmd.exe /d /c ""{bat}" --port 9000"',
+                    input="\r\n",
+                    text=True,
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                    cwd=str(tdir),
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(r_port.returncode, 42, f"BAT --port 9000 failed: {r_port.stdout}\n{r_port.stderr}")
+                self.assertIn("START_OK ['--port', '9000']", r_port.stdout)
+
+                r_quoted_ok = subprocess.run(
+                    f'cmd.exe /d /c ""{bat}" "--browser" "--port=9000""',
+                    input="\r\n",
+                    text=True,
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                    cwd=str(tdir),
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(r_quoted_ok.returncode, 42, f"BAT quoted args failed: {r_quoted_ok.stdout}\n{r_quoted_ok.stderr}")
+                self.assertIn("START_OK ['--port=9000']", r_quoted_ok.stdout)
+
+    def test_r4_final_seal_close_pipes_and_bat_cmdline_guard(self) -> None:
+        import shutil
+        import subprocess
+        import start as launcher
+        from app.process_registry import get_global_process_registry
+
+        registry = get_global_process_registry()
+        self.addCleanup(registry.reset_for_testing)
+
+        # 1. R4-006: desktop._graceful_shutdown_server() and start.main() pass close_pipes=False on final seal
+        registry.reset_for_testing()
+        with mock.patch.object(registry, "seal_and_terminate_all") as m_desk_seal:
+            desktop._graceful_shutdown_server(None, timeout=0.5, persist_grace_sec=0.0)
+        m_desk_seal.assert_called_once_with(grace_sec=1.0, close_pipes=False)
+
+        registry.reset_for_testing()
+
+        class _NoopSrv:
+            server_address = ("127.0.0.1", 19997)
+            closed = False
+
+            def serve_forever(self) -> None:
+                return None
+
+            def shutdown_workers(self, timeout: float = 3.0, *, seal_registry: bool = False) -> None:
+                return None
+
+            def server_close(self) -> None:
+                self.closed = True
+
+        noop_srv = _NoopSrv()
+        with tempfile.TemporaryDirectory() as tmp:
+            app_root = Path(tmp) / "app"
+            app_root.mkdir()
+            with (
+                mock.patch.object(launcher, "get_resource_root", return_value=app_root),
+                mock.patch.object(launcher, "get_app_dir", return_value=app_root),
+                mock.patch.object(launcher, "get_default_data_dir", return_value=Path(tmp) / "data"),
+                mock.patch.object(launcher, "get_dotenv_candidates", return_value=[]),
+                mock.patch.object(launcher, "create_server", return_value=noop_srv),
+                mock.patch.object(registry, "seal_and_terminate_all") as m_start_seal,
+            ):
+                rc_st = launcher.main(["--port", "0", "--no-browser"])
+        self.assertEqual(rc_st, 0)
+        self.assertTrue(noop_srv.closed)
+        m_start_seal.assert_called_once_with(grace_sec=1.0, close_pipes=False)
+
+        # 2. R4-044: 启动NaiwaStudio.bat CMDCMDLINE guard handles ,;= delimiters, leading space/@/call, and chained segments
+        if sys.platform == "win32":
+            bat_src = REPO_ROOT / "启动NaiwaStudio.bat"
+            with tempfile.TemporaryDirectory(prefix="naiwa_r4_bat_") as tmp:
+                tdir = Path(tmp)
+                bat = tdir / "启动NaiwaStudio.bat"
+                shutil.copy2(bat_src, bat)
+                shutil.copy2(REPO_ROOT / "requirements.txt", tdir / "requirements.txt")
+                (tdir / "start.py").write_text(
+                    "import sys; print('START_OK', sys.argv[1:]); raise SystemExit(42)\n",
+                    encoding="utf-8",
+                )
+                (tdir / "desktop.py").write_text(
+                    "import sys; print('DESKTOP_OK', sys.argv[1:]); raise SystemExit(43)\n",
+                    encoding="utf-8",
+                )
+                env = os.environ.copy()
+                env["PATH"] = f"{Path(sys.executable).parent}{os.pathsep}{env.get('PATH', '')}"
+
+                bad_r4_cmds = [
+                    ("comma_bad", f'cmd.exe /d /c ""{bat}",--a"b"'),
+                    ("semi_bad", f'cmd.exe /d /c ""{bat}";--a"b"'),
+                    ("eq_bad", f'cmd.exe /d /c ""{bat}"=--a"b"'),
+                    ("lead_space_bad", f'cmd.exe /d /c "  "{bat}" --a"b"'),
+                    ("at_prefix_bad", f'cmd.exe /d /c "@"{bat}" --a"b"'),
+                    ("at_call_bad", f'cmd.exe /d /c "@call "{bat}" --a"b"'),
+                    ("echo_amp_bad", f'cmd.exe /d /c "echo HI & "{bat}" --a"b"'),
+                    ("cd_and_bad", f'cmd.exe /d /c "cd /d "{tdir}" && 启动NaiwaStudio.bat --a"b"'),
+                    ("chain_second_bad", f'cmd.exe /d /c ""{bat}" --port=9000 & "{bat}" --a"b"'),
+                    ("pipe_bad", f'cmd.exe /d /c "echo HI | "{bat}" --a"b"'),
+                ]
+                for label, cmd in bad_r4_cmds:
+                    r_bad = subprocess.run(
+                        cmd,
+                        input="\r\n\r\n",
+                        text=True,
+                        capture_output=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        env=env,
+                        cwd=str(tdir),
+                        timeout=30,
+                        check=False,
+                    )
+                    self.assertEqual(
+                        r_bad.returncode,
+                        1,
+                        f"[{label}] expected rc=1, got {r_bad.returncode}: out={r_bad.stdout!r} err={r_bad.stderr!r}",
+                    )
+                    self.assertIn(
+                        "启动参数包含不支持的特殊字符",
+                        r_bad.stdout,
+                        f"[{label}] missing Chinese error: {r_bad.stdout!r}",
+                    )
+                    self.assertNotIn("START_OK", r_bad.stdout, f"[{label}] must not run start.py")
+                    self.assertNotIn("DESKTOP_OK", r_bad.stdout, f"[{label}] must not run desktop.py")
+
+                # Valid comma/semicolon-delimited invocations and wrapper `call` continue working cleanly
+                for label, cmd in (
+                    ("comma_ok", f'cmd.exe /d /c ""{bat}",--port=9000"'),
+                    ("semi_ok", f'cmd.exe /d /c ""{bat}";--port=9000"'),
+                    ("if_ok", f'cmd.exe /d /c "if 1==1 "{bat}" --port=9000"'),
+                    ("if_paren_ok", f'cmd.exe /d /c "if 1==1 ("{bat}" --port=9000)"'),
+                    ("for_ok", 'cmd.exe /d /c "for %i in (1) do 启动NaiwaStudio.bat --port=9000"'),
+                    ("caret_call_ok", 'cmd.exe /d /c "c^all 启动NaiwaStudio.bat --port=9000"'),
+                ):
+                    r_ok = subprocess.run(
+                        cmd,
+                        input="\r\n",
+                        text=True,
+                        capture_output=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        env=env,
+                        cwd=str(tdir),
+                        timeout=30,
+                        check=False,
+                    )
+                    self.assertEqual(
+                        r_ok.returncode,
+                        42,
+                        f"[{label}] expected rc=42, got {r_ok.returncode}: out={r_ok.stdout!r} err={r_ok.stderr!r}",
+                    )
+                    self.assertIn("START_OK ['--port', '9000']", r_ok.stdout)
+
+                # R5-039: caret-escaped and if/for-prefixed direct cmd.exe /d /c invocations are rejected cleanly (rc=1, no injection, no rc=255)
+                bad_r5_cmds = [
+                    ("caret_call", 'cmd.exe /d /c "c^all 启动NaiwaStudio.bat a"=="a" echo PWN_CARETCALL & rem "', "PWN_CARETCALL"),
+                    ("caret_bat", 'cmd.exe /d /c "^启动NaiwaStudio.bat a"=="a" echo PWN_CARETBAT & rem "', "PWN_CARETBAT"),
+                    ("caret_qbat", f'cmd.exe /d /c "^"{bat}^" a"=="a" echo PWN_QCARET & rem "', "PWN_QCARET"),
+                    ("echo_caret", 'cmd.exe /d /c "echo hi & ^启动NaiwaStudio.bat a"=="a" echo PWN_ECHOCARET & rem "', "PWN_ECHOCARET"),
+                    ("if_eq", 'cmd.exe /d /c "if 1==1 启动NaiwaStudio.bat a"=="a" echo PWN_IF & rem "', "PWN_IF"),
+                    ("if_exist", f'cmd.exe /d /c "if exist "{bat}" "{bat}" a"=="a" echo PWN_IFEX & rem "', "PWN_IFEX"),
+                    ("for_do", 'cmd.exe /d /c "for %i in (1) do 启动NaiwaStudio.bat a"=="a" echo PWN_FOR & rem "', "PWN_FOR"),
+                    ("if_embed_q", f'cmd.exe /d /c if 1==1 "{bat}" --a"b"', "START_OK"),
+                ]
+                for label, cmd, forbidden in bad_r5_cmds:
+                    r_bad = subprocess.run(
+                        cmd,
+                        input="\r\n\r\n",
+                        text=True,
+                        capture_output=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        env=env,
+                        cwd=str(tdir),
+                        timeout=30,
+                        check=False,
+                    )
+                    self.assertEqual(
+                        r_bad.returncode,
+                        1,
+                        f"[{label}] expected rc=1, got {r_bad.returncode}: out={r_bad.stdout!r} err={r_bad.stderr!r}",
+                    )
+                    self.assertIn(
+                        "启动参数包含不支持的特殊字符",
+                        r_bad.stdout,
+                        f"[{label}] missing Chinese error: {r_bad.stdout!r}",
+                    )
+                    after_banner = r_bad.stdout.split("启动中...", 1)[-1]
+                    self.assertNotIn(
+                        forbidden,
+                        after_banner,
+                        f"[{label}] command injection output detected: {after_banner!r}",
+                    )
+                    self.assertNotIn("START_OK", r_bad.stdout, f"[{label}] must not run start.py")
+                    self.assertNotIn("DESKTOP_OK", r_bad.stdout, f"[{label}] must not run desktop.py")
+
+                wrapper = tdir / "wrap.bat"
+                wrapper.write_text(f'@echo off\r\ncall "{bat}" --port=9000\r\n', encoding="utf-8")
+                r_wrap = subprocess.run(
+                    f'cmd.exe /d /c ""{wrapper}""',
+                    input="\r\n",
+                    text=True,
+                    capture_output=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=env,
+                    cwd=str(tdir),
+                    timeout=30,
+                    check=False,
+                )
+                self.assertEqual(r_wrap.returncode, 42, f"Wrapper call failed: {r_wrap.stdout}\n{r_wrap.stderr}")
+                self.assertIn("START_OK ['--port', '9000']", r_wrap.stdout)
 
 
 if __name__ == "__main__":

@@ -13,13 +13,13 @@ description: Nawa（Naiwa Studio 奶蛙抽象梗图生成开源项目）项目�
 
 ```text
 nawa/
-├── presets/            # V2 预设配置（schema_version: 2.0；variants / styles / scenes / actions / outfits / params）
+├── presets/            # V2 预设配置（schema_version: 2.0；variants / styles / scenes / actions / outfits / params / image_models / video_models）
 ├── app/                # 后端服务（含滚动日志、更新检查）、五层编译器、多通道引擎、后期配字与拆分式零构建前端（web/js/, web/css/）
 ├── desktop.py          # 原生无边框桌面窗口入口（pywebview）
 ├── build_desktop.py    # Windows 独立 .exe 与带版本号绿色便携压缩包（附 .sha256）打包脚本
 ├── start.py            # 一键启动入口（含 .env 加载）
 ├── 启动NaiwaStudio.bat # Windows 双击启动脚本
-├── requirements.txt    # 核心运行依赖（Pillow, requests）
+├── requirements.txt    # 核心运行依赖（Pillow, requests, PySocks, truststore, brotli, zstandard）
 ├── requirements-desktop.txt # 桌面窗口与打包依赖（pywebview, PyInstaller）
 ├── docs/               # 中文优先的技术架构、预设规格与新手上手指南
 ├── tools/              # 辅助开发工具（如出图对照组 visual_regression/）

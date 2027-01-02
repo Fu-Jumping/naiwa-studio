@@ -6,8 +6,10 @@ run replacement, orphan media cleanup, EXIF/alpha-safe uploads, and lock-free ZI
 
 from __future__ import annotations
 
+from collections import Counter
 import copy
 import datetime as _dt
+import inspect
 import io
 import ipaddress
 import json
@@ -30,7 +32,6 @@ from typing import Any, Callable
 from PIL import Image, ImageChops, ImageOps, UnidentifiedImageError
 
 from app.captioner import (
-    VALID_CAPTION_STYLES,
     is_caption_active,
     normalize_caption_config,
     render_caption_overlay_assets,
@@ -278,6 +279,119 @@ def _is_masked_secret_placeholder(val: str) -> bool:
     return clean == "***" or clean.startswith("****")
 
 
+def _canonical_url_key(url: str) -> tuple[str, str | None, str | None, str, int, str, str, str] | None:
+    """Canonical URL key normalizing scheme/host case, trailing dot, default port, and trailing slash."""
+    raw = str(url or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        scheme = (parsed.scheme or "").strip().lower()
+        host = (parsed.hostname or "").strip().rstrip(".").lower()
+        raw_port = parsed.port
+    except ValueError:
+        return None
+    if not scheme or not host or raw_port == 0:
+        return None
+    if raw_port is not None:
+        eff_port = raw_port
+    elif scheme == "https":
+        eff_port = 443
+    elif scheme == "http":
+        eff_port = 80
+    else:
+        eff_port = -1
+    return (
+        scheme,
+        parsed.username,
+        parsed.password,
+        host,
+        eff_port,
+        (parsed.path or "").rstrip("/"),
+        parsed.query or "",
+        parsed.fragment or "",
+    )
+
+
+def _same_canonical_url(a: str, b: str) -> bool:
+    ka = _canonical_url_key(a)
+    kb = _canonical_url_key(b)
+    if ka is not None and kb is not None:
+        return ka == kb
+    sa = str(a or "").strip().rstrip("/")
+    sb = str(b or "").strip().rstrip("/")
+    return bool(sa) and sa == sb
+
+
+def _backup_echo_url_key(
+    url: str,
+) -> tuple[str, str | None, str | None, str, int, str, tuple[tuple[str, str], ...], str] | None:
+    """Normalized URL key for host-switch stale-backup echo detection (IPv6 & query-order/key-case invariant)."""
+    raw = str(url or "").strip()
+    if not raw:
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        scheme = (parsed.scheme or "").strip().lower()
+        host = (parsed.hostname or "").strip().rstrip(".").lower()
+        raw_port = parsed.port
+    except ValueError:
+        return None
+    if not scheme or not host or raw_port == 0:
+        return None
+    try:
+        host = ipaddress.ip_address(host).compressed
+    except ValueError:
+        pass
+    if raw_port is not None:
+        eff_port = raw_port
+    elif scheme == "https":
+        eff_port = 443
+    elif scheme == "http":
+        eff_port = 80
+    else:
+        eff_port = -1
+    norm_query = tuple(
+        sorted((k.lower(), v) for k, v in urllib.parse.parse_qsl(parsed.query or "", keep_blank_values=True))
+    )
+    return (
+        scheme,
+        parsed.username,
+        parsed.password,
+        host,
+        eff_port,
+        (parsed.path or "").rstrip("/"),
+        norm_query,
+        parsed.fragment or "",
+    )
+
+
+def _same_backup_echo_url(a: str, b: str) -> bool:
+    for lhs, rhs in ((a, b), (_mask_url_secret_query(a), _mask_url_secret_query(b))):
+        ka = _backup_echo_url_key(lhs)
+        kb = _backup_echo_url_key(rhs)
+        if ka is not None and kb is not None:
+            if ka == kb:
+                return True
+        else:
+            sa = str(lhs or "").strip().rstrip("/")
+            sb = str(rhs or "").strip().rstrip("/")
+            if sa and sa == sb:
+                return True
+    return False
+
+
+def _same_header_dict_ci(a: dict[str, str], b: dict[str, str]) -> bool:
+    """Case-insensitive HTTP header-name equality (RFC 9110), safe for case-colliding keys."""
+    if a == b:
+        return True
+    if len(a) != len(b):
+        return False
+    return Counter((str(k).lower(), v) for k, v in a.items()) == Counter(
+        (str(k).lower(), v) for k, v in b.items()
+    )
+
+
 def _mask_url_secret_query(raw_url: str) -> str:
     """Redact `?key=...` / `?api_key=...` / `?token=...` values in URLs exposed via public settings."""
     clean = (raw_url or "").strip()
@@ -365,10 +479,21 @@ def _restore_masked_url_query_secrets(new_url: str, old_url: str) -> str:
 
 
 def _normalize_ref_url(raw: str) -> str:
-    clean = urllib.parse.unquote(str(raw or "")).strip().lstrip("/").replace("\\", "/")
+    clean = urllib.parse.unquote(str(raw or "")).strip().replace("\\", "/").lstrip("/")
     if os.name == "nt":
         clean = clean.lower()
     return clean
+
+
+def _is_safe_custom_char_id(raw_id: Any) -> bool:
+    if not isinstance(raw_id, str):
+        return False
+    cid = raw_id.strip()
+    if not cid or cid != raw_id or cid in (".", ".."):
+        return False
+    if any(ch in cid for ch in ("/", "\\", ":", "\x00")):
+        return False
+    return True
 
 
 def _is_link_or_junction(path: Path | os.PathLike[str] | str) -> bool:
@@ -391,15 +516,22 @@ def _is_link_or_junction(path: Path | os.PathLike[str] | str) -> bool:
 
 def _unlink_link_or_junction(path: Path) -> None:
     """Remove a symlink or Windows NTFS junction itself without touching its target."""
+    s = os.fspath(path)
     isjunction = getattr(os.path, "isjunction", None)
     if isjunction is not None:
         try:
-            if isjunction(os.fspath(path)):
+            if isjunction(s):
                 path.rmdir()
                 return
         except OSError:
             pass
-    path.unlink(missing_ok=True)
+    try:
+        path.unlink(missing_ok=True)
+    except PermissionError:
+        if os.name == "nt" and os.path.islink(s):
+            path.rmdir()
+            return
+        raise
 
 
 def _check_json_depth(obj: Any, *, max_depth: int, cur_depth: int = 0) -> None:
@@ -706,6 +838,13 @@ class StudioStorage:
         self._prune_stale_orphan_outputs()
 
     def _backup_corrupt_file(self, path: Path, exc: BaseException | str) -> Path | None:
+        if _is_link_or_junction(path):
+            _log.error(
+                "Refusing to back up symlink/junction corrupt file %s; enabling read-only protection",
+                path.name,
+            )
+            self._readonly_files.add(path)
+            return None
         ts = _dt.datetime.now(_dt.timezone.utc).strftime("%Y%m%d-%H%M%S")
         backup_path = path.parent / f"{path.name}.corrupt.{ts}-{uuid.uuid4().hex[:4]}.bak"
         try:
@@ -924,10 +1063,24 @@ class StudioStorage:
                     try:
                         # Re-verify under lock before unlinking
                         with self._lock:
+                            if self._cloud_video_jobs:
+                                continue
+                            try:
+                                cur_refs = self._collect_referenced_data_urls_locked(
+                                    fail_closed_on_provider_error=True
+                                )
+                            except Exception:
+                                continue
                             rel_check = _normalize_ref_url(f"data/{subdir_name}/{cp.name}")
-                            if rel_check in self._collect_referenced_data_urls_locked():
+                            if rel_check in cur_refs:
                                 continue
                             if _is_link_or_junction(cp):
+                                continue
+                            cur_resolved = self._collect_referenced_resolved_paths_locked(cur_refs)
+                            try:
+                                if cp.resolve() in cur_resolved:
+                                    continue
+                            except OSError:
                                 continue
                             cp.unlink(missing_ok=True)
                             removed += 1
@@ -936,7 +1089,9 @@ class StudioStorage:
                                 and cp.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp")
                             ):
                                 sidecar = cp.with_suffix(".json")
-                                if not _is_link_or_junction(sidecar):
+                                if not _is_link_or_junction(sidecar) and not self._has_sibling_output_image(
+                                    cp, cur_resolved
+                                ):
                                     sidecar.unlink(missing_ok=True)
                     except OSError:
                         pass
@@ -1166,6 +1321,7 @@ class StudioStorage:
             out["local_endpoint"] = _validate_local_endpoint(str(out.get("local_endpoint") or ""))
         except ValueError:
             out["local_endpoint"] = base.get("local_endpoint", "http://127.0.0.1:8188")
+        cloud_base_reset = False
         try:
             out["cloud_api_base"] = _validate_cloud_base_url(
                 str(out.get("cloud_api_base") or ""),
@@ -1173,16 +1329,23 @@ class StudioStorage:
                 allow_query=True,
             )
         except ValueError:
+            cloud_base_reset = True
             out["cloud_api_base"] = base.get("cloud_api_base", DEFAULT_CLOUD_API_BASE)
             out["cloud_api_key"] = ""
-        try:
-            out["cloud_backup_base"] = _validate_cloud_base_url(
-                str(out.get("cloud_backup_base") or ""),
-                allow_private_lan=allow_lan,
-                allow_query=True,
-            )
-        except ValueError:
+            out["cloud_exact_url"] = bool(base.get("cloud_exact_url", False))
             out["cloud_backup_base"] = ""
+            out["cloud_backup_exact_url"] = False
+            out["cloud_custom_headers"] = {}
+        if not cloud_base_reset:
+            try:
+                out["cloud_backup_base"] = _validate_cloud_base_url(
+                    str(out.get("cloud_backup_base") or ""),
+                    allow_private_lan=allow_lan,
+                    allow_query=True,
+                )
+            except ValueError:
+                out["cloud_backup_base"] = ""
+                out["cloud_backup_exact_url"] = False
         if not out.get("cloud_model"):
             out["cloud_model"] = "gpt-image-1"
         valid_video_providers = {
@@ -1190,6 +1353,7 @@ class StudioStorage:
         } or {DEFAULT_VIDEO_PROVIDER}
         if out.get("video_provider") not in valid_video_providers:
             out["video_provider"] = base.get("video_provider", DEFAULT_VIDEO_PROVIDER)
+        video_base_reset = False
         try:
             out["video_api_base"] = _validate_cloud_base_url(
                 str(out.get("video_api_base") or ""),
@@ -1197,21 +1361,34 @@ class StudioStorage:
                 allow_query=True,
             )
         except ValueError:
+            video_base_reset = True
             out["video_api_base"] = base.get("video_api_base", DEFAULT_VIDEO_API_BASE)
             out["video_api_key"] = ""
-        try:
-            out["video_backup_base"] = _validate_cloud_base_url(
-                str(out.get("video_backup_base") or ""),
-                allow_private_lan=allow_lan,
-                allow_query=True,
-            )
-        except ValueError:
+            out["video_exact_url"] = bool(base.get("video_exact_url", False))
             out["video_backup_base"] = ""
+            out["video_backup_exact_url"] = False
             out["video_backup_api_key"] = ""
+            out["video_custom_headers"] = {}
+        if not video_base_reset:
+            try:
+                out["video_backup_base"] = _validate_cloud_base_url(
+                    str(out.get("video_backup_base") or ""),
+                    allow_private_lan=allow_lan,
+                    allow_query=True,
+                )
+            except ValueError:
+                out["video_backup_base"] = ""
+                out["video_backup_exact_url"] = False
+                out["video_backup_api_key"] = ""
         if not out.get("video_model"):
             out["video_model"] = base.get("video_model", DEFAULT_VIDEO_MODEL)
-        for hk in ("cloud_custom_headers", "video_custom_headers"):
-            if hk in raw:
+        for hk, base_reset in (
+            ("cloud_custom_headers", cloud_base_reset),
+            ("video_custom_headers", video_base_reset),
+        ):
+            if base_reset:
+                out[hk] = {}
+            elif hk in raw:
                 out[hk] = _sanitize_custom_headers_setting(raw.get(hk), strict=False)
         for bk in ("cloud_custom_body", "video_custom_body"):
             if bk in raw:
@@ -1321,8 +1498,7 @@ class StudioStorage:
             for c in saved:
                 if (
                     isinstance(c, dict)
-                    and isinstance(c.get("id"), str)
-                    and c["id"].strip()
+                    and _is_safe_custom_char_id(c.get("id"))
                     and isinstance(c.get("name"), str)
                     and c["name"].strip()
                 ):
@@ -1742,6 +1918,26 @@ class StudioStorage:
             return None
         return candidate
 
+    @staticmethod
+    def _has_sibling_output_image(target: Path, active_resolved: set[Path]) -> bool:
+        target_key = target.name.lower() if os.name == "nt" else target.name
+        for ext in (".png", ".jpg", ".jpeg", ".webp"):
+            sib = target.with_suffix(ext)
+            sib_key = sib.name.lower() if os.name == "nt" else sib.name
+            if sib_key == target_key:
+                continue
+            try:
+                sib.lstat()
+                return True
+            except OSError:
+                pass
+            try:
+                if sib.resolve() in active_resolved:
+                    return True
+            except OSError:
+                pass
+        return False
+
     def _safe_unlink_data_urls_locked(self, urls: list[str]) -> None:
         if not urls:
             return
@@ -1785,7 +1981,9 @@ class StudioStorage:
             ):
                 sidecar = raw_target.with_suffix(".json")
                 try:
-                    if not _is_link_or_junction(sidecar):
+                    if not _is_link_or_junction(sidecar) and not self._has_sibling_output_image(
+                        raw_target, active_resolved
+                    ):
                         sidecar.unlink(missing_ok=True)
                 except OSError:
                     pass
@@ -1794,6 +1992,9 @@ class StudioStorage:
     def get_internal_settings(self) -> dict[str, Any]:
         with self._lock:
             eff = dict(self._settings)
+            for dk in ("cloud_custom_headers", "cloud_custom_body", "video_custom_headers", "video_custom_body"):
+                if isinstance(eff.get(dk), dict):
+                    eff[dk] = copy.deepcopy(eff[dk])
             # Only fall back to env API key when cur_base matches normalized env_base scope
             env_base = os.environ.get("NAIWA_CLOUD_API_BASE", "").strip()
             expected_env_base = env_base or DEFAULT_CLOUD_API_BASE
@@ -1883,20 +2084,40 @@ class StudioStorage:
         with self._lock:
             from app.cloud_import import sanitize_api_key
 
-            def _is_fresh_key(raw_val: Any) -> bool:
-                if not isinstance(raw_val, str) or not raw_val.strip() or _is_masked_secret_placeholder(raw_val):
-                    return False
-                cleaned_val = sanitize_api_key(raw_val)["key"]
-                return bool(cleaned_val) and not _is_masked_secret_placeholder(cleaned_val)
+            _san_supports_pool_mode = "key_pool_mode" in inspect.signature(sanitize_api_key).parameters
+
+            def _sanitize_key_with_mode(raw_val: str, pool_mode: str) -> dict[str, Any]:
+                if _san_supports_pool_mode:
+                    return sanitize_api_key(raw_val, key_pool_mode=pool_mode)
+                return sanitize_api_key(raw_val)
 
             # Validate EVERYTHING on an isolated copy before committing to memory or disk
             cand = dict(self._settings)
+            if "cloud_key_pool_mode" in patch:
+                v_cpm = patch["cloud_key_pool_mode"]
+                if not isinstance(v_cpm, str) or v_cpm.strip() not in VALID_KEY_POOL_MODES:
+                    raise ValueError("无效的多密钥处理模式")
+                cand["cloud_key_pool_mode"] = v_cpm.strip()
+            if "video_key_pool_mode" in patch:
+                v_vpm = patch["video_key_pool_mode"]
+                if not isinstance(v_vpm, str) or v_vpm.strip() not in VALID_KEY_POOL_MODES:
+                    raise ValueError("无效的视频多密钥处理模式")
+                cand["video_key_pool_mode"] = v_vpm.strip()
+            eff_cloud_pool_mode = str(cand.get("cloud_key_pool_mode") or "client_rotate")
+            eff_video_pool_mode = str(cand.get("video_key_pool_mode") or "client_rotate")
+
+            def _is_fresh_key(raw_val: Any, pool_mode: str) -> bool:
+                if not isinstance(raw_val, str) or not raw_val.strip() or _is_masked_secret_placeholder(raw_val):
+                    return False
+                cleaned_val = _sanitize_key_with_mode(raw_val, pool_mode)["key"]
+                return bool(cleaned_val) and not _is_masked_secret_placeholder(cleaned_val)
+
             new_key = patch.get("cloud_api_key")
-            has_fresh_key = _is_fresh_key(new_key)
+            has_fresh_key = _is_fresh_key(new_key, eff_cloud_pool_mode)
             new_vkey = patch.get("video_api_key")
-            has_fresh_vkey = _is_fresh_key(new_vkey)
+            has_fresh_vkey = _is_fresh_key(new_vkey, eff_video_pool_mode)
             new_vbkey = patch.get("video_backup_api_key")
-            has_fresh_vbkey = _is_fresh_key(new_vbkey)
+            has_fresh_vbkey = _is_fresh_key(new_vbkey, eff_video_pool_mode)
 
             if "allow_private_cloud_relay" in patch:
                 if not isinstance(patch["allow_private_cloud_relay"], bool):
@@ -1909,6 +2130,7 @@ class StudioStorage:
             forced_video_backup_exact = False
             cloud_scope_changed = False
             video_scope_changed = False
+            cleared_stale_video_backup = False
             prev_cloud_backup = str(self._settings.get("cloud_backup_base") or "")
             prev_video_backup = str(self._settings.get("video_backup_base") or "")
             prev_cloud_headers = copy.deepcopy(self._settings.get("cloud_custom_headers") or {})
@@ -1960,10 +2182,7 @@ class StudioStorage:
                     cloud_scope_changed
                     and prev_cloud_backup
                     and validated_bk
-                    and (
-                        validated_bk == prev_cloud_backup
-                        or _mask_url_secret_query(validated_bk) == _mask_url_secret_query(prev_cloud_backup)
-                    )
+                    and _same_backup_echo_url(validated_bk, prev_cloud_backup)
                 ):
                     cand["cloud_backup_base"] = ""
                     cand["cloud_backup_exact_url"] = False
@@ -2007,8 +2226,8 @@ class StudioStorage:
                     if "video_backup_base" not in patch:
                         cand["video_backup_base"] = ""
                         cand["video_backup_exact_url"] = False
-                        if not has_fresh_vbkey:
-                            cand["video_backup_api_key"] = ""
+                        cand["video_backup_api_key"] = ""
+                        cleared_stale_video_backup = True
                     if "video_custom_headers" not in patch:
                         cand["video_custom_headers"] = {}
                 cand["video_api_base"] = validated_vbase
@@ -2029,15 +2248,12 @@ class StudioStorage:
                     video_scope_changed
                     and prev_video_backup
                     and validated_vb_bk
-                    and (
-                        validated_vb_bk == prev_video_backup
-                        or _mask_url_secret_query(validated_vb_bk) == _mask_url_secret_query(prev_video_backup)
-                    )
+                    and _same_backup_echo_url(validated_vb_bk, prev_video_backup)
                 ):
                     cand["video_backup_base"] = ""
                     cand["video_backup_exact_url"] = False
-                    if not has_fresh_vbkey:
-                        cand["video_backup_api_key"] = ""
+                    cand["video_backup_api_key"] = ""
+                    cleared_stale_video_backup = True
                 else:
                     if has_sharp_vb_bk:
                         forced_video_backup_exact = True
@@ -2151,19 +2367,19 @@ class StudioStorage:
                     "clear_video_api_key",
                     "clear_video_backup_api_key",
                     "allow_private_cloud_relay",
+                    "cloud_key_pool_mode",
+                    "video_key_pool_mode",
                 ):
                     continue
                 if k == "cloud_api_key":
                     if not isinstance(v, str):
                         raise ValueError("API Key 必须是字符串")
-                    from app.cloud_import import sanitize_api_key
-
                     if _is_masked_secret_placeholder(v):
                         continue
                     # Empty string preserves existing key unless clear_cloud_api_key=True was explicitly sent
                     if not v.strip():
                         continue
-                    san_k = sanitize_api_key(v)
+                    san_k = _sanitize_key_with_mode(v, eff_cloud_pool_mode)
                     cleaned_k = san_k["key"]
                     if not san_k["valid"]:
                         raise ValueError("API Key 包含非法、空格或非英文字符，请检查是否误粘了中文提示或多余空格")
@@ -2175,13 +2391,11 @@ class StudioStorage:
                 elif k == "video_api_key":
                     if not isinstance(v, str):
                         raise ValueError("视频 API Key 必须是字符串")
-                    from app.cloud_import import sanitize_api_key
-
                     if _is_masked_secret_placeholder(v):
                         continue
                     if not v.strip():
                         continue
-                    san_vk = sanitize_api_key(v)
+                    san_vk = _sanitize_key_with_mode(v, eff_video_pool_mode)
                     cleaned_vk = san_vk["key"]
                     if not san_vk["valid"]:
                         raise ValueError("视频 API Key 包含非法、空格或非英文字符，请检查是否误粘了中文提示或多余空格")
@@ -2191,15 +2405,15 @@ class StudioStorage:
                         raise ValueError("视频 API Key 长度超出安全上限（4096 字符）")
                     cand["video_api_key"] = cleaned_vk
                 elif k == "video_backup_api_key":
+                    if cleared_stale_video_backup:
+                        continue
                     if not isinstance(v, str):
                         raise ValueError("备用视频 API Key 必须是字符串")
-                    from app.cloud_import import sanitize_api_key
-
                     if _is_masked_secret_placeholder(v):
                         continue
                     if not v.strip():
                         continue
-                    san_vbk = sanitize_api_key(v)
+                    san_vbk = _sanitize_key_with_mode(v, eff_video_pool_mode)
                     cleaned_vbk = san_vbk["key"]
                     if not san_vbk["valid"]:
                         raise ValueError("备用视频 API Key 包含非法、空格或非英文字符，请检查是否误粘了中文提示或多余空格")
@@ -2283,9 +2497,19 @@ class StudioStorage:
                     cand[k] = v.strip()
                 elif k in ("cloud_custom_headers", "video_custom_headers"):
                     cleaned_hdrs = _sanitize_custom_headers_setting(v, strict=True)
-                    if k == "cloud_custom_headers" and cloud_scope_changed and prev_cloud_headers and cleaned_hdrs == prev_cloud_headers:
+                    if (
+                        k == "cloud_custom_headers"
+                        and cloud_scope_changed
+                        and prev_cloud_headers
+                        and _same_header_dict_ci(cleaned_hdrs, prev_cloud_headers)
+                    ):
                         cand[k] = {}
-                    elif k == "video_custom_headers" and video_scope_changed and prev_video_headers and cleaned_hdrs == prev_video_headers:
+                    elif (
+                        k == "video_custom_headers"
+                        and video_scope_changed
+                        and prev_video_headers
+                        and _same_header_dict_ci(cleaned_hdrs, prev_video_headers)
+                    ):
                         cand[k] = {}
                     else:
                         cand[k] = cleaned_hdrs
@@ -2323,9 +2547,9 @@ class StudioStorage:
             return self.get_public_settings()
 
     # ---- Persisted Cloud Video Jobs (crash/restart resume) ----
-    def _quarantine_video_job_records(self, bad_records: list[Any]) -> None:
+    def _quarantine_video_job_records(self, bad_records: list[Any]) -> bool:
         if not bad_records:
-            return
+            return True
         try:
             existing: list[Any] = []
             if self._cloud_video_jobs_quarantine_file.is_file():
@@ -2340,8 +2564,10 @@ class StudioStorage:
             for br in bad_records:
                 existing.append({"quarantined_at": ts, "record": br})
             self._atomic_write_json(self._cloud_video_jobs_quarantine_file, existing[-200:])
+            return True
         except (OSError, ValueError) as exc:
             _log.warning("Failed to quarantine malformed cloud video job records: %s", exc)
+            return False
 
     def _load_cloud_video_jobs(self) -> list[dict[str, Any]]:
         ok, saved = self._read_json_file_safe(
@@ -2372,11 +2598,11 @@ class StudioStorage:
             valid.append(entry)
         if bad:
             _log.warning("Quarantining %d malformed record(s) from cloud_video_jobs.json", len(bad))
-            self._quarantine_video_job_records(bad)
-            try:
-                self._atomic_write_json(self._cloud_video_jobs_file, valid)
-            except OSError as exc:
-                _log.warning("Failed to rewrite cleaned cloud_video_jobs.json: %s", exc)
+            if self._quarantine_video_job_records(bad):
+                try:
+                    self._atomic_write_json(self._cloud_video_jobs_file, valid)
+                except OSError as exc:
+                    _log.warning("Failed to rewrite cleaned cloud_video_jobs.json: %s", exc)
         return valid
 
     def list_cloud_video_jobs(self) -> list[dict[str, Any]]:
@@ -2384,16 +2610,18 @@ class StudioStorage:
             return copy.deepcopy(self._cloud_video_jobs)
 
     def save_cloud_video_job(self, record: dict[str, Any]) -> None:
-        if not isinstance(record, dict) or not record.get("job_id"):
+        if not isinstance(record, dict):
+            return
+        jid = str(record.get("job_id") or "").strip()
+        if not jid:
             return
         with self._lock:
-            jid = str(record["job_id"])
             tid = str(record.get("task_id") or record.get("remote_task_id") or "").strip()
             prov = str(record.get("provider") or "").strip().lower()
             base = str(record.get("api_base") or "").strip().rstrip("/").lower()
             next_list: list[dict[str, Any]] = []
             for r in self._cloud_video_jobs:
-                if str(r.get("job_id")) == jid:
+                if str(r.get("job_id") or "").strip() == jid:
                     continue
                 if tid:
                     r_tid = str(r.get("task_id") or r.get("remote_task_id") or "").strip()
@@ -2402,12 +2630,17 @@ class StudioStorage:
                     if r_tid == tid and r_prov == prov and r_base == base:
                         continue
                 next_list.append(r)
-            next_list.append(copy.deepcopy(record))
+            rec_copy = copy.deepcopy(record)
+            rec_copy["job_id"] = jid
+            next_list.append(rec_copy)
             try:
                 self._atomic_write_json(self._cloud_video_jobs_file, next_list)
             except (OSError, ValueError) as exc:
                 if tid and tid not in str(exc):
-                    raise type(exc)(f"{exc}（远端任务编号：{tid}）") from exc
+                    msg = f"{exc}（远端任务编号：{tid}）"
+                    if isinstance(exc, OSError):
+                        raise OSError(msg) from exc
+                    raise ValueError(msg) from exc
                 raise
             self._cloud_video_jobs = next_list
 
@@ -2508,9 +2741,11 @@ class StudioStorage:
                 preview_sheet_path.unlink(missing_ok=True)
         except OSError:
             pass
-        return record
+        return copy.deepcopy(record)
 
     def delete_custom_character(self, char_id: str) -> bool:
+        if not _is_safe_custom_char_id(char_id):
+            return False
         with self._lock:
             idx = next((i for i, c in enumerate(self._custom_chars) if c["id"] == char_id), -1)
             if idx < 0:
@@ -2518,6 +2753,7 @@ class StudioStorage:
             next_list = [c for c in self._custom_chars if c["id"] != char_id]
             self._atomic_write_json(self._custom_chars_file, next_list)
             self._custom_chars = next_list
+            base_dir = self.custom_chars_dir.resolve()
             raw_cdir = self.custom_chars_dir / char_id
             if _is_link_or_junction(raw_cdir):
                 try:
@@ -2526,7 +2762,7 @@ class StudioStorage:
                     pass
             else:
                 cdir = raw_cdir.resolve()
-                if cdir.is_relative_to(self.custom_chars_dir) and cdir.is_dir():
+                if cdir != base_dir and cdir.parent == base_dir and cdir.is_dir():
                     self._remove_dir_no_follow(cdir)
             return True
 
@@ -2550,7 +2786,24 @@ class StudioStorage:
                     clean.thumbnail((2048, 2048), Image.Resampling.LANCZOS)
                 uid = f"ref_{uuid.uuid4().hex[:12]}.png"
                 dst = self.uploads_dir / uid
-                clean.save(dst, "PNG")
+                tmp_path: Path | None = None
+                try:
+                    with tempfile.NamedTemporaryFile(
+                        mode="wb",
+                        dir=str(self.uploads_dir),
+                        prefix=".ref_",
+                        suffix=".tmp",
+                        delete=False,
+                    ) as fh:
+                        tmp_path = Path(fh.name)
+                        clean.save(fh, "PNG")
+                        fh.flush()
+                        os.fsync(fh.fileno())
+                    self._replace_with_retry(tmp_path, dst)
+                    tmp_path = None
+                finally:
+                    if tmp_path is not None:
+                        tmp_path.unlink(missing_ok=True)
         except ValueError:
             raise
         except Exception as exc:
@@ -2631,12 +2884,12 @@ class StudioStorage:
         if not session_id or not run_id:
             return None
         with self._lock:
-            sess = self.get_session(session_id)
-            if not sess:
-                return None
-            for i, r in enumerate(sess.get("runs") or []):
-                if r.get("id") == run_id:
-                    return i
+            for s in self._sessions:
+                if s.get("id") == session_id:
+                    for i, r in enumerate(s.get("runs") or []):
+                        if isinstance(r, dict) and r.get("id") == run_id:
+                            return i
+                    return None
             return None
 
     def create_session(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -2886,53 +3139,115 @@ class StudioStorage:
             self._sessions = cand_sessions
             return True
 
+    @staticmethod
+    def _normalize_item_caption(item: dict[str, Any]) -> dict[str, Any]:
+        raw_cfg = item.get("captionConfig")
+        prev_style = str(item.get("captionStyle", "none"))
+        prev_text = str(item.get("captionText", ""))
+        if isinstance(raw_cfg, dict):
+            eff_text = str(raw_cfg.get("text") or "") if "text" in raw_cfg else prev_text
+            return normalize_caption_config(prev_style, eff_text, raw_cfg)
+        return normalize_caption_config(prev_style, prev_text, None)
+
     def replace_work_image(
         self,
         work_id: str,
         new_image_url: str,
         extra_fields: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
-        with self._lock:
-            cand_sessions = copy.deepcopy(self._sessions)
-            for sess in cand_sessions:
-                for run in sess["runs"]:
-                    for item in run["items"]:
-                        if item["id"] == work_id:
-                            stale_urls = [str(item.get("image") or ""), str(item.get("captionedImage") or "")]
-                            item["image"] = new_image_url
-                            item["captionedImage"] = ""
-                            if extra_fields:
-                                for k in ("seed", "elapsedSec", "channel", "strategy", "charIds"):
-                                    if k in extra_fields and extra_fields[k] is not None:
-                                        item[k] = extra_fields[k]
-                                if "autoScene" in extra_fields:
-                                    # A reroll recompiles the scene, so drop a stale auto label when it no longer applies
-                                    if isinstance(extra_fields["autoScene"], dict):
-                                        item["autoScene"] = copy.deepcopy(extra_fields["autoScene"])
-                                    else:
-                                        item.pop("autoScene", None)
-                            new_cap_path: Path | None = None
-                            _migrate_legacy_caption_item(item)
-                            raw_cfg = item.get("captionConfig")
-                            prev_style = str(item.get("captionStyle", "none"))
-                            prev_text = str(item.get("captionText", ""))
-                            if isinstance(raw_cfg, dict):
-                                eff_text = str(raw_cfg.get("text") or "") if "text" in raw_cfg else prev_text
-                                prev_norm = normalize_caption_config(prev_style, eff_text, raw_cfg)
+        for attempt in range(3):
+            # Phase 1: snapshot caption config under lock without doing Pillow I/O
+            with self._lock:
+                found = self.find_work(work_id)
+                if not found:
+                    return None
+                _, _, snap_item = found
+                _migrate_legacy_caption_item(snap_item)
+                snap_norm = self._normalize_item_caption(snap_item)
+                need_caption = is_caption_active(snap_norm)
+                src_path = self.resolve_media_url(str(new_image_url or "")) if need_caption else None
+
+            # Phase 2: render captioned PNG outside _lock so API reads/polls never stall
+            new_cap_path: Path | None = None
+            new_cap_url = ""
+            if need_caption and src_path is not None:
+                safe_id = re.sub(r"[^a-zA-Z0-9_-]", "", str(work_id))[:32] or "work"
+                fname = f"cap_{safe_id}_{uuid.uuid4().hex[:6]}.png"
+                dst = self.captioned_dir / fname
+                try:
+                    render_captioned_image(src_path, dst, snap_norm["style"], snap_norm["text"], config=snap_norm)
+                except Exception:
+                    dst.unlink(missing_ok=True)
+                    raise
+                new_cap_path = dst
+                new_cap_url = f"data/captioned/{fname}"
+
+            # Phase 3: verify target still exists & caption config unchanged, then commit atomically
+            retry = False
+            with self._lock:
+                cand_sessions = copy.deepcopy(self._sessions)
+                target_item: dict[str, Any] | None = None
+                for sess in cand_sessions:
+                    for run in sess["runs"]:
+                        for item in run["items"]:
+                            if item["id"] == work_id:
+                                target_item = item
+                                break
+                        if target_item is not None:
+                            break
+                    if target_item is not None:
+                        break
+                if target_item is None:
+                    if new_cap_path is not None:
+                        new_cap_path.unlink(missing_ok=True)
+                    return None
+                _migrate_legacy_caption_item(target_item)
+                cur_norm = self._normalize_item_caption(target_item)
+                if cur_norm != snap_norm:
+                    if new_cap_path is not None:
+                        new_cap_path.unlink(missing_ok=True)
+                    if attempt < 2:
+                        retry = True
+                    else:
+                        raise WorkStateConflictError("作品配字配置刚刚频繁变动，请重试重绘")
+                if not retry:
+                    stale_urls = [str(target_item.get("image") or ""), str(target_item.get("captionedImage") or "")]
+                    target_item["image"] = new_image_url
+                    target_item["captionedImage"] = ""
+                    if extra_fields:
+                        for k in ("seed", "elapsedSec", "channel", "strategy", "charIds"):
+                            if k in extra_fields and extra_fields[k] is not None:
+                                target_item[k] = copy.deepcopy(extra_fields[k])
+                        if "autoScene" in extra_fields:
+                            # A reroll recompiles the scene, so drop a stale auto label when it no longer applies
+                            if isinstance(extra_fields["autoScene"], dict):
+                                target_item["autoScene"] = copy.deepcopy(extra_fields["autoScene"])
                             else:
-                                prev_norm = normalize_caption_config(prev_style, prev_text, None)
-                            if is_caption_active(prev_norm):
-                                new_cap_path = self._render_caption_locked(item)
-                            try:
-                                self._atomic_write_json(self._sessions_file, cand_sessions)
-                            except Exception:
-                                if new_cap_path is not None:
-                                    new_cap_path.unlink(missing_ok=True)
-                                raise
-                            self._sessions = cand_sessions
-                            self._safe_unlink_data_urls_locked(stale_urls)
-                            return copy.deepcopy(item)
-            return None
+                                target_item.pop("autoScene", None)
+                        if "loraUsed" in extra_fields:
+                            if isinstance(extra_fields["loraUsed"], dict):
+                                target_item["loraUsed"] = copy.deepcopy(extra_fields["loraUsed"])
+                            else:
+                                target_item.pop("loraUsed", None)
+                    if need_caption and new_cap_path is not None:
+                        target_item["captionStyle"] = snap_norm["style"]
+                        target_item["captionText"] = snap_norm["text"] or (
+                            snap_norm["subText"]
+                            if snap_norm["style"] == "meme_duet"
+                            else (snap_norm["extraLayers"][0]["text"] if snap_norm["extraLayers"] else "")
+                        )
+                        target_item["captionConfig"] = copy.deepcopy(snap_norm)
+                        target_item["captionedImage"] = new_cap_url
+                    try:
+                        self._atomic_write_json(self._sessions_file, cand_sessions)
+                    except Exception:
+                        if new_cap_path is not None:
+                            new_cap_path.unlink(missing_ok=True)
+                        raise
+                    self._sessions = cand_sessions
+                    self._safe_unlink_data_urls_locked(stale_urls)
+                    return copy.deepcopy(target_item)
+        return None
 
     def find_work(self, work_id: str) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]] | None:
         with self._lock:
@@ -2953,7 +3268,7 @@ class StudioStorage:
                             item["starred"] = (not item.get("starred", False)) if starred is None else bool(starred)
                             self._atomic_write_json(self._sessions_file, cand_sessions)
                             self._sessions = cand_sessions
-                            return dict(item)
+                            return copy.deepcopy(item)
             return None
 
     def batch_star_works(self, work_ids: list[str], starred: bool) -> int:
@@ -2989,7 +3304,7 @@ class StudioStorage:
             item["captionConfig"] = None
             item["captionedImage"] = ""
             return None
-        src = self.resolve_media_url(item["image"])
+        src = self.resolve_media_url(str(item.get("image") or ""))
         if not src:
             item["captionedImage"] = ""
             return None
@@ -3148,9 +3463,13 @@ class StudioStorage:
                 except InterruptedError:
                     raise
                 except Exception:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("已取消视频配字")
                     dst_gif.unlink(missing_ok=True)
                     reclipped = False
                 if not reclipped:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise InterruptedError("已取消视频配字")
                     transcode_mp4_to_gif(
                         dst_mp4,
                         dst_gif,
@@ -3202,7 +3521,9 @@ class StudioStorage:
             is_video = snap_item.get("mediaType") == "video" or bool(snap_item.get("video"))
             snap_image = str(snap_item.get("image") or "")
             snap_video = str(snap_item.get("video") or "")
-            has_gif = bool(snap_item.get("gif") or snap_item.get("captionedGif"))
+            snap_gif = str(snap_item.get("gif") or "")
+            snap_clip = copy.deepcopy(snap_item.get("gifClipWindow"))
+            has_gif = bool(snap_gif or snap_item.get("captionedGif"))
             raw_clip_win = snap_item.get("gifClipWindow")
             clip_win = (
                 copy.deepcopy(raw_clip_win)
@@ -3282,6 +3603,12 @@ class StudioStorage:
             if is_video and str(target_item.get("video") or "") != snap_video:
                 _cleanup_new()
                 raise ValueError("作品原视频刚刚已更新，请重新预览后再应用配字")
+            if active and is_video and (
+                str(target_item.get("gif") or "") != snap_gif
+                or target_item.get("gifClipWindow") != snap_clip
+            ):
+                _cleanup_new()
+                raise ValueError("作品动图或截取片段刚刚已更新，请重新预览后再应用配字")
             if not is_video and str(target_item.get("image") or "") != snap_image:
                 _cleanup_new()
                 raise ValueError("作品原图刚刚已更新，请重新预览后再应用配字")
@@ -3342,7 +3669,9 @@ class StudioStorage:
         active = is_caption_active(norm)
 
         # Phase 1: snapshot valid targets under lock (record skipped works whose record or source file is missing)
-        snapshots: list[tuple[str, str, bool, str, Path | None, bool, str | None, dict[str, Any] | None]] = []
+        snapshots: list[
+            tuple[str, str, bool, str, Path | None, bool, str | None, dict[str, Any] | None, str, Any]
+        ] = []
         skipped_ids: list[str] = []
         with self._lock:
             target_set = set(unique_ids)
@@ -3361,7 +3690,9 @@ class StudioStorage:
                 item_label = str(it.get("label") or "").strip()
                 is_video = it.get("mediaType") == "video" or bool(it.get("video"))
                 snap_key = str(it.get("video") or "") if is_video else str(it.get("image") or "")
-                has_gif = bool(it.get("gif") or it.get("captionedGif"))
+                snap_gif = str(it.get("gif") or "")
+                snap_clip = copy.deepcopy(it.get("gifClipWindow"))
+                has_gif = bool(snap_gif or it.get("captionedGif"))
                 raw_clip_win = it.get("gifClipWindow")
                 clip_win = (
                     copy.deepcopy(raw_clip_win)
@@ -3369,26 +3700,26 @@ class StudioStorage:
                     else None
                 )
                 if not active:
-                    snapshots.append((wid, item_label, is_video, snap_key, None, has_gif, ffmpeg_path, None))
+                    snapshots.append((wid, item_label, is_video, snap_key, None, has_gif, ffmpeg_path, None, snap_gif, snap_clip))
                 else:
                     src = self.resolve_media_url(snap_key)
                     if src is None:
                         skipped_ids.append(wid)
                         continue
-                    snapshots.append((wid, item_label, is_video, snap_key, src, has_gif, ffmpeg_path, clip_win))
+                    snapshots.append((wid, item_label, is_video, snap_key, src, has_gif, ffmpeg_path, clip_win, snap_gif, snap_clip))
 
         if not snapshots:
             return [], skipped_ids
 
         # Phase 2: render outside _lock so concurrent reads/polls stay responsive
         created_paths: list[Path] = []
-        rendered_map: dict[str, tuple[bool, str, list[Path], dict[str, str]]] = {}
+        rendered_map: dict[str, tuple[bool, str, str, Any, list[Path], dict[str, str]]] = {}
         try:
-            for wid, item_label, is_video, snap_key, src, has_gif, ff_path, clip_win in snapshots:
+            for wid, item_label, is_video, snap_key, src, has_gif, ff_path, clip_win, snap_gif, snap_clip in snapshots:
                 if cancel_event is not None and cancel_event.is_set():
                     raise InterruptedError("已取消批量配字")
                 if not active:
-                    rendered_map[wid] = (is_video, snap_key, [], {"image": "", "video": "", "gif": ""})
+                    rendered_map[wid] = (is_video, snap_key, snap_gif, snap_clip, [], {"image": "", "video": "", "gif": ""})
                     continue
                 assert src is not None
                 try:
@@ -3409,6 +3740,8 @@ class StudioStorage:
                         rendered_map[wid] = (
                             True,
                             snap_key,
+                            snap_gif,
+                            snap_clip,
                             item_paths,
                             {
                                 "image": f"data/captioned/{dst_poster.name}",
@@ -3422,11 +3755,18 @@ class StudioStorage:
                         dst = self.captioned_dir / fname
                         try:
                             render_captioned_image(src, dst, norm["style"], norm["text"], config=norm)
-                        except Exception:
+                        except BaseException:
                             dst.unlink(missing_ok=True)
                             raise
                         created_paths.append(dst)
-                        rendered_map[wid] = (False, snap_key, [dst], {"image": f"data/captioned/{fname}", "video": "", "gif": ""})
+                        rendered_map[wid] = (
+                            False,
+                            snap_key,
+                            snap_gif,
+                            snap_clip,
+                            [dst],
+                            {"image": f"data/captioned/{fname}", "video": "", "gif": ""},
+                        )
                 except InterruptedError:
                     raise
                 except Exception as exc:
@@ -3434,7 +3774,7 @@ class StudioStorage:
                     if isinstance(exc, ValueError):
                         raise ValueError(f"处理作品 {label_desc} 失败：{exc}") from exc
                     raise RuntimeError(f"处理作品 {label_desc} 失败：{exc}") from exc
-        except Exception:
+        except BaseException:
             for cp in created_paths:
                 try:
                     cp.unlink(missing_ok=True)
@@ -3461,10 +3801,19 @@ class StudioStorage:
                 if norm["style"] == "meme_duet"
                 else (norm["extraLayers"][0]["text"] if norm["extraLayers"] else "")
             )
-            for wid, (is_video, snap_key, item_paths, urls) in rendered_map.items():
+            for wid, (is_video, snap_key, snap_gif, snap_clip, item_paths, urls) in rendered_map.items():
                 target_item = items_by_id.get(wid)
                 cur_key = str(target_item.get("video") or "") if (target_item and is_video) else (str(target_item.get("image") or "") if target_item else "")
-                if target_item is None or cur_key != snap_key:
+                gif_changed = (
+                    active
+                    and is_video
+                    and target_item is not None
+                    and (
+                        str(target_item.get("gif") or "") != snap_gif
+                        or target_item.get("gifClipWindow") != snap_clip
+                    )
+                )
+                if target_item is None or cur_key != snap_key or gif_changed:
                     unused_paths.extend(item_paths)
                     skipped_ids.append(wid)
                     continue

@@ -12,12 +12,9 @@ Supports two production channels:
 from __future__ import annotations
 
 import base64
-import binascii
 import codecs
 import contextlib
-import hashlib
 import inspect
-import io
 import ipaddress
 import json
 import logging
@@ -39,6 +36,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import requests
+import urllib3.exceptions as _urllib3_exc
 from PIL import Image, ImageChops, ImageOps
 
 from app import cloud_http, cloud_image_profiles as cip, cloud_media, cloud_parsers
@@ -58,6 +56,74 @@ from app.setup_manager import (
 ProgressCallback = Callable[[int, int, str], None]
 _log = logging.getLogger("naiwa.backends")
 ProcRegisterCallback = Callable[[subprocess.Popen[Any] | None], None]
+
+
+_PRE_CONNECT_NET_TOKENS: tuple[str, ...] = (
+    "newconnectionerror",
+    "nameresolutionerror",
+    "failed to resolve",
+    "connection refused",
+    "failed to establish",
+    "name or service not known",
+    "getaddrinfo failed",
+    "temporary failure in name resolution",
+    "connect timeout",
+    "winerror 10061",
+)
+
+
+def _is_pre_connect_network_error(exc: BaseException) -> bool:
+    """Return True only when a connection failure clearly occurred before sending the HTTP request body."""
+    shared_helper = getattr(cloud_http, "is_pre_connect_network_error", None)
+    if callable(shared_helper):
+        return bool(shared_helper(exc))
+    if isinstance(exc, requests.exceptions.ReadTimeout):
+        return False
+    pre_connect_types: list[type[BaseException]] = [
+        requests.exceptions.ConnectTimeout,
+        socket.gaierror,
+        ConnectionRefusedError,
+        _urllib3_exc.NewConnectionError,
+    ]
+    for attr in ("NameResolutionError", "ConnectTimeoutError"):
+        cls = getattr(_urllib3_exc, attr, None)
+        if isinstance(cls, type) and issubclass(cls, BaseException):
+            pre_connect_types.append(cls)
+    pre_connect_tuple = tuple(pre_connect_types)
+    read_to_cls = getattr(_urllib3_exc, "ReadTimeoutError", None)
+    read_to_types: tuple[type[BaseException], ...] = (
+        (requests.exceptions.ReadTimeout, read_to_cls)
+        if isinstance(read_to_cls, type) and issubclass(read_to_cls, BaseException)
+        else (requests.exceptions.ReadTimeout,)
+    )
+    seen: set[int] = set()
+    stack: list[BaseException] = [exc]
+    saw_pre_connect = False
+    while stack and len(seen) < 32:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        if isinstance(cur, read_to_types):
+            return False
+        if isinstance(cur, pre_connect_tuple):
+            saw_pre_connect = True
+        reason = getattr(cur, "reason", None)
+        if isinstance(reason, BaseException) and id(reason) not in seen:
+            stack.append(reason)
+        for nxt in (getattr(cur, "__cause__", None), getattr(cur, "__context__", None)):
+            if isinstance(nxt, BaseException) and id(nxt) not in seen:
+                stack.append(nxt)
+        for arg in getattr(cur, "args", ()) or ():
+            if isinstance(arg, BaseException) and id(arg) not in seen:
+                stack.append(arg)
+    if saw_pre_connect:
+        return True
+    if isinstance(exc, (requests.exceptions.ConnectionError, _urllib3_exc.HTTPError, OSError)):
+        low = str(exc).lower()
+        return any(tok in low for tok in _PRE_CONNECT_NET_TOKENS)
+    return False
 
 if os.name == "nt":
     import ctypes
@@ -208,12 +274,14 @@ def _detect_sdcpp_preferred_vulkan_backend(sdcpp: Path) -> str | None:
             return _SDCPP_BACKEND_CACHE[cache_key]
 
     picked: str | None = None
+    should_cache = False
     try:
         kwargs: dict[str, Any] = {}
         if platform.system() == "Windows":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         res = subprocess.run(
             [str(resolved), "--list-devices"],
+            stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
             encoding="utf-8",
@@ -224,11 +292,14 @@ def _detect_sdcpp_preferred_vulkan_backend(sdcpp: Path) -> str | None:
             **kwargs,
         )
         picked = _parse_preferred_vulkan_backend(res.stderr or "") or _parse_preferred_vulkan_backend(res.stdout or "")
+        should_cache = getattr(res, "returncode", None) == 0
     except (OSError, subprocess.TimeoutExpired):
         picked = None
+        should_cache = False
 
-    with _SDCPP_BACKEND_CACHE_LOCK:
-        _SDCPP_BACKEND_CACHE[cache_key] = picked
+    if should_cache or picked is not None:
+        with _SDCPP_BACKEND_CACHE_LOCK:
+            _SDCPP_BACKEND_CACHE[cache_key] = picked
     return picked
 
 
@@ -242,7 +313,16 @@ def _ensure_clean_rgb_png(output_path: Path) -> tuple[int, int]:
     tmp_out = output_path.with_name(f".{output_path.stem}_{uuid.uuid4().hex[:8]}.rgb.png")
     try:
         clean.save(tmp_out, "PNG")
-        os.replace(tmp_out, output_path)
+        delays = (0.05, 0.1, 0.15, 0.2)
+        for attempt in range(len(delays) + 1):
+            try:
+                os.replace(tmp_out, output_path)
+                break
+            except OSError as exc:
+                is_retryable_lock = isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32, 33)
+                if not is_retryable_lock or attempt >= len(delays):
+                    raise
+                time.sleep(delays[attempt])
     finally:
         tmp_out.unlink(missing_ok=True)
     return clean.size
@@ -783,9 +863,10 @@ class LocalQwenBackend:
                             text_line = _decode_subprocess_line(raw_line).strip()
                             if not text_line:
                                 continue
-                            collected_logs.append(text_line[:400])
-                            if len(collected_logs) > 60:
-                                del collected_logs[:20]
+                            with prog_lock:
+                                collected_logs.append(text_line[:400])
+                                if len(collected_logs) > 60:
+                                    del collected_logs[:20]
                             m_step = STEP_RE.search(text_line)
                             m_pct = PCT_RE.search(text_line)
                             if m_step:
@@ -817,21 +898,21 @@ class LocalQwenBackend:
                     if buf:
                         tail_line = _decode_subprocess_line(buf).strip()
                         if tail_line:
-                            collected_logs.append(tail_line[:400])
+                            with prog_lock:
+                                collected_logs.append(tail_line[:400])
 
             try:
-                if proc_register is not None:
-                    try:
-                        proc_register(proc)
-                    except Exception:
-                        pass
-
                 assert proc.stdout is not None
                 reader_fd = os.dup(proc.stdout.fileno())
                 try:
+                    if proc_register is not None:
+                        try:
+                            proc_register(proc)
+                        except Exception as exc:
+                            _log.warning("proc_register callback failed: %s", exc)
                     reader_thread = threading.Thread(target=_reader_loop, args=(reader_fd,), daemon=True)
                     reader_thread.start()
-                except Exception:
+                except BaseException:
                     try:
                         os.close(reader_fd)
                     except OSError:
@@ -887,8 +968,8 @@ class LocalQwenBackend:
                 if proc_register is not None:
                     try:
                         proc_register(None)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        _log.warning("proc_register callback failed: %s", exc)
 
             if cancel_event and cancel_event.is_set():
                 output_path.unlink(missing_ok=True)
@@ -904,13 +985,15 @@ class LocalQwenBackend:
                 return verified_size
 
             output_path.unlink(missing_ok=True)
-            recent_blob = "\n".join(collected_logs[-20:]).lower()
-            last_tail = self._sanitize_error_tail(collected_logs, qil, rc)
+            with prog_lock:
+                logs_snap = list(collected_logs)
+            recent_blob = "\n".join(logs_snap[-20:]).lower()
+            last_tail = self._sanitize_error_tail(logs_snap, qil, rc)
             _log.error(
                 "qil command failed rc=%s attempt=%d tail:\n%s",
                 rc,
                 attempt + 1,
-                "\n".join(collected_logs[-40:]).replace(str(qil), "qil.exe"),
+                "\n".join(logs_snap[-40:]).replace(str(qil), "qil.exe"),
             )
             is_transient_cold_start = attempt == 0 and (
                 "hostbuf_file_reader_read" in recent_blob or "starting engine" in recent_blob
@@ -1091,7 +1174,12 @@ class LocalSDCppBackend:
             else:
                 others = _detect_non_nvidia_gpus()
                 gpu = max(others, key=lambda g: (1 if g.get("vulkan_capable") else 0, g.get("vram_gb") or 0.0)) if others else None
-        return compute_recommended_sdcpp_vram_gb(gpu, override=override)
+        raw_sys_ram = (self.env_info or {}).get("system_ram_gb")
+        try:
+            sys_ram_gb = float(raw_sys_ram or 0.0) if not isinstance(raw_sys_ram, bool) else 0.0
+        except (TypeError, ValueError):
+            sys_ram_gb = 0.0
+        return compute_recommended_sdcpp_vram_gb(gpu, override=override, system_ram_gb=sys_ram_gb)
 
     def _resolve_sdcpp_backend(self, sdcpp: Path) -> str | None:
         raw_override = str(
@@ -1276,9 +1364,10 @@ class LocalSDCppBackend:
                         text_line = _decode_subprocess_line(raw_line).strip()
                         if not text_line:
                             continue
-                        collected_logs.append(text_line[:400])
-                        if len(collected_logs) > 60:
-                            del collected_logs[:20]
+                        with prog_lock:
+                            collected_logs.append(text_line[:400])
+                            if len(collected_logs) > 60:
+                                del collected_logs[:20]
                         low = text_line.lower()
                         is_plan_line = "phase " in low and ":" in low
                         m_sd = SDCPP_STEP_RE.search(text_line)
@@ -1359,21 +1448,21 @@ class LocalSDCppBackend:
                 if buf:
                     tail_line = _decode_subprocess_line(buf).strip()
                     if tail_line:
-                        collected_logs.append(tail_line[:400])
+                        with prog_lock:
+                            collected_logs.append(tail_line[:400])
 
         try:
-            if proc_register is not None:
-                try:
-                    proc_register(proc)
-                except Exception:
-                    pass
-
             assert proc.stdout is not None
             reader_fd = os.dup(proc.stdout.fileno())
             try:
+                if proc_register is not None:
+                    try:
+                        proc_register(proc)
+                    except Exception as exc:
+                        _log.warning("proc_register callback failed: %s", exc)
                 reader_thread = threading.Thread(target=_reader_loop, args=(reader_fd,), daemon=True)
                 reader_thread.start()
-            except Exception:
+            except BaseException:
                 try:
                     os.close(reader_fd)
                 except OSError:
@@ -1438,8 +1527,8 @@ class LocalSDCppBackend:
             if proc_register is not None:
                 try:
                     proc_register(None)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log.warning("proc_register callback failed: %s", exc)
 
         if cancel_event and cancel_event.is_set():
             output_path.unlink(missing_ok=True)
@@ -1456,11 +1545,13 @@ class LocalSDCppBackend:
             return clean_size
 
         output_path.unlink(missing_ok=True)
-        last_tail = self._sanitize_error_tail(collected_logs, sdcpp, rc)
+        with prog_lock:
+            logs_snap = list(collected_logs)
+        last_tail = self._sanitize_error_tail(logs_snap, sdcpp, rc)
         _log.error(
             "sd-cli command failed rc=%s tail:\n%s",
             rc,
-            "\n".join(collected_logs[-40:]).replace(str(sdcpp), "sd-cli.exe"),
+            "\n".join(logs_snap[-40:]).replace(str(sdcpp), "sd-cli.exe"),
         )
         raise RuntimeError(f"低显存兼容引擎出图失败：{last_tail}")
 
@@ -1489,7 +1580,16 @@ class LocalSDCppBackend:
                 raise RuntimeError(f"角色专属增强补丁文件不存在：{lora_path.name}")
             if any(ch in lora_path.stem for ch in (":", "<", ">", "\r", "\n")):
                 raise ValueError(f"角色专属增强补丁文件名包含不支持的字符：{lora_path.name}")
-            raw_w = float(lora_spec.get("weight", 0.8))
+            raw_val = lora_spec.get("weight", 0.8)
+            if isinstance(raw_val, bool) or raw_val is None:
+                raw_w = 0.8
+            else:
+                try:
+                    raw_w = float(raw_val)
+                except (TypeError, ValueError):
+                    raw_w = 0.8
+            if not math.isfinite(raw_w):
+                raw_w = 0.8
             lora_weight = max(0.05, min(2.0, raw_w))
         else:
             est_input_images = (
@@ -1702,10 +1802,15 @@ _OPTIONAL_STRIPPABLE_PARAMS = (
     "output-format",
     "modalities",
     "image_config",
+    "imageconfig",
     "guidance_scale",
     "num_inference_steps",
     "prompt_enhancement",
     "negative_prompt",
+    "enable_interleave",
+)
+_NON_RETRY_CATEGORIES: frozenset[str] = frozenset(
+    {"deprecated", "safety", "region", "permission", "payload"}
 )
 
 
@@ -1736,6 +1841,9 @@ class _PinnedIPAdapter(cloud_http.PinnedIPAdapter):
 
 def _should_use_proxy(url: str) -> bool:
     return cloud_http.should_use_proxy(url)
+
+
+_ORIG_SHOULD_USE_PROXY = _should_use_proxy
 
 
 def _prepare_pinned_url_and_headers(
@@ -1786,8 +1894,8 @@ def _safe_http_request(
     pinned_ip: str,
     headers: dict[str, str] | None = None,
     cancel_event: threading.Event | None = None,
-    allow_loopback: bool | None = None,
-    allow_private_lan: bool | None = None,
+    allow_loopback: bool = False,
+    allow_private_lan: bool = False,
     max_decompressed_bytes: int = cloud_http.DEFAULT_MAX_DECOMPRESSED_BYTES,
     idle_timeout: float | None = None,
     wall_timeout: float | None = None,
@@ -1800,8 +1908,7 @@ def _safe_http_request(
     kwargs["allow_redirects"] = False
     kwargs.pop("stream", None)
     timeout_pair = _coerce_timeout_pair(kwargs.get("timeout"), default_connect=12.0, default_read=300.0)
-    if "timeout" in kwargs:
-        kwargs["timeout"] = timeout_pair
+    kwargs["timeout"] = timeout_pair
     eff_idle = float(idle_timeout) if idle_timeout is not None else float(timeout_pair[1])
 
     merged_headers = dict(headers) if headers else {}
@@ -1848,23 +1955,11 @@ def _safe_http_request(
                 pass
 
     try:
-        parsed_target_url = urllib.parse.urlsplit(url)
+        urllib.parse.urlsplit(url)
     except ValueError as exc:
         raise RuntimeError("接口地址格式或端口无效。") from exc
-    url_host = cloud_http._normalize_hostname(parsed_target_url.hostname or "")
-    url_lit_ip = cloud_http._parse_literal_ip_strict(url_host)
-    if allow_loopback is None:
-        eff_allow_loop = cloud_http._is_localhost_name(url_host) or bool(
-            url_lit_ip is not None and cloud_http._unwrap_ipv4_embedded(url_lit_ip).is_loopback
-        )
-    else:
-        eff_allow_loop = bool(allow_loopback)
-    if allow_private_lan is None:
-        eff_allow_lan = bool(
-            url_lit_ip is not None and cloud_http.is_private_lan_ip(url_lit_ip)
-        ) or cloud_http.is_valid_private_lan_hostname(url_host)
-    else:
-        eff_allow_lan = bool(allow_private_lan)
+    eff_allow_loop = bool(allow_loopback)
+    eff_allow_lan = bool(allow_private_lan)
 
     # Always validate the target URL itself (blocks literal metadata/private/fragment SSRF even with proxy + pinned_ip="").
     ok_url, bad_url_reason = cloud_http.validate_target_url(
@@ -1873,7 +1968,11 @@ def _safe_http_request(
     if not ok_url:
         raise RuntimeError(bad_url_reason or "接口地址未通过安全校验（已拦截非法或内网地址）。")
 
-    use_proxy = _should_use_proxy(url)
+    if _should_use_proxy is _ORIG_SHOULD_USE_PROXY:
+        use_proxy, proxies = cloud_http._resolve_proxy_decision(url)
+    else:
+        use_proxy = bool(_should_use_proxy(url))
+        proxies = cloud_http.resolve_proxy_config(url) if use_proxy else {}
     # Defense-in-depth validation of `pinned_ip` BEFORE proxy or direct connect (CS-NET-05).
     # In proxy mode, `""` is permitted solely as the Fake-IP proxy-only sentinel from `resolve_request_targets`.
     if (not use_proxy) or str(pinned_ip or "").strip():
@@ -1882,10 +1981,11 @@ def _safe_http_request(
             raise RuntimeError("接口地址未通过安全校验（已拦截非法或内网地址）。")
         if not cloud_http._is_ip_allowed(lit_ip, allow_loopback=eff_allow_loop, allow_private_lan=eff_allow_lan):
             raise RuntimeError("接口地址未通过安全校验（已拦截非法或内网地址）。")
+    if use_proxy and not proxies:
+        raise RuntimeError("代理配置已变更或不可用，为防止绕过校验直连已中止请求。")
 
     with cloud_http.CancellableRequestScope(cancel_event) as scope:
         if use_proxy:
-            proxies = cloud_http.resolve_proxy_config(url)
             px_fp = cloud_http._proxy_fingerprint(proxies)
             px_sess_key = f"proxy:{px_fp}"
             if cancel_event is not None:
@@ -2017,12 +2117,17 @@ def _prepare_cloud_reference_inputs(
     cache = cip.get_global_ref_cache()
     tmp_dir.mkdir(parents=True, exist_ok=True)
     processed: list[Path] = []
+    # Keep immutable original bytes so budget-tier shrinking never re-encodes lossy prior tiers
+    # and never shrinks/re-encodes the `<image1>` blank canvas.
+    orig_items: list[tuple[int, bytes, bool, Path]] = []
+    winning_preps: list[Any] = []
     try:
         for idx, img_p in enumerate(raw_inputs):
             if not img_p.is_file():
                 raise FileNotFoundError(f"缺少角色或风格参考图文件：{img_p.name}")
             if not did_drop_blank and task.reference_strategy != "direct_style_embed" and idx == 0:
-                processed.append(img_p)
+                orig_items.append((idx, b"", True, img_p))
+                winning_preps.append(None)
                 continue
 
             chosen_src = img_p
@@ -2060,38 +2165,54 @@ def _prepare_cloud_reference_inputs(
                 min_edge=cip.MIN_REF_IMAGE_EDGE,
                 protect_tall=True,
             )
-            out_p = tmp_dir / f"cref_{idx}_{uuid.uuid4().hex[:8]}{prepared.ext}"
-            out_p.write_bytes(prepared.data)
-            tmp_files.append(out_p)
-            processed.append(out_p)
+            orig_items.append((idx, raw_bytes, False, img_p))
+            winning_preps.append(prepared)
+
+        def _tier_total_bytes(preps: list[Any]) -> int:
+            total = 0
+            for (_idx, _rb, is_blank, orig_p), prep in zip(orig_items, preps):
+                if is_blank or prep is None:
+                    if orig_p.is_file():
+                        total += orig_p.stat().st_size
+                else:
+                    total += len(prep.data)
+            return total
 
         # Enforce tighter budget for JSON Base64 (~1.33x expansion) vs multipart uploads
         if budget_bytes_override is not None:
             budget_bytes = max(256_000, int(budget_bytes_override))
         else:
             budget_bytes = 5_500_000 if is_json_base64 else 7_500_000
-        total_size = sum(p.stat().st_size for p in processed if p.is_file())
+        total_size = _tier_total_bytes(winning_preps)
         if total_size > budget_bytes:
             for qual, edge_cap in ((80, 960), (70, 800), (62, 640), (50, 512)):
-                shrunk: list[Path] = []
-                for idx, p in enumerate(processed):
-                    src_b = p.read_bytes()
+                tier_preps: list[Any] = []
+                for _idx, raw_bytes, is_blank, _orig_p in orig_items:
+                    if is_blank:
+                        tier_preps.append(None)
+                        continue
                     prep_s = cache.prepare(
-                        src_b,
+                        raw_bytes,
                         max_edge=min(edge_cap, max_edge),
                         quality=min(qual, base_quality),
                         allow_alpha=allow_alpha,
                         min_edge=cip.MIN_REF_IMAGE_EDGE,
                         protect_tall=False,
                     )
-                    sp = tmp_dir / f"cref_s_{idx}_{uuid.uuid4().hex[:8]}{prep_s.ext}"
-                    sp.write_bytes(prep_s.data)
-                    tmp_files.append(sp)
-                    shrunk.append(sp)
-                processed = shrunk
-                total_size = sum(p.stat().st_size for p in processed if p.is_file())
+                    tier_preps.append(prep_s)
+                winning_preps = tier_preps
+                total_size = _tier_total_bytes(winning_preps)
                 if total_size <= budget_bytes:
                     break
+
+        for (idx, _raw_b, is_blank, orig_p), prep in zip(orig_items, winning_preps):
+            if is_blank or prep is None:
+                processed.append(orig_p)
+            else:
+                out_p = tmp_dir / f"cref_{idx}_{uuid.uuid4().hex[:8]}{prep.ext}"
+                out_p.write_bytes(prep.data)
+                tmp_files.append(out_p)
+                processed.append(out_p)
     except Exception:
         for tp in tmp_files:
             try:
@@ -2112,15 +2233,16 @@ def _recompress_paths_under_budget(
 ) -> list[tuple[bytes, str, str]]:
     """Return in-memory `(raw_bytes, filename, mime)` compressed under `budget_bytes` without mutating originals."""
     cache = cip.get_global_ref_cache()
-    entries: list[tuple[bytes, str, str]] = []
+    orig_entries: list[tuple[bytes, str, str]] = []
     for p in img_paths:
         raw_b = p.read_bytes()
-        entries.append((raw_b, p.name, _mime_from_bytes(p)))
-    if sum(len(b) for b, _, _ in entries) <= budget_bytes:
-        return entries
+        orig_entries.append((raw_b, p.name, _mime_from_bytes(p)))
+    if sum(len(b) for b, _, _ in orig_entries) <= budget_bytes:
+        return orig_entries
+    cur_entries = orig_entries
     for qual, edge_cap in tiers:
         next_entries: list[tuple[bytes, str, str]] = []
-        for idx, (raw_b, name, _mime) in enumerate(entries):
+        for idx, (raw_b, name, _mime) in enumerate(orig_entries):
             prep = cache.prepare(
                 raw_b,
                 max_edge=edge_cap,
@@ -2131,10 +2253,10 @@ def _recompress_paths_under_budget(
             )
             stem = Path(name).stem or f"ref_{idx}"
             next_entries.append((prep.data, f"{stem}{prep.ext}", prep.mime))
-        entries = next_entries
-        if sum(len(b) for b, _, _ in entries) <= budget_bytes:
+        cur_entries = next_entries
+        if sum(len(b) for b, _, _ in cur_entries) <= budget_bytes:
             break
-    return entries
+    return cur_entries
 
 
 _MULTI_TENANT_HOSTING_SUFFIXES: frozenset[str] = frozenset(
@@ -2150,6 +2272,12 @@ _MULTI_TENANT_HOSTING_SUFFIXES: frozenset[str] = frozenset(
         "amazonaws.com",
         "amazonaws.com.cn",
         "azurewebsites.net",
+        "azurestaticapps.net",
+        "azurecontainerapps.io",
+        "azurefd.net",
+        "azureedge.net",
+        "openai.azure.com",
+        "azure-api.net",
         "cloudfront.net",
         "herokuapp.com",
         "railway.app",
@@ -2169,10 +2297,30 @@ _MULTI_TENANT_HOSTING_SUFFIXES: frozenset[str] = frozenset(
         "glitch.me",
         "ngrok.io",
         "ngrok-free.app",
+        "ngrok-free.dev",
+        "ngrok.app",
+        "ngrok.dev",
+        "ngrok.pro",
+        "loca.lt",
+        "cpolar.top",
+        "zeabur.app",
+        "ts.net",
+        "koyeb.app",
+        "gradio.live",
+        "cfargotunnel.com",
+        "serveo.net",
+        "localhost.run",
+        "sslip.io",
+        "nip.io",
+        "ddns.net",
+        "pythonanywhere.com",
+        "streamlit.app",
+        "modal.run",
         "trycloudflare.com",
         "duckdns.org",
         "no-ip.com",
         "myqcloud.com",
+        "qcloud.com",
         "tencentcs.com",
         "volces.com",
         "bytepluses.com",
@@ -2180,6 +2328,8 @@ _MULTI_TENANT_HOSTING_SUFFIXES: frozenset[str] = frozenset(
         "bcebos.com",
         "baidubce.com",
         "r2.dev",
+        "ondigitalocean.app",
+        "googleusercontent.com",
         "cloudapp.net",
         "cloudapp.azure.com",
         "windows.net",
@@ -2249,6 +2399,16 @@ _MULTI_LABEL_PUBLIC_SUFFIXES: frozenset[str] = frozenset(
         "co.id",
         "co.th",
         "co.il",
+        "com.my",
+        "org.my",
+        "net.my",
+        "com.ph",
+        "net.ph",
+        "org.ph",
+        "com.eg",
+        "edu.eg",
+        "co.ke",
+        "or.ke",
     }
 )
 
@@ -2302,6 +2462,21 @@ def same_credential_domain(primary_base: str, backup_base: str) -> bool:
 
 
 _same_credential_domain = same_credential_domain
+
+
+def _is_valid_inline_image_part(part: Any) -> bool:
+    """Return True when a Gemini content part holds a non-thought, non-SVG raster inline image."""
+    if not isinstance(part, dict) or cloud_parsers._is_truthy_flag(part.get("thought")):
+        return False
+    inline = part.get("inlineData") or part.get("inline_data")
+    if not isinstance(inline, dict):
+        return False
+    raw_data = inline.get("data")
+    if not (isinstance(raw_data, str) and raw_data.strip()):
+        return False
+    mime_raw = str(inline.get("mimeType") or inline.get("mime_type") or "").strip().lower()
+    mime_base = mime_raw.split(";", 1)[0].strip()
+    return mime_base.startswith("image/") and ("svg" not in mime_base)
 
 
 def _compile_cloud_prompt_safe(
@@ -2385,11 +2560,74 @@ def _ratio_from_size(w: int, h: int) -> str:
     return min(cands, key=lambda item: abs(math.log(aspect / item[1])))[0]
 
 
+def _header_get_ci(headers: Any, name: str) -> str:
+    """Case-insensitive lookup on plain dicts or CaseInsensitiveDict headers."""
+    if not headers:
+        return ""
+    target = name.lower()
+    for k, v in headers.items():
+        if str(k).lower() == target:
+            return str(v or "")
+    return ""
+
+
+def _filter_missing_query_params(url: str, params: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Return only query params whose keys (case-insensitive) are not already present in `url`."""
+    if not params:
+        return None
+    try:
+        existing_keys = {
+            k.lower()
+            for k, _ in urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query, keep_blank_values=True)
+        }
+    except ValueError:
+        return dict(params)
+    missing = {k: v for k, v in params.items() if str(k).lower() not in existing_keys}
+    return missing or None
+
+
+def _build_comfyui_url_override(
+    root_base: str,
+    path: str,
+    auth_query: dict[str, str] | None = None,
+    *,
+    required_query: dict[str, str] | None = None,
+) -> str:
+    """Join a ComfyUI URL while normalizing bare host:port and letting `required_query` override collisions."""
+    raw = (root_base or "").strip()
+    if raw and "://" not in raw and not raw.startswith("/"):
+        raw = f"http://{raw}"
+    req_map = dict(required_query or {})
+    req_keys_low = {k.lower() for k in req_map}
+    cleaned_base = raw
+    if req_keys_low and raw:
+        try:
+            sp = urllib.parse.urlsplit(raw)
+            if sp.query:
+                kept_pairs = [
+                    (k, v)
+                    for k, v in urllib.parse.parse_qsl(sp.query, keep_blank_values=True)
+                    if k.lower() not in req_keys_low
+                ]
+                cleaned_base = urllib.parse.urlunsplit(
+                    (sp.scheme, sp.netloc, sp.path, urllib.parse.urlencode(kept_pairs), "")
+                )
+        except ValueError:
+            cleaned_base = raw
+    merged_extra: dict[str, str] = {}
+    if auth_query:
+        for ak, av in auth_query.items():
+            if ak.lower() not in req_keys_low:
+                merged_extra[ak] = av
+    merged_extra.update(req_map)
+    return cip.build_comfyui_url(cleaned_base, path, merged_extra or None)
+
+
 def _extract_response_bytes(resp: Any) -> bytes:
     """Extract raw/decompressed response bytes without ever swallowing compression-bomb errors (CS-NET-01)."""
     already_decoded = bool(getattr(resp, "_naiwa_decoded", False))
     hdrs = getattr(resp, "headers", None) or {}
-    enc_raw = str(hdrs.get("Content-Encoding") or hdrs.get("content-encoding") or "").strip().lower()
+    enc_raw = _header_get_ci(hdrs, "content-encoding").strip().lower()
     encodings = [e.strip() for e in enc_raw.split(",") if e.strip() and e.strip() != "identity"]
 
     if not already_decoded and encodings:
@@ -2412,53 +2650,113 @@ def _extract_response_bytes(resp: Any) -> bytes:
     return str(text_val or "").encode("utf-8", errors="replace")
 
 
+def _decode_resp_text(resp: Any) -> str:
+    """Decode response body using charset-aware decoder so UTF-8 Chinese errors never mojibake to Latin-1."""
+    raw_b = _extract_response_bytes(resp)
+    ctype = _header_get_ci(getattr(resp, "headers", None), "content-type").strip()
+    return cloud_http.decode_bytes_with_charset(raw_b, ctype)
+
+
 def _parse_unknown_param_name(text: str) -> str | None:
     """Parse an unknown optional parameter name strictly enforcing word boundaries & core-field protection (IMG-03)."""
     raw = text or ""
+    allowed_lower = {p.lower(): p for p in cip.ALLOWED_AUTO_STRIP_PARAMS}
+    core_lower = {p.lower() for p in cip.CORE_PROTECTED_PARAMS}
     m = _UNKNOWN_PARAM_RE.search(raw)
     if m:
         cand = m.group(1).strip()
-        if cand in cip.CORE_PROTECTED_PARAMS or cand.lower() in cip.CORE_PROTECTED_PARAMS:
+        cand_low = cand.lower()
+        if cand in cip.CORE_PROTECTED_PARAMS or cand_low in core_lower:
             return None
-        if cand in cip.ALLOWED_AUTO_STRIP_PARAMS or cand.lower() in cip.ALLOWED_AUTO_STRIP_PARAMS:
+        if cand in cip.ALLOWED_AUTO_STRIP_PARAMS:
             return cand
+        if cand_low in allowed_lower:
+            return allowed_lower[cand_low]
         return None
     low = raw.lower()
     if "unknown parameter" in low or "unrecognized" in low or "extra inputs" in low or "not supported" in low:
         for opt in _OPTIONAL_STRIPPABLE_PARAMS:
-            if opt in cip.CORE_PROTECTED_PARAMS:
+            opt_low = opt.lower()
+            if opt in cip.CORE_PROTECTED_PARAMS or opt_low in core_lower:
                 continue
-            if re.search(rf"(?<![a-z0-9_-]){re.escape(opt)}(?![a-z0-9_-])", low):
-                return opt
+            if re.search(rf"(?<![a-z0-9_-]){re.escape(opt_low)}(?![a-z0-9_-])", low):
+                return allowed_lower.get(opt_low, opt)
     return None
+
+
+_NON_FALLBACK_ERROR_CATEGORIES: tuple[str, ...] = (
+    "safety",
+    "billing",
+    "auth",
+    "region",
+    "permission",
+    "deprecated",
+    "rate_limit",
+    "network",
+    "timeout",
+)
+
+
+def _pick_valid_id(*values: Any) -> str:
+    """Return the first non-empty string or non-bool integer ID, rejecting booleans/dicts/lists."""
+    for v in values:
+        if isinstance(v, (str, int)) and not isinstance(v, bool):
+            s = str(v).strip()
+            if s:
+                return s
+    return ""
+
+
+def _detect_error_category_for_fallback(resp: Any, err_text: str, *, dialect: str) -> str:
+    err_payload_chk: Any = None
+    try:
+        err_payload_chk = json.loads(err_text) if err_text.lstrip().startswith(("{", "[")) else None
+    except (ValueError, RecursionError):
+        err_payload_chk = None
+    embedded_chk = cloud_http.detect_embedded_error(
+        resp.status_code,
+        dict(getattr(resp, "headers", {}) or {}),
+        err_text,
+        err_payload_chk,
+        dialect=dialect,
+    )
+    return str((embedded_chk or {}).get("category") or "").lower()
 
 
 class CloudRefBackend:
     """Multi-protocol cloud image generation & editing backend with auto-discovery and fault tolerance."""
 
-    def __init__(self, settings: dict[str, Any], tmp_dir: Path | None = None, data_dir: Path | None = None) -> None:
+    def __init__(self, settings: dict[str, Any] | None, tmp_dir: Path | None = None, data_dir: Path | None = None) -> None:
         self.settings = dict(settings or {})
         self.api_base, self.exact_url = cloud_http.normalize_cloud_url(
-            str(settings.get("cloud_api_base") or ""),
-            exact_url=bool(settings.get("cloud_exact_url")),
+            str(self.settings.get("cloud_api_base") or ""),
+            exact_url=bool(self.settings.get("cloud_exact_url")),
         )
         self.backup_base, self.backup_exact_url = cloud_http.normalize_cloud_url(
-            str(settings.get("cloud_backup_base") or ""),
-            exact_url=bool(settings.get("cloud_backup_exact_url")),
+            str(self.settings.get("cloud_backup_base") or ""),
+            exact_url=bool(self.settings.get("cloud_backup_exact_url")),
         )
-        self.api_key = str(settings.get("cloud_api_key") or "").strip()
-        self.backup_api_key = str(settings.get("cloud_backup_api_key") or "").strip()
-        self.backup_share_key = bool(settings.get("cloud_backup_share_key"))
-        self.model = str(settings.get("cloud_model") or "gpt-image-1").strip()
-        self.protocol = str(settings.get("cloud_protocol") or "auto").strip().lower()
-        self.auth_mode = str(settings.get("cloud_auth_mode") or "auto").strip().lower()
-        self.key_pool_mode = str(settings.get("cloud_key_pool_mode") or "client_rotate").strip().lower()
-        self.allow_private_lan = bool(settings.get("allow_private_cloud_relay"))
-        self.custom_headers = settings.get("cloud_custom_headers") if isinstance(settings.get("cloud_custom_headers"), dict) else {}
-        self.custom_body = settings.get("cloud_custom_body") if isinstance(settings.get("cloud_custom_body"), dict) else {}
-        self.comfyui_workflow = settings.get("comfyui_workflow")
-        self.chat_image_config = bool(settings.get("cloud_chat_image_config"))
-        raw_timeout = settings.get("cloud_request_timeout_sec")
+        self.api_key = str(self.settings.get("cloud_api_key") or "").strip()
+        self.backup_api_key = str(self.settings.get("cloud_backup_api_key") or "").strip()
+        self.backup_share_key = bool(self.settings.get("cloud_backup_share_key"))
+        self.model = str(self.settings.get("cloud_model") or "gpt-image-1").strip()
+        self.protocol = str(self.settings.get("cloud_protocol") or "auto").strip().lower()
+        self.auth_mode = str(self.settings.get("cloud_auth_mode") or "auto").strip().lower()
+        self.key_pool_mode = str(self.settings.get("cloud_key_pool_mode") or "client_rotate").strip().lower()
+        self.allow_private_lan = bool(self.settings.get("allow_private_cloud_relay"))
+        self.custom_headers = (
+            self.settings.get("cloud_custom_headers")
+            if isinstance(self.settings.get("cloud_custom_headers"), dict)
+            else {}
+        )
+        self.custom_body = (
+            self.settings.get("cloud_custom_body")
+            if isinstance(self.settings.get("cloud_custom_body"), dict)
+            else {}
+        )
+        self.comfyui_workflow = self.settings.get("comfyui_workflow")
+        self.chat_image_config = bool(self.settings.get("cloud_chat_image_config"))
+        raw_timeout = self.settings.get("cloud_request_timeout_sec")
         try:
             parsed_to = float(raw_timeout) if raw_timeout not in (None, "") else cip.DEFAULT_SYNC_IMAGE_READ_TIMEOUT
         except (TypeError, ValueError):
@@ -2466,6 +2764,7 @@ class CloudRefBackend:
         self.request_timeout_sec = max(30.0, min(900.0, parsed_to)) if math.isfinite(parsed_to) else cip.DEFAULT_SYNC_IMAGE_READ_TIMEOUT
         self.tmp_dir = tmp_dir
         self.data_dir = data_dir
+        self._active_remote_task_lock = threading.Lock()
         self._active_remote_task: dict[str, Any] | None = None
         for sec in self._collect_secret_values():
             register_secret(sec)
@@ -2504,19 +2803,39 @@ class CloudRefBackend:
         return cip.resolve_image_wire_profile(protocol, base if base is not None else self.api_base, self.model)
 
     def _effective_auth_mode(self, protocol: str, base: str | None = None) -> str:
-        return cloud_http.resolve_default_auth_mode(
-            protocol,
-            base if base is not None else self.api_base,
-            self.auth_mode,
+        target_base = base if base is not None else self.api_base
+        fn = cloud_http.resolve_default_auth_mode
+        try:
+            params = inspect.signature(fn).parameters
+            accepts_model = "model" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_model = False
+        if accepts_model:
+            return fn(protocol, target_base, self.auth_mode, model=self.model)
+        eff_proto = (
+            cloud_http.resolve_cloud_image_protocol(target_base, self.model, protocol)
+            if (protocol or "").strip().lower() == "auto"
+            else protocol
         )
+        return fn(eff_proto, target_base, self.auth_mode)
 
     def _read_timeout_for(self, profile: cip.ImageWireProfile, *, is_submit: bool = False) -> float:
         if "cloud_request_timeout_sec" in self.settings and self.settings.get("cloud_request_timeout_sec") not in (None, ""):
             return self.request_timeout_sec if not is_submit else min(self.request_timeout_sec, profile.submit_read_timeout)
         return profile.submit_read_timeout if is_submit else profile.default_read_timeout
 
-    def _merged_custom_headers(self, headers: dict[str, str], warnings_out: list[str] | None = None) -> dict[str, str]:
+    def _merged_custom_headers(
+        self,
+        headers: dict[str, str],
+        warnings_out: list[str] | None = None,
+        *,
+        target_base: str | None = None,
+    ) -> dict[str, str]:
         if not self.custom_headers:
+            return headers
+        if target_base and self.api_base and not _same_credential_domain(self.api_base, target_base):
             return headers
         custom_clean, c_warns = cip.sanitize_custom_headers(
             self.custom_headers,
@@ -2608,8 +2927,9 @@ class CloudRefBackend:
     ) -> tuple[bytes, str, Any, dict[str, str]]:
         code = int(getattr(resp, "status_code", 0) or 0)
         hdrs = dict(getattr(resp, "headers", {}) or {})
+        hdrs_low = {str(k).lower(): str(v) for k, v in hdrs.items()}
         raw_bytes = _extract_response_bytes(resp)
-        ctype = str(hdrs.get("Content-Type") or hdrs.get("content-type") or "").strip()
+        ctype = hdrs_low.get("content-type", "").strip()
         text = cloud_http.decode_bytes_with_charset(raw_bytes, ctype)
 
         if 300 <= code < 400:
@@ -2624,7 +2944,7 @@ class CloudRefBackend:
         if magic == "json" or "json" in ctype.lower():
             try:
                 payload = cloud_parsers.unwrap_nested_json(json.loads(text), max_depth=3)
-            except ValueError:
+            except (ValueError, RecursionError):
                 payload = None
 
         traces = cloud_http.extract_trace_ids(hdrs, payload)
@@ -2639,7 +2959,7 @@ class CloudRefBackend:
                     trace_ids=traces,
                 )
             err = cloud_http.detect_embedded_error(code, hdrs, text, payload, dialect=dialect or protocol)
-            retry_after_val = cloud_http.parse_retry_after(hdrs.get("Retry-After") or hdrs.get("retry-after")) if code == 429 else None
+            retry_after_val = cloud_http.parse_retry_after(hdrs_low.get("retry-after")) if code == 429 else None
             if err:
                 raise CloudAPIError(
                     self._safe_error(f"云端接口返回 HTTP {code}：{err['message']}"),
@@ -2658,7 +2978,7 @@ class CloudRefBackend:
                     retry_after=retry_after_val,
                 )
         elif code >= 400:
-            retry_after_val = cloud_http.parse_retry_after(hdrs.get("Retry-After") or hdrs.get("retry-after")) if code == 429 else None
+            retry_after_val = cloud_http.parse_retry_after(hdrs_low.get("retry-after")) if code == 429 else None
             raise CloudAPIError(
                 self._safe_error(f"云端接口返回 HTTP {code}。"),
                 category="relay",
@@ -2709,17 +3029,47 @@ class CloudRefBackend:
                 block_reason or "云端接口地址未通过安全校验（已拦截非法或内网地址）。",
                 category="config",
             )
-        return _safe_http_request(
-            method,
-            url,
-            pinned_ip=safe_cands[0],
-            headers=headers,
-            cancel_event=cancel_event,
-            timeout=timeout,
-            allow_loopback=allow_loopback,
-            allow_private_lan=self.allow_private_lan,
-            **kwargs,
-        )
+
+        def _rewind_files() -> None:
+            files_arg = kwargs.get("files")
+            if not files_arg:
+                return
+            items = files_arg.items() if isinstance(files_arg, dict) else files_arg
+            for item in items:
+                val = item[1]
+                if isinstance(val, tuple) and len(val) >= 2 and hasattr(val[1], "seek"):
+                    try:
+                        val[1].seek(0)
+                    except Exception:
+                        pass
+                elif hasattr(val, "seek"):
+                    try:
+                        val.seek(0)
+                    except Exception:
+                        pass
+
+        attempt_ips = safe_cands[:1] if _use_proxy else safe_cands[:3]
+        for ip_idx, pinned_ip in enumerate(attempt_ips):
+            try:
+                return _safe_http_request(
+                    method,
+                    url,
+                    pinned_ip=pinned_ip,
+                    headers=headers,
+                    cancel_event=cancel_event,
+                    timeout=timeout,
+                    allow_loopback=allow_loopback,
+                    allow_private_lan=self.allow_private_lan,
+                    **kwargs,
+                )
+            except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError) as exc:
+                if cancel_event is not None and cancel_event.is_set():
+                    raise InterruptedError("已取消云端生图任务") from exc
+                pre_send = _is_pre_connect_network_error(exc)
+                if (not _use_proxy) and pre_send and (ip_idx + 1 < len(attempt_ips)):
+                    _rewind_files()
+                    continue
+                raise
 
     @staticmethod
     def _is_private_lan_literal(url: str) -> bool:
@@ -2741,22 +3091,23 @@ class CloudRefBackend:
         deadline_sec: float = 240.0,
         params: dict[str, str] | None = None,
     ) -> dict[str, Any]:
-        deadline = time.time() + deadline_sec
+        mono_deadline = time.monotonic() + deadline_sec
         interval = 1.5
-        while time.time() < deadline:
+        while time.monotonic() < mono_deadline:
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("已取消云端生图任务")
+            rem_sec = max(0.0, mono_deadline - time.monotonic())
             resp = cloud_http.request_with_policy(
                 "GET",
                 poll_url,
                 headers=headers,
-                params=params or None,
+                params=_filter_missing_query_params(poll_url, params),
                 timeout=(10.0, 30.0),
                 allow_loopback=allow_loopback,
                 allow_private_lan=self.allow_private_lan,
                 allow_404_grace_sec=12.0,
                 cancel_event=cancel_event,
-                deadline=deadline,
+                deadline=time.time() + rem_sec,
             ).response
             raw_b, ctype, payload, traces = self._check_and_unwrap_response(resp, protocol=protocol)
             if not isinstance(payload, dict):
@@ -2816,7 +3167,9 @@ class CloudRefBackend:
         allow_loopback: bool = False,
     ) -> bool:
         """Best-effort idempotent remote task cancellation hook (ComfyUI queue.delete + version-gated interrupt)."""
-        info = dict(self._active_remote_task or {})
+        with self._active_remote_task_lock:
+            active_snap = self._active_remote_task
+            info = dict(active_snap) if isinstance(active_snap, dict) else {}
         eff_proto = (protocol or info.get("protocol") or "").strip().lower()
         eff_tid = (task_id or info.get("task_id") or "").strip()
         if not eff_proto or not eff_tid:
@@ -2839,54 +3192,79 @@ class CloudRefBackend:
         headers, qparams = cloud_http.build_auth_headers_and_params(
             eff_key, auth_mode=self._effective_auth_mode("comfyui", eff_base)
         )
+        headers = self._merged_custom_headers(headers, target_base=eff_base)
         cancelled_any = False
-        try:
-            q_url = cip.build_comfyui_url(eff_base, "/queue", qparams or None)
-            self._safe_send(
-                "POST",
-                q_url,
-                headers={**headers, "Content-Type": "application/json"},
-                allow_loopback=eff_loop,
-                cancel_event=None,
-                json={"delete": [eff_tid]},
-                timeout=(4.0, 6.0),
-            )
-            cancelled_any = True
-        except Exception:
-            pass
-        # Only send `/interrupt` with prompt_id when ComfyUI >= 0.3.57 so shared servers never kill others' jobs!
-        try:
-            stats_url = cip.build_comfyui_url(eff_base, "/system_stats", qparams or None)
-            s_resp = cloud_http.request_with_policy(
-                "GET",
-                stats_url,
-                headers=headers,
-                allow_loopback=eff_loop,
-                allow_private_lan=self.allow_private_lan,
-                max_retries=0,
-                timeout=(4.0, 6.0),
-            ).response
-            if s_resp.status_code == 200:
-                s_bytes = _extract_response_bytes(s_resp)
-                s_text = cloud_http.decode_bytes_with_charset(s_bytes, str((s_resp.headers or {}).get("Content-Type") or ""))
-                s_data = json.loads(s_text) if s_text else {}
-                ver = str(((s_data.get("system") or {}).get("comfyui_version") if isinstance(s_data, dict) else "") or "")
-                if ver and cip.compare_semver(ver, "0.3.57") >= 0:
-                    int_url = cip.build_comfyui_url(eff_base, "/interrupt", qparams or None)
-                    self._safe_send(
-                        "POST",
-                        int_url,
-                        headers={**headers, "Content-Type": "application/json"},
-                        allow_loopback=eff_loop,
-                        cancel_event=None,
-                        json={"prompt_id": eff_tid},
-                        timeout=(4.0, 6.0),
-                    )
+        mono_deadline = time.monotonic() + 6.0
+        connect_failed = False
+
+        def _rem_timeout() -> tuple[float, float] | None:
+            rem = mono_deadline - time.monotonic()
+            if rem <= 0.05:
+                return None
+            return (min(2.0, rem), min(3.0, rem))
+
+        t_q = _rem_timeout()
+        if t_q is not None:
+            try:
+                q_url = cip.build_comfyui_url(eff_base, "/queue", qparams or None)
+                q_resp = self._safe_send(
+                    "POST",
+                    q_url,
+                    headers={**headers, "Content-Type": "application/json"},
+                    allow_loopback=eff_loop,
+                    cancel_event=None,
+                    json={"delete": [eff_tid]},
+                    timeout=t_q,
+                )
+                if 200 <= int(getattr(q_resp, "status_code", 0) or 0) < 300:
                     cancelled_any = True
-        except Exception:
-            pass
-        if self._active_remote_task and self._active_remote_task.get("task_id") == eff_tid:
-            self._active_remote_task["cancelled"] = True
+            except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
+                connect_failed = True
+            except Exception as exc:
+                _log.debug("ComfyUI remote cancel request failed: %s", exc)
+        # Only send `/interrupt` with prompt_id when ComfyUI >= 0.3.57 so shared servers never kill others' jobs!
+        t_s = None if connect_failed else _rem_timeout()
+        if t_s is not None:
+            try:
+                stats_url = cip.build_comfyui_url(eff_base, "/system_stats", qparams or None)
+                s_resp = cloud_http.request_with_policy(
+                    "GET",
+                    stats_url,
+                    headers=headers,
+                    allow_loopback=eff_loop,
+                    allow_private_lan=self.allow_private_lan,
+                    max_retries=0,
+                    timeout=t_s,
+                ).response
+                if s_resp.status_code == 200:
+                    s_bytes = _extract_response_bytes(s_resp)
+                    s_text = cloud_http.decode_bytes_with_charset(
+                        s_bytes, _header_get_ci(getattr(s_resp, "headers", None), "content-type")
+                    )
+                    s_data = json.loads(s_text) if s_text else {}
+                    sys_obj = s_data.get("system") if isinstance(s_data, dict) else None
+                    ver = str((sys_obj.get("comfyui_version") if isinstance(sys_obj, dict) else "") or "")
+                    t_i = _rem_timeout()
+                    if ver and cip.compare_semver(ver, "0.3.57") >= 0 and t_i is not None:
+                        int_url = cip.build_comfyui_url(eff_base, "/interrupt", qparams or None)
+                        i_resp = self._safe_send(
+                            "POST",
+                            int_url,
+                            headers={**headers, "Content-Type": "application/json"},
+                            allow_loopback=eff_loop,
+                            cancel_event=None,
+                            json={"prompt_id": eff_tid},
+                            timeout=t_i,
+                        )
+                        if 200 <= int(getattr(i_resp, "status_code", 0) or 0) < 300:
+                            cancelled_any = True
+            except Exception as exc:
+                _log.debug("ComfyUI remote cancel request failed: %s", exc)
+        if cancelled_any:
+            with self._active_remote_task_lock:
+                active_now = self._active_remote_task
+                if isinstance(active_now, dict) and active_now.get("task_id") == eff_tid:
+                    active_now["cancelled"] = True
         return cancelled_any
 
     def discover_comfyui_workflows(
@@ -2905,7 +3283,10 @@ class CloudRefBackend:
         headers, qparams = cloud_http.build_auth_headers_and_params(
             eff_key, auth_mode=self._effective_auth_mode("comfyui", eff_base)
         )
-        wf_url = cip.build_comfyui_url(eff_base, "/v2/userdata", {"path": "workflows", **(qparams or {})})
+        headers = self._merged_custom_headers(headers, target_base=eff_base)
+        wf_url = _build_comfyui_url_override(
+            eff_base, "/v2/userdata", qparams, required_query={"path": "workflows"}
+        )
         resp = cloud_http.request_with_policy(
             "GET",
             wf_url,
@@ -2919,10 +3300,12 @@ class CloudRefBackend:
         if resp.status_code != 200:
             return []
         raw_b = _extract_response_bytes(resp)
-        txt = cloud_http.decode_bytes_with_charset(raw_b, str((resp.headers or {}).get("Content-Type") or ""))
+        txt = cloud_http.decode_bytes_with_charset(
+            raw_b, _header_get_ci(getattr(resp, "headers", None), "content-type")
+        )
         try:
             data = json.loads(txt) if txt else []
-        except ValueError:
+        except (ValueError, RecursionError):
             return []
         return cip.filter_safe_comfyui_workflow_paths(data)
 
@@ -2948,15 +3331,22 @@ class CloudRefBackend:
         headers, qparams = cloud_http.build_auth_headers_and_params(
             api_key, auth_mode=eff_auth, model=self.model
         )
-        headers = self._merged_custom_headers(headers, warnings_out)
+        headers = self._merged_custom_headers(headers, warnings_out, target_base=base)
         is_gpt_image = bool(_GPT_IMAGE_RE.search(self.model))
         core_data: dict[str, str] = {"prompt": instruction, "size": size_str, "n": "1"}
         if eff_auth != "pruna_model":
             core_data["model"] = self.model
         if is_gpt_image:
             core_data["quality"] = "medium" if quality == "turbo" else "high"
-        merged_data_any = self._merged_custom_body(core_data, warnings_out)
-        data: dict[str, str] = {k: str(v) for k, v in merged_data_any.items()}
+        def _format_multipart_val(val: Any) -> str:
+            if isinstance(val, bool):
+                return "true" if val else "false"
+            if isinstance(val, (dict, list)):
+                return json.dumps(val, ensure_ascii=False)
+            return str(val)
+
+        merged_data_any: dict[str, Any] = self._merged_custom_body(core_data, warnings_out)
+        data: dict[str, str] = {k: _format_multipart_val(v) for k, v in merged_data_any.items()}
 
         def _send_multipart(field_name: str, cur_data: dict[str, str]) -> Any:
             opened: list[Any] = []
@@ -2970,7 +3360,7 @@ class CloudRefBackend:
                     "POST",
                     url,
                     headers=headers,
-                    params=qparams or None,
+                    params=_filter_missing_query_params(url, qparams),
                     allow_loopback=allow_loopback,
                     cancel_event=cancel_event,
                     data=cur_data,
@@ -2984,14 +3374,14 @@ class CloudRefBackend:
                     except OSError:
                         pass
 
-        def _send_json_edits(cur_data: dict[str, str]) -> Any:
+        def _send_json_edits(cur_json_data: dict[str, Any]) -> Any:
             # Re-verify tighter 5.5 MB raw budget before JSON Base64 (~1.33x expansion) (IMG-05)
             packed = _recompress_paths_under_budget(img_paths, 5_500_000)
             data_urls = [
                 f"data:{mime};base64,{base64.b64encode(raw_b).decode('ascii')}"
                 for raw_b, _name, mime in packed
             ]
-            body: dict[str, Any] = dict(cur_data)
+            body: dict[str, Any] = dict(cur_json_data)
             if "n" in body:
                 try:
                     body["n"] = int(body["n"])
@@ -3002,7 +3392,7 @@ class CloudRefBackend:
                 "POST",
                 url,
                 headers={**headers, "Content-Type": "application/json"},
-                params=qparams or None,
+                params=_filter_missing_query_params(url, qparams),
                 allow_loopback=allow_loopback,
                 cancel_event=cancel_event,
                 json=body,
@@ -3042,22 +3432,45 @@ class CloudRefBackend:
         for _ in range(4):
             if resp.status_code not in (400, 415, 422):
                 break
-            err_text = getattr(resp, "text", "") or ""
+            err_text = _decode_resp_text(resp)
             if cip.is_payload_too_large_error(resp.status_code, err_text):
+                break
+            err_cat = _detect_error_category_for_fallback(resp, err_text, dialect="openai_edits")
+            if err_cat in _NON_FALLBACK_ERROR_CATEGORIES:
                 break
             bad_param = _parse_unknown_param_name(err_text)
             if bad_param and bad_param in data and bad_param in cip.ALLOWED_AUTO_STRIP_PARAMS:
                 data.pop(bad_param, None)
+                merged_data_any.pop(bad_param, None)
                 resp = _send_multipart(field_mode, data)
                 continue
             low_e = err_text.lower()
-            if field_mode == "image[]" and any(k in low_e for k in ("image", "field", "unexpected", "missing", "unprocessable")):
+            if _is_explicit_multipart_rejection(resp.status_code, low_e):
+                resp = _send_json_edits(merged_data_any)
+                break
+            if (
+                resp.status_code != 415
+                and field_mode == "image[]"
+                and any(
+                    k in low_e
+                    for k in (
+                        "image[]",
+                        "unexpected field",
+                        "unknown field",
+                        "invalid field",
+                        "missing required field",
+                        "missing field",
+                        "field required",
+                        "field name",
+                        "multiple files",
+                        "array of files",
+                        "unsupported field",
+                    )
+                )
+            ):
                 field_mode = "image"
                 resp = _send_multipart(field_mode, data)
                 continue
-            if _is_explicit_multipart_rejection(resp.status_code, low_e):
-                resp = _send_json_edits(data)
-                break
             break
 
         raw_b, ctype, payload, traces = self._check_and_unwrap_response(resp, protocol="openai_edits")
@@ -3086,7 +3499,7 @@ class CloudRefBackend:
         headers, qparams = cloud_http.build_auth_headers_and_params(
             api_key, auth_mode=eff_auth, model=self.model
         )
-        headers = self._merged_custom_headers(headers, warnings_out)
+        headers = self._merged_custom_headers(headers, warnings_out, target_base=base)
         is_sf = cip.is_siliconflow_host(base)
         is_aihub_doubao = cip.is_aihubmix_host(base) and "seedream" in self.model.lower()
         is_ark = (not is_sf) and cip.is_ark_or_seedream_generations(base, self.model)
@@ -3136,7 +3549,7 @@ class CloudRefBackend:
             "POST",
             url,
             headers={**headers, "Content-Type": "application/json"},
-            params=qparams or None,
+            params=_filter_missing_query_params(url, qparams),
             allow_loopback=allow_loopback,
             cancel_event=cancel_event,
             json=body,
@@ -3146,7 +3559,9 @@ class CloudRefBackend:
         for _ in range(3):
             if resp.status_code not in (400, 422):
                 break
-            err_txt = getattr(resp, "text", "") or ""
+            err_txt = _decode_resp_text(resp)
+            if _detect_error_category_for_fallback(resp, err_txt, dialect="openai_generations") in _NON_FALLBACK_ERROR_CATEGORIES:
+                break
             bad_param = _parse_unknown_param_name(err_txt)
             if bad_param and bad_param in body and bad_param in cip.ALLOWED_AUTO_STRIP_PARAMS:
                 body.pop(bad_param, None)
@@ -3154,7 +3569,7 @@ class CloudRefBackend:
                     "POST",
                     url,
                     headers={**headers, "Content-Type": "application/json"},
-                    params=qparams or None,
+                    params=_filter_missing_query_params(url, qparams),
                     allow_loopback=allow_loopback,
                     cancel_event=cancel_event,
                     json=body,
@@ -3171,7 +3586,7 @@ class CloudRefBackend:
                     "POST",
                     url,
                     headers={**headers, "Content-Type": "application/json"},
-                    params=qparams or None,
+                    params=_filter_missing_query_params(url, qparams),
                     allow_loopback=allow_loopback,
                     cancel_event=cancel_event,
                     json=body,
@@ -3203,7 +3618,7 @@ class CloudRefBackend:
         headers, qparams = cloud_http.build_auth_headers_and_params(
             api_key, auth_mode=eff_auth, model=self.model
         )
-        headers = self._merged_custom_headers(headers, warnings_out)
+        headers = self._merged_custom_headers(headers, warnings_out, target_base=base)
         content_parts: list[dict[str, Any]] = [{"type": "text", "text": instruction}]
         for p in img_paths:
             b64 = base64.b64encode(p.read_bytes()).decode("ascii")
@@ -3213,8 +3628,10 @@ class CloudRefBackend:
         }
         if eff_auth != "pruna_model":
             core_body["model"] = self.model
+        base_host = cip._host_of(base)
+        is_openrouter = base_host == "openrouter.ai" or base_host.endswith(".openrouter.ai")
         if (
-            "openrouter.ai" in base.lower()
+            is_openrouter
             or self.chat_image_config
             or cip.is_gemini_image_model(self.model)
         ):
@@ -3226,7 +3643,7 @@ class CloudRefBackend:
             "POST",
             url,
             headers={**headers, "Content-Type": "application/json"},
-            params=qparams or None,
+            params=_filter_missing_query_params(url, qparams),
             allow_loopback=allow_loopback,
             cancel_event=cancel_event,
             json=body,
@@ -3235,14 +3652,17 @@ class CloudRefBackend:
         for _ in range(3):
             if resp.status_code not in (400, 422):
                 break
-            bad_param = _parse_unknown_param_name(getattr(resp, "text", "") or "")
+            err_txt = _decode_resp_text(resp)
+            if _detect_error_category_for_fallback(resp, err_txt, dialect="openai_chat") in _NON_FALLBACK_ERROR_CATEGORIES:
+                break
+            bad_param = _parse_unknown_param_name(err_txt)
             if bad_param and bad_param in body and bad_param in cip.ALLOWED_AUTO_STRIP_PARAMS:
                 body.pop(bad_param, None)
                 resp = self._safe_send(
                     "POST",
                     url,
                     headers={**headers, "Content-Type": "application/json"},
-                    params=qparams or None,
+                    params=_filter_missing_query_params(url, qparams),
                     allow_loopback=allow_loopback,
                     cancel_event=cancel_event,
                     json=body,
@@ -3298,6 +3718,14 @@ class CloudRefBackend:
                 clean_model = clean_model[len(prefix):].strip()
         if clean_model.lower().startswith("models/"):
             clean_model = clean_model[len("models/"):].strip()
+        if not eff_exact:
+            if (
+                not clean_model
+                or clean_model in (".", "..")
+                or any(ch in clean_model for ch in ("/", "\\", "?", "#", "%"))
+                or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in clean_model)
+            ):
+                raise CloudAPIError("Gemini 模型名称包含非法路径字符，已拒绝请求。", category="config")
         url = cloud_http.build_endpoint_url(
             base,
             f"/v1beta/models/{urllib.parse.quote(clean_model, safe='')}:generateContent",
@@ -3308,7 +3736,7 @@ class CloudRefBackend:
         headers, qparams = cloud_http.build_auth_headers_and_params(
             api_key, auth_mode=self._effective_auth_mode("gemini_native", base), model=self.model
         )
-        headers = self._merged_custom_headers(headers, warnings_out)
+        headers = self._merged_custom_headers(headers, warnings_out, target_base=base)
 
         def _build_body(inline_items: list[tuple[bytes, str, str]], *, include_image_config: bool = True) -> dict[str, Any]:
             parts: list[dict[str, Any]] = [{"text": instruction}]
@@ -3362,20 +3790,20 @@ class CloudRefBackend:
             "POST",
             url,
             headers={**headers, "Content-Type": "application/json"},
-            params=qparams or None,
+            params=_filter_missing_query_params(url, qparams),
             allow_loopback=allow_loopback,
             cancel_event=cancel_event,
             json=body,
             timeout=(12.0, read_timeout),
         )
         # 1-time 400 fallback stripping `imageConfig` for older Gemini endpoints (IMG-10)
-        if resp.status_code == 400 and "imageconfig" in (getattr(resp, "text", "") or "").lower():
+        if resp.status_code == 400 and "imageconfig" in _decode_resp_text(resp).lower():
             body_no_cfg = _build_body(inline_entries, include_image_config=False)
             resp = self._safe_send(
                 "POST",
                 url,
                 headers={**headers, "Content-Type": "application/json"},
-                params=qparams or None,
+                params=_filter_missing_query_params(url, qparams),
                 allow_loopback=allow_loopback,
                 cancel_event=cancel_event,
                 json=body_no_cfg,
@@ -3390,11 +3818,11 @@ class CloudRefBackend:
                 if not isinstance(cand, dict):
                     continue
                 fr = str(cand.get("finishReason") or "").strip().upper()
-                if fr in ("IMAGE_SAFETY", "PROHIBITED_CONTENT", "NO_IMAGE", "SAFETY", "RECITATION", "BLOCKED"):
+                if fr in cloud_parsers.GEMINI_BLOCKED_FINISH_REASONS:
                     bad_finish = fr
                 parts_list = ((cand.get("content") or {}).get("parts") if isinstance(cand.get("content"), dict) else None) or []
                 for part in parts_list:
-                    if isinstance(part, dict) and not part.get("thought") and (part.get("inlineData") or part.get("inline_data")):
+                    if _is_valid_inline_image_part(part):
                         has_img_part = True
                         break
             if not has_img_part and bad_finish:
@@ -3411,8 +3839,51 @@ class CloudRefBackend:
         return cip.map_dashscope_t2i_size(w, h)
 
     @staticmethod
+    def _validate_path_id_segment(
+        val: str,
+        label: str,
+        *,
+        billed_or_submitted: bool = True,
+        trace_ids: dict[str, str] | None = None,
+    ) -> str:
+        """Reject empty, dot-segment, path/query/fragment/encoded-traversal, or control-char path segments."""
+        clean = (val or "").strip() if isinstance(val, str) else ""
+        if (
+            not clean
+            or clean in (".", "..")
+            or any(ch in clean for ch in ("/", "\\", "?", "#", "%"))
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in clean)
+        ):
+            raise CloudAPIError(
+                f"{label}包含非法路径字符，已拒绝访问。",
+                category="relay",
+                trace_ids=dict(trace_ids or {}),
+                billed_or_submitted=billed_or_submitted,
+            )
+        return clean
+
+    @staticmethod
+    def _validate_model_path(model_name: str) -> str:
+        """Validate model names interpolated into URL paths (BFL / Fal) against traversal & query/fragment injection."""
+        raw = str(model_name or "").strip()
+        if (
+            not raw
+            or raw.startswith("//")
+            or any(ch in raw for ch in ("?", "#", "\\", "%"))
+            or any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw)
+        ):
+            raise CloudAPIError("模型名称包含非法路径字符，已拒绝请求。", category="config")
+        stripped = raw.strip("/")
+        if not stripped:
+            raise CloudAPIError("模型名称为空或仅包含斜杠，已拒绝请求。", category="config")
+        if any(seg in (".", "..") for seg in raw.split("/")):
+            raise CloudAPIError("模型名称包含非法路径段，已拒绝请求。", category="config")
+        return raw
+
+    @staticmethod
     def _build_dashscope_poll_url(submit_url: str, task_id: str) -> str:
-        """Build DashScope async task poll URL preserving proxy subpaths (e.g. `/dashscope/api/v1/tasks/{tid}`) (IMG-04)."""
+        """Build DashScope async task poll URL preserving proxy subpaths and query params (IMG-04)."""
+        clean_tid = CloudRefBackend._validate_path_id_segment(task_id, "DashScope task_id")
         sp = urllib.parse.urlsplit(submit_url)
         path = sp.path.rstrip("/")
         if "/services/" in path:
@@ -3421,8 +3892,8 @@ class CloudRefBackend:
             prefix = re.sub(r"/tasks/.*$", "", path).rstrip("/")
             if not prefix:
                 prefix = "/api/v1"
-        poll_path = f"{prefix}/tasks/{urllib.parse.quote(task_id, safe='')}"
-        return urllib.parse.urlunsplit((sp.scheme, sp.netloc, re.sub(r"/{2,}", "/", poll_path), "", ""))
+        poll_path = f"{prefix}/tasks/{urllib.parse.quote(clean_tid, safe='')}"
+        return urllib.parse.urlunsplit((sp.scheme, sp.netloc, re.sub(r"/{2,}", "/", poll_path), sp.query, ""))
 
     @staticmethod
     def _parse_strict_bool(value: Any) -> bool | None:
@@ -3482,7 +3953,8 @@ class CloudRefBackend:
             model=self.model,
             extra_headers={"Content-Type": "application/json"},
         )
-        headers = self._merged_custom_headers(headers, warnings_out)
+        headers = self._merged_custom_headers(headers, warnings_out, target_base=base)
+        headers = {k: v for k, v in headers.items() if k.lower() != "x-dashscope-async"}
         url = cloud_http.build_endpoint_url(base, route.endpoint_suffix, exact_url=eff_exact)
 
         if route.max_refs > 0 and len(refs) > route.max_refs and warnings_out is not None:
@@ -3556,6 +4028,17 @@ class CloudRefBackend:
             }
 
         consumed_ds_keys = {"enable_interleave", "image_resolution", "imageResolution", "source_lang", "target_lang"}
+        active_ds_keys: set[str] = set()
+        if route.body_family == "messages" and route.supports_interleave:
+            active_ds_keys |= {"enable_interleave", "image_resolution", "imageResolution"}
+        elif route.body_family == "mt_translate":
+            active_ds_keys |= {"source_lang", "target_lang"}
+        if isinstance(self.custom_body, dict):
+            ignored_ds = [k for k in self.custom_body if k in consumed_ds_keys and k not in active_ds_keys]
+            if ignored_ds and warnings_out is not None:
+                warnings_out.append(
+                    f"当前阿里云百炼模型路由（{route.body_family}）不支持自定义参数 {', '.join(ignored_ds)}，已忽略。"
+                )
         ds_custom_body = (
             {k: v for k, v in self.custom_body.items() if k not in consumed_ds_keys}
             if isinstance(self.custom_body, dict)
@@ -3566,7 +4049,7 @@ class CloudRefBackend:
             "POST",
             url,
             headers=headers,
-            params=qparams or None,
+            params=_filter_missing_query_params(url, qparams),
             allow_loopback=allow_loopback,
             cancel_event=cancel_event,
             json=body,
@@ -3576,16 +4059,17 @@ class CloudRefBackend:
         tid = ""
         if isinstance(payload, dict):
             ds_out = payload.get("output") if isinstance(payload.get("output"), dict) else {}
-            tid = str(ds_out.get("task_id") or payload.get("task_id") or "").strip()
+            tid = _pick_valid_id(ds_out.get("task_id"), payload.get("task_id"))
         if tid:
-            self._active_remote_task = {
-                "protocol": "dashscope_image",
-                "task_id": tid,
-                "base": base,
-                "active_key": api_key,
-                "allow_loopback": allow_loopback,
-                "cancelled": False,
-            }
+            with self._active_remote_task_lock:
+                self._active_remote_task = {
+                    "protocol": "dashscope_image",
+                    "task_id": tid,
+                    "base": base,
+                    "active_key": api_key,
+                    "allow_loopback": allow_loopback,
+                    "cancelled": False,
+                }
             if cancel_event and cancel_event.is_set():
                 self.cancel_remote_task("dashscope_image", tid, base=base, api_key=api_key, allow_loopback=allow_loopback)
                 raise InterruptedError("已取消云端生图任务")
@@ -3599,7 +4083,7 @@ class CloudRefBackend:
                     cancel_event=cancel_event,
                     protocol="dashscope_image",
                     progress_cb=progress_cb,
-                    params=qparams or None,
+                    params=_filter_missing_query_params(poll_url, qparams),
                 )
             except CloudAPIError as exc:
                 exc.billed_or_submitted = True
@@ -3637,11 +4121,14 @@ class CloudRefBackend:
         headers, qparams = cloud_http.build_auth_headers_and_params(
             api_key, auth_mode=self._effective_auth_mode(protocol, base), model=self.model
         )
-        headers = self._merged_custom_headers(headers, warnings_out)
+        headers = self._merged_custom_headers(headers, warnings_out, target_base=base)
         refs = list(img_paths or [])
-        low_m = self.model.lower()
+        safe_model = str(self.model or "").strip() if eff_exact else self._validate_model_path(self.model)
+        low_m = safe_model.lower()
         if protocol == "bfl_flux":
-            clean_bfl_model = re.sub(r"^/?v1/", "", self.model.lstrip("/"), flags=re.IGNORECASE)
+            clean_bfl_model = re.sub(r"^/?v1/", "", safe_model.lstrip("/"), flags=re.IGNORECASE).strip("/")
+            if not eff_exact and not clean_bfl_model:
+                raise CloudAPIError("BFL 模型名称无效，已拒绝请求。", category="config")
             url = cloud_http.build_endpoint_url(base, f"/v1/{clean_bfl_model}", exact_url=eff_exact)
             bw = max(256, min(1440, (int(task.canvas_size[0]) // 32) * 32))
             bh = max(256, min(1440, (int(task.canvas_size[1]) // 32) * 32))
@@ -3654,7 +4141,7 @@ class CloudRefBackend:
                     core_body[key_name] = base64.b64encode(p.read_bytes()).decode("ascii")
             trusted_domains: tuple[str, ...] = ("bfl.ai",)
         else:
-            url = cloud_http.build_endpoint_url(base, f"/{self.model.lstrip('/')}", exact_url=eff_exact)
+            url = cloud_http.build_endpoint_url(base, f"/{safe_model.lstrip('/')}", exact_url=eff_exact)
             core_body = {
                 "prompt": instruction,
                 "image_size": {"width": int(task.canvas_size[0]), "height": int(task.canvas_size[1])},
@@ -3678,7 +4165,7 @@ class CloudRefBackend:
             "POST",
             url,
             headers={**headers, "Content-Type": "application/json"},
-            params=qparams or None,
+            params=_filter_missing_query_params(url, qparams),
             allow_loopback=allow_loopback,
             cancel_event=cancel_event,
             json=body,
@@ -3705,7 +4192,7 @@ class CloudRefBackend:
                         cancel_event=cancel_event,
                         protocol=protocol,
                         progress_cb=progress_cb,
-                        params=qparams or None,
+                        params=_filter_missing_query_params(poll_u, qparams),
                     )
                 except CloudAPIError as exc:
                     exc.billed_or_submitted = True
@@ -3739,7 +4226,7 @@ class CloudRefBackend:
                         cancel_event=cancel_event,
                         protocol=protocol,
                         progress_cb=progress_cb,
-                        params=qparams or None,
+                        params=_filter_missing_query_params(status_u, qparams),
                     )
                     res_url = str(payload.get("response_url") or "").strip()
                     if not res_url:
@@ -3761,7 +4248,7 @@ class CloudRefBackend:
                         "GET",
                         res_url,
                         headers=headers,
-                        params=qparams or None,
+                        params=_filter_missing_query_params(res_url, qparams),
                         allow_loopback=allow_loopback,
                         allow_private_lan=self.allow_private_lan,
                         cancel_event=cancel_event,
@@ -3808,7 +4295,7 @@ class CloudRefBackend:
         headers, qparams = cloud_http.build_auth_headers_and_params(
             api_key, auth_mode=self._effective_auth_mode("pollinations", base)
         )
-        headers = self._merged_custom_headers(headers, warnings_out)
+        headers = self._merged_custom_headers(headers, warnings_out, target_base=base)
         sp = urllib.parse.urlsplit(base)
         existing_pairs = urllib.parse.parse_qsl(sp.query, keep_blank_values=True)
         existing_keys = {k.lower() for k, _ in existing_pairs}
@@ -3817,7 +4304,9 @@ class CloudRefBackend:
             url = urllib.parse.urlunsplit((sp.scheme, sp.netloc, final_path, sp.query, ""))
         else:
             clean_path = re.sub(r"/(?:prompt|image)(?:/.*)?$", "", sp.path.rstrip("/"), flags=re.IGNORECASE)
-            path_prefix = "/image" if "gen.pollinations.ai" in (sp.hostname or "").lower() else "/prompt"
+            pol_host = cloud_http._normalize_hostname(sp.hostname or "")
+            is_gen_pol = pol_host == "gen.pollinations.ai" or pol_host.endswith(".gen.pollinations.ai")
+            path_prefix = "/image" if is_gen_pol else "/prompt"
             final_path = re.sub(r"/{2,}", "/", f"{clean_path}{path_prefix}/{enc_prompt}")
             for dk, dv in (
                 ("width", str(w)),
@@ -3833,7 +4322,7 @@ class CloudRefBackend:
             "GET",
             url,
             headers=headers,
-            params=qparams or None,
+            params=_filter_missing_query_params(url, qparams),
             timeout=(12.0, read_timeout),
             allow_loopback=allow_loopback,
             allow_private_lan=self.allow_private_lan,
@@ -3851,10 +4340,13 @@ class CloudRefBackend:
         *,
         allow_loopback: bool,
         cancel_event: threading.Event | None,
+        warnings_out: list[str] | None = None,
     ) -> list[str]:
         """Upload reference images to ComfyUI `/upload/image` and return server-assigned names (CS-IMG-11)."""
         uploaded: list[str] = []
         up_url = cip.build_comfyui_url(root_base, "/upload/image", qparams or None)
+        if len(img_paths) > 4 and warnings_out is not None:
+            warnings_out.append("ComfyUI 单次最多支持上传 4 张参考图，已自动保留前 4 张。")
         for p in img_paths[:4]:
             if cancel_event and cancel_event.is_set():
                 raise InterruptedError("已取消云端生图任务")
@@ -3872,7 +4364,7 @@ class CloudRefBackend:
             if resp.status_code != 200:
                 err_b = _extract_response_bytes(resp)
                 err_txt = cloud_http.decode_bytes_with_charset(
-                    err_b, str((resp.headers or {}).get("Content-Type") or "")
+                    err_b, _header_get_ci(getattr(resp, "headers", None), "content-type")
                 )[:240]
                 raise CloudAPIError(
                     self._safe_error(f"ComfyUI 上传参考图失败（HTTP {resp.status_code}）：{err_txt or '请检查节点或文件限制'}"),
@@ -3881,10 +4373,14 @@ class CloudRefBackend:
                     retryable=False,
                 )
             raw_b = _extract_response_bytes(resp)
-            txt = cloud_http.decode_bytes_with_charset(raw_b, str((resp.headers or {}).get("Content-Type") or ""))
+            txt = cloud_http.decode_bytes_with_charset(
+                raw_b, _header_get_ci(getattr(resp, "headers", None), "content-type")
+            )
             try:
                 info = json.loads(txt) if txt else {}
-            except ValueError:
+            except (ValueError, RecursionError):
+                info = {}
+            if not isinstance(info, dict):
                 info = {}
             name = str(info.get("name") or "").strip()
             sub = str(info.get("subfolder") or "").strip().strip("/")
@@ -3914,7 +4410,7 @@ class CloudRefBackend:
         headers, qparams = cloud_http.build_auth_headers_and_params(
             api_key, auth_mode=self._effective_auth_mode("comfyui", base)
         )
-        headers = self._merged_custom_headers(headers, warnings_out)
+        headers = self._merged_custom_headers(headers, warnings_out, target_base=base)
         sp_root = urllib.parse.urlsplit(base.strip())
         root_base = urllib.parse.urlunsplit(
             (sp_root.scheme, sp_root.netloc, re.sub(r"/prompt/?$", "", sp_root.path.rstrip("/"), flags=re.IGNORECASE), sp_root.query, "")
@@ -3928,7 +4424,7 @@ class CloudRefBackend:
                     custom_wf = loaded_wf
                 elif warnings_out is not None:
                     warnings_out.append("自定义 ComfyUI 工作流必须是 JSON 对象，已回退默认模板。")
-            except ValueError:
+            except (ValueError, RecursionError):
                 if warnings_out is not None:
                     warnings_out.append("自定义 ComfyUI 工作流 JSON 解析失败，已回退默认模板。")
         elif isinstance(custom_wf_raw, dict):
@@ -3952,8 +4448,11 @@ class CloudRefBackend:
             ).response
             if oi_resp.status_code == 200:
                 oi_bytes = cloud_http.decode_response_content(oi_resp)
-                oi_ctype = str((oi_resp.headers or {}).get("Content-Type") or "")
-                oi_data = json.loads(cloud_http.decode_bytes_with_charset(oi_bytes, oi_ctype)) if oi_bytes else {}
+                oi_ctype = _header_get_ci(getattr(oi_resp, "headers", None), "content-type")
+                try:
+                    oi_data = json.loads(cloud_http.decode_bytes_with_charset(oi_bytes, oi_ctype)) if oi_bytes else {}
+                except (ValueError, RecursionError):
+                    return {}
                 if isinstance(oi_data, dict):
                     return oi_data
             return {}
@@ -3984,8 +4483,8 @@ class CloudRefBackend:
                     oi_part = _fetch_node_object_info(ntype)
                     if oi_part:
                         object_info.update(oi_part)
-                except Exception:
-                    pass
+                except Exception as exc:
+                    _log.debug("ComfyUI object_info probe failed for node %s: %s", ntype, exc)
 
         # Probe first installed checkpoint if user left default placeholder / empty name
         if custom_wf is None and (not ckpt_name or ckpt_name in ("default", "gpt-image-1", "auto")):
@@ -4000,8 +4499,8 @@ class CloudRefBackend:
                 )
                 if isinstance(ckpts, list) and ckpts:
                     ckpt_name = str(ckpts[0])
-            except Exception:
-                pass
+            except Exception as exc:
+                _log.debug("ComfyUI CheckpointLoaderSimple probe failed: %s", exc)
         if not ckpt_name:
             ckpt_name = "v1-5-pruned-emaonly.safetensors"
 
@@ -4030,6 +4529,7 @@ class CloudRefBackend:
                 uploaded_names = self._upload_comfyui_refs(
                     root_base, headers, qparams, list(img_paths),
                     allow_loopback=allow_loopback, cancel_event=cancel_event,
+                    warnings_out=warnings_out,
                 )
             patched_graph, _bound = cip.inject_comfyui_prompt_and_refs(
                 api_graph, instruction, uploaded_names, seed=int(seed), width=w, height=h
@@ -4068,21 +4568,17 @@ class CloudRefBackend:
             "prompt_id": client_prompt_id,
             "client_id": client_id,
         }
-        self._active_remote_task = {
-            "protocol": "comfyui",
-            "task_id": client_prompt_id,
-            "base": root_base,
-            "active_key": api_key,
-            "allow_loopback": allow_loopback,
-            "cancelled": False,
-        }
+        with self._active_remote_task_lock:
+            self._active_remote_task = {
+                "protocol": "comfyui",
+                "task_id": client_prompt_id,
+                "base": root_base,
+                "active_key": api_key,
+                "allow_loopback": allow_loopback,
+                "cancelled": False,
+            }
         p_url = base if eff_exact else cip.build_comfyui_url(root_base, "/prompt", qparams or None)
-        p_extra_qparams: dict[str, str] | None = None
-        if eff_exact and qparams:
-            existing_qkeys = {k.lower() for k, _ in urllib.parse.parse_qsl(urllib.parse.urlsplit(p_url).query, keep_blank_values=True)}
-            missing_q = {k: v for k, v in qparams.items() if k.lower() not in existing_qkeys}
-            if missing_q:
-                p_extra_qparams = missing_q
+        p_extra_qparams = _filter_missing_query_params(p_url, qparams) if eff_exact else None
         try:
             resp = self._safe_send(
                 "POST",
@@ -4094,14 +4590,18 @@ class CloudRefBackend:
                 json=workflow,
                 timeout=(12.0, submit_timeout),
             )
-        except (requests.exceptions.Timeout, TimeoutError, InterruptedError):
-            self.cancel_remote_task("comfyui", client_prompt_id, base=root_base, api_key=api_key, allow_loopback=allow_loopback)
+        except (requests.exceptions.Timeout, TimeoutError, InterruptedError) as exc:
+            if not isinstance(exc, requests.exceptions.ConnectTimeout):
+                self.cancel_remote_task("comfyui", client_prompt_id, base=root_base, api_key=api_key, allow_loopback=allow_loopback)
             raise
         raw_b, ctype, payload, traces = self._check_and_unwrap_response(resp, protocol="comfyui", dialect="comfyui")
-        prompt_id = str((payload or {}).get("prompt_id") or "").strip() if isinstance(payload, dict) else ""
+        prompt_id = _pick_valid_id(payload.get("prompt_id")) if isinstance(payload, dict) else ""
         if not prompt_id:
             return raw_b, ctype, payload, dict(getattr(resp, "headers", {}) or {}), traces
-        self._active_remote_task["task_id"] = prompt_id
+        prompt_id = self._validate_path_id_segment(prompt_id, "ComfyUI prompt_id", billed_or_submitted=True, trace_ids=traces)
+        with self._active_remote_task_lock:
+            if isinstance(self._active_remote_task, dict):
+                self._active_remote_task["task_id"] = prompt_id
 
         if cancel_event and cancel_event.is_set():
             self.cancel_remote_task("comfyui", prompt_id, base=root_base, api_key=api_key, allow_loopback=allow_loopback)
@@ -4111,12 +4611,13 @@ class CloudRefBackend:
         hist_url = cip.build_comfyui_url(
             root_base, f"/history/{urllib.parse.quote(prompt_id, safe='')}", qparams or None
         )
-        deadline = time.time() + 240.0
-        while time.time() < deadline:
+        mono_deadline = time.monotonic() + 240.0
+        while time.monotonic() < mono_deadline:
             if cancel_event and cancel_event.is_set():
                 self.cancel_remote_task("comfyui", prompt_id, base=root_base, api_key=api_key, allow_loopback=allow_loopback)
                 raise InterruptedError("已取消云端生图任务")
             try:
+                rem_sec = max(0.0, mono_deadline - time.monotonic())
                 h_resp = cloud_http.request_with_policy(
                     "GET",
                     hist_url,
@@ -4125,7 +4626,7 @@ class CloudRefBackend:
                     allow_private_lan=self.allow_private_lan,
                     allow_404_grace_sec=10.0,
                     cancel_event=cancel_event,
-                    deadline=deadline,
+                    deadline=time.time() + rem_sec,
                 ).response
                 _, _, h_payload, h_traces = self._check_and_unwrap_response(h_resp, protocol="comfyui", dialect="comfyui")
             except InterruptedError:
@@ -4142,7 +4643,8 @@ class CloudRefBackend:
                     billed_or_submitted=True,
                 ) from exc
             if isinstance(h_payload, dict) and prompt_id in h_payload:
-                entry = h_payload[prompt_id] or {}
+                raw_entry = h_payload[prompt_id]
+                entry = raw_entry if isinstance(raw_entry, dict) else {}
                 status_obj = entry.get("status") if isinstance(entry.get("status"), dict) else {}
                 if str(status_obj.get("status_str") or "").lower() == "error":
                     raise CloudAPIError(
@@ -4163,21 +4665,34 @@ class CloudRefBackend:
                                 continue
                             raw_sub = imgs[0].get("subfolder")
                             raw_typ = imgs[0].get("type")
-                            view_query: dict[str, str] = {
+                            view_required: dict[str, str] = {
                                 "filename": clean_fname,
                                 "subfolder": re.sub(r"[\x00-\x1f\x7f]+", "", raw_sub).strip() if isinstance(raw_sub, str) else "",
                                 "type": re.sub(r"[\x00-\x1f\x7f]+", "", raw_typ).strip() if isinstance(raw_typ, str) and raw_typ.strip() else "output",
                             }
-                            if qparams:
-                                view_query.update(qparams)
-                            view_url = cip.build_comfyui_url(root_base, "/view", view_query)
-                            v_bytes = self._download_cloud_image(
-                                view_url,
-                                allow_loopback,
-                                cancel_event,
-                                extra_headers=headers,
-                                api_base=root_base,
+                            view_url = _build_comfyui_url_override(
+                                root_base, "/view", qparams, required_query=view_required
                             )
+                            try:
+                                v_bytes = self._download_cloud_image(
+                                    view_url,
+                                    allow_loopback,
+                                    cancel_event,
+                                    extra_headers=headers,
+                                    api_base=root_base,
+                                )
+                            except InterruptedError:
+                                raise
+                            except CloudAPIError as exc:
+                                exc.billed_or_submitted = True
+                                raise
+                            except Exception as exc:
+                                raise CloudAPIError(
+                                    self._safe_error(f"ComfyUI 任务已提交（{prompt_id}），但取图失败（未重发）：{exc}"),
+                                    category="network",
+                                    trace_ids={**h_traces, "prompt_id": prompt_id},
+                                    billed_or_submitted=True,
+                                ) from exc
                             v_magic = cloud_parsers.sniff_magic_bytes(v_bytes)
                             v_mime = f"image/{v_magic}" if v_magic in ("png", "jpeg", "webp", "gif", "avif", "bmp", "heic") else "application/octet-stream"
                             return v_bytes, v_mime, h_payload, dict(getattr(h_resp, "headers", {}) or {}), h_traces
@@ -4223,26 +4738,27 @@ class CloudRefBackend:
 
         t0 = time.time()
         use_seed = seed if seed is not None else random.randint(100000, 999999999)
-        # Serialize progress updates monotonically so heartbeat never regresses polling milestones
+        # Heartbeat thread advances progress smoothly 20% -> 82% during long cloud wait (IMG-29)
+        hb_stop = threading.Event()
+        hb_thread: threading.Thread | None = None
+        # Serialize progress updates monotonically inside prog_lock so heartbeat never regresses milestones
         prog_lock = threading.Lock()
         max_pct = [0]
 
-        def _safe_progress(pct: int, tot: int, text: str) -> None:
+        def _safe_progress(pct: int, tot: int, text: str, *, from_heartbeat: bool = False) -> None:
             if progress_cb is None:
                 return
             with prog_lock:
+                if from_heartbeat and hb_stop.is_set():
+                    return
                 if pct < max_pct[0]:
                     pct = max_pct[0]
                 else:
                     max_pct[0] = pct
-            progress_cb(pct, tot, text)
+                progress_cb(pct, tot, text)
 
         if progress_cb:
             _safe_progress(20, 100, "正在准备参考图并请求云端生图接口…")
-
-        # Heartbeat thread advances progress smoothly 20% -> 82% during long cloud wait (IMG-29)
-        hb_stop = threading.Event()
-        hb_thread: threading.Thread | None = None
 
         tmp_files: list[Path] = []
         bases: list[tuple[str, bool]] = [(self.api_base, self.exact_url)]
@@ -4259,13 +4775,19 @@ class CloudRefBackend:
                             return
                         elapsed = time.time() - t0
                         pct = min(82, 20 + int(62 * (1.0 - math.exp(-elapsed / 45.0))))
-                        _safe_progress(pct, 100, f"云端正在绘制中（已等待 {int(elapsed)} 秒）…")
+                        _safe_progress(
+                            pct,
+                            100,
+                            f"云端正在绘制中（已等待 {int(elapsed)} 秒）…",
+                            from_heartbeat=True,
+                        )
 
                 hb_thread = threading.Thread(target=_heartbeat, name="naiwa-cloud-heartbeat", daemon=True)
                 hb_thread.start()
             canvas_dir = self.tmp_dir or output_path.parent
             key_pool_state = cip.get_global_key_pool_state()
-            self._active_remote_task = None
+            with self._active_remote_task_lock:
+                self._active_remote_task = None
             prepared_sig: tuple[bool, bool, int | None, int | None, int | None] | None = None
             img_paths: list[Path] = []
             did_drop_blank = False
@@ -4280,25 +4802,32 @@ class CloudRefBackend:
                 quality_override: int | None = None,
             ) -> tuple[list[Path], bool, str, bool]:
                 nonlocal img_paths, did_drop_blank, blacklist, prepared_sig
-                drop_blank_cur = (
-                    not preserve_full_ref
-                    and task.reference_strategy != "direct_style_embed"
+                has_wf_load_image = False
+                if target_proto == "comfyui" and self.comfyui_workflow:
+                    wf_obj = self.comfyui_workflow
+                    if isinstance(wf_obj, str):
+                        try:
+                            wf_obj = json.loads(wf_obj)
+                        except (ValueError, RecursionError):
+                            wf_obj = None
+                    if isinstance(wf_obj, dict):
+                        try:
+                            api_wf = cip.convert_comfyui_ui_to_api(wf_obj)
+                            has_wf_load_image = any(
+                                isinstance(n, dict) and str(n.get("class_type") or "") == "LoadImage"
+                                for n in api_wf.values()
+                            )
+                        except ValueError:
+                            has_wf_load_image = False
+                supports_refs_cur = cip.resolve_image_request_supports_refs(
+                    target_proto,
+                    target_base,
+                    self.model,
+                    has_refs=bool(task.reference_images),
+                    has_comfyui_load_image=has_wf_load_image,
                 )
-                is_json_b64_cur = target_proto in (
-                    "openai_chat",
-                    "gemini_native",
-                    "dashscope_image",
-                    "bfl_flux",
-                    "fal_queue",
-                ) or (
-                    target_proto == "openai_generations"
-                    and (
-                        cip.is_siliconflow_host(target_base)
-                        or cip.is_ark_or_seedream_generations(target_base, self.model)
-                    )
-                )
-                new_sig = (drop_blank_cur, is_json_b64_cur, budget_override, max_edge_override, quality_override)
-                if prepared_sig != new_sig or budget_override is not None or not img_paths:
+
+                if not supports_refs_cur:
                     old_tmp = list(tmp_files)
                     tmp_files.clear()
                     for otp in old_tmp:
@@ -4307,40 +4836,53 @@ class CloudRefBackend:
                                 otp.unlink(missing_ok=True)
                             except OSError:
                                 pass
-                    new_paths, new_tmp, new_dropped = _prepare_cloud_reference_inputs(
-                        task,
-                        canvas_dir,
-                        drop_blank_canvas=drop_blank_cur,
-                        preserve_full_ref=preserve_full_ref,
-                        is_json_base64=is_json_b64_cur,
-                        budget_bytes_override=budget_override,
-                        max_edge_override=max_edge_override,
-                        quality_override=quality_override,
-                        allow_alpha=(target_proto != "gemini_native" or budget_override is None),
+                    img_paths = []
+                    did_drop_blank = True
+                    prepared_sig = None
+                else:
+                    drop_blank_cur = (
+                        not preserve_full_ref
+                        and task.reference_strategy != "direct_style_embed"
                     )
-                    tmp_files.extend(new_tmp)
-                    img_paths = new_paths
-                    did_drop_blank = new_dropped
-                    prepared_sig = new_sig
+                    is_json_b64_cur = target_proto in (
+                        "openai_chat",
+                        "gemini_native",
+                        "dashscope_image",
+                        "bfl_flux",
+                        "fal_queue",
+                    ) or (
+                        target_proto == "openai_generations"
+                        and (
+                            cip.is_siliconflow_host(target_base)
+                            or cip.is_ark_or_seedream_generations(target_base, self.model)
+                        )
+                    )
+                    new_sig = (drop_blank_cur, is_json_b64_cur, budget_override, max_edge_override, quality_override)
+                    if prepared_sig != new_sig or budget_override is not None or not img_paths:
+                        old_tmp = list(tmp_files)
+                        tmp_files.clear()
+                        for otp in old_tmp:
+                            if otp and otp.exists():
+                                try:
+                                    otp.unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                        new_paths, new_tmp, new_dropped = _prepare_cloud_reference_inputs(
+                            task,
+                            canvas_dir,
+                            drop_blank_canvas=drop_blank_cur,
+                            preserve_full_ref=preserve_full_ref,
+                            is_json_base64=is_json_b64_cur,
+                            budget_bytes_override=budget_override,
+                            max_edge_override=max_edge_override,
+                            quality_override=quality_override,
+                            allow_alpha=(target_proto != "gemini_native" or budget_override is None),
+                        )
+                        tmp_files.extend(new_tmp)
+                        img_paths = new_paths
+                        did_drop_blank = new_dropped
+                        prepared_sig = new_sig
 
-                has_wf_load_image = False
-                if target_proto == "comfyui" and self.comfyui_workflow:
-                    wf_obj = self.comfyui_workflow
-                    if isinstance(wf_obj, str):
-                        try:
-                            wf_obj = json.loads(wf_obj)
-                        except ValueError:
-                            wf_obj = None
-                    if isinstance(wf_obj, dict):
-                        wf_str = json.dumps(wf_obj)
-                        has_wf_load_image = '"LoadImage"' in wf_str
-                supports_refs_cur = cip.resolve_image_request_supports_refs(
-                    target_proto,
-                    target_base,
-                    self.model,
-                    has_refs=bool(img_paths),
-                    has_comfyui_load_image=has_wf_load_image,
-                )
                 instr_cur = _compile_cloud_prompt_safe(
                     task,
                     protocol=target_proto,
@@ -4360,6 +4902,7 @@ class CloudRefBackend:
             img_paths, did_drop_blank, instruction, supports_refs_init = _prepare_for_target(
                 protocol_init, self.api_base
             )
+            supports_refs_cur = supports_refs_init
             if task.reference_images and not supports_refs_init:
                 warnings.append("当前协议/模型不支持附带参考图，已自动切换为纯文字描述生成。")
 
@@ -4545,9 +5088,17 @@ class CloudRefBackend:
                         except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError) as net_exc:
                             if cancel_event and cancel_event.is_set():
                                 raise InterruptedError("已取消云端生图任务") from net_exc
-                            # Pre-connect / TCP failure (NOT ReadTimeout!) -> safe to failover to backup host
+                            is_pre_send = _is_pre_connect_network_error(net_exc)
+                            addr_label = "连接主地址失败" if b_idx == 0 else "连接备用地址失败"
+                            if not is_pre_send:
+                                raise CloudAPIError(
+                                    self._safe_error(f"{addr_label}（请求可能已发送，为避免重复扣费未自动重发）：{net_exc}"),
+                                    category="network",
+                                    billed_or_submitted=True,
+                                ) from net_exc
+                            # Strictly pre-connect / TCP failure (NOT ReadTimeout or mid-flight reset!) -> safe to failover to backup host
                             last_err = CloudAPIError(
-                                self._safe_error(f"连接主地址失败：{net_exc}"),
+                                self._safe_error(f"{addr_label}：{net_exc}"),
                                 category="network",
                             )
                             if b_idx + 1 < len(bases):
@@ -4569,11 +5120,12 @@ class CloudRefBackend:
                             if (
                                 cip.is_payload_too_large_error(exc.status_code, str(exc))
                                 and payload_retries < len(cip.ADAPTIVE_RECOMPRESS_TIERS)
+                                and supports_refs_cur
                                 and img_paths
                             ):
                                 tier_budget, tier_edge, tier_qual = cip.ADAPTIVE_RECOMPRESS_TIERS[payload_retries]
                                 payload_retries += 1
-                                img_paths, did_drop_blank, instruction, _ = _prepare_for_target(
+                                img_paths, did_drop_blank, instruction, supports_refs_cur = _prepare_for_target(
                                     used_proto,
                                     cur_base,
                                     budget_override=tier_budget,
@@ -4584,18 +5136,19 @@ class CloudRefBackend:
                                     f"参考图请求体过大（HTTP {exc.status_code or 413}），已自动压缩至 ≤{tier_budget / 1_000_000:.1f} MB 重试（第 {payload_retries} 次）。"
                                 )
                                 continue
-                            # Rotate keys on unbilled auth/billing/rate-limit errors; NEVER retry 410 or timeout!
+                            # Rotate keys on unbilled auth/billing/rate-limit errors; NEVER retry deprecated/safety/region/permission/payload!
                             if (
                                 pos_idx + 1 < len(ordered_keys)
                                 and (exc.status_code in (401, 402, 403, 429) or exc.category in ("auth", "billing", "rate_limit"))
-                                and exc.category != "deprecated"
+                                and exc.category not in _NON_RETRY_CATEGORIES
                             ):
                                 break
                             # Single/last-key unbilled rate-limit backoff (CS-PROV-03 & IMG-13):
                             # Retry HTTP 429 or HTTP 200 inner rate_limit, NEVER retry billing/quota-exhausted 429!
                             if (
                                 (exc.status_code == 429 or exc.category == "rate_limit")
-                                and exc.category not in ("billing", "deprecated")
+                                and exc.category not in _NON_RETRY_CATEGORIES
+                                and exc.category != "billing"
                                 and rate_limit_retries < 2
                             ):
                                 rate_limit_retries += 1
@@ -4613,7 +5166,7 @@ class CloudRefBackend:
                                     exc.status_code in (401, 402, 403, 404, 429)
                                     or exc.category in ("auth", "billing", "rate_limit")
                                 )
-                                and exc.category != "deprecated"
+                                and exc.category not in _NON_RETRY_CATEGORIES
                             ):
                                 warnings.append(f"主地址返回 {exc.status_code or exc.category}，已自动切换至备用地址。")
                                 failover_base = True
@@ -4633,7 +5186,7 @@ class CloudRefBackend:
                 raise InterruptedError("已取消云端生图任务")
 
             if progress_cb:
-                progress_cb(85, 100, "正在校验并保存云端返回成图…")
+                _safe_progress(85, 100, "正在校验并保存云端返回成图…")
 
             extracted = cloud_parsers.extract_media_candidates(
                 raw_b,
@@ -4647,7 +5200,13 @@ class CloudRefBackend:
             items = extracted.get("items") or []
             if not items:
                 if extracted.get("errors"):
-                    raise CloudAPIError(self._safe_error(f"云端返回错误：{extracted['errors'][0]}"), category="relay", trace_ids=traces)
+                    first_err = str(extracted["errors"][0])
+                    err_cat, _ = cloud_http._classify_error_category(0, first_err)
+                    raise CloudAPIError(
+                        self._safe_error(f"云端返回错误：{first_err}"),
+                        category=err_cat or "relay",
+                        trace_ids=traces,
+                    )
                 ext_warns = extracted.get("warnings") or []
                 if ext_warns:
                     raise CloudAPIError(
@@ -4717,10 +5276,34 @@ class CloudRefBackend:
                         trace_ids=traces,
                     )
 
+            q_payload: dict[str, Any] | None = payload if isinstance(payload, dict) else None
+            if isinstance(q_payload, dict) and isinstance(q_payload.get("candidates"), list):
+                _bad_fr = cloud_parsers.GEMINI_BLOCKED_FINISH_REASONS
+                clean_cands: list[Any] = []
+                has_clean_img_cand = False
+                for cand in q_payload["candidates"]:
+                    if not isinstance(cand, dict):
+                        continue
+                    fr_u = str(cand.get("finishReason") or "").strip().upper()
+                    if fr_u in _bad_fr:
+                        continue
+                    clean_cands.append(cand)
+                    c_parts = (
+                        (cand.get("content") or {}).get("parts")
+                        if isinstance(cand.get("content"), dict)
+                        else None
+                    ) or []
+                    for cp in c_parts:
+                        if _is_valid_inline_image_part(cp):
+                            has_clean_img_cand = True
+                            break
+                if has_clean_img_cand:
+                    q_payload = {**q_payload, "candidates": clean_cands}
+
             q_check = cloud_parsers.inspect_image_quality(
                 raw_img,
                 headers=resp_hdrs,
-                payload=payload if isinstance(payload, dict) else None,
+                payload=q_payload,
                 requested_min_side=max(task.canvas_size) if "2k" in self.model.lower() else 0,
             )
             if not q_check["ok"]:
@@ -4750,7 +5333,7 @@ class CloudRefBackend:
             )
 
             if progress_cb:
-                progress_cb(100, 100, "云端渲染完成")
+                _safe_progress(100, 100, "云端渲染完成")
 
             return GenerationResult(
                 output_path=output_path,
@@ -4888,7 +5471,8 @@ class CloudRefBackend:
                         },
                         extra_secrets=last_secret_tuple if "last_secret_tuple" in locals() else self._collect_secret_values(),
                     )
-            self._active_remote_task = None
+            with self._active_remote_task_lock:
+                self._active_remote_task = None
             hb_stop.set()
             if hb_thread is not None and hb_thread.is_alive():
                 hb_thread.join(timeout=0.5)

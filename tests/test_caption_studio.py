@@ -59,12 +59,12 @@ class TestCaptionStudio(unittest.TestCase):
         Image.new("RGB", size, color).save(p, "PNG")
         return p
 
-    def _start_server(self) -> tuple[object, str]:
+    def _start_server(self) -> tuple[object, str, threading.Thread]:
         server = create_server(host="127.0.0.1", port=0, repo_root=REPO_ROOT, data_dir=self.data_dir)
         port = server.server_address[1]
         thread = threading.Thread(target=server.serve_forever, daemon=True)
         thread.start()
-        return server, f"http://127.0.0.1:{port}"
+        return server, f"http://127.0.0.1:{port}", thread
 
     def _wait_job(self, base: str, job_id: str, timeout: float = 15.0) -> dict:
         deadline = time.time() + timeout
@@ -707,13 +707,14 @@ class TestCaptionStudio(unittest.TestCase):
         self.assertLessEqual(sb["sy"] + sb["sh"], 1.0001)
 
         # Storage clear removes old captioned PNG file
-        server, base = self._start_server()
         from tests._mock_cloud import LocalMockCloudServer
 
-        mock_cloud = LocalMockCloudServer().start()
-        mock_cloud.configure_server(server)
+        server, base, thread = self._start_server()
+        mock_cloud = None
         try:
-            boot = requests.get(f"{base}/api/bootstrap", timeout=5).json()
+            mock_cloud = LocalMockCloudServer().start()
+            mock_cloud.configure_server(server)
+            boot = requests.get(f"{base}/api/bootstrap", timeout=20).json()
             work_id = boot["sessions"][0]["runs"][0]["items"][0]["id"]
             applied = requests.post(
                 f"{base}/api/works/{work_id}/caption",
@@ -740,8 +741,12 @@ class TestCaptionStudio(unittest.TestCase):
             self.assertIsNone(cdata.get("captionConfig"))
             self.assertFalse(cap_path.exists(), "Old captioned PNG should be removed after clearing caption")
         finally:
+            if mock_cloud is not None:
+                mock_cloud.stop()
+            server.shutdown_workers(timeout=2.0)
             server.shutdown()
             server.server_close()
+            thread.join(timeout=2.0)
 
     # Test 4: Legacy migration (ink_stamp -> burst), APIs with frameMode/textDir/strokeScale, rollback, isolation, reroll
     def test_04_backend_apis_migration_rollback_isolation_and_reroll(self) -> None:
@@ -765,13 +770,14 @@ class TestCaptionStudio(unittest.TestCase):
             self.assertEqual(migrated["captionConfig"]["style"], "burst")
             self.assertEqual(migrated["captionConfig"]["extraLayers"][0]["style"], "burst")
 
-        server, base = self._start_server()
         from tests._mock_cloud import LocalMockCloudServer
 
-        mock_cloud = LocalMockCloudServer().start()
-        mock_cloud.configure_server(server)
+        server, base, thread = self._start_server()
+        mock_cloud = None
         try:
-            boot = requests.get(f"{base}/api/bootstrap", timeout=5).json()
+            mock_cloud = LocalMockCloudServer().start()
+            mock_cloud.configure_server(server)
+            boot = requests.get(f"{base}/api/bootstrap", timeout=20).json()
             all_ids = [
                 it["id"]
                 for sess in boot["sessions"]
@@ -953,26 +959,33 @@ class TestCaptionStudio(unittest.TestCase):
             assert rerolled_orig is not None and rerolled_cap is not None
             self.assertTrue(_images_differ(rerolled_orig, rerolled_cap))
         finally:
-            mock_cloud.stop()
+            if mock_cloud is not None:
+                mock_cloud.stop()
+            server.shutdown_workers(timeout=2.0)
             server.shutdown()
             server.server_close()
+            thread.join(timeout=2.0)
 
     # Test 5: Playwright E2E checks (symmetric inputs, frameMode, burst/vertical/stroke, mid-drag sprite, compact UI)
     def test_05_playwright_caption_studio_e2e(self) -> None:
+        from contextlib import ExitStack
         from tests._mock_cloud import LocalMockCloudServer
 
-        server, base = self._start_server()
-        mock_cloud = LocalMockCloudServer().start()
-        mock_cloud.configure_server(server)
+        server, base, thread = self._start_server()
+        mock_cloud = None
         url = f"{base}/"
         console_errors: list[str] = []
         page_errors: list[str] = []
         failed_reqs: list[str] = []
 
         try:
-            with sync_playwright() as p:
+            mock_cloud = LocalMockCloudServer().start()
+            mock_cloud.configure_server(server)
+            with sync_playwright() as p, ExitStack() as stack:
                 browser = p.chromium.launch(headless=True)
+                stack.callback(browser.close)
                 ctx = browser.new_context(viewport={"width": 1440, "height": 900}, color_scheme="dark")
+                stack.callback(ctx.close)
                 page = ctx.new_page()
                 page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
                 page.on("pageerror", lambda e: page_errors.append(str(e)))
@@ -1185,7 +1198,7 @@ class TestCaptionStudio(unittest.TestCase):
                 )
                 self.assertIsNotNone(resting_box)
                 for prop, val in resting_box.items():
-                    self.assertIn(val, ("rgba(0, 0, 0, 0)", "transparent"))
+                    self.assertIn(val, ("rgba(0, 0, 0, 0)", "transparent"), f"{prop} was {val!r}")
 
                 # Real 60fps sprite live follow check MID-DRAG (before mouse.up!)
                 page.wait_for_timeout(200)
@@ -1386,7 +1399,7 @@ class TestCaptionStudio(unittest.TestCase):
                 page.locator("#apply-post-caption-btn").click()
                 page.wait_for_function("() => !document.querySelector('#post-caption-dialog')?.open", timeout=8000)
                 page.wait_for_timeout(250)
-                boot_after = requests.get(f"{base}/api/bootstrap", timeout=5).json()
+                boot_after = requests.get(f"{base}/api/bootstrap", timeout=20).json()
                 saved_cfgs = [
                     it.get("captionConfig")
                     for sess in boot_after["sessions"]
@@ -1418,12 +1431,13 @@ class TestCaptionStudio(unittest.TestCase):
                 page.locator("#works-type-filter").select_option("captioned")
                 page.wait_for_timeout(250)
                 self.assertGreaterEqual(page.locator("#works-grid .work-card").count(), 2)
-
-                browser.close()
         finally:
-            mock_cloud.stop()
+            if mock_cloud is not None:
+                mock_cloud.stop()
+            server.shutdown_workers(timeout=2.0)
             server.shutdown()
             server.server_close()
+            thread.join(timeout=2.0)
 
         self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
         self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
@@ -1633,16 +1647,27 @@ class TestCaptionStudio(unittest.TestCase):
                 },
                 max_side=2048,
             )
-            main_im = Image.open(io.BytesIO(base64.b64decode(prev["dataUrl"].split(",", 1)[1]))).convert("RGB")
-            plate_im = Image.open(io.BytesIO(base64.b64decode(prev["plateDataUrl"].split(",", 1)[1]))).convert("RGBA")
-            pw, ph = plate_im.size
-            for b in prev["boxes"]:
-                if not b.get("draggable"):
-                    continue
-                sp = Image.open(io.BytesIO(base64.b64decode(b["spriteDataUrl"].split(",", 1)[1]))).convert("RGBA")
-                plate_im.alpha_composite(sp, (int(round(b["sx"] * pw)), int(round(b["sy"] * ph))))
-            diff = ImageChops.difference(main_im, plate_im.convert("RGB"))
-            self.assertEqual(max(hi for _, hi in diff.getextrema()), 0, f"Sprite mismatch on {st}")
+            with Image.open(io.BytesIO(base64.b64decode(prev["dataUrl"].split(",", 1)[1]))) as raw_main:
+                main_im = raw_main.convert("RGB")
+            with Image.open(io.BytesIO(base64.b64decode(prev["plateDataUrl"].split(",", 1)[1]))) as raw_plate:
+                plate_im = raw_plate.convert("RGBA")
+            try:
+                pw, ph = plate_im.size
+                for b in prev["boxes"]:
+                    if not b.get("draggable"):
+                        continue
+                    with Image.open(io.BytesIO(base64.b64decode(b["spriteDataUrl"].split(",", 1)[1]))) as raw_sp:
+                        sp = raw_sp.convert("RGBA")
+                    try:
+                        plate_im.alpha_composite(sp, (int(round(b["sx"] * pw)), int(round(b["sy"] * ph))))
+                    finally:
+                        sp.close()
+                with plate_im.convert("RGB") as plate_rgb:
+                    diff = ImageChops.difference(main_im, plate_rgb)
+                self.assertEqual(max(hi for _, hi in diff.getextrema()), 0, f"Sprite mismatch on {st}")
+            finally:
+                main_im.close()
+                plate_im.close()
 
         # CE-13 + Contract #2: defaults alignment, non-string rejection, storage precedence preserved
         self.assertEqual(captioner.normalize_caption_config("blackbar", "hi")["fontFamily"], "serif")
@@ -1741,7 +1766,7 @@ class TestCaptionStudio(unittest.TestCase):
         if ffmpeg_exe is None:
             self.skipTest("Local ffmpeg executable not available")
 
-        server, base = self._start_server()
+        server, base, thread = self._start_server()
         try:
             vid_name = "vid_cap_src.mp4"
             poster_name = "poster_cap_src.png"
@@ -1757,7 +1782,7 @@ class TestCaptionStudio(unittest.TestCase):
                     "-t", "2", "-c:v", "mpeg4", "-q:v", "4", "-c:a", "aac", "-b:a", "64k", "-shortest",
                     str(vid_path),
                 ],
-                capture_output=True, text=True, check=False,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
             extract_poster_png(vid_path, poster_path, ffmpeg_path=ffmpeg_exe, timestamp_sec=0.0)
@@ -1986,6 +2011,7 @@ class TestCaptionStudio(unittest.TestCase):
             server.shutdown_workers(timeout=2.0)
             server.shutdown()
             server.server_close()
+            thread.join(timeout=2.0)
 
 
     def test_emoji_extb_glyph_fallback_and_polaroid_even_borders(self) -> None:
@@ -2028,7 +2054,8 @@ class TestCaptionStudio(unittest.TestCase):
             self.assertTrue(_images_differ(out_no_em, out_em_h))
             with Image.open(out_em_h) as im_em:
                 rgb_em = im_em.convert("RGB")
-                colored_px = sum(1 for r, g, b in rgb_em.get_flattened_data() if max(r, g, b) - min(r, g, b) > 40)
+                px_data = rgb_em.get_flattened_data() if hasattr(rgb_em, "get_flattened_data") else rgb_em.getdata()
+                colored_px = sum(1 for r, g, b in px_data if max(r, g, b) - min(r, g, b) > 40)
                 self.assertGreater(colored_px, 40, "Expected color emoji pixels with embedded_color=True")
 
             captioner.render_captioned_image(
@@ -2707,6 +2734,267 @@ class TestCaptionStudio(unittest.TestCase):
         self.assertEqual(captioner._safe_text_for_font("\u200b\u200dA\u200d", True), "A")
         self.assertEqual(captioner._safe_text_for_font("\u200b\u200dA\u200d", False, font=ImageFont.load_default()), "A")
         self.assertEqual(captioner._safe_text_for_font("\u200b\u200d", True), "Meme")
+
+    def test_r1_pkg09_captioner_regressions(self) -> None:
+        from PIL import ImageDraw, ImageFont
+
+        # R1-205: Overlay frame modes reserve padding inside clamped bar/chin height (no clipping to edge)
+        overlay_cases = [
+            (
+                "blackbar",
+                (1000, 1000),
+                "一二三四\n五六七八\n九十一二",
+                {
+                    "frameMode": "overlay",
+                    "fontScale": 2.0,
+                    "strokeScale": 2.5,
+                    "bgOpacity": 0.0,
+                    "subText": "副一二\n副三四\n副五六",
+                },
+            ),
+            (
+                "whitebar",
+                (400, 100),
+                "第一行测试\n第二行测试",
+                {"frameMode": "overlay", "fontScale": 2.0, "bgOpacity": 0.0},
+            ),
+            (
+                "polaroid",
+                (300, 100),
+                "拍立得主标题\n第二行",
+                {"frameMode": "overlay", "fontScale": 2.0, "bgOpacity": 0.0, "subText": "副标题"},
+            ),
+        ]
+        for st, sz, txt, cfg in overlay_cases:
+            base_im = Image.new("RGBA", sz, (100, 100, 100, 255))
+            nc = captioner.normalize_caption_config(st, txt, cfg)
+            out_im, box = getattr(captioner, f"_draw_{st}")(base_im, nc, {})
+            ink = ImageChops.difference(base_im.convert("RGB"), out_im.convert("RGB")).getbbox()
+            self.assertIsNotNone(ink, f"Expected visible overlay ink for {st} @ {sz}")
+            assert ink is not None
+            bar_y0, bar_y1 = box[1], box[1] + box[3]
+            self.assertGreater(ink[1], bar_y0, f"{st} overlay ink touched top bar edge ({ink[1]} <= {bar_y0})")
+            self.assertLess(ink[3], bar_y1, f"{st} overlay ink touched bottom bar edge ({ink[3]} >= {bar_y1})")
+
+        # R1-206: Bounded process-level font/glyph LRU reused across renders, cleared by _clear_font_cache, bypassed on mock
+        captioner._clear_font_cache()
+        src_cache = self._make_base_image("cache_lru.png", (320, 320))
+        captioner.render_caption_preview(src_cache, "redbar", "缓存复用测试")
+        with mock.patch("app.captioner.ImageFont.truetype", wraps=ImageFont.truetype) as spy_tt:
+            captioner.render_caption_preview(src_cache, "redbar", "缓存复用测试")
+            self.assertEqual(spy_tt.call_count, 0, "Expected repeated render to hit process-level font LRU cache")
+        # Bounded size cap <= _FONT_OBJ_CACHE_MAX
+        for sz_i in range(10, 82):
+            captioner._load_font_styled(sz_i, "sans", bold=False)
+        self.assertLessEqual(len(captioner._FONT_OBJ_CACHE), captioner._FONT_OBJ_CACHE_MAX)
+        # Mocked Path.is_file bypasses global cache cleanly
+        with mock.patch("pathlib.Path.is_file", return_value=False):
+            _, _, cjk_mock, _ = captioner._load_font_styled(24, "sans", bold=False)
+            self.assertFalse(cjk_mock)
+        captioner._clear_font_cache()
+        self.assertEqual(len(captioner._FONT_OBJ_CACHE), 0)
+        self.assertEqual(len(captioner._GLYPH_PROBE_CACHE), 0)
+
+        # R1-207: _composite_opaque_rgba sanitizes malformed transparency & wraps Pillow ValueError/TypeError cleanly
+        bad_trns_cases = [
+            ("P", (0, 1)),
+            ("P", 999),
+            ("P", True),
+            ("P", b"\x00" * 300),
+            ("RGB", (10, 20, 30, 1)),
+            ("L", (1, 2)),
+        ]
+        for mode, bad_trns in bad_trns_cases:
+            im_bad = Image.new(mode, (16, 16))
+            im_bad.info["transparency"] = bad_trns
+            with mock.patch("PIL.Image.open", return_value=im_bad):
+                out_rgba = captioner._composite_opaque_rgba(src_cache)
+                self.assertEqual(out_rgba.mode, "RGBA")
+                self.assertEqual(out_rgba.size, (16, 16))
+        for err_exc in (TypeError("pillow internal type mismatch"), ValueError("raw pillow decode error")):
+            fake_err_im = mock.MagicMock()
+            fake_err_im.__enter__.return_value = fake_err_im
+            fake_err_im.size = (32, 32)
+            fake_err_im.mode = "RGB"
+            fake_err_im.info = {}
+            fake_err_im.convert.side_effect = err_exc
+            with mock.patch("PIL.Image.open", return_value=fake_err_im), mock.patch(
+                "app.captioner.ImageOps.exif_transpose", side_effect=lambda x: x
+            ):
+                with self.assertRaisesRegex(ValueError, "图片文件损坏或格式不受支持"):
+                    captioner._composite_opaque_rgba(src_cache)
+
+        # R1-227: Non-string enum values rejected with ValueError instead of str() coercion
+        bad_enum_cases = [
+            (False, "ok", None),
+            (123, "ok", None),
+            ("redbar", "ok", {"style": False}),
+            ("redbar", "ok", {"frameMode": False}),
+            ("redbar", "ok", {"frameMode": 123}),
+            ("redbar", "ok", {"textDir": False}),
+            ("redbar", "ok", {"textDir": 456}),
+            ("redbar", "ok", {"fontFamily": False}),
+            ("redbar", "ok", {"align": 123}),
+            ("redbar", "ok", {"tailDir": False}),
+            ("none", "", {"extraLayers": [{"style": False, "text": "x"}]}),
+            ("none", "", {"extraLayers": [{"style": "bubble", "text": "x", "fontFamily": 1}]}),
+            ("none", "", {"extraLayers": [{"style": "bubble", "text": "x", "align": False}]}),
+            ("none", "", {"extraLayers": [{"style": "bubble", "text": "x", "tailDir": 9}]}),
+            ("none", "", {"extraLayers": [{"style": "bubble", "text": "x", "textDir": False}]}),
+        ]
+        for st_arg, txt_arg, cfg_arg in bad_enum_cases:
+            with self.assertRaises(ValueError, msg=f"Expected ValueError for {(st_arg, txt_arg, cfg_arg)!r}"):
+                captioner.normalize_caption_config(st_arg, txt_arg, cfg_arg)  # type: ignore[arg-type]
+
+        # R1-228: Vertical wrap strips trailing space on mid-paragraph column breaks (plain & rich)
+        dr_v = ImageDraw.Draw(Image.new("RGBA", (200, 200)))
+        f_v, _, _ = captioner._load_font(32, "sans")
+        cols_p, hs_p, *_ = captioner._layout_vertical_columns(dr_v, "你 好", f_v, 32, 0, 50, {})
+        self.assertEqual([[item[0] for item in col] for col in cols_p], [["你"], ["好"]])
+        self.assertEqual(hs_p[0], hs_p[1])
+        styles_v = captioner._expand_char_styles(len("你 好"), [{"start": 0, "end": 1, "bold": True}], "sans", False)
+        cols_r, _, hs_r, *_ = captioner._layout_vertical_rich_columns(dr_v, "你 好", styles_v, 32, 0.0, 0.0, 50, {}, {})
+        self.assertEqual([[item["glyph"] for item in col] for col in cols_r], [["你"], ["好"]])
+        self.assertEqual(hs_r[0], hs_r[1])
+
+        # R1-229: Large bubble/burst boxes (>2_000_000 px) use ss=1 without resize and render cleanly
+        big_canvas = Image.new("RGBA", (3600, 3000), (0, 0, 0, 0))
+        big_b_cfg = captioner.normalize_caption_config(
+            "bubble",
+            "一二三四五六七八九十\n一二三四五六七八九十\n一二三四五六七八九十",
+            {"fontScale": 2.0, "bgOpacity": 0.0},
+        )
+        big_s_canvas = Image.new("RGBA", (2600, 2600), (0, 0, 0, 0))
+        big_s_cfg = captioner.normalize_caption_config(
+            "burst", "一二三四五六\n一二三四五六\n一二三四五六", {"fontScale": 2.0, "bgOpacity": 0.0}
+        )
+        orig_resize = Image.Image.resize
+        with mock.patch.object(Image.Image, "resize", autospec=True, side_effect=orig_resize) as spy_resize:
+            _, _, bw_b, bh_b, _, _ = captioner._draw_bubble(big_canvas, big_b_cfg, {})
+            _, _, bw_s, bh_s, _, _ = captioner._draw_burst(big_s_canvas, big_s_cfg, {})
+            self.assertGreater(bw_b * bh_b, 2_000_000)
+            self.assertGreater(bw_s * bh_s, 2_000_000)
+            self.assertEqual(spy_resize.call_count, 0, "ss=1 large bubble/burst should skip LANCZOS resize")
+        self.assertIsNotNone(big_canvas.getbbox())
+        self.assertIsNotNone(big_s_canvas.getbbox())
+
+        # R1-230: Short-canvas blackbar overlay does not overlap top/bottom bars, and meme_duet splits half-height
+        bb_im = Image.new("RGBA", (100, 40), (100, 100, 100, 255))
+        bb_cfg = captioner.normalize_caption_config(
+            "blackbar", "短图", {"frameMode": "overlay", "bgOpacity": 0.5, "accentColor": "#000000", "textColor": "#000000"}
+        )
+        bb_out, bb_box = captioner._draw_blackbar(bb_im, bb_cfg, {})
+        # With bgOpacity=0.5 black over gray 100, a single layer gives ~50; double-composited overlap would drop to ~25
+        for y_row in range(40):
+            r_val = bb_out.getpixel((0, y_row))[0]
+            self.assertGreaterEqual(r_val, 40, f"Blackbar overlay double-composited overlap at row {y_row}: r={r_val}")
+        self.assertEqual(bb_box[1] + bb_box[3], 40)
+
+        md_both = Image.new("RGBA", (200, 40), (0, 0, 0, 0))
+        md_cfg_both = captioner.normalize_caption_config(
+            "meme_duet",
+            "上句一行\n上句二行",
+            {"subText": "下句一行\n下句二行", "strokeScale": 0.0, "textColor": "#FF0000"},
+        )
+        out_both, _ = captioner._draw_meme_duet(md_both, md_cfg_both, {})
+        red_rows = {y for y in range(40) if any(out_both.getpixel((x, y))[0] > 180 for x in range(200))}
+        self.assertTrue(any(y < 19 for y in red_rows), f"Expected top meme_duet text rows: {sorted(red_rows)}")
+        self.assertTrue(any(y > 20 for y in red_rows), f"Expected bottom meme_duet text rows: {sorted(red_rows)}")
+        self.assertNotIn(19, red_rows, f"meme_duet top/bottom overlapped across center row 19: {sorted(red_rows)}")
+        self.assertNotIn(20, red_rows, f"meme_duet top/bottom overlapped across center row 20: {sorted(red_rows)}")
+
+        # R1-231: Compact float32 array conversion of non-finite 'F' images handles mixed & extreme values
+        im_f_mix = Image.new("F", (5, 1), 0.0)
+        for idx_f, val_f in enumerate((float("nan"), float("-inf"), float("inf"), -20.0, 20.0)):
+            im_f_mix.putpixel((idx_f, 0), val_f)
+        out_f_mix = captioner._convert_int_image_to_rgba(im_f_mix)
+        self.assertEqual(out_f_mix.getpixel((0, 0)), (0, 0, 0, 255))
+        self.assertEqual(out_f_mix.getpixel((1, 0)), (0, 0, 0, 255))
+        self.assertEqual(out_f_mix.getpixel((2, 0)), (255, 255, 255, 255))
+        self.assertEqual(out_f_mix.getpixel((3, 0)), (0, 0, 0, 255))
+        self.assertEqual(out_f_mix.getpixel((4, 0)), (255, 255, 255, 255))
+
+    def test_r2_pkg02_captioner_surrogates_and_grapheme_truncation(self) -> None:
+        # R2-022: Unpaired UTF-16 surrogates rejected across _clean_text_value and normalize_caption_config
+        for bad_txt in ("abc\ud800def", "\udfff", "ok\udc00"):
+            with self.assertRaisesRegex(ValueError, "非法字符"):
+                captioner._clean_text_value(bad_txt, 160)
+            with self.assertRaisesRegex(ValueError, "非法字符"):
+                captioner.normalize_caption_config("redbar", bad_txt)
+            with self.assertRaisesRegex(ValueError, "非法字符"):
+                captioner.normalize_caption_config("redbar", "", {"text": bad_txt})
+            with self.assertRaisesRegex(ValueError, "非法字符"):
+                captioner.normalize_caption_config("redbar", "ok", {"subText": bad_txt})
+            with self.assertRaisesRegex(ValueError, "非法字符"):
+                captioner.normalize_caption_config("none", "", {"extraLayers": [{"id": bad_txt, "style": "bubble", "text": "hi"}]})
+
+        # R2-028: _clean_text_value truncates strictly on grapheme boundaries (no dangling ZWJ / dropped combining mark)
+        zwj_src = "a" * 158 + "\U0001f468\u200d\U0001f4bb"
+        zwj_out = captioner._clean_text_value(zwj_src, 160)
+        self.assertEqual(zwj_out, "a" * 158)
+        self.assertNotIn("\u200d", zwj_out)
+
+        comb_src = "a" * 159 + "e\u0301"
+        comb_out = captioner._clean_text_value(comb_src, 160)
+        self.assertEqual(comb_out, "a" * 159)
+        self.assertFalse(comb_out.endswith("e"))
+
+        self.assertEqual(captioner._clean_text_value("e\u0301", 1), "")
+        self.assertEqual(captioner._clean_text_value("hello", 0), "")
+        self.assertEqual(captioner._clean_text_value("a" * 157 + "\U0001f468\u200d\U0001f4bb", 160), "a" * 157 + "\U0001f468\u200d\U0001f4bb")
+
+    def test_r3_pkg02_captioner_control_zwj_and_bidi_regressions(self) -> None:
+        def _render_bbox(
+            txt: str,
+            *,
+            font: str = "sans",
+            bold: bool = False,
+            spans: list[dict[str, object]] | None = None,
+        ) -> tuple[int, int, int, int] | None:
+            src_p = self.work_dir / "r3_cap_src.png"
+            out_p = self.work_dir / "r3_cap_out.png"
+            Image.new("RGBA", (300, 80), (0, 0, 0, 0)).save(src_p, "PNG")
+            extra: dict[str, object] = {
+                "fontFamily": font,
+                "fontBold": bold,
+                "strokeScale": 0.0,
+                "bgOpacity": 0.0,
+            }
+            if spans is not None:
+                extra["textSpans"] = spans
+            captioner.render_captioned_image(src_p, out_p, "topstroke", txt, config=extra)
+            with Image.open(out_p) as im:
+                return im.convert("RGBA").getchannel("A").getbbox()
+
+        # R3-023: Internal ZWJ in non-emoji text stripped so Pillow never renders tofu; emoji ZWJ preserved
+        self.assertEqual(captioner._clean_grapheme_for_render("A\u200dB"), "AB")
+        self.assertEqual(
+            captioner._clean_grapheme_for_render("\U0001f468\u200d\U0001f4bb"),
+            "\U0001f468\u200d\U0001f4bb",
+        )
+        bb_ab = _render_bbox("AB")
+        bb_zwj = _render_bbox("A\u200dB")
+        self.assertIsNotNone(bb_ab)
+        self.assertEqual(bb_zwj, bb_ab)
+
+        # R3-024: _clean_text_value maps \t to space and strips non-newline C0/C1 control chars
+        self.assertEqual(captioner._clean_text_value("A\x07B", 50), "AB")
+        self.assertEqual(captioner._clean_text_value("A\tB", 50), "A B")
+        self.assertEqual(captioner._clean_text_value("A\x1bB\x7fC\x80D", 50), "ABCD")
+        self.assertEqual(captioner._clean_text_value("L1\nL2", 50), "L1\nL2")
+        for ctrl_txt in ("A\x07B", "A\x80B"):
+            self.assertEqual(_render_bbox(ctrl_txt), bb_ab)
+
+        # R3-025: BiDi controls stripped and _finalize_rich_line cleans zero-width/BiDi chars before font resolution
+        self.assertEqual(captioner._clean_grapheme_for_render("A\u202eB"), "AB")
+        self.assertEqual(captioner._clean_grapheme_for_render("\u200e"), "")
+        self.assertEqual(captioner._clean_grapheme_for_render("\u2066"), "")
+        bb_rich_base = _render_bbox("AB", font="kaiti", bold=True, spans=[{"start": 0, "end": 2, "bold": True}])
+        bb_rich_zwnj = _render_bbox("A\u200cB", font="kaiti", bold=True, spans=[{"start": 0, "end": 3, "bold": True}])
+        bb_rich_bidi = _render_bbox("A\u202eB", font="kaiti", bold=True, spans=[{"start": 0, "end": 3, "bold": True}])
+        self.assertIsNotNone(bb_rich_base)
+        self.assertEqual(bb_rich_zwnj, bb_rich_base)
+        self.assertEqual(bb_rich_bidi, bb_rich_base)
 
 
 if __name__ == "__main__":

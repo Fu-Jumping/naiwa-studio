@@ -373,6 +373,7 @@ class TestVideoCatalogAndCost(unittest.TestCase):
 class TestVideoAdapters(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
         self.tmp_dir = Path(self._tmp.name)
         self.first_img = self.tmp_dir / "first.png"
         self.last_img = self.tmp_dir / "last.png"
@@ -383,13 +384,10 @@ class TestVideoAdapters(unittest.TestCase):
         rgba.paste((255, 0, 0, 255), (30, 30, 90, 90))
         rgba.save(self.rgba_img, "PNG")
         self.mock = _MockVideoServer().start()
+        self.addCleanup(self.mock.stop)
         self.cdn_mock = _MockVideoServer().start()
+        self.addCleanup(self.cdn_mock.stop)
         self.mock.redir_target_url = f"{self.cdn_mock.base}/media/ok.mp4"
-
-    def tearDown(self) -> None:
-        self.cdn_mock.stop()
-        self.mock.stop()
-        self._tmp.cleanup()
 
     def test_dashscope_fl2v_kf2v_and_workspace_guard(self) -> None:
         # Workspace domain guard rejects public domains for happywan / wan3.0-video
@@ -1052,7 +1050,6 @@ class TestVideoAdapters(unittest.TestCase):
         self.assertEqual(list(self.tmp_dir.glob(".cancel_dl.mp4.*")), [])
 
     def test_stage2_video_security_failover_and_contracts(self) -> None:
-        from app import cloud_http
         from app.backends import CloudAPIError
         from app.video_backends import (
             VALID_VIDEO_DIALECTS,
@@ -2259,28 +2256,48 @@ class TestVideoAdapters(unittest.TestCase):
             {"video_api_base": self.mock.base, "video_api_key": "ck", "video_dialect": "chat_video", "video_model": "sora-chat"},
             tmp_dir=self.tmp_dir,
         )
-        r_vid = MagicMock(status_code=200, headers={"Content-Type": "video/mp4"}, content=FAKE_MP4)
-        with (
-            patch.object(chat_cap, "_request_raw", return_value=r_vid) as mock_chat_raw,
-            patch("app.cloud_http.decode_response_content", return_value=FAKE_MP4),
-        ):
-            tid_c = chat_cap.submit_task(VideoGenRequest(prompt="v", mode="t2v"), "sora-chat")
-            from app.video_backends import MAX_VIDEO_DOWNLOAD_BYTES
+        import contextlib as _cl
+        from app import cloud_http
 
-            self.assertEqual(mock_chat_raw.call_args.kwargs.get("max_decompressed_bytes"), MAX_VIDEO_DOWNLOAD_BYTES)
-            # Clean up inline temp file created by submit_task
-            p_c = Path(chat_cap._task_meta_store[tid_c]["immediate_file_path"])
-            p_c.unlink(missing_ok=True)
+        class _FakeStreamResp:
+            def __init__(self, status_code: int, headers: dict[str, str], chunks: list[bytes]) -> None:
+                self.status_code = status_code
+                self.headers = headers
+                self._chunks = list(chunks)
+                self._content_consumed = False
+                self._content = None
+                self.raw = None
 
-        # 7. chat_video allows >32MB application/octet-stream direct MP4, while capping non-video octet-stream at 32MB
-        r_oct = MagicMock(status_code=200, headers={"Content-Type": "application/octet-stream"}, content=FAKE_MP4)
+            def iter_content(self, chunk_size: int = 65536):
+                yield from self._chunks
+
+            def close(self) -> None:
+                pass
+
+        # 6b & 7. chat_video streams binary MP4 / octet-stream MP4 directly to disk via _safe_http_stream
+        # without pre-buffering 300 MB in RAM, and caps non-video responses at DEFAULT_MAX_DECOMPRESSED_BYTES (32 MB)
+        for ct_val in ("video/mp4", "application/octet-stream"):
+            sr = _FakeStreamResp(200, {"Content-Type": ct_val}, [FAKE_MP4[:16], FAKE_MP4[16:]])
+            with patch("app.video_backends._safe_http_stream", return_value=_cl.nullcontext(sr)) as mock_stream:
+                tid_c = chat_cap.submit_task(VideoGenRequest(prompt="v", mode="t2v"), "sora-chat")
+                self.assertTrue(mock_stream.called)
+                p_c = Path(chat_cap._task_meta_store[tid_c]["immediate_file_path"])
+                self.assertEqual(p_c.read_bytes(), FAKE_MP4)
+                p_c.unlink(missing_ok=True)
+
+        sr_json = _FakeStreamResp(
+            200,
+            {"Content-Type": "application/json"},
+            [b'{"choices":[{"message":{"content":"https://cdn.example/streamed.mp4"}}]}'],
+        )
         with (
-            patch.object(chat_cap, "_request_raw", return_value=r_oct),
-            patch("app.cloud_http.decode_response_content", return_value=FAKE_MP4) as mock_dec_oct,
+            patch("app.video_backends._safe_http_stream", return_value=_cl.nullcontext(sr_json)),
+            patch("app.cloud_http.decode_response_content", wraps=cloud_http.decode_response_content) as spy_dec,
         ):
-            tid_o = chat_cap.submit_task(VideoGenRequest(prompt="v", mode="t2v"), "sora-chat")
-            self.assertEqual(mock_dec_oct.call_args.kwargs.get("max_decompressed_bytes"), MAX_VIDEO_DOWNLOAD_BYTES)
-            Path(chat_cap._task_meta_store[tid_o]["immediate_file_path"]).unlink(missing_ok=True)
+            tid_j = chat_cap.submit_task(VideoGenRequest(prompt="v", mode="t2v"), "sora-chat")
+            self.assertEqual(spy_dec.call_args.kwargs.get("max_decompressed_bytes"), cloud_http.DEFAULT_MAX_DECOMPRESSED_BYTES)
+            self.assertIsNotNone(spy_dec.call_args.kwargs.get("wall_timeout"))
+            self.assertEqual(chat_cap.export_task_meta(tid_j).get("immediate_url"), "https://cdn.example/streamed.mp4")
 
         # 8. Expired-link 403 refresh in resume_from_task_id honors shutdown_event via _CombinedStopEvent
         ev_exp_sd = threading.Event()
@@ -2308,6 +2325,1012 @@ class TestVideoAdapters(unittest.TestCase):
                     self.tmp_dir / "exp_sd.mp4",
                     shutdown_event=ev_exp_sd,
                 )
+
+    def test_r1_pkg03_video_backends_regressions(self) -> None:
+        import contextlib as _cl
+        from app.video_backends import (
+            CloudAPIError,
+            VideoPollResult,
+            _AppShutdownPause,
+            _TransientPollError,
+            _normalize_video_poll_status,
+            _parse_json_safe,
+        )
+
+        # R1-001 / R1-097: failover persists used_backup/using_backup; restart recovery never leaks primary key to backup or unknown base
+        ad_fo = OpenAIVideoAdapter(
+            {
+                "video_api_base": "https://primary.example.com/v1",
+                "video_backup_base": "https://backup.example.org/v1",
+                "video_api_key": "pk-secret-1111",
+                "video_backup_api_key": "bk-secret-2222",
+                "video_model": "sora-2",
+            }
+        )
+        ad_fo.poll_interval_min = 0.01
+        ad_fo.poll_interval_max = 0.02
+        seen_sub_keys: list[tuple[str, str]] = []
+
+        def _fo_submit(req: VideoGenRequest, model: str, **kw: Any) -> str:
+            seen_sub_keys.append((ad_fo.api_base, ad_fo._active_api_key()))
+            if ad_fo.api_base == "https://primary.example.com/v1":
+                raise CloudAPIError("dns blip", category="network", status_code=0, retryable=True)
+            return "tid-backup-1"
+
+        exported_fo: dict[str, Any] = {}
+        with (
+            patch.object(ad_fo, "submit_task", side_effect=_fo_submit),
+            patch.object(ad_fo, "resume_from_task_id", side_effect=lambda tid, *a, **kw: exported_fo.update(ad_fo.export_task_meta(tid)) or MagicMock()),
+        ):
+            ad_fo.generate_video(VideoGenRequest(prompt="test", mode="t2v"), self.tmp_dir / "fo.mp4")
+        self.assertEqual(seen_sub_keys, [
+            ("https://primary.example.com/v1", "pk-secret-1111"),
+            ("https://backup.example.org/v1", "bk-secret-2222"),
+        ])
+        self.assertTrue(exported_fo.get("used_backup"))
+        self.assertTrue(exported_fo.get("using_backup"))
+        self.assertTrue(exported_fo["route_descriptor"].get("used_backup"))
+
+        # Even if restart recovery passes backup URL as video_api_base (so _primary_base == backup_base),
+        # importing used_backup=True selects backup_api_key and NEVER leaks primary key
+        ad_rec = OpenAIVideoAdapter(
+            {
+                "video_api_base": "https://backup.example.org/v1",
+                "video_backup_base": "https://backup.example.org/v1",
+                "video_api_key": "pk-secret-1111",
+                "video_backup_api_key": "bk-secret-2222",
+                "video_model": "sora-2",
+            }
+        )
+        ad_rec.import_task_meta("tid-backup-1", exported_fo)
+        self.assertEqual(ad_rec._keys_for_active_base(), "bk-secret-2222")
+        self.assertEqual(ad_rec._active_api_key(), "bk-secret-2222")
+
+        # Recovered URL matching neither configured primary nor backup refuses to hand out primary key
+        ad_unk = OpenAIVideoAdapter(
+            {
+                "video_api_base": "https://new-primary.example.com/v1",
+                "video_backup_base": "https://new-backup.example.org/v1",
+                "video_api_key": "pk-secret-1111",
+                "video_backup_api_key": "bk-secret-2222",
+                "video_model": "sora-2",
+            }
+        )
+        ad_unk.import_task_meta("tid-old", {"api_base": "https://stale-host.example.net/v1", "key_index": 0})
+        self.assertEqual(ad_unk._keys_for_active_base(), "")
+        self.assertEqual(ad_unk._active_api_key(), "")
+
+        # R1-095: transient DNS_FAILED raises retryable CloudAPIError(network, status=0), NOT SSRF RuntimeError,
+        # enabling poll retry and backup failover while keeping real SSRF blocked as RuntimeError
+        ad_dns = OpenAIVideoAdapter(
+            {"video_api_base": "https://api.example.com/v1", "video_api_key": "k-dns"}
+        )
+        with patch("app.cloud_http.resolve_request_targets", return_value=(False, [], "域名解析失败。")):
+            with self.assertRaises(CloudAPIError) as dns_ctx:
+                ad_dns._request_raw("GET", "https://api.example.com/v1/videos/1")
+            self.assertEqual(dns_ctx.exception.category, "network")
+            self.assertEqual(dns_ctx.exception.status_code, 0)
+            self.assertTrue(dns_ctx.exception.retryable)
+
+        with patch("app.cloud_http.resolve_request_targets", return_value=(False, [], "域名解析到受禁的内网、回环或元数据地址，已拦截。")):
+            with self.assertRaises(RuntimeError) as ssrf_ctx:
+                ad_dns._request_raw("GET", "https://api.example.com/v1/videos/1")
+            self.assertNotIsInstance(ssrf_ctx.exception, CloudAPIError)
+
+        ok_resp = MagicMock(status_code=200, headers={"Content-Type": "application/json"}, text='{"status":"completed"}')
+        ok_resp.json.return_value = {"status": "completed"}
+        with (
+            patch("app.cloud_http.resolve_request_targets", side_effect=[
+                (False, [], "域名解析失败。"),
+                (False, ["93.184.216.34"], ""),
+            ]),
+            patch("app.video_backends._safe_http_request", return_value=ok_resp),
+            patch.object(ad_dns, "_sleep_interruptible"),
+        ):
+            st_dns, pay_dns = ad_dns._request_json_with_retry("GET", "https://api.example.com/v1/videos/1", max_retries=2)
+            self.assertEqual(st_dns, 200)
+            self.assertEqual(pay_dns["status"], "completed")
+
+        with (
+            patch("app.cloud_http.resolve_request_targets", return_value=(False, [], "域名解析失败。")),
+            patch.object(ad_dns, "_sleep_interruptible"),
+        ):
+            with self.assertRaises(_TransientPollError):
+                ad_dns._request_json_with_retry(
+                    "GET",
+                    "https://api.example.com/v1/videos/1",
+                    max_retries=1,
+                    raise_transient_on_exhaust=True,
+                )
+
+        # R1-096 & R1-313: immediate_file_path stripped on export/import; victim file outside tmp_dir untouched;
+        # private mkdtemp used when tmp_dir is None
+        victim = self.tmp_dir / "victim_important.txt"
+        victim.write_text("KEEP-ME", encoding="utf-8")
+        sub_tmp = self.tmp_dir / "adapter_tmp"
+        sub_tmp.mkdir()
+        ad_sec = OpenAIVideoAdapter(
+            {"video_api_base": self.mock.base, "video_api_key": "k-sec", "video_dialect": "chat_video"},
+            tmp_dir=sub_tmp,
+        )
+        valid_inline = ad_sec._save_immediate_video_bytes(FAKE_MP4)
+        self.assertEqual(valid_inline.parent.resolve(), sub_tmp.resolve())
+        ad_sec._task_meta_store["tid-in"] = {"immediate_file_path": str(valid_inline), "resumable": False}
+        exp_in = ad_sec.export_task_meta("tid-in")
+        self.assertNotIn("immediate_file_path", exp_in)
+        self.assertNotIn("immediate_file_path", exp_in.get("route_descriptor", {}))
+        valid_inline.unlink(missing_ok=True)
+
+        ad_sec.import_task_meta(
+            "tid-evil",
+            {
+                "immediate_file_path": str(victim),
+                "route_descriptor": {"immediate_file_path": str(victim), "dialect": "chat_video"},
+            },
+        )
+        self.assertNotIn("immediate_file_path", ad_sec._task_meta_store["tid-evil"])
+        self.assertNotIn("immediate_file_path", ad_sec._task_meta_store["tid-evil"].get("route_descriptor", {}))
+        # Even if forged directly in _task_meta_store, poll_task / resume_from_task_id / cleanup MUST NOT touch victim
+        ad_sec._task_meta_store["tid-forged"] = {"immediate_file_path": str(victim), "dialect": "chat_video"}
+        with patch.object(ad_sec, "poll_task", return_value=VideoPollResult(status="succeeded")):
+            with self.assertRaises(CloudAPIError):
+                ad_sec.resume_from_task_id("tid-forged", "sora-chat", self.tmp_dir / "out_forged.mp4")
+        self.assertTrue(victim.is_file())
+        self.assertEqual(victim.read_text(encoding="utf-8"), "KEEP-ME")
+
+        # Private temp dir when tmp_dir=None (R1-313)
+        ad_notmp = OpenAIVideoAdapter({"video_api_base": self.mock.base, "video_api_key": "k-nt", "video_dialect": "chat_video"})
+        priv_p = ad_notmp._save_immediate_video_bytes(FAKE_MP4)
+        self.addCleanup(lambda: shutil.rmtree(priv_p.parent, ignore_errors=True))
+        self.assertNotEqual(priv_p.parent.resolve(), Path(tempfile.gettempdir()).resolve())
+        self.assertTrue(priv_p.parent.name.startswith("naiwa_chatvid_"))
+
+        # R1-098: shutdown_event preserves paid chat_video_inline temp video by moving it to output_mp4_path
+        ad_sd_inline = OpenAIVideoAdapter(
+            {"video_api_base": self.mock.base, "video_api_key": "k-sd", "video_dialect": "chat_video"},
+            tmp_dir=sub_tmp,
+        )
+        paid_p = ad_sd_inline._save_immediate_video_bytes(FAKE_MP4)
+        ad_sd_inline._task_meta_store["tid-paid"] = {"immediate_file_path": str(paid_p), "resumable": False}
+        sd_only = threading.Event()
+        sd_only.set()
+        out_preserved = self.tmp_dir / "preserved_paid.mp4"
+        with self.assertRaises(_AppShutdownPause):
+            ad_sd_inline.resume_from_task_id("tid-paid", "sora-chat", out_preserved, shutdown_event=sd_only)
+        self.assertTrue(out_preserved.is_file())
+        self.assertEqual(out_preserved.read_bytes(), FAKE_MP4)
+        self.assertFalse(paid_p.exists())
+
+        # R1-099: MiniMax V2 & V1 poll_task raise _TransientPollError on transient rate-limit base_resp
+        mm_ad = MiniMaxVideoAdapter({"video_api_base": self.mock.base, "video_api_key": "mk"})
+        for mm_model in ("MiniMax-H3-Lite", "MiniMax-Hailuo-2.3"):
+            with patch.object(
+                mm_ad,
+                "_request_json_with_retry",
+                return_value=(200, {"base_resp": {"status_code": 1002, "status_msg": "rate limit exceeded"}}),
+            ):
+                with self.assertRaises(_TransientPollError) as mm_rl:
+                    mm_ad.poll_task("mm-rl-1", mm_model)
+                self.assertEqual(mm_rl.exception.category, "rate_limit")
+            with patch.object(
+                mm_ad,
+                "_request_json_with_retry",
+                return_value=(200, {"base_resp": {"status_code": 2013, "status_msg": "invalid parameter"}}),
+            ):
+                mm_fail = mm_ad.poll_task("mm-bad-1", mm_model)
+                self.assertEqual(mm_fail.status, "failed")
+
+        # R1-101 & R1-102: chat_video rejects video/mp4 masquerading JSON error, detects HTTP 200 JSON error & error headers,
+        # and resume_from_task_id validates inline magic bytes
+        class _StreamObj:
+            def __init__(self, status_code: int, headers: dict[str, str], body: bytes) -> None:
+                self.status_code = status_code
+                self.headers = headers
+                self._body = body
+                self._content_consumed = False
+                self._content = None
+                self.raw = None
+
+            def iter_content(self, chunk_size: int = 65536):
+                if self._body:
+                    yield self._body
+
+            def close(self) -> None:
+                pass
+
+        chat_err_ad = OpenAIVideoAdapter(
+            {"video_api_base": self.mock.base, "video_api_key": "ck", "video_dialect": "chat_video"},
+            tmp_dir=sub_tmp,
+        )
+        # video/mp4 header with JSON quota error body MUST NOT save as MP4 and MUST classify as billing
+        fake_vid_err = _StreamObj(
+            200,
+            {"Content-Type": "video/mp4"},
+            b'{"id":"err-123","error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}',
+        )
+        with patch("app.video_backends._safe_http_stream", return_value=_cl.nullcontext(fake_vid_err)):
+            with self.assertRaises(CloudAPIError) as ve_ctx:
+                chat_err_ad.submit_task(VideoGenRequest(prompt="p", mode="t2v"), "sora-chat")
+            self.assertEqual(ve_ctx.exception.category, "billing")
+        self.assertEqual(list(sub_tmp.glob("chatvid_*.mp4")), [])
+
+        # HTTP 200 application/json with non-chatcmpl id + error must NOT treat id as newapi_video task
+        fake_json_err = _StreamObj(
+            200,
+            {"Content-Type": "application/json"},
+            b'{"id":"req-999","error":{"code":"invalid_api_key","message":"Invalid API key"}}',
+        )
+        with patch("app.video_backends._safe_http_stream", return_value=_cl.nullcontext(fake_json_err)):
+            with self.assertRaises(CloudAPIError) as je_ctx:
+                chat_err_ad.submit_task(VideoGenRequest(prompt="p", mode="t2v"), "sora-chat")
+            self.assertEqual(je_ctx.exception.category, "auth")
+
+        # Header-level cf-mitigated challenge on SSE 200
+        fake_cf_sse = _StreamObj(
+            200,
+            {"Content-Type": "text/event-stream", "cf-mitigated": "challenge"},
+            b"data: {}\n\n",
+        )
+        with patch("app.video_backends._safe_http_stream", return_value=_cl.nullcontext(fake_cf_sse)):
+            with self.assertRaises(CloudAPIError) as cf_ctx:
+                chat_err_ad.submit_task(VideoGenRequest(prompt="p", mode="t2v"), "sora-chat")
+            self.assertEqual(cf_ctx.exception.category, "network")
+
+        # Corrupted non-video inline file rejected by magic-bytes check in resume_from_task_id (R1-102)
+        bad_inline = sub_tmp / "chatvid_corrupt01.mp4"
+        bad_inline.write_bytes(b'{"error":"not a video"}')
+        chat_err_ad._task_meta_store["tid-corrupt"] = {"immediate_file_path": str(bad_inline), "resumable": False}
+        with self.assertRaises(CloudAPIError) as cor_ctx:
+            chat_err_ad.resume_from_task_id("tid-corrupt", "sora-chat", self.tmp_dir / "corrupt_out.mp4")
+        self.assertEqual(cor_ctx.exception.category, "relay")
+        self.assertFalse(bad_inline.exists())
+
+        # R1-128: _parse_json_safe passes finite wall_timeout to decode_response_content
+        r_wt = MagicMock(status_code=200, headers={"Content-Type": "application/json"}, content=b'{"ok":true}')
+        with patch("app.cloud_http.decode_response_content", return_value=b'{"ok":true}') as mock_wt_dec:
+            _parse_json_safe(r_wt)
+            self.assertIsNotNone(mock_wt_dec.call_args.kwargs.get("wall_timeout"))
+
+        # R1-105: string numeric status "5" in cn_generic stays "cancelled"
+        self.assertEqual(_normalize_video_poll_status("5", numeric_domain="cn_generic"), ("cancelled", False))
+        self.assertEqual(_normalize_video_poll_status(5, numeric_domain="cn_generic"), ("cancelled", False))
+        self.assertEqual(_normalize_video_poll_status("expired", numeric_domain="cn_generic"), ("failed", False))
+
+        # R1-106: _check_response_errors detects embedded errors on HTTP 201 and 202
+        for sc in (201, 202):
+            r_2xx = MagicMock(status_code=sc, headers={"Content-Type": "application/json"}, text='{"error":{"message":"quota exceeded"}}')
+            with self.assertRaises(CloudAPIError) as ctx_2xx:
+                ad_dns._check_response_errors(r_2xx, {"error": {"message": "quota exceeded"}}, allow_error_status=False)
+            self.assertEqual(ctx_2xx.exception.category, "billing")
+
+        # R1-107: _request_json_with_retry does NOT retry HTTP 429 insufficient_quota (billing)
+        r429_bill = MagicMock(
+            status_code=429,
+            headers={"Content-Type": "application/json", "Retry-After": "10"},
+            text='{"error":{"code":"insufficient_quota","message":"余额不足"}}',
+        )
+        r429_bill.json.return_value = {"error": {"code": "insufficient_quota", "message": "余额不足"}}
+        with (
+            patch.object(ad_dns, "_request_raw", return_value=r429_bill) as mock_429_raw,
+            patch.object(ad_dns, "_sleep_interruptible") as mock_429_slp,
+        ):
+            with self.assertRaises(CloudAPIError) as bill_ctx:
+                ad_dns._request_json_with_retry(
+                    "GET",
+                    "https://api.example.com/v1/videos/1",
+                    max_retries=3,
+                    raise_transient_on_exhaust=True,
+                )
+            self.assertNotIsInstance(bill_ctx.exception, _TransientPollError)
+            self.assertEqual(bill_ctx.exception.category, "billing")
+            self.assertEqual(mock_429_raw.call_count, 1)
+            mock_429_slp.assert_not_called()
+
+        # R1-108: validate_request rejects bogus *P resolution for WxH models and accepts "5.0" duration cleanly
+        oai_val = OpenAIVideoAdapter({"video_api_base": self.mock.base, "video_api_key": "k"})
+        with self.assertRaises(ValueError):
+            oai_val.validate_request(VideoGenRequest(prompt="p", mode="t2v", resolution="9999P", duration_sec=4), "sora-2")
+        with self.assertRaises(ValueError):
+            oai_val.validate_request(VideoGenRequest(prompt="p", mode="t2v", resolution="FOOP", duration_sec=4), "sora-2")
+        oai_val.validate_request(VideoGenRequest(prompt="p", mode="t2v", resolution="720P", duration_sec="4.0"), "sora-2")  # type: ignore[arg-type]
+
+        # R1-110: _submit_openai_videos propagates top-level payload["code"] on HTTP >= 400
+        with patch.object(
+            oai_val,
+            "_request_json",
+            return_value=(400, {"code": "insufficient_quota", "message": "failed"}),
+        ):
+            with self.assertRaises(CloudAPIError) as code_ctx:
+                oai_val._submit_openai_videos(VideoGenRequest(prompt="p", mode="t2v"), "sora-2")
+            self.assertEqual(code_ctx.exception.category, "billing")
+
+        # R1-111: dialect submitters gate first_frame/last_frame strictly by mode
+        ref_sq = self.tmp_dir / "ref_300x300.png"
+        Image.new("RGB", (300, 300), (20, 180, 90)).save(ref_sq, "PNG")
+        r2v_req_stale = VideoGenRequest(
+            prompt="p",
+            mode="r2v",
+            first_frame=self.first_img,
+            last_frame=self.last_img,
+            ref_images=[ref_sq],
+        )
+        t2v_req_stale = VideoGenRequest(
+            prompt="p",
+            mode="t2v",
+            first_frame=self.first_img,
+            last_frame=self.last_img,
+        )
+        with patch.object(oai_val, "_request_json", return_value=(200, {"id": "t1"})) as m_na:
+            oai_val._submit_newapi_video(t2v_req_stale, "sora-2")
+            self.assertNotIn("image", m_na.call_args.kwargs["json"])
+            self.assertNotIn("end_image", m_na.call_args.kwargs["json"])
+        with patch.object(oai_val, "_request_json", return_value=(200, {"id": "t2"})) as m_kl:
+            oai_val._submit_kling_video(r2v_req_stale, "kling-v2")
+            self.assertNotIn("image_tail", m_kl.call_args.kwargs["json"])
+            # In r2v, should encode ref_sq (300x300) rather than stale first_frame (512x384)
+            sent_b64 = m_kl.call_args.kwargs["json"]["image"]
+            with Image.open(io.BytesIO(base64.b64decode(sent_b64))) as sent_im:
+                self.assertEqual(sent_im.size, (300, 300))
+        with patch.object(oai_val, "_request_json", return_value=(200, {"id": "t3"})) as m_dm:
+            oai_val._submit_duomi_video(r2v_req_stale, "dm-1")
+            sent_b64_dm = m_dm.call_args.kwargs["json"]["image"].split(",", 1)[1]
+            with Image.open(io.BytesIO(base64.b64decode(sent_b64_dm))) as sent_im_dm:
+                self.assertEqual(sent_im_dm.size, (300, 300))
+        with patch.object(oai_val, "_request_json", return_value=(200, {"id": "t4"})) as m_sc:
+            oai_val._submit_suchuang_video(r2v_req_stale, "sc-1")
+            sent_b64_sc = m_sc.call_args.kwargs["data"]["img"].split(",", 1)[1]
+            with Image.open(io.BytesIO(base64.b64decode(sent_b64_sc))) as sent_im_sc:
+                self.assertEqual(sent_im_sc.size, (300, 300))
+        sr_chat_r2v = _StreamObj(
+            200,
+            {"Content-Type": "application/json"},
+            b'{"choices":[{"message":{"content":"https://cdn.example/r2v.mp4"}}]}',
+        )
+        with patch("app.video_backends._safe_http_stream", return_value=_cl.nullcontext(sr_chat_r2v)) as m_chat_r2v:
+            oai_val._submit_chat_video(r2v_req_stale, "sora-chat")
+            chat_content = m_chat_r2v.call_args.kwargs["json"]["messages"][0]["content"]
+            # Only text + 1 ref image (stale first_frame and last_frame NOT prepended!)
+            self.assertEqual(len(chat_content), 2)
+
+        # R1-113: vendor nested video URL beats generic top-level "url"; results[0].url must be valid URL string
+        self.assertEqual(
+            OpenAIVideoAdapter._extract_video_url_from_payload(
+                {
+                    "url": "https://api.example.com/status/self",
+                    "data": {"task_result": {"videos": [{"url": "https://cdn.example.com/real.mp4"}]}},
+                }
+            ),
+            "https://cdn.example.com/real.mp4",
+        )
+        self.assertEqual(
+            OpenAIVideoAdapter._extract_video_url_from_payload({"results": [{"url": "   "}]}),
+            "",
+        )
+        self.assertEqual(
+            OpenAIVideoAdapter._extract_video_url_from_payload({"results": [{"url": 12345}]}),
+            "",
+        )
+
+        # R1-114: partial Veo RAI filter with valid video URI succeeds instead of returning moderated
+        veo_p = OpenAIVideoAdapter(
+            {"video_api_base": self.mock.base, "video_api_key": "vk", "video_dialect": "gemini_veo"}
+        )
+        with patch.object(
+            veo_p,
+            "_request_json_with_retry",
+            return_value=(
+                200,
+                {
+                    "done": True,
+                    "response": {
+                        "generateVideoResponse": {
+                            "raiMediaFilteredCount": 1,
+                            "raiMediaFilteredReasons": ["One sample filtered"],
+                            "generatedSamples": [{"video": {"uri": f"{self.mock.base}/media/ok.mp4"}}],
+                        }
+                    },
+                },
+            ),
+        ):
+            pr_veo = veo_p.poll_task("operations/partial-rai", "veo-3.0-generate-001")
+            self.assertEqual(pr_veo.status, "succeeded")
+            self.assertEqual(pr_veo.video_url, f"{self.mock.base}/media/ok.mp4")
+
+    def test_r2_pkg02_media_cap_regressions(self) -> None:
+        import sys
+        import urllib3.exceptions as _u3exc
+        from app.backends import (
+            CloudAPIError,
+            CloudRefBackend,
+            LocalQwenBackend,
+            LocalSDCppBackend,
+            _is_pre_connect_network_error as _backends_is_pre_conn,
+        )
+        from app.process_registry import terminate_process_tree
+        from app.video_backends import (
+            VideoPollResult,
+            _is_pre_connect_network_error,
+            _parse_json_safe,
+            _validate_path_segment,
+        )
+
+        # R2-020: proc_register closing proc.stdout via terminate_process_tree must raise InterruptedError (not ValueError)
+        sleep_cmd = [sys.executable, "-c", "import time; time.sleep(5)"]
+        for backend_cls, runner_name in (
+            (LocalQwenBackend, "_run_qil_command"),
+            (LocalSDCppBackend, "_run_sdcpp_command"),
+        ):
+            be = backend_cls({}, self.tmp_dir)
+            cancel_ev = threading.Event()
+
+            def _kill_in_register(proc: Any, _ev: threading.Event = cancel_ev) -> None:
+                if proc is not None:
+                    _ev.set()
+                    terminate_process_tree(proc, grace_sec=0.5)
+
+            out_png = self.tmp_dir / f"r2_020_{runner_name}.png"
+            with self.assertRaises(InterruptedError):
+                getattr(be, runner_name)(
+                    Path(sys.executable),
+                    sleep_cmd,
+                    out_png,
+                    est_total_sec=5.0,
+                    timeout_sec=10.0,
+                    cancel_event=cancel_ev,
+                    proc_register=_kill_in_register,
+                )
+
+        # R2-021: NameResolutionError (with and without getaddrinfo failed) triggers pre-connect failover
+        nre_cls = getattr(_u3exc, "NameResolutionError", None)
+        self.assertIsNotNone(nre_cls)
+        nre_win = nre_cls("api.example.com", object(), OSError(11001, "getaddrinfo failed"))
+        nre_custom = nre_cls("api.example.com", object(), OSError("dns lookup boom"))
+        exc_win = requests.exceptions.ConnectionError(_u3exc.MaxRetryError(None, "/v1", reason=nre_win))
+        exc_custom = requests.exceptions.ConnectionError(_u3exc.MaxRetryError(None, "/v1", reason=nre_custom))
+        for exc_case in (exc_win, exc_custom, requests.exceptions.ConnectTimeout("connect timed out")):
+            self.assertTrue(_backends_is_pre_conn(exc_case))
+            self.assertTrue(_is_pre_connect_network_error(exc_case))
+        for non_pre in (
+            requests.exceptions.ReadTimeout("read timed out"),
+            requests.exceptions.ConnectionError("Connection aborted.", OSError("peer reset")),
+        ):
+            self.assertFalse(_backends_is_pre_conn(non_pre))
+            self.assertFalse(_is_pre_connect_network_error(non_pre))
+
+        # CloudRefBackend._safe_send retries IP #2 on NameResolutionError
+        crb = CloudRefBackend(
+            {
+                "cloud_api_base": "https://api.example.com/v1",
+                "cloud_backup_base": "https://backup.example.com/v1",
+                "cloud_api_key": "sk-primary-1234",
+                "cloud_backup_api_key": "sk-backup-5678",
+                "cloud_model": "gpt-image-1",
+            },
+            tmp_dir=self.tmp_dir,
+        )
+        seen_ips: list[str] = []
+        ok_send_resp = MagicMock(status_code=200)
+
+        def _fake_safe_http(method: str, url: str, *, pinned_ip: str = "", **kw: Any) -> Any:
+            seen_ips.append(pinned_ip)
+            if len(seen_ips) == 1:
+                raise exc_custom
+            return ok_send_resp
+
+        with (
+            patch("app.cloud_http.resolve_request_targets", return_value=(False, ["1.1.1.1", "2.2.2.2"], "")),
+            patch("app.backends._safe_http_request", side_effect=_fake_safe_http),
+        ):
+            res_send = crb._safe_send(
+                "POST",
+                "https://api.example.com/v1/images/edits",
+                headers={},
+                allow_loopback=False,
+                cancel_event=None,
+            )
+            self.assertIs(res_send, ok_send_resp)
+            self.assertEqual(seen_ips, ["1.1.1.1", "2.2.2.2"])
+
+        # CloudRefBackend.generate_image fails over to backup_base on NameResolutionError (not marked billed_or_submitted)
+        png_buf = io.BytesIO()
+        Image.new("RGB", (64, 64), (10, 20, 30)).save(png_buf, "PNG")
+        valid_png = png_buf.getvalue()
+        bases_tried: list[str] = []
+
+        def _fake_run_edits(base: str, *args: Any, **kwargs: Any) -> Any:
+            bases_tried.append(base)
+            if len(bases_tried) == 1:
+                raise exc_win
+            return (valid_png, "image/png", {}, {}, {})
+
+        fake_task = MagicMock(
+            prompt="test prompt",
+            negative_prompt="",
+            aspect_ratio="1:1",
+            preset_id="p1",
+            character_ids=[],
+            style_id="",
+            reference_images=[],
+            ref_images=[],
+            reference_strategy="standard",
+            canvas_size=(64, 64),
+            width=64,
+            height=64,
+            canvas_width=64,
+            canvas_height=64,
+            preset_mode="scene",
+            title="t",
+            text_overlay="",
+        )
+        out_img = self.tmp_dir / "r2_021_failover.png"
+        with (
+            patch("app.backends._prepare_cloud_reference_inputs", return_value=([], [], True)),
+            patch.object(crb, "_run_openai_edits", side_effect=_fake_run_edits),
+            patch("app.backends._compile_cloud_prompt_safe", return_value="draw frog"),
+            patch("app.cloud_parsers.inspect_image_quality", return_value={"ok": True, "reason": "", "code": "ok", "warnings": []}),
+        ):
+            gen_res = crb.generate_image(fake_task, out_img)
+            self.assertEqual(len(bases_tried), 2)
+            self.assertIn("api.example.com", bases_tried[0])
+            self.assertIn("backup.example.com", bases_tried[1])
+            self.assertTrue(out_img.is_file())
+            self.assertTrue(any("备用地址" in w for w in gen_res.warnings))
+
+        # R2-024: _parse_json_safe re-raises RuntimeError/TimeoutError/InterruptedError without calling resp.json()
+        for err_exc in (
+            RuntimeError("corrupt gzip stream"),
+            TimeoutError("wall timeout"),
+            InterruptedError("cancelled"),
+        ):
+            json_calls = [0]
+
+            class _GuardResp:
+                headers = {"Content-Type": "application/json", "Content-Encoding": "gzip"}
+
+                def json(self) -> dict[str, Any]:
+                    json_calls[0] += 1
+                    return {"leaked": True}
+
+            with patch("app.cloud_http.decode_response_content", side_effect=err_exc):
+                with self.assertRaises(type(err_exc)):
+                    _parse_json_safe(_GuardResp())  # type: ignore[arg-type]
+            self.assertEqual(json_calls[0], 0)
+
+        nonfatal_calls = [0]
+
+        class _NonFatalResp:
+            headers = {"Content-Type": "application/json"}
+
+            def json(self) -> dict[str, Any]:
+                nonfatal_calls[0] += 1
+                return {"leaked": True}
+
+        with patch("app.cloud_http.decode_response_content", side_effect=ValueError("non-fatal decode edge")):
+            self.assertEqual(_parse_json_safe(_NonFatalResp()), {"raw_text": ""})  # type: ignore[arg-type]
+        self.assertEqual(nonfatal_calls[0], 0)
+
+        empty_real = requests.Response()
+        empty_real.status_code = 200
+        empty_real.headers["Content-Type"] = "application/json"
+        empty_real._content = b""
+        empty_real._content_consumed = True
+        with patch.object(empty_real, "json", side_effect=AssertionError("must not call resp.json() on empty real response")):
+            self.assertEqual(_parse_json_safe(empty_real), {})
+
+        # R2-026: _validate_path_segment blocks traversal in poll_task/cancel_task/_submit_gemini_veo
+        self.assertEqual(_validate_path_segment("veo-2.0-generate-001", "model"), "veo-2.0-generate-001")
+        bad_segs = ("", "   ", ".", "..", "../admin", "%2e%2e", "a\\b", "id?k=1", "id#frag", "id\n1")
+        ds_ad = DashScopeWanAdapter({"video_api_base": self.mock.base, "video_api_key": "k"})
+        mm_ad = MiniMaxVideoAdapter({"video_api_base": self.mock.base, "video_api_key": "k"})
+        vc_ad = VolcSeedanceAdapter({"video_api_base": self.mock.base, "video_api_key": "k"})
+        oai_ad = OpenAIVideoAdapter({"video_api_base": self.mock.base, "video_api_key": "k"})
+        for bad_seg in bad_segs:
+            with self.assertRaises(CloudAPIError):
+                ds_ad.poll_task(bad_seg, "wan2.6-t2v")
+            with self.assertRaises(CloudAPIError):
+                mm_ad.poll_task(bad_seg, "MiniMax-H3-Lite")
+            with self.assertRaises(CloudAPIError):
+                vc_ad.poll_task(bad_seg, "doubao-seedance-1-0-pro-250528")
+            with patch.object(vc_ad, "_request_json", side_effect=AssertionError("must not send DELETE for invalid id")):
+                self.assertFalse(vc_ad.cancel_task(bad_seg))
+            for dia in ("openai_videos", "kling_video", "newapi_video", "duomi_video"):
+                oai_ad.dialect = dia
+                with self.assertRaises(CloudAPIError):
+                    oai_ad.poll_task(bad_seg, "sora-2")
+            with self.assertRaises(ValueError):
+                oai_ad._submit_gemini_veo(VideoGenRequest(prompt="p", mode="t2v"), bad_seg)
+        with patch.object(oai_ad, "_request_json", return_value=(200, {"name": "operations/ok-veo"})):
+            self.assertEqual(
+                oai_ad._submit_gemini_veo(VideoGenRequest(prompt="p", mode="t2v"), "veo-2.0-generate-001"),
+                "operations/ok-veo",
+            )
+
+        # R2-030: Private naiwa_chatvid_* temp dir is removed after resume_from_task_id() and on_task_submitted failure
+        ad_priv = OpenAIVideoAdapter(
+            {"video_api_base": self.mock.base, "video_api_key": "k-priv", "video_dialect": "chat_video"}
+        )
+        priv_file = ad_priv._save_immediate_video_bytes(FAKE_MP4)
+        priv_dir = priv_file.parent
+        self.assertTrue(priv_dir.is_dir())
+        ad_priv._task_meta_store["tid-priv-1"] = {"immediate_file_path": str(priv_file), "resumable": False}
+        out_priv = self.tmp_dir / "priv_out.mp4"
+        ad_priv.resume_from_task_id("tid-priv-1", "sora-chat", out_priv)
+        self.assertTrue(out_priv.is_file())
+        self.assertFalse(priv_file.exists())
+        self.assertFalse(priv_dir.exists())
+        self.assertIsNone(ad_priv._private_inline_tmp_dir)
+
+        # Also cleaned up when on_task_submitted callback raises
+        ad_priv2 = OpenAIVideoAdapter(
+            {"video_api_base": self.mock.base, "video_api_key": "k-priv2", "video_dialect": "chat_video"}
+        )
+        priv_dir2_holder: list[Path] = []
+
+        def _fake_submit_inline(req: VideoGenRequest, model: str, **kw: Any) -> str:
+            p2 = ad_priv2._save_immediate_video_bytes(FAKE_MP4)
+            priv_dir2_holder.append(p2.parent)
+            ad_priv2._task_meta_store["tid-priv-2"] = {"immediate_file_path": str(p2), "resumable": False}
+            return "tid-priv-2"
+
+        with patch.object(ad_priv2, "submit_task", side_effect=_fake_submit_inline):
+            with self.assertRaisesRegex(RuntimeError, "cb failed"):
+                ad_priv2.generate_video(
+                    VideoGenRequest(prompt="p", mode="t2v"),
+                    self.tmp_dir / "never_out.mp4",
+                    on_task_submitted=lambda tid: (_ for _ in ()).throw(RuntimeError("cb failed")),
+                )
+        self.assertEqual(len(priv_dir2_holder), 1)
+        self.assertFalse(priv_dir2_holder[0].exists())
+
+        # R2-031: validate_request resolves mapped WxH for generic tiers on WxH models like sora-2
+        oai_wxh = OpenAIVideoAdapter({"video_api_base": self.mock.base, "video_api_key": "k"})
+        for bad_res, bad_ratio in (("480P", "16:9"), ("1080P", "16:9"), ("2K", "16:9"), ("4K", "16:9")):
+            with self.assertRaises(ValueError, msg=f"sora-2 must reject {bad_res} @ {bad_ratio}"):
+                oai_wxh.validate_request(
+                    VideoGenRequest(prompt="p", mode="t2v", resolution=bad_res, ratio=bad_ratio, duration_sec=4),
+                    "sora-2",
+                )
+        for ok_res, ok_ratio in (("720P", "adaptive"), ("720P", "16:9"), ("720P", "9:16"), ("1080P", "1:1")):
+            oai_wxh.validate_request(
+                VideoGenRequest(prompt="p", mode="t2v", resolution=ok_res, ratio=ok_ratio, duration_sec=4),
+                "sora-2",
+            )
+
+        # R2-032: MiniMax _check_base_resp_info rejects bool and non-integer float/string
+        for bad_code in (False, True, 0.5, "0.5", float("nan"), float("inf")):
+            info = MiniMaxVideoAdapter._check_base_resp_info({"base_resp": {"status_code": bad_code, "status_msg": "bad"}})
+            self.assertIsNotNone(info, msg=f"status_code={bad_code!r} must NOT be treated as success")
+            self.assertEqual(info[0], -1)
+        info_one = MiniMaxVideoAdapter._check_base_resp_info({"base_resp": {"status_code": 1.0, "status_msg": "err"}})
+        self.assertIsNotNone(info_one)
+        self.assertEqual(info_one[0], 1)
+        for ok_code in (0, "0", 0.0):
+            self.assertIsNone(MiniMaxVideoAdapter._check_base_resp_info({"base_resp": {"status_code": ok_code}}))
+
+        # R2-033: Dead private method OpenAIVideoAdapter._get_task_meta removed
+        self.assertFalse(hasattr(OpenAIVideoAdapter, "_get_task_meta"))
+
+        # R2-034: Case-insensitive query_key check and scheme normalization in _join_api_base_relative
+        oai_qk = OpenAIVideoAdapter(
+            {
+                "video_api_base": "https://relay.example/v1",
+                "video_api_key": "sk-secret999",
+                "video_auth_mode": "query_key",
+            }
+        )
+        res_signed = oai_qk.resolve_download_url(
+            VideoPollResult(status="succeeded", video_url="https://relay.example/v1/vid.mp4?KEY=signed123"),
+            "sora-2",
+        )
+        self.assertEqual(res_signed, "https://relay.example/v1/vid.mp4?KEY=signed123")
+        self.assertNotIn("sk-secret999", res_signed)
+        self.assertEqual(
+            OpenAIVideoAdapter._join_api_base_relative(
+                "https://relay.example/v1", "HTTP://other.example/Path/Vid.mp4?Token=AbC"
+            ),
+            "http://other.example/Path/Vid.mp4?Token=AbC",
+        )
+        self.assertEqual(
+            OpenAIVideoAdapter._join_api_base_relative(
+                "https://relay.example/v1", "HTTPS://Relay.Example/V1/Out.mp4?KEY=Signed"
+            ),
+            "https://Relay.Example/V1/Out.mp4?KEY=Signed",
+        )
+
+    def test_r3_pkg02_video_backends_regressions(self) -> None:
+        from app.backends import CloudAPIError
+
+        # R3-016: _submit_openai_videos keeps resp.headers for cf-mitigated HTTP 200 checks and trace_ids
+        ad_hdr = OpenAIVideoAdapter({"video_api_base": "https://relay.example.com/v1", "video_api_key": "sk-test"})
+
+        r_cf200 = requests.Response()
+        r_cf200.status_code = 200
+        r_cf200.headers["Content-Type"] = "application/json"
+        r_cf200.headers["cf-mitigated"] = "challenge"
+        r_cf200.headers["cf-ray"] = "ray-cf-200"
+        r_cf200._content = b'{"id":"vid_cf","status":"queued"}'
+        with patch.object(ad_hdr, "_request_raw", return_value=r_cf200):
+            with self.assertRaises(CloudAPIError) as cm_cf:
+                ad_hdr.submit_task(VideoGenRequest(prompt="test", mode="t2v"), "sora-2")
+        self.assertEqual(cm_cf.exception.trace_ids.get("cf-ray"), "ray-cf-200")
+
+        r_429 = requests.Response()
+        r_429.status_code = 429
+        r_429.headers["Content-Type"] = "application/json"
+        r_429.headers["x-request-id"] = "req-abc-999"
+        r_429._content = b'{"error":{"message":"rate limited"}}'
+        with patch.object(ad_hdr, "_request_raw", return_value=r_429):
+            with self.assertRaises(CloudAPIError) as cm_429:
+                ad_hdr.submit_task(VideoGenRequest(prompt="test", mode="t2v"), "sora-2")
+        self.assertEqual(cm_429.exception.category, "rate_limit")
+        self.assertEqual(cm_429.exception.trace_ids.get("x-request-id"), "req-abc-999")
+
+        # R3-039: validate_request infers concrete ratio from input image orientation when ratio is adaptive on WxH specs
+        port_img = self.tmp_dir / "r3_portrait.png"
+        Image.new("RGB", (300, 600), (80, 120, 200)).save(port_img, "PNG")
+        cat_port = {
+            "providers": [
+                {
+                    "id": "openai_video",
+                    "models": [
+                        {"id": "m_port_only", "modes": ["i2v"], "resolutions": ["720x1280"]},
+                        {"id": "m_land_only", "modes": ["i2v"], "resolutions": ["1280x720"]},
+                    ],
+                }
+            ]
+        }
+        ad_wxh = OpenAIVideoAdapter({"video_api_base": self.mock.base, "video_api_key": "k"}, catalog=cat_port)
+        ad_wxh.validate_request(
+            VideoGenRequest(prompt="p", mode="i2v", first_frame=port_img, resolution="720P", ratio="adaptive", duration_sec=4),
+            "m_port_only",
+        )
+        with self.assertRaises(ValueError):
+            ad_wxh.validate_request(
+                VideoGenRequest(prompt="p", mode="i2v", first_frame=port_img, resolution="720P", ratio="adaptive", duration_sec=4),
+                "m_land_only",
+            )
+
+        # R3-042: OpenAIVideoAdapter.poll_task extracts nested data/task/output error and message fields on failure
+        ad_poll = OpenAIVideoAdapter({"video_api_base": "https://relay.example.com/v1", "video_api_key": "sk-test"})
+        nested_err_cases = [
+            ({"data": {"status": "failed", "error": {"message": "data nested err"}}}, "data nested err"),
+            ({"task": {"status": "failed", "error": {"message": "task nested err"}}}, "task nested err"),
+            ({"output": {"task_status": "FAILED", "message": "output nested msg"}}, "output nested msg"),
+            (
+                {"status": "ok", "message": "envelope ok", "data": {"status": "failed", "error": {"message": "inner fail"}}},
+                "inner fail",
+            ),
+        ]
+        for pay, expected_msg in nested_err_cases:
+            with patch.object(ad_poll, "_request_json_with_retry", return_value=(200, pay)):
+                pres = ad_poll.poll_task("tid-r3", "sora-2")
+            self.assertEqual(pres.status, "failed")
+            self.assertEqual(pres.error_message, expected_msg)
+
+        # R3-043: get_download_headers never leaks x-goog-api-key to non-443 ports on Gemini host
+        ad_veo = OpenAIVideoAdapter(
+            {
+                "video_api_base": "https://generativelanguage.googleapis.com/v1beta",
+                "video_api_key": "AIzaSy-TEST-9999",
+                "video_dialect": "gemini_veo",
+            }
+        )
+        self.assertEqual(
+            ad_veo.get_download_headers(
+                "https://generativelanguage.googleapis.com:8443/v1beta/files/abc:download?alt=media",
+                "veo-3.0-generate-001",
+            ),
+            {},
+        )
+        self.assertEqual(
+            ad_veo.get_download_headers(
+                "https://generativelanguage.googleapis.com/v1beta/files/abc:download?alt=media",
+                "veo-3.0-generate-001",
+            ).get("x-goog-api-key"),
+            "AIzaSy-TEST-9999",
+        )
+
+    def test_r4_pkg02_video_backends_regressions(self) -> None:
+        from app.backends import CloudAPIError
+
+        ad = OpenAIVideoAdapter({"video_api_base": "https://relay.example.com/v1", "video_api_key": "sk-test"})
+
+        # R4-008: _extract_task_id_any rejects bool values and falls through to valid IDs
+        self.assertEqual(ad._extract_task_id_any({"id": True, "task_id": "vid_real_123"}), "vid_real_123")
+        self.assertEqual(ad._extract_task_id_any({"data": {"id": False, "task_id": "vid_real_456"}}), "vid_real_456")
+        self.assertEqual(ad._extract_task_id_any({"id": True}), "")
+        self.assertEqual(ad._extract_task_id_any({"data": {"task_id": True}}), "")
+        self.assertEqual(ad._extract_task_id_any({"id": 98765}), "98765")
+
+        # R4-009: poll_task ignores non-finite raiMediaFilteredCount without raising OverflowError
+        for raw_json in (
+            '{"done": true, "raiMediaFilteredCount": 1e309}',
+            '{"done": true, "raiMediaFilteredCount": -1e309}',
+        ):
+            pay_inf = json.loads(raw_json)
+            with patch.object(ad, "_request_json_with_retry", return_value=(200, pay_inf)):
+                pres_inf = ad.poll_task("tid-inf", "veo-3.0")
+            self.assertNotEqual(pres_inf.status, "moderated")
+
+        with patch.object(ad, "_request_json_with_retry", return_value=(200, {"done": True, "raiMediaFilteredCount": float("nan")})):
+            pres_nan = ad.poll_task("tid-nan", "veo-3.0")
+        self.assertNotEqual(pres_nan.status, "moderated")
+
+        with patch.object(ad, "_request_json_with_retry", return_value=(200, {"done": True, "raiMediaFilteredCount": 1})):
+            pres_mod = ad.poll_task("tid-mod", "veo-3.0")
+        self.assertEqual(pres_mod.status, "moderated")
+
+        # R4-010: _submit_chat_video honors x-finish-reason header before reading body
+        ad_chat = OpenAIVideoAdapter(
+            {"video_api_base": "https://relay.example.com/v1", "video_api_key": "sk-test", "video_dialect": "chat_video"}
+        )
+        r_xfr = requests.Response()
+        r_xfr.status_code = 200
+        r_xfr.headers["Content-Type"] = "application/json"
+        r_xfr.headers["x-finish-reason"] = "SAFETY"
+        r_xfr._content = b'{"choices":[{"message":{"content":"https://cdn.example/out.mp4"}}]}'
+        with patch.object(ad_chat, "_request_raw", return_value=r_xfr):
+            with self.assertRaises(CloudAPIError) as cm_xfr:
+                ad_chat.submit_task(VideoGenRequest(prompt="test", mode="t2v"), "sora-2")
+        self.assertEqual(cm_xfr.exception.category, "safety")
+
+        # R4-041: validate_request and _submit_openai_videos ignore stale first_frame in t2v/r2v modes
+        port_img = self.tmp_dir / "r4_portrait.png"
+        land_img = self.tmp_dir / "r4_landscape.png"
+        Image.new("RGB", (300, 600), (80, 120, 200)).save(port_img, "PNG")
+        Image.new("RGB", (600, 300), (200, 120, 80)).save(land_img, "PNG")
+        cat_land = {
+            "providers": [
+                {
+                    "id": "openai_video",
+                    "models": [
+                        {"id": "m_land", "modes": ["t2v", "r2v"], "resolutions": ["1280x720"]},
+                    ],
+                }
+            ]
+        }
+        ad_land = OpenAIVideoAdapter({"video_api_base": self.mock.base, "video_api_key": "k"}, catalog=cat_land)
+        ad_land.validate_request(
+            VideoGenRequest(prompt="p", mode="t2v", first_frame=port_img, resolution="720P", ratio="adaptive", duration_sec=4),
+            "m_land",
+        )
+        ad_land.validate_request(
+            VideoGenRequest(
+                prompt="p",
+                mode="r2v",
+                first_frame=port_img,
+                ref_images=[land_img],
+                resolution="720P",
+                ratio="adaptive",
+                duration_sec=4,
+            ),
+            "m_land",
+        )
+
+        captured_sizes: list[str] = []
+
+        def _cap_submit(method: str, url: str, **kw: Any) -> requests.Response:
+            del method, url
+            sz_val = ""
+            files_arg = kw.get("files")
+            if isinstance(files_arg, list):
+                for fk, fv in files_arg:
+                    if fk == "size" and isinstance(fv, tuple) and len(fv) >= 2:
+                        sz_val = str(fv[1] or "")
+                        break
+            if not sz_val:
+                d = kw.get("data") or kw.get("json") or {}
+                sz_val = str(d.get("size") or "")
+            captured_sizes.append(sz_val)
+            r = requests.Response()
+            r.status_code = 200
+            r.headers["Content-Type"] = "application/json"
+            r._content = b'{"id":"vid_r4_sz"}'
+            return r
+
+        with patch.object(ad_land, "_request_raw", side_effect=_cap_submit):
+            ad_land._submit_openai_videos(
+                VideoGenRequest(prompt="p", mode="t2v", first_frame=port_img, resolution="720P", ratio="adaptive", duration_sec=4),
+                "m_land",
+            )
+            ad_land._submit_openai_videos(
+                VideoGenRequest(
+                    prompt="p",
+                    mode="r2v",
+                    first_frame=port_img,
+                    ref_images=[land_img],
+                    resolution="720P",
+                    ratio="adaptive",
+                    duration_sec=4,
+                ),
+                "m_land",
+            )
+        self.assertEqual(captured_sizes, ["1280x720", "1280x720"])
+
+    def test_r5_pkg02_video_backends_regressions(self) -> None:
+        from app.backends import CloudAPIError
+
+        req_t2v = VideoGenRequest(prompt="a running frog", mode="t2v", duration_sec=5, resolution="720P", ratio="16:9")
+        ref_img = self.tmp_dir / "r5_vid_ref.png"
+        Image.new("RGB", (320, 180), (40, 160, 80)).save(ref_img, "PNG")
+        req_i2v = VideoGenRequest(
+            prompt="a running frog", mode="i2v", first_frame=ref_img, duration_sec=5, resolution="720P", ratio="16:9"
+        )
+
+        # R5-004 (sites 1-5): submit sites reject bool/dict/list task_ids and fall through to valid IDs
+        ad_ds = DashScopeWanAdapter({"video_api_base": "https://dashscope.aliyuncs.com/api/v1", "video_api_key": "k"})
+        with patch.object(ad_ds, "_request_json", return_value=(200, {"output": {"task_id": True}, "task_id": "real_ds_1"})):
+            self.assertEqual(ad_ds.submit_task(req_t2v, "wan2.6-t2v"), "real_ds_1")
+        with patch.object(ad_ds, "_request_json", return_value=(200, {"output": {"task_id": True}})):
+            self.assertEqual(ad_ds.submit_task(req_t2v, "wan2.6-t2v"), "")
+
+        ad_mm = MiniMaxVideoAdapter({"video_api_base": "https://api.minimax.chat", "video_api_key": "k"})
+        with patch.object(ad_mm, "_request_json", return_value=(200, {"task_id": True, "task": {"id": "real_mm_1"}})):
+            self.assertEqual(ad_mm._submit_v2(req_t2v, "MiniMax-Hailuo-2.3"), "real_mm_1")
+        with patch.object(ad_mm, "_request_json", return_value=(200, {"task_id": {"nested": 1}})):
+            self.assertEqual(ad_mm._submit_v1(req_t2v, "video-01"), "")
+        with patch.object(ad_mm, "_request_json", return_value=(200, {"task_id": False})):
+            self.assertEqual(ad_mm._submit_v1(req_t2v, "video-01"), "")
+
+        ad_vc = VolcSeedanceAdapter({"video_api_base": "https://ark.cn-beijing.volces.com/api/v3", "video_api_key": "k"})
+        with patch.object(ad_vc, "_request_json", return_value=(200, {"id": True, "task_id": "real_vc_1"})):
+            self.assertEqual(ad_vc.submit_task(req_t2v, "doubao-seedance-1-0-lite-t2v-250428"), "real_vc_1")
+        with patch.object(ad_vc, "_request_json", return_value=(200, {"id": {"bad": 1}})):
+            self.assertEqual(ad_vc.submit_task(req_t2v, "doubao-seedance-1-0-lite-t2v-250428"), "")
+
+        ad_veo = OpenAIVideoAdapter(
+            {
+                "video_api_base": "https://generativelanguage.googleapis.com/v1beta",
+                "video_api_key": "AIzaTest",
+                "video_dialect": "gemini_veo",
+            }
+        )
+        with patch.object(ad_veo, "_request_json", return_value=(200, {"name": True, "id": "operations/real_veo"})):
+            self.assertEqual(ad_veo._submit_gemini_veo(req_t2v, "veo-3.0-generate-001"), "operations/real_veo")
+
+        # R5-007: _submit_openai_videos blocks JSON fallback on non-fallback error categories in both branches, allows genuine 415
+        ad_ov = OpenAIVideoAdapter({"video_api_base": "https://relay.example.com/v1", "video_api_key": "sk-test"})
+        for req_case in (req_i2v, req_t2v):
+            for status_c, exp_cat, payload_c in (
+                (400, "billing", {"error": {"code": "insufficient_quota", "message": "content-type error: insufficient_quota"}}),
+                (400, "safety", {"error": {"code": "content_policy_violation", "message": "invalid json / content_policy_violation"}}),
+                (415, "auth", {"error": {"code": "invalid_api_key", "message": "invalid_api_key"}}),
+            ):
+                modes_seen: list[str] = []
+
+                def _cap_err(
+                    method: str,
+                    url: str,
+                    _sc: int = status_c,
+                    _pl: dict[str, Any] = payload_c,
+                    _ms: list[str] = modes_seen,
+                    **kw: Any,
+                ) -> tuple[int, dict[str, Any], dict[str, str]]:
+                    del method, url
+                    _ms.append("files" if "files" in kw else "json")
+                    return _sc, _pl, {"Content-Type": "application/json"}
+
+                with patch.object(ad_ov, "_request_json_with_headers", side_effect=_cap_err):
+                    with self.assertRaises(CloudAPIError) as cm_ov:
+                        ad_ov._submit_openai_videos(req_case, "sora-2")
+                self.assertEqual(cm_ov.exception.category, exp_cat)
+                self.assertEqual(modes_seen, ["files"], msg=f"mode={req_case.mode} {status_c}/{exp_cat} must not retry JSON")
+
+            # Genuine 415 Unsupported Media Type still falls back to JSON
+            modes_ok: list[str] = []
+
+            def _cap_415_ok(method: str, url: str, _ms: list[str] = modes_ok, **kw: Any) -> tuple[int, dict[str, Any], dict[str, str]]:
+                del method, url
+                m_tag = "files" if "files" in kw else "json"
+                _ms.append(m_tag)
+                if m_tag == "files":
+                    return 415, {"error": {"message": "Unsupported Media Type"}}, {"Content-Type": "application/json"}
+                return 200, {"id": "vid_415_ok"}, {"Content-Type": "application/json"}
+
+            with patch.object(ad_ov, "_request_json_with_headers", side_effect=_cap_415_ok):
+                tid_ok = ad_ov._submit_openai_videos(req_case, "sora-2")
+            self.assertEqual(tid_ok, "vid_415_ok")
+            self.assertEqual(modes_ok, ["files", "json"])
 
 
 if __name__ == "__main__":

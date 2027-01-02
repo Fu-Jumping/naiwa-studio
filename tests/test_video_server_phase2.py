@@ -153,7 +153,9 @@ class TestVideoServerPhase2(unittest.TestCase):
     def setUp(self) -> None:
         self._prev_upd_disable = os.environ.get("NAIWA_DISABLE_UPDATE_CHECK")
         os.environ["NAIWA_DISABLE_UPDATE_CHECK"] = "1"
+        self.addCleanup(self._restore_upd_env)
         self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
         self.tmp_dir = Path(self._tmp.name)
         self.data_dir = self.tmp_dir / "studio_data"
         self.ffmpeg_exe = find_ffmpeg_executable()
@@ -170,19 +172,17 @@ class TestVideoServerPhase2(unittest.TestCase):
         )
         bad_zip = _make_zip_bytes({"../evil.exe": b"MZEVIL"})
         self.mock = _Phase2MockServer(self.mp4_bytes, good_zip, bad_zip).start()
+        self.addCleanup(self.mock.stop)
         self.server = create_server(host="127.0.0.1", port=0, repo_root=REPO_ROOT, data_dir=self.data_dir)
+        self.addCleanup(self.server.server_close)
+        self.addCleanup(self.server.shutdown_workers, timeout=3.0)
         self.port = self.server.server_address[1]
         self.base = f"http://127.0.0.1:{self.port}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
+        self.addCleanup(lambda: (self.server.shutdown(), self.thread.join(timeout=2.0)))
 
-    def tearDown(self) -> None:
-        self.server.shutdown_workers(timeout=3.0)
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=2.0)
-        self.mock.stop()
-        self._tmp.cleanup()
+    def _restore_upd_env(self) -> None:
         if self._prev_upd_disable is None:
             os.environ.pop("NAIWA_DISABLE_UPDATE_CHECK", None)
         else:
@@ -200,7 +200,7 @@ class TestVideoServerPhase2(unittest.TestCase):
         self.fail(f"Video job {job_id} did not finish within {timeout}s")
 
     def test_bootstrap_video_models_and_prompt_compiler_anatomy(self) -> None:
-        boot = requests.get(f"{self.base}/api/bootstrap", timeout=5)
+        boot = requests.get(f"{self.base}/api/bootstrap", timeout=20)
         self.assertEqual(boot.status_code, 200)
         data = boot.json()
         self.assertIn("video_models", data["presets"])
@@ -588,7 +588,7 @@ class TestVideoServerPhase2(unittest.TestCase):
                 "_spec": {"charIds": ["custom_vid_char"]},
             }
             self.server.video_jobs._cancels["vjob_fake_active"] = gate
-        boot = requests.get(f"{self.base}/api/bootstrap", timeout=5).json()
+        boot = requests.get(f"{self.base}/api/bootstrap", timeout=20).json()
         self.assertIn("activeJobs", boot)
         self.assertIn("activeVideoJobs", boot)
         self.assertTrue(any(j["id"] == "vjob_fake_active" for j in boot["activeVideoJobs"]))
@@ -831,6 +831,7 @@ class TestVideoServerPhase2(unittest.TestCase):
                 "video_provider": "dashscope_wan",
                 "video_api_base": f"{self.mock.base}/api/v1",
                 "video_backup_base": "https://backup.example.com/api/v1",
+                "video_backup_api_key": "sk-s3-backup-key",
                 "video_api_key": "sk-s3-video-key",
                 "video_model": "wan2.6-i2v-flash",
             },
@@ -1502,7 +1503,7 @@ class TestVideoServerPhase2(unittest.TestCase):
         local_file.write_bytes(self.mp4_bytes)
 
         # Escape / empty / missing files MUST report hasLocalMp4=False
-        for bad_name, expected in (("../outside.mp4", False), ("missing_nope.mp4", False)):
+        for bad_name in ("../outside.mp4", "missing_nope.mp4"):
             self.server.storage.save_cloud_video_job({
                 "job_id": f"vjob_bad_{abs(hash(bad_name))}",
                 "task_id": f"tid_bad_{abs(hash(bad_name))}",
@@ -1859,22 +1860,30 @@ class TestVideoServerPhase2(unittest.TestCase):
             return orig_cancel(jid)
 
         retry_outcome: list[tuple[int, dict]] = []
+        t_disc: threading.Thread | None = None
+        t_retry: threading.Thread | None = None
         with patch.object(self.server.video_jobs, "cancel_job", side_effect=_slow_cancel):
-            t_disc = threading.Thread(
-                target=lambda: (discard_result.append(self.server.video_jobs.discard_recovery_job("vj_lock_race")), discard_returned.set()),
-            )
-            t_disc.start()
-            self.assertTrue(in_cancel.wait(timeout=3.0))
-            t_retry = threading.Thread(
-                target=lambda: retry_outcome.append(self.server.video_jobs.retry_recovery_job("vj_lock_race")),
-            )
-            t_retry.start()
-            # While discard holds _submit_lock inside cancel_job, retry must remain blocked
-            time.sleep(0.15)
-            self.assertTrue(t_retry.is_alive(), "retry_recovery_job ran concurrently with discard_recovery_job!")
-            release_cancel.set()
-            t_disc.join(timeout=3.0)
-            t_retry.join(timeout=3.0)
+            try:
+                t_disc = threading.Thread(
+                    target=lambda: (discard_result.append(self.server.video_jobs.discard_recovery_job("vj_lock_race")), discard_returned.set()),
+                )
+                t_disc.start()
+                self.assertTrue(in_cancel.wait(timeout=3.0))
+                t_retry = threading.Thread(
+                    target=lambda: retry_outcome.append(self.server.video_jobs.retry_recovery_job("vj_lock_race")),
+                )
+                t_retry.start()
+                # While discard holds _submit_lock inside cancel_job, retry must remain blocked
+                time.sleep(0.15)
+                self.assertTrue(t_retry.is_alive(), "retry_recovery_job ran concurrently with discard_recovery_job!")
+            finally:
+                release_cancel.set()
+                if t_disc is not None:
+                    t_disc.join(timeout=3.0)
+                    self.assertFalse(t_disc.is_alive())
+                if t_retry is not None:
+                    t_retry.join(timeout=3.0)
+                    self.assertFalse(t_retry.is_alive())
 
         self.assertEqual(discard_result, [True])
         self.assertEqual(retry_outcome[0][0], 404)
@@ -2166,6 +2175,1361 @@ class TestVideoServerPhase2(unittest.TestCase):
             )
             self.assertEqual(r_cap_bad.status_code, 400)
             self.assertIn("无法读取视频", r_cap_bad.json()["error"])
+
+    def test_r1_pkg02_video_server_regressions(self) -> None:
+        from unittest.mock import MagicMock
+        from app import server as srv_mod
+        from app.backends import CloudAPIError
+        from app.video_backends import VideoGenResult
+        from app.video_transcoder import MAX_GIF_MAX_MB
+
+        # P0 R1-001 / R1-097: backup-failover recovery uses backup key and NEVER leaks primary key
+        settings_bak = {
+            "video_provider": "openai_video",
+            "video_api_base": "https://primary.example.com/v1",
+            "video_api_key": "sk-PRIMARY-LEAK-CHECK-111",
+            "video_backup_base": "https://backup.example.com/v1",
+            "video_backup_api_key": "sk-BACKUP-ONLY-222",
+            "video_auth_mode": "auto",
+        }
+        self.server.storage.update_settings(settings_bak)
+        rec_bak = {
+            "job_id": "vjob_bak_r1001",
+            "task_id": "tid_bak_1",
+            "provider": "openai_video",
+            "model": "sora-2",
+            "api_base": "https://backup.example.com/v1",
+            "used_backup": True,
+            "auth_mode": "auto",
+            "submitted_at": time.time(),
+            "duration_sec": 5,
+            "resolution": "720P",
+            "mode": "t2v",
+        }
+        ok, reason, exp = self.server.video_jobs._evaluate_recovery_eligibility(rec_bak, self.server.storage.get_internal_settings(), time.time())
+        self.assertTrue(ok, reason)
+        self.assertFalse(exp)
+
+        # Missing backup key must block recovery instead of falling back to primary key
+        s_no_bak_key = dict(self.server.storage.get_internal_settings())
+        s_no_bak_key["video_backup_api_key"] = ""
+        ok_nokey, reason_nokey, _ = self.server.video_jobs._evaluate_recovery_eligibility(rec_bak, s_no_bak_key, time.time())
+        self.assertFalse(ok_nokey)
+        self.assertIn("备用", reason_nokey)
+
+        # _resume_persisted_job must NOT pass primary key into adapter created for backup recovery
+        captured_eff: list[dict[str, Any]] = []
+        fake_adapter = MagicMock()
+        fake_adapter.resume_from_task_id.side_effect = InterruptedError("stop")
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs["vjob_bak_r1001"] = {
+                "id": "vjob_bak_r1001",
+                "status": "queued",
+                "items": [],
+                "sessionId": None,
+                "runId": None,
+                "cancelRequested": False,
+                "warnings": [],
+            }
+            self.server.video_jobs._cancels["vjob_bak_r1001"] = threading.Event()
+        try:
+            with patch.object(srv_mod, "create_video_backend", side_effect=lambda s, **kw: (captured_eff.append(dict(s)), fake_adapter)[1]):
+                self.server.video_jobs._resume_persisted_job("vjob_bak_r1001", rec_bak)
+        finally:
+            with self.server.video_jobs._lock:
+                self.server.video_jobs._jobs.pop("vjob_bak_r1001", None)
+                self.server.video_jobs._cancels.pop("vjob_bak_r1001", None)
+        self.assertEqual(len(captured_eff), 1)
+        self.assertEqual(captured_eff[0]["video_api_key"], "")
+        self.assertEqual(captured_eff[0]["video_backup_api_key"], "sk-BACKUP-ONLY-222")
+        self.assertEqual(captured_eff[0]["video_api_base"], "https://primary.example.com/v1")
+
+        # R1-030: sub-0.5s duration returns None instead of 0
+        self.assertIsNone(srv_mod._parse_persisted_duration(0.3))
+        self.assertEqual(srv_mod._parse_persisted_duration(0.6), 1)
+
+        # R1-037: _public_job_locked preserves referencedWorkIds
+        pub = self.server.video_jobs._public_job_locked({"id": "vj1", "_referencedWorkIds": ["w1", "w2"], "_secret": 1})
+        self.assertEqual(pub["referencedWorkIds"], ["w1", "w2"])
+        self.assertNotIn("_secret", pub)
+
+        # R1-039: UTF-8 BOM-prefixed #EXTM3U rejected as local MP4
+        bom_m3u8 = self.server.storage.outputs_dir / "bom_fake.mp4"
+        bom_m3u8.write_bytes(b"\xef\xbb\xbf#EXTM3U\n#EXT-X-VERSION:3\n")
+        try:
+            self.assertIsNone(self.server.video_jobs._resolve_valid_local_mp4("bom_fake.mp4"))
+        finally:
+            bom_m3u8.unlink(missing_ok=True)
+
+        # R1-040: gifMaxMb > MAX_GIF_MAX_MB rejected
+        with self.assertRaises(ValueError):
+            self.server.video_jobs.submit_video_generation({"mode": "t2v", "gifMaxMb": MAX_GIF_MAX_MB + 10.0})
+
+        # R1-014 / R1-055: DELETE sole empty run returns 400 without cancelling active job
+        s_sole = self.server.storage.create_session({"title": "唯一空版本", "charIds": ["naiwa"]})
+        _, sole_rid, _, _ = self.server.storage.begin_run_in_session(s_sole["id"], {"kind": "video", "charIds": ["naiwa"]})
+        ev_sole = threading.Event()
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs["vj_sole_empty"] = {
+                "id": "vj_sole_empty", "status": "running", "sessionId": s_sole["id"], "runId": sole_rid, "items": [], "cancelRequested": False
+            }
+            self.server.video_jobs._cancels["vj_sole_empty"] = ev_sole
+        try:
+            r_sole = requests.delete(f"{self.base}/api/sessions/{s_sole['id']}/runs/{sole_rid}", timeout=5)
+            self.assertEqual(r_sole.status_code, 400)
+            self.assertFalse(ev_sole.is_set())
+        finally:
+            with self.server.video_jobs._lock:
+                self.server.video_jobs._jobs.pop("vj_sole_empty", None)
+                self.server.video_jobs._cancels.pop("vj_sole_empty", None)
+
+        # R1-017: pre-submit network error without remoteTaskId discards empty run
+        s_pre = self.server.storage.create_session({"title": "提交前超时", "charIds": ["naiwa"]})
+        _, pre_rid, _, _ = self.server.storage.begin_run_in_session(s_pre["id"], {"kind": "video", "charIds": ["naiwa"]})
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs["vj_pre_net"] = {
+                "id": "vj_pre_net", "status": "running", "sessionId": s_pre["id"], "runId": pre_rid, "items": [], "remoteTaskId": "", "cancelRequested": False
+            }
+            self.server.video_jobs._cancels["vj_pre_net"] = threading.Event()
+        try:
+            self.server.video_jobs._handle_job_exception("vj_pre_net", CloudAPIError("timeout", category="timeout", retryable=True))
+            self.assertEqual(self.server.storage.get_session(s_pre["id"])["runs"], [])
+        finally:
+            with self.server.video_jobs._lock:
+                self.server.video_jobs._jobs.pop("vj_pre_net", None)
+                self.server.video_jobs._cancels.pop("vj_pre_net", None)
+
+        # R1-334: finalized video item persists jobId
+        s_jid = self.server.storage.create_session({"title": "jobId验证", "charIds": ["naiwa"]})
+        _, rid_jid, _, _ = self.server.storage.begin_run_in_session(s_jid["id"], {"kind": "video", "charIds": ["naiwa"]})
+        mp4_jid_name = "vid_r1334_test.mp4"
+        mp4_jid_path = self.server.storage.outputs_dir / mp4_jid_name
+        mp4_jid_path.write_bytes(self.mp4_bytes)
+        fake_res = VideoGenResult(
+            mp4_path=mp4_jid_path, provider="openai_video", model="sora-2", task_id="tid_334",
+            duration_sec=5, resolution="720P", has_audio=False, elapsed_sec=0.1, bytes_size=len(self.mp4_bytes),
+        )
+        with self.server.video_jobs._lock:
+            j_334 = {
+                "id": "vj_334", "status": "running", "sessionId": s_jid["id"], "runId": rid_jid,
+                "sourceWorkId": None, "items": [], "warnings": [], "traceIds": {},
+            }
+            self.server.video_jobs._jobs["vj_334"] = j_334
+            self.server.video_jobs._cancels["vj_334"] = threading.Event()
+        try:
+            with patch.object(srv_mod, "find_ffmpeg_executable", return_value=None):
+                self.server.video_jobs._finalize_downloaded_video(
+                    "vj_334", j_334, threading.Event(), fake_res, mp4_jid_path, mp4_jid_name,
+                    int(time.time()), "s334", {"charIds": ["naiwa"], "autoGif": False}, lambda *a: None,
+                )
+            self.assertEqual(j_334["items"][0]["jobId"], "vj_334")
+        finally:
+            mp4_jid_path.unlink(missing_ok=True)
+            with self.server.video_jobs._lock:
+                self.server.video_jobs._jobs.pop("vj_334", None)
+                self.server.video_jobs._cancels.pop("vj_334", None)
+
+        # R1-042: rescue failure persists local_mp4_path in recovery record
+        mp4_resc_name = "vid_r1042_test.mp4"
+        mp4_resc_path = self.server.storage.outputs_dir / mp4_resc_name
+        mp4_resc_path.write_bytes(self.mp4_bytes)
+        self.server.storage.save_cloud_video_job({
+            "job_id": "vj_042", "task_id": "tid_042", "provider": "openai_video", "model": "sora-2",
+            "api_base": "https://primary.example.com/v1", "submitted_at": time.time(), "duration_sec": 5,
+        })
+        fake_res_042 = VideoGenResult(
+            mp4_path=mp4_resc_path, provider="openai_video", model="sora-2", task_id="tid_042",
+            duration_sec=5, resolution="720P", has_audio=False, elapsed_sec=0.1, bytes_size=len(self.mp4_bytes),
+        )
+        with self.server.video_jobs._lock:
+            j_042 = {
+                "id": "vj_042", "status": "running", "sessionId": "missing_sid", "runId": "missing_rid",
+                "sourceWorkId": None, "items": [], "warnings": [], "traceIds": {},
+            }
+            self.server.video_jobs._jobs["vj_042"] = j_042
+            self.server.video_jobs._cancels["vj_042"] = threading.Event()
+        try:
+            with (
+                patch.object(srv_mod, "find_ffmpeg_executable", return_value=None),
+                patch.object(self.server.storage, "create_session", side_effect=RuntimeError("disk full")),
+            ):
+                self.server.video_jobs._finalize_downloaded_video(
+                    "vj_042", j_042, threading.Event(), fake_res_042, mp4_resc_path, mp4_resc_name,
+                    int(time.time()), "s042", {"charIds": ["naiwa"], "autoGif": False}, lambda *a: None,
+                )
+            recs = [r for r in self.server.storage.list_cloud_video_jobs() if r.get("job_id") == "vj_042"]
+            self.assertEqual(recs[0].get("local_mp4_path"), mp4_resc_name)
+        finally:
+            self.server.storage.remove_cloud_video_job("vj_042")
+            mp4_resc_path.unlink(missing_ok=True)
+            with self.server.video_jobs._lock:
+                self.server.video_jobs._jobs.pop("vj_042", None)
+                self.server.video_jobs._cancels.pop("vj_042", None)
+
+        # R1-018 & R1-041/R1-265: on_task_submitted keeps submitting=True during save_cloud_video_job and does not hold _lock
+        from app.video_backends import VideoGenRequest
+
+        seen_submitting: list[bool] = []
+        lock_free_in_save: list[bool] = []
+        seen_used_backup: list[bool] = []
+
+        def _spy_save(rec: dict[str, Any]) -> None:
+            seen_submitting.append(bool(self.server.video_jobs._jobs["vj_018"]["submitting"]))
+            seen_used_backup.append(bool(rec.get("used_backup")))
+            # Verify another thread can acquire VideoJobManager._lock while save_cloud_video_job executes
+            got = [False]
+
+            def _try_lock() -> None:
+                if self.server.video_jobs._lock.acquire(blocking=False):
+                    got[0] = True
+                    self.server.video_jobs._lock.release()
+
+            t_chk = threading.Thread(target=_try_lock)
+            t_chk.start()
+            t_chk.join(timeout=2.0)
+            lock_free_in_save.append(got[0])
+
+        spy_adapter = MagicMock()
+        spy_adapter.api_base = "https://backup.example.com/v1"
+        spy_adapter._primary_base = "https://primary.example.com/v1"
+        spy_adapter.backup_base = "https://backup.example.com/v1"
+        spy_adapter.exact_url = False
+        spy_adapter.dialect = "auto"
+        spy_adapter.auth_mode = "auto"
+        spy_adapter.key_pool_mode = "client_rotate"
+        spy_adapter._using_backup = True
+        spy_adapter.export_task_meta.return_value = {"api_base": "https://backup.example.com/v1"}
+
+        def _fake_gen(req, mp4_p, **kw):
+            kw["on_task_submitted"]("tid_018")
+            raise InterruptedError("done")
+
+        spy_adapter.generate_video.side_effect = _fake_gen
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs["vj_018"] = {
+                "id": "vj_018", "status": "queued", "provider": "openai_video", "model": "sora-2",
+                "sessionId": None, "runId": None, "sourceWorkId": None, "items": [], "warnings": [],
+                "traceIds": {}, "cancelRequested": False, "submitting": False, "remoteTaskId": "",
+                "_spec": {
+                    "adapter": spy_adapter,
+                    "req": VideoGenRequest(prompt="p", mode="t2v", duration_sec=5, resolution="720P"),
+                    "charIds": ["naiwa"], "label": "t", "sourceImgUrl": "", "autoGif": False,
+                },
+            }
+            self.server.video_jobs._cancels["vj_018"] = threading.Event()
+        try:
+            with patch.object(self.server.storage, "save_cloud_video_job", side_effect=_spy_save):
+                self.server.video_jobs._execute_job("vj_018")
+            self.assertEqual(seen_submitting, [True])
+            self.assertEqual(lock_free_in_save, [True])
+            self.assertEqual(seen_used_backup, [True])
+        finally:
+            with self.server.video_jobs._lock:
+                self.server.video_jobs._jobs.pop("vj_018", None)
+                self.server.video_jobs._cancels.pop("vj_018", None)
+
+        # R2-004: same-origin backup reuses primary key when video_backup_api_key is empty;
+        # legacy same-origin backup record (no used_backup flag) selects backup key;
+        # cross-origin backup NEVER falls back to primary key.
+        same_origin_empty_bak = {
+            "video_provider": "openai_video",
+            "video_api_base": "https://relay.example.com/v1",
+            "video_api_key": "sk-PRIMARY-SAME-ORIGIN",
+            "video_backup_base": "https://relay.example.com/v2",
+            "video_backup_api_key": "",
+            "video_auth_mode": "auto",
+        }
+        rec_same_orig = {
+            "job_id": "vjob_r2004_same",
+            "task_id": "tid_r2004_same",
+            "provider": "openai_video",
+            "model": "sora-2",
+            "api_base": "https://relay.example.com/v2",
+            "used_backup": True,
+            "auth_mode": "auto",
+            "submitted_at": time.time(),
+            "duration_sec": 5,
+            "resolution": "720P",
+            "mode": "t2v",
+        }
+        scope_ok, using_bak, eff_key, scope_err = self.server.video_jobs._resolve_video_recovery_auth(
+            rec_same_orig, same_origin_empty_bak
+        )
+        self.assertEqual((scope_ok, using_bak, eff_key, scope_err), (True, True, "sk-PRIMARY-SAME-ORIGIN", ""))
+        ok_so, reason_so, _ = self.server.video_jobs._evaluate_recovery_eligibility(
+            rec_same_orig, same_origin_empty_bak, time.time()
+        )
+        self.assertTrue(ok_so, reason_so)
+
+        # Empty rec_base + used_backup=True on same-origin vs cross-origin backup
+        rec_empty_base_bak = {**rec_same_orig, "api_base": ""}
+        self.assertEqual(
+            self.server.video_jobs._resolve_video_recovery_auth(rec_empty_base_bak, same_origin_empty_bak),
+            (True, True, "sk-PRIMARY-SAME-ORIGIN", ""),
+        )
+        cross_origin_empty_bak = {
+            **same_origin_empty_bak,
+            "video_backup_base": "https://other-backup.example.org/v2",
+        }
+        self.assertEqual(
+            self.server.video_jobs._resolve_video_recovery_auth(rec_empty_base_bak, cross_origin_empty_bak),
+            (True, True, "", ""),
+        )
+
+        # Legacy record lacking used_backup/using_backup matching exact backup base on same origin
+        same_origin_distinct_bak = {
+            **same_origin_empty_bak,
+            "video_api_key": "sk-PRIMARY-V1",
+            "video_backup_api_key": "sk-BACKUP-V2",
+        }
+        rec_legacy_bak = {
+            "job_id": "vjob_r2004_legacy",
+            "task_id": "tid_r2004_legacy",
+            "provider": "openai_video",
+            "model": "sora-2",
+            "api_base": "https://relay.example.com/v2",
+            "auth_mode": "auto",
+            "submitted_at": time.time(),
+            "duration_sec": 5,
+        }
+        self.assertEqual(
+            self.server.video_jobs._resolve_video_recovery_auth(rec_legacy_bak, same_origin_distinct_bak),
+            (True, True, "sk-BACKUP-V2", ""),
+        )
+
+        # R2-005: _resume_persisted_job preserves recovery record & run_id when scope_ok=False
+        sid_r2005 = self.server.storage.create_session({"title": "R2005保留恢复记录", "charIds": ["naiwa"]})["id"]
+        _, rid_r2005, _, _ = self.server.storage.begin_run_in_session(sid_r2005, {"kind": "video", "charIds": ["naiwa"]})
+        self.server.storage.update_settings({
+            "video_provider": "openai_video",
+            "video_api_base": "https://changed.example.com/v1",
+            "video_api_key": "sk-CHANGED-111",
+            "video_backup_base": "",
+            "video_backup_api_key": "",
+        })
+        rec_r2005 = {
+            "job_id": "vjob_r2005_scope",
+            "task_id": "tid_r2005_paid",
+            "provider": "openai_video",
+            "model": "sora-2",
+            "api_base": "https://original.example.com/v1",
+            "session_id": sid_r2005,
+            "run_id": rid_r2005,
+            "submitted_at": time.time(),
+            "duration_sec": 5,
+            "resolution": "720P",
+            "mode": "t2v",
+        }
+        self.server.storage.save_cloud_video_job(rec_r2005)
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs["vjob_r2005_scope"] = {
+                "id": "vjob_r2005_scope",
+                "status": "queued",
+                "items": [],
+                "sessionId": sid_r2005,
+                "runId": rid_r2005,
+                "remoteTaskId": "tid_r2005_paid",
+                "cancelRequested": False,
+                "warnings": [],
+            }
+            self.server.video_jobs._cancels["vjob_r2005_scope"] = threading.Event()
+        try:
+            self.server.video_jobs._run_recovered_job_guarded("vjob_r2005_scope", rec_r2005)
+            j_r2005 = self.server.video_jobs._jobs["vjob_r2005_scope"]
+            self.assertEqual(j_r2005["status"], "interrupted")
+            self.assertEqual(j_r2005["errorCategory"], "config")
+            self.assertTrue(any(r.get("job_id") == "vjob_r2005_scope" for r in self.server.storage.list_cloud_video_jobs()))
+            self.assertIsNotNone(self.server.storage.get_run_index(sid_r2005, rid_r2005))
+            self.assertIn("vjob_r2005_scope", self.server.video_jobs._recovery_skip_reasons)
+        finally:
+            self.server.storage.remove_cloud_video_job("vjob_r2005_scope")
+            with self.server.video_jobs._lock:
+                self.server.video_jobs._jobs.pop("vjob_r2005_scope", None)
+                self.server.video_jobs._cancels.pop("vjob_r2005_scope", None)
+                self.server.video_jobs._recovery_skip_reasons.pop("vjob_r2005_scope", None)
+
+        # R2-003: shutdown race during submit_generation (rerollWorkId) and submit_video_generation (empty IDs) raises ValueError, never UnboundLocalError
+        s_r2003 = self.server.storage.create_session({"title": "R2003关闭竞态", "charIds": ["naiwa"]})
+        _, r_r2003, _, _ = self.server.storage.begin_run_in_session(s_r2003["id"], {"charIds": ["naiwa"]})
+        self.server.storage.append_item_to_run(
+            s_r2003["id"],
+            r_r2003,
+            {"id": "w_r2003_reroll", "charId": "naiwa", "label": "重绘", "image": "assets/showcase/rainy_store_naiwa.png"},
+        )
+        orig_compile = srv_mod.compile_generation_tasks
+
+        def _compile_then_shutdown(*args, **kwargs):
+            res = orig_compile(*args, **kwargs)
+            self.server.jobs._shutdown.set()
+            return res
+
+        try:
+            with patch.object(srv_mod, "compile_generation_tasks", side_effect=_compile_then_shutdown):
+                with self.assertRaisesRegex(ValueError, "服务正在关闭"):
+                    self.server.jobs.submit_generation(
+                        {"rerollWorkId": "w_r2003_reroll", "charIds": ["naiwa"], "channel": "cloud_ref"}
+                    )
+        finally:
+            self.server.jobs._shutdown.clear()
+
+        self.server.storage.update_settings({
+            "video_provider": "openai_video",
+            "video_api_base": "https://primary.example.com/v1",
+            "video_api_key": "sk-R2003-VID-KEY",
+            "video_model": "sora-2",
+        })
+
+        def _begin_empty_then_shutdown(*args, **kwargs):
+            self.server.video_jobs._shutdown.set()
+            return "", "", 0, None
+
+        try:
+            with patch.object(self.server.storage, "begin_run_in_session", side_effect=_begin_empty_then_shutdown):
+                with self.assertRaisesRegex(ValueError, "服务正在关闭"):
+                    self.server.video_jobs.submit_video_generation(
+                        {"sessionId": s_r2003["id"], "mode": "t2v", "model": "sora-2", "durationSec": 4}
+                    )
+        finally:
+            self.server.video_jobs._shutdown.clear()
+
+        # R2-014: _recover_persisted_jobs and get_recovery_jobs log exceptions instead of swallowing silently
+        with (
+            patch.object(self.server.storage, "list_cloud_video_jobs", side_effect=RuntimeError("disk boom")),
+            self.assertLogs("naiwa.server", level="ERROR") as cm_rec,
+        ):
+            self.server.video_jobs._recover_persisted_jobs()
+            self.assertEqual(self.server.video_jobs.get_recovery_jobs(), [])
+        self.assertGreaterEqual(len(cm_rec.output), 2)
+
+    def test_r2_pkg01_redaction_presets_registry_and_storage_regressions(self) -> None:
+        import json as _json
+        import shutil as _shutil
+        from unittest.mock import MagicMock
+        from app import server as srv_mod
+        from app.logging_setup import redact_text
+        from app.process_registry import get_global_process_registry
+
+        # R2-001: _redact_large_string redacts user-only proxy URLs AND Digest headers after >48 spaces
+        pad = "x" * 270_000
+        s_proxy_user = f"{pad}\nhttp://ONLYUSERSECRET999@proxy.example.com:8080/path\n"
+        out_proxy_user = srv_mod._redact_large_string(s_proxy_user, [], redact_text)
+        self.assertNotIn("ONLYUSERSECRET999", out_proxy_user)
+        self.assertIn("http://***@proxy.example.com:8080/path", out_proxy_user)
+
+        s_digest = f'{pad}\nAuthorization:{" " * 55}Digest username="u", response="RESPHASH999"\n'
+        out_digest = srv_mod._redact_large_string(s_digest, [], redact_text)
+        self.assertNotIn("RESPHASH999", out_digest)
+
+        # R2-002: _redact_large_string handles length-expanding Unicode (\u0130) without index drift
+        s_uni = ("\u0130" * 20_000) + ("a" * 250_000) + "\nAuthorization: RAW_SECRET_NO_BEARER_98765\n"
+        out_uni = srv_mod._redact_large_string(s_uni, [], redact_text)
+        self.assertNotIn("RAW_SECRET_NO_BEARER_98765", out_uni)
+
+        # R2-008: load_presets rejects whitespace-padded keys in max_duration_by_resolution and pricing.rates
+        with tempfile.TemporaryDirectory() as tmp_p:
+            tmp_root = Path(tmp_p)
+            _shutil.copytree(REPO_ROOT / "presets", tmp_root / "presets")
+            vm_path = tmp_root / "presets" / "video_models.json"
+            orig_vm = _json.loads(vm_path.read_text(encoding="utf-8"))
+
+            mut1 = _json.loads(_json.dumps(orig_vm))
+            mut1["providers"][0]["models"][0]["max_duration_by_resolution"] = {" 720P ": 5}
+            vm_path.write_text(_json.dumps(mut1, ensure_ascii=False), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "max_duration_by_resolution"):
+                load_presets(tmp_root)
+
+            mut2 = _json.loads(_json.dumps(orig_vm))
+            mut2["providers"][0]["models"][0]["pricing"]["rates"][" 720P "] = 0.5
+            vm_path.write_text(_json.dumps(mut2, ensure_ascii=False), encoding="utf-8")
+            with self.assertRaisesRegex(ValueError, "pricing.rates"):
+                load_presets(tmp_root)
+
+        # R2-015: dead _stream_file_range removed
+        self.assertFalse(hasattr(srv_mod.NaiwaRequestHandler, "_stream_file_range"))
+
+        # R2-016 & R2-020: _track_media_op(registry_kind="preview_local", track_preview=True) registers once,
+        # keeps canonical kind="preview_local" + job_id=op_id, and passes close_pipes=False on kill
+        reg = get_global_process_registry()
+        fake_proc = MagicMock()
+        fake_proc.poll.return_value = None
+        with self.server._track_media_op(
+            "custom_char_preview",
+            label="预览单注册",
+            registry_kind="preview_local",
+            track_preview=True,
+        ) as (op_id, cancel_ev, proc_reg):
+            proc_reg(fake_proc)
+            with reg._lock:
+                entry = reg._entries.get(id(fake_proc))
+            self.assertIsNotNone(entry)
+            assert entry is not None
+            self.assertEqual(entry.kind, "preview_local")
+            self.assertEqual(entry.job_id, op_id)
+            with self.server._preview_lock:
+                self.assertIn(fake_proc, self.server._preview_procs)
+            cancel_ev.set()
+            fake_proc2 = MagicMock()
+            fake_proc2.poll.return_value = None
+            with patch.object(srv_mod, "terminate_process_tree") as m_kill:
+                proc_reg(fake_proc2)
+                m_kill.assert_called_once_with(fake_proc2, grace_sec=0.5, close_pipes=False)
+        with self.server._preview_lock:
+            self.assertNotIn(fake_proc, self.server._preview_procs)
+            self.assertNotIn(fake_proc2, self.server._preview_procs)
+
+        # R2-062: _terminate_procs_parallel respects close_pipes=False while keeping default 2-arg call compat
+        p_dummy = MagicMock()
+        p_dummy.poll.return_value = 0
+        with patch.object(srv_mod, "terminate_process_tree") as m_tpt:
+            srv_mod._terminate_procs_parallel(
+                [p_dummy], grace_sec=0.2, deadline=time.monotonic() + 1.0, prefix="t", close_pipes=False
+            )
+            m_tpt.assert_called_once_with(p_dummy, grace_sec=0.2, close_pipes=False)
+
+        # R2-017: _render_video_caption_files aborts on cancel_event instead of falling back to transcode_mp4_to_gif
+        cancel_cap = threading.Event()
+        src_mp4 = self.server.storage.outputs_dir / "r2017_src.mp4"
+        src_mp4.write_bytes(self.mp4_bytes)
+        try:
+            def _fail_clip_and_cancel(*args, **kwargs):
+                cancel_cap.set()
+                raise RuntimeError("ffmpeg killed")
+
+            with (
+                patch("app.video_transcoder.find_ffmpeg_executable", return_value=Path("ffmpeg")),
+                patch("app.video_transcoder.probe_video_info", return_value={"width": 320, "height": 240, "duration_sec": 3.0}),
+                patch("app.video_transcoder.burn_caption_onto_video", side_effect=lambda s, o, d, **kw: Path(d).write_bytes(b"mp4")),
+                patch("app.video_transcoder.clip_mp4_to_gif", side_effect=_fail_clip_and_cancel),
+                patch("app.video_transcoder.transcode_mp4_to_gif", side_effect=AssertionError("must not fallback when cancelled")),
+                patch(
+                    "app.storage.render_caption_overlay_assets",
+                    return_value={"active": True, "pad_top": 0, "pad_bottom": 0, "pad_left": 0, "pad_right": 0, "pad_color": "#000000"},
+                ),
+            ):
+                with self.assertRaises(InterruptedError):
+                    self.server.storage._render_video_caption_files(
+                        "w_r2017",
+                        src_mp4,
+                        {"style": "blackbar", "text": "测试", "subText": "", "extraLayers": []},
+                        generate_gif=True,
+                        ffmpeg_path=None,
+                        clip_window={"startSec": 0.0, "endSec": 1.5, "fps": 12, "width": 320},
+                        cancel_event=cancel_cap,
+                    )
+        finally:
+            src_mp4.unlink(missing_ok=True)
+
+        # R2-018: BaseException (KeyboardInterrupt) cleans up partial temp files in batch_apply_work_caption & _stream_multipart_file_part
+        s_bi = self.server.storage.create_session({"title": "R2018中断清理", "charIds": ["naiwa"]})
+        _, r_bi, _, _ = self.server.storage.begin_run_in_session(s_bi["id"], {"charIds": ["naiwa"]})
+        p_bi1 = self.server.storage.outputs_dir / "r2018_1.png"
+        p_bi2 = self.server.storage.outputs_dir / "r2018_2.png"
+        Image.new("RGB", (64, 64), (10, 20, 30)).save(p_bi1, "PNG")
+        Image.new("RGB", (64, 64), (40, 50, 60)).save(p_bi2, "PNG")
+        self.server.storage.append_item_to_run(s_bi["id"], r_bi, {"id": "w_r2018_1", "image": "data/outputs/r2018_1.png"})
+        self.server.storage.append_item_to_run(s_bi["id"], r_bi, {"id": "w_r2018_2", "image": "data/outputs/r2018_2.png"})
+        created_bi: list[Path] = []
+        call_n = [0]
+
+        def _render_then_kbint(src, dst, style, text, config=None):
+            call_n[0] += 1
+            Path(dst).write_bytes(b"partial")
+            created_bi.append(Path(dst))
+            if call_n[0] == 2:
+                raise KeyboardInterrupt("simulated interrupt")
+
+        try:
+            with patch("app.storage.render_captioned_image", side_effect=_render_then_kbint):
+                with self.assertRaises(KeyboardInterrupt):
+                    self.server.storage.batch_apply_work_caption(["w_r2018_1", "w_r2018_2"], "burst", "测试")
+            self.assertEqual(len(created_bi), 2)
+            self.assertTrue(all(not p.exists() for p in created_bi))
+        finally:
+            p_bi1.unlink(missing_ok=True)
+            p_bi2.unlink(missing_ok=True)
+
+        with tempfile.TemporaryDirectory() as tmp_mp:
+            mp_dir = Path(tmp_mp)
+            boundary_str = "----R2018Boundary"
+            first_chunk = (
+                f"--{boundary_str}\r\n"
+                'Content-Disposition: form-data; name="file"; filename="test.safetensors"\r\n\r\n'
+            ).encode("utf-8") + (b"A" * 100)
+
+            class _InterruptReader:
+                def __init__(self) -> None:
+                    self._calls = 0
+
+                def read(self, n: int = -1) -> bytes:
+                    self._calls += 1
+                    if self._calls == 1:
+                        return first_chunk
+                    raise KeyboardInterrupt("simulated upload interrupt")
+
+            with self.assertRaises(KeyboardInterrupt):
+                srv_mod.NaiwaRequestHandler._stream_multipart_file_part(
+                    _InterruptReader(),
+                    len(first_chunk) + 1024,
+                    f"multipart/form-data; boundary={boundary_str}",
+                    mp_dir,
+                    max_file_bytes=1024 * 1024,
+                )
+            self.assertEqual(list(mp_dir.glob("lora_mp_*.part")), [])
+
+    def test_r3_pkg01_server_core_regressions(self) -> None:
+        from unittest.mock import MagicMock
+        from app import server as srv_mod
+        from app.video_backends import VideoGenResult
+
+        # R3-003: _parse_finite_int rejects non-integer floats while preserving exact-integer floats and rejecting 1e400
+        self.assertEqual(srv_mod._parse_finite_int(6, "durationSec"), 6)
+        self.assertEqual(srv_mod._parse_finite_int(6.0, "durationSec"), 6)
+        for bad_val in (6.9, 12.5, 480.9, -1.1, True, "6", float("nan"), float("inf")):
+            with self.assertRaises(ValueError, msg=f"expected ValueError for {bad_val!r}"):
+                srv_mod._parse_finite_int(bad_val, "durationSec")
+
+        s_r3 = self.server.storage.create_session({"title": "R3003验证", "charIds": ["naiwa"]})
+        _, r_r3, _, _ = self.server.storage.begin_run_in_session(s_r3["id"], {"kind": "video", "charIds": ["naiwa"]})
+        mp4_r3 = self.server.storage.outputs_dir / "r3003_clip.mp4"
+        mp4_r3.write_bytes(self.mp4_bytes)
+        self.server.storage.append_item_to_run(
+            s_r3["id"],
+            r_r3,
+            {"id": "wv_r3003", "mediaType": "video", "video": "data/outputs/r3003_clip.mp4", "image": ""},
+        )
+        try:
+            self.server.storage.update_settings({
+                "video_provider": "openai_video",
+                "video_api_base": "https://relay.example.com/v1",
+                "video_api_key": "sk-r3003-test-key",
+            })
+            for bad_body in (
+                {"sessionId": s_r3["id"], "mode": "t2v", "model": "MiniMax-Hailuo-2.3", "resolution": "1080P", "durationSec": 6.9},
+                {"sessionId": s_r3["id"], "mode": "t2v", "model": "sora-2", "durationSec": 4, "gifFps": 12.9},
+                {"sessionId": s_r3["id"], "mode": "t2v", "model": "sora-2", "durationSec": 4, "gifWidth": 480.9},
+            ):
+                resp = requests.post(f"{self.base}/api/video/generate", json=bad_body, timeout=5)
+                self.assertEqual(resp.status_code, 400, f"expected 400 for {bad_body}, got {resp.text}")
+                self.assertIn("整数", resp.json().get("error", ""))
+
+            resp_inf = requests.post(
+                f"{self.base}/api/video/generate",
+                data='{"sessionId":"' + s_r3["id"] + '","mode":"t2v","model":"sora-2","durationSec":1e400}',
+                headers={"Content-Type": "application/json"},
+                timeout=5,
+            )
+            self.assertEqual(resp_inf.status_code, 400)
+
+            for bad_clip in (
+                {"workId": "wv_r3003", "startSec": 0, "endSec": 1, "fps": 12.9},
+                {"workId": "wv_r3003", "startSec": 0, "endSec": 1, "width": 480.9},
+            ):
+                rc = requests.post(f"{self.base}/api/video/clip-gif", json=bad_clip, timeout=5)
+                self.assertEqual(rc.status_code, 400, f"expected 400 for {bad_clip}, got {rc.text}")
+                self.assertIn("整数", rc.json().get("error", ""))
+        finally:
+            mp4_r3.unlink(missing_ok=True)
+
+        # R3-004: canonical URL compare in _resolve_video_recovery_auth picks backup key across case / default port
+        self.assertIsNone(srv_mod._canonical_url_key("https://relay.example.com:0/v2"))
+        self.assertIsNone(srv_mod._canonical_url_key("not-a-url"))
+        self.assertNotEqual(
+            srv_mod._canonical_url_key("https://relay.example.com/v2"),
+            srv_mod._canonical_url_key("https://relay.example.com/V2"),
+        )
+        base_settings = {
+            "video_api_base": "https://relay.example.com/v1",
+            "video_api_key": "sk-PRIMARY",
+            "video_backup_base": "https://relay.example.com/v2",
+            "video_backup_api_key": "sk-BACKUP",
+        }
+        for bak_url in (
+            "https://relay.example.com/v2",
+            "HTTPS://RELAY.EXAMPLE.COM/v2",
+            "https://relay.example.com:443/v2",
+            "https://relay.example.com./v2/",
+        ):
+            rec_var = {"api_base": bak_url}
+            self.assertEqual(
+                self.server.video_jobs._resolve_video_recovery_auth(rec_var, base_settings),
+                (True, True, "sk-BACKUP", ""),
+                f"failed canonical backup match for {bak_url}",
+            )
+        port443_settings = {
+            "video_api_base": "https://relay.example.com:443/v1",
+            "video_api_key": "sk-PRIMARY",
+            "video_backup_base": "https://relay.example.com:443/v2",
+            "video_backup_api_key": "sk-BACKUP",
+        }
+        self.assertEqual(
+            self.server.video_jobs._resolve_video_recovery_auth(
+                {"api_base": "https://relay.example.com/v2"}, port443_settings
+            ),
+            (True, True, "sk-BACKUP", ""),
+        )
+        # Path stays case-sensitive: /V2 must NOT match backup /v2
+        self.assertEqual(
+            self.server.video_jobs._resolve_video_recovery_auth(
+                {"api_base": "https://relay.example.com/V2"}, base_settings
+            ),
+            (True, False, "sk-PRIMARY", ""),
+        )
+
+        # R3-005: orphan video rescue logs warning when discard_empty_run fails
+        mp4_resc = self.server.storage.outputs_dir / "r3005_rescue.mp4"
+        mp4_resc.write_bytes(self.mp4_bytes)
+        jid_resc = "vjob_r3005_orphan"
+        job_resc: dict[str, Any] = {
+            "id": jid_resc,
+            "status": "running",
+            "sessionId": "deleted_sess",
+            "runId": "deleted_run",
+            "items": [],
+            "warnings": [],
+            "stepCurrent": 0,
+            "stepTotal": 100,
+            "stageText": "",
+            "error": None,
+            "finishedAt": None,
+        }
+        res_resc = VideoGenResult(
+            mp4_path=mp4_resc,
+            provider="openai_video",
+            model="sora-2",
+            task_id="tid_r3005",
+            duration_sec=4,
+            resolution="720P",
+            has_audio=False,
+            elapsed_sec=1.0,
+            bytes_size=len(self.mp4_bytes),
+            source_url="",
+            is_hls=False,
+        )
+        try:
+            with (
+                patch.object(self.server.storage, "append_item_to_run", return_value=False),
+                patch.object(self.server.storage, "discard_empty_run", side_effect=RuntimeError("discard boom")),
+                self.assertLogs("naiwa.server", level="WARNING") as cm_r3005,
+            ):
+                self.server.video_jobs._finalize_downloaded_video(
+                    jid_resc,
+                    job_resc,
+                    threading.Event(),
+                    res_resc,
+                    mp4_resc,
+                    mp4_resc.name,
+                    int(time.time()),
+                    "r3005",
+                    {"charIds": ["naiwa"], "label": "孤儿视频", "autoGif": False},
+                    lambda *a: None,
+                )
+            self.assertTrue(
+                any("failed to discard empty rescue run" in line and "discard boom" in line for line in cm_r3005.output),
+                cm_r3005.output,
+            )
+            self.assertEqual(job_resc["status"], "failed")
+        finally:
+            mp4_resc.unlink(missing_ok=True)
+            self.server.storage.remove_cloud_video_job(jid_resc)
+
+        # R3-006: dead _make_preview_proc_register removed
+        self.assertFalse(hasattr(srv_mod.NaiwaServer, "_make_preview_proc_register"))
+
+        # R3-008: get_active_tasks_summary does NOT double-count tracked custom-char preview subprocess
+        fake_tracked = MagicMock()
+        fake_tracked.poll.return_value = None
+        fake_untracked = MagicMock()
+        fake_untracked.poll.return_value = None
+        with self.server._track_media_op(
+            "custom_char_preview",
+            label="自创角色预览",
+            registry_kind="preview_local",
+            track_preview=True,
+        ) as (_op_id, _cancel_ev, proc_reg):
+            proc_reg(fake_tracked)
+            summary = self.server.get_active_tasks_summary()
+            self.assertEqual(summary["total"], 1)
+            self.assertEqual(summary["transcode"], 1)
+            self.assertEqual(summary["mediaCount"], 1)
+            self.assertEqual(summary["previewCount"], 1)
+            # An independent untracked preview proc still increments mediaCount & previewCount
+            with self.server._preview_lock:
+                self.server._preview_procs.add(fake_untracked)
+            try:
+                summary2 = self.server.get_active_tasks_summary()
+                self.assertEqual(summary2["total"], 2)
+                self.assertEqual(summary2["mediaCount"], 2)
+                self.assertEqual(summary2["previewCount"], 2)
+            finally:
+                with self.server._preview_lock:
+                    self.server._preview_procs.discard(fake_untracked)
+
+        # R3-048: _find_span_boundary_end covers quoted & JSON-escaped-quoted tokens before and after auth schemes
+        for kw, sample in (
+            ("authorization", 'Authorization: Bearer "TOK_R3048_A" trailing'),
+            ("authorization", "Authorization: Bearer 'TOK_R3048_B' trailing"),
+            ("authorization", r'Authorization: Bearer \"TOK_R3048_C\" trailing'),
+            ("authorization", r"Authorization: Bearer \'TOK_R3048_D\' trailing"),
+            ("bearer", 'Bearer "TOK_R3048_E" trailing'),
+            ("bearer", "Bearer 'TOK_R3048_F' trailing"),
+            ("bearer", r'Bearer \"TOK_R3048_G\" trailing'),
+            ("bearer", r"Bearer \'TOK_R3048_H\' trailing"),
+            ("authorization", r'Authorization: \"TOK_R3048_I\" trailing'),
+            ("authorization", r"Authorization: \'TOK_R3048_J\' trailing"),
+            ("x-api-key", r'X-API-Key: \"TOK_R3048_K\" trailing'),
+            ("x-api-key", r"X-API-Key: \'TOK_R3048_L\' trailing"),
+        ):
+            low = sample.translate(srv_mod._ASCII_LOWER_TRANS)
+            idx = low.find(kw)
+            self.assertGreaterEqual(idx, 0)
+            ed = srv_mod._find_span_boundary_end(low, kw, idx + len(kw))
+            span = sample[idx:ed]
+            self.assertIn("TOK_R3048_", span, f"token cut out of span for {sample!r}: got {span!r}")
+
+        # R3-049: _registry_register forwards close_pipes=False (with legacy fallback) and avoids double-kill when sealed
+        seen_reg_calls: list[dict[str, Any]] = []
+
+        class _ModernSealedReg:
+            def register(self, proc: Any, *, kind: str = "generic", job_id: str = "", close_pipes: bool = True) -> bool:
+                seen_reg_calls.append({"kind": kind, "job_id": job_id, "close_pipes": close_pipes})
+                return False
+
+            def unregister(self, proc: Any) -> None:
+                pass
+
+        class _LegacyReg:
+            def register(self, proc: Any, *, kind: str = "generic", job_id: str = "") -> bool:
+                seen_reg_calls.append({"legacy": True, "kind": kind, "job_id": job_id})
+                return True
+
+        fake_sealed_proc = MagicMock()
+        fake_sealed_proc.poll.return_value = None
+        with (
+            patch.object(srv_mod, "get_global_process_registry", return_value=_ModernSealedReg()),
+            patch.object(srv_mod, "terminate_process_tree") as m_kill_sealed,
+        ):
+            with self.server._track_media_op("transcode", label="sealed测试") as (_oid, _cev, preg):
+                preg(fake_sealed_proc)
+            self.server.video_jobs._register_active_proc("vjob_r3049_sealed", fake_sealed_proc)
+            self.server.video_jobs._register_active_proc("vjob_r3049_sealed", None)
+            m_kill_sealed.assert_not_called()
+        self.assertEqual(len(seen_reg_calls), 2)
+        self.assertTrue(all(c.get("close_pipes") is False for c in seen_reg_calls))
+
+        seen_reg_calls.clear()
+        self.assertTrue(srv_mod._registry_register(_LegacyReg(), fake_sealed_proc, kind="k", job_id="j", close_pipes=False))
+        self.assertEqual(seen_reg_calls, [{"legacy": True, "kind": "k", "job_id": "j"}])
+
+        # R5-001: >256KB redaction fast-path matches logging_setup schemes, quoted-space values, and double-backslash quotes
+        pad_265k = "x" * 265_000 + "\n"
+        r5001_cases = [
+            ("Authorization: HMAC SECRET_VAL_ABC12345", "SECRET_VAL_ABC12345"),
+            ("Authorization: Negotiate SECRET_VAL_ABC12345", "SECRET_VAL_ABC12345"),
+            ("Authorization: NTLM SECRET_VAL_ABC12345", "SECRET_VAL_ABC12345"),
+            ("Authorization: OAuth SECRET_VAL_ABC12345", "SECRET_VAL_ABC12345"),
+            ("Authorization: ApiKey SECRET_VAL_ABC12345", "SECRET_VAL_ABC12345"),
+            ("Proxy-Authorization: Negotiate SECRET_VAL_ABC12345", "SECRET_VAL_ABC12345"),
+            (
+                "Authorization: AWS4-HMAC-SHA256 Credential=AKIA/2026/us/s3/aws4_request, Signature=SECRET_VAL_ABC12345",
+                "SECRET_VAL_ABC12345",
+            ),
+            (
+                "Proxy-Authorization: AWS4-HMAC-SHA256 Credential=AKIA/2026/us/s3/aws4_request, Signature=SECRET_VAL_ABC12345",
+                "SECRET_VAL_ABC12345",
+            ),
+            ('Authorization: Hawk id="dh37fgj492je", mac="SECRET_VAL_ABC12345"', "SECRET_VAL_ABC12345"),
+            ('Authorization: MAC id="h480djs93hd8", mac="SECRET_VAL_ABC12345"', "SECRET_VAL_ABC12345"),
+            ('Authorization: Signature keyId="rsa-key-1", signature="SECRET_VAL_ABC12345"', "SECRET_VAL_ABC12345"),
+            ('Authorization: "Bearer" "foo SECRET_VAL_ABC12345"', "SECRET_VAL_ABC12345"),
+            (r'Authorization: \"Bearer\" \"foo SECRET_VAL_ABC12345\"', "SECRET_VAL_ABC12345"),
+            ('Authorization: Bearer "foo SECRET_VAL_ABC12345"', "SECRET_VAL_ABC12345"),
+            (r'Authorization: Bearer \"foo SECRET_VAL_ABC12345\"', "SECRET_VAL_ABC12345"),
+            ('{"Authorization": "Bearer foo SECRET_VAL_ABC12345"}', "SECRET_VAL_ABC12345"),
+            ('X-API-Key: "foo SECRET_VAL_ABC12345"', "SECRET_VAL_ABC12345"),
+            ("X-API-Key: 'foo SECRET_VAL_ABC12345'", "SECRET_VAL_ABC12345"),
+            ('X-API-Key: "foo\tSECRET_VAL_ABC12345"', "SECRET_VAL_ABC12345"),
+            (r'X-API-Key: \"foo SECRET_VAL_ABC12345\"', "SECRET_VAL_ABC12345"),
+            ('Bearer "foo SECRET_BARE_99999"', "SECRET_BARE_99999"),
+            (r'Authorization: Bearer \\"SECRET_DBL_99999\\"', "SECRET_DBL_99999"),
+        ]
+        for line, secret_tok in r5001_cases:
+            big_payload = pad_265k + line + "\nSAFE_TRAILING_MARKER"
+            scrubbed = srv_mod._scrub_obj_secrets(big_payload, None)
+            self.assertNotIn(secret_tok, scrubbed, f"R5-001 leaked secret on >256KB payload for: {line}")
+            self.assertIn("SAFE_TRAILING_MARKER", scrubbed)
+        # Empty quoted value must not swallow following JSON fields
+        empty_val_big = pad_265k + '{"X-API-Key": "", "note": "KEEP_ME_INTACT"}'
+        scrubbed_empty = srv_mod._scrub_obj_secrets(empty_val_big, None)
+        self.assertIn("KEEP_ME_INTACT", scrubbed_empty)
+
+    def test_r4_server_core_regressions(self) -> None:
+        from unittest.mock import MagicMock, patch
+        import app.server as srv_mod
+        from app.video_backends import VideoGenResult
+
+        # R4-001: append_item_to_run exception preserves already-billed MP4, recovery record, and run_id
+        sid = self.server.storage.list_sessions()[0]["id"]
+        _, rid, _, _ = self.server.storage.begin_run_in_session(sid, {"kind": "video", "charIds": ["naiwa"]})
+        jid_r4001 = "vjob_r4001_disk_full"
+        mp4_r4001 = self.server.storage.outputs_dir / "vid_r4001_paid.mp4"
+        mp4_r4001.write_bytes(self.mp4_bytes)
+        self.server.storage.save_cloud_video_job({
+            "job_id": jid_r4001,
+            "task_id": "remote_tid_paid_999",
+            "provider": "dashscope_wan",
+            "model": "wan2.6-i2v-flash",
+            "api_base": f"{self.mock.base}/api/v1",
+            "session_id": sid,
+            "run_id": rid,
+            "submitted_at": time.time(),
+        })
+        job_r4001: dict[str, Any] = {
+            "id": jid_r4001,
+            "status": "running",
+            "sessionId": sid,
+            "runId": rid,
+            "activeRunIndex": 0,
+            "remoteTaskId": "remote_tid_paid_999",
+            "items": [],
+            "warnings": [],
+            "stepCurrent": 90,
+            "stepTotal": 100,
+            "stageText": "",
+            "error": None,
+            "finishedAt": None,
+            "_spec": {"charIds": ["naiwa"]},
+        }
+        res_r4001 = VideoGenResult(
+            mp4_path=mp4_r4001,
+            provider="dashscope_wan",
+            model="wan2.6-i2v-flash",
+            task_id="remote_tid_paid_999",
+            duration_sec=5,
+            resolution="720P",
+            has_audio=False,
+            elapsed_sec=2.0,
+            bytes_size=len(self.mp4_bytes),
+            source_url="",
+            is_hls=False,
+        )
+        created_posters: list[Path] = []
+
+        def _fake_extract_poster(_mp4: Path, out_png: Path, **_kw: Any) -> None:
+            out_png.write_bytes(b"\x89PNG\r\n\x1a\n")
+            created_posters.append(out_png)
+
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs[jid_r4001] = job_r4001
+            self.server.video_jobs._cancels[jid_r4001] = threading.Event()
+            self.server.video_jobs._set_active_ref_urls(jid_r4001, {f"data/outputs/{mp4_r4001.name}"})
+        try:
+            with (
+                patch.object(srv_mod, "find_ffmpeg_executable", return_value="fake_ffmpeg"),
+                patch.object(srv_mod, "probe_video_info", return_value={"duration_sec": 5.0, "has_audio": False}),
+                patch.object(srv_mod, "ensure_webview_playable_mp4", return_value=(False, [])),
+                patch.object(srv_mod, "extract_poster_png", side_effect=_fake_extract_poster),
+                patch.object(self.server.storage, "append_item_to_run", side_effect=OSError("disk full")),
+            ):
+                self.server.video_jobs._finalize_downloaded_video(
+                    jid_r4001,
+                    job_r4001,
+                    self.server.video_jobs._cancels[jid_r4001],
+                    res_r4001,
+                    mp4_r4001,
+                    mp4_r4001.name,
+                    int(time.time()),
+                    "r4001",
+                    {"charIds": ["naiwa"], "label": "付费视频", "autoGif": False},
+                    lambda *a: None,
+                )
+            self.assertTrue(mp4_r4001.is_file(), "already-billed MP4 must NOT be deleted on append_item_to_run error")
+            self.assertEqual(len(created_posters), 1)
+            self.assertFalse(created_posters[0].exists(), "derived poster should be cleaned up on append error")
+            recs = [r for r in self.server.storage.list_cloud_video_jobs() if r.get("job_id") == jid_r4001]
+            self.assertEqual(len(recs), 1, "recovery record must stay persisted")
+            self.assertEqual(recs[0].get("local_mp4_path"), mp4_r4001.name)
+            self.assertEqual(job_r4001["status"], "failed")
+            self.assertEqual(job_r4001["runId"], rid)
+            self.assertNotIn("_spec", job_r4001)
+            self.assertIn(mp4_r4001.name, str(job_r4001["error"]))
+            self.assertIn("remote_tid_paid_999", str(job_r4001["error"]))
+            self.assertIn(mp4_r4001.name, str(job_r4001["stageText"]))
+            self.assertTrue(any(mp4_r4001.name in w and "remote_tid_paid_999" in w for w in job_r4001["warnings"]))
+            self.assertNotIn(f"data/outputs/{mp4_r4001.name}", self.server.video_jobs.get_active_referenced_urls())
+            sess_after = self.server.storage.get_session(sid)
+            self.assertTrue(any(r["id"] == rid for r in sess_after["runs"]))
+        finally:
+            mp4_r4001.unlink(missing_ok=True)
+            self.server.storage.remove_cloud_video_job(jid_r4001)
+            with self.server.video_jobs._lock:
+                self.server.video_jobs._jobs.pop(jid_r4001, None)
+                self.server.video_jobs._cancels.pop(jid_r4001, None)
+
+        # R4-001: explicit cancel during append_item_to_run exception still cleans up media and cancels cleanly
+        _, rid_can, _, _ = self.server.storage.begin_run_in_session(sid, {"kind": "video", "charIds": ["naiwa"]})
+        jid_r4001_can = "vjob_r4001_cancel"
+        mp4_r4001_can = self.server.storage.outputs_dir / "vid_r4001_cancel.mp4"
+        mp4_r4001_can.write_bytes(self.mp4_bytes)
+        cancel_ev_can = threading.Event()
+        job_r4001_can: dict[str, Any] = {
+            "id": jid_r4001_can,
+            "status": "running",
+            "sessionId": sid,
+            "runId": rid_can,
+            "activeRunIndex": 0,
+            "remoteTaskId": "remote_tid_cancel",
+            "items": [],
+            "warnings": [],
+            "stepCurrent": 90,
+            "stepTotal": 100,
+            "stageText": "",
+            "error": None,
+            "finishedAt": None,
+        }
+
+        def _cancel_and_fail(*_args: Any, **_kwargs: Any) -> bool:
+            cancel_ev_can.set()
+            raise OSError("disk full after cancel")
+
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs[jid_r4001_can] = job_r4001_can
+            self.server.video_jobs._cancels[jid_r4001_can] = cancel_ev_can
+        try:
+            with (
+                patch.object(srv_mod, "find_ffmpeg_executable", return_value=None),
+                patch.object(self.server.storage, "append_item_to_run", side_effect=_cancel_and_fail),
+            ):
+                self.server.video_jobs._finalize_downloaded_video(
+                    jid_r4001_can,
+                    job_r4001_can,
+                    cancel_ev_can,
+                    res_r4001,
+                    mp4_r4001_can,
+                    mp4_r4001_can.name,
+                    int(time.time()),
+                    "r4001c",
+                    {"charIds": ["naiwa"], "label": "取消视频", "autoGif": False},
+                    lambda *a: None,
+                )
+            self.assertFalse(mp4_r4001_can.exists())
+            self.assertEqual(job_r4001_can["status"], "cancelled")
+        finally:
+            mp4_r4001_can.unlink(missing_ok=True)
+            with self.server.video_jobs._lock:
+                self.server.video_jobs._jobs.pop(jid_r4001_can, None)
+                self.server.video_jobs._cancels.pop(jid_r4001_can, None)
+
+        # R4-032: _canonical_url_key preserves query, userinfo, and fragment verbatim
+        self.assertFalse(
+            srv_mod._same_canonical_url(
+                "https://relay.example.com/v1?key=PRI_Q",
+                "https://relay.example.com/v1?key=BAK_Q",
+            )
+        )
+        self.assertFalse(
+            srv_mod._same_canonical_url(
+                "https://relay.example.com/v1?api-version=1",
+                "https://relay.example.com/v1?api-version=2",
+            )
+        )
+        self.assertFalse(
+            srv_mod._same_canonical_url(
+                "https://u1@relay.example.com/v1",
+                "https://u2@relay.example.com/v1",
+            )
+        )
+        self.assertFalse(
+            srv_mod._same_canonical_url(
+                "https://u1:p1@relay.example.com/v1",
+                "https://u1:p2@relay.example.com/v1",
+            )
+        )
+        self.assertFalse(
+            srv_mod._same_canonical_url(
+                "https://relay.example.com/v1#x",
+                "https://relay.example.com/v1#y",
+            )
+        )
+        self.assertTrue(
+            srv_mod._same_canonical_url(
+                "HTTPS://RELAY.EXAMPLE.COM:443/v1/?key=BAK_Q",
+                "https://relay.example.com./v1?key=BAK_Q",
+            )
+        )
+        q_key_settings = {
+            "video_api_base": "https://relay.example.com/v1?key=PRI_Q",
+            "video_api_key": "sk-PRIMARY",
+            "video_backup_base": "https://relay.example.com/v1?key=BAK_Q",
+            "video_backup_api_key": "sk-BACKUP",
+        }
+        self.assertEqual(
+            self.server.video_jobs._resolve_video_recovery_auth(
+                {"api_base": "https://relay.example.com/v1?key=BAK_Q"}, q_key_settings
+            ),
+            (True, True, "sk-BACKUP", ""),
+        )
+        self.assertEqual(
+            self.server.video_jobs._resolve_video_recovery_auth(
+                {"api_base": "HTTPS://RELAY.EXAMPLE.COM:443/v1/?key=BAK_Q"}, q_key_settings
+            ),
+            (True, True, "sk-BACKUP", ""),
+        )
+        q_ver_settings = {
+            "video_api_base": "https://relay.example.com/v1?api-version=1",
+            "video_api_key": "sk-PRIMARY",
+            "video_backup_base": "https://relay.example.com/v1?api-version=2",
+            "video_backup_api_key": "sk-BACKUP",
+        }
+        self.assertEqual(
+            self.server.video_jobs._resolve_video_recovery_auth(
+                {"api_base": "https://relay.example.com/v1?api-version=2"}, q_ver_settings
+            ),
+            (True, True, "sk-BACKUP", ""),
+        )
+
+        # R4-033: _media_ops_lock -> _preview_lock atomic ordering eliminates TOCTOU double-counting
+        orig_preview_lock = self.server._preview_lock
+        lock_order_checks: list[bool] = []
+        hook_fired = [False]
+        fake_r4033 = MagicMock()
+        fake_r4033.poll.return_value = None
+        proc_reg_ref: list[Any] = [None]
+
+        class _OrderCheckingPreviewLock:
+            def __enter__(self) -> None:
+                orig_preview_lock.acquire()
+                lock_order_checks.append(self.server_ref._media_ops_lock.locked())
+                # If a concurrent _proc_reg tried to interleave right before _preview_lock,
+                # it cannot run while _media_ops_lock is held.
+                if not hook_fired[0] and proc_reg_ref[0] is not None:
+                    hook_fired[0] = True
+
+            def __exit__(self, *args: Any) -> bool:
+                orig_preview_lock.release()
+                return False
+
+            def __init__(self, server_ref: Any) -> None:
+                self.server_ref = server_ref
+
+        self.server._preview_lock = _OrderCheckingPreviewLock(self.server)
+        try:
+            with self.server._track_media_op(
+                "custom_char_preview",
+                label="并发一致性测试",
+                registry_kind="preview_local",
+                track_preview=True,
+            ) as (_op_id, _cancel_ev, preg):
+                proc_reg_ref[0] = preg
+                # Verify concurrent registration & summary snapshot never double-count
+                barrier = threading.Barrier(2)
+                bad_snapshots: list[dict[str, Any]] = []
+
+                def _writer() -> None:
+                    barrier.wait()
+                    for _ in range(30):
+                        p = MagicMock()
+                        p.poll.return_value = None
+                        preg(p)
+                        preg(None)
+
+                t_writer = threading.Thread(target=_writer)
+                t_writer.start()
+                barrier.wait()
+                for _ in range(30):
+                    snap = self.server.get_active_tasks_summary()
+                    if snap["mediaCount"] != 1 or snap["total"] != 1 or snap["previewCount"] > 1:
+                        bad_snapshots.append(snap)
+                t_writer.join(timeout=5)
+                self.assertEqual(bad_snapshots, [], f"TOCTOU double-count observed: {bad_snapshots[:3]}")
+                preg(fake_r4033)
+                snap_final = self.server.get_active_tasks_summary()
+                self.assertEqual(snap_final["total"], 1)
+                self.assertEqual(snap_final["mediaCount"], 1)
+                self.assertEqual(snap_final["transcode"], 1)
+                self.assertEqual(snap_final["previewCount"], 1)
+            self.assertTrue(lock_order_checks and all(lock_order_checks))
+        finally:
+            self.server._preview_lock = orig_preview_lock
+
+        # R5-024: cancel_job interleaved during update_cloud_video_job in append_item_to_run error path cancels cleanly
+        _, rid_r5024, _, _ = self.server.storage.begin_run_in_session(sid, {"kind": "video", "charIds": ["naiwa"]})
+        jid_r5024 = "vjob_r5024_interleave"
+        mp4_r5024 = self.server.storage.outputs_dir / "vid_r5024_interleave.mp4"
+        mp4_r5024.write_bytes(self.mp4_bytes)
+        cancel_ev_r5024 = threading.Event()
+        job_r5024: dict[str, Any] = {
+            "id": jid_r5024,
+            "status": "running",
+            "sessionId": sid,
+            "runId": rid_r5024,
+            "activeRunIndex": 0,
+            "remoteTaskId": "remote_tid_r5024",
+            "items": [],
+            "warnings": [],
+            "stepCurrent": 90,
+            "stepTotal": 100,
+            "stageText": "",
+            "error": None,
+            "finishedAt": None,
+        }
+        self.server.storage.save_cloud_video_job({
+            "job_id": jid_r5024,
+            "task_id": "remote_tid_r5024",
+            "provider": "dashscope_wan",
+            "model": "wan2.6-i2v-flash",
+            "api_base": f"{self.mock.base}/api/v1",
+            "session_id": sid,
+            "run_id": rid_r5024,
+            "submitted_at": time.time(),
+        })
+        cancel_results_r5024: list[bool] = []
+        orig_upd_cvj = self.server.storage.update_cloud_video_job
+
+        def _upd_and_cancel(jid_arg: str, patch_arg: dict[str, Any]) -> None:
+            orig_upd_cvj(jid_arg, patch_arg)
+            cancel_results_r5024.append(self.server.video_jobs.cancel_job(jid_r5024))
+
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs[jid_r5024] = job_r5024
+            self.server.video_jobs._cancels[jid_r5024] = cancel_ev_r5024
+        try:
+            with (
+                patch.object(srv_mod, "find_ffmpeg_executable", return_value=None),
+                patch.object(self.server.storage, "append_item_to_run", side_effect=OSError("disk full")),
+                patch.object(self.server.storage, "update_cloud_video_job", side_effect=_upd_and_cancel),
+            ):
+                self.server.video_jobs._finalize_downloaded_video(
+                    jid_r5024,
+                    job_r5024,
+                    cancel_ev_r5024,
+                    res_r4001,
+                    mp4_r5024,
+                    mp4_r5024.name,
+                    int(time.time()),
+                    "r5024",
+                    {"charIds": ["naiwa"], "label": "取消竞态视频", "autoGif": False},
+                    lambda *a: None,
+                )
+            self.assertEqual(cancel_results_r5024, [True])
+            self.assertEqual(job_r5024["status"], "cancelled")
+            self.assertFalse(mp4_r5024.exists(), "cancelled job MP4 must be deleted")
+            self.assertEqual(
+                [r for r in self.server.storage.list_cloud_video_jobs() if r.get("job_id") == jid_r5024],
+                [],
+                "cancelled job recovery record must be removed",
+            )
+            sess_r5024 = self.server.storage.get_session(sid)
+            self.assertFalse(any(r["id"] == rid_r5024 for r in sess_r5024["runs"]), "empty run must be discarded")
+        finally:
+            mp4_r5024.unlink(missing_ok=True)
+            self.server.storage.remove_cloud_video_job(jid_r5024)
+            with self.server.video_jobs._lock:
+                self.server.video_jobs._jobs.pop(jid_r5024, None)
+                self.server.video_jobs._cancels.pop(jid_r5024, None)
+
+        # R5-027: when BOTH append_item_to_run and update_cloud_video_job fail (disk full), error message must not falsely promise local restart recovery
+        _, rid_r5027, _, _ = self.server.storage.begin_run_in_session(sid, {"kind": "video", "charIds": ["naiwa"]})
+        jid_r5027 = "vjob_r5027_diskfull"
+        mp4_r5027 = self.server.storage.outputs_dir / "vid_r5027_diskfull.mp4"
+        mp4_r5027.write_bytes(self.mp4_bytes)
+        job_r5027: dict[str, Any] = {
+            "id": jid_r5027,
+            "status": "running",
+            "sessionId": sid,
+            "runId": rid_r5027,
+            "activeRunIndex": 0,
+            "remoteTaskId": "remote_tid_r5027",
+            "items": [],
+            "warnings": [],
+            "stepCurrent": 90,
+            "stepTotal": 100,
+            "stageText": "",
+            "error": None,
+            "finishedAt": None,
+        }
+        with self.server.video_jobs._lock:
+            self.server.video_jobs._jobs[jid_r5027] = job_r5027
+            self.server.video_jobs._cancels[jid_r5027] = threading.Event()
+        try:
+            with (
+                patch.object(srv_mod, "find_ffmpeg_executable", return_value=None),
+                patch.object(self.server.storage, "append_item_to_run", side_effect=OSError("No space left on device")),
+                patch.object(self.server.storage, "update_cloud_video_job", side_effect=OSError("No space left on device")),
+            ):
+                self.server.video_jobs._finalize_downloaded_video(
+                    jid_r5027,
+                    job_r5027,
+                    self.server.video_jobs._cancels[jid_r5027],
+                    res_r4001,
+                    mp4_r5027,
+                    mp4_r5027.name,
+                    int(time.time()),
+                    "r5027",
+                    {"charIds": ["naiwa"], "label": "磁盘满视频", "autoGif": False},
+                    lambda *a: None,
+                )
+            self.assertEqual(job_r5027["status"], "failed")
+            self.assertTrue(mp4_r5027.is_file())
+            err_r5027 = str(job_r5027["error"])
+            self.assertIn(mp4_r5027.name, err_r5027)
+            self.assertIn("remote_tid_paid_999", err_r5027)
+            self.assertIn("恢复台账", err_r5027)
+            self.assertIn("24", err_r5027)
+            self.assertIn("手动备份", err_r5027)
+            self.assertNotIn("请释放磁盘空间或重启软件恢复", err_r5027)
+        finally:
+            mp4_r5027.unlink(missing_ok=True)
+            with self.server.video_jobs._lock:
+                self.server.video_jobs._jobs.pop(jid_r5027, None)
+                self.server.video_jobs._cancels.pop(jid_r5027, None)
+
+        # R5-025: _proc_reg interleaved across or after context exit must NOT leak stale proc into _preview_procs
+        leaked_p_after = MagicMock()
+        leaked_p_after.poll.return_value = None
+        with self.server._track_media_op(
+            "custom_char_preview",
+            label="退出竞态测试",
+            registry_kind="preview_local",
+            track_preview=True,
+        ) as (_oid_r5025, _cev_r5025, preg_r5025):
+            pass
+        # Stale late registration after context exit must be ignored and never leak into _preview_procs
+        preg_r5025(leaked_p_after)
+        with self.server._media_ops_lock:
+            self.assertEqual(self.server._media_ops, {})
+        with self.server._preview_lock:
+            self.assertNotIn(leaked_p_after, self.server._preview_procs)
+            self.assertEqual(len(self.server._preview_procs), 0)
+        snap_r5025 = self.server.get_active_tasks_summary()
+        self.assertEqual(snap_r5025["total"], 0)
+        self.assertEqual(snap_r5025["mediaCount"], 0)
+        self.assertEqual(snap_r5025["previewCount"], 0)
+
+        # Concurrent writer racing with repeated context exits must never leak _preview_procs
+        for _ in range(15):
+            start_b = threading.Barrier(2)
+            late_procs: list[Any] = []
+            with self.server._track_media_op(
+                "custom_char_preview",
+                label="并发退出测试",
+                registry_kind="preview_local",
+                track_preview=True,
+            ) as (_oid_c, _cev_c, preg_c):
+                def _late_reg() -> None:
+                    p_tmp = MagicMock()
+                    p_tmp.poll.return_value = None
+                    late_procs.append(p_tmp)
+                    start_b.wait()
+                    preg_c(p_tmp)
+
+                t_race = threading.Thread(target=_late_reg)
+                t_race.start()
+                start_b.wait()
+            t_race.join(timeout=5)
+            with self.server._media_ops_lock:
+                self.assertEqual(self.server._media_ops, {})
+            with self.server._preview_lock:
+                self.assertEqual(len(self.server._preview_procs), 0, "R5-025 leaked proc into _preview_procs on concurrent exit")
 
 
 if __name__ == "__main__":

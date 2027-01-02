@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import inspect
 import logging
 import os
 import subprocess
@@ -352,19 +353,89 @@ def _extract_summary_counts(raw: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def _query_active_tasks_summary(server: Any) -> dict[str, Any]:
-    """Inspect active image/video/transcode/setup tasks from server with safe compatibility fallbacks."""
-    if server is None:
-        return _build_active_tasks_summary()
+def _is_safe_desktop_release_url(url: Any, *, allow_index: bool = True) -> bool:
+    if not isinstance(url, str):
+        return False
+    clean = url.strip()
+    if not clean or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean):
+        return False
+    if "\\" in clean:
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(clean)
+    except ValueError:
+        return False
+    if (
+        parsed.scheme != "https"
+        or parsed.hostname != "github.com"
+        or parsed.port is not None
+        or parsed.username is not None
+        or parsed.password is not None
+    ):
+        return False
+    decoded_full = clean
+    for _ in range(5):
+        unq = urllib.parse.unquote(decoded_full)
+        if unq == decoded_full:
+            break
+        decoded_full = unq
+    else:
+        return False
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded_full):
+        return False
+    decoded_path = parsed.path
+    for _ in range(5):
+        unq = urllib.parse.unquote(decoded_path)
+        if unq == decoded_path:
+            break
+        decoded_path = unq
+    else:
+        return False
+    if (
+        "\\" in decoded_path
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded_path)
+        or any(seg in (".", "..") for seg in parsed.path.split("/"))
+        or any(seg in (".", "..") for seg in decoded_path.split("/"))
+    ):
+        return False
+    prefix = "/Fu-Jumping/naiwa-studio/releases/"
+    index_path = "/Fu-Jumping/naiwa-studio/releases"
+    raw_ok = parsed.path.startswith(prefix) or (allow_index and parsed.path == index_path)
+    dec_ok = decoded_path.startswith(prefix) or (allow_index and decoded_path == index_path)
+    return raw_ok and dec_ok
 
+
+def _call_shutdown_workers(server: Any, *, timeout: float, seal_registry: bool = True) -> None:
+    shutdown_workers_fn = getattr(server, "shutdown_workers", None)
+    if not callable(shutdown_workers_fn):
+        return
+    kwargs: dict[str, Any] = {"timeout": max(0.2, float(timeout))}
+    if seal_registry:
+        try:
+            params = inspect.signature(shutdown_workers_fn).parameters
+            if "seal_registry" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                kwargs["seal_registry"] = True
+        except (TypeError, ValueError):
+            pass
+    shutdown_workers_fn(**kwargs)
+
+
+def _query_active_tasks_summary_with_status(server: Any) -> tuple[dict[str, Any], bool]:
+    """Inspect active image/video/transcode/setup tasks from server, returning `(summary, probe_failed)`."""
+    if server is None:
+        return _build_active_tasks_summary(), False
+
+    log = logging.getLogger("naiwa.desktop")
+    srv_summary_failed = False
     srv_summary_fn = getattr(server, "get_active_tasks_summary", None)
     if callable(srv_summary_fn):
         try:
             raw = srv_summary_fn()
             if isinstance(raw, dict):
-                return _build_active_tasks_summary(**_extract_summary_counts(raw))
+                return _build_active_tasks_summary(**_extract_summary_counts(raw)), False
         except Exception as exc:
-            logging.getLogger("naiwa.desktop").warning("查询服务端活跃任务汇总失败，改为分项读取：%s", exc)
+            srv_summary_failed = True
+            log.warning("查询服务端活跃任务汇总失败，改为分项读取：%s", exc)
 
     video = 0
     video_sub = 0
@@ -372,6 +443,8 @@ def _query_active_tasks_summary(server: Any) -> dict[str, Any]:
     transcode = 0
     setup = 0
     extra_total = 0
+    video_ok = False
+    fallback_failed = False
 
     # Video jobs
     video_jobs = getattr(server, "video_jobs", None)
@@ -389,15 +462,19 @@ def _query_active_tasks_summary(server: Any) -> dict[str, Any]:
                 elif video == 0 and counts["explicit_has_active"]:
                     video = 1
                 vj_handled = True
-        except Exception:
-            pass
+                video_ok = True
+        except Exception as exc:
+            fallback_failed = True
+            log.warning("查询视频任务汇总失败：%s", exc)
     if not vj_handled:
         vj_list_fn = getattr(video_jobs, "list_active_jobs", None)
         if callable(vj_list_fn):
             try:
                 video, video_sub = _count_video_from_jobs(vj_list_fn())
-            except Exception:
-                pass
+                video_ok = True
+            except Exception as exc:
+                fallback_failed = True
+                log.warning("查询活跃视频任务列表失败：%s", exc)
 
     # Image jobs
     jobs = getattr(server, "jobs", None)
@@ -414,8 +491,9 @@ def _query_active_tasks_summary(server: Any) -> dict[str, Any]:
                 elif image == 0 and counts["explicit_has_active"]:
                     image = 1
                 j_handled = True
-        except Exception:
-            pass
+        except Exception as exc:
+            fallback_failed = True
+            log.warning("查询生图任务汇总失败：%s", exc)
     if not j_handled:
         j_list_fn = getattr(jobs, "list_active_jobs", None)
         if callable(j_list_fn):
@@ -423,8 +501,9 @@ def _query_active_tasks_summary(server: Any) -> dict[str, Any]:
                 listed = j_list_fn()
                 if isinstance(listed, (list, tuple)):
                     image = len(listed)
-            except Exception:
-                pass
+            except Exception as exc:
+                fallback_failed = True
+                log.warning("查询活跃生图任务列表失败：%s", exc)
 
     # Transcode / preview subprocesses
     preview_lock = getattr(server, "_preview_lock", None)
@@ -437,13 +516,15 @@ def _query_active_tasks_summary(server: Any) -> dict[str, Any]:
             else:
                 snapshot = list(preview_procs)
             transcode = _count_live_procs(snapshot)
-        except Exception:
-            pass
+        except Exception as exc:
+            fallback_failed = True
+            log.warning("查询预览转码进程失败：%s", exc)
     try:
         reg_transcode = get_global_process_registry().active_count(kind="transcode")
         transcode = max(transcode, reg_transcode)
-    except Exception:
-        pass
+    except Exception as exc:
+        fallback_failed = True
+        log.warning("查询全局转码进程注册表失败：%s", exc)
 
     # Setup / installer runner
     setup_runner = getattr(server, "setup_runner", None)
@@ -453,8 +534,9 @@ def _query_active_tasks_summary(server: Any) -> dict[str, Any]:
             st = get_status_fn()
             if isinstance(st, dict) and st.get("running"):
                 setup = 1
-        except Exception:
-            pass
+        except Exception as exc:
+            fallback_failed = True
+            log.warning("查询本地依赖安装状态失败：%s", exc)
 
     # Storage active state compatibility fallback
     storage = getattr(server, "storage", None)
@@ -471,8 +553,9 @@ def _query_active_tasks_summary(server: Any) -> dict[str, Any]:
                 setup = max(setup, scounts["setup"])
                 if scounts["explicit_total"] is not None:
                     extra_total = max(extra_total, scounts["explicit_total"])
-        except Exception:
-            pass
+        except Exception as exc:
+            fallback_failed = True
+            log.warning("查询存储层活跃任务汇总失败：%s", exc)
     else:
         st_active_fn = getattr(storage, "list_active_tasks", None)
         if callable(st_active_fn):
@@ -480,17 +563,28 @@ def _query_active_tasks_summary(server: Any) -> dict[str, Any]:
                 listed = st_active_fn()
                 if isinstance(listed, (list, tuple)) and listed:
                     extra_total = max(extra_total, len(listed))
-            except Exception:
-                pass
+            except Exception as exc:
+                fallback_failed = True
+                log.warning("查询存储层活跃任务列表失败：%s", exc)
 
-    return _build_active_tasks_summary(
-        video=video,
-        video_submitting=video_sub,
-        image=image,
-        transcode=transcode,
-        setup=setup,
-        explicit_total=extra_total if extra_total > 0 else None,
+    probe_failed = fallback_failed or (srv_summary_failed and not video_ok)
+    return (
+        _build_active_tasks_summary(
+            video=video,
+            video_submitting=video_sub,
+            image=image,
+            transcode=transcode,
+            setup=setup,
+            explicit_total=extra_total if extra_total > 0 else None,
+        ),
+        probe_failed,
     )
+
+
+def _query_active_tasks_summary(server: Any) -> dict[str, Any]:
+    """Inspect active image/video/transcode/setup tasks from server with safe compatibility fallbacks."""
+    summary, _ = _query_active_tasks_summary_with_status(server)
+    return summary
 
 
 def _default_confirm_quit_dialog(
@@ -558,19 +652,20 @@ def _graceful_shutdown_server(
         if server is not None:
             deadline = time.monotonic() + max(0.0, float(persist_grace_sec))
             while time.monotonic() < deadline:
-                summary = _query_active_tasks_summary(server)
-                if _parse_count(summary.get("videoSubmitting")) <= 0:
+                summary, probe_failed = _query_active_tasks_summary_with_status(server)
+                if not probe_failed and _parse_count(summary.get("videoSubmitting")) <= 0:
                     break
-                time.sleep(0.05)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0.0:
+                    break
+                time.sleep(min(0.15 if probe_failed else 0.05, remaining))
 
-            shutdown_workers_fn = getattr(server, "shutdown_workers", None)
-            if callable(shutdown_workers_fn):
-                shutdown_workers_fn(timeout=max(0.2, float(timeout)))
+            _call_shutdown_workers(server, timeout=max(0.2, float(timeout)), seal_registry=True)
     except Exception as exc:
         logging.getLogger("naiwa.desktop").warning("优雅停机等待过程中出现异常：%s", exc)
     finally:
         try:
-            get_global_process_registry().seal_and_terminate_all(grace_sec=1.0)
+            get_global_process_registry().seal_and_terminate_all(grace_sec=1.0, close_pipes=False)
         except Exception as exc:
             logging.getLogger("naiwa.desktop").warning("封口并清理后台子进程失败：%s", exc)
 
@@ -636,6 +731,8 @@ class DesktopWindowAPI:
         self._ui_confirm_dialog_threads: dict[int, int] = {}
         self._destroy_dispatched = False
         self._shutdown_done = False
+        self._shutdown_finished = threading.Event()
+        self._shutdown_owner_tid: int | None = None
 
     def _set_ui_confirm_dialog_state(self, active: bool) -> None:
         tid = threading.get_ident()
@@ -681,15 +778,30 @@ class DesktopWindowAPI:
     def _run_graceful_shutdown_once(self, *, timeout: float = 3.0) -> None:
         if self._server is None:
             return
+        tid = threading.get_ident()
         with self._close_lock:
             if self._shutdown_done:
-                return
-            self._shutdown_done = True
-        _graceful_shutdown_server(
-            self._server,
-            timeout=timeout,
-            persist_grace_sec=self._persist_grace_sec,
-        )
+                if self._shutdown_owner_tid == tid:
+                    return
+                wait_ev = self._shutdown_finished
+                is_owner = False
+            else:
+                self._shutdown_done = True
+                self._shutdown_owner_tid = tid
+                self._shutdown_finished.clear()
+                wait_ev = self._shutdown_finished
+                is_owner = True
+        if not is_owner:
+            wait_ev.wait(timeout=max(1.0, float(timeout) + self._persist_grace_sec + 2.0))
+            return
+        try:
+            _graceful_shutdown_server(
+                self._server,
+                timeout=timeout,
+                persist_grace_sec=self._persist_grace_sec,
+            )
+        finally:
+            wait_ev.set()
 
     def _authorize_close(self, *, from_form_event: bool = False) -> bool:
         with self._close_lock:
@@ -698,6 +810,8 @@ class DesktopWindowAPI:
                     self._form_closing_confirmed = True
                 return True
             if self._close_in_flight:
+                if from_form_event:
+                    return False
                 if (
                     self._ui_confirm_dialog_depth > 0
                     and threading.get_ident() in self._ui_confirm_dialog_threads
@@ -752,17 +866,14 @@ class DesktopWindowAPI:
         try:
             self._window.destroy()
         except Exception as exc:
+            with self._close_lock:
+                self._destroy_dispatched = False
             logging.getLogger("naiwa.desktop").warning("关闭桌面窗口时出现异常：%s", exc)
 
     def handle_closing(self) -> bool:
         """pywebview `window.events.closing` hook; returning literal False cancels window close."""
-        tid = threading.get_ident()
         with self._close_lock:
-            if (
-                self._close_in_flight
-                and self._ui_confirm_dialog_depth > 0
-                and tid in self._ui_confirm_dialog_threads
-            ):
+            if self._close_in_flight and not self._close_confirmed:
                 return False
             self._form_closing_depth += 1
         try:
@@ -846,9 +957,9 @@ class DesktopWindowAPI:
             if os.name == "nt":
                 os.startfile(str(target))  # type: ignore[attr-defined]
             elif sys.platform == "darwin":
-                subprocess.Popen(["open", str(target)])
+                _spawn_detached_reaped(["open", str(target)])
             else:
-                subprocess.Popen(["xdg-open", str(target)])
+                _spawn_detached_reaped(["xdg-open", str(target)])
             return True
         except OSError:
             return False
@@ -858,26 +969,7 @@ class DesktopWindowAPI:
         if not isinstance(url, str):
             return False
         clean = url.strip()
-        if not clean or any(ch.isspace() or ord(ch) < 32 or ord(ch) == 127 for ch in clean):
-            return False
-        if "\\" in clean:
-            return False
-        decoded_full = urllib.parse.unquote(clean)
-        if any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded_full):
-            return False
-        parsed = urllib.parse.urlsplit(clean)
-        if parsed.scheme != "https" or parsed.netloc != "github.com":
-            return False
-        decoded_path = urllib.parse.unquote(parsed.path)
-        if (
-            "\\" in decoded_path
-            or any(ord(ch) < 32 or ord(ch) == 127 for ch in decoded_path)
-            or any(seg in (".", "..") for seg in decoded_path.split("/"))
-        ):
-            return False
-        if decoded_path != "/Fu-Jumping/naiwa-studio/releases" and not decoded_path.startswith(
-            "/Fu-Jumping/naiwa-studio/releases/"
-        ):
+        if not _is_safe_desktop_release_url(clean, allow_index=True):
             return False
         try:
             return bool(webbrowser.open(clean, new=2))
@@ -974,6 +1066,19 @@ class _LockedEmptyGlobals(dict):
         raise AttributeError(name)
 
 
+def _spawn_detached_reaped(cmd: list[str]) -> None:
+    """Spawn a POSIX helper process detached with DEVNULL stdio and reap it in a daemon thread."""
+    proc = subprocess.Popen(
+        cmd,
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        start_new_session=True,
+        close_fds=True,
+    )
+    threading.Thread(target=proc.wait, name="naiwa-open-reaper", daemon=True).start()
+
+
 def _isolate_bridge_method(fn: Callable[..., Any]) -> types.FunctionType:
     """Rebind a bridge method against an empty, attribute-locked globals & builtins namespace."""
     locked_globals = _LockedEmptyGlobals()
@@ -985,95 +1090,6 @@ def _isolate_bridge_method(fn: Callable[..., Any]) -> types.FunctionType:
         fn.__defaults__,
         fn.__closure__,
     )
-
-
-def _create_js_bridge(api: DesktopWindowAPI) -> Any:
-    """Return a minimal closure-backed facade exposing ONLY allowlisted methods to `window.pywebview.api`.
-
-    Prevents WebView JS from calling internal lifecycle hooks (`attach`, `attach_server`, `handle_closing`),
-    traversing private attributes (`_server`, `_window`, `_data_dir`), or reaching `desktop.__dict__` /
-    `builtins.__dict__` via pywebview's dotted `getattr` resolution (`js_bridge_call`).
-    """
-
-    def is_desktop(self: Any) -> bool:
-        return api.is_desktop()
-
-    def get_window_state(self: Any) -> dict[str, Any]:
-        return api.get_window_state()
-
-    def get_active_tasks(self: Any) -> dict[str, Any]:
-        return api.get_active_tasks()
-
-    def start_drag(self: Any) -> bool:
-        return api.start_drag()
-
-    def start_resize(self: Any, edge: Any = "") -> bool:
-        return api.start_resize(edge)
-
-    def minimize(self: Any) -> bool:
-        return api.minimize()
-
-    def toggle_maximize(self: Any) -> dict[str, bool]:
-        return api.toggle_maximize()
-
-    def close(self: Any) -> bool:
-        return api.close()
-
-    def open_data_folder(self: Any) -> bool:
-        return api.open_data_folder()
-
-    def open_release_page(self: Any, url: Any = "") -> bool:
-        return api.open_release_page(url)
-
-    def pick_qil_file(self: Any) -> str:
-        return api.pick_qil_file()
-
-    def pick_sdcpp_file(self: Any) -> str:
-        return api.pick_sdcpp_file()
-
-    def pick_ffmpeg_file(self: Any) -> str:
-        return api.pick_ffmpeg_file()
-
-    def pick_lora_file(self: Any) -> str:
-        return api.pick_lora_file()
-
-    def pick_folder(self: Any) -> str:
-        return api.pick_folder()
-
-    def _bridge_dir(self: Any) -> list[str]:
-        return sorted(_JS_BRIDGE_ALLOWED_METHODS)
-
-    def _bridge_getattribute(self: Any, name: str) -> Any:
-        if name in _JS_BRIDGE_ALLOWED_METHODS:
-            return object.__getattribute__(self, name)
-        raise AttributeError(name)
-
-    namespace: dict[str, Any] = {
-        "__slots__": (),
-        "__dir__": _bridge_dir,
-        "__getattribute__": _bridge_getattribute,
-    }
-    for fn in (
-        is_desktop,
-        get_window_state,
-        get_active_tasks,
-        start_drag,
-        start_resize,
-        minimize,
-        toggle_maximize,
-        close,
-        open_data_folder,
-        open_release_page,
-        pick_qil_file,
-        pick_sdcpp_file,
-        pick_ffmpeg_file,
-        pick_lora_file,
-        pick_folder,
-    ):
-        namespace[fn.__name__] = _isolate_bridge_method(fn)
-
-    bridge_cls = type("_DesktopJSBridge", (), namespace)
-    return bridge_cls()
 
 
 class _LockedEmptyJSAPI:
@@ -1278,7 +1294,7 @@ def main(argv: list[str] | None = None) -> int:
             detail = f"：{server_errors[0]}" if server_errors else "（启动超时）"
             _report_fatal_error(f"本地服务线程未能正常启动{detail}", data_dir=data_dir)
             try:
-                server.shutdown_workers(timeout=2.0)
+                _call_shutdown_workers(server, timeout=2.0, seal_registry=True)
             except Exception:
                 pass
             try:
@@ -1315,7 +1331,8 @@ def main(argv: list[str] | None = None) -> int:
                 zoomable=False,
                 background_color="#121417",
             )
-            _expose_js_bridge(window, api)
+            if not _expose_js_bridge(window, api):
+                raise RuntimeError("当前 pywebview 版本缺少 window.expose，无法安全绑定桌面窗口接口")
             api.attach(window)
             events = getattr(window, "events", None)
             if events is not None and hasattr(events, "closing"):

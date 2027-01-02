@@ -5,7 +5,6 @@ from __future__ import annotations
 import base64
 import io
 import json
-import os
 import subprocess
 import tempfile
 import threading
@@ -17,7 +16,6 @@ from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock, patch
 
-import requests
 from PIL import Image, ImageDraw
 
 from app.presets_loader import load_presets
@@ -314,6 +312,7 @@ class _MultiDialectMockServer:
 class TestCloudVideoStage3(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
         self.tmp_dir = Path(self._tmp.name)
         self.ffmpeg_exe = find_ffmpeg_executable()
         if self.ffmpeg_exe is not None:
@@ -321,6 +320,7 @@ class TestCloudVideoStage3(unittest.TestCase):
         else:
             self.real_mp4 = FAKE_MP4
         self.mock = _MultiDialectMockServer(self.real_mp4).start()
+        self.addCleanup(self.mock.stop)
 
         # Create a tall portrait image with distinct top & bottom markers to verify no cropping
         self.portrait_img = self.tmp_dir / "portrait.png"
@@ -329,10 +329,6 @@ class TestCloudVideoStage3(unittest.TestCase):
         draw.rectangle([0, 0, 300, 120], fill=(255, 0, 0))
         draw.rectangle([0, 780, 300, 900], fill=(0, 255, 0))
         im.save(self.portrait_img, "PNG")
-
-    def tearDown(self) -> None:
-        self.mock.stop()
-        self._tmp.cleanup()
 
     def test_resize_padding_and_portrait_openai_size(self) -> None:
         jpeg_bytes = prepare_resized_jpeg_bytes(self.portrait_img, (400, 400))

@@ -53,6 +53,7 @@ class TestUpdateCheck(unittest.TestCase):
     def test_mock_responses_new_same_invalid_url_and_error(self) -> None:
         def _fake_resp(payload: dict) -> mock.Mock:
             r = mock.Mock()
+            r.status_code = 200
             r.raise_for_status = mock.Mock()
             r.json.return_value = payload
             return r

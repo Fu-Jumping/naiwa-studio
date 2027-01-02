@@ -60,14 +60,14 @@
 
       <div class="titlebar-workspace pywebview-drag-region">
         <div class="titlebar-left-group pywebview-drag-region">
-          <span class="view-title pywebview-drag-region" id="active-view-title">创作台</span>
+          <h1 class="view-title pywebview-drag-region" id="active-view-title">创作台</h1>
           <!-- Filled-Body Mutually Exclusive Layout Switch w/ Solid Phosphor Fill Icon on Active -->
           <div class="mini-seg" id="titlebar-layout-switch" role="group" aria-label="创作台布局切换">
-            <button type="button" class="mini-seg-btn active" data-layout="chat" title="对话模式">
+            <button type="button" class="mini-seg-btn active" data-layout="chat" aria-pressed="true" title="对话模式">
               <i class="ph ph-chat-circle-dots" aria-hidden="true"></i>
               <span>对话</span>
             </button>
-            <button type="button" class="mini-seg-btn" data-layout="workbench" title="工作台模式">
+            <button type="button" class="mini-seg-btn" data-layout="workbench" aria-pressed="false" title="工作台模式">
               <i class="ph ph-layout" aria-hidden="true"></i>
               <span>工作台</span>
             </button>
@@ -144,7 +144,7 @@
       <section class="view-pane active studio-pane" id="view-studio" data-layout="chat" aria-label="创作台">
         <!-- Left Vertical Version Rail -->
         <aside class="version-rail" aria-label="生成版本列表">
-          <div class="version-rail-title" id="version-rail-count">版本 3</div>
+          <div class="version-rail-title" id="version-rail-count">版本 —</div>
           <div class="version-rail-list" id="version-strip" role="listbox" aria-label="生成历史版本"></div>
           <button type="button" class="ver-add-btn" id="ver-add-btn" title="新建空白版本" aria-label="新建空白版本">
             <i class="ph ph-plus" aria-hidden="true"></i>
@@ -253,11 +253,11 @@
                 <div class="multi-stage-head">
                   <span class="multi-stage-meta" id="multi-stage-meta">本次生成 4 张</span>
                   <div class="mini-seg" id="multi-view-seg" role="group" aria-label="多图显示方式">
-                    <button type="button" class="mini-seg-btn active" data-multi-view="grid" title="网格同屏对比">
+                    <button type="button" class="mini-seg-btn active" data-multi-view="grid" aria-pressed="true" title="网格同屏对比">
                       <i class="ph ph-squares-four" aria-hidden="true"></i>
                       <span>网格对比</span>
                     </button>
-                    <button type="button" class="mini-seg-btn" data-multi-view="focus" title="放大聚焦逐张查看">
+                    <button type="button" class="mini-seg-btn" data-multi-view="focus" aria-pressed="false" title="放大聚焦逐张查看">
                       <i class="ph ph-frame-corners" aria-hidden="true"></i>
                       <span>聚焦查看</span>
                     </button>
@@ -281,7 +281,7 @@
                 <!-- Mode B: Focused Hero Preview + Candidate Filmstrip -->
                 <div class="multi-focus-stage" id="multi-focus-stage" hidden>
                   <div class="artwork-frame multi-focus-frame">
-                    <img id="multi-focus-img" src="" alt="当前聚焦候选图" />
+                    <img id="multi-focus-img" alt="当前聚焦候选图" />
                     <div class="caption-overlay" id="multi-focus-caption" hidden></div>
                     <button type="button" class="corner-zoom-btn focus-lightbox-btn" id="multi-focus-lightbox-btn" aria-label="全屏查看大图" title="查看大图">
                       <i class="ph ph-magnifying-glass-plus" aria-hidden="true"></i>
@@ -514,15 +514,15 @@
                 <span class="wb-title">生成模式</span>
               </div>
               <div class="mini-seg mini-seg-3" id="wb-gen-mode-seg" role="group" aria-label="生成模式">
-                <button type="button" class="mini-seg-btn active" data-gen-mode="single">
+                <button type="button" class="mini-seg-btn active" data-gen-mode="single" aria-pressed="true">
                   <i class="ph ph-image" aria-hidden="true"></i>
                   <span>单图</span>
                 </button>
-                <button type="button" class="mini-seg-btn" data-gen-mode="batch">
+                <button type="button" class="mini-seg-btn" data-gen-mode="batch" aria-pressed="false">
                   <i class="ph ph-stack" aria-hidden="true"></i>
                   <span>套图</span>
                 </button>
-                <button type="button" class="mini-seg-btn" data-gen-mode="group">
+                <button type="button" class="mini-seg-btn" data-gen-mode="group" aria-pressed="false">
                   <i class="ph ph-users-three" aria-hidden="true"></i>
                   <span>同框</span>
                 </button>
@@ -578,7 +578,7 @@
 
               <div id="wb-style-ref-box" class="wb-subbox" role="tabpanel" aria-label="风格参考图" hidden>
                 <div class="wb-ref-preview-row" id="wb-style-ref-preview-wrap" hidden>
-                  <img id="wb-style-ref-preview" class="wb-ref-thumb" src="" alt="已选风格参考图" />
+                  <img id="wb-style-ref-preview" class="wb-ref-thumb" alt="已选风格参考图" />
                   <span id="wb-style-ref-name" class="wb-ref-name"></span>
                 </div>
                 <button type="button" class="tool-btn wb-full-btn" id="wb-pick-style-ref-btn">
@@ -622,9 +622,9 @@
               <div class="wb-row-control">
                 <span class="wb-row-label" id="wb-count-title">生成张数</span>
                 <div class="mini-seg" id="wb-count-seg" role="group" aria-label="单次生成张数">
-                  <button type="button" class="mini-seg-btn active" data-gen-count="1">1</button>
-                  <button type="button" class="mini-seg-btn" data-gen-count="2">2</button>
-                  <button type="button" class="mini-seg-btn" data-gen-count="4">4</button>
+                  <button type="button" class="mini-seg-btn active" data-gen-count="1" aria-pressed="true">1</button>
+                  <button type="button" class="mini-seg-btn" data-gen-count="2" aria-pressed="false">2</button>
+                  <button type="button" class="mini-seg-btn" data-gen-count="4" aria-pressed="false">4</button>
                 </div>
               </div>
 
@@ -639,8 +639,8 @@
               <div class="wb-row-control">
                 <span class="wb-row-label">生成质量</span>
                 <div class="mini-seg" id="wb-speed-seg" role="group" aria-label="生成质量">
-                  <button type="button" class="mini-seg-btn" data-speed="turbo">快速模式</button>
-                  <button type="button" class="mini-seg-btn active" data-speed="base">标准精绘</button>
+                  <button type="button" class="mini-seg-btn active" data-speed="turbo" aria-pressed="true">快速模式</button>
+                  <button type="button" class="mini-seg-btn" data-speed="base" aria-pressed="false">标准精绘</button>
                 </div>
               </div>
 
@@ -858,7 +858,7 @@
     </div>
     <div class="style-tab-pane" id="style-pane-ref" role="tabpanel" aria-label="风格参考图" hidden>
       <label class="upload-dropzone" for="style-ref-file">
-        <input type="file" id="style-ref-file" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" hidden />
+        <input type="file" id="style-ref-file" class="visually-hidden" accept=".png,.jpg,.jpeg,.webp,image/png,image/jpeg,image/webp" />
         <img id="style-ref-preview" class="upload-preview" alt="画风参考预览" hidden />
         <span id="style-ref-placeholder">点击选择本地风格参考图</span>
       </label>
@@ -934,16 +934,16 @@
     <div class="bundle-section">
       <div class="bundle-label">生成质量</div>
       <div class="mini-seg mini-seg-2" id="chat-speed-seg" role="group" aria-label="生成质量">
-        <button type="button" class="mini-seg-btn" data-speed="turbo">快速模式</button>
-        <button type="button" class="mini-seg-btn active" data-speed="base">标准精绘</button>
+        <button type="button" class="mini-seg-btn active" data-speed="turbo" aria-pressed="true">快速模式</button>
+        <button type="button" class="mini-seg-btn" data-speed="base" aria-pressed="false">标准精绘</button>
       </div>
     </div>
     <div class="bundle-section">
       <div class="bundle-label" id="count-popover-title">生成张数</div>
       <div class="count-grid" id="count-list">
-        <button type="button" class="popover-option active" data-gen-count="1">1 张</button>
-        <button type="button" class="popover-option" data-gen-count="2">2 张</button>
-        <button type="button" class="popover-option" data-gen-count="4">4 张</button>
+        <button type="button" class="popover-option active" data-gen-count="1" aria-pressed="true">1 张</button>
+        <button type="button" class="popover-option" data-gen-count="2" aria-pressed="false">2 张</button>
+        <button type="button" class="popover-option" data-gen-count="4" aria-pressed="false">4 张</button>
       </div>
     </div>
   </div>
@@ -953,15 +953,15 @@
       <span class="popover-title">生成模式</span>
     </div>
     <div class="popover-list" id="mode-list">
-      <button type="button" class="popover-option popover-option-icon active" data-gen-mode="single">
+      <button type="button" class="popover-option popover-option-icon active" data-gen-mode="single" aria-pressed="true">
         <i class="ph ph-image" aria-hidden="true"></i>
         <span>单图</span>
       </button>
-      <button type="button" class="popover-option popover-option-icon" data-gen-mode="batch">
+      <button type="button" class="popover-option popover-option-icon" data-gen-mode="batch" aria-pressed="false">
         <i class="ph ph-stack" aria-hidden="true"></i>
         <span>套图</span>
       </button>
-      <button type="button" class="popover-option popover-option-icon" data-gen-mode="group">
+      <button type="button" class="popover-option popover-option-icon" data-gen-mode="group" aria-pressed="false">
         <i class="ph ph-users-three" aria-hidden="true"></i>
         <span>同框</span>
       </button>
@@ -973,8 +973,8 @@
       <span class="popover-title">切换生图引擎</span>
     </div>
     <div class="popover-list" id="channel-list">
-      <button type="button" class="popover-option active" data-channel="local_qwen">本地模型（Qwen-Image-2.1）</button>
-      <button type="button" class="popover-option" data-channel="cloud_ref">云端接口（多图参考）</button>
+      <button type="button" class="popover-option active" data-channel="local_qwen" aria-pressed="true">本地模型（Qwen-Image-2.1）</button>
+      <button type="button" class="popover-option" data-channel="cloud_ref" aria-pressed="false">云端接口（多图参考）</button>
     </div>
   </div>
 
@@ -987,16 +987,16 @@
       </button>
     </div>
     <div class="auto-cap-style-grid" id="auto-cap-style-grid">
-      <button type="button" class="mini-pill cap-style-btn active" data-auto-cap-style="none"><i class="ph ph-prohibit" aria-hidden="true"></i><span>关闭</span></button>
-      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="redbar"><i class="ph ph-rectangle" aria-hidden="true"></i><span>红底白字</span></button>
-      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="topstroke"><i class="ph ph-text-t" aria-hidden="true"></i><span>顶部描边</span></button>
-      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="bottom_sub"><i class="ph ph-subtitles" aria-hidden="true"></i><span>电影字幕</span></button>
-      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="meme_duet"><i class="ph ph-arrows-out-line-vertical" aria-hidden="true"></i><span>上下双梗字</span></button>
-      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="bubble"><i class="ph ph-chat-circle-text" aria-hidden="true"></i><span>漫画气泡</span></button>
-      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="whitebar"><i class="ph ph-align-bottom" aria-hidden="true"></i><span>底部白条</span></button>
-      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="blackbar"><i class="ph ph-film-strip" aria-hidden="true"></i><span>电影黑边</span></button>
-      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="polaroid"><i class="ph ph-camera" aria-hidden="true"></i><span>拍立得留白</span></button>
-      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="burst"><i class="ph ph-lightning" aria-hidden="true"></i><span>爆炸框</span></button>
+      <button type="button" class="mini-pill cap-style-btn active" data-auto-cap-style="none" aria-pressed="true"><i class="ph ph-prohibit" aria-hidden="true"></i><span>关闭</span></button>
+      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="redbar" aria-pressed="false"><i class="ph ph-rectangle" aria-hidden="true"></i><span>红底白字</span></button>
+      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="topstroke" aria-pressed="false"><i class="ph ph-text-t" aria-hidden="true"></i><span>顶部描边</span></button>
+      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="bottom_sub" aria-pressed="false"><i class="ph ph-subtitles" aria-hidden="true"></i><span>电影字幕</span></button>
+      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="meme_duet" aria-pressed="false"><i class="ph ph-arrows-out-line-vertical" aria-hidden="true"></i><span>上下双梗字</span></button>
+      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="bubble" aria-pressed="false"><i class="ph ph-chat-circle-text" aria-hidden="true"></i><span>漫画气泡</span></button>
+      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="whitebar" aria-pressed="false"><i class="ph ph-align-bottom" aria-hidden="true"></i><span>底部白条</span></button>
+      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="blackbar" aria-pressed="false"><i class="ph ph-film-strip" aria-hidden="true"></i><span>电影黑边</span></button>
+      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="polaroid" aria-pressed="false"><i class="ph ph-camera" aria-hidden="true"></i><span>拍立得留白</span></button>
+      <button type="button" class="mini-pill cap-style-btn" data-auto-cap-style="burst" aria-pressed="false"><i class="ph ph-lightning" aria-hidden="true"></i><span>爆炸框</span></button>
     </div>
     <div class="auto-cap-inputs">
       <div class="caption-input-field">
@@ -1093,8 +1093,8 @@
                     <span>上一任务未完成时，新请求加入队列还是替换当前任务</span>
                   </div>
                   <div class="mini-seg" id="setting-queue-seg" role="group" aria-label="连续生成行为">
-                    <button type="button" class="mini-seg-btn active" data-queue-mode="queue">加入队列</button>
-                    <button type="button" class="mini-seg-btn" data-queue-mode="replace">立即替换</button>
+                    <button type="button" class="mini-seg-btn active" data-queue-mode="queue" aria-pressed="true">加入队列</button>
+                    <button type="button" class="mini-seg-btn" data-queue-mode="replace" aria-pressed="false">立即替换</button>
                   </div>
                 </div>
                 <div class="settings-row">
@@ -1103,8 +1103,8 @@
                     <span>在输入框内触发生成的快捷按键（自动避开输入法选词）</span>
                   </div>
                   <div class="mini-seg" id="setting-submit-key-seg" role="group" aria-label="发送快捷键">
-                    <button type="button" class="mini-seg-btn active" data-submit-key="enter">Enter</button>
-                    <button type="button" class="mini-seg-btn" data-submit-key="ctrl-enter">Ctrl+Enter</button>
+                    <button type="button" class="mini-seg-btn active" data-submit-key="enter" aria-pressed="true">Enter</button>
+                    <button type="button" class="mini-seg-btn" data-submit-key="ctrl-enter" aria-pressed="false">Ctrl+Enter</button>
                   </div>
                 </div>
               </div>
@@ -1149,15 +1149,15 @@
                     <span>默认跟随系统主题，也可手动指定深色或浅色</span>
                   </div>
                   <div class="mini-seg" id="setting-scheme-seg" role="group" aria-label="外观模式">
-                    <button type="button" class="mini-seg-btn" data-scheme="light dark">
+                    <button type="button" class="mini-seg-btn" data-scheme="light dark" aria-pressed="false">
                       <i class="ph ph-desktop" aria-hidden="true"></i>
                       <span>跟随系统</span>
                     </button>
-                    <button type="button" class="mini-seg-btn" data-scheme="dark">
+                    <button type="button" class="mini-seg-btn" data-scheme="dark" aria-pressed="false">
                       <i class="ph ph-moon" aria-hidden="true"></i>
                       <span>深色</span>
                     </button>
-                    <button type="button" class="mini-seg-btn" data-scheme="light">
+                    <button type="button" class="mini-seg-btn" data-scheme="light" aria-pressed="false">
                       <i class="ph ph-sun-dim" aria-hidden="true"></i>
                       <span>浅色</span>
                     </button>
@@ -1236,8 +1236,8 @@
                     <span>快速模式约 1–2 分钟，适合快速试稿与批量出图；标准精绘约 2–3 分钟，细节更完整</span>
                   </div>
                   <div class="mini-seg" id="setting-speed-seg" role="group" aria-label="本地生成质量">
-                    <button type="button" class="mini-seg-btn" data-speed="turbo">快速模式</button>
-                    <button type="button" class="mini-seg-btn active" data-speed="base">标准精绘</button>
+                    <button type="button" class="mini-seg-btn active" data-speed="turbo" aria-pressed="true">快速模式</button>
+                    <button type="button" class="mini-seg-btn" data-speed="base" aria-pressed="false">标准精绘</button>
                   </div>
                 </div>
                 <div class="settings-row">
@@ -1649,7 +1649,7 @@
                     <strong>模型与数据目录</strong>
                     <span>与程序文件分离存放，升级软件时不会重新下载模型或丢失作品</span>
                   </div>
-                  <span class="status-pill" id="setting-data-dir-pill">_local/studio_data</span>
+                  <span class="status-pill" id="setting-data-dir-pill">检测中…</span>
                 </div>
                 <div class="settings-row">
                   <div class="settings-row-text">
@@ -1747,7 +1747,7 @@
           </div>
           <div class="caption-input-pair" id="post-caption-input-pair">
             <div class="caption-input-field" id="post-caption-main-wrap">
-              <label for="post-caption-input" class="caption-input-tag" id="post-caption-main-tag" hidden>上句</label>
+              <span class="caption-input-tag" id="post-caption-main-tag" hidden>上句</span>
               <textarea id="post-caption-input" class="wb-textarea caption-textarea" rows="2" maxlength="160" placeholder="输入配字内容…"></textarea>
             </div>
             <div class="caption-input-field" id="post-caption-sub-wrap" hidden>
@@ -1850,11 +1850,11 @@
           <div id="post-caption-tail-wrap" class="caption-tail-inline" hidden>
             <span class="caption-sub-mini-label">尖角</span>
             <div class="mini-seg caption-tail-seg" id="post-caption-tail-row" role="group" aria-label="气泡尖角方向">
-              <button type="button" class="mini-seg-btn active" data-cap-tail="down-left" title="左下尖角" aria-label="左下尖角">左下</button>
-              <button type="button" class="mini-seg-btn" data-cap-tail="down-right" title="右下尖角" aria-label="右下尖角">右下</button>
-              <button type="button" class="mini-seg-btn" data-cap-tail="up-left" title="左上尖角" aria-label="左上尖角">左上</button>
-              <button type="button" class="mini-seg-btn" data-cap-tail="up-right" title="右上尖角" aria-label="右上尖角">右上</button>
-              <button type="button" class="mini-seg-btn" data-cap-tail="none" title="无尖角" aria-label="无尖角">无</button>
+              <button type="button" class="mini-seg-btn active" data-cap-tail="down-left" aria-pressed="true" title="左下尖角" aria-label="左下尖角">左下</button>
+              <button type="button" class="mini-seg-btn" data-cap-tail="down-right" aria-pressed="false" title="右下尖角" aria-label="右下尖角">右下</button>
+              <button type="button" class="mini-seg-btn" data-cap-tail="up-left" aria-pressed="false" title="左上尖角" aria-label="左上尖角">左上</button>
+              <button type="button" class="mini-seg-btn" data-cap-tail="up-right" aria-pressed="false" title="右上尖角" aria-label="右上尖角">右上</button>
+              <button type="button" class="mini-seg-btn" data-cap-tail="none" aria-pressed="false" title="无尖角" aria-label="无尖角">无</button>
             </div>
           </div>
           <div id="post-caption-frame-mode-wrap" class="caption-tail-inline" hidden>
@@ -1899,7 +1899,7 @@
         <i class="ph ph-caret-down chip-caret" aria-hidden="true"></i>
       </button>
       <div class="cap-custom-panel" id="text-color-custom-panel" hidden>
-        <div class="cap-sv-pad" id="text-color-sv-pad" role="slider" tabindex="0" aria-label="文字颜色饱和度与明度" aria-valuetext="HSV" data-hsv-pad="text">
+        <div class="cap-sv-pad" id="text-color-sv-pad" role="slider" tabindex="0" aria-label="文字颜色饱和度与明度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="HSV">
           <div class="cap-sv-white"></div>
           <div class="cap-sv-black"></div>
           <span class="cap-sv-thumb" id="text-color-sv-thumb" aria-hidden="true"></span>
@@ -1927,7 +1927,7 @@
         <i class="ph ph-caret-down chip-caret" aria-hidden="true"></i>
       </button>
       <div class="cap-custom-panel" id="accent-color-custom-panel" hidden>
-        <div class="cap-sv-pad" id="accent-color-sv-pad" role="slider" tabindex="0" aria-label="底框或描边颜色饱和度与明度" aria-valuetext="HSV" data-hsv-pad="accent">
+        <div class="cap-sv-pad" id="accent-color-sv-pad" role="slider" tabindex="0" aria-label="底框或描边颜色饱和度与明度" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" aria-valuetext="HSV">
           <div class="cap-sv-white"></div>
           <div class="cap-sv-black"></div>
           <span class="cap-sv-thumb" id="accent-color-sv-thumb" aria-hidden="true"></span>
@@ -1991,18 +1991,18 @@
     <div class="dialog-body">
       <div class="post-preview-stage detail-preview-stage">
         <div class="post-preview-frame">
-          <img id="work-detail-img" src="" alt="作品大图" />
+          <img id="work-detail-img" alt="作品大图" />
           <video id="work-detail-video" class="detail-video-player" controls loop playsinline hidden></video>
           <div class="caption-overlay" id="work-detail-caption" hidden></div>
         </div>
       </div>
       <div class="detail-video-bar" id="work-detail-video-bar" hidden>
         <div class="mini-seg" id="detail-media-mode-seg" role="group" aria-label="媒体预览格式">
-          <button type="button" class="mini-seg-btn active" data-media-mode="mp4">
+          <button type="button" class="mini-seg-btn active" data-media-mode="mp4" aria-pressed="true">
             <i class="ph ph-play" aria-hidden="true"></i>
             <span>MP4 视频</span>
           </button>
-          <button type="button" class="mini-seg-btn" data-media-mode="gif">
+          <button type="button" class="mini-seg-btn" data-media-mode="gif" aria-pressed="false">
             <i class="ph ph-gif" aria-hidden="true"></i>
             <span>GIF 动图</span>
           </button>
@@ -2148,7 +2148,7 @@
           <div class="spinner-sm" aria-hidden="true"></div>
           <span>正在绘制三视图预览…</span>
         </div>
-        <img id="cc-preview-sheet" src="" alt="新角色三视图预览" hidden />
+        <img id="cc-preview-sheet" alt="新角色三视图预览" hidden />
       </div>
       <div class="cc-preview-summary" id="cc-preview-summary"></div>
       <div class="dialog-footer">
@@ -2215,7 +2215,7 @@
       </button>
     </div>
     <div class="dialog-body">
-      <img id="sheet-dialog-img" class="sheet-preview-img" src="" alt="角色三视图" />
+      <img id="sheet-dialog-img" class="sheet-preview-img" alt="角色三视图" />
     </div>
     <div class="dialog-footer">
       <button type="button" class="pill-btn pill-btn-accent" id="use-sheet-char-btn">
@@ -2235,10 +2235,10 @@
     </div>
     <div class="dialog-body vgen-body">
       <div class="mini-seg mini-seg-4" id="vgen-mode-seg" role="group" aria-label="视频生成模式">
-        <button type="button" class="mini-seg-btn active" data-vgen-mode="i2v"><i class="ph ph-image" aria-hidden="true"></i><span>图生视频</span></button>
-        <button type="button" class="mini-seg-btn" data-vgen-mode="fl2v"><i class="ph ph-arrows-left-right" aria-hidden="true"></i><span>首尾帧</span></button>
-        <button type="button" class="mini-seg-btn" data-vgen-mode="r2v"><i class="ph ph-stack" aria-hidden="true"></i><span>多图参考</span></button>
-        <button type="button" class="mini-seg-btn" data-vgen-mode="t2v"><i class="ph ph-text-t" aria-hidden="true"></i><span>纯文生</span></button>
+        <button type="button" class="mini-seg-btn active" data-vgen-mode="i2v" aria-pressed="true"><i class="ph ph-image" aria-hidden="true"></i><span>图生视频</span></button>
+        <button type="button" class="mini-seg-btn" data-vgen-mode="fl2v" aria-pressed="false"><i class="ph ph-arrows-left-right" aria-hidden="true"></i><span>首尾帧</span></button>
+        <button type="button" class="mini-seg-btn" data-vgen-mode="r2v" aria-pressed="false"><i class="ph ph-stack" aria-hidden="true"></i><span>多图参考</span></button>
+        <button type="button" class="mini-seg-btn" data-vgen-mode="t2v" aria-pressed="false"><i class="ph ph-text-t" aria-hidden="true"></i><span>纯文生</span></button>
       </div>
 
       <div class="vgen-grid-2">
@@ -2261,7 +2261,7 @@
       <div class="vgen-media-section" id="vgen-media-section">
         <div class="vgen-frame-pair">
           <div class="vgen-frame-card" id="vgen-first-frame-wrap">
-            <img id="vgen-first-frame-img" src="" alt="首帧参考" />
+            <img id="vgen-first-frame-img" alt="首帧参考" />
             <span class="vgen-frame-tag" id="vgen-first-frame-tag">首帧</span>
             <label class="inline-switch-chip" id="vgen-use-orig-image-wrap" hidden>
               <input type="checkbox" switch role="switch" id="vgen-use-orig-image-check" class="toggle-switch toggle-switch-sm" checked />
@@ -2269,7 +2269,7 @@
             </label>
           </div>
           <div class="vgen-frame-card" id="vgen-last-frame-wrap" hidden>
-            <img id="vgen-last-frame-img" src="" alt="尾帧参考" hidden />
+            <img id="vgen-last-frame-img" alt="尾帧参考" hidden />
             <span class="vgen-frame-tag">尾帧</span>
             <select id="vgen-last-frame-select" class="native-select native-select-compact" aria-label="选择尾帧作品"></select>
           </div>

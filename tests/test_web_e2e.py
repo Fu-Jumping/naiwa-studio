@@ -19,39 +19,49 @@ class TestWebE2E(unittest.TestCase):
     def setUp(self) -> None:
         self._prev_upd_disable = os.environ.get("NAIWA_DISABLE_UPDATE_CHECK")
         os.environ["NAIWA_DISABLE_UPDATE_CHECK"] = "1"
+
+        def _restore_env() -> None:
+            if self._prev_upd_disable is None:
+                os.environ.pop("NAIWA_DISABLE_UPDATE_CHECK", None)
+            else:
+                os.environ["NAIWA_DISABLE_UPDATE_CHECK"] = self._prev_upd_disable
+
+        self.addCleanup(_restore_env)
+
         self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+
         self.server = create_server(
             host="127.0.0.1",
             port=0,
             repo_root=REPO_ROOT,
             data_dir=Path(self._tmp.name) / "studio_data",
         )
+        self.addCleanup(self.server.server_close)
+
         self.mock_cloud = LocalMockCloudServer().start()
+        self.addCleanup(self.mock_cloud.stop)
+        self.addCleanup(self.server.shutdown_workers, 3.0)
         self.mock_cloud.configure_server(self.server)
+
         self.port = self.server.server_address[1]
         self.url = f"http://127.0.0.1:{self.port}/"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
-
-    def tearDown(self) -> None:
-        self.server.shutdown()
-        self.server.shutdown_workers(timeout=3.0)
-        self.server.server_close()
-        self.thread.join(timeout=3.0)
-        self.mock_cloud.stop()
-        self._tmp.cleanup()
-        if self._prev_upd_disable is None:
-            os.environ.pop("NAIWA_DISABLE_UPDATE_CHECK", None)
-        else:
-            os.environ["NAIWA_DISABLE_UPDATE_CHECK"] = self._prev_upd_disable
+        self.addCleanup(self.thread.join, 3.0)
+        self.addCleanup(self.server.shutdown)
 
     def test_empty_scene_shows_auto_and_records_picked_background(self) -> None:
+        console_errors: list[str] = []
         page_errors: list[str] = []
+        failed_reqs: list[str] = []
         with sync_playwright() as p:
             browser = p.chromium.launch(headless=True)
             try:
                 page = browser.new_page(viewport={"width": 1440, "height": 900}, color_scheme="dark")
+                page.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
                 page.on("pageerror", lambda e: page_errors.append(str(e)))
+                page.on("response", lambda r: failed_reqs.append(f"{r.status} {r.url}") if r.status >= 400 else None)
                 page.goto(self.url, wait_until="networkidle")
                 # Fresh launch opens a blank creation (no preselected scene) while demo sessions stay in history
                 page.wait_for_function(
@@ -117,7 +127,9 @@ class TestWebE2E(unittest.TestCase):
                 page.wait_for_function("() => document.querySelector('#work-detail-dialog')?.open === true", timeout=5000)
                 meta = page.locator("#work-detail-meta").inner_text()
                 self.assertIn("睡莲池塘小木桥（自动）", meta)
+                self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
                 self.assertEqual(page_errors, [])
+                self.assertEqual(failed_reqs, [], f"HTTP >=400 requests: {failed_reqs}")
             finally:
                 browser.close()
 
@@ -780,7 +792,7 @@ class TestWebE2E(unittest.TestCase):
                 "-t", "2", "-c:v", "mpeg4", "-q:v", "4", "-c:a", "aac", "-b:a", "64k", "-shortest",
                 str(mp4_path),
             ],
-            capture_output=True, text=True, check=False,
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=30, check=False,
         )
         self.assertEqual(res.returncode, 0, res.stderr)
         mp4_bytes = mp4_path.read_bytes()
@@ -1183,7 +1195,6 @@ class TestWebE2E(unittest.TestCase):
 
     def test_fe_e2e_audit_regressions(self) -> None:
         """Cover all 8 fixes from audit-fe-e2e: multi-key manager, cross-tab sync, video import, recovery retry, popover Escape, toast geometry, and P3 checks."""
-        import urllib.parse
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
         class _MultiKeyCloudHandler(BaseHTTPRequestHandler):
@@ -1210,6 +1221,7 @@ class TestWebE2E(unittest.TestCase):
 
         console_errors: list[str] = []
         page_errors: list[str] = []
+        failed_reqs: list[str] = []
         try:
             with sync_playwright() as p:
                 browser = p.chromium.launch(headless=True)
@@ -1221,6 +1233,7 @@ class TestWebE2E(unittest.TestCase):
                     for pg in (tab1, tab2):
                         pg.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
                         pg.on("pageerror", lambda e: page_errors.append(str(e)))
+                        pg.on("response", lambda r: failed_reqs.append(f"{r.status} {r.url}") if r.status >= 400 else None)
 
                     tab1.goto(self.url, wait_until="networkidle")
                     tab2.goto(self.url, wait_until="networkidle")
@@ -1284,12 +1297,14 @@ class TestWebE2E(unittest.TestCase):
                             pass
                         route.continue_()
                     tab1.route("**/api/setup/test-cloud", _cap_cloud)
-                    tab1.locator("#test-cloud-btn").click()
-                    tab1.wait_for_function(
-                        "() => (document.querySelector('#cloud-test-result')?.textContent || '').includes('共检测 2 把密钥')",
-                        timeout=8000,
-                    )
-                    tab1.unroute("**/api/setup/test-cloud", _cap_cloud)
+                    try:
+                        tab1.locator("#test-cloud-btn").click()
+                        tab1.wait_for_function(
+                            "() => (document.querySelector('#cloud-test-result')?.textContent || '').includes('共检测 2 把密钥')",
+                            timeout=8000,
+                        )
+                    finally:
+                        tab1.unroute("**/api/setup/test-cloud", _cap_cloud)
                     self.assertTrue(captured_cloud_req and captured_cloud_req[-1].get("check_all_keys") is True)
                     self.assertIn("异常", tab1.locator("#cloud-key-manager-panel .key-manager-row").nth(0).inner_text())
                     self.assertIn("正常", tab1.locator("#cloud-key-manager-panel .key-manager-row").nth(1).inner_text())
@@ -1317,12 +1332,14 @@ class TestWebE2E(unittest.TestCase):
                             pass
                         route.fulfill(status=200, content_type="application/json", body=json.dumps({"ok": True, "message": "mock ok"}))
                     tab1.route("**/api/setup/test-video", _cap_vid)
-                    tab1.locator("#test-video-btn").click()
-                    tab1.wait_for_function(
-                        "() => (document.querySelector('#video-test-result')?.textContent || '').includes('mock ok')",
-                        timeout=5000,
-                    )
-                    tab1.unroute("**/api/setup/test-video", _cap_vid)
+                    try:
+                        tab1.locator("#test-video-btn").click()
+                        tab1.wait_for_function(
+                            "() => (document.querySelector('#video-test-result')?.textContent || '').includes('mock ok')",
+                            timeout=5000,
+                        )
+                    finally:
+                        tab1.unroute("**/api/setup/test-video", _cap_vid)
                     self.assertTrue(captured_vid_req and captured_vid_req[-1].get("check_all_keys") is True)
 
                     # --- Fix 2: Cross-tab BroadcastChannel + visibilitychange hydrate clean tab without losing updates ---
@@ -1346,10 +1363,17 @@ class TestWebE2E(unittest.TestCase):
                         "() => (document.querySelector('#video-custom-headers-input')?.value || '').includes('vid-a')",
                         timeout=8000,
                     )
-                    # Direct server update (no BroadcastChannel) + visibilitychange after throttle window
+                    # Direct server update (no BroadcastChannel) + visibilitychange bypassing 3s throttle deterministically
                     self.server.storage.update_settings({"cloud_custom_headers": {"X-Tenant": "demo-b"}})
-                    tab2.wait_for_timeout(3150)
-                    tab2.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
+                    with tab2.expect_response("**/api/settings", timeout=5000):
+                        tab2.evaluate(
+                            """() => {
+                              const realNow = Date.now;
+                              Date.now = () => realNow.call(Date) + 4000;
+                              try { document.dispatchEvent(new Event('visibilitychange')); }
+                              finally { Date.now = realNow; }
+                            }"""
+                        )
                     tab2.wait_for_function(
                         "() => (document.querySelector('#cloud-custom-headers-input')?.value || '').includes('demo-b')",
                         timeout=8000,
@@ -1357,9 +1381,16 @@ class TestWebE2E(unittest.TestCase):
                     # Dirty tab2 must NOT get clobbered by cross-tab update
                     tab2.locator("#cloud-model-input").fill("unsaved-model-local")
                     self.server.storage.update_settings({"cloud_custom_headers": {"X-Tenant": "demo-c"}})
-                    tab2.wait_for_timeout(3150)
-                    tab2.evaluate("() => document.dispatchEvent(new Event('visibilitychange'))")
-                    tab2.wait_for_timeout(400)
+                    with tab2.expect_response("**/api/settings", timeout=5000):
+                        tab2.evaluate(
+                            """() => {
+                              const realNow = Date.now;
+                              Date.now = () => realNow.call(Date) + 8000;
+                              try { document.dispatchEvent(new Event('visibilitychange')); }
+                              finally { Date.now = realNow; }
+                            }"""
+                        )
+                    tab2.evaluate("() => new Promise((r) => setTimeout(r, 50))")
                     self.assertEqual(tab2.locator("#cloud-model-input").input_value(), "unsaved-model-local")
 
                     # --- Fix 4: Video paste import (no stale model/key/dialect, keeps exact_url & /video/generations) ---
@@ -1447,11 +1478,13 @@ class TestWebE2E(unittest.TestCase):
                             body=json.dumps({"id": "rec_live_002", "status": "running"}),
                         )
                     tab1.route("**/api/jobs/rec_live_002", _poll_rec)
-                    tab1.locator("#open-recovery-jobs-btn").click()
-                    with tab1.expect_response("**/api/jobs/rec_live_002", timeout=5000):
-                        tab1.locator("#recovery-jobs-list button", has_text="重试恢复").click()
-                    self.assertTrue(any("rec_live_002" in u for u in recovery_polls), f"Expected poll for rec_live_002, got {recovery_polls}")
-                    tab1.unroute("**/api/jobs/rec_live_002", _poll_rec)
+                    try:
+                        tab1.locator("#open-recovery-jobs-btn").click()
+                        with tab1.expect_response("**/api/jobs/rec_live_002", timeout=5000):
+                            tab1.locator("#recovery-jobs-list button", has_text="重试恢复").click()
+                        self.assertTrue(any("rec_live_002" in u for u in recovery_polls), f"Expected poll for rec_live_002, got {recovery_polls}")
+                    finally:
+                        tab1.unroute("**/api/jobs/rec_live_002", _poll_rec)
                     tab1.route(
                         "**/api/jobs/rec_live_002",
                         lambda r: r.fulfill(
@@ -1493,9 +1526,11 @@ class TestWebE2E(unittest.TestCase):
 
                     tab1.route("**/api/settings", _blank_video_model)
                     tab1.route("**/api/bootstrap", _blank_video_model_boot)
-                    tab1.reload(wait_until="networkidle")
-                    tab1.unroute("**/api/settings", _blank_video_model)
-                    tab1.unroute("**/api/bootstrap", _blank_video_model_boot)
+                    try:
+                        tab1.reload(wait_until="networkidle")
+                    finally:
+                        tab1.unroute("**/api/settings", _blank_video_model)
+                        tab1.unroute("**/api/bootstrap", _blank_video_model_boot)
                     tab1.locator("#open-engine-btn").click()
                     tab1.wait_for_function("() => document.querySelector('#settings-dialog')?.open === true", timeout=5000)
                     tab1.locator("#video-model-select").select_option("__custom__")
@@ -1569,6 +1604,7 @@ class TestWebE2E(unittest.TestCase):
 
         self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
         self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
+        self.assertEqual(failed_reqs, [], f"HTTP >=400 requests: {failed_reqs}")
 
     def test_video_overlay_immediate_cross_session_xss_and_sync_regressions(self) -> None:
         """Cover cross-session video overlay recovery under stale /api/sessions, XSS/URL guards, ctrl-enter cross-tab sync, and caption click no-refetch."""
@@ -1662,27 +1698,29 @@ class TestWebE2E(unittest.TestCase):
                     tab1.wait_for_function("() => document.querySelector('#video-gen-dialog')?.open === true", timeout=5000)
 
                     tab1.route("**/api/sessions", _serve_stale_sessions)
-                    tab1.locator("#vgen-submit-btn").click()
-                    tab1.wait_for_function(
-                        """() => {
-                          const ov = document.querySelector('#gen-progress-overlay');
-                          const btn = document.querySelector('#single-cancel-gen-btn');
-                          return Boolean(ov && !ov.hidden && btn && !btn.hidden);
-                        }""",
-                        timeout=10000,
-                    )
-                    # Wait briefly for the stale /api/sessions response to arrive and verify overlay stays visible
-                    tab1.wait_for_function(
-                        "() => fetch('/api/bootstrap').then(r => r.json()).then(b => (b.activeVideoJobs || []).length >= 1)",
-                        timeout=5000,
-                    )
-                    tab1.wait_for_timeout(350)
-                    self.assertGreaterEqual(stale_served["count"], 1)
-                    self.assertTrue(
-                        tab1.evaluate("() => { const ov = document.querySelector('#gen-progress-overlay'); return Boolean(ov && !ov.hidden); }"),
-                        "Stale /api/sessions response wiped out the optimistic video progress overlay",
-                    )
-                    tab1.unroute("**/api/sessions", _serve_stale_sessions)
+                    try:
+                        tab1.locator("#vgen-submit-btn").click()
+                        tab1.wait_for_function(
+                            """() => {
+                              const ov = document.querySelector('#gen-progress-overlay');
+                              const btn = document.querySelector('#single-cancel-gen-btn');
+                              return Boolean(ov && !ov.hidden && btn && !btn.hidden);
+                            }""",
+                            timeout=10000,
+                        )
+                        # Wait briefly for the stale /api/sessions response to arrive and verify overlay stays visible
+                        tab1.wait_for_function(
+                            "() => fetch('/api/bootstrap').then(r => r.json()).then(b => (b.activeVideoJobs || []).length >= 1)",
+                            timeout=5000,
+                        )
+                        tab1.wait_for_timeout(350)
+                        self.assertGreaterEqual(stale_served["count"], 1)
+                        self.assertTrue(
+                            tab1.evaluate("() => { const ov = document.querySelector('#gen-progress-overlay'); return Boolean(ov && !ov.hidden); }"),
+                            "Stale /api/sessions response wiped out the optimistic video progress overlay",
+                        )
+                    finally:
+                        tab1.unroute("**/api/sessions", _serve_stale_sessions)
 
                     # Cancel video task cleanly
                     tab1.locator("#single-cancel-gen-btn").click()
@@ -1739,10 +1777,12 @@ class TestWebE2E(unittest.TestCase):
                             }),
                         ),
                     )
-                    tab1.evaluate("() => checkForUpdates()")
-                    tab1.wait_for_timeout(200)
-                    self.assertTrue(tab1.locator("#update-banner").is_hidden())
-                    tab1.unroute("**/api/update-check")
+                    try:
+                        tab1.evaluate("() => checkForUpdates()")
+                        tab1.wait_for_timeout(200)
+                        self.assertTrue(tab1.locator("#update-banner").is_hidden())
+                    finally:
+                        tab1.unroute("**/api/update-check")
 
                     # Malicious HTML payload in session title must render as escaped text with zero script execution
                     xss_title = '<img src=x onerror=window.__xss=1>'
@@ -1796,9 +1836,11 @@ class TestWebE2E(unittest.TestCase):
                         route.continue_()
 
                     tab1.route("**/caption-preview", _count_preview)
-                    tab1.locator("#post-caption-hitboxes .caption-drag-box").first.click()
-                    tab1.wait_for_timeout(350)
-                    tab1.unroute("**/caption-preview", _count_preview)
+                    try:
+                        tab1.locator("#post-caption-hitboxes .caption-drag-box").first.click()
+                        tab1.wait_for_timeout(350)
+                    finally:
+                        tab1.unroute("**/caption-preview", _count_preview)
                     self.assertEqual(preview_hits["n"], 0, f"Expected 0 redundant caption-preview requests on stationary click, got {preview_hits['n']}")
                     tab1.keyboard.press("Escape")
                 finally:
@@ -1998,17 +2040,19 @@ class TestWebE2E(unittest.TestCase):
                                 route.continue_()
 
                             page.route("**/api/setup/preview-endpoint", _track_preview)
-                            page.evaluate(
-                                """() => {
-                                  const inp = document.querySelector('#cloud-url-input');
-                                  inp.value = 'https://api.example.com/v1';
-                                  inp.dispatchEvent(new Event('input', { bubbles: true }));
-                                  inp.value = '';
-                                  inp.dispatchEvent(new Event('input', { bubbles: true }));
-                                }"""
-                            )
-                            page.wait_for_timeout(350)
-                            page.unroute("**/api/setup/preview-endpoint", _track_preview)
+                            try:
+                                page.evaluate(
+                                    """() => {
+                                      const inp = document.querySelector('#cloud-url-input');
+                                      inp.value = 'https://api.example.com/v1';
+                                      inp.dispatchEvent(new Event('input', { bubbles: true }));
+                                      inp.value = '';
+                                      inp.dispatchEvent(new Event('input', { bubbles: true }));
+                                    }"""
+                                )
+                                page.wait_for_timeout(350)
+                            finally:
+                                page.unroute("**/api/setup/preview-endpoint", _track_preview)
                             self.assertEqual(preview_calls["n"], 0, "Clearing URL failed to cancel pending image endpoint preview request")
                             self.assertTrue(page.locator("#cloud-endpoint-preview").is_hidden())
                             page.once("dialog", lambda d: d.accept())
@@ -2032,7 +2076,7 @@ class TestWebE2E(unittest.TestCase):
 
         def _on_console(m) -> None:
             if m.type == "error":
-                if expect_mock_preview_err["active"] and "500" in m.text:
+                if expect_mock_preview_err["active"] and ("status of 500" in m.text or "Failed to load resource" in m.text):
                     return
                 console_errors.append(m.text)
 
@@ -2262,23 +2306,25 @@ class TestWebE2E(unittest.TestCase):
                                 route.abort("aborted")
 
                             page.route("**/api/generate", _count_gen)
-                            page.evaluate(
-                                """() => {
-                                  const ta = document.querySelector('#scene-input');
-                                  ta.focus();
-                                  ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: true }));
-                                  const ev229 = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
-                                  Object.defineProperty(ev229, 'keyCode', { value: 229 });
-                                  ta.dispatchEvent(ev229);
-                                  const cs = document.querySelector('#custom-style-input');
-                                  cs.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
-                                  cs.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: true }));
-                                  document.querySelector('#composer-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-                                  cs.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
-                                }"""
-                            )
-                            page.wait_for_timeout(150)
-                            page.unroute("**/api/generate", _count_gen)
+                            try:
+                                page.evaluate(
+                                    """() => {
+                                      const ta = document.querySelector('#scene-input');
+                                      ta.focus();
+                                      ta.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: true }));
+                                      const ev229 = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true });
+                                      Object.defineProperty(ev229, 'keyCode', { value: 229 });
+                                      ta.dispatchEvent(ev229);
+                                      const cs = document.querySelector('#custom-style-input');
+                                      cs.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+                                      cs.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: true }));
+                                      document.querySelector('#composer-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+                                      cs.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+                                    }"""
+                                )
+                                page.wait_for_timeout(150)
+                            finally:
+                                page.unroute("**/api/generate", _count_gen)
                             self.assertEqual(gen_calls["n"], 0, "IME Enter accidentally submitted generation")
 
                             # Escape during IME inside #settings-dialog must NOT close settings
@@ -2386,12 +2432,19 @@ class TestWebE2E(unittest.TestCase):
 
                             expect_mock_preview_err["active"] = True
                             page.route("**/caption-preview", _fail_preview_once)
-                            page.evaluate("() => scheduleCaptionPreview(0)")
-                            page.wait_for_function("() => !document.querySelector('#caption-inline-error')?.hidden", timeout=5000)
-                            expect_mock_preview_err["active"] = False
-                            page.evaluate("() => scheduleCaptionPreview(0)")
-                            page.wait_for_function("() => document.querySelector('#caption-inline-error')?.hidden === true", timeout=8000)
-                            page.unroute("**/caption-preview", _fail_preview_once)
+                            try:
+                                with page.expect_response(lambda r: "/caption-preview" in r.url and r.status == 500, timeout=5000):
+                                    page.evaluate("() => scheduleCaptionPreview(0)")
+                                page.wait_for_function("() => !document.querySelector('#caption-inline-error')?.hidden", timeout=5000)
+                                page.wait_for_timeout(50)
+                            finally:
+                                expect_mock_preview_err["active"] = False
+                            try:
+                                with page.expect_response(lambda r: "/caption-preview" in r.url and r.status == 200, timeout=8000):
+                                    page.evaluate("() => scheduleCaptionPreview(0)")
+                                page.wait_for_function("() => document.querySelector('#caption-inline-error')?.hidden === true", timeout=8000)
+                            finally:
+                                page.unroute("**/caption-preview", _fail_preview_once)
 
                             page.locator('#post-caption-dialog [data-close-dialog="post-caption-dialog"]').first.click()
                             page.wait_for_function("() => !document.querySelector('#post-caption-dialog')?.open", timeout=5000)
@@ -2449,7 +2502,8 @@ class TestWebE2E(unittest.TestCase):
 
         def _on_console(m) -> None:
             if m.type == "error":
-                if (expect_mock_err["caption_preview"] or expect_mock_err["export_zip"]) and ("500" in m.text or "400" in m.text):
+                is_net_err = "Failed to load resource" in m.text or "status of 500" in m.text or "status of 400" in m.text
+                if (expect_mock_err["caption_preview"] or expect_mock_err["export_zip"]) and is_net_err:
                     return
                 console_errors.append(m.text)
 
@@ -2516,27 +2570,29 @@ class TestWebE2E(unittest.TestCase):
                     route.abort("aborted")
 
                 page.route("**/api/generate", _count_gen)
-                ime_composer_ok = page.evaluate(
-                    """() => {
-                      const ta = document.querySelector('#scene-input');
-                      ta.focus();
-                      ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
-                      ta.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
-                      const ev1 = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: false });
-                      ta.dispatchEvent(ev1);
+                try:
+                    ime_composer_ok = page.evaluate(
+                        """() => {
+                          const ta = document.querySelector('#scene-input');
+                          ta.focus();
+                          ta.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+                          ta.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+                          const ev1 = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: false });
+                          ta.dispatchEvent(ev1);
 
-                      const cs = document.querySelector('#custom-style-input');
-                      cs.focus();
-                      cs.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
-                      cs.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
-                      const ev2 = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: false });
-                      cs.dispatchEvent(ev2);
-                      document.querySelector('#composer-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
-                      return { ev1Prevented: ev1.defaultPrevented, ev2Prevented: ev2.defaultPrevented };
-                    }"""
-                )
-                page.wait_for_timeout(120)
-                page.unroute("**/api/generate", _count_gen)
+                          const cs = document.querySelector('#custom-style-input');
+                          cs.focus();
+                          cs.dispatchEvent(new CompositionEvent('compositionstart', { bubbles: true }));
+                          cs.dispatchEvent(new CompositionEvent('compositionend', { bubbles: true }));
+                          const ev2 = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true, isComposing: false });
+                          cs.dispatchEvent(ev2);
+                          document.querySelector('#composer-form').dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+                          return { ev1Prevented: ev1.defaultPrevented, ev2Prevented: ev2.defaultPrevented };
+                        }"""
+                    )
+                    page.wait_for_timeout(120)
+                finally:
+                    page.unroute("**/api/generate", _count_gen)
                 self.assertEqual(gen_hits["n"], 0, "Post-compositionend Enter accidentally triggered generation")
                 self.assertTrue(ime_composer_ok["ev1Prevented"])
                 self.assertTrue(ime_composer_ok["ev2Prevented"])
@@ -2757,7 +2813,7 @@ class TestWebE2E(unittest.TestCase):
                 page.wait_for_timeout(180)
                 self.assertTrue(page.locator("#video-test-result").is_hidden(), "Stale video probe polluted result box after provider switch")
 
-                # Stale cloud parse-import race: closing Settings aborts in-flight import so plaintext key cannot leak into closed DOM
+                # Stale cloud parse-import race (1): switching cloud protocol aborts in-flight import so stale key cannot overwrite DOM
                 held_import_routes: list[object] = []
 
                 def _slow_import(route):
@@ -2827,6 +2883,41 @@ class TestWebE2E(unittest.TestCase):
                 self.assertEqual(after_discard["videoKey"], "")
                 self.assertFalse(after_discard["dirtyAll"], "Discarded settings remained dirty after closing dialog")
                 self.assertEqual(after_discard["lanChecked"], lan_was)
+
+                # Stale cloud parse-import race (2): closing Settings via #close-settings-btn aborts in-flight import so plaintext key cannot leak into closed DOM
+                page.locator("#open-engine-btn").click()
+                page.wait_for_function("() => document.querySelector('#settings-dialog')?.open === true", timeout=5000)
+                held_close_import_routes: list[object] = []
+
+                def _slow_close_import(route):
+                    held_close_import_routes.append(route)
+
+                page.route("**/api/setup/parse-import", _slow_close_import)
+                try:
+                    page.locator("#toggle-cloud-import-btn").click()
+                    page.locator("#cloud-import-textarea").fill("OPENAI_API_KEY=sk-stale-close-leak")
+                    with page.expect_request("**/api/setup/parse-import", timeout=5000):
+                        page.locator("#apply-cloud-import-btn").click()
+                    deadline_imp2 = _w4_time.monotonic() + 5.0
+                    while not held_close_import_routes and _w4_time.monotonic() < deadline_imp2:
+                        page.wait_for_timeout(30)
+                    self.assertEqual(len(held_close_import_routes), 1)
+                    page.locator("#close-settings-btn").click()
+                    page.wait_for_function("() => !document.querySelector('#settings-dialog')?.open", timeout=5000)
+                finally:
+                    for r in held_close_import_routes:
+                        try:
+                            r.fulfill(  # type: ignore[attr-defined]
+                                status=200,
+                                content_type="application/json",
+                                body=json.dumps({"api_base": "https://stale-close.example.com/v1", "api_key": "sk-stale-close-leak"}),
+                            )
+                        except Exception:
+                            pass
+                    page.unroute("**/api/setup/parse-import", _slow_close_import)
+                page.wait_for_timeout(150)
+                self.assertFalse(page.evaluate("() => Boolean(document.querySelector('#settings-dialog')?.open)"))
+                self.assertNotEqual(page.locator("#cloud-key-input").input_value(), "sk-stale-close-leak")
 
                 # 4. Caption Workshop: IMAGE vs VIDEO work, append<->overlay, horizontal<->vertical, hex #fff & invalid recovery, layer-delete hitbox race, preview error clear on none/orig
                 page.locator('.sidebar-nav [data-view="studio"]').click()
@@ -2922,10 +3013,14 @@ class TestWebE2E(unittest.TestCase):
                 # Stale preview error clears immediately when switching to style='none'
                 expect_mock_err["caption_preview"] = True
                 page.route("**/caption-preview", lambda r: r.fulfill(status=500, content_type="application/json", body='{"error":"模拟错误"}'))
-                page.evaluate("() => scheduleCaptionPreview(0)")
-                page.wait_for_function("() => !document.querySelector('#caption-inline-error')?.hidden", timeout=5000)
-                page.unroute("**/caption-preview")
-                expect_mock_err["caption_preview"] = False
+                try:
+                    with page.expect_response(lambda r: "/caption-preview" in r.url and r.status == 500, timeout=5000):
+                        page.evaluate("() => scheduleCaptionPreview(0)")
+                    page.wait_for_function("() => !document.querySelector('#caption-inline-error')?.hidden", timeout=5000)
+                    page.wait_for_timeout(50)
+                finally:
+                    page.unroute("**/caption-preview")
+                    expect_mock_err["caption_preview"] = False
                 page.locator("#post-caption-style-row [data-post-cap='none']").click()
                 page.wait_for_function("() => document.querySelector('#caption-inline-error')?.hidden === true", timeout=5000)
                 page.locator('#post-caption-dialog [data-close-dialog="post-caption-dialog"]').first.click()
@@ -2941,25 +3036,29 @@ class TestWebE2E(unittest.TestCase):
                         body='{"error":"该纯文生视频尚未生成封面帧，请先在「设置」中安装 FFmpeg 后再预览配字"}',
                     ),
                 )
-                page.evaluate(
-                    """() => {
-                      const s = sessions.find((x) => x.id === 's_rainy');
-                      s.runs.push({
-                        id: 'r_vid_noposter',
-                        kind: 'video',
-                        createdAt: Math.floor(Date.now() / 1000),
-                        items: [{ id: 'w_vid_noposter', mediaType: 'video', video: 'data/outputs/missing.mp4', poster: '', image: '', charId: 'naiwa' }],
-                      });
-                      openPostCaptionFor('w_vid_noposter');
-                    }"""
-                )
-                page.wait_for_function("() => document.querySelector('#post-caption-dialog')?.open === true", timeout=5000)
-                self.assertEqual(page.locator("#apply-post-caption-btn").inner_text().strip(), "应用到视频")
-                page.locator("#post-caption-style-row [data-post-cap='redbar']").click()
-                page.wait_for_function("() => !document.querySelector('#caption-inline-error')?.hidden", timeout=5000)
-                self.assertIn("暂无封面帧", page.locator("#caption-inline-error").inner_text())
-                page.unroute("**/api/works/w_vid_noposter/caption-preview")
-                expect_mock_err["caption_preview"] = False
+                try:
+                    page.evaluate(
+                        """() => {
+                          const s = sessions.find((x) => x.id === 's_rainy');
+                          s.runs.push({
+                            id: 'r_vid_noposter',
+                            kind: 'video',
+                            createdAt: Math.floor(Date.now() / 1000),
+                            items: [{ id: 'w_vid_noposter', mediaType: 'video', video: 'data/outputs/missing.mp4', poster: '', image: '', charId: 'naiwa' }],
+                          });
+                          openPostCaptionFor('w_vid_noposter');
+                        }"""
+                    )
+                    page.wait_for_function("() => document.querySelector('#post-caption-dialog')?.open === true", timeout=5000)
+                    self.assertEqual(page.locator("#apply-post-caption-btn").inner_text().strip(), "应用到视频")
+                    with page.expect_response(lambda r: "/api/works/w_vid_noposter/caption-preview" in r.url and r.status == 400, timeout=5000):
+                        page.locator("#post-caption-style-row [data-post-cap='redbar']").click()
+                    page.wait_for_function("() => !document.querySelector('#caption-inline-error')?.hidden", timeout=5000)
+                    self.assertIn("暂无封面帧", page.locator("#caption-inline-error").inner_text())
+                    page.wait_for_timeout(50)
+                finally:
+                    page.unroute("**/api/works/w_vid_noposter/caption-preview")
+                    expect_mock_err["caption_preview"] = False
                 page.locator("#toggle-caption-orig-btn").click()
                 page.wait_for_function("() => document.querySelector('#caption-inline-error')?.hidden === true", timeout=5000)
                 page.locator('#post-caption-dialog [data-close-dialog="post-caption-dialog"]').first.click()
@@ -3098,7 +3197,7 @@ class TestWebE2E(unittest.TestCase):
                 page.on(
                     "console",
                     lambda m: console_errors.append(m.text)
-                    if m.type == "error" and not (expect_mock_err["patch"] and "500" in m.text)
+                    if m.type == "error" and not (expect_mock_err["patch"] and ("status of 500" in m.text or "Failed to load resource" in m.text))
                     else None,
                 )
                 page.on("pageerror", lambda e: page_errors.append(str(e)))
@@ -3277,7 +3376,9 @@ class TestWebE2E(unittest.TestCase):
                         "() => document.querySelector('#setting-local-lora-seg [data-local-lora=\"auto\"]')?.getAttribute('aria-pressed') === 'true'",
                         timeout=5000,
                     )
-                    page.wait_for_timeout(150)
+                    deadline_lora = _w5_time.monotonic() + 5.0
+                    while (len(lora_puts) < 2 or lora_puts[-1] != "auto") and _w5_time.monotonic() < deadline_lora:
+                        page.wait_for_timeout(20)
 
                     # Rapid engine clicks: sdcpp -> qil while first PUT is held
                     page.locator('#setting-local-engine-seg [data-local-engine="sdcpp"]').click()
@@ -3372,6 +3473,7 @@ class TestWebE2E(unittest.TestCase):
                     page.evaluate("() => window._w5P2")
                     held_patch.pop(0).fulfill(status=500, content_type="application/json", body='{"error":"模拟保存失败"}')
                     page.evaluate("() => Promise.allSettled([window._w5P1, window._w5P2])")
+                    page.wait_for_timeout(50)
                     race_res = page.evaluate(
                         "() => ({ keep: serverSettings.keep_versions, sleep: serverSettings.prevent_sleep, rb: window._w5OldRollback })"
                     )
@@ -3447,6 +3549,2181 @@ class TestWebE2E(unittest.TestCase):
                 self.assertGreater(layout_check["vidModeWidth"], 500, f"Landscape video frame shrunk to empty-stage box: {layout_check}")
                 self.assertTrue(layout_check["emptyModeMatches"])
                 self.assertGreater(layout_check["emptyModeHeight"], 100)
+            finally:
+                if ctx is not None:
+                    ctx.close()
+                browser.close()
+
+        self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
+        self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
+        self.assertEqual(failed_reqs, [], f"HTTP >=400 requests: {failed_reqs}")
+
+    def test_round2_p5_regressions(self) -> None:
+        """Round 2 regression suite for r2_pkg05_web_site_docs CSS & JS fixes."""
+        import time as _r2_time
+
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        failed_reqs: list[str] = []
+        expect_mock_err = {"flag": False}
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            ctx = None
+            try:
+                ctx = browser.new_context(viewport={"width": 1280, "height": 860}, color_scheme="light")
+                page = ctx.new_page()
+                page.on(
+                    "console",
+                    lambda m: console_errors.append(m.text)
+                    if m.type == "error" and not (expect_mock_err["flag"] and "status of 500" in m.text)
+                    else None,
+                )
+                page.on("pageerror", lambda e: page_errors.append(str(e)))
+                page.on(
+                    "response",
+                    lambda r: failed_reqs.append(f"{r.status} {r.url}")
+                    if r.status >= 400 and not (expect_mock_err["flag"] and r.status == 500)
+                    else None,
+                )
+                page.goto(self.url, wait_until="networkidle")
+                page.wait_for_function("() => state.bootReady === true", timeout=8000)
+
+                # R2-096: Active popover option icons use --brand-yellow (#f2cf5b -> rgb(242, 207, 91)) in light mode
+                r2_096 = page.evaluate(
+                    """() => {
+                      applyScheme('light', false, { broadcast: false });
+                      const cIcon = document.querySelector('#creation-type-list .popover-option.active .ph');
+                      const mIcon = document.querySelector('#mode-list .popover-option.active .ph');
+                      return {
+                        creationColor: cIcon ? getComputedStyle(cIcon).color : '',
+                        modeColor: mIcon ? getComputedStyle(mIcon).color : '',
+                      };
+                    }"""
+                )
+                self.assertEqual(r2_096["creationColor"], "rgb(242, 207, 91)", r2_096)
+                self.assertEqual(r2_096["modeColor"], "rgb(242, 207, 91)", r2_096)
+
+                # R2-098: Custom character preview placeholder text & spinner stay legible on white box in dark mode
+                r2_098 = page.evaluate(
+                    """() => {
+                      applyScheme('dark', false, { broadcast: false });
+                      const dlg = document.querySelector('#custom-char-dialog');
+                      openDialogModal(dlg);
+                      setCustomCharStep(2);
+                      const ph = document.querySelector('#cc-preview-placeholder');
+                      if (ph) ph.hidden = false;
+                      const sp = ph?.querySelector('.spinner-sm');
+                      const res = {
+                        textColor: ph ? getComputedStyle(ph).color : '',
+                        spinnerTop: sp ? getComputedStyle(sp).borderTopColor : '',
+                        spinnerTrack: sp ? getComputedStyle(sp).borderBottomColor : '',
+                      };
+                      dlg.close();
+                      applyScheme('light', false, { broadcast: false });
+                      return res;
+                    }"""
+                )
+                self.assertEqual(r2_098["textColor"], "rgb(92, 102, 119)", r2_098)
+                self.assertEqual(r2_098["spinnerTop"], "rgb(140, 98, 0)", r2_098)
+                self.assertEqual(r2_098["spinnerTrack"], "rgba(15, 23, 42, 0.46)", r2_098)
+
+                # R2-097: Settings LoRA row actions stay unclipped at 360px narrow viewport
+                page.set_viewport_size({"width": 360, "height": 760})
+                page.locator("#open-settings-btn").click()
+                page.wait_for_function("() => document.querySelector('#settings-dialog')?.open", timeout=5000)
+                page.evaluate("() => switchSettingsTab('engine')")
+                page.wait_for_timeout(80)
+                r2_097 = page.evaluate(
+                    """() => {
+                      const actions = document.querySelector('#setting-lora-badge')?.closest('.settings-row-actions');
+                      const card = actions?.closest('.settings-card-group');
+                      if (!actions || !card) return null;
+                      const cardRect = card.getBoundingClientRect();
+                      const children = [...actions.children].filter((el) => !el.hidden && getComputedStyle(el).display !== 'none');
+                      const maxChildRight = Math.max(...children.map((el) => el.getBoundingClientRect().right));
+                      return { cardRight: cardRect.right, maxChildRight, actionsRight: actions.getBoundingClientRect().right };
+                    }"""
+                )
+                self.assertIsNotNone(r2_097)
+                self.assertLessEqual(r2_097["maxChildRight"], r2_097["cardRight"] + 1.5, r2_097)
+                page.set_viewport_size({"width": 1280, "height": 860})
+
+                # R2-106: Pressing Escape in non-empty #settings-search clears search without closing dialog
+                search_loc = page.locator("#settings-search")
+                search_loc.fill("引擎")
+                search_loc.focus()
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(60)
+                self.assertTrue(page.evaluate("() => Boolean(document.querySelector('#settings-dialog')?.open)"))
+                self.assertEqual(search_loc.input_value(), "")
+
+                # R2-112: _localJoinEndpointPreview normalizes trailing dot on Google Gemini host
+                r2_112 = page.evaluate(
+                    """() => _localJoinEndpointPreview(
+                      'https://generativelanguage.googleapis.com./v1beta',
+                      '/v1/images/generations',
+                      { protocol: 'openai_generations' }
+                    )"""
+                )
+                self.assertEqual(r2_112, "https://generativelanguage.googleapis.com./v1beta/openai/images/generations")
+
+                # R2-113: fetchCloudModelList expands parent <details> and sets aria-invalid on invalid headers
+                r2_113 = page.evaluate(
+                    """async () => {
+                      const urlIn = document.querySelector('#cloud-url-input');
+                      const hdrIn = document.querySelector('#cloud-custom-headers-input');
+                      const det = hdrIn.closest('details');
+                      const prevUrl = urlIn.value;
+                      urlIn.value = 'https://api.openai.com/v1';
+                      hdrIn.value = '{bad-json';
+                      hdrIn.removeAttribute('aria-invalid');
+                      det.open = false;
+                      await fetchCloudModelList('image');
+                      const out = { detOpen: det.open, ariaInvalid: hdrIn.getAttribute('aria-invalid') };
+                      hdrIn.value = '';
+                      hdrIn.removeAttribute('aria-invalid');
+                      det.open = false;
+                      urlIn.value = prevUrl;
+                      return out;
+                    }"""
+                )
+                self.assertTrue(r2_113["detOpen"])
+                self.assertEqual(r2_113["ariaInvalid"], "true")
+
+                # R2-114: fetchCloudModelList('video') includes video_model in POST payload
+                vid_list_payloads: list[dict] = []
+
+                def _mock_list_models(route):
+                    vid_list_payloads.append(json.loads(route.request.post_data or "{}"))
+                    route.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({"ok": True, "supported": True, "models": ["veo-3.0-generate-preview"], "model_buckets": {"video": ["veo-3.0-generate-preview"]}}),
+                    )
+
+                page.route("**/api/setup/list-models", _mock_list_models)
+                try:
+                    page.evaluate(
+                        """async () => {
+                          const prov = document.querySelector('#video-provider-select');
+                          const urlIn = document.querySelector('#video-url-input');
+                          const modelSel = document.querySelector('#video-model-select');
+                          const customIn = document.querySelector('#video-custom-model-input');
+                          prov.value = 'openai_video';
+                          syncVideoSettingsProviderControls({ keepBase: false, keepModel: false });
+                          urlIn.value = 'https://relay.example.com/v1';
+                          modelSel.value = '__custom__';
+                          customIn.hidden = false;
+                          customIn.value = 'veo-3.0-generate-preview';
+                          await fetchCloudModelList('video');
+                        }"""
+                    )
+                finally:
+                    page.unroute("**/api/setup/list-models", _mock_list_models)
+                self.assertEqual(len(vid_list_payloads), 1)
+                self.assertEqual(vid_list_payloads[0].get("video_model"), "veo-3.0-generate-preview")
+
+                # R2-115: Discarding video model edit resets cleanly when serverSettings.video_model is empty
+                r2_115 = page.evaluate(
+                    """() => {
+                      const prev = serverSettings.video_model;
+                      serverSettings.video_model = '';
+                      hydrateVideoSettingsInputs();
+                      const sel = document.querySelector('#video-model-select');
+                      const altOpt = [...sel.options].find((o) => o.value && o.value !== sel.value && o.value !== '__custom__');
+                      if (altOpt) sel.value = altOpt.value;
+                      const dirtyBefore = isSettingsDirty('video');
+                      hydrateVideoSettingsInputs();
+                      const dirtyAfter = isSettingsDirty('video');
+                      serverSettings.video_model = prev;
+                      hydrateVideoSettingsInputs();
+                      return { dirtyBefore, dirtyAfter };
+                    }"""
+                )
+                self.assertTrue(r2_115["dirtyBefore"])
+                self.assertFalse(r2_115["dirtyAfter"])
+
+                # R2-121 & R2-122: Changing cloud URL clears fetched models/datalist; toggling pool mode re-renders key manager
+                r2_121_122 = page.evaluate(
+                    """() => {
+                      state.lastFetchedCloudModels = ['gpt-image-1'];
+                      const dl = document.querySelector('#cloud-models-datalist');
+                      if (dl) { dl.innerHTML = '<option value="gpt-image-1"></option>'; }
+                      const urlIn = document.querySelector('#cloud-url-input');
+                      const prevUrl = urlIn.value;
+                      urlIn.value = 'https://other-host.example.com/v1';
+                      urlIn.dispatchEvent(new Event('input', { bubbles: true }));
+                      const clearedLen = state.lastFetchedCloudModels.length;
+                      const clearedOpts = dl ? dl.children.length : -1;
+                      urlIn.value = prevUrl;
+
+                      const keyIn = document.querySelector('#cloud-key-input');
+                      const poolSel = document.querySelector('#cloud-key-pool-mode-select');
+                      const kmPanel = document.querySelector('#cloud-key-manager-panel');
+                      keyIn.value = 'sk-aaa,sk-bbb';
+                      poolSel.value = 'client_rotate';
+                      kmPanel.hidden = false;
+                      renderKeyManagerPanel('image');
+                      const rowsBefore = kmPanel.querySelectorAll('.key-manager-row').length;
+                      poolSel.value = 'raw_passthrough';
+                      poolSel.dispatchEvent(new Event('change', { bubbles: true }));
+                      const rowsAfter = kmPanel.querySelectorAll('.key-manager-row').length;
+                      keyIn.value = '';
+                      poolSel.value = 'client_rotate';
+                      kmPanel.hidden = true;
+                      return { clearedLen, clearedOpts, rowsBefore, rowsAfter };
+                    }"""
+                )
+                self.assertEqual(r2_121_122["clearedLen"], 0)
+                self.assertEqual(r2_121_122["clearedOpts"], 0)
+                self.assertGreaterEqual(r2_121_122["rowsBefore"], 2)
+                self.assertEqual(r2_121_122["rowsAfter"], 1)
+
+                # R2-104/105: Input-only keys not written to serverSettings; failing putServerSettingsSequenced does not block earlier persistSettingPatch rollback
+                expect_mock_err["flag"] = True
+                held_puts: list[tuple[object, dict]] = []
+
+                def _mock_put_settings(route):
+                    if route.request.method == "PUT":
+                        body = json.loads(route.request.post_data or "{}")
+                        if "local_qil_path" in body:
+                            route.fulfill(
+                                status=200,
+                                content_type="application/json",
+                                body=json.dumps({**server_snap, "saved_local_qil_path": body["local_qil_path"]}),
+                            )
+                            return
+                        held_puts.append((route, body))
+                        return
+                    route.continue_()
+
+                server_snap = page.evaluate("() => ({ ...serverSettings })")
+                page.route("**/api/settings", _mock_put_settings)
+                try:
+                    no_input_leak = page.evaluate(
+                        """async () => {
+                          const prevLocalQil = serverSettings.local_qil_path;
+                          const p = persistSettingPatch({ local_qil_path: 'C:\\\\fake\\\\qil.exe', clear_cloud_api_key: true });
+                          const mutatedDuring = serverSettings.local_qil_path !== prevLocalQil;
+                          const clearKeyDuring = Object.prototype.hasOwnProperty.call(serverSettings, 'clear_cloud_api_key');
+                          await p;
+                          const clearKeyAfter = Object.prototype.hasOwnProperty.call(serverSettings, 'clear_cloud_api_key');
+                          const savedVal = serverSettings.saved_local_qil_path;
+                          return { mutatedDuring, clearKeyDuring, clearKeyAfter, savedVal };
+                        }"""
+                    )
+                    self.assertFalse(no_input_leak["mutatedDuring"])
+                    self.assertFalse(no_input_leak["clearKeyDuring"])
+                    self.assertFalse(no_input_leak["clearKeyAfter"])
+                    self.assertEqual(no_input_leak["savedVal"], r"C:\fake\qil.exe")
+
+                    page.evaluate(
+                        """() => {
+                          serverSettings.keep_versions = true;
+                          window._r2Rb = false;
+                          window._r2P1 = persistSettingPatch({ keep_versions: false }, () => { window._r2Rb = true; });
+                          window._r2P2 = putServerSettingsSequenced({ keep_versions: false }).catch(() => 'failed');
+                        }"""
+                    )
+                    dl_ts = _r2_time.monotonic() + 5.0
+                    while len(held_puts) < 2 and _r2_time.monotonic() < dl_ts:
+                        page.wait_for_timeout(20)
+                    self.assertEqual(len(held_puts), 2)
+                    # Fail seq=2 (putServerSettingsSequenced) first, then fail seq=1 (persistSettingPatch)
+                    held_puts[1][0].fulfill(status=500, content_type="application/json", body='{"error":"seq2 fail"}')
+                    page.evaluate("() => window._r2P2")
+                    held_puts[0][0].fulfill(status=500, content_type="application/json", body='{"error":"seq1 fail"}')
+                    page.evaluate("() => window._r2P1")
+                    rb_res = page.evaluate("() => ({ keep: serverSettings.keep_versions, rb: window._r2Rb })")
+                finally:
+                    for r, _ in held_puts:
+                        try:
+                            r.continue_()
+                        except Exception:
+                            pass
+                    page.unroute("**/api/settings", _mock_put_settings)
+                    expect_mock_err["flag"] = False
+                self.assertTrue(rb_res["keep"], "Failed putServerSettingsSequenced prevented rollback of earlier persistSettingPatch")
+                self.assertTrue(rb_res["rb"])
+                page.evaluate("(orig) => { serverSettings = { ...orig }; hydrateEngineInputsFromSettings(); hydrateVideoSettingsInputs(); }", server_snap)
+
+                # Close settings dialog cleanly
+                page.locator("#close-settings-btn").click()
+                page.wait_for_function("() => !document.querySelector('#settings-dialog')?.open", timeout=5000)
+
+                # R2-110 & R2-116: Compact clip selects not pinned to 158px & ultra-short video clip start step + error bound
+                page.route(
+                    "**/data/outputs/fake_r2.mp4*",
+                    lambda r: r.fulfill(status=200, content_type="video/mp4", body=b""),
+                )
+                r2_110_116 = page.evaluate(
+                    """async () => {
+                      const s = sessions.find((x) => x.id === 's_rainy');
+                      const fakeVid = {
+                        id: 'w_r2_ultrashort',
+                        mediaType: 'video',
+                        video: 'data/outputs/fake_r2.mp4',
+                        poster: 'assets/showcase/rainy_store_naiwa.png',
+                        durationSec: 0.04,
+                        charName: '大奶蛙',
+                        worldName: '测试',
+                      };
+                      const prevFfmpeg = environment?.ffmpeg_found;
+                      if (environment) environment.ffmpeg_found = true;
+                      s.runs[0].items.push(fakeVid);
+                      openWorkDetail(fakeVid.id);
+                      const wSel = document.querySelector('#clip-width-select');
+                      const fSel = document.querySelector('#clip-fps-select');
+                      const startIn = document.querySelector('#clip-start-input');
+                      const endIn = document.querySelector('#clip-end-input');
+                      const wWidth = wSel ? wSel.getBoundingClientRect().width : 999;
+                      const fWidth = fSel ? fSel.getBoundingClientRect().width : 999;
+                      const startStep = startIn?.step || '';
+                      startIn.value = '0';
+                      endIn.value = '0.5';
+                      await clipWorkToGif(fakeVid.id);
+                      const errText = document.querySelector('#clip-gif-inline-error')?.textContent || '';
+                      const dVid = document.querySelector('#work-detail-video');
+                      if (dVid) { dVid.removeAttribute('src'); dVid.load(); }
+                      document.querySelector('#work-detail-dialog')?.close();
+                      s.runs[0].items.pop();
+                      if (environment) environment.ffmpeg_found = prevFfmpeg;
+                      return { wWidth, fWidth, startStep, errText };
+                    }"""
+                )
+                self.assertLess(r2_110_116["wWidth"], 158, r2_110_116)
+                self.assertLess(r2_110_116["fWidth"], 158, r2_110_116)
+                self.assertEqual(r2_110_116["startStep"], "0.05", r2_110_116)
+                self.assertIn("0–0.05", r2_110_116["errText"], r2_110_116)
+
+                # R2-111: getWorkDisplayUrl & getWorkDownloadInfo skip invalid captionedImage and fall back to valid image
+                r2_111 = page.evaluate(
+                    """() => ({
+                      disp: getWorkDisplayUrl({ captionedImage: 'data/captioned/bad.svg', image: 'data/outputs/ok.png' }),
+                      dl: getWorkDownloadInfo({ id: 'w1', captionedImage: 'data/captioned/bad.svg', image: 'data/outputs/ok.png' }),
+                    })"""
+                )
+                self.assertEqual(r2_111["disp"], "data/outputs/ok.png")
+                self.assertEqual(r2_111["dl"]["href"], "data/outputs/ok.png")
+                self.assertEqual(r2_111["dl"]["label"], "下载原图")
+
+                # R2-120: switchView / switchSettingsTab reject Object.prototype keys
+                r2_120 = page.evaluate(
+                    """() => {
+                      switchView('toString');
+                      const v = state.view;
+                      switchSettingsTab('constructor');
+                      const t = state.activeSettingsTab;
+                      return { v, t };
+                    }"""
+                )
+                self.assertEqual(r2_120["v"], "studio")
+                self.assertEqual(r2_120["t"], "general")
+
+                # R2-101: Unapplied newer sessions sync seq does NOT supersede an earlier terminal seq
+                r2_101 = page.evaluate(
+                    """() => {
+                      const s1 = nextSessionsSyncSeq();
+                      const s2 = nextSessionsSyncSeq(); // e.g. visibilitychange fails -> never marked applied
+                      const supBefore = isSessionsSyncSuperseded(s1);
+                      markSessionsSyncApplied(s2);
+                      const supAfter = isSessionsSyncSuperseded(s1);
+                      return { supBefore, supAfter };
+                    }"""
+                )
+                self.assertFalse(r2_101["supBefore"])
+                self.assertTrue(r2_101["supAfter"])
+            finally:
+                if ctx is not None:
+                    ctx.close()
+                browser.close()
+
+        self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
+        self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
+        self.assertEqual(failed_reqs, [], f"HTTP >=400 requests: {failed_reqs}")
+
+    def test_round3_p4_regressions(self) -> None:
+        """Round 3 regression suite for r3_pkg04_web_site_docs (R3-001, R3-062..R3-067, R3-069..R3-071)."""
+        import time as _r3_time
+
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        failed_reqs: list[str] = []
+        expect_mock_err = {"flag": False}
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            ctx = None
+            try:
+                ctx = browser.new_context(viewport={"width": 1280, "height": 860}, color_scheme="light")
+                page = ctx.new_page()
+                page.on(
+                    "console",
+                    lambda m: console_errors.append(m.text)
+                    if m.type == "error" and not (expect_mock_err["flag"] and "status of 500" in m.text)
+                    else None,
+                )
+                page.on("pageerror", lambda e: page_errors.append(str(e)))
+                page.on(
+                    "response",
+                    lambda r: failed_reqs.append(f"{r.status} {r.url}")
+                    if r.status >= 400 and not (expect_mock_err["flag"] and r.status == 500)
+                    else None,
+                )
+                page.goto(self.url, wait_until="networkidle")
+                page.wait_for_function("() => state.bootReady === true", timeout=8000)
+
+                # R3-001: interrupted video job is NOT running and _handleVideoJobTerminal renders error card & cross-session toast
+                r3_001 = page.evaluate(
+                    """async () => {
+                      const interruptedRunning = isJobRunningStatus({ id: 'vj_int', status: 'interrupted' });
+                      const origSid = state.activeSessionId;
+                      state.activeSessionId = 's_rainy';
+                      const fakeJob = {
+                        id: 'vj_int_1',
+                        jobType: 'video',
+                        sessionId: 's_rainy',
+                        runId: 'r_int_1',
+                        status: 'running',
+                        createdAt: Date.now() / 1000,
+                      };
+                      trackVideoJob(fakeJob, Date.now());
+                      const myEpoch = (videoPollEpochs.get(fakeJob.id) || 0) + 1;
+                      videoPollEpochs.set(fakeJob.id, myEpoch);
+                      await _handleVideoJobTerminal({
+                        ...fakeJob,
+                        status: 'interrupted',
+                        error: '视频接口地址已变更，暂停恢复',
+                        errorCategory: 'config',
+                      }, myEpoch);
+                      const errObj = getSessionError('s_rainy');
+                      const cardHidden = Boolean(document.querySelector('#studio-error-card')?.hidden);
+                      const cardText = document.querySelector('#studio-error-card')?.textContent || '';
+                      const stillTracked = state.activeVideoJobs.has(fakeJob.id);
+                      const longRunning = hasAnyLongRunningTask();
+
+                      // Also verify cross-session interrupted job shows toast with "去查看"
+                      const otherSess = sessions.find((s) => s.id !== 's_rainy');
+                      state.activeSessionId = otherSess ? otherSess.id : origSid;
+                      const fakeJob2 = { ...fakeJob, id: 'vj_int_2' };
+                      trackVideoJob(fakeJob2, Date.now());
+                      const myEpoch2 = (videoPollEpochs.get(fakeJob2.id) || 0) + 1;
+                      videoPollEpochs.set(fakeJob2.id, myEpoch2);
+                      await _handleVideoJobTerminal({
+                        ...fakeJob2,
+                        status: 'interrupted',
+                        error: '视频接口密钥变更，请重试恢复',
+                        errorCategory: 'config',
+                      }, myEpoch2);
+                      const toastText = document.querySelector('#app-toast')?.textContent || '';
+                      const toastAction = document.querySelector('#app-toast')?.textContent?.includes('去查看') ? '去查看' : '';
+
+                      setSessionError('s_rainy', null);
+                      renderErrorDiagnosticCard();
+                      state.activeSessionId = origSid;
+                      return { interruptedRunning, errObj, cardHidden, cardText, toastText, toastAction, stillTracked, longRunning };
+                    }"""
+                )
+                self.assertFalse(r3_001["interruptedRunning"])
+                self.assertFalse(r3_001["stillTracked"])
+                self.assertFalse(r3_001["longRunning"])
+                self.assertEqual(r3_001["errObj"]["category"], "config")
+                self.assertIn("视频接口地址已变更", r3_001["errObj"]["message"])
+                self.assertFalse(r3_001["cardHidden"])
+                self.assertIn("视频接口地址已变更", r3_001["cardText"])
+                self.assertIn("视频接口密钥变更", r3_001["toastText"])
+                self.assertEqual(r3_001["toastAction"], "去查看")
+
+                # R3-062, R3-065, R3-066: Video dialog geometry on 390px, 480px, 560px, 720px viewports
+                page.locator("#blank-t2v-btn").click()
+                page.wait_for_function("() => document.querySelector('#video-gen-dialog')?.open === true", timeout=5000)
+                for vw in (720, 560, 480, 390):
+                    page.set_viewport_size({"width": vw, "height": 840})
+                    page.wait_for_timeout(50)
+                    geom = page.evaluate(
+                        """() => {
+                          const dlg = document.querySelector('#video-gen-dialog');
+                          const prov = document.querySelector('#vgen-provider-select');
+                          const model = document.querySelector('#vgen-model-select');
+                          const provField = prov.closest('.vgen-field');
+                          const modelField = model.closest('.vgen-field');
+                          const warnBox = document.querySelector('#vgen-domain-warn');
+                          const warnText = document.querySelector('#vgen-domain-warn-text');
+                          const warnBtn = document.querySelector('#vgen-warn-open-settings-btn');
+                          const seg = document.querySelector('#vgen-mode-seg');
+                          const prevHidden = warnBox.hidden;
+                          const prevTxt = warnText.textContent;
+                          warnText.textContent = '当前视频模型需要配置专属接口地址（例如阿里云百炼或专属代理域名），否则无法正常发起视频任务。';
+                          warnBox.hidden = false;
+                          const dlgR = dlg.getBoundingClientRect();
+                          const provR = prov.getBoundingClientRect();
+                          const modelR = model.getBoundingClientRect();
+                          const btnR = warnBtn.getBoundingClientRect();
+                          const segCs = getComputedStyle(seg);
+                          const res = {
+                            dlgSw: dlg.scrollWidth,
+                            dlgCw: dlg.clientWidth,
+                            provFieldSw: provField.scrollWidth,
+                            provFieldCw: provField.clientWidth,
+                            modelFieldSw: modelField.scrollWidth,
+                            modelFieldCw: modelField.clientWidth,
+                            provRight: provR.right,
+                            modelLeft: modelR.left,
+                            modelRight: modelR.right,
+                            dlgRight: dlgR.right,
+                            btnHeight: btnR.height,
+                            btnWidth: btnR.width,
+                            btnRight: btnR.right,
+                            segRadius: segCs.borderTopLeftRadius,
+                            pickerIconW: getComputedStyle(prov, '::picker-icon').width,
+                          };
+                          warnBox.hidden = prevHidden;
+                          warnText.textContent = prevTxt;
+                          return res;
+                        }"""
+                    )
+                    self.assertLessEqual(geom["dlgSw"], geom["dlgCw"] + 1, f"vw={vw}: {geom}")
+                    self.assertLessEqual(geom["provFieldSw"], geom["provFieldCw"] + 1, f"vw={vw}: {geom}")
+                    self.assertLessEqual(geom["modelFieldSw"], geom["modelFieldCw"] + 1, f"vw={vw}: {geom}")
+                    self.assertLessEqual(geom["provRight"], geom["modelLeft"] + 1, f"vw={vw}: {geom}")
+                    self.assertLessEqual(geom["modelRight"], geom["dlgRight"] + 1, f"vw={vw}: {geom}")
+                    self.assertLess(geom["btnHeight"], 42, f"warn btn collapsed vertically at vw={vw}: {geom}")
+                    self.assertGreater(geom["btnWidth"], 60, f"warn btn too narrow at vw={vw}: {geom}")
+                    self.assertLessEqual(geom["btnRight"], geom["dlgRight"] + 1, f"vw={vw}: {geom}")
+                    self.assertEqual(geom["segRadius"], "16px", f"mini-seg-4 pill radius not overridden at vw={vw}: {geom}")
+
+                page.locator('#video-gen-dialog [data-close-dialog="video-gen-dialog"]').first.click()
+                page.wait_for_function("() => !document.querySelector('#video-gen-dialog')?.open", timeout=5000)
+                page.set_viewport_size({"width": 1280, "height": 860})
+
+                # R3-063: startBlankCreation does NOT supersede terminal refresh, and superseded terminal refresh preserves optimistic run + resyncs
+                held_sess_routes: list[object] = []
+                sess_call_idx = {"n": 0}
+
+                def _intercept_r3_063_sessions(route):
+                    if route.request.method == "GET":
+                        sess_call_idx["n"] += 1
+                        if sess_call_idx["n"] == 1:
+                            held_sess_routes.append(route)
+                            return
+                    route.continue_()
+
+                page.route("**/api/sessions", _intercept_r3_063_sessions)
+                try:
+                    page.evaluate(
+                        """() => {
+                          const job = {
+                            id: 'j_r3_063_img',
+                            sessionId: 's_rainy',
+                            runId: 'r_r3_063_done',
+                            channel: 'local_qwen',
+                            status: 'running',
+                            totalCount: 1,
+                            completedCount: 1,
+                            createdAt: Date.now() / 1000,
+                          };
+                          trackImageJob(job, Date.now());
+                          ensureOptimisticRunInSession(job, { kind: 'single', focus: true });
+                          window._r3_063_termP = _handleImageJobTerminal({ ...job, status: 'completed' }, 1);
+                        }"""
+                    )
+                    dl = _r3_time.monotonic() + 5.0
+                    while len(held_sess_routes) < 1 and _r3_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    self.assertEqual(len(held_sess_routes), 1)
+                    # Click + 新创作 while terminal GET /api/sessions is in flight
+                    new_sid = page.evaluate("async () => { await startBlankCreation(); return state.activeSessionId; }")
+                    self.assertTrue(new_sid)
+                    # Release held terminal GET /api/sessions with a snapshot predating new_sid but containing completed run
+                    snap_with_done = page.evaluate(
+                        """(skipId) => sessions
+                          .filter((s) => s.id !== skipId)
+                          .map((s) => s.id === 's_rainy' ? {
+                            ...s,
+                            runs: [
+                              ...(s.runs || []).filter((r) => !r._optimistic),
+                              { id: 'r_r3_063_done', kind: 'single', items: [{ id: 'w_r3_063_done', image: 'assets/showcase/rainy_store_naiwa.png' }], createdAt: 9999999999 },
+                            ],
+                          } : s)""",
+                        new_sid,
+                    )
+                    held_sess_routes[0].fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({"sessions": snap_with_done}),
+                    )
+                    r3_063_a = page.evaluate(
+                        """async (nsid) => {
+                          await window._r3_063_termP;
+                          const sRainy = sessions.find((s) => s.id === 's_rainy');
+                          const hasDoneRun = Boolean(sRainy?.runs?.some((r) => r.id === 'r_r3_063_done' && (r.items || []).length === 1));
+                          const hasNewSess = sessions.some((s) => s.id === nsid);
+                          const toastText = document.querySelector('#app-toast')?.textContent || '';
+                          return { hasDoneRun, hasNewSess, activeSid: state.activeSessionId, toastText };
+                        }""",
+                        new_sid,
+                    )
+                    self.assertTrue(r3_063_a["hasDoneRun"], r3_063_a)
+                    self.assertTrue(r3_063_a["hasNewSess"], r3_063_a)
+                    self.assertEqual(r3_063_a["activeSid"], new_sid, r3_063_a)
+                    self.assertNotIn("列表刷新失败", r3_063_a["toastText"])
+                finally:
+                    for rt in held_sess_routes:
+                        try:
+                            rt.continue_()
+                        except Exception:
+                            pass
+                    page.unroute("**/api/sessions", _intercept_r3_063_sessions)
+
+                # R3-063 part (b): If terminal GET /api/sessions IS genuinely superseded, keep optimistic run & schedule follow-up refresh without false error toast
+                held_sup: list[object] = []
+                follow_seen = {"n": 0}
+
+                def _intercept_superseded_term(route):
+                    if route.request.method == "GET":
+                        if len(held_sup) == 0:
+                            held_sup.append(route)
+                            return
+                        follow_seen["n"] += 1
+                    route.continue_()
+
+                page.route("**/api/sessions", _intercept_superseded_term)
+                try:
+                    page.evaluate(
+                        """() => {
+                          state.activeSessionId = 's_rainy';
+                          const job = {
+                            id: 'j_r3_063_sup',
+                            sessionId: 's_rainy',
+                            runId: 'r_r3_063_sup',
+                            channel: 'local_qwen',
+                            status: 'running',
+                            totalCount: 1,
+                            completedCount: 1,
+                            createdAt: Date.now() / 1000,
+                          };
+                          trackImageJob(job, Date.now());
+                          ensureOptimisticRunInSession(job, { kind: 'single', focus: true });
+                          window._r3_063_supP = _handleImageJobTerminal({ ...job, status: 'completed' }, 1);
+                        }"""
+                    )
+                    dl = _r3_time.monotonic() + 5.0
+                    while len(held_sup) < 1 and _r3_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    self.assertEqual(len(held_sup), 1)
+                    # Supersede termSessionsSeq while GET /api/sessions is in flight
+                    page.evaluate("() => { const s = nextSessionsSyncSeq(); markSessionsSyncApplied(s); }")
+                    held_sup[0].fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({"sessions": page.evaluate("() => sessions")}),
+                    )
+                    r3_063_b = page.evaluate(
+                        """async () => {
+                          await window._r3_063_supP;
+                          return {
+                            toastText: document.querySelector('#app-toast')?.textContent || '',
+                          };
+                        }"""
+                    )
+                    dl = _r3_time.monotonic() + 5.0
+                    while follow_seen["n"] < 1 and _r3_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    self.assertGreaterEqual(follow_seen["n"], 1, "Superseded terminal refresh did not schedule follow-up GET /api/sessions")
+                    self.assertNotIn("列表刷新失败", r3_063_b["toastText"])
+                finally:
+                    for rt in held_sup:
+                        try:
+                            rt.continue_()
+                        except Exception:
+                            pass
+                    page.unroute("**/api/sessions", _intercept_superseded_term)
+
+                # R3-067: deleteWorkItem mints seq BEFORE await; superseded delete does not overwrite newer sessions & triggers follow-up refresh
+                held_del: list[object] = []
+                del_follow_seen = {"n": 0}
+
+                def _hold_del_work(route):
+                    if route.request.method == "DELETE":
+                        held_del.append(route)
+                        return
+                    route.continue_()
+
+                def _count_del_follow(route):
+                    if route.request.method == "GET":
+                        del_follow_seen["n"] += 1
+                    route.continue_()
+
+                page.route("**/api/works/w_fake_r3_067*", _hold_del_work)
+                page.route("**/api/sessions", _count_del_follow)
+                try:
+                    page.evaluate("() => { window._r3_067_delP = deleteWorkItem('w_fake_r3_067'); }")
+                    dl = _r3_time.monotonic() + 5.0
+                    while len(held_del) < 1 and _r3_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    self.assertEqual(len(held_del), 1)
+                    # Simulate newer sync landing while DELETE is in flight
+                    page.evaluate(
+                        """() => {
+                          const newer = nextSessionsSyncSeq();
+                          markSessionsSyncApplied(newer);
+                          window._r3_067_markerBefore = sessions.map((s) => s.id);
+                        }"""
+                    )
+                    # Stale DELETE response tries to return an empty sessions array
+                    held_del[0].fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({"deleted": True, "sessions": []}),
+                    )
+                    r3_067 = page.evaluate(
+                        """async () => {
+                          await window._r3_067_delP;
+                          return {
+                            notWiped: sessions.length > 0,
+                            deletedMarked: state.deletedWorkIds.has('w_fake_r3_067'),
+                          };
+                        }"""
+                    )
+                    dl = _r3_time.monotonic() + 5.0
+                    while del_follow_seen["n"] < 1 and _r3_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    self.assertTrue(r3_067["notWiped"], "Superseded DELETE response overwrote newer sessions")
+                    self.assertTrue(r3_067["deletedMarked"])
+                    self.assertGreaterEqual(del_follow_seen["n"], 1, "Superseded DELETE did not trigger follow-up refresh")
+                finally:
+                    for rt in held_del:
+                        try:
+                            rt.continue_()
+                        except Exception:
+                            pass
+                    page.unroute("**/api/works/w_fake_r3_067*", _hold_del_work)
+                    page.unroute("**/api/sessions", _count_del_follow)
+
+                # R3-069: #works-batch-delete-btn does NOT clobber switched session B's draft when titles differ
+                held_batch: list[object] = []
+
+                def _hold_batch_del(route):
+                    held_batch.append(route)
+
+                page.route("**/api/works/batch-delete", _hold_batch_del)
+                try:
+                    page.evaluate(
+                        """() => {
+                          const sRainy = sessions.find((s) => s.id === 's_rainy');
+                          const other = sessions.find((s) => s.id !== 's_rainy');
+                          state.activeSessionId = sRainy.id;
+                          loadSessionIntoState(sRainy);
+                          const realWork = getFilteredWorks()[0];
+                          window._r3_069_workId = realWork.id;
+                          state.worksSelectedIds = new Set([realWork.id]);
+                          window._origConfirmR3 = window.confirm;
+                          window.confirm = () => true;
+                          window._r3_069_otherId = other.id;
+                          document.querySelector('#works-batch-delete-btn').click();
+                        }"""
+                    )
+                    dl = _r3_time.monotonic() + 5.0
+                    while len(held_batch) < 1 and _r3_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    self.assertEqual(len(held_batch), 1)
+                    # Switch to session B and edit its composer prompt while batch delete is in flight
+                    page.evaluate(
+                        """() => {
+                          const other = sessions.find((s) => s.id === window._r3_069_otherId);
+                          state.activeSessionId = other.id;
+                          loadSessionIntoState(other);
+                          const inp = document.querySelector('#scene-input');
+                          inp.value = '保留中的新会话草稿文本_R3_069';
+                          state.scene = inp.value;
+                        }"""
+                    )
+                    held_batch[0].fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({"deleted": 1, "sessions": page.evaluate("() => sessions")}),
+                    )
+                    page.wait_for_function("() => !document.querySelector('#works-batch-delete-btn')?.disabled", timeout=5000)
+                    r3_069 = page.evaluate(
+                        """() => {
+                          window.confirm = window._origConfirmR3;
+                          if (window._r3_069_workId) state.deletedWorkIds.delete(window._r3_069_workId);
+                          return {
+                            activeSid: state.activeSessionId,
+                            otherId: window._r3_069_otherId,
+                            sceneVal: document.querySelector('#scene-input')?.value || '',
+                          };
+                        }"""
+                    )
+                    self.assertEqual(r3_069["activeSid"], r3_069["otherId"])
+                    self.assertEqual(r3_069["sceneVal"], "保留中的新会话草稿文本_R3_069")
+                finally:
+                    for rt in held_batch:
+                        try:
+                            rt.continue_()
+                        except Exception:
+                            pass
+                    page.unroute("**/api/works/batch-delete", _hold_batch_del)
+
+                # R3-070: #work-detail-delete-btn does NOT close lightbox if user stepped to another work during delete
+                held_detail_del: list[object] = []
+
+                def _hold_detail_del(route):
+                    if route.request.method == "DELETE":
+                        held_detail_del.append(route)
+                        return
+                    route.continue_()
+
+                page.route("**/api/works/w_detail_a*", _hold_detail_del)
+                try:
+                    page.evaluate(
+                        """() => {
+                          const s = sessions.find((x) => x.id === 's_rainy');
+                          const wA = { id: 'w_detail_a', image: 'assets/showcase/rainy_store_naiwa.png', charName: '大奶蛙', worldName: '测试' };
+                          const wB = { id: 'w_detail_b', image: 'assets/showcase/rainy_store_naiwa.png', charName: '小奶蛙', worldName: '测试' };
+                          s.runs[0].items.push(wA, wB);
+                          openWorkDetail('w_detail_a', ['w_detail_a', 'w_detail_b']);
+                          document.querySelector('#work-detail-delete-btn').click();
+                        }"""
+                    )
+                    dl = _r3_time.monotonic() + 5.0
+                    while len(held_detail_del) < 1 and _r3_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    self.assertEqual(len(held_detail_del), 1)
+                    # Step to Work B while Work A delete is in flight
+                    page.locator("#work-next-btn").click()
+                    page.wait_for_function("() => state.activeDetailWorkId === 'w_detail_b'", timeout=3000)
+                    snap_without_a = page.evaluate(
+                        """() => sessions.map((s) => ({
+                          ...s,
+                          runs: (s.runs || []).map((r) => ({
+                            ...r,
+                            items: (r.items || []).filter((it) => it.id !== 'w_detail_a'),
+                          })),
+                        }))"""
+                    )
+                    held_detail_del[0].fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({"deleted": True, "sessions": snap_without_a}),
+                    )
+                    page.wait_for_function("() => !document.querySelector('#work-detail-delete-btn')?.disabled", timeout=5000)
+                    r3_070 = page.evaluate(
+                        """() => {
+                          const dlg = document.querySelector('#work-detail-dialog');
+                          const open = Boolean(dlg?.open);
+                          const activeId = state.activeDetailWorkId;
+                          if (dlg?.open) dlg.close();
+                          const s = sessions.find((x) => x.id === 's_rainy');
+                          s.runs[0].items = s.runs[0].items.filter((it) => it.id !== 'w_detail_a' && it.id !== 'w_detail_b');
+                          return { open, activeId };
+                        }"""
+                    )
+                    self.assertTrue(r3_070["open"], "Lightbox closed even though user stepped to Work B")
+                    self.assertEqual(r3_070["activeId"], "w_detail_b")
+                finally:
+                    for rt in held_detail_del:
+                        try:
+                            rt.continue_()
+                        except Exception:
+                            pass
+                    page.unroute("**/api/works/w_detail_a*", _hold_detail_del)
+
+                # R3-064 & R3-071: Settings save / folder-pick still sync readiness, clear keys, and show partial-success toast when inspect/probe fails
+                expect_mock_err["flag"] = True
+                orig_settings = page.evaluate("() => ({ ...serverSettings })")
+                orig_env = page.evaluate("() => ({ ...environment })")
+
+                def _fail_inspect(route):
+                    route.fulfill(status=500, content_type="application/json", body='{"error":"inspect down"}')
+
+                def _fail_test_engine(route):
+                    route.fulfill(status=500, content_type="application/json", body='{"error":"probe down"}')
+
+                def _ok_put_settings(route):
+                    if route.request.method == "PUT":
+                        body = json.loads(route.request.post_data or "{}")
+                        merged = {**orig_settings, **body}
+                        if body.get("video_api_key"):
+                            merged["video_api_key_set"] = True
+                            merged.pop("video_api_key", None)
+                        if "ffmpeg_path" in body:
+                            merged["saved_ffmpeg_path"] = body["ffmpeg_path"]
+                        if "local_sdcpp_models_dir" in body:
+                            merged["saved_local_sdcpp_models_dir"] = body["local_sdcpp_models_dir"]
+                        route.fulfill(status=200, content_type="application/json", body=json.dumps(merged))
+                        return
+                    route.continue_()
+
+                page.route("**/api/setup/inspect", _fail_inspect)
+                page.route("**/api/setup/test-engine", _fail_test_engine)
+                page.route("**/api/settings", _ok_put_settings)
+                try:
+                    page.locator("#open-settings-btn").click()
+                    page.wait_for_function("() => document.querySelector('#settings-dialog')?.open === true", timeout=5000)
+
+                    # R3-064: Video settings save with ffmpegChanged + failing /api/setup/inspect
+                    page.evaluate(
+                        """() => {
+                          environment.video_configured = false;
+                          serverSettings.video_api_key_set = false;
+                          serverSettings.saved_ffmpeg_path = '';
+                          document.querySelector('#video-provider-select').value = 'openai_video';
+                          syncVideoSettingsProviderControls({ keepBase: false, keepModel: false });
+                          document.querySelector('#video-url-input').value = 'https://video-relay.example.com/v1';
+                          document.querySelector('#video-key-input').value = 'sk-r3-064-secret';
+                          document.querySelector('#ffmpeg-path-input').value = 'C:\\\\tools\\\\ffmpeg.exe';
+                          document.querySelector('#save-video-settings-btn').click();
+                        }"""
+                    )
+                    page.wait_for_function("() => !document.querySelector('#save-video-settings-btn')?.disabled", timeout=5000)
+                    r3_064 = page.evaluate(
+                        """() => ({
+                          videoConfigured: Boolean(environment?.video_configured),
+                          keyInputVal: document.querySelector('#video-key-input')?.value || '',
+                          badgeText: document.querySelector('#setting-video-badge')?.textContent || '',
+                          toastText: document.querySelector('#app-toast')?.textContent || '',
+                        })"""
+                    )
+                    self.assertTrue(r3_064["videoConfigured"], r3_064)
+                    self.assertEqual(r3_064["keyInputVal"], "", r3_064)
+                    self.assertEqual(r3_064["badgeText"], "已配置", r3_064)
+                    self.assertIn("已保存视频接口配置", r3_064["toastText"])
+                    self.assertIn("重新检测失败", r3_064["toastText"])
+
+                    # R3-071 (a): Local engine save with failing /api/setup/inspect
+                    page.evaluate("() => { document.querySelector('#save-local-settings-btn').click(); }")
+                    page.wait_for_function("() => !document.querySelector('#save-local-settings-btn')?.disabled", timeout=5000)
+                    r3_071_a = page.evaluate("() => document.querySelector('#app-toast')?.textContent || ''")
+                    self.assertIn("已保存本地引擎设置", r3_071_a)
+                    self.assertIn("重新检测失败", r3_071_a)
+
+                    # R3-071 (b): #browse-sdcpp-models-btn with failing /api/setup/test-engine
+                    page.evaluate(
+                        """() => {
+                          window._origPywvR3 = window.pywebview;
+                          window.pywebview = { api: { pick_folder: async () => 'D:\\\\fake_sdcpp_models' } };
+                          const btn = document.querySelector('#browse-sdcpp-models-btn');
+                          btn.hidden = false;
+                          btn.click();
+                        }"""
+                    )
+                    page.wait_for_function(
+                        "() => (document.querySelector('#app-toast')?.textContent || '').includes('已更新模型权重目录')",
+                        timeout=5000,
+                    )
+                    r3_071_b = page.evaluate(
+                        """() => {
+                          window.pywebview = window._origPywvR3;
+                          return {
+                            toastText: document.querySelector('#app-toast')?.textContent || '',
+                            val: document.querySelector('#local-sdcpp-models-dir-input')?.value || '',
+                          };
+                        }"""
+                    )
+                    self.assertIn("重新检测失败", r3_071_b["toastText"])
+                    self.assertEqual(r3_071_b["val"], r"D:\fake_sdcpp_models")
+                finally:
+                    page.unroute("**/api/setup/inspect", _fail_inspect)
+                    page.unroute("**/api/setup/test-engine", _fail_test_engine)
+                    page.unroute("**/api/settings", _ok_put_settings)
+                    expect_mock_err["flag"] = False
+                    page.evaluate(
+                        "([s, e]) => { serverSettings = s; environment = e; hydrateEngineInputsFromSettings(); hydrateVideoSettingsInputs(); document.querySelector('#settings-dialog')?.close(); }",
+                        [orig_settings, orig_env],
+                    )
+            finally:
+                if ctx is not None:
+                    ctx.close()
+                browser.close()
+
+        self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
+        self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
+        self.assertEqual(failed_reqs, [], f"HTTP >=400 requests: {failed_reqs}")
+
+    def test_round4_p4_regressions(self) -> None:
+        """Round 4 regression suite for r4_pkg04_web_site_docs (R4-014..R4-019, R4-045, R4-046, R4-048)."""
+        import time as _r4_time
+
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        failed_reqs: list[str] = []
+        expect_mock_err = {"flag": False}
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            ctx = None
+            try:
+                ctx = browser.new_context(viewport={"width": 1280, "height": 860}, color_scheme="light")
+                page = ctx.new_page()
+                page.on(
+                    "console",
+                    lambda m: console_errors.append(m.text)
+                    if m.type == "error"
+                    and not (expect_mock_err["flag"] and ("status of 400" in m.text or "status of 500" in m.text))
+                    else None,
+                )
+                page.on("pageerror", lambda e: page_errors.append(str(e)))
+                page.on(
+                    "response",
+                    lambda r: failed_reqs.append(f"{r.status} {r.url}")
+                    if r.status >= 400 and not (expect_mock_err["flag"] and r.status in (400, 500))
+                    else None,
+                )
+                page.goto(self.url, wait_until="networkidle")
+                page.wait_for_function("() => state.bootReady === true", timeout=8000)
+
+                # R4-014: Switching from a playing video run to a multi-image run pauses and resets #stage-video
+                page.route(
+                    "**/data/r4_014_test.mp4",
+                    lambda rt: rt.fulfill(status=200, content_type="video/mp4", body=b""),
+                )
+                try:
+                    r4_014 = page.evaluate(
+                        """() => {
+                          const s = sessions.find((x) => x.id === 's_rainy');
+                          const origRuns = [...(s.runs || [])];
+                          const origIdx = s.activeRunIndex;
+                          const origSid = state.activeSessionId;
+                          s.runs = [
+                            {
+                              id: 'r_r4_014_vid',
+                              kind: 'video',
+                              items: [{ id: 'w_r4_014_vid', mediaType: 'video', video: 'data/r4_014_test.mp4' }],
+                              createdAt: 1,
+                            },
+                            {
+                              id: 'r_r4_014_multi',
+                              kind: 'multi',
+                              items: [
+                                { id: 'w_r4_014_m1', image: 'assets/showcase/rainy_store_naiwa.png' },
+                                { id: 'w_r4_014_m2', image: 'assets/showcase/rainy_store_naiwa.png' },
+                              ],
+                              createdAt: 2,
+                            },
+                          ];
+                          s.activeRunIndex = 0;
+                          state.activeSessionId = s.id;
+                          syncStudioUI();
+                          const vid = document.querySelector('#stage-video');
+                          const beforeHidden = Boolean(vid.hidden);
+                          const beforeSrc = vid.getAttribute('src') || '';
+                          let pauseCount = 0;
+                          let loadCount = 0;
+                          const origPause = vid.pause.bind(vid);
+                          const origLoad = vid.load.bind(vid);
+                          vid.pause = () => { pauseCount += 1; return origPause(); };
+                          vid.load = () => { loadCount += 1; return origLoad(); };
+                          switchRunInActiveSession(1);
+                          const after = {
+                            beforeHidden,
+                            beforeSrc,
+                            pauseCount,
+                            loadCount,
+                            afterHidden: Boolean(vid.hidden),
+                            afterSrc: vid.getAttribute('src'),
+                            afterDataSrc: vid.dataset.currentSrc || '',
+                            singleCardHidden: Boolean(document.querySelector('#single-artwork-card')?.hidden),
+                            batchStageHidden: Boolean(document.querySelector('#batch-artwork-stage')?.hidden),
+                          };
+                          vid.pause = origPause;
+                          vid.load = origLoad;
+                          s.runs = origRuns;
+                          s.activeRunIndex = origIdx;
+                          state.activeSessionId = origSid;
+                          syncStudioUI();
+                          return after;
+                        }"""
+                    )
+                finally:
+                    page.unroute("**/data/r4_014_test.mp4")
+                self.assertFalse(r4_014["beforeHidden"], r4_014)
+                self.assertTrue(r4_014["beforeSrc"], r4_014)
+                self.assertGreaterEqual(r4_014["pauseCount"], 1, r4_014)
+                self.assertGreaterEqual(r4_014["loadCount"], 1, r4_014)
+                self.assertTrue(r4_014["afterHidden"], r4_014)
+                self.assertIsNone(r4_014["afterSrc"], r4_014)
+                self.assertEqual(r4_014["afterDataSrc"], "", r4_014)
+                self.assertTrue(r4_014["singleCardHidden"], r4_014)
+                self.assertFalse(r4_014["batchStageHidden"], r4_014)
+
+                # R4-015: Cloud & Video save handlers keep backup URL input on PUT /api/settings failure and clear only after success
+                expect_mock_err["flag"] = True
+                orig_settings = page.evaluate("() => ({ ...serverSettings })")
+                orig_env = page.evaluate("() => ({ ...environment })")
+                put_mode = {"fail": True, "bodies": []}
+
+                def _mock_put_r4_015(route):
+                    if route.request.method == "PUT":
+                        body = json.loads(route.request.post_data or "{}")
+                        put_mode["bodies"].append(body)
+                        if put_mode["fail"]:
+                            route.fulfill(status=400, content_type="application/json", body='{"error":"模拟参数校验失败"}')
+                            return
+                        merged = {**orig_settings, **body}
+                        if "cloud_api_base" in body and "cloud_backup_base" not in body:
+                            merged["cloud_backup_base"] = ""
+                        if "video_api_base" in body and "video_backup_base" not in body:
+                            merged["video_backup_base"] = ""
+                        route.fulfill(status=200, content_type="application/json", body=json.dumps(merged))
+                        return
+                    route.continue_()
+
+                page.route("**/api/settings", _mock_put_r4_015)
+                try:
+                    page.locator("#open-settings-btn").click()
+                    page.wait_for_function("() => document.querySelector('#settings-dialog')?.open === true", timeout=5000)
+
+                    # Cloud save failure preserves backup input
+                    prev_puts = len(put_mode["bodies"])
+                    page.evaluate(
+                        """() => {
+                          serverSettings.cloud_api_base = 'https://old-cloud.example.com/v1';
+                          serverSettings.cloud_backup_base = 'https://old-cloud-bak.example.com/v1';
+                          hydrateEngineInputsFromSettings();
+                          document.querySelector('#cloud-url-input').value = 'https://new-cloud.example.com/v1';
+                          document.querySelector('#save-engine-settings-btn').click();
+                        }"""
+                    )
+                    dl = _r4_time.monotonic() + 5.0
+                    while len(put_mode["bodies"]) <= prev_puts and _r4_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    page.wait_for_function("() => !document.querySelector('#save-engine-settings-btn')?.disabled", timeout=5000)
+                    cloud_after_fail = page.locator("#cloud-backup-url-input").input_value()
+                    self.assertEqual(cloud_after_fail, "https://old-cloud-bak.example.com/v1")
+                    self.assertNotIn("cloud_backup_base", put_mode["bodies"][-1])
+
+                    # Cloud save success clears backup input
+                    put_mode["fail"] = False
+                    prev_puts = len(put_mode["bodies"])
+                    page.evaluate("() => { document.querySelector('#save-engine-settings-btn').click(); }")
+                    dl = _r4_time.monotonic() + 5.0
+                    while len(put_mode["bodies"]) <= prev_puts and _r4_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    page.wait_for_function("() => !document.querySelector('#save-engine-settings-btn')?.disabled", timeout=5000)
+                    self.assertEqual(page.locator("#cloud-backup-url-input").input_value(), "")
+
+                    # Video save failure preserves backup input
+                    put_mode["fail"] = True
+                    prev_puts = len(put_mode["bodies"])
+                    page.evaluate(
+                        """() => {
+                          serverSettings.video_provider = 'openai_video';
+                          serverSettings.video_api_base = 'https://old-vid.example.com/v1';
+                          serverSettings.video_backup_base = 'https://old-vid-bak.example.com/v1';
+                          serverSettings.video_model = 'sora-2';
+                          hydrateVideoSettingsInputs();
+                          document.querySelector('#video-url-input').value = 'https://new-vid.example.com/v1';
+                          document.querySelector('#save-video-settings-btn').click();
+                        }"""
+                    )
+                    dl = _r4_time.monotonic() + 5.0
+                    while len(put_mode["bodies"]) <= prev_puts and _r4_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    page.wait_for_function("() => !document.querySelector('#save-video-settings-btn')?.disabled", timeout=5000)
+                    vid_after_fail = page.locator("#video-backup-url-input").input_value()
+                    self.assertEqual(vid_after_fail, "https://old-vid-bak.example.com/v1")
+                    self.assertNotIn("video_backup_base", put_mode["bodies"][-1])
+
+                    # Video save success clears backup input
+                    put_mode["fail"] = False
+                    prev_puts = len(put_mode["bodies"])
+                    page.evaluate("() => { document.querySelector('#save-video-settings-btn').click(); }")
+                    dl = _r4_time.monotonic() + 5.0
+                    while len(put_mode["bodies"]) <= prev_puts and _r4_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    page.wait_for_function("() => !document.querySelector('#save-video-settings-btn')?.disabled", timeout=5000)
+                    self.assertEqual(page.locator("#video-backup-url-input").input_value(), "")
+                finally:
+                    page.unroute("**/api/settings", _mock_put_r4_015)
+                    expect_mock_err["flag"] = False
+                    page.evaluate(
+                        "([s, e]) => { serverSettings = s; environment = e; hydrateEngineInputsFromSettings(); hydrateVideoSettingsInputs(); }",
+                        [orig_settings, orig_env],
+                    )
+
+                # R4-016: pollFfmpegInstall hands off to pollLocalInstall when another engine install is running and re-enables buttons on finish
+                install_calls = {"n": 0}
+                held_local_poll: list[object] = []
+
+                def _mock_start_ffmpeg(route):
+                    route.fulfill(status=200, content_type="application/json", body='{"started":true}')
+
+                def _mock_install_status(route):
+                    install_calls["n"] += 1
+                    if install_calls["n"] == 1:
+                        route.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps({
+                                "running": True,
+                                "engine": "qil",
+                                "progressPct": 42,
+                                "stageText": "正在下载千问权重_R4_016",
+                                "downloadedGb": 1.5,
+                            }),
+                        )
+                        return
+                    held_local_poll.append(route)
+
+                page.route("**/api/setup/install-ffmpeg", _mock_start_ffmpeg)
+                page.route("**/api/setup/install-status", _mock_install_status)
+                try:
+                    page.evaluate("() => { state.isLocalInstallRunning = false; document.querySelector('#install-ffmpeg-btn').disabled = false; document.querySelector('#install-ffmpeg-btn').click(); }")
+                    dl = _r4_time.monotonic() + 5.0
+                    while len(held_local_poll) < 1 and _r4_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    self.assertGreaterEqual(len(held_local_poll), 1, "pollFfmpegInstall did not hand off to pollLocalInstall")
+                    mid_state = page.evaluate(
+                        """() => ({
+                          localWrapHidden: Boolean(document.querySelector('#local-install-progress-wrap')?.hidden),
+                          localText: document.querySelector('#local-install-status-text')?.textContent || '',
+                          localCancelHidden: Boolean(document.querySelector('#cancel-local-install-btn')?.hidden),
+                          ffCancelHidden: Boolean(document.querySelector('#cancel-ffmpeg-install-btn')?.hidden),
+                          localBtnDisabled: Boolean(document.querySelector('#install-local-models-btn')?.disabled),
+                          ffBtnDisabled: Boolean(document.querySelector('#install-ffmpeg-btn')?.disabled),
+                        })"""
+                    )
+                    self.assertFalse(mid_state["localWrapHidden"], mid_state)
+                    self.assertIn("正在下载千问权重_R4_016", mid_state["localText"])
+                    self.assertFalse(mid_state["localCancelHidden"], mid_state)
+                    self.assertTrue(mid_state["ffCancelHidden"], mid_state)
+                    self.assertTrue(mid_state["localBtnDisabled"], mid_state)
+                    self.assertTrue(mid_state["ffBtnDisabled"], mid_state)
+
+                    # Complete the handed-off local install poll and verify buttons re-enable
+                    held_local_poll[0].fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({
+                            "running": False,
+                            "engine": "qil",
+                            "status": "cancelled",
+                            "progressPct": 42,
+                            "stageText": "已取消本地安装_R4_016",
+                        }),
+                    )
+                    page.wait_for_function(
+                        "() => !document.querySelector('#install-ffmpeg-btn')?.disabled && !document.querySelector('#install-local-models-btn')?.disabled && state.isLocalInstallRunning === false",
+                        timeout=5000,
+                    )
+                finally:
+                    for rt in held_local_poll:
+                        try:
+                            rt.fulfill(status=200, content_type="application/json", body='{"running":false,"engine":""}')
+                        except Exception:
+                            pass
+                    page.unroute("**/api/setup/install-ffmpeg", _mock_start_ffmpeg)
+                    page.unroute("**/api/setup/install-status", _mock_install_status)
+                    page.evaluate("() => { document.querySelector('#settings-dialog')?.close(); }")
+
+                # R4-017: submitVideoGeneration rejects HTTP 200 {} without bumping seq, clearing session error, or closing dialog
+                def _mock_bad_vid_gen(route):
+                    route.fulfill(status=200, content_type="application/json", body="{}")
+
+                page.route("**/api/video/generate", _mock_bad_vid_gen)
+                try:
+                    r4_017 = page.evaluate(
+                        """async () => {
+                          const prevSettings = { ...serverSettings };
+                          const prevEnv = { ...environment };
+                          serverSettings.video_provider = 'openai_video';
+                          serverSettings.video_api_base = 'https://video-ok.example.com/v1';
+                          serverSettings.video_api_key_set = true;
+                          serverSettings.video_model = 'sora-2';
+                          environment.video_configured = true;
+                          state.activeSessionId = 's_rainy';
+                          setSessionError('s_rainy', {
+                            sessionId: 's_rainy',
+                            category: 'config',
+                            message: '保留的既有错误_R4_017',
+                          });
+                          openVideoGenDialog(null);
+                          const beforeSeq = nextSessionsSyncSeq();
+                          await submitVideoGeneration();
+                          const afterSeq = nextSessionsSyncSeq();
+                          const res = {
+                            dialogOpen: Boolean(document.querySelector('#video-gen-dialog')?.open),
+                            inlineErrHidden: Boolean(document.querySelector('#video-gen-inline-error')?.hidden),
+                            inlineErrText: document.querySelector('#video-gen-inline-error')?.textContent || '',
+                            toastText: document.querySelector('#app-toast')?.textContent || '',
+                            keptErrMsg: getSessionError('s_rainy')?.message || '',
+                            activeVidSize: state.activeVideoJobs.size,
+                            seqDelta: afterSeq - beforeSeq,
+                          };
+                          document.querySelector('#video-gen-dialog')?.close();
+                          setSessionError('s_rainy', null);
+                          renderErrorDiagnosticCard();
+                          serverSettings = prevSettings;
+                          environment = prevEnv;
+                          return res;
+                        }"""
+                    )
+                    self.assertTrue(r4_017["dialogOpen"], r4_017)
+                    self.assertFalse(r4_017["inlineErrHidden"], r4_017)
+                    self.assertIn("未返回有效任务编号", r4_017["inlineErrText"])
+                    self.assertIn("未返回有效任务编号", r4_017["toastText"])
+                    self.assertEqual(r4_017["keptErrMsg"], "保留的既有错误_R4_017", r4_017)
+                    self.assertEqual(r4_017["activeVidSize"], 0, r4_017)
+                    self.assertEqual(r4_017["seqDelta"], 1, r4_017)
+                finally:
+                    page.unroute("**/api/video/generate", _mock_bad_vid_gen)
+
+                # R4-018: updateLiveProgressOnly ignores interrupted job, and reload recovery renders interrupted video error on #studio-error-card
+                r4_018_live = page.evaluate(
+                    """() => {
+                      const run = getActiveRun();
+                      const ov = document.querySelector('#gen-progress-overlay');
+                      const stepEl = document.querySelector('#progress-step');
+                      if (ov) ov.hidden = true;
+                      if (stepEl) stepEl.textContent = 'IDLE_STEP';
+                      updateLiveProgressOnly({
+                        id: 'vj_r4_018_live',
+                        jobType: 'video',
+                        runId: run.id,
+                        status: 'interrupted',
+                        stageText: 'SHOULD_NOT_APPEAR',
+                        totalCount: 1,
+                      });
+                      return {
+                        ovHidden: Boolean(ov?.hidden),
+                        stepText: stepEl?.textContent || '',
+                      };
+                    }"""
+                )
+                self.assertTrue(r4_018_live["ovHidden"], r4_018_live)
+                self.assertEqual(r4_018_live["stepText"], "IDLE_STEP", r4_018_live)
+
+                tab_key = page.evaluate("() => TAB_SESSION_STORAGE_KEY")
+                page_r4_018 = ctx.new_page()
+                try:
+                    page_r4_018.on("console", lambda m: console_errors.append(m.text) if m.type == "error" else None)
+                    page_r4_018.on("pageerror", lambda e: page_errors.append(str(e)))
+                    page_r4_018.on("response", lambda r: failed_reqs.append(f"{r.status} {r.url}") if r.status >= 400 else None)
+                    page_r4_018.add_init_script(
+                        f"sessionStorage.setItem({json.dumps(tab_key)}, {json.dumps(json.dumps({'activeSessionId': 's_rainy', 'pendingJobIds': ['vj_r4_018_reload'], 'savedAt': 1}))});"
+                    )
+                    page_r4_018.route(
+                        "**/api/jobs/vj_r4_018_reload",
+                        lambda route: route.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps({
+                                "id": "vj_r4_018_reload",
+                                "jobType": "video",
+                                "sessionId": "s_rainy",
+                                "status": "interrupted",
+                                "stageText": "视频任务已中断_R4_018_阶段文案",
+                            }),
+                        ),
+                    )
+                    page_r4_018.goto(self.url, wait_until="networkidle")
+                    page_r4_018.wait_for_function("() => state.bootReady === true", timeout=8000)
+                    r4_018_boot = page_r4_018.evaluate(
+                        """() => ({
+                          cardHidden: Boolean(document.querySelector('#studio-error-card')?.hidden),
+                          badge: document.querySelector('#studio-error-badge')?.textContent || '',
+                          msg: document.querySelector('#studio-error-msg')?.textContent || '',
+                          activeVidSize: state.activeVideoJobs.size,
+                        })"""
+                    )
+                    self.assertFalse(r4_018_boot["cardHidden"], r4_018_boot)
+                    self.assertEqual(r4_018_boot["badge"], "配置有误", r4_018_boot)
+                    self.assertIn("视频任务已中断_R4_018_阶段文案", r4_018_boot["msg"])
+                    self.assertEqual(r4_018_boot["activeVidSize"], 0, r4_018_boot)
+                finally:
+                    page_r4_018.close()
+
+                # R4-019: Caption drag hitbox ignores Alt/Ctrl/Meta+Arrow while plain Arrow still nudges
+                r4_019 = page.evaluate(
+                    """async () => {
+                      const s = sessions.find((x) => x.id === 's_rainy');
+                      const w = (s?.runs || []).flatMap((r) => r.items || []).find((it) => !isVideoWork(it));
+                      openPostCaptionFor(w.id);
+                      state.postCapDraft.style = 'top_white';
+                      state.postCapDraft.text = '快捷键测试';
+                      state.postCapDraft.posX = 0.5;
+                      state.postCapDraft.posY = 0.5;
+                      renderCaptionHitboxes([{ layerIndex: 0, draggable: true, x: 0.2, y: 0.2, w: 0.4, h: 0.15, mx: 0.02, my: 0.02 }]);
+                      const btn = document.querySelector('#post-caption-hitboxes button');
+                      btn.focus();
+                      const fire = (init) => {
+                        const ev = new KeyboardEvent('keydown', { bubbles: true, cancelable: true, ...init });
+                        btn.dispatchEvent(ev);
+                        return ev.defaultPrevented;
+                      };
+                      const altPrevented = fire({ key: 'ArrowLeft', altKey: true });
+                      const ctrlPrevented = fire({ key: 'ArrowRight', ctrlKey: true });
+                      const metaPrevented = fire({ key: 'ArrowUp', metaKey: true });
+                      const posAfterMods = { x: state.postCapDraft.posX, y: state.postCapDraft.posY };
+                      const plainPrevented = fire({ key: 'ArrowLeft' });
+                      const posAfterPlain = { x: state.postCapDraft.posX, y: state.postCapDraft.posY };
+                      document.querySelector('#post-caption-dialog')?.close();
+                      releaseCaptionDialogMemory();
+                      return { altPrevented, ctrlPrevented, metaPrevented, posAfterMods, plainPrevented, posAfterPlain };
+                    }"""
+                )
+                self.assertFalse(r4_019["altPrevented"], r4_019)
+                self.assertFalse(r4_019["ctrlPrevented"], r4_019)
+                self.assertFalse(r4_019["metaPrevented"], r4_019)
+                self.assertEqual(r4_019["posAfterMods"], {"x": 0.5, "y": 0.5}, r4_019)
+                self.assertTrue(r4_019["plainPrevented"], r4_019)
+                self.assertLess(r4_019["posAfterPlain"]["x"], 0.5, r4_019)
+
+                # R4-045: Superseded terminal refresh awaits follow-up; genuine failure warns & cleans up optimistic run, newer-sync win returns true without false warning
+                expect_mock_err["flag"] = True
+                r4_045_held: list[object] = []
+                r4_045_mode = {"failFollow": True}
+
+                def _mock_r4_045_sessions(route):
+                    if route.request.method == "GET":
+                        if len(r4_045_held) == 0:
+                            r4_045_held.append(route)
+                            return
+                        if r4_045_mode["failFollow"]:
+                            route.fulfill(status=500, content_type="application/json", body='{"error":"follow-up down"}')
+                            return
+                        r4_045_held.append(route)
+                        return
+                    route.continue_()
+
+                page.route("**/api/sessions", _mock_r4_045_sessions)
+                try:
+                    # (a) Image terminal superseded + follow-up 500
+                    page.evaluate(
+                        """() => {
+                          toastItems.splice(0).forEach((t) => clearTimeout(t.timer));
+                          _renderToastStack();
+                          state.activeSessionId = 's_rainy';
+                          const job = { id: 'j_r4_045_img', sessionId: 's_rainy', runId: 'r_r4_045_img', channel: 'local_qwen', status: 'running', totalCount: 1, completedCount: 1, createdAt: Date.now() / 1000 };
+                          trackImageJob(job, Date.now());
+                          ensureOptimisticRunInSession(job, { kind: 'single', focus: true });
+                          window._r4_045_imgP = _handleImageJobTerminal({ ...job, status: 'completed' }, 1);
+                        }"""
+                    )
+                    dl = _r4_time.monotonic() + 5.0
+                    while len(r4_045_held) < 1 and _r4_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    page.evaluate("() => { markSessionsSyncApplied(nextSessionsSyncSeq()); }")
+                    r4_045_held[0].fulfill(status=200, content_type="application/json", body=json.dumps({"sessions": page.evaluate("() => sessions")}))
+                    r4_045_img = page.evaluate(
+                        """async () => {
+                          await window._r4_045_imgP;
+                          const s = sessions.find((x) => x.id === 's_rainy');
+                          return {
+                            toast: document.querySelector('#app-toast')?.textContent || '',
+                            optStillExists: Boolean(s?.runs?.some((r) => r.id === 'r_r4_045_img')),
+                          };
+                        }"""
+                    )
+                    self.assertIn("列表刷新失败，请稍后刷新查看", r4_045_img["toast"])
+                    self.assertFalse(r4_045_img["optStillExists"], r4_045_img)
+
+                    # (b) Video terminal superseded + follow-up 500
+                    r4_045_held.clear()
+                    page.evaluate(
+                        """() => {
+                          toastItems.splice(0).forEach((t) => clearTimeout(t.timer));
+                          _renderToastStack();
+                          state.activeSessionId = 's_rainy';
+                          const vj = { id: 'vj_r4_045_vid', jobType: 'video', sessionId: 's_rainy', runId: 'r_r4_045_vid', status: 'running', createdAt: Date.now() / 1000 };
+                          trackVideoJob(vj, Date.now());
+                          ensureOptimisticRunInSession(vj, { kind: 'video', focus: true });
+                          const ep = (videoPollEpochs.get(vj.id) || 0) + 1;
+                          videoPollEpochs.set(vj.id, ep);
+                          window._r4_045_vidP = _handleVideoJobTerminal({ ...vj, status: 'completed' }, ep);
+                        }"""
+                    )
+                    dl = _r4_time.monotonic() + 5.0
+                    while len(r4_045_held) < 1 and _r4_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    page.evaluate("() => { markSessionsSyncApplied(nextSessionsSyncSeq()); }")
+                    r4_045_held[0].fulfill(status=200, content_type="application/json", body=json.dumps({"sessions": page.evaluate("() => sessions")}))
+                    r4_045_vid = page.evaluate(
+                        """async () => {
+                          await window._r4_045_vidP;
+                          const s = sessions.find((x) => x.id === 's_rainy');
+                          return {
+                            toast: document.querySelector('#app-toast')?.textContent || '',
+                            optStillExists: Boolean(s?.runs?.some((r) => r.id === 'r_r4_045_vid')),
+                          };
+                        }"""
+                    )
+                    self.assertIn("视频已生成完毕", r4_045_vid["toast"])
+                    self.assertIn("列表刷新失败，请稍后刷新查看", r4_045_vid["toast"])
+                    self.assertFalse(r4_045_vid["optStillExists"], r4_045_vid)
+
+                    # (c) Follow-up superseded by newer applied sync returns true (no false warning)
+                    r4_045_held.clear()
+                    r4_045_mode["failFollow"] = False
+                    page.evaluate("() => { window._r4_045_followP = scheduleFollowUpSessionsRefresh(); }")
+                    dl = _r4_time.monotonic() + 5.0
+                    while len(r4_045_held) < 1 and _r4_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    page.evaluate("() => { markSessionsSyncApplied(nextSessionsSyncSeq()); }")
+                    r4_045_held[0].fulfill(status=200, content_type="application/json", body=json.dumps({"sessions": page.evaluate("() => sessions")}))
+                    follow_sup_ok = page.evaluate("async () => await window._r4_045_followP")
+                    self.assertTrue(follow_sup_ok, "Superseded follow-up should return true when newer snapshot already won")
+                finally:
+                    for rt in r4_045_held:
+                        try:
+                            rt.continue_()
+                        except Exception:
+                            pass
+                    page.unroute("**/api/sessions", _mock_r4_045_sessions)
+                    expect_mock_err["flag"] = False
+
+                # R4-046: Superseded deleteWorkItem / deleteRun / batch-delete / trash restore await follow-up, exclude deleted run, and warn on follow-up failure
+                expect_mock_err["flag"] = True
+                held_mut: list[object] = []
+
+                def _fail_follow_sessions(route):
+                    if route.request.method == "GET":
+                        route.fulfill(status=500, content_type="application/json", body='{"error":"sessions down"}')
+                        return
+                    route.continue_()
+
+                page.route("**/api/sessions", _fail_follow_sessions)
+                # (a) deleteWorkItem superseded + follow-up failure
+                page.route("**/api/works/w_r4_046_del*", lambda rt: held_mut.append(rt) if rt.request.method == "DELETE" else rt.continue_())
+                try:
+                    page.evaluate("() => { toastItems.splice(0).forEach((t) => clearTimeout(t.timer)); _renderToastStack(); window._r4_046_wP = deleteWorkItem('w_r4_046_del'); }")
+                    dl = _r4_time.monotonic() + 5.0
+                    while len(held_mut) < 1 and _r4_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    page.evaluate("() => { markSessionsSyncApplied(nextSessionsSyncSeq()); }")
+                    held_mut[0].fulfill(status=200, content_type="application/json", body=json.dumps({"deleted": True, "sessions": []}))
+                    toast_w = page.evaluate("async () => { await window._r4_046_wP; return document.querySelector('#app-toast')?.textContent || ''; }")
+                    self.assertIn("列表刷新失败，请稍后刷新查看", toast_w)
+                finally:
+                    held_mut.clear()
+                    page.unroute("**/api/works/w_r4_046_del*")
+
+                # (b) deleteCurrentRun superseded + follow-up failure excludes deletingRunId so switchRunInActiveSession cannot re-select it, and clears pending session
+                page.route("**/api/sessions/s_r4_046_pend/runs/r_r4_046_del", lambda rt: held_mut.append(rt) if rt.request.method == "DELETE" else rt.continue_())
+                try:
+                    page.evaluate(
+                        """() => {
+                          toastItems.splice(0).forEach((t) => clearTimeout(t.timer));
+                          _renderToastStack();
+                          const pSess = {
+                            id: 's_r4_046_pend',
+                            title: '待删版本会话',
+                            activeRunIndex: 1,
+                            runs: [
+                              { id: 'r_r4_046_keep', kind: 'single', items: [{ id: 'w_r4_046_keep', image: 'assets/showcase/rainy_store_naiwa.png' }], createdAt: 1 },
+                              { id: 'r_r4_046_del', kind: 'single', items: [{ id: 'w_r4_046_delrun', image: 'assets/showcase/rainy_store_naiwa.png' }], createdAt: 2 },
+                            ],
+                          };
+                          registerPendingLocalSession(pSess);
+                          sessions.unshift(pSess);
+                          state.activeSessionId = pSess.id;
+                          syncStudioUI();
+                          document.querySelector('#delete-run-btn').click();
+                        }"""
+                    )
+                    dl = _r4_time.monotonic() + 5.0
+                    while len(held_mut) < 1 and _r4_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    page.evaluate("() => { markSessionsSyncApplied(nextSessionsSyncSeq()); }")
+                    # Response omits s_r4_046_pend so pending session should also be cleared (R4-048)
+                    held_mut[0].fulfill(status=200, content_type="application/json", body=json.dumps({"deleted": True, "sessions": []}))
+                    page.wait_for_function("() => !document.querySelector('#delete-run-btn')?.disabled", timeout=5000)
+                    r4_046_run = page.evaluate(
+                        """() => {
+                          const res = {
+                            activeRunId: getActiveRun()?.id || '',
+                            toast: document.querySelector('#app-toast')?.textContent || '',
+                            pendingStillHas: _pendingLocalSessions.has('s_r4_046_pend'),
+                          };
+                          sessions = sessions.filter((s) => s.id !== 's_r4_046_pend');
+                          state.activeSessionId = 's_rainy';
+                          syncStudioUI();
+                          return res;
+                        }"""
+                    )
+                    self.assertNotEqual(r4_046_run["activeRunId"], "r_r4_046_del", r4_046_run)
+                    self.assertEqual(r4_046_run["activeRunId"], "r_r4_046_keep", r4_046_run)
+                    self.assertIn("列表刷新失败，请稍后刷新查看", r4_046_run["toast"])
+                    self.assertFalse(r4_046_run["pendingStillHas"], r4_046_run)
+                finally:
+                    held_mut.clear()
+                    page.unroute("**/api/sessions/s_r4_046_pend/runs/r_r4_046_del")
+
+                # (c) #works-batch-delete-btn superseded + follow-up failure
+                page.route("**/api/works/batch-delete", lambda rt: held_mut.append(rt))
+                try:
+                    page.evaluate(
+                        """() => {
+                          toastItems.splice(0).forEach((t) => clearTimeout(t.timer));
+                          _renderToastStack();
+                          const realWork = getFilteredWorks()[0];
+                          window._r4_046_bwId = realWork.id;
+                          state.worksSelectedIds = new Set([realWork.id]);
+                          window._origConfirmR4 = window.confirm;
+                          window.confirm = () => true;
+                          document.querySelector('#works-batch-delete-btn').click();
+                        }"""
+                    )
+                    dl = _r4_time.monotonic() + 5.0
+                    while len(held_mut) < 1 and _r4_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    page.evaluate("() => { markSessionsSyncApplied(nextSessionsSyncSeq()); }")
+                    held_mut[0].fulfill(status=200, content_type="application/json", body=json.dumps({"deleted": 1, "sessions": page.evaluate("() => sessions")}))
+                    page.wait_for_function("() => !document.querySelector('#works-batch-delete-btn')?.disabled", timeout=5000)
+                    toast_batch = page.evaluate(
+                        """() => {
+                          window.confirm = window._origConfirmR4;
+                          if (window._r4_046_bwId) state.deletedWorkIds.delete(window._r4_046_bwId);
+                          return document.querySelector('#app-toast')?.textContent || '';
+                        }"""
+                    )
+                    self.assertIn("列表刷新失败，请稍后刷新查看", toast_batch)
+                finally:
+                    held_mut.clear()
+                    page.unroute("**/api/works/batch-delete")
+
+                # (d) Trash restore superseded + follow-up failure
+                page.route(
+                    "**/api/trash",
+                    lambda rt: rt.fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({
+                            "items": [{
+                                "id": "tr_r4_046",
+                                "kind": "work",
+                                "sessionTitle": "测试会话",
+                                "deletedAt": int(_r4_time.time()),
+                                "items": [{"id": "w_r4_046_rest", "image": "assets/showcase/rainy_store_naiwa.png", "label": "已删作品"}],
+                            }]
+                        }),
+                    ),
+                )
+                page.route("**/api/trash/tr_r4_046/restore", lambda rt: held_mut.append(rt))
+                try:
+                    page.evaluate("async () => { toastItems.splice(0).forEach((t) => clearTimeout(t.timer)); _renderToastStack(); switchView('works'); document.querySelector('#trash-panel').hidden = false; await loadTrashItems({ silent: true }); document.querySelector('#trash-list button.pill-btn-accent').click(); }")
+                    dl = _r4_time.monotonic() + 5.0
+                    while len(held_mut) < 1 and _r4_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    page.evaluate("() => { markSessionsSyncApplied(nextSessionsSyncSeq()); }")
+                    held_mut[0].fulfill(status=200, content_type="application/json", body=json.dumps({"restored": True, "sessions": page.evaluate("() => sessions")}))
+                    page.wait_for_function("() => (document.querySelector('#app-toast')?.textContent || '').includes('已恢复到原创作会话')", timeout=5000)
+                    toast_restore = page.evaluate("() => { document.querySelector('#trash-panel').hidden = true; switchView('studio'); return document.querySelector('#app-toast')?.textContent || ''; }")
+                    self.assertIn("列表刷新失败，请稍后刷新查看", toast_restore)
+                finally:
+                    held_mut.clear()
+                    page.unroute("**/api/trash")
+                    page.unroute("**/api/trash/tr_r4_046/restore")
+                    page.unroute("**/api/sessions", _fail_follow_sessions)
+                    expect_mock_err["flag"] = False
+
+                # R4-048: Cross-tab works_deleted sessionIds hint + coalescing evicts deleted pending local session even when local items are empty, while preserving unrelated pending session
+                held_48: list[object] = []
+
+                def _hold_first_48_sessions(route):
+                    if route.request.method == "GET" and len(held_48) == 0:
+                        held_48.append(route)
+                        return
+                    route.continue_()
+
+                page.route("**/api/sessions", _hold_first_48_sessions)
+                try:
+                    page.evaluate(
+                        """() => {
+                          const sGone1 = { id: 's_r4_048_gone_1', title: '新会话A1', runs: [], activeRunIndex: 0 };
+                          const sGone2 = { id: 's_r4_048_gone_2', title: '新会话A2', runs: [], activeRunIndex: 0 };
+                          const sKeep = { id: 's_r4_048_keep', title: '新会话B', runs: [], activeRunIndex: 0 };
+                          registerPendingLocalSession(sGone1);
+                          registerPendingLocalSession(sGone2);
+                          registerPendingLocalSession(sKeep);
+                          sessions.unshift(sKeep, sGone2, sGone1);
+                          // First event holds the drain loop so the next two works_deleted events genuinely coalesce in syncEventQueue
+                          _handleCrossTabSync({
+                            type: 'sessions_changed',
+                            payload: {},
+                            sender: 'other-tab-1',
+                            ts: Date.now(),
+                            seq: 9000,
+                          });
+                        }"""
+                    )
+                    dl = _r4_time.monotonic() + 5.0
+                    while len(held_48) < 1 and _r4_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    coalesced_info = page.evaluate(
+                        """() => {
+                          _handleCrossTabSync({
+                            type: 'works_deleted',
+                            payload: { workIds: ['w_tab_b_1'], sessionIds: ['s_r4_048_gone_1'] },
+                            sender: 'other-tab-1',
+                            ts: Date.now() + 1,
+                            seq: 9001,
+                          });
+                          _handleCrossTabSync({
+                            type: 'works_deleted',
+                            payload: { workIds: ['w_tab_b_2'], sessionIds: ['s_r4_048_gone_2'] },
+                            sender: 'other-tab-1',
+                            ts: Date.now() + 2,
+                            seq: 9002,
+                          });
+                          const wdEntries = syncEventQueue.filter((m) => m.type === 'works_deleted');
+                          return {
+                            queueWdCount: wdEntries.length,
+                            mergedSessionIds: wdEntries[0]?.payload?.sessionIds || [],
+                            mergedWorkIds: wdEntries[0]?.payload?.workIds || [],
+                          };
+                        }"""
+                    )
+                    self.assertEqual(coalesced_info["queueWdCount"], 1, coalesced_info)
+                    self.assertEqual(set(coalesced_info["mergedSessionIds"]), {"s_r4_048_gone_1", "s_r4_048_gone_2"}, coalesced_info)
+                    self.assertEqual(set(coalesced_info["mergedWorkIds"]), {"w_tab_b_1", "w_tab_b_2"}, coalesced_info)
+                    held_48[0].continue_()
+                    r4_048 = page.evaluate(
+                        """async () => {
+                          for (let i = 0; i < 60 && (isSyncQueueDraining || syncEventQueue.length > 0); i++) {
+                            await new Promise((r) => setTimeout(r, 50));
+                          }
+                          const res = {
+                            gone1InSessions: sessions.some((s) => s.id === 's_r4_048_gone_1'),
+                            gone1InPending: _pendingLocalSessions.has('s_r4_048_gone_1'),
+                            gone2InSessions: sessions.some((s) => s.id === 's_r4_048_gone_2'),
+                            gone2InPending: _pendingLocalSessions.has('s_r4_048_gone_2'),
+                            keepInSessions: sessions.some((s) => s.id === 's_r4_048_keep'),
+                            keepInPending: _pendingLocalSessions.has('s_r4_048_keep'),
+                          };
+                          clearPendingLocalSession('s_r4_048_keep');
+                          sessions = sessions.filter((s) => !['s_r4_048_keep', 's_r4_048_gone_1', 's_r4_048_gone_2'].includes(s.id));
+                          return res;
+                        }"""
+                    )
+                    self.assertFalse(r4_048["gone1InSessions"], r4_048)
+                    self.assertFalse(r4_048["gone1InPending"], r4_048)
+                    self.assertFalse(r4_048["gone2InSessions"], r4_048)
+                    self.assertFalse(r4_048["gone2InPending"], r4_048)
+                    self.assertTrue(r4_048["keepInSessions"], r4_048)
+                    self.assertTrue(r4_048["keepInPending"], r4_048)
+                finally:
+                    for rt in held_48:
+                        try:
+                            rt.continue_()
+                        except Exception:
+                            pass
+                    page.unroute("**/api/sessions", _hold_first_48_sessions)
+            finally:
+                if ctx is not None:
+                    ctx.close()
+                browser.close()
+
+        self.assertEqual(console_errors, [], f"Console errors: {console_errors}")
+        self.assertEqual(page_errors, [], f"Page errors: {page_errors}")
+        self.assertEqual(failed_reqs, [], f"HTTP >=400 requests: {failed_reqs}")
+
+    def test_round5_p4_regressions(self) -> None:
+        """Round 5 regression suite for r5_pkg04_web_site_docs (R5-015, R5-040)."""
+        import time as _r5_time
+
+        console_errors: list[str] = []
+        page_errors: list[str] = []
+        failed_reqs: list[str] = []
+        expect_mock_err = {"flag": False}
+
+        with sync_playwright() as p:
+            browser = p.chromium.launch(headless=True)
+            ctx = None
+            try:
+                ctx = browser.new_context(viewport={"width": 1280, "height": 860}, color_scheme="light")
+                page = ctx.new_page()
+                page.on(
+                    "console",
+                    lambda m: console_errors.append(m.text)
+                    if m.type == "error"
+                    and not (expect_mock_err["flag"] and ("status of 400" in m.text or "status of 500" in m.text))
+                    else None,
+                )
+                page.on("pageerror", lambda e: page_errors.append(str(e)))
+                page.on(
+                    "response",
+                    lambda r: failed_reqs.append(f"{r.status} {r.url}")
+                    if r.status >= 400 and not (expect_mock_err["flag"] and r.status in (400, 500))
+                    else None,
+                )
+                page.goto(self.url, wait_until="networkidle")
+                page.wait_for_function("() => state.bootReady === true", timeout=8000)
+
+                # R5-015: Install-status probe failure re-enables both install buttons while keeping isLocalInstallRunning=true,
+                # and ensureBackgroundInstallWatcher re-enables both buttons when background install finishes.
+                expect_mock_err["flag"] = True
+                probe_mode = {"state": "fail", "local_post_hits": 0, "ff_post_hits": 0}
+                held_polls: list[object] = []
+
+                def _r5_015_status(route):
+                    st = probe_mode["state"]
+                    if st == "fail":
+                        route.fulfill(status=500, content_type="application/json", body='{"error":"probe failed"}')
+                    elif st == "running_then_hold":
+                        probe_mode["state"] = "hold"
+                        route.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps({
+                                "running": True,
+                                "engine": "qil",
+                                "progressPct": 25,
+                                "stageText": "正在下载_R5_015",
+                                "downloadedGb": 0.8,
+                            }),
+                        )
+                    elif st == "hold":
+                        held_polls.append(route)
+                    elif st == "bg_done":
+                        route.fulfill(
+                            status=200,
+                            content_type="application/json",
+                            body=json.dumps({
+                                "running": False,
+                                "engine": "qil",
+                                "status": "cancelled",
+                                "progressPct": 25,
+                                "stageText": "后台安装已结束_R5_015",
+                            }),
+                        )
+                    else:
+                        route.fulfill(status=200, content_type="application/json", body='{"running":false,"status":"idle"}')
+
+                def _r5_015_local_post(route):
+                    probe_mode["local_post_hits"] += 1
+                    route.fulfill(status=200, content_type="application/json", body='{"started":true}')
+
+                def _r5_015_ff_post(route):
+                    probe_mode["ff_post_hits"] += 1
+                    route.fulfill(status=200, content_type="application/json", body='{"started":true}')
+
+                page.route("**/api/setup/install-status", _r5_015_status)
+                page.route("**/api/setup/install-local", _r5_015_local_post)
+                page.route("**/api/setup/install-ffmpeg", _r5_015_ff_post)
+                try:
+                    # (a) #install-local-models-btn probe failure re-enables both buttons and keeps state.isLocalInstallRunning=true
+                    page.evaluate(
+                        """() => {
+                          toastItems.splice(0).forEach((t) => clearTimeout(t.timer));
+                          _renderToastStack();
+                          document.querySelector('#settings-dialog')?.showModal?.();
+                          state.isLocalInstallRunning = true;
+                          syncInstallButtonsState(false);
+                          document.querySelector('#install-local-models-btn').click();
+                        }"""
+                    )
+                    page.wait_for_function(
+                        "() => (document.querySelector('#app-toast')?.textContent || '').includes('无法确认当前安装状态')",
+                        timeout=5000,
+                    )
+                    r5_015_a = page.evaluate(
+                        """() => ({
+                          localDisabled: Boolean(document.querySelector('#install-local-models-btn')?.disabled),
+                          ffDisabled: Boolean(document.querySelector('#install-ffmpeg-btn')?.disabled),
+                          isRunning: Boolean(state.isLocalInstallRunning),
+                        })"""
+                    )
+                    self.assertFalse(r5_015_a["localDisabled"], r5_015_a)
+                    self.assertFalse(r5_015_a["ffDisabled"], r5_015_a)
+                    self.assertTrue(r5_015_a["isRunning"], r5_015_a)
+                    self.assertEqual(probe_mode["local_post_hits"], 0)
+
+                    # (b) #install-ffmpeg-btn probe failure also re-enables both buttons and keeps state.isLocalInstallRunning=true
+                    page.evaluate(
+                        """() => {
+                          toastItems.splice(0).forEach((t) => clearTimeout(t.timer));
+                          _renderToastStack();
+                          document.querySelector('#install-ffmpeg-btn').click();
+                        }"""
+                    )
+                    page.wait_for_function(
+                        "() => (document.querySelector('#app-toast')?.textContent || '').includes('无法确认当前安装状态')",
+                        timeout=5000,
+                    )
+                    r5_015_b = page.evaluate(
+                        """() => ({
+                          localDisabled: Boolean(document.querySelector('#install-local-models-btn')?.disabled),
+                          ffDisabled: Boolean(document.querySelector('#install-ffmpeg-btn')?.disabled),
+                          isRunning: Boolean(state.isLocalInstallRunning),
+                        })"""
+                    )
+                    self.assertFalse(r5_015_b["localDisabled"], r5_015_b)
+                    self.assertFalse(r5_015_b["ffDisabled"], r5_015_b)
+                    self.assertTrue(r5_015_b["isRunning"], r5_015_b)
+                    self.assertEqual(probe_mode["ff_post_hits"], 0)
+
+                    # (c) Retry when install-status recovers to running=true attaches poll without POSTing a duplicate install
+                    probe_mode["state"] = "running_then_hold"
+                    page.evaluate(
+                        """() => {
+                          toastItems.splice(0).forEach((t) => clearTimeout(t.timer));
+                          _renderToastStack();
+                          document.querySelector('#install-local-models-btn').click();
+                        }"""
+                    )
+                    dl = _r5_time.monotonic() + 5.0
+                    while len(held_polls) < 1 and _r5_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    self.assertGreaterEqual(len(held_polls), 1, "Retry click did not attach pollLocalInstall")
+                    r5_015_c = page.evaluate(
+                        """() => ({
+                          localDisabled: Boolean(document.querySelector('#install-local-models-btn')?.disabled),
+                          ffDisabled: Boolean(document.querySelector('#install-ffmpeg-btn')?.disabled),
+                          toast: document.querySelector('#app-toast')?.textContent || '',
+                        })"""
+                    )
+                    self.assertTrue(r5_015_c["localDisabled"], r5_015_c)
+                    self.assertTrue(r5_015_c["ffDisabled"], r5_015_c)
+                    self.assertIn("已有本地组件安装任务正在运行", r5_015_c["toast"])
+                    self.assertEqual(probe_mode["local_post_hits"], 0)
+                    held_polls.pop(0).fulfill(
+                        status=200,
+                        content_type="application/json",
+                        body=json.dumps({
+                            "running": False,
+                            "engine": "qil",
+                            "status": "cancelled",
+                            "progressPct": 25,
+                            "stageText": "已取消_R5_015",
+                        }),
+                    )
+                    page.wait_for_function(
+                        "() => !document.querySelector('#install-local-models-btn')?.disabled && !document.querySelector('#install-ffmpeg-btn')?.disabled && state.isLocalInstallRunning === false",
+                        timeout=5000,
+                    )
+
+                    # (d) ensureBackgroundInstallWatcher re-enables both install buttons when background install ends
+                    probe_mode["state"] = "bg_done"
+                    page.evaluate(
+                        """() => {
+                          document.querySelector('#settings-dialog')?.close?.();
+                          stopBackgroundInstallWatcher();
+                          state.isLocalInstallRunning = true;
+                          syncInstallButtonsState(true);
+                          ensureBackgroundInstallWatcher();
+                        }"""
+                    )
+                    page.wait_for_function(
+                        "() => state.isLocalInstallRunning === false && !document.querySelector('#install-local-models-btn')?.disabled && !document.querySelector('#install-ffmpeg-btn')?.disabled",
+                        timeout=8000,
+                    )
+                finally:
+                    for rt in held_polls:
+                        try:
+                            rt.fulfill(status=200, content_type="application/json", body='{"running":false,"status":"idle"}')
+                        except Exception:
+                            pass
+                    page.unroute("**/api/setup/install-status", _r5_015_status)
+                    page.unroute("**/api/setup/install-local", _r5_015_local_post)
+                    page.unroute("**/api/setup/install-ffmpeg", _r5_015_ff_post)
+                    page.evaluate("() => { stopBackgroundInstallWatcher(); state.isLocalInstallRunning = false; syncInstallButtonsState(false); document.querySelector('#settings-dialog')?.close?.(); }")
+                    expect_mock_err["flag"] = False
+
+                # R5-040: Superseded single/batch delete with follow-up failure (or missing res.sessions)
+                # removes deleted works locally from sessions, Studio stage, and Works gallery while preserving empty runs.
+                expect_mock_err["flag"] = True
+                held_del: list[object] = []
+
+                def _r5_040_fail_sessions(route):
+                    if route.request.method == "GET":
+                        route.fulfill(status=500, content_type="application/json", body='{"error":"sessions down"}')
+                        return
+                    route.continue_()
+
+                page.route("**/api/sessions", _r5_040_fail_sessions)
+                page.route("**/api/works/w_r5_040_solo*", lambda rt: held_del.append(rt) if rt.request.method == "DELETE" else rt.continue_())
+                page.route(
+                    "**/api/works/w_r5_040_m1*",
+                    lambda rt: rt.fulfill(status=200, content_type="application/json", body=json.dumps({"deleted": True}))
+                    if rt.request.method == "DELETE"
+                    else rt.continue_(),
+                )
+                page.route("**/api/works/batch-delete", lambda rt: held_del.append(rt))
+                try:
+                    # (a) Single delete superseded + follow-up failure removes work & emptied run, clamps activeRunIndex, preserves pre-existing empty run
+                    page.evaluate(
+                        """() => {
+                          toastItems.splice(0).forEach((t) => clearTimeout(t.timer));
+                          _renderToastStack();
+                          const s = {
+                            id: 's_r5_040_single',
+                            title: 'R5单删会话',
+                            activeRunIndex: 2,
+                            runs: [
+                              { id: 'r_r5_040_empty', kind: 'single', items: [], createdAt: 1 },
+                              {
+                                id: 'r_r5_040_multi',
+                                kind: 'multi',
+                                items: [
+                                  { id: 'w_r5_040_m1', image: 'assets/showcase/rainy_store_naiwa.png' },
+                                  { id: 'w_r5_040_m2', image: 'assets/showcase/rainy_store_naiwa.png' },
+                                ],
+                                createdAt: 2,
+                              },
+                              {
+                                id: 'r_r5_040_solo',
+                                kind: 'single',
+                                items: [{ id: 'w_r5_040_solo', image: 'assets/showcase/rainy_store_naiwa.png' }],
+                                createdAt: 3,
+                              },
+                            ],
+                          };
+                          sessions.unshift(s);
+                          state.activeSessionId = s.id;
+                          switchView('works');
+                          renderWorksView();
+                          window._r5_040_singleP = deleteWorkItem('w_r5_040_solo');
+                        }"""
+                    )
+                    dl = _r5_time.monotonic() + 5.0
+                    while len(held_del) < 1 and _r5_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    page.evaluate("() => { markSessionsSyncApplied(nextSessionsSyncSeq()); }")
+                    held_del.pop(0).fulfill(status=200, content_type="application/json", body=json.dumps({"deleted": True, "sessions": []}))
+                    r5_040_a = page.evaluate(
+                        """async () => {
+                          await window._r5_040_singleP;
+                          const s = sessions.find((x) => x.id === 's_r5_040_single');
+                          return {
+                            toast: document.querySelector('#app-toast')?.textContent || '',
+                            workStillInAll: getAllWorks().some((w) => w.id === 'w_r5_040_solo'),
+                            workCardInDom: Boolean(document.querySelector('[data-work-id="w_r5_040_solo"]')),
+                            runIds: (s?.runs || []).map((r) => r.id),
+                            activeRunIndex: s?.activeRunIndex,
+                          };
+                        }"""
+                    )
+                    self.assertIn("列表刷新失败，请稍后刷新查看", r5_040_a["toast"])
+                    self.assertFalse(r5_040_a["workStillInAll"], r5_040_a)
+                    self.assertFalse(r5_040_a["workCardInDom"], r5_040_a)
+                    self.assertEqual(r5_040_a["runIds"], ["r_r5_040_empty", "r_r5_040_multi"], r5_040_a)
+                    self.assertEqual(r5_040_a["activeRunIndex"], 1, r5_040_a)
+
+                    # (b) Single delete when res.sessions is omitted still removes w_r5_040_m1 while keeping w_r5_040_m2 and r_r5_040_multi
+                    r5_040_b = page.evaluate(
+                        """async () => {
+                          await deleteWorkItem('w_r5_040_m1');
+                          const s = sessions.find((x) => x.id === 's_r5_040_single');
+                          const multiRun = (s?.runs || []).find((r) => r.id === 'r_r5_040_multi');
+                          return {
+                            m1Present: getAllWorks().some((w) => w.id === 'w_r5_040_m1'),
+                            m2Present: getAllWorks().some((w) => w.id === 'w_r5_040_m2'),
+                            multiItemIds: (multiRun?.items || []).map((it) => it.id),
+                            emptyPreserved: (s?.runs || []).some((r) => r.id === 'r_r5_040_empty'),
+                          };
+                        }"""
+                    )
+                    self.assertFalse(r5_040_b["m1Present"], r5_040_b)
+                    self.assertTrue(r5_040_b["m2Present"], r5_040_b)
+                    self.assertEqual(r5_040_b["multiItemIds"], ["w_r5_040_m2"], r5_040_b)
+                    self.assertTrue(r5_040_b["emptyPreserved"], r5_040_b)
+
+                    # (c) Batch delete superseded + follow-up failure removes deleted works from UI and drops emptied non-last session
+                    page.evaluate(
+                        """() => {
+                          toastItems.splice(0).forEach((t) => clearTimeout(t.timer));
+                          _renderToastStack();
+                          const bSess = {
+                            id: 's_r5_040_batch',
+                            title: 'R5批删会话',
+                            activeRunIndex: 0,
+                            runs: [{
+                              id: 'r_r5_040_batch',
+                              kind: 'multi',
+                              items: [
+                                { id: 'w_r5_040_b1', image: 'assets/showcase/rainy_store_naiwa.png' },
+                                { id: 'w_r5_040_b2', image: 'assets/showcase/rainy_store_naiwa.png' },
+                              ],
+                              createdAt: 4,
+                            }],
+                          };
+                          registerPendingLocalSession(bSess);
+                          sessions.unshift(bSess);
+                          state.activeSessionId = bSess.id;
+                          switchView('works');
+                          state.worksSelectedIds = new Set(['w_r5_040_b1', 'w_r5_040_b2']);
+                          renderWorksView();
+                          window._origConfirmR5 = window.confirm;
+                          window.confirm = () => true;
+                          document.querySelector('#works-batch-delete-btn').click();
+                        }"""
+                    )
+                    dl = _r5_time.monotonic() + 5.0
+                    while len(held_del) < 1 and _r5_time.monotonic() < dl:
+                        page.wait_for_timeout(20)
+                    page.evaluate("() => { markSessionsSyncApplied(nextSessionsSyncSeq()); }")
+                    held_del.pop(0).fulfill(status=200, content_type="application/json", body=json.dumps({"deleted": 2, "sessions": []}))
+                    page.wait_for_function("() => !document.querySelector('#works-batch-delete-btn')?.disabled", timeout=5000)
+                    r5_040_c = page.evaluate(
+                        """() => {
+                          window.confirm = window._origConfirmR5;
+                          return {
+                            toast: document.querySelector('#app-toast')?.textContent || '',
+                            b1InAll: getAllWorks().some((w) => w.id === 'w_r5_040_b1'),
+                            b2InAll: getAllWorks().some((w) => w.id === 'w_r5_040_b2'),
+                            b1InDom: Boolean(document.querySelector('[data-work-id="w_r5_040_b1"]')),
+                            b2InDom: Boolean(document.querySelector('[data-work-id="w_r5_040_b2"]')),
+                            sessStillExists: sessions.some((s) => s.id === 's_r5_040_batch'),
+                            pendingStillHas: _pendingLocalSessions.has('s_r5_040_batch'),
+                            activeSessionSwitched: state.activeSessionId !== 's_r5_040_batch',
+                          };
+                        }"""
+                    )
+                    self.assertIn("列表刷新失败，请稍后刷新查看", r5_040_c["toast"])
+                    self.assertFalse(r5_040_c["b1InAll"], r5_040_c)
+                    self.assertFalse(r5_040_c["b2InAll"], r5_040_c)
+                    self.assertFalse(r5_040_c["b1InDom"], r5_040_c)
+                    self.assertFalse(r5_040_c["b2InDom"], r5_040_c)
+                    self.assertFalse(r5_040_c["sessStillExists"], r5_040_c)
+                    self.assertFalse(r5_040_c["pendingStillHas"], r5_040_c)
+                    self.assertTrue(r5_040_c["activeSessionSwitched"], r5_040_c)
+
+                    # (d) Last remaining session becomes empty canvas (runs=[], activeRunIndex=0)
+                    r5_040_d = page.evaluate(
+                        """() => {
+                          const saved = sessions;
+                          sessions = [{
+                            id: 's_r5_040_last',
+                            title: '最后会话',
+                            activeRunIndex: 0,
+                            runs: [{
+                              id: 'r_r5_040_last',
+                              kind: 'single',
+                              items: [{ id: 'w_r5_040_last', image: 'assets/showcase/rainy_store_naiwa.png' }],
+                              createdAt: 5,
+                            }],
+                          }];
+                          const removed = excludeDeletedWorksLocally(['w_r5_040_last']);
+                          const res = {
+                            removed,
+                            sessCount: sessions.length,
+                            sessId: sessions[0]?.id,
+                            runsLen: sessions[0]?.runs?.length,
+                            activeRunIndex: sessions[0]?.activeRunIndex,
+                          };
+                          sessions = saved.filter((s) => s.id !== 's_r5_040_single' && s.id !== 's_r5_040_batch');
+                          ['w_r5_040_solo', 'w_r5_040_m1', 'w_r5_040_b1', 'w_r5_040_b2'].forEach((id) => state.deletedWorkIds.delete(id));
+                          state.activeSessionId = 's_rainy';
+                          switchView('studio');
+                          syncStudioUI();
+                          return res;
+                        }"""
+                    )
+                    self.assertEqual(r5_040_d["removed"], 1, r5_040_d)
+                    self.assertEqual(r5_040_d["sessCount"], 1, r5_040_d)
+                    self.assertEqual(r5_040_d["sessId"], "s_r5_040_last", r5_040_d)
+                    self.assertEqual(r5_040_d["runsLen"], 0, r5_040_d)
+                    self.assertEqual(r5_040_d["activeRunIndex"], 0, r5_040_d)
+                finally:
+                    held_del.clear()
+                    page.unroute("**/api/works/w_r5_040_solo*")
+                    page.unroute("**/api/works/w_r5_040_m1*")
+                    page.unroute("**/api/works/batch-delete")
+                    page.unroute("**/api/sessions", _r5_040_fail_sessions)
+                    expect_mock_err["flag"] = False
             finally:
                 if ctx is not None:
                     ctx.close()

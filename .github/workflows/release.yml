@@ -42,10 +42,10 @@ jobs:
 
       - name: Validate tag matches APP_VERSION
         shell: pwsh
+        env:
+          INPUT_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
         run: |
-          $tag = "${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}"
-          python -c "import sys; from app import APP_VERSION; tag = sys.argv[1]; expected = 'v' + APP_VERSION; assert tag == expected, f'Tag {tag} != {expected}'; print('Tag verified:', tag)" $tag
-          "RELEASE_TAG=$tag" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          python -c "import os, pathlib, re; from app import APP_VERSION; tag = os.environ.get('INPUT_TAG', ''); assert re.fullmatch(r'v\d+\.\d+\.\d+', tag), f'Invalid tag format: {tag!r}'; expected = 'v' + APP_VERSION; assert tag == expected, f'Tag {tag!r} != {expected!r}'; fh = pathlib.Path(os.environ['GITHUB_ENV']).open('a', encoding='utf-8'); fh.write(f'RELEASE_TAG={tag}\n'); fh.close(); print('Tag verified:', tag)"
 
       - name: Run packaging and snapshot tests
         run: python -m unittest tests.test_desktop_packaging tests.test_prompt_snapshot -v

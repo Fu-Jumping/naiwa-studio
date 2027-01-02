@@ -6,12 +6,38 @@
   let _bootstrapListenersReady = false;
   let _updateCheckTimer = null;
 
+  function _resetBootstrapJobState() {
+    if (typeof stopImagePolling === "function") {
+      stopImagePolling();
+    } else if (typeof stopSingleImagePoll === "function" && state.activeImageJobs instanceof Map) {
+      for (const jid of [...state.activeImageJobs.keys()]) stopSingleImagePoll(jid);
+    }
+    if (typeof stopVideoPolling === "function") {
+      stopVideoPolling();
+    }
+    if (state.activeImageJobs instanceof Map) state.activeImageJobs.clear();
+    if (state.activeVideoJobs instanceof Map) state.activeVideoJobs.clear();
+    if (state.cancellingJobIds instanceof Set) state.cancellingJobIds.clear();
+    state.activeJob = null;
+    state.jobStartedAt = 0;
+    state.activeVideoJob = null;
+    state.videoJobStartedAt = 0;
+    if (typeof imageJobFailCounts !== "undefined" && imageJobFailCounts instanceof Map) imageJobFailCounts.clear();
+    if (typeof imageJobStartedAts !== "undefined" && imageJobStartedAts instanceof Map) imageJobStartedAts.clear();
+    if (typeof videoJobFailCounts !== "undefined" && videoJobFailCounts instanceof Map) videoJobFailCounts.clear();
+    if (typeof videoJobStartedAts !== "undefined" && videoJobStartedAts instanceof Map) videoJobStartedAts.clear();
+    state.queuedJobIds = [];
+    queuedJobRunIds.clear();
+    queuedJobSessionIds.clear();
+  }
+
   async function init() {
     if (!_bootstrapListenersReady) {
       _bootstrapListenersReady = true;
       setupDialogsAndPopovers();
       bindEvents();
     }
+    _resetBootstrapJobState();
     try {
       const boot = await apiJson("/api/bootstrap");
       if (!boot || !boot.presets) {
@@ -58,8 +84,17 @@
         if ($("#setting-prevent-sleep")) $("#setting-prevent-sleep").checked = serverSettings.prevent_sleep !== false;
         if ($("#setting-update-check")) $("#setting-update-check").checked = serverSettings.update_check_enabled !== false;
         if ($("#setting-auto-yield-light")) $("#setting-auto-yield-light").checked = state.autoYieldLight;
-        $$("#setting-submit-key-seg .mini-seg-btn").forEach((x) => x.classList.toggle("active", x.dataset.submitKey === state.submitKey));
-        $$("#setting-queue-seg .mini-seg-btn").forEach((x) => x.classList.toggle("active", x.dataset.queueMode === (serverSettings.queue_mode || "queue")));
+        $$("#setting-submit-key-seg .mini-seg-btn").forEach((x) => {
+          const active = x.dataset.submitKey === state.submitKey;
+          x.classList.toggle("active", active);
+          x.setAttribute("aria-pressed", String(active));
+        });
+        const initQueueMode = serverSettings.queue_mode || "queue";
+        $$("#setting-queue-seg .mini-seg-btn").forEach((x) => {
+          const active = x.dataset.queueMode === initQueueMode;
+          x.classList.toggle("active", active);
+          x.setAttribute("aria-pressed", String(active));
+        });
       }
 
       renderScenePresetsAndRatios();
@@ -80,7 +115,12 @@
       try {
         const instSt = await apiJson("/api/setup/install-status", { timeoutMs: 8000 });
         state.isLocalInstallRunning = Boolean(instSt && instSt.running);
-        if (state.isLocalInstallRunning) acquireWakeLockIfEnabled();
+        if (state.isLocalInstallRunning) {
+          acquireWakeLockIfEnabled();
+          if (typeof ensureBackgroundInstallWatcher === "function") {
+            ensureBackgroundInstallWatcher();
+          }
+        }
       } catch (_) {}
 
       const tabSnap = typeof loadTabSessionSnapshot === "function" ? loadTabSessionSnapshot() : null;
@@ -111,16 +151,23 @@
               continue;
             }
             if (jInfo.status === "completed") {
-              const targetSess = jInfo.sessionId ? sessions.find((s) => s.id === jInfo.sessionId) : null;
-              const targetRun = targetSess && jInfo.runId
-                ? (targetSess.runs || []).find((r) => r.id === jInfo.runId)
-                : null;
-              const hasResult = Boolean(
-                targetRun &&
-                Array.isArray(targetRun.items) &&
-                targetRun.items.some((it) => !jInfo.jobType || (jInfo.jobType === "video" ? isVideoWork(it) : true))
-              );
-              if (!hasResult) needsFreshSessions = true;
+              if (jInfo.rerollWorkId) {
+                needsFreshSessions = true;
+              } else {
+                const targetSess = jInfo.sessionId ? sessions.find((s) => s.id === jInfo.sessionId) : null;
+                const targetRun = targetSess && jInfo.runId
+                  ? (targetSess.runs || []).find((r) => r.id === jInfo.runId)
+                  : null;
+                const expectedCount = Math.max(1, Number(jInfo.totalCount) || 1);
+                const hasResult = Boolean(
+                  targetRun &&
+                  Array.isArray(targetRun.items) &&
+                  (jInfo.jobType === "video"
+                    ? targetRun.items.some((it) => isVideoWork(it))
+                    : targetRun.items.length >= expectedCount)
+                );
+                if (!hasResult) needsFreshSessions = true;
+              }
             }
             if (Array.isArray(jInfo.conflictsResolved) && jInfo.conflictsResolved.length > 0) {
               setSessionConflict(jInfo.sessionId || tabSnap.activeSessionId, {
@@ -129,11 +176,13 @@
                 payload: {},
               });
             }
-            if (jInfo.status === "failed") {
+            if (jInfo.status === "failed" || jInfo.status === "interrupted") {
               setSessionError(jInfo.sessionId || tabSnap.activeSessionId, {
                 sessionId: jInfo.sessionId || tabSnap.activeSessionId,
-                category: jInfo.errorCategory || "relay",
-                message: jInfo.error || "刷新前提交的任务已失败",
+                category: jInfo.errorCategory || (jInfo.status === "interrupted" ? "config" : "relay"),
+                message: jInfo.error || (jInfo.status === "interrupted"
+                  ? (jInfo.stageText || "视频任务已中断，请检查视频接口配置后重试恢复")
+                  : "刷新前提交的任务已失败"),
                 traceIds: jInfo.traceIds || null,
               });
             }
@@ -156,7 +205,10 @@
 
       const hasActiveJobs = activeImgJobs.length > 0;
       const hasActiveVideoJobs = activeVidJobs.length > 0;
-      const firstActiveAny = activeImgJobs[0] || activeVidJobs[0] || null;
+      const primaryImgJob = hasActiveJobs
+        ? (activeImgJobs.find((j) => j.status === "running") || activeImgJobs[0])
+        : null;
+      const firstActiveAny = primaryImgJob || activeVidJobs[0] || null;
       const targetActiveSess = firstActiveAny?.sessionId
         ? sessions.find((s) => s.id === firstActiveAny.sessionId)
         : null;
@@ -179,15 +231,16 @@
         ? sessions.find((s) => s.id === recoveredTerminalJob.sessionId)
         : null;
 
-      // Reset stale queue state before rebuilding from server snapshot (safe for init retry)
-      state.queuedJobIds = [];
-      queuedJobRunIds.clear();
-      queuedJobSessionIds.clear();
+      // Reset stale job & queue state before rebuilding from server snapshot (safe for init retry)
+      _resetBootstrapJobState();
 
       // Register active image/video jobs and align each active session's activeRunIndex BEFORE first loadSessionIntoState()
       const extraActivePollIds = [];
-      if (hasActiveJobs) {
-        const firstJob = activeImgJobs[0];
+      let primaryImgPollId = null;
+      if (hasActiveJobs && primaryImgJob) {
+        const firstJob = primaryImgJob;
+        primaryImgPollId = firstJob.id;
+        let hasPolledLocal = firstJob.channel !== "cloud_ref";
         if (firstJob.cancelRequested === true) {
           state.cancellingJobIds.add(firstJob.id);
         }
@@ -197,9 +250,16 @@
         if (!firstJob.rerollWorkId && typeof ensureOptimisticRunInSession === "function") {
           ensureOptimisticRunInSession(firstJob, { kind: firstJob.totalCount > 1 ? "multi" : "single", focus: true });
         }
-        for (const extraJob of activeImgJobs.slice(1)) {
+        for (const extraJob of activeImgJobs) {
+          if (extraJob.id === firstJob.id) continue;
           if (extraJob.cancelRequested === true) state.cancellingJobIds.add(extraJob.id);
-          if ((extraJob.channel === "cloud_ref" || extraJob.status === "running") && state.activeImageJobs instanceof Map) {
+          const isLocalExtra = extraJob.channel !== "cloud_ref";
+          const shouldPollExtra =
+            extraJob.channel === "cloud_ref" ||
+            extraJob.status === "running" ||
+            (isLocalExtra && !hasPolledLocal);
+          if (shouldPollExtra && state.activeImageJobs instanceof Map) {
+            if (isLocalExtra) hasPolledLocal = true;
             state.activeImageJobs.set(extraJob.id, extraJob);
             extraActivePollIds.push(extraJob.id);
             if (!extraJob.rerollWorkId && typeof ensureOptimisticRunInSession === "function") {
@@ -209,6 +269,9 @@
             state.queuedJobIds.push(extraJob.id);
             if (extraJob.runId) queuedJobRunIds.set(extraJob.id, extraJob.runId);
             if (extraJob.sessionId) queuedJobSessionIds.set(extraJob.id, extraJob.sessionId);
+            if (!extraJob.rerollWorkId && typeof ensureOptimisticRunInSession === "function") {
+              ensureOptimisticRunInSession(extraJob, { kind: extraJob.totalCount > 1 ? "multi" : "single", focus: false });
+            }
           }
         }
       }
@@ -272,10 +335,10 @@
         if (typeof syncAutoCaptionUI === "function") syncAutoCaptionUI();
       }
 
-      if (hasActiveJobs) {
+      if (hasActiveJobs && primaryImgPollId) {
         acquireWakeLockIfEnabled();
         syncStudioUI();
-        startPollingJob(activeImgJobs[0].id);
+        startPollingJob(primaryImgPollId);
         extraActivePollIds.forEach((jid) => startPollingJob(jid));
       }
       if (hasActiveVideoJobs) {

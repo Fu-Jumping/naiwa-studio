@@ -18,8 +18,9 @@
   async function startBlankCreation() {
     if (isCreatingSession) return false;
     isCreatingSession = true;
-    const ch = getSelectedChars()[0] || characters[0];
     try {
+      const ch = getSelectedChars()[0] || characters[0];
+      if (!ch) return false;
       const newSess = await apiJson("/api/sessions", {
         method: "POST",
         body: JSON.stringify({
@@ -40,11 +41,15 @@
       if (state.activeSessionId && typeof _saveSessionDraftSnapshot === "function") {
         _saveSessionDraftSnapshot(state.activeSessionId);
       }
+      if (typeof registerPendingLocalSession === "function") registerPendingLocalSession(newSess);
       sessions.unshift(newSess);
       state.activeSessionId = newSess.id;
       bumpEnhanceToken();
       state.lastConflictContext = null;
       loadSessionIntoState(newSess);
+      if (typeof broadcastSyncEvent === "function") {
+        broadcastSyncEvent("sessions_changed", { sessionId: newSess.id });
+      }
       return true;
     } finally {
       isCreatingSession = false;
@@ -53,6 +58,140 @@
 
   function isBlankSession(sess) {
     return Boolean(sess) && !(sess.runs || []).some((r) => (r.items || []).length > 0);
+  }
+
+  let _bgInstallWatchTimer = null;
+  let _bgInstallWatchAbort = null;
+  let _bgInstallWatchSeq = 0;
+  let _bgInstallWatchFailCount = 0;
+  let _isDialogInstallPollActive = () => false;
+
+  function _buildDirtySettingsPreserveKeys({ dirtyLocal = false, dirtyCloud = false, dirtyVideo = false, ffDirty = false } = {}) {
+    const preserveKeys = new Set();
+    if (typeof SETTINGS_SECTION_KEYS === "object" && SETTINGS_SECTION_KEYS) {
+      if (dirtyLocal) (SETTINGS_SECTION_KEYS.local || []).forEach((k) => preserveKeys.add(k));
+      if (dirtyCloud) (SETTINGS_SECTION_KEYS.cloud || []).forEach((k) => preserveKeys.add(k));
+      if (dirtyVideo) (SETTINGS_SECTION_KEYS.video || []).forEach((k) => preserveKeys.add(k));
+    }
+    if (ffDirty) preserveKeys.add("saved_ffmpeg_path");
+    return preserveKeys;
+  }
+
+  function _mergeFreshSettingsPreservingInFlight(freshSettings, preserveKeys = null) {
+    if (!freshSettings || typeof freshSettings !== "object") return serverSettings;
+    if (typeof _mergeServerSettingsSafe === "function") {
+      return _mergeServerSettingsSafe(freshSettings, { preserveKeys });
+    }
+    const preserveSet = preserveKeys instanceof Set
+      ? preserveKeys
+      : (Array.isArray(preserveKeys) ? new Set(preserveKeys) : null);
+    const next = assignSafeProps({}, serverSettings);
+    for (const [k, v] of Object.entries(freshSettings)) {
+      if (FORBIDDEN_OBJ_KEYS.has(k)) continue;
+      if (preserveSet && preserveSet.has(k)) continue;
+      if (typeof _settingPatchInFlightCounts === "object" && _settingPatchInFlightCounts && (_settingPatchInFlightCounts[k] || 0) > 0) {
+        continue;
+      }
+      next[k] = v;
+    }
+    serverSettings = next;
+    return serverSettings;
+  }
+
+  function stopBackgroundInstallWatcher() {
+    _bgInstallWatchSeq += 1;
+    clearTimeout(_bgInstallWatchTimer);
+    _bgInstallWatchTimer = null;
+    _bgInstallWatchFailCount = 0;
+    if (_bgInstallWatchAbort) {
+      try { _bgInstallWatchAbort.abort(); } catch (_) {}
+      _bgInstallWatchAbort = null;
+    }
+  }
+
+  function syncInstallButtonsState(running) {
+    const lBtn = $("#install-local-models-btn");
+    const fBtn = $("#install-ffmpeg-btn");
+    if (lBtn) lBtn.disabled = Boolean(running);
+    if (fBtn) fBtn.disabled = Boolean(running);
+  }
+
+  function ensureBackgroundInstallWatcher() {
+    if (!state.isLocalInstallRunning) return;
+    if (_isDialogInstallPollActive()) return;
+    if (_bgInstallWatchTimer || _bgInstallWatchAbort) return;
+    const mySeq = ++_bgInstallWatchSeq;
+    const tick = async () => {
+      _bgInstallWatchTimer = null;
+      if (mySeq !== _bgInstallWatchSeq || !state.isLocalInstallRunning) return;
+      if (_isDialogInstallPollActive()) {
+        stopBackgroundInstallWatcher();
+        return;
+      }
+      const ac = new AbortController();
+      _bgInstallWatchAbort = ac;
+      try {
+        const st = await apiJson("/api/setup/install-status", { signal: ac.signal, timeoutMs: 8000 });
+        if (mySeq !== _bgInstallWatchSeq || ac.signal.aborted || !state.isLocalInstallRunning) return;
+        _bgInstallWatchFailCount = 0;
+        if (st && st.running) {
+          if (typeof acquireWakeLockIfEnabled === "function") acquireWakeLockIfEnabled();
+          _bgInstallWatchTimer = setTimeout(tick, 2500);
+          return;
+        }
+        state.isLocalInstallRunning = false;
+        if (!_isDialogInstallPollActive()) syncInstallButtonsState(false);
+        if (typeof releaseWakeLockIfIdle === "function") releaseWakeLockIfIdle();
+        const [freshSettings, freshEnv] = await Promise.all([
+          apiJson("/api/settings", { timeoutMs: 10000 }).catch(() => null),
+          apiJson("/api/setup/inspect", { timeoutMs: 10000 }).catch(() => null),
+        ]);
+        if (mySeq !== _bgInstallWatchSeq) return;
+        const settingsDlgOpen = Boolean($("#settings-dialog")?.open);
+        const dirtyLocal = settingsDlgOpen && typeof isSettingsDirty === "function" ? isSettingsDirty("local") : false;
+        const dirtyCloud = settingsDlgOpen && typeof isSettingsDirty === "function" ? isSettingsDirty("cloud") : false;
+        const dirtyVideo = settingsDlgOpen && typeof isSettingsDirty === "function" ? isSettingsDirty("video") : false;
+        const ffInput = $("#ffmpeg-path-input");
+        const ffDirty = Boolean(settingsDlgOpen && ffInput && (ffInput.value || "").trim() !== (serverSettings.saved_ffmpeg_path || ""));
+        const preserveKeys = _buildDirtySettingsPreserveKeys({ dirtyLocal, dirtyCloud, dirtyVideo, ffDirty });
+        if (st?.engine === "ffmpeg" && !ffDirty) preserveKeys.delete("saved_ffmpeg_path");
+        if (freshSettings) {
+          if (typeof applyServerSettingsToUI === "function") {
+            applyServerSettingsToUI(freshSettings, { broadcast: false, preserveKeys });
+          } else {
+            _mergeFreshSettingsPreservingInFlight(freshSettings, preserveKeys);
+          }
+        }
+        if (freshEnv) environment = freshEnv;
+        if (typeof syncEnvironmentUI === "function") {
+          syncEnvironmentUI({
+            hydrateLocal: !dirtyLocal,
+            hydrateCloud: !dirtyCloud,
+            hydrateVideo: !dirtyVideo,
+          });
+        }
+        if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
+        if (st?.status === "completed") {
+          if (st.engine === "ffmpeg") {
+            showToast(st.stageText || "FFmpeg 安装完成");
+          } else if (st.engine === "sdcpp") {
+            showToast("低显存兼容引擎与权重安装完成，已自动切换为【本地模型】！");
+          } else {
+            showToast("本地运行环境与模型安装完成，已自动切换为【本地模型】！");
+          }
+        } else if (st?.status === "failed" || st?.status === "cancelled") {
+          showToast(st.error || st.stageText || "本地组件安装已结束");
+        }
+      } catch (err) {
+        if (err?.name === "AbortError" || mySeq !== _bgInstallWatchSeq) return;
+        _bgInstallWatchFailCount += 1;
+        const backoff = Math.min(5000, 1500 * _bgInstallWatchFailCount);
+        _bgInstallWatchTimer = setTimeout(tick, backoff);
+      } finally {
+        if (_bgInstallWatchAbort === ac) _bgInstallWatchAbort = null;
+      }
+    };
+    _bgInstallWatchTimer = setTimeout(tick, 2200);
   }
 
   function bindEvents() {
@@ -100,16 +239,54 @@
     let worksSearchTimer = null;
     let fallbackCloudSnapshot = "";
     let fallbackVideoSnapshot = "";
+    let customCharSaveEpoch = 0;
 
+    const DASHSCOPE_CN_WORKSPACE_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)?\.maas\.aliyuncs\.com$/;
     const extractCredentialScope = (rawUrl) => {
       const cleaned = String(rawUrl || "").trim().replace(/#$/, "");
       if (!cleaned) return "";
       try {
         const u = new URL(cleaned);
-        return `${u.protocol.toLowerCase()}//${u.host.toLowerCase()}`;
+        const protocol = u.protocol.toLowerCase();
+        const hostname = u.hostname.toLowerCase().replace(/\.+$/, "");
+        if (!hostname) return cleaned.toLowerCase().replace(/\/+$/, "");
+        const effPort = u.port || (protocol === "https:" ? "443" : protocol === "http:" ? "80" : "");
+        if (protocol === "https:" && effPort === "443") {
+          if (hostname === "dashscope.aliyuncs.com" || DASHSCOPE_CN_WORKSPACE_HOST_RE.test(hostname)) {
+            return "https://__dashscope_cn__";
+          }
+          if (hostname === "dashscope-intl.aliyuncs.com") {
+            return "https://__dashscope_intl__";
+          }
+        }
+        const hostPart = (hostname.includes(":") && !hostname.startsWith("[")) ? `[${hostname}]` : hostname;
+        return effPort ? `${protocol}//${hostPart}:${effPort}` : `${protocol}//${hostPart}`;
       } catch (_) {
         return cleaned.toLowerCase().replace(/\/+$/, "");
       }
+    };
+
+    const putSettingsSequenced = async (patch, { signal = null } = {}) => {
+      if (typeof putServerSettingsSequenced === "function") {
+        return putServerSettingsSequenced(patch, { signal });
+      }
+      const rawPatch = assignSafeProps({}, patch);
+      const opts = { method: "PUT", body: JSON.stringify(rawPatch) };
+      if (signal) opts.signal = signal;
+      const updated = await apiJson("/api/settings", opts);
+      if (updated && typeof updated === "object") {
+        _mergeFreshSettingsPreservingInFlight(updated);
+      }
+      return { settings: serverSettings, seq: typeof _settingPatchSeq === "number" ? _settingPatchSeq : 0 };
+    };
+
+    const focusInvalidHeadersInput = (el) => {
+      if (!el) return;
+      const details = el.closest("details");
+      if (details) details.open = true;
+      el.setAttribute("aria-invalid", "true");
+      try { el.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (_) {}
+      try { el.focus(); } catch (_) {}
     };
 
     const updateUrlSchemeWarn = (inputEl, warnEl) => {
@@ -128,9 +305,11 @@
 
     const canonicalizeHeadersObj = (obj) => {
       if (!obj || typeof obj !== "object" || Array.isArray(obj)) return "";
-      const keys = Object.keys(obj).sort();
+      const keys = Object.keys(obj)
+        .filter((k) => k !== "__proto__" && k !== "constructor" && k !== "prototype")
+        .sort();
       if (!keys.length) return "";
-      const out = {};
+      const out = Object.create(null);
       keys.forEach((k) => { out[k] = String(obj[k]); });
       return JSON.stringify(out);
     };
@@ -140,7 +319,20 @@
       if (!raw) return { ok: true, value: {}, canon: "" };
       if (typeof _parseCustomHeadersStrict === "function") {
         const res = _parseCustomHeadersStrict(raw, label);
-        return res.ok ? { ok: true, value: res.value, canon: canonicalizeHeadersObj(res.value) } : res;
+        if (!res.ok) return res;
+        const safeVal = {};
+        for (const [k, v] of Object.entries(res.value || {})) {
+          if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+          if (/[\s:\r\n\x00-\x1f\x7f]/.test(k)) {
+            return { ok: false, error: `${label}中的键名“${k}”不能包含空白、冒号或控制字符` };
+          }
+          const sv = String(v);
+          if (/[\r\n\x00-\x1f\x7f]/.test(sv)) {
+            return { ok: false, error: `${label}中“${k}”的值不能包含换行或控制字符` };
+          }
+          safeVal[k] = sv;
+        }
+        return { ok: true, value: safeVal, canon: canonicalizeHeadersObj(safeVal) };
       }
       let parsed;
       try {
@@ -154,7 +346,7 @@
       const clean = {};
       for (const [k, v] of Object.entries(parsed)) {
         const key = String(k || "").trim();
-        if (!key) continue;
+        if (!key || key === "__proto__" || key === "constructor" || key === "prototype") continue;
         if (/[\s:\r\n\x00-\x1f\x7f]/.test(key)) {
           return { ok: false, error: `${label}中的键名“${key}”不能包含空白、冒号或控制字符` };
         }
@@ -163,12 +355,25 @@
           return { ok: false, error: `${label}中的值必须是文字或数字` };
         }
         const valStr = String(v);
-        if (/[\r\n\x00]/.test(valStr)) {
-          return { ok: false, error: `${label}中“${key}”的值不能包含换行或空字符` };
+        if (/[\r\n\x00-\x1f\x7f]/.test(valStr)) {
+          return { ok: false, error: `${label}中“${key}”的值不能包含换行或控制字符` };
         }
         clean[key] = valStr;
       }
       return { ok: true, value: clean, canon: canonicalizeHeadersObj(clean) };
+    };
+
+    const canonicalHeadersForSig = (rawText) => {
+      if (typeof _canonicalHeadersJson === "function") return _canonicalHeadersJson(rawText);
+      const raw = String(rawText || "").trim();
+      if (!raw) return "{}";
+      try {
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return `__INVALID__:${raw}`;
+        return canonicalizeHeadersObj(parsed) || "{}";
+      } catch (_) {
+        return `__INVALID__:${raw}`;
+      }
     };
 
     const getEffectiveSettingsVideoModel = () => {
@@ -204,7 +409,7 @@
           backup: ($("#video-backup-url-input")?.value || "").trim(),
           exact: Boolean($("#video-exact-url-switch")?.checked),
           lan: Boolean($("#video-allow-private-relay-switch")?.checked ?? $("#allow-private-relay-switch")?.checked),
-          headers: ($("#video-custom-headers-input")?.value || "").trim(),
+          headers: canonicalHeadersForSig($("#video-custom-headers-input")?.value || ""),
           keySet: Boolean(serverSettings.video_api_key_set),
           key: hashKeyMarkerFallback(($("#video-key-input")?.value || "").trim()),
         });
@@ -219,7 +424,7 @@
         backup: ($("#cloud-backup-url-input")?.value || "").trim(),
         exact: Boolean($("#cloud-exact-url-switch")?.checked),
         lan: Boolean($("#allow-private-relay-switch")?.checked),
-        headers: ($("#cloud-custom-headers-input")?.value || "").trim(),
+        headers: canonicalHeadersForSig($("#cloud-custom-headers-input")?.value || ""),
         keySet: Boolean(serverSettings.cloud_api_key_set),
         key: hashKeyMarkerFallback(($("#cloud-key-input")?.value || "").trim()),
       });
@@ -231,10 +436,26 @@
     };
 
     const markCloudTestDirty = (mode) => {
+      if (typeof abortCloudModelFetch === "function") abortCloudModelFetch();
       const isVid = mode === "video";
       const resBox = $(isVid ? "#video-test-result" : "#cloud-test-result");
       const lastSig = isVid ? lastTestedVideoSig : lastTestedCloudSig;
       const curSig = getLocalConfigSig(mode);
+      const keyRes = isVid ? state.lastVideoKeyResults : state.lastCloudKeyResults;
+      const keyResSig = isVid ? state.lastVideoKeyResultsSig : state.lastCloudKeyResultsSig;
+      if (Array.isArray(keyRes) && keyRes.length > 0 && (!keyResSig || curSig !== keyResSig)) {
+        if (isVid) {
+          state.lastVideoKeyResults = [];
+          state.lastVideoKeyResultsSig = "";
+        } else {
+          state.lastCloudKeyResults = [];
+          state.lastCloudKeyResultsSig = "";
+        }
+        const kmPanel = $(isVid ? "#video-key-manager-panel" : "#cloud-key-manager-panel");
+        if (kmPanel && !kmPanel.hidden && typeof renderKeyManagerPanel === "function") {
+          renderKeyManagerPanel(mode);
+        }
+      }
       if (lastSig && curSig !== lastSig) {
         if (typeof invalidateCloudTestResult === "function") invalidateCloudTestResult(mode);
         if (resBox) {
@@ -392,6 +613,8 @@
       if (mode === "video") {
         syncVideoRegionFromUrl();
         updateVideoDomainWarnBox($("#video-domain-warn"), $("#video-provider-select")?.value || "", getEffectiveSettingsVideoModel(), $("#video-url-input")?.value || "");
+      } else if (typeof clearFetchedCloudModels === "function") {
+        clearFetchedCloudModels("image");
       }
       triggerEndpointPreview(mode);
       markCloudTestDirty(mode);
@@ -415,6 +638,7 @@
         if (cEl) {
           const obj = serverSettings.cloud_custom_headers;
           cEl.value = obj && typeof obj === "object" && Object.keys(obj).length ? JSON.stringify(obj, null, 2) : "";
+          cEl.removeAttribute("aria-invalid");
         }
       }
       if (scope === "all" || scope === "video") {
@@ -422,6 +646,7 @@
         if (vEl) {
           const obj = serverSettings.video_custom_headers;
           vEl.value = obj && typeof obj === "object" && Object.keys(obj).length ? JSON.stringify(obj, null, 2) : "";
+          vEl.removeAttribute("aria-invalid");
         }
       }
     };
@@ -538,7 +763,7 @@
       } else if (!document.fullscreenElement) {
         document.documentElement.requestFullscreen?.().catch(() => {});
       } else {
-        document.exitFullscreen?.();
+        document.exitFullscreen?.()?.catch?.(() => {});
       }
     });
     $("#win-close-btn")?.addEventListener("click", () => {
@@ -578,6 +803,10 @@
       const useChatInput = state.layout === "chat" || window.innerWidth <= 960;
       const inputEl = useChatInput ? $("#scene-input") : $("#wb-scene-input");
       if (!sess || !sess.runs?.length) {
+        inputEl?.focus();
+        return;
+      }
+      if (state.draftVersionSessionId === sess.id) {
         inputEl?.focus();
         return;
       }
@@ -922,9 +1151,9 @@
         if (e.key === "Enter") e.preventDefault();
         return;
       }
-      if (e.key === "Enter" && !e.altKey) {
-        if ((state.submitKey === "enter" && !e.shiftKey) || e.ctrlKey || e.metaKey) {
-          e.preventDefault();
+      if (e.key === "Enter") {
+        e.preventDefault();
+        if (!e.altKey && ((state.submitKey === "enter" && !e.shiftKey) || e.ctrlKey || e.metaKey)) {
           runRealGeneration();
         }
       }
@@ -1053,6 +1282,7 @@
       let hadVidJobs = false;
       try {
         // Server atomically cancels run-scoped jobs/FFmpeg before deleting and returns fresh sessions.
+        const seq = typeof nextSessionsSyncSeq === "function" ? nextSessionsSyncSeq() : 0;
         const res = await apiJson(`/api/sessions/${encodeURIComponent(sess.id)}/runs/${encodeURIComponent(deletingRunId)}`, { method: "DELETE" });
         deleteSucceeded = true;
         if (state.activeJob?.runId === deletingRunId) {
@@ -1111,10 +1341,47 @@
           }
           return true;
         });
-        if (typeof pruneDeletedRunAndWorkState === "function") {
-          pruneDeletedRunAndWorkState(deletedWorkIds, res.sessions);
+        const excludeDeletedRunLocally = () => {
+          const curSess = sessions.find((s) => s.id === sess.id);
+          if (!curSess || !Array.isArray(curSess.runs)) return false;
+          const idx = curSess.runs.findIndex((r) => r?.id === deletingRunId);
+          if (idx < 0) return false;
+          curSess.runs.splice(idx, 1);
+          curSess.activeRunIndex = Math.max(0, Math.min(curSess.activeRunIndex || 0, Math.max(0, curSess.runs.length - 1)));
+          return true;
+        };
+        let refreshFailed = false;
+        if (Array.isArray(res?.sessions)) {
+          if (!res.sessions.some((s) => s?.id === sess.id) && typeof clearPendingLocalSession === "function") {
+            clearPendingLocalSession(sess.id);
+          }
+          if (typeof isSessionsSyncSuperseded === "function" && isSessionsSyncSuperseded(seq)) {
+            if (typeof scheduleFollowUpSessionsRefresh === "function") {
+              const ok = await scheduleFollowUpSessionsRefresh({
+                removedWorkIds: deletedWorkIds,
+                removedSessionIds: [sess.id],
+              });
+              refreshFailed = !ok;
+            } else {
+              refreshFailed = true;
+            }
+            const removedLocally = excludeDeletedRunLocally();
+            if ((refreshFailed || removedLocally) && typeof pruneDeletedRunAndWorkState === "function") {
+              pruneDeletedRunAndWorkState(deletedWorkIds, null, [sess.id]);
+            }
+          } else {
+            if (typeof pruneDeletedRunAndWorkState === "function") {
+              pruneDeletedRunAndWorkState(deletedWorkIds, res.sessions, [sess.id]);
+            }
+            mergeSessionsFromServer(res.sessions);
+            if (typeof markSessionsSyncApplied === "function") markSessionsSyncApplied(seq);
+          }
+        } else {
+          excludeDeletedRunLocally();
+          if (typeof pruneDeletedRunAndWorkState === "function") {
+            pruneDeletedRunAndWorkState(deletedWorkIds, null, [sess.id]);
+          }
         }
-        mergeSessionsFromServer(res.sessions);
         if (state.activeSessionId === sess.id) {
           bumpEnhanceToken();
           const afterSess = getActiveSession();
@@ -1132,13 +1399,18 @@
         renderHistory();
         refreshTrashPanelSafe();
         if (typeof broadcastSyncEvent === "function") {
+          if (deletedWorkIds.length > 0) {
+            broadcastSyncEvent("works_deleted", { workIds: deletedWorkIds, sessionIds: [sess.id] });
+          }
           broadcastSyncEvent("sessions_changed", { sessionId: sess.id });
           broadcastSyncEvent("trash_changed", {});
         }
+        const refreshFailNote = refreshFailed ? "（列表刷新失败，请稍后刷新查看）" : "";
+        const delRunMsg = `已删除该版本（已移入回收站，7 天内可恢复）${refreshFailNote}`;
         if (typeof openTrashPanel === "function" || ($("#open-trash-btn") && typeof loadTrashItems === "function")) {
-          showToast("已删除该版本（已移入回收站，7 天内可恢复）", "查看回收站", openTrashPanelSafe);
+          showToast(delRunMsg, "查看回收站", openTrashPanelSafe);
         } else {
-          showToast("已删除该版本（已移入回收站，7 天内可恢复）");
+          showToast(delRunMsg);
         }
       } catch (err) {
         showToast(err.message);
@@ -1193,16 +1465,18 @@
           const live = findWorkById(id);
           if (live?.item) live.item.starred = target;
         });
-        run.items.forEach((it) => { it.starred = target; });
         lastMultiStageSig = "";
         lastWorksRenderSig = "";
         syncStudioUI();
+        if (typeof broadcastSyncEvent === "function") {
+          broadcastSyncEvent("sessions_changed", { sessionId: state.activeSessionId || "" });
+        }
         showToast(target ? `已将整组 ${ids.length} 张作品全部收藏` : "已取消整组收藏");
       } catch (err) {
         showToast(err.message);
       } finally {
         isBatchStarringRun = false;
-        if (btn) btn.disabled = false;
+        if (btn) btn.disabled = (getActiveRun()?.items?.length || 0) === 0;
       }
     });
     $("#batch-download-all-btn")?.addEventListener("click", () => {
@@ -1262,17 +1536,21 @@
     };
 
     $("#post-caption-dialog").addEventListener("close", () => {
-      closeCaptionFlyouts();
-      cancelCaptionPreview();
-      state.postCapSelection = null;
-      postCapPreviewData = null;
-      const hb = $("#post-caption-hitboxes");
-      if (hb) hb.textContent = "";
-      const ov = $("#post-caption-overlay");
-      if (ov) { ov.textContent = ""; ov.hidden = true; }
-      clearPendingDropHelper();
-      $("#post-caption-img")?.removeAttribute("src");
-      hideInlineError("caption-inline-error");
+      if (typeof releaseCaptionDialogMemory === "function") {
+        releaseCaptionDialogMemory();
+      } else {
+        closeCaptionFlyouts();
+        cancelCaptionPreview();
+        state.postCapSelection = null;
+        postCapPreviewData = null;
+        const hb = $("#post-caption-hitboxes");
+        if (hb) hb.textContent = "";
+        const ov = $("#post-caption-overlay");
+        if (ov) { ov.textContent = ""; ov.hidden = true; }
+        clearPendingDropHelper();
+        $("#post-caption-img")?.removeAttribute("src");
+        hideInlineError("caption-inline-error");
+      }
     });
 
     // Keep aria-expanded synced on the 3 child flyout popovers inside the modal dialog
@@ -1365,11 +1643,18 @@
         const defs = createDefaultLayerProps("redbar");
         layer.style = "redbar";
         layer.fontFamily = defs.fontFamily;
+        layer.fontBold = false;
+        layer.fontScale = 1.0;
         layer.posX = defs.posX;
         layer.posY = defs.posY;
         layer.align = defs.align;
+        layer.textColor = "";
+        layer.accentColor = "";
         layer.bgOpacity = defs.bgOpacity;
         layer.strokeScale = defs.strokeScale;
+        layer.textDir = "horizontal";
+        layer.subText = "";
+        layer.subTextSpans = [];
       }
       state.postCapShowOrig = false;
       syncPostCaptionModal(true, 140);
@@ -1845,8 +2130,13 @@
       if (typeof syncCaptionBatchUI === "function") syncCaptionBatchUI();
     });
     $("#clear-post-caption-btn")?.addEventListener("click", () => {
-      const isBatch = Boolean(state.postCapApplyAll && Array.isArray(state.postCapBatchIds) && state.postCapBatchIds.length > 1);
-      if (isBatch && !window.confirm(`确定要清空并恢复这 ${state.postCapBatchIds.length} 张作品为无字原图/原视频吗？`)) {
+      const liveBatchIds = typeof getLivePostCapBatchIds === "function"
+        ? getLivePostCapBatchIds()
+        : (Array.isArray(state.postCapBatchIds)
+          ? [...new Set(state.postCapBatchIds.filter((id) => Boolean(findWorkById(id))))]
+          : []);
+      const isBatch = Boolean(state.postCapApplyAll && liveBatchIds.length >= 2);
+      if (isBatch && !window.confirm(`确定要清空并恢复这 ${liveBatchIds.length} 张作品为无字原图/原视频吗？`)) {
         return;
       }
       applyCaptionFromDialog(true);
@@ -1942,6 +2232,9 @@
         lastMultiStageSig = "";
         syncStudioUI();
         renderWorksView();
+        if (typeof broadcastSyncEvent === "function") {
+          broadcastSyncEvent("sessions_changed", {});
+        }
         showToast(targetStar ? `已收藏 ${res.updated} 张作品` : `已取消收藏 ${res.updated} 张作品`);
       } catch (err) {
         showToast(err.message);
@@ -1967,6 +2260,9 @@
       if (btn) btn.disabled = true;
       try {
         const idSet = new Set(ids);
+        const affectedSessionIds = [...new Set(
+          ids.map((wid) => (typeof findWorkById === "function" ? findWorkById(wid)?.sess?.id : null)).filter(Boolean)
+        )];
         const hasRefVideoJob = (() => {
           if (!(state.activeVideoJobs instanceof Map)) return false;
           for (const vj of state.activeVideoJobs.values()) {
@@ -1976,18 +2272,55 @@
           }
           return false;
         })();
+        const prevSessId = getActiveSession()?.id || null;
         const prevSessTitle = getActiveSession()?.title;
+        const seq = typeof nextSessionsSyncSeq === "function" ? nextSessionsSyncSeq() : 0;
         const res = await apiJson("/api/works/batch-delete", { method: "POST", body: JSON.stringify({ workIds: ids }) });
         ids.forEach((id) => state.deletedWorkIds.add(id));
-        if (typeof pruneDeletedRunAndWorkState === "function") {
-          pruneDeletedRunAndWorkState(ids, res.sessions);
+        let refreshFailed = false;
+        if (Array.isArray(res?.sessions)) {
+          if (typeof clearPendingLocalSession === "function" && affectedSessionIds.length) {
+            const returnedIds = new Set(res.sessions.map((s) => s?.id).filter(Boolean));
+            affectedSessionIds.forEach((sid) => {
+              if (!returnedIds.has(sid)) clearPendingLocalSession(sid);
+            });
+          }
+          if (typeof isSessionsSyncSuperseded === "function" && isSessionsSyncSuperseded(seq)) {
+            if (typeof scheduleFollowUpSessionsRefresh === "function") {
+              const ok = await scheduleFollowUpSessionsRefresh({
+                removedWorkIds: ids,
+                removedSessionIds: affectedSessionIds,
+              });
+              refreshFailed = !ok;
+            } else {
+              refreshFailed = true;
+            }
+            const stillDeleted = ids.filter((id) => state.deletedWorkIds.has(id));
+            const removedLocally =
+              stillDeleted.length && typeof excludeDeletedWorksLocally === "function"
+                ? excludeDeletedWorksLocally(stillDeleted)
+                : 0;
+            if ((refreshFailed || removedLocally > 0) && stillDeleted.length && typeof pruneDeletedRunAndWorkState === "function") {
+              pruneDeletedRunAndWorkState(stillDeleted, null, affectedSessionIds);
+            }
+          } else {
+            if (typeof pruneDeletedRunAndWorkState === "function") {
+              pruneDeletedRunAndWorkState(ids, res.sessions, affectedSessionIds);
+            }
+            mergeSessionsFromServer(res.sessions);
+            if (typeof markSessionsSyncApplied === "function") markSessionsSyncApplied(seq);
+          }
+        } else {
+          if (typeof excludeDeletedWorksLocally === "function") excludeDeletedWorksLocally(ids);
+          if (typeof pruneDeletedRunAndWorkState === "function") {
+            pruneDeletedRunAndWorkState(ids, null, affectedSessionIds);
+          }
         }
-        mergeSessionsFromServer(res.sessions);
         state.worksSelectedIds.clear();
         if (!sessions.some((s) => s.id === state.activeSessionId)) {
           state.activeSessionId = sessions[0]?.id || null;
           loadSessionIntoState(sessions[0]);
-        } else if (getActiveSession()?.title !== prevSessTitle) {
+        } else if (getActiveSession()?.id === prevSessId && getActiveSession()?.title !== prevSessTitle) {
           loadSessionIntoState(getActiveSession());
         }
         if (state.draftVersionSessionId && !getActiveSession()?.runs?.length) {
@@ -2000,20 +2333,21 @@
         renderWorksView();
         refreshTrashPanelSafe();
         if (typeof broadcastSyncEvent === "function") {
-          broadcastSyncEvent("works_deleted", { workIds: ids });
+          broadcastSyncEvent("works_deleted", { workIds: ids, sessionIds: affectedSessionIds });
           broadcastSyncEvent("trash_changed", {});
         }
+        const refreshFailNote = refreshFailed ? "（列表刷新失败，请稍后刷新查看）" : "";
         const delCount = Number.isFinite(Number(res.deleted)) ? Number(res.deleted) : ids.length;
         if (delCount <= 0) {
-          showToast("所选作品已不存在");
+          showToast(`所选作品已不存在${refreshFailNote}`);
         } else {
-          const msg = hasRefVideoJob
+          const msg = (hasRefVideoJob
             ? `已删除 ${delCount} 张作品（移入回收站），关联的已提交视频任务将继续完成`
-            : `已删除 ${delCount} 张作品（已移入回收站，7 天内可恢复）`;
+            : `已删除 ${delCount} 张作品（已移入回收站，7 天内可恢复）`) + refreshFailNote;
           if (typeof openTrashPanel === "function" || ($("#open-trash-btn") && typeof loadTrashItems === "function")) {
             showToast(msg, "查看回收站", openTrashPanelSafe);
           } else {
-            showToast(hasRefVideoJob ? msg : `已删除 ${delCount} 张作品`);
+            showToast(hasRefVideoJob ? msg : `已删除 ${delCount} 张作品${refreshFailNote}`);
           }
         }
       } catch (err) {
@@ -2047,7 +2381,7 @@
       if (btn) btn.disabled = true;
       try {
         const ok = await deleteWorkItem(id);
-        if (ok) closeDialogSmooth($("#work-detail-dialog"));
+        if (ok && state.activeDetailWorkId === id) closeDialogSmooth($("#work-detail-dialog"));
       } finally {
         isDeletingDetailWork = false;
         if (btn) btn.disabled = false;
@@ -2287,24 +2621,9 @@
     // Settings Dialog
     let resumeLocalInstallIfRunning = () => {};
     let abortAllInstallPolls = () => {};
-    let installCloseCheckInFlight = false;
     const syncLocalInstallRunningOnClose = () => {
-      if (!state.isLocalInstallRunning || installCloseCheckInFlight) return;
-      installCloseCheckInFlight = true;
-      const localSeqSnap = localInstallPollSeq;
-      const ffSeqSnap = ffmpegPollSeq;
-      apiJson("/api/setup/install-status", { timeoutMs: 4000 })
-        .then((st) => {
-          if (localSeqSnap !== localInstallPollSeq || ffSeqSnap !== ffmpegPollSeq) return;
-          if (st && !st.running) {
-            state.isLocalInstallRunning = false;
-            if (typeof releaseWakeLockIfIdle === "function") releaseWakeLockIfIdle();
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          installCloseCheckInFlight = false;
-        });
+      if (!state.isLocalInstallRunning) return;
+      ensureBackgroundInstallWatcher();
     };
     const resetSettingsTransientUI = () => {
       if (typeof cancelEndpointPreviews === "function") cancelEndpointPreviews("all");
@@ -2320,6 +2639,8 @@
       state.lastVideoTestSig = "";
       state.lastCloudKeyResults = [];
       state.lastVideoKeyResults = [];
+      state.lastCloudKeyResultsSig = "";
+      state.lastVideoKeyResultsSig = "";
       const cRes = $("#cloud-test-result");
       if (cRes) { cRes.hidden = true; cRes.textContent = ""; cRes.className = "cloud-test-result"; }
       const vRes = $("#video-test-result");
@@ -2407,6 +2728,14 @@
             return openDialogs.length ? openDialogs[openDialogs.length - 1] : null;
           })();
       if (topDlg !== dlg) return;
+      const searchEl = $("#settings-search");
+      if (searchEl && e.target === searchEl && searchEl.value) {
+        searchEl.value = "";
+        searchEl.dispatchEvent(new Event("input", { bubbles: true }));
+        e.preventDefault();
+        e.stopPropagation();
+        return;
+      }
       e.preventDefault();
       e.stopPropagation();
       if (!shouldAllowCloseSettings()) return;
@@ -2475,11 +2804,19 @@
       const mySeq = ++submitKeySwitchSeq;
       const prev = state.submitKey;
       state.submitKey = b.dataset.submitKey;
-      $$("#setting-submit-key-seg .mini-seg-btn").forEach((x) => x.classList.toggle("active", x === b));
+      $$("#setting-submit-key-seg .mini-seg-btn").forEach((x) => {
+        const active = x === b;
+        x.classList.toggle("active", active);
+        x.setAttribute("aria-pressed", String(active));
+      });
       persistSettingPatch({ submit_key: state.submitKey }, () => {
         if (mySeq !== submitKeySwitchSeq) return;
         state.submitKey = prev;
-        $$("#setting-submit-key-seg .mini-seg-btn").forEach((x) => x.classList.toggle("active", x.dataset.submitKey === prev));
+        $$("#setting-submit-key-seg .mini-seg-btn").forEach((x) => {
+          const active = x.dataset.submitKey === prev;
+          x.classList.toggle("active", active);
+          x.setAttribute("aria-pressed", String(active));
+        });
       });
     }));
     $$("#setting-queue-seg .mini-seg-btn").forEach((b) => b.addEventListener("click", () => {
@@ -2487,10 +2824,18 @@
       const mySeq = ++queueModeSwitchSeq;
       const prev = serverSettings.queue_mode || "queue";
       const qm = b.dataset.queueMode;
-      $$("#setting-queue-seg .mini-seg-btn").forEach((x) => x.classList.toggle("active", x === b));
+      $$("#setting-queue-seg .mini-seg-btn").forEach((x) => {
+        const active = x === b;
+        x.classList.toggle("active", active);
+        x.setAttribute("aria-pressed", String(active));
+      });
       persistSettingPatch({ queue_mode: qm }, () => {
         if (mySeq !== queueModeSwitchSeq) return;
-        $$("#setting-queue-seg .mini-seg-btn").forEach((x) => x.classList.toggle("active", x.dataset.queueMode === prev));
+        $$("#setting-queue-seg .mini-seg-btn").forEach((x) => {
+          const active = x.dataset.queueMode === prev;
+          x.classList.toggle("active", active);
+          x.setAttribute("aria-pressed", String(active));
+        });
       });
     }));
     $("#setting-keep-versions").addEventListener("change", (e) => {
@@ -2499,8 +2844,23 @@
     });
     $("#setting-prevent-sleep")?.addEventListener("change", (e) => {
       const checked = e.target.checked;
-      if (!checked) releaseWakeLock();
-      persistSettingPatch({ prevent_sleep: checked }, () => { e.target.checked = !checked; });
+      persistSettingPatch({ prevent_sleep: checked }, () => {
+        e.target.checked = !checked;
+        if (!checked) {
+          if (typeof hasAnyLongRunningTask === "function" && hasAnyLongRunningTask()) {
+            acquireWakeLockIfEnabled();
+          }
+        } else {
+          releaseWakeLock();
+        }
+      });
+      if (checked) {
+        if (typeof hasAnyLongRunningTask === "function" && hasAnyLongRunningTask()) {
+          acquireWakeLockIfEnabled();
+        }
+      } else {
+        releaseWakeLock();
+      }
     });
     $("#setting-update-check")?.addEventListener("change", (e) => {
       const checked = e.target.checked;
@@ -2518,14 +2878,17 @@
 
     $("#clear-cloud-key-btn")?.addEventListener("click", async () => {
       const btn = $("#clear-cloud-key-btn");
-      if (!btn || btn.disabled) return;
+      if (!btn || btn.disabled || isSavingEngineSettings) return;
       if (!window.confirm("确定要清除本地保存的云端 API Key 吗？清除后需重新填写密钥才能使用云端生图。")) return;
       abortCloudTestProbe();
       abortCloudImport();
       if (typeof abortCloudModelFetch === "function") abortCloudModelFetch();
+      const saveBtn = $("#save-engine-settings-btn");
+      isSavingEngineSettings = true;
       btn.disabled = true;
+      if (saveBtn) saveBtn.disabled = true;
       try {
-        serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify({ clear_cloud_api_key: true }) });
+        await putSettingsSequenced({ clear_cloud_api_key: true });
         syncCloudReadinessInEnv();
         const cloudKey = $("#cloud-key-input");
         if (cloudKey) {
@@ -2544,6 +2907,7 @@
         lastTestedCloudSig = "";
         state.lastCloudTestSig = "";
         state.lastCloudKeyResults = [];
+        state.lastCloudKeyResultsSig = "";
         if (typeof clearKeyManagerMeta === "function") clearKeyManagerMeta("image");
         if (typeof invalidateCloudTestResult === "function") invalidateCloudTestResult("image");
         if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
@@ -2558,7 +2922,9 @@
       } catch (err) {
         showToast(err.message);
       } finally {
+        isSavingEngineSettings = false;
         btn.disabled = false;
+        if (saveBtn) saveBtn.disabled = false;
       }
     });
 
@@ -2669,12 +3035,17 @@
           $("#cloud-exact-url-switch").checked = parsed.exact_url;
         }
         lastTestedCloudSig = "";
+        state.lastCloudTestSig = "";
+        state.lastCloudKeyResults = [];
+        state.lastCloudKeyResultsSig = "";
+        if (parsed.api_base && typeof clearFetchedCloudModels === "function") clearFetchedCloudModels("image");
         if (typeof invalidateCloudTestResult === "function") invalidateCloudTestResult("image");
         const cResBox = $("#cloud-test-result");
         if (cResBox) { cResBox.hidden = true; cResBox.textContent = ""; }
         triggerEndpointPreview("image");
         const box = $("#cloud-import-box");
         if (box) box.hidden = true;
+        $("#toggle-cloud-import-btn")?.setAttribute("aria-expanded", "false");
         if ($("#cloud-import-textarea")) $("#cloud-import-textarea").value = "";
         const mergedWarns = [
           ...(Array.isArray(parsed.warnings) ? parsed.warnings : []),
@@ -2725,6 +3096,7 @@
     });
 
     $("#cloud-url-input")?.addEventListener("input", () => {
+      if (typeof clearFetchedCloudModels === "function") clearFetchedCloudModels("image");
       triggerEndpointPreview("image");
       markCloudTestDirty("image");
     });
@@ -2738,17 +3110,25 @@
       if (kmPanel && !kmPanel.hidden && typeof renderKeyManagerPanel === "function") renderKeyManagerPanel("image");
     });
     $("#cloud-auth-mode-select")?.addEventListener("change", () => markCloudTestDirty("image"));
-    $("#cloud-key-pool-mode-select")?.addEventListener("change", () => markCloudTestDirty("image"));
+    $("#cloud-key-pool-mode-select")?.addEventListener("change", () => {
+      markCloudTestDirty("image");
+      const kmPanel = $("#cloud-key-manager-panel");
+      if (kmPanel && !kmPanel.hidden && typeof renderKeyManagerPanel === "function") renderKeyManagerPanel("image");
+    });
     $("#cloud-backup-url-input")?.addEventListener("input", () => {
       cloudBackupTouched = true;
       markCloudTestDirty("image");
     });
-    $("#cloud-custom-headers-input")?.addEventListener("input", () => markCloudTestDirty("image"));
+    $("#cloud-custom-headers-input")?.addEventListener("input", (e) => {
+      e.currentTarget?.removeAttribute("aria-invalid");
+      markCloudTestDirty("image");
+    });
     $("#cloud-protocol-select")?.addEventListener("change", () => {
       abortCloudTestProbe();
       abortCloudImport();
       if (typeof abortCloudModelFetch === "function") abortCloudModelFetch();
       if (typeof clearKeyManagerMeta === "function") clearKeyManagerMeta("image");
+      const prevCloudUrl = ($("#cloud-url-input")?.value || "").trim();
       const pId = $("#cloud-protocol-select")?.value || "auto";
       const protos = imageModelsCatalog?.protocols || [];
       const meta = protos.find((p) => p.id === pId);
@@ -2775,6 +3155,9 @@
         if (aSel && meta.default_auth_mode) {
           _setSelectValueSafe(aSel, meta.default_auth_mode, "auto");
         }
+      }
+      if ((($("#cloud-url-input")?.value || "").trim()) !== prevCloudUrl && typeof clearFetchedCloudModels === "function") {
+        clearFetchedCloudModels("image");
       }
       triggerEndpointPreview("image");
       markCloudTestDirty("image");
@@ -2855,13 +3238,22 @@
         local_sdcpp_vram_gb: $("#local-sdcpp-vram-select")?.value || "auto",
       };
       try {
-        serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify(patch) });
-        if (!localEngineWriter.saving) localEngineWriter.confirmed = serverSettings.local_backend_mode || "auto";
-        if (!localLoraWriter.saving) localLoraWriter.confirmed = serverSettings.local_lora_mode || "auto";
-        environment = await apiJson("/api/setup/inspect");
+        const { seq } = await putSettingsSequenced(patch);
+        if (typeof _settingPatchKeySeqs !== "object" || !_settingPatchKeySeqs || (_settingPatchKeySeqs.local_backend_mode || 0) <= seq) {
+          localEngineWriter.confirmed = serverSettings.local_backend_mode || "auto";
+        }
+        if (typeof _settingPatchKeySeqs !== "object" || !_settingPatchKeySeqs || (_settingPatchKeySeqs.local_lora_mode || 0) <= seq) {
+          localLoraWriter.confirmed = serverSettings.local_lora_mode || "auto";
+        }
+        let inspectFailed = false;
+        try {
+          environment = await apiJson("/api/setup/inspect");
+        } catch (_) {
+          inspectFailed = true;
+        }
         syncEnvironmentUI({ hydrateLocal: true, hydrateCloud: false, hydrateVideo: false });
         if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
-        showToast("已保存本地引擎设置");
+        showToast(inspectFailed ? "已保存本地引擎设置，但环境重新检测失败，请稍后刷新" : "已保存本地引擎设置");
       } catch (err) {
         showToast(err.message);
       } finally {
@@ -2887,13 +3279,15 @@
           body: JSON.stringify({ local_qil_path: picked, local_lora_mode: getSelectedLocalLoraMode() }),
         });
         if (autoSave) {
-          serverSettings = await apiJson("/api/settings", {
-            method: "PUT",
-            body: JSON.stringify({ local_qil_path: picked }),
-          });
+          await putSettingsSequenced({ local_qil_path: picked });
           if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
         }
-        syncEnvironmentUI(autoSave ? { hydrateLocal: true, hydrateCloud: false, hydrateVideo: false } : false);
+        if (qilInput) {
+          qilInput.placeholder = environment?.qil_path
+            ? `自动检测到：${environment.qil_path}（留空即自动使用）`
+            : "例如：D:\\qwen-image-local\\qil.exe（留空自动查找）";
+        }
+        syncEnvironmentUI(false);
         showToast(
           environment.local_ready
             ? "已定位本地千问引擎且体检通过"
@@ -2935,12 +3329,14 @@
             local_sdcpp_vram_gb: $("#local-sdcpp-vram-select")?.value || "auto",
           }),
         });
-        serverSettings = await apiJson("/api/settings", {
-          method: "PUT",
-          body: JSON.stringify({ local_sdcpp_path: picked }),
-        });
+        await putSettingsSequenced({ local_sdcpp_path: picked });
         if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
-        syncEnvironmentUI({ hydrateLocal: true, hydrateCloud: false, hydrateVideo: false });
+        if (sdInput) {
+          sdInput.placeholder = environment?.sdcpp_path
+            ? `自动检测到：${environment.sdcpp_path}（留空即自动使用）`
+            : "例如：D:\\qwen-image-local\\sdcpp\\sd-cli.exe（留空自动查找）";
+        }
+        syncEnvironmentUI(false);
         showToast(environment.sdcpp_ready ? "已定位低显存兼容引擎且权重就绪" : "已定位 sd-cli.exe，请继续补齐模型权重");
       } catch (err) {
         showToast(err.message);
@@ -2963,23 +3359,30 @@
         if (!picked) return;
         const modelsInput = $("#local-sdcpp-models-dir-input");
         if (modelsInput) modelsInput.value = picked;
-        serverSettings = await apiJson("/api/settings", {
-          method: "PUT",
-          body: JSON.stringify({ local_sdcpp_models_dir: picked }),
-        });
+        await putSettingsSequenced({ local_sdcpp_models_dir: picked });
         if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
-        environment = await apiJson("/api/setup/test-engine", {
-          method: "POST",
-          body: JSON.stringify({
-            local_backend_mode: getSelectedLocalEngineMode(),
-            local_lora_mode: getSelectedLocalLoraMode(),
-            local_sdcpp_path: ($("#local-sdcpp-path-input")?.value || "").trim(),
-            local_sdcpp_models_dir: picked,
-            local_sdcpp_vram_gb: $("#local-sdcpp-vram-select")?.value || "auto",
-          }),
-        });
-        syncEnvironmentUI({ hydrateLocal: true, hydrateCloud: false, hydrateVideo: false });
-        showToast("已更新模型权重目录并重新检测");
+        let probeFailed = false;
+        try {
+          environment = await apiJson("/api/setup/test-engine", {
+            method: "POST",
+            body: JSON.stringify({
+              local_backend_mode: getSelectedLocalEngineMode(),
+              local_lora_mode: getSelectedLocalLoraMode(),
+              local_sdcpp_path: ($("#local-sdcpp-path-input")?.value || "").trim(),
+              local_sdcpp_models_dir: picked,
+              local_sdcpp_vram_gb: $("#local-sdcpp-vram-select")?.value || "auto",
+            }),
+          });
+        } catch (_) {
+          probeFailed = true;
+        }
+        if (modelsInput) {
+          modelsInput.placeholder = environment?.sdcpp_models?.models_dir
+            ? `自动检测到：${environment.sdcpp_models.models_dir}（留空即自动使用）`
+            : "留空默认存放在数据目录或一键安装目录";
+        }
+        syncEnvironmentUI(false);
+        showToast(probeFailed ? "已更新模型权重目录，但重新检测失败，请稍后重试" : "已更新模型权重目录并重新检测");
       } catch (err) {
         showToast(err.message);
       } finally {
@@ -3209,12 +3612,15 @@
       if (typeof ensureBootReady === "function" && !ensureBootReady()) return;
       if (isSavingEngineSettings) return;
       const btn = $("#save-engine-settings-btn");
-      const headersParsed = parseCustomHeadersInput($("#cloud-custom-headers-input"), "生图自定义请求头");
+      const clearBtn = $("#clear-cloud-key-btn");
+      const headersEl = $("#cloud-custom-headers-input");
+      const headersParsed = parseCustomHeadersInput(headersEl, "生图自定义请求头");
       if (!headersParsed.ok) {
         showToast(headersParsed.error);
-        $("#cloud-custom-headers-input")?.focus();
+        focusInvalidHeadersInput(headersEl);
         return;
       }
+      headersEl?.removeAttribute("aria-invalid");
       const hadKey = Boolean(serverSettings.cloud_api_key_set);
       const prevBase = (serverSettings.cloud_api_base || "").trim();
       const nextBase = ($("#cloud-url-input")?.value || "").trim();
@@ -3234,18 +3640,21 @@
         cloud_custom_headers: headersParsed.value,
       };
       // UI-01: Never send back stale backup URL when primary host scope changed unless user explicitly edited it.
-      if (scopeChanged && (!cloudBackupTouched || backupVal === prevBackup)) {
-        if ($("#cloud-backup-url-input")) $("#cloud-backup-url-input").value = "";
-      } else {
+      const clearedBackupForScope = scopeChanged && (!cloudBackupTouched || backupVal === prevBackup);
+      if (!clearedBackupForScope) {
         patch.cloud_backup_base = backupVal;
       }
       if (rawKey) patch.cloud_api_key = rawKey;
       const prevBtnText = btn.textContent;
       isSavingEngineSettings = true;
       btn.disabled = true;
+      if (clearBtn) clearBtn.disabled = true;
       btn.textContent = "保存中…";
       try {
-        serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify(patch) });
+        await putSettingsSequenced(patch);
+        if (clearedBackupForScope && $("#cloud-backup-url-input")) {
+          $("#cloud-backup-url-input").value = "";
+        }
         syncCloudReadinessInEnv();
         cloudBackupTouched = false;
         if (typeof clearKeyManagerMeta === "function") clearKeyManagerMeta("image");
@@ -3277,6 +3686,7 @@
       } finally {
         isSavingEngineSettings = false;
         btn.disabled = false;
+        if (clearBtn) clearBtn.disabled = false;
         btn.textContent = prevBtnText;
       }
     });
@@ -3315,15 +3725,9 @@
         if (probePath && environment.qil_found && probePath !== prevSavedPath) savePatch.local_qil_path = probePath;
         if (probeSdPath && environment.sdcpp_found && probeSdPath !== prevSavedSd) savePatch.local_sdcpp_path = probeSdPath;
         if (Object.keys(savePatch).length > 0) {
-          const updated = await apiJson("/api/settings", {
-            method: "PUT",
-            signal: ctrl.signal,
-            body: JSON.stringify(savePatch),
-          });
+          await putSettingsSequenced(savePatch, { signal: ctrl.signal });
           if (mySeq !== localEngineProbeSeq || ctrl.signal.aborted) return;
           if (savePatch.local_qil_path !== undefined) {
-            serverSettings.saved_local_qil_path = updated.saved_local_qil_path ?? savePatch.local_qil_path;
-            serverSettings.local_qil_path = updated.local_qil_path ?? savePatch.local_qil_path;
             const qIn = $("#local-qil-path-input");
             if (qIn) {
               qIn.placeholder = environment?.qil_path
@@ -3332,8 +3736,6 @@
             }
           }
           if (savePatch.local_sdcpp_path !== undefined) {
-            serverSettings.saved_local_sdcpp_path = updated.saved_local_sdcpp_path ?? savePatch.local_sdcpp_path;
-            serverSettings.local_sdcpp_path = updated.local_sdcpp_path ?? savePatch.local_sdcpp_path;
             const sdIn = $("#local-sdcpp-path-input");
             if (sdIn) {
               sdIn.placeholder = environment?.sdcpp_path
@@ -3381,12 +3783,15 @@
         showToast(msg);
         return;
       }
-      const headersParsed = parseCustomHeadersInput($("#cloud-custom-headers-input"), "生图自定义请求头");
+      const headersEl = $("#cloud-custom-headers-input");
+      const headersParsed = parseCustomHeadersInput(headersEl, "生图自定义请求头");
       if (!headersParsed.ok) {
         if (resBox) { resBox.hidden = false; resBox.className = "cloud-test-result err"; resBox.textContent = headersParsed.error; }
         showToast(headersParsed.error);
+        focusInvalidHeadersInput(headersEl);
         return;
       }
+      headersEl?.removeAttribute("aria-invalid");
       const protoVal = $("#cloud-protocol-select")?.value || "auto";
       const authVal = $("#cloud-auth-mode-select")?.value || "auto";
       const poolVal = $("#cloud-key-pool-mode-select")?.value || "client_rotate";
@@ -3401,6 +3806,7 @@
         showToast(msg);
         return;
       }
+      if (typeof abortCloudModelFetch === "function") abortCloudModelFetch();
       const testedSig = getLocalConfigSig("image");
       if (cloudTestAbort) { try { cloudTestAbort.abort(); } catch (_) {} }
       const ctrl = new AbortController();
@@ -3429,6 +3835,7 @@
         const drifted = getLocalConfigSig("image") !== testedSig;
         if (drifted) {
           lastTestedCloudSig = "";
+          state.lastCloudTestSig = "";
           if (resBox) {
             resBox.className = "cloud-test-result warn";
             resBox.textContent = "测试已返回，但期间配置已修改，请重新测试连通";
@@ -3440,6 +3847,7 @@
         state.lastCloudTestSig = lastTestedCloudSig;
         if (Array.isArray(res.key_results)) {
           state.lastCloudKeyResults = res.key_results;
+          state.lastCloudKeyResultsSig = testedSig;
           const kmPanel = $("#cloud-key-manager-panel");
           if (kmPanel && !kmPanel.hidden && typeof renderKeyManagerPanel === "function") {
             renderKeyManagerPanel("image");
@@ -3466,6 +3874,7 @@
       } catch (err) {
         if (err?.name === "AbortError" || cloudTestAbort !== ctrl) return;
         lastTestedCloudSig = "";
+        state.lastCloudTestSig = "";
         if (resBox) {
           resBox.className = "cloud-test-result err";
           resBox.textContent = err.message;
@@ -3481,12 +3890,6 @@
 
     let installPollTimer = null;
     let installPollFailCount = 0;
-    const syncInstallButtonsState = (running) => {
-      const lBtn = $("#install-local-models-btn");
-      const fBtn = $("#install-ffmpeg-btn");
-      if (lBtn) lBtn.disabled = Boolean(running);
-      if (fBtn) fBtn.disabled = Boolean(running);
-    };
     const renderLocalInstallProgress = (st) => {
       const wrap = $("#local-install-progress-wrap");
       const txt = $("#local-install-status-text");
@@ -3510,22 +3913,35 @@
     let ffmpegPollFailCount = 0;
     let renderFfmpegProgress = () => {};
     let pollFfmpegInstall = () => {};
+    _isDialogInstallPollActive = () => Boolean(
+      $("#settings-dialog")?.open && (installPollTimer || ffmpegPollTimer || localInstallPollAbort || ffmpegPollAbort)
+    );
     const refreshAfterInstallCompleted = async (st, seqs = null) => {
-      const dirtyLocal = typeof isSettingsDirty === "function" ? isSettingsDirty("local") : false;
-      const ffInput = $("#ffmpeg-path-input");
-      const ffDirty = Boolean(ffInput && (ffInput.value || "").trim() !== (serverSettings.saved_ffmpeg_path || ""));
       const [freshSettings, freshEnv] = await Promise.all([
         apiJson("/api/settings").catch(() => null),
         apiJson("/api/setup/inspect").catch(() => null),
       ]);
       if (seqs && (seqs.myLocalSeq !== localInstallPollSeq || seqs.myFfSeq !== ffmpegPollSeq)) return;
-      if (freshSettings) serverSettings = freshSettings;
+      const dirtyLocal = typeof isSettingsDirty === "function" ? isSettingsDirty("local") : false;
+      const dirtyCloud = typeof isSettingsDirty === "function" ? isSettingsDirty("cloud") : false;
+      const dirtyVideo = typeof isSettingsDirty === "function" ? isSettingsDirty("video") : false;
+      const ffInput = $("#ffmpeg-path-input");
+      const ffDirty = Boolean(ffInput && (ffInput.value || "").trim() !== (serverSettings.saved_ffmpeg_path || ""));
+      const preserveKeys = _buildDirtySettingsPreserveKeys({ dirtyLocal, dirtyCloud, dirtyVideo, ffDirty });
+      if (st?.engine === "ffmpeg" && !ffDirty) preserveKeys.delete("saved_ffmpeg_path");
+      if (freshSettings) {
+        if (typeof applyServerSettingsToUI === "function") {
+          applyServerSettingsToUI(freshSettings, { broadcast: false, preserveKeys });
+        } else {
+          _mergeFreshSettingsPreservingInFlight(freshSettings, preserveKeys);
+        }
+      }
       if (freshEnv) environment = freshEnv;
       if (st?.engine === "ffmpeg") {
         const nextFfPath = ffDirty ? "" : (st.ffmpegPath || serverSettings.saved_ffmpeg_path || "");
         syncFfmpegStatusOnly(nextFfPath);
       } else {
-        if (freshSettings?.channel === "local_qwen") {
+        if (freshSettings?.channel === "local_qwen" && !(typeof _settingPatchInFlightCounts === "object" && _settingPatchInFlightCounts && (_settingPatchInFlightCounts.channel || 0) > 0)) {
           state.channel = "local_qwen";
           if (typeof syncChannelUI === "function") syncChannelUI();
         }
@@ -3543,6 +3959,7 @@
       if (ffmpegPollAbort) { try { ffmpegPollAbort.abort(); } catch (_) {} ffmpegPollAbort = null; }
     };
     const pollLocalInstall = async () => {
+      stopBackgroundInstallWatcher();
       clearTimeout(installPollTimer);
       installPollTimer = null;
       if (localInstallPollAbort) { try { localInstallPollAbort.abort(); } catch (_) {} }
@@ -3569,19 +3986,30 @@
         state.isLocalInstallRunning = false;
         if (typeof releaseWakeLockIfIdle === "function") releaseWakeLockIfIdle();
         if (st.status === "completed") {
-          const dirtyLocal = typeof isSettingsDirty === "function" ? isSettingsDirty("local") : false;
           const freshSettings = await apiJson("/api/settings", { signal: ctrl.signal }).catch(() => null);
           if (mySeq !== localInstallPollSeq) return;
-          if (freshSettings) serverSettings = freshSettings;
+          const dirtyLocal = typeof isSettingsDirty === "function" ? isSettingsDirty("local") : false;
+          const dirtyCloud = typeof isSettingsDirty === "function" ? isSettingsDirty("cloud") : false;
+          const dirtyVideo = typeof isSettingsDirty === "function" ? isSettingsDirty("video") : false;
+          const preserveKeys = _buildDirtySettingsPreserveKeys({ dirtyLocal, dirtyCloud, dirtyVideo });
+          if (freshSettings) {
+            if (typeof applyServerSettingsToUI === "function") {
+              applyServerSettingsToUI(freshSettings, { broadcast: false, preserveKeys });
+            } else {
+              _mergeFreshSettingsPreservingInFlight(freshSettings, preserveKeys);
+            }
+          }
           environment = await apiJson("/api/setup/inspect", { signal: ctrl.signal });
           if (mySeq !== localInstallPollSeq) return;
-          if (environment.local_ready || (st.engine === "sdcpp" && st.sdcppPath)) {
+          if (environment.local_ready || (st.engine === "sdcpp" && st.sdcppPath) || (st.engine === "qil" && st.qilPath)) {
             const patch = {};
             if (serverSettings.channel !== "local_qwen") patch.channel = "local_qwen";
             if (!serverSettings.onboarding_done) patch.onboarding_done = true;
             if (st.engine === "sdcpp") {
               if (st.sdcppPath && !serverSettings.saved_local_sdcpp_path) patch.local_sdcpp_path = st.sdcppPath;
               if (st.modelsDir && !serverSettings.saved_local_sdcpp_models_dir) patch.local_sdcpp_models_dir = st.modelsDir;
+            } else if (st.engine === "qil" && st.qilPath && !serverSettings.saved_local_qil_path) {
+              patch.local_qil_path = st.qilPath;
             }
             if (Object.keys(patch).length > 0) {
               await persistSettingPatch(patch);
@@ -3612,19 +4040,33 @@
         showToast(st.error || st.stageText || "安装已结束");
       } catch (err) {
         if (err?.name === "AbortError" || mySeq !== localInstallPollSeq) return;
+        localInstallPollAbort = null;
         installPollFailCount += 1;
-        if (installPollFailCount <= 3) {
-          installPollTimer = setTimeout(pollLocalInstall, 1200);
+        if (!$("#settings-dialog")?.open) {
+          if (state.isLocalInstallRunning) ensureBackgroundInstallWatcher();
           return;
         }
-        localInstallPollAbort = null;
-        syncInstallButtonsState(false);
-        if ($("#cancel-local-install-btn")) $("#cancel-local-install-btn").hidden = true;
-        showToast(`查询安装进度失败：${err.message}`);
+        const wrap = $("#local-install-progress-wrap");
+        const txt = $("#local-install-status-text");
+        const cancelBtn = $("#cancel-local-install-btn");
+        if (wrap) wrap.hidden = false;
+        if (txt) {
+          txt.textContent = `查询安装进度暂时受阻（第 ${installPollFailCount} 次重试中）：${err?.message || "连接异常"}`;
+        }
+        if (state.isLocalInstallRunning) {
+          syncInstallButtonsState(true);
+          if (cancelBtn) cancelBtn.hidden = false;
+        }
+        if (installPollFailCount === 4) {
+          showToast(`查询安装进度暂时受阻，仍在自动重试：${err?.message || "连接异常"}`);
+        }
+        const backoff = Math.min(5000, 1200 * installPollFailCount);
+        installPollTimer = setTimeout(pollLocalInstall, backoff);
       }
     };
     resumeLocalInstallIfRunning = async () => {
       abortAllInstallPolls();
+      stopBackgroundInstallWatcher();
       const myLocalSeq = localInstallPollSeq;
       const myFfSeq = ffmpegPollSeq;
       try {
@@ -3666,35 +4108,44 @@
     $("#install-local-models-btn")?.addEventListener("click", async () => {
       const btn = $("#install-local-models-btn");
       if (!btn || btn.disabled) return;
-      if (state.isLocalInstallRunning) {
-        showToast("已有本地组件安装任务正在运行，请等待完成或先取消");
-        return;
-      }
       const hadActivePoll = Boolean(installPollTimer || ffmpegPollTimer || localInstallPollAbort || ffmpegPollAbort);
       syncInstallButtonsState(true);
       let started = false;
+      let probeFailed = false;
       try {
-        const customQilPath = ($("#local-qil-path-input")?.value || "").trim();
-        const prevSavedPath = (serverSettings.saved_local_qil_path || "").trim();
-        if (customQilPath && customQilPath !== prevSavedPath) {
-          const updated = await apiJson("/api/settings", {
-            method: "PUT",
-            body: JSON.stringify({ local_qil_path: customQilPath }),
-          });
-          serverSettings.saved_local_qil_path = updated.saved_local_qil_path ?? customQilPath;
-          serverSettings.local_qil_path = updated.local_qil_path ?? customQilPath;
-          const qIn = $("#local-qil-path-input");
-          if (qIn) {
-            qIn.placeholder = environment?.qil_path
-              ? `自动检测到：${environment.qil_path}（留空即自动使用）`
-              : "例如：D:\\qwen-image-local\\qil.exe（留空自动查找）";
+        if (state.isLocalInstallRunning) {
+          let curSt = null;
+          try {
+            curSt = await apiJson("/api/setup/install-status", { timeoutMs: 5000 });
+          } catch (_) {
+            probeFailed = true;
+            showToast("无法确认当前安装状态，请稍后重试");
+            return;
           }
-          if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
+          if (curSt && curSt.running) {
+            if (curSt.engine === "ffmpeg") {
+              renderFfmpegProgress(curSt);
+              if (!$("#ffmpeg-install-progress-wrap")?.hidden && !ffmpegPollTimer && !ffmpegPollAbort) {
+                pollFfmpegInstall();
+              }
+            } else {
+              renderLocalInstallProgress(curSt);
+              if (!installPollTimer && !localInstallPollAbort) {
+                pollLocalInstall();
+              }
+            }
+            showToast("已有本地组件安装任务正在运行，请等待完成或先取消");
+            return;
+          }
+          state.isLocalInstallRunning = false;
+          if (typeof releaseWakeLockIfIdle === "function") releaseWakeLockIfIdle();
         }
+        const startLocalSeq = localInstallPollSeq;
+        const startFfSeq = ffmpegPollSeq;
         await apiJson("/api/setup/install-local", {
           method: "POST",
           body: JSON.stringify({
-            engine: environment?.preferred_install_engine || "auto",
+            engine: getSelectedLocalEngineMode(),
             local_qil_path: ($("#local-qil-path-input")?.value || "").trim(),
             local_sdcpp_path: ($("#local-sdcpp-path-input")?.value || "").trim(),
             local_sdcpp_models_dir: ($("#local-sdcpp-models-dir-input")?.value || "").trim(),
@@ -3704,17 +4155,21 @@
           }),
         });
         started = true;
-        abortAllInstallPolls();
-        installPollFailCount = 0;
         state.isLocalInstallRunning = true;
         if (typeof acquireWakeLockIfEnabled === "function") acquireWakeLockIfEnabled();
-        syncInstallButtonsState(true);
         showToast("已启动本地引擎与模型一键安装（支持断点续传）");
-        pollLocalInstall();
+        if ($("#settings-dialog")?.open && startLocalSeq === localInstallPollSeq && startFfSeq === ffmpegPollSeq) {
+          abortAllInstallPolls();
+          installPollFailCount = 0;
+          syncInstallButtonsState(true);
+          pollLocalInstall();
+        } else {
+          ensureBackgroundInstallWatcher();
+        }
       } catch (err) {
         showToast(err.message);
       } finally {
-        if (!started && !state.isLocalInstallRunning && !hadActivePoll) {
+        if (!started && (probeFailed || !state.isLocalInstallRunning) && !hadActivePoll && !_isDialogInstallPollActive()) {
           syncInstallButtonsState(false);
         }
       }
@@ -3764,10 +4219,14 @@
     $("#video-provider-select")?.addEventListener("change", () => {
       abortVideoTestProbe();
       abortVideoImport();
+      if (typeof abortCloudModelFetch === "function") abortCloudModelFetch();
       // UI-01: Clear stale backup URL when switching video providers.
       if ($("#video-backup-url-input")) $("#video-backup-url-input").value = "";
       videoBackupTouched = false;
       lastTestedVideoSig = "";
+      state.lastVideoTestSig = "";
+      state.lastVideoKeyResults = [];
+      state.lastVideoKeyResultsSig = "";
       if (typeof invalidateCloudTestResult === "function") invalidateCloudTestResult("video");
       syncVideoSettingsProviderControls({ keepBase: false, keepModel: false });
       triggerEndpointPreview("video");
@@ -3815,7 +4274,11 @@
       if (vkmPanel && !vkmPanel.hidden && typeof renderKeyManagerPanel === "function") renderKeyManagerPanel("video");
     });
     $("#video-auth-mode-select")?.addEventListener("change", () => markCloudTestDirty("video"));
-    $("#video-key-pool-mode-select")?.addEventListener("change", () => markCloudTestDirty("video"));
+    $("#video-key-pool-mode-select")?.addEventListener("change", () => {
+      markCloudTestDirty("video");
+      const vkmPanel = $("#video-key-manager-panel");
+      if (vkmPanel && !vkmPanel.hidden && typeof renderKeyManagerPanel === "function") renderKeyManagerPanel("video");
+    });
     $("#video-backup-url-input")?.addEventListener("input", () => {
       videoBackupTouched = true;
       markCloudTestDirty("video");
@@ -3824,7 +4287,10 @@
       triggerEndpointPreview("video");
       markCloudTestDirty("video");
     });
-    $("#video-custom-headers-input")?.addEventListener("input", () => markCloudTestDirty("video"));
+    $("#video-custom-headers-input")?.addEventListener("input", (e) => {
+      e.currentTarget?.removeAttribute("aria-invalid");
+      markCloudTestDirty("video");
+    });
     $("#toggle-video-import-btn")?.addEventListener("click", () => {
       const box = $("#video-import-box");
       const btn = $("#toggle-video-import-btn");
@@ -3902,7 +4368,7 @@
               provSel.value = inferredProv;
               provSwitched = true;
               // Never carry old provider's model (e.g. wan2.6-i2v-flash) into the newly inferred provider
-              syncVideoSettingsProviderControls({ keepBase: true, keepModel: false });
+              syncVideoSettingsProviderControls({ keepBase: Boolean(parsed.api_base), keepModel: false });
               const cIn = $("#video-custom-model-input");
               if (cIn) {
                 cIn.value = "";
@@ -3933,6 +4399,7 @@
         if (provSwitched || vidSwitchedDomain) {
           if (typeof clearKeyManagerMeta === "function") clearKeyManagerMeta("video");
           state.lastVideoKeyResults = [];
+          state.lastVideoKeyResultsSig = "";
           if (!parsed.api_key && $("#video-key-input")) {
             $("#video-key-input").value = "";
             extraVidWarnings.push("已切换平台或域名且导入文本不含密钥，请重新填写视频 API Key");
@@ -3982,6 +4449,9 @@
           }
         }
         lastTestedVideoSig = "";
+        state.lastVideoTestSig = "";
+        state.lastVideoKeyResults = [];
+        state.lastVideoKeyResultsSig = "";
         if (typeof invalidateCloudTestResult === "function") invalidateCloudTestResult("video");
         const vResBox = $("#video-test-result");
         if (vResBox) { vResBox.hidden = true; vResBox.textContent = ""; }
@@ -4017,13 +4487,17 @@
 
     $("#clear-video-key-btn")?.addEventListener("click", async () => {
       const btn = $("#clear-video-key-btn");
-      if (!btn || btn.disabled) return;
+      if (!btn || btn.disabled || isSavingVideoSettings) return;
       if (!window.confirm("确定要清除本地保存的视频 API Key 吗？清除后需重新填写密钥才能生成视频。")) return;
       abortVideoTestProbe();
       abortVideoImport();
+      if (typeof abortCloudModelFetch === "function") abortCloudModelFetch();
+      const saveBtn = $("#save-video-settings-btn");
+      isSavingVideoSettings = true;
       btn.disabled = true;
+      if (saveBtn) saveBtn.disabled = true;
       try {
-        serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify({ clear_video_api_key: true }) });
+        await putSettingsSequenced({ clear_video_api_key: true });
         syncVideoReadinessInEnv();
         const vKeyInput = $("#video-key-input");
         if (vKeyInput) {
@@ -4041,6 +4515,7 @@
         lastTestedVideoSig = "";
         state.lastVideoTestSig = "";
         state.lastVideoKeyResults = [];
+        state.lastVideoKeyResultsSig = "";
         if (typeof clearKeyManagerMeta === "function") clearKeyManagerMeta("video");
         if (typeof invalidateCloudTestResult === "function") invalidateCloudTestResult("video");
         if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
@@ -4055,19 +4530,25 @@
       } catch (err) {
         showToast(err.message);
       } finally {
+        isSavingVideoSettings = false;
         btn.disabled = false;
+        if (saveBtn) saveBtn.disabled = false;
       }
     });
 
     $("#save-video-settings-btn")?.addEventListener("click", async () => {
+      if (typeof ensureBootReady === "function" && !ensureBootReady()) return;
       if (isSavingVideoSettings) return;
       const btn = $("#save-video-settings-btn");
-      const headersParsed = parseCustomHeadersInput($("#video-custom-headers-input"), "视频自定义请求头");
+      const clearBtn = $("#clear-video-key-btn");
+      const headersEl = $("#video-custom-headers-input");
+      const headersParsed = parseCustomHeadersInput(headersEl, "视频自定义请求头");
       if (!headersParsed.ok) {
         showToast(headersParsed.error);
-        $("#video-custom-headers-input")?.focus();
+        focusInvalidHeadersInput(headersEl);
         return;
       }
+      headersEl?.removeAttribute("aria-invalid");
       const hadKey = Boolean(serverSettings.video_api_key_set);
       const prevBase = (serverSettings.video_api_base || "").trim();
       const nextBase = ($("#video-url-input")?.value || "").trim();
@@ -4100,20 +4581,29 @@
         ffmpeg_path: nextFfmpegPath,
       };
       // UI-01: Never send back stale video backup URL when primary host scope changed unless user explicitly edited it.
-      if (scopeChanged && (!videoBackupTouched || backupVal === prevBackup)) {
-        if ($("#video-backup-url-input")) $("#video-backup-url-input").value = "";
-      } else {
+      const clearedBackupForScope = scopeChanged && (!videoBackupTouched || backupVal === prevBackup);
+      if (!clearedBackupForScope) {
         patch.video_backup_base = backupVal;
       }
       if (rawKey) patch.video_api_key = rawKey;
       const prevBtnText = btn.textContent;
       isSavingVideoSettings = true;
       btn.disabled = true;
+      if (clearBtn) clearBtn.disabled = true;
       btn.textContent = "保存中…";
       try {
-        serverSettings = await apiJson("/api/settings", { method: "PUT", body: JSON.stringify(patch) });
+        await putSettingsSequenced(patch);
+        if (clearedBackupForScope && $("#video-backup-url-input")) {
+          $("#video-backup-url-input").value = "";
+        }
+        let inspectFailed = false;
         if (ffmpegChanged) {
-          environment = await apiJson("/api/setup/inspect");
+          try {
+            environment = await apiJson("/api/setup/inspect");
+          } catch (_) {
+            inspectFailed = true;
+            syncVideoReadinessInEnv();
+          }
         } else {
           syncVideoReadinessInEnv();
         }
@@ -4138,7 +4628,13 @@
         if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("settings_changed", {});
         snapshotSettingsFallback("video");
         if (hadKey && nextBase !== prevBase && !rawKey && !serverSettings.video_api_key_set) {
-          showToast("视频接口地址已变更，为防密钥外泄已自动清空旧密钥，请重新填写");
+          showToast(
+            inspectFailed
+              ? "视频接口地址已变更，为防密钥外泄已自动清空旧密钥，请重新填写（环境重新检测失败，请稍后刷新）"
+              : "视频接口地址已变更，为防密钥外泄已自动清空旧密钥，请重新填写"
+          );
+        } else if (inspectFailed) {
+          showToast("已保存视频接口配置，但环境重新检测失败，请稍后刷新");
         } else {
           showToast("已保存视频接口配置");
         }
@@ -4147,6 +4643,7 @@
       } finally {
         isSavingVideoSettings = false;
         btn.disabled = false;
+        if (clearBtn) clearBtn.disabled = false;
         btn.textContent = prevBtnText;
       }
     });
@@ -4181,18 +4678,22 @@
         showToast("请先填写视频接口地址");
         return;
       }
-      const headersParsed = parseCustomHeadersInput($("#video-custom-headers-input"), "视频自定义请求头");
+      const headersEl = $("#video-custom-headers-input");
+      const headersParsed = parseCustomHeadersInput(headersEl, "视频自定义请求头");
       if (!headersParsed.ok) {
         if (resBox) { resBox.hidden = false; resBox.className = "cloud-test-result err"; resBox.textContent = headersParsed.error; }
         showToast(headersParsed.error);
+        focusInvalidHeadersInput(headersEl);
         return;
       }
+      headersEl?.removeAttribute("aria-invalid");
       const allowMaskedVideoQuery = Boolean(baseVal && baseVal === (serverSettings.video_api_base || "").trim());
       const hasQueryKey = hasCredentialQueryKey(baseVal, { allowMasked: allowMaskedVideoQuery });
       if (!keyVal && authVal !== "none" && !hasQueryKey && !serverSettings.video_api_key_set) {
         showToast("请先填写视频 API Key 后再测试连通");
         return;
       }
+      if (typeof abortCloudModelFetch === "function") abortCloudModelFetch();
       const testedSig = getLocalConfigSig("video");
       if (videoTestAbort) { try { videoTestAbort.abort(); } catch (_) {} }
       const ctrl = new AbortController();
@@ -4225,6 +4726,7 @@
         const drifted = getLocalConfigSig("video") !== testedSig;
         if (drifted) {
           lastTestedVideoSig = "";
+          state.lastVideoTestSig = "";
           if (resBox) {
             resBox.className = "cloud-test-result warn";
             resBox.textContent = "测试已返回，但期间配置已修改，请重新测试连通";
@@ -4236,6 +4738,7 @@
         state.lastVideoTestSig = lastTestedVideoSig;
         if (Array.isArray(res.key_results)) {
           state.lastVideoKeyResults = res.key_results;
+          state.lastVideoKeyResultsSig = testedSig;
           const vkmPanel = $("#video-key-manager-panel");
           if (vkmPanel && !vkmPanel.hidden && typeof renderKeyManagerPanel === "function") {
             renderKeyManagerPanel("video");
@@ -4263,6 +4766,7 @@
       } catch (err) {
         if (err?.name === "AbortError" || videoTestAbort !== ctrl) return;
         lastTestedVideoSig = "";
+        state.lastVideoTestSig = "";
         if (resBox) {
           resBox.className = "cloud-test-result err";
           resBox.textContent = err.message;
@@ -4291,6 +4795,7 @@
       if (cancelBtn) cancelBtn.hidden = !st.running;
     };
     pollFfmpegInstall = async () => {
+      stopBackgroundInstallWatcher();
       clearTimeout(ffmpegPollTimer);
       ffmpegPollTimer = null;
       if (ffmpegPollAbort) { try { ffmpegPollAbort.abort(); } catch (_) {} }
@@ -4303,9 +4808,17 @@
         ffmpegPollFailCount = 0;
         if (st.engine !== "ffmpeg") {
           ffmpegPollAbort = null;
-          state.isLocalInstallRunning = Boolean(st.running);
-          syncInstallButtonsState(Boolean(st.running));
           if ($("#cancel-ffmpeg-install-btn")) $("#cancel-ffmpeg-install-btn").hidden = true;
+          if (st.running) {
+            state.isLocalInstallRunning = true;
+            renderLocalInstallProgress(st);
+            if (typeof acquireWakeLockIfEnabled === "function") acquireWakeLockIfEnabled();
+            pollLocalInstall();
+          } else {
+            state.isLocalInstallRunning = false;
+            syncInstallButtonsState(false);
+            if (typeof releaseWakeLockIfIdle === "function") releaseWakeLockIfIdle();
+          }
           return;
         }
         renderFfmpegProgress(st);
@@ -4320,20 +4833,23 @@
         if (typeof releaseWakeLockIfIdle === "function") releaseWakeLockIfIdle();
         let savedPath = "";
         if (st.status === "completed") {
+          const freshSettings = await apiJson("/api/settings", { signal: ctrl.signal }).catch(() => null);
+          if (mySeq !== ffmpegPollSeq) return;
+          const dirtyLocal = typeof isSettingsDirty === "function" ? isSettingsDirty("local") : false;
+          const dirtyCloud = typeof isSettingsDirty === "function" ? isSettingsDirty("cloud") : false;
+          const dirtyVideo = typeof isSettingsDirty === "function" ? isSettingsDirty("video") : false;
           const ffInput = $("#ffmpeg-path-input");
           const ffDirty = Boolean(ffInput && (ffInput.value || "").trim() !== (serverSettings.saved_ffmpeg_path || ""));
-          if (st.ffmpegPath) {
-            savedPath = ffDirty ? "" : st.ffmpegPath;
-            serverSettings = await apiJson("/api/settings", {
-              method: "PUT",
-              body: JSON.stringify({ ffmpeg_path: st.ffmpegPath }),
-            });
-            if (mySeq !== ffmpegPollSeq) return;
-          } else {
-            const freshSettings = await apiJson("/api/settings", { signal: ctrl.signal }).catch(() => null);
-            if (mySeq !== ffmpegPollSeq) return;
-            if (freshSettings) serverSettings = freshSettings;
+          const preserveKeys = _buildDirtySettingsPreserveKeys({ dirtyLocal, dirtyCloud, dirtyVideo, ffDirty });
+          if (!ffDirty) preserveKeys.delete("saved_ffmpeg_path");
+          if (freshSettings) {
+            if (typeof applyServerSettingsToUI === "function") {
+              applyServerSettingsToUI(freshSettings, { broadcast: false, preserveKeys });
+            } else {
+              _mergeFreshSettingsPreservingInFlight(freshSettings, preserveKeys);
+            }
           }
+          savedPath = ffDirty ? "" : (st.ffmpegPath || serverSettings.saved_ffmpeg_path || "");
           environment = await apiJson("/api/setup/inspect", { signal: ctrl.signal });
           if (mySeq !== ffmpegPollSeq) return;
           // UI-10: Update only FFmpeg status/path; never wipe unsaved video form edits.
@@ -4348,15 +4864,28 @@
         showToast(st.error || st.stageText || "FFmpeg 安装已结束");
       } catch (err) {
         if (err?.name === "AbortError" || mySeq !== ffmpegPollSeq) return;
+        ffmpegPollAbort = null;
         ffmpegPollFailCount += 1;
-        if (ffmpegPollFailCount <= 3) {
-          ffmpegPollTimer = setTimeout(pollFfmpegInstall, 1200);
+        if (!$("#settings-dialog")?.open) {
+          if (state.isLocalInstallRunning) ensureBackgroundInstallWatcher();
           return;
         }
-        ffmpegPollAbort = null;
-        syncInstallButtonsState(false);
-        if ($("#cancel-ffmpeg-install-btn")) $("#cancel-ffmpeg-install-btn").hidden = true;
-        showToast(`查询 FFmpeg 安装进度失败：${err.message}`);
+        const wrap = $("#ffmpeg-install-progress-wrap");
+        const txt = $("#ffmpeg-install-status-text");
+        const cancelBtn = $("#cancel-ffmpeg-install-btn");
+        if (wrap) wrap.hidden = false;
+        if (txt) {
+          txt.textContent = `查询 FFmpeg 安装进度暂时受阻（第 ${ffmpegPollFailCount} 次重试中）：${err?.message || "连接异常"}`;
+        }
+        if (state.isLocalInstallRunning) {
+          syncInstallButtonsState(true);
+          if (cancelBtn) cancelBtn.hidden = false;
+        }
+        if (ffmpegPollFailCount === 4) {
+          showToast(`查询 FFmpeg 安装进度暂时受阻，仍在自动重试：${err?.message || "连接异常"}`);
+        }
+        const backoff = Math.min(5000, 1200 * ffmpegPollFailCount);
+        ffmpegPollTimer = setTimeout(pollFfmpegInstall, backoff);
       }
     };
     $("#browse-ffmpeg-btn")?.addEventListener("click", async (e) => {
@@ -4383,27 +4912,53 @@
     $("#install-ffmpeg-btn")?.addEventListener("click", async () => {
       const btn = $("#install-ffmpeg-btn");
       if (!btn || btn.disabled) return;
-      if (state.isLocalInstallRunning) {
-        showToast("已有本地组件安装任务正在运行，请等待完成或先取消");
-        return;
-      }
       const hadActivePoll = Boolean(installPollTimer || ffmpegPollTimer || localInstallPollAbort || ffmpegPollAbort);
       syncInstallButtonsState(true);
       let started = false;
+      let probeFailed = false;
       try {
+        if (state.isLocalInstallRunning) {
+          let curSt = null;
+          try {
+            curSt = await apiJson("/api/setup/install-status", { timeoutMs: 5000 });
+          } catch (_) {
+            probeFailed = true;
+            showToast("无法确认当前安装状态，请稍后重试");
+            return;
+          }
+          if (curSt && curSt.running) {
+            if (curSt.engine === "ffmpeg") {
+              renderFfmpegProgress(curSt);
+              if (!ffmpegPollTimer && !ffmpegPollAbort) pollFfmpegInstall();
+            } else {
+              renderLocalInstallProgress(curSt);
+              if (!installPollTimer && !localInstallPollAbort) pollLocalInstall();
+            }
+            showToast("已有本地组件安装任务正在运行，请等待完成或先取消");
+            return;
+          }
+          state.isLocalInstallRunning = false;
+          if (typeof releaseWakeLockIfIdle === "function") releaseWakeLockIfIdle();
+        }
+        const startLocalSeq = localInstallPollSeq;
+        const startFfSeq = ffmpegPollSeq;
         await apiJson("/api/setup/install-ffmpeg", { method: "POST", body: "{}" });
         started = true;
-        abortAllInstallPolls();
-        ffmpegPollFailCount = 0;
         state.isLocalInstallRunning = true;
         if (typeof acquireWakeLockIfEnabled === "function") acquireWakeLockIfEnabled();
-        syncInstallButtonsState(true);
         showToast("已启动精简版 FFmpeg 下载安装");
-        pollFfmpegInstall();
+        if ($("#settings-dialog")?.open && startLocalSeq === localInstallPollSeq && startFfSeq === ffmpegPollSeq) {
+          abortAllInstallPolls();
+          ffmpegPollFailCount = 0;
+          syncInstallButtonsState(true);
+          pollFfmpegInstall();
+        } else {
+          ensureBackgroundInstallWatcher();
+        }
       } catch (err) {
         showToast(err.message);
       } finally {
-        if (!started && !state.isLocalInstallRunning && !hadActivePoll) {
+        if (!started && (probeFailed || !state.isLocalInstallRunning) && !hadActivePoll && !_isDialogInstallPollActive()) {
           syncInstallButtonsState(false);
         }
       }
@@ -4508,8 +5063,10 @@
       updateVgenDynamicReadouts();
     });
     $("#vgen-dur-input")?.addEventListener("input", (e) => {
-      if (String(e.target.value ?? "").trim() === "") return;
-      state.vgenDurationSec = parseVgenDurInput(e.target.value);
+      const trimmed = String(e.target.value ?? "").trim();
+      if (trimmed !== "") {
+        state.vgenDurationSec = parseVgenDurInput(trimmed);
+      }
       updateVgenDynamicReadouts({ syncDurInputValue: false });
     });
     $("#vgen-dur-input")?.addEventListener("change", (e) => {
@@ -4555,9 +5112,9 @@
           ? "local"
           : environment.cloud_configured
             ? "cloud"
-            : environment.can_run_local
-              ? "local"
-              : "cloud";
+            : environment.recommended_channel
+              ? (environment.recommended_channel === "cloud_ref" ? "cloud" : "local")
+              : (environment.can_run_local ? "local" : "cloud");
         if (!userPickedOnboardRoute) selectOnboardRoute(defaultRoute);
       } catch (err) {
         if (myOpenSeq !== onboardOpenSeq || !$("#onboarding-dialog")?.open) return;
@@ -4675,7 +5232,10 @@
       openDialogModal($("#custom-char-dialog"));
       $("#new-char-name").focus();
     });
-    $("#custom-char-dialog").addEventListener("close", resetCustomCreator);
+    $("#custom-char-dialog").addEventListener("close", () => {
+      customCharSaveEpoch += 1;
+      resetCustomCreator();
+    });
 
     $$("[data-base-char]").forEach((btn) => {
       btn.addEventListener("click", () => {
@@ -4686,7 +5246,10 @@
 
     const generateCustomPreview = async () => {
       if (typeof ensureBootReady === "function" && !ensureBootReady()) return;
-      if (isSavingCustomChar) return;
+      if (isSavingCustomChar) {
+        showToast("正在保存角色，请稍候完成后再操作");
+        return;
+      }
       const nameEl = $("#new-char-name");
       const traitEl = $("#new-char-trait");
       const suffix = (nameEl?.value || "").trim().replace(/^奶/, "").trim();
@@ -4798,33 +5361,43 @@
     $("#cc-confirm-save-btn").addEventListener("click", async () => {
       if (!state.ccPreviewUrl || isSavingCustomChar) return;
       isSavingCustomChar = true;
+      const mySaveEpoch = ++customCharSaveEpoch;
+      const closeBtns = $$('#custom-char-dialog [data-close-dialog]');
+      closeBtns.forEach((b) => { b.disabled = true; });
       $("#cc-confirm-save-btn").disabled = true;
       $("#cc-back-btn").disabled = true;
       $("#cc-reroll-btn").disabled = true;
+      const savePayload = {
+        name: state.ccPendingName,
+        trait: state.ccPendingTrait,
+        baseCharId: state.ccBaseChar,
+        previewUrl: state.ccPreviewUrl,
+      };
       try {
         const newChar = await apiJson("/api/custom-characters/save", {
           method: "POST",
-          body: JSON.stringify({
-            name: state.ccPendingName,
-            trait: state.ccPendingTrait,
-            baseCharId: state.ccBaseChar,
-            previewUrl: state.ccPreviewUrl,
-          }),
+          body: JSON.stringify(savePayload),
         });
         characters.push(newChar);
-        state.selectedCharIds = [newChar.id];
-        state.genMode = "single";
-        resetCustomCreator();
         renderAssetsView();
         renderCharacterSelectors();
-        syncStudioUI();
-        switchView("studio");
-        await closeDialogSmooth($("#custom-char-dialog"));
+        const dlg = $("#custom-char-dialog");
+        const isSameOpenSession = mySaveEpoch === customCharSaveEpoch && Boolean(dlg?.open);
+        if (isSameOpenSession) {
+          state.selectedCharIds = [newChar.id];
+          state.genMode = "single";
+          resetCustomCreator();
+          renderCharacterSelectors();
+          syncStudioUI();
+          switchView("studio");
+          await closeDialogSmooth(dlg, { force: true });
+        }
         showToast(`已将“${newChar.name}”永久存入素材库`);
       } catch (err) {
         showToast(err.message);
       } finally {
         isSavingCustomChar = false;
+        closeBtns.forEach((b) => { b.disabled = false; });
         if ($("#cc-back-btn")) $("#cc-back-btn").disabled = false;
         if ($("#cc-reroll-btn")) $("#cc-reroll-btn").disabled = false;
         if ($("#cc-confirm-save-btn")) $("#cc-confirm-save-btn").disabled = !state.ccPreviewUrl;

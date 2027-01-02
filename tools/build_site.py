@@ -7,6 +7,7 @@ import functools
 import http.server
 import re
 import shutil
+import socket
 import sys
 from pathlib import Path
 
@@ -53,6 +54,7 @@ UI_PREVIEW_NAMES = (
 
 _HTML_REF_RE = re.compile(r'\b(?:src|href|content)="([^"]+)"', re.IGNORECASE)
 _JS_ASSET_RE = re.compile(r'"(assets/[^"]+)"')
+_PLACEHOLDER_RE = re.compile(r"\{\{[A-Z0-9_]+\}\}")
 
 
 def _safe_prepare_out_dir(out_dir: Path) -> Path:
@@ -110,8 +112,8 @@ def _strip_save_png_square(src: Path, dst: Path, *, size: int) -> None:
     dst.parent.mkdir(parents=True, exist_ok=True)
     with Image.open(src) as im:
         resized = im.convert("RGBA").resize((size, size), Image.Resampling.LANCZOS)
-        clean = Image.new("RGBA", resized.size)
-        clean.paste(resized)
+        bg = Image.new("RGBA", (size, size), (255, 255, 255, 255))
+        clean = Image.alpha_composite(bg, resized)
         clean.save(dst, format="PNG", optimize=True)
 
 
@@ -136,7 +138,7 @@ def verify_built_site(out_dir: Path) -> None:
         if not fp.is_file():
             raise FileNotFoundError(f"Missing built site file: {fp}")
         text = fp.read_text(encoding="utf-8")
-        if "{{" in text or "}}" in text:
+        if _PLACEHOLDER_RE.search(text):
             raise ValueError(f"Unresolved template placeholder found in {name}")
 
     index_text = index_path.read_text(encoding="utf-8")
@@ -230,10 +232,32 @@ def build_site(out_dir: Path = DEFAULT_OUT_DIR) -> dict[str, int | str]:
     }
 
 
+def _create_site_server(out_dir: Path, host: str = "127.0.0.1", port: int = 4173) -> http.server.ThreadingHTTPServer:
+    class _SiteRequestHandler(http.server.SimpleHTTPRequestHandler):
+        extensions_map = {
+            **http.server.SimpleHTTPRequestHandler.extensions_map,
+            ".webp": "image/webp",
+        }
+
+    handler = functools.partial(_SiteRequestHandler, directory=str(out_dir.resolve()))
+    family = socket.AF_INET6 if ":" in host else socket.AF_INET
+
+    class _SiteHTTPServer(http.server.ThreadingHTTPServer):
+        address_family = family
+
+    return _SiteHTTPServer((host, port), handler)
+
+
+def _format_site_url(host: str, port: int) -> str:
+    display_host = f"[{host}]" if ":" in host else host
+    return f"http://{display_host}:{port}/"
+
+
 def serve_site(out_dir: Path, host: str = "127.0.0.1", port: int = 4173) -> None:
-    handler = functools.partial(http.server.SimpleHTTPRequestHandler, directory=str(out_dir.resolve()))
-    with http.server.ThreadingHTTPServer((host, port), handler) as httpd:
-        print(f"Serving Naiwa Studio site at http://{host}:{port}/ (dir={out_dir.resolve()})", flush=True)
+    with _create_site_server(out_dir, host=host, port=port) as httpd:
+        bound_host, bound_port = httpd.server_address[:2]
+        url = _format_site_url(str(bound_host), int(bound_port))
+        print(f"Serving Naiwa Studio site at {url} (dir={out_dir.resolve()})", flush=True)
         try:
             httpd.serve_forever()
         except KeyboardInterrupt:

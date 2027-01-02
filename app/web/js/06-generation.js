@@ -20,9 +20,42 @@
   const imagePollEpochs = new Map();
   const imageJobFailCounts = new Map();
   const imageJobStartedAts = new Map();
+  const videoTerminalInFlight = new Set();
   let videoSessionsRefreshSeq = 0;
   let vgenAdaptiveAutoChanged = false;
+  let vgenAutoFallbackRatio = "";
   let vgenPrevModeForRatio = "";
+
+  function _nextSessionsSeq() {
+    if (typeof nextSessionsSyncSeq === "function") return nextSessionsSyncSeq();
+    if (typeof _sessionsSyncSeq === "number") return ++_sessionsSyncSeq;
+    return 0;
+  }
+
+  function _isLatestSessionsSeq(seq) {
+    if (typeof isLatestSessionsSyncSeq === "function") return isLatestSessionsSyncSeq(seq);
+    if (typeof _sessionsSyncSeq === "number") return seq === _sessionsSyncSeq;
+    return true;
+  }
+
+  function _markSessionsSyncApplied(seq) {
+    if (typeof markSessionsSyncApplied === "function") markSessionsSyncApplied(seq);
+  }
+
+  function _isSessionsSyncSuperseded(seq) {
+    if (typeof isSessionsSyncSuperseded === "function") return isSessionsSyncSuperseded(seq);
+    return !_isLatestSessionsSeq(seq);
+  }
+
+  function _assignSafePropsLocal(target, src) {
+    if (typeof assignSafeProps === "function") return assignSafeProps(target, src);
+    if (!target || typeof target !== "object" || !src || typeof src !== "object") return target;
+    for (const [k, v] of Object.entries(src)) {
+      if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+      target[k] = v;
+    }
+    return target;
+  }
 
   function _ensureActiveImageJobsMap() {
     if (!(state.activeImageJobs instanceof Map)) {
@@ -114,6 +147,9 @@
       _dropTrackedImageJob(cjid);
       queuedJobRunIds.delete(cjid);
       if (qSessMap) qSessMap.delete(cjid);
+      if (typeof queuedJobCreatedAts !== "undefined" && queuedJobCreatedAts instanceof Map) {
+        queuedJobCreatedAts.delete(cjid);
+      }
     }
     if (Array.isArray(state.queuedJobIds) && state.queuedJobIds.length) {
       state.queuedJobIds = state.queuedJobIds.filter((qid) => !cancelSet.has(qid));
@@ -132,19 +168,21 @@
 
   function _jumpToSessionRun(sessionId, runId, fallbackIdx = 0) {
     if (!sessionId) return;
+    const target = sessions.find((s) => s.id === sessionId);
+    if (!target) {
+      showToast("目标创作会话已不存在或已被删除");
+      return;
+    }
     if (state.activeSessionId && state.activeSessionId !== sessionId && typeof _saveSessionDraftSnapshot === "function") {
       _saveSessionDraftSnapshot(state.activeSessionId);
     }
     state.activeSessionId = sessionId;
-    const target = sessions.find((s) => s.id === sessionId);
-    if (target) {
-      const runs = Array.isArray(target.runs) ? target.runs : [];
-      const idx = runId ? runs.findIndex((r) => r.id === runId) : -1;
-      target.activeRunIndex = idx >= 0 ? idx : Math.max(0, Math.min(fallbackIdx || 0, Math.max(0, runs.length - 1)));
-      if (typeof loadSessionIntoState === "function") loadSessionIntoState(target);
-      if (typeof saveTabSessionSnapshot === "function") saveTabSessionSnapshot();
-      switchView("studio");
-    }
+    const runs = Array.isArray(target.runs) ? target.runs : [];
+    const idx = runId ? runs.findIndex((r) => r.id === runId) : -1;
+    target.activeRunIndex = idx >= 0 ? idx : Math.max(0, Math.min(fallbackIdx || 0, Math.max(0, runs.length - 1)));
+    if (typeof loadSessionIntoState === "function") loadSessionIntoState(target);
+    if (typeof saveTabSessionSnapshot === "function") saveTabSessionSnapshot();
+    switchView("studio");
   }
 
   function runPreflightGuard(kind, payload = {}) {
@@ -163,7 +201,10 @@
         } else if (environment.qil_found) {
           msg = "已找到 qil.exe，但运行环境或模型权重尚未安装完成，请先补齐后再生成";
         }
-        return { ok: false, message: msg, actionLabel: "去配置", focusSelector: "#local-qil-path-input" };
+        const focusSel = (prefEngine === "sdcpp" && environment.sdcpp_eligible)
+          ? "#local-sdcpp-path-input"
+          : "#local-qil-path-input";
+        return { ok: false, message: msg, actionLabel: "去配置", focusSelector: focusSel };
       }
       if (targetChannel === "cloud_ref" && environment && !environment.cloud_configured) {
         const hasBase = Boolean(serverSettings.cloud_api_base);
@@ -221,6 +262,31 @@
     return { ok: true };
   }
 
+  function _buildVideoRatioOptions(spec, forbidAdaptive) {
+    if (Array.isArray(spec?.supported_ratios) && spec.supported_ratios.length > 0) {
+      const cleaned = [];
+      const seen = new Set();
+      for (const raw of spec.supported_ratios) {
+        const rt = String(raw || "").trim();
+        if (!rt || seen.has(rt)) continue;
+        if (forbidAdaptive && rt === "adaptive") continue;
+        seen.add(rt);
+        cleaned.push(rt);
+      }
+      if (!forbidAdaptive) {
+        const adaptiveIdx = cleaned.indexOf("adaptive");
+        if (adaptiveIdx > 0) {
+          cleaned.splice(adaptiveIdx, 1);
+          cleaned.unshift("adaptive");
+        }
+      }
+      if (cleaned.length > 0) return cleaned;
+    }
+    return forbidAdaptive
+      ? ["1:1", "3:4", "4:3", "16:9", "9:16"]
+      : ["adaptive", "1:1", "3:4", "4:3", "16:9", "9:16"];
+  }
+
   function computeVideoParamReset(prev = {}, nextProvider, nextModel, nextMode) {
     const provMeta = getVideoProviderMeta(nextProvider) || getDefaultVideoProviderMeta();
     const spec = getVideoModelMeta(provMeta?.id || nextProvider, nextModel);
@@ -262,9 +328,7 @@
     const forbidAdaptive = mode === "t2v" || (
       provMeta?.id === "minimax_video" && mode === "r2v" && Boolean(spec?.requires_explicit_ratio_in_r2v)
     );
-    const ratioOptions = forbidAdaptive
-      ? ["1:1", "3:4", "4:3", "16:9", "9:16"]
-      : ["adaptive", "1:1", "3:4", "4:3", "16:9", "9:16"];
+    const ratioOptions = _buildVideoRatioOptions(spec, forbidAdaptive);
     const ratio = ratioOptions.includes(prev.ratio) ? prev.ratio : ratioOptions[0];
     const supportsAudio = spec ? Boolean(spec.supports_audio_toggle) : true;
     const generateAudio = supportsAudio ? Boolean(prev.generateAudio) : false;
@@ -324,16 +388,6 @@
         rawVramSetting !== "auto" && Number.isFinite(Number(rawVramSetting))
           ? Number(rawVramSetting)
           : Number(environment?.sdcpp_recommended_vram_gb || 3.5);
-      if ((vramBudget <= 3.5 && totalInputImages >= 5) || (vramBudget <= 4.5 && totalInputImages >= 6)) {
-        const preflightTip =
-          vramBudget <= 3.5
-            ? `当前显存上限（${vramBudget} GB）无法承载 ${totalInputImages} 张参考图同框，请减少角色数量、改用「套图」或切换云端接口`
-            : `当前显存上限（${vramBudget} GB）下 ${totalInputImages} 张参考图同框极易失败或严重卡慢，请减少角色、改用「套图」或调高显存上限`;
-        showToast(preflightTip, "去设置", () => {
-          $("#open-engine-btn")?.click();
-        });
-        return false;
-      }
       if (vramBudget > 4.5 && vramBudget <= 6.5 && totalInputImages >= 6) {
         showToast("当前显存上限下 4 人同框预计耗时 10–12 分钟，建议改用套图或 2–3 人同框");
       }
@@ -438,7 +492,11 @@
 
     try {
       const job = await apiJson("/api/generate", { method: "POST", body: JSON.stringify(payload), timeoutMs: 45000 });
+      if (!job || typeof job !== "object" || !job.id) {
+        throw new Error("生成接口响应异常，未返回有效任务编号");
+      }
       newJobAccepted = true;
+      _nextSessionsSeq();
 
       // UP-07: Clear draft snapshot for the submitted session after accepted
       const targetSessionId = job.sessionId || submittedSessionId;
@@ -446,13 +504,14 @@
         state.draftBySessionId.delete(targetSessionId);
       }
 
+      const hasExplicitCancelled = Array.isArray(job.cancelledJobIds);
       const cancelledSet = new Set(
-        Array.isArray(job.cancelledJobIds) ? job.cancelledJobIds.filter(Boolean) : []
+        hasExplicitCancelled ? job.cancelledJobIds.filter(Boolean) : []
       );
       const qSessMap = _getQueuedJobSessionIdsMap();
       // UP-13: Remove any jobs explicitly cancelled by backend on submit
-      if (cancelledSet.size) {
-        _removeCancelledJobIdsLocally([...cancelledSet]);
+      if (hasExplicitCancelled) {
+        if (cancelledSet.size) _removeCancelledJobIdsLocally([...cancelledSet]);
       } else if (isReplaceMode) {
         const scopeSid = payload.replaceSessionId || "";
         for (const [jid, j] of [...imgMap.entries()]) {
@@ -509,31 +568,45 @@
       const shouldQueueLocal = Boolean(
         !isCloudJob && !isReplaceMode && (hasRunningLocal || state.queuedJobIds.length > 0)
       );
+      const optIsBatch = payload.genMode === "batch" && Array.isArray(payload.charIds) && payload.charIds.length >= 2;
+      const optKind = job.totalCount > 1 ? (optIsBatch ? "batch" : "multi") : "single";
 
       if (shouldQueueLocal) {
         state.queuedJobIds.push(job.id);
         if (job.runId) queuedJobRunIds.set(job.id, job.runId);
         const qSid = job.sessionId || submittedSessionId || "";
         if (qSessMap && qSid) qSessMap.set(job.id, qSid);
+        if (typeof queuedJobCreatedAts !== "undefined" && queuedJobCreatedAts instanceof Map) {
+          queuedJobCreatedAts.set(job.id, Date.now());
+        }
+        if (!job.rerollWorkId && typeof ensureOptimisticRunInSession === "function") {
+          ensureOptimisticRunInSession(job, { kind: optKind, focus: !userSwitchedAway && Boolean(job.sessionId) });
+        }
         if (!hasRunningLocal && state.queuedJobIds.length > 0) {
           _advanceLocalQueueImmediately();
         }
         if (wasDraft && !userSwitchedAway) state.draftVersionSessionId = null;
         if (typeof saveTabSessionSnapshot === "function") saveTabSessionSnapshot();
+        lastMultiStageSig = "";
         syncStudioUI();
         showToast(
           state.queuedJobIds.length > 0
             ? `已加入队列（当前排队 ${state.queuedJobIds.length} 项）`
             : "已进入生成队列，正在启动…"
         );
+        const queuedRefreshSeq = _nextSessionsSeq();
         apiJson("/api/sessions", { timeoutMs: 15000 })
           .then((resSess) => {
+            if (!_isLatestSessionsSeq(queuedRefreshSeq) || !resSess || !Array.isArray(resSess.sessions)) return;
             const canFocusQueued = wasDraft && !userSwitchedAway && state.activeSessionId === job.sessionId && !state.draftVersionSessionId;
             mergeSessionsFromServer(resSess.sessions, canFocusQueued ? job.sessionId : null, canFocusQueued ? job.runId : null);
+            _markSessionsSyncApplied(queuedRefreshSeq);
             renderHistory();
             syncStudioUI();
           })
-          .catch(() => {});
+          .catch(() => {
+            showToast("任务已加入队列，后台刷新列表失败，请稍后刷新查看");
+          });
         return true;
       }
 
@@ -546,8 +619,6 @@
       _setSessionError(conflictSid, null);
       acquireWakeLockIfEnabled();
       if (wasDraft && !userSwitchedAway) state.draftVersionSessionId = null;
-      const optIsBatch = payload.genMode === "batch" && Array.isArray(payload.charIds) && payload.charIds.length >= 2;
-      const optKind = job.totalCount > 1 ? (optIsBatch ? "batch" : "multi") : "single";
       if (!userSwitchedAway && job.sessionId) {
         state.activeSessionId = job.sessionId;
         if (!job.rerollWorkId) {
@@ -568,12 +639,16 @@
 
       // Refresh sessions independently so transient /api/sessions errors never lose tracking
       try {
+        const submitRefreshSeq = _nextSessionsSeq();
         const resSess = await apiJson("/api/sessions", { timeoutMs: 15000 });
-        const canFocus = !userSwitchedAway && state.activeSessionId === job.sessionId && !state.draftVersionSessionId;
-        mergeSessionsFromServer(resSess.sessions, canFocus ? job.sessionId : null, canFocus ? job.runId : null);
-        lastMultiStageSig = "";
-        renderHistory();
-        syncStudioUI();
+        if (_isLatestSessionsSeq(submitRefreshSeq) && resSess && Array.isArray(resSess.sessions)) {
+          const canFocus = !userSwitchedAway && state.activeSessionId === job.sessionId && !state.draftVersionSessionId;
+          mergeSessionsFromServer(resSess.sessions, canFocus ? job.sessionId : null, canFocus ? job.runId : null);
+          _markSessionsSyncApplied(submitRefreshSeq);
+          lastMultiStageSig = "";
+          renderHistory();
+          syncStudioUI();
+        }
       } catch (_) {
         showToast("任务已提交并开始生成，正在后台刷新列表");
       }
@@ -658,14 +733,7 @@
     imagePollEpochs.set(jobId, (imagePollEpochs.get(jobId) || 0) + 1);
   }
 
-  function stopPolling() {
-    pollSeq += 1;
-    clearTimeout(pollTimer);
-    pollTimer = null;
-    if (pollAbort) {
-      try { pollAbort.abort(); } catch (_) {}
-      pollAbort = null;
-    }
+  function stopImagePolling() {
     for (const jid of [...new Set([...imagePollTimers.keys(), ...imagePollAborts.keys()])]) {
       stopSingleImagePoll(jid);
     }
@@ -695,6 +763,9 @@
     queuedJobRunIds.delete(nextJobId);
     const nextSessionId = qSessMap ? (qSessMap.get(nextJobId) || null) : null;
     if (qSessMap) qSessMap.delete(nextJobId);
+    if (typeof queuedJobCreatedAts !== "undefined" && queuedJobCreatedAts instanceof Map) {
+      queuedJobCreatedAts.delete(nextJobId);
+    }
     const placeholder = {
       id: nextJobId,
       runId: nextRunId,
@@ -721,6 +792,7 @@
     if (typeof saveTabSessionSnapshot === "function") saveTabSessionSnapshot();
 
     const prevSessionId = state.activeSessionId;
+    const termSessionsSeq = _nextSessionsSeq();
     let resSess = null;
     for (let attempt = 0; attempt < 3; attempt++) {
       try {
@@ -741,15 +813,33 @@
       curRun?.id && curRun.id !== "empty" && curRun.id !== job.runId
     );
     const shouldFocusRun = stayedOnJobSession && !isDraftNow && !curRunHasOtherVideo && !userViewingOtherRun;
-    if (resSess && Array.isArray(resSess.sessions)) {
+    const hasFreshSessions = Boolean(resSess && Array.isArray(resSess.sessions));
+    const sessionsSuperseded = hasFreshSessions && _isSessionsSyncSuperseded(termSessionsSeq);
+    const sessionsApplied = hasFreshSessions && !sessionsSuperseded;
+    let followUpOk = false;
+    if (sessionsApplied) {
       mergeSessionsFromServer(
         resSess.sessions,
         shouldFocusRun ? job.sessionId : null,
         shouldFocusRun ? job.runId : null
       );
-    } else if (typeof cleanupOptimisticRunInSession === "function") {
+      _markSessionsSyncApplied(termSessionsSeq);
+    } else if (!hasFreshSessions && typeof cleanupOptimisticRunInSession === "function") {
       cleanupOptimisticRunInSession(job.sessionId, job.runId);
+    } else if (sessionsSuperseded) {
+      if (typeof scheduleFollowUpSessionsRefresh === "function") {
+        followUpOk = Boolean(await scheduleFollowUpSessionsRefresh({
+          focusSessionId: shouldFocusRun ? job.sessionId : null,
+          focusRunId: shouldFocusRun ? job.runId : null,
+          cleanupSessionId: job.sessionId,
+          cleanupRunId: job.runId,
+        }));
+      } else if (typeof cleanupOptimisticRunInSession === "function") {
+        cleanupOptimisticRunInSession(job.sessionId, job.runId);
+      }
     }
+    if (imagePollEpochs.get(job.id) !== postDropEpoch) return;
+    const listRefreshed = sessionsApplied || followUpOk;
     lastMultiStageSig = "";
     lastWorksRenderSig = "";
     renderHistory();
@@ -762,11 +852,12 @@
       const chName = CHANNEL_LABELS[job.channel]?.short || "生图引擎";
       const jobRatio = job.ratio || state.ratio;
       const doneCount = job.completedCount ?? (Array.isArray(job.items) ? job.items.length : 0);
+      const refreshFailNote = listRefreshed ? "" : "（列表刷新失败，请稍后刷新查看）";
       const msg = (job.rerollWorkId
         ? "已重抽该候选作品"
         : job.totalCount > 1
           ? `已完成 ${doneCount} 张作品生成（${chName}）`
-          : `已生成新作品（${chName} · ${jobRatio}）`) + warnNote;
+          : `已生成新作品（${chName} · ${jobRatio}）`) + warnNote + refreshFailNote;
       if ((!stayedOnJobSession || !shouldFocusRun) && job.sessionId) {
         showToast(msg, "去查看", () => _jumpToSessionRun(job.sessionId, job.runId, job.activeRunIndex));
       } else {
@@ -824,12 +915,10 @@
         imageJobFailCounts.set(jobId, 0);
 
         if (isJobRunningStatus(job)) {
-          const prev = imgMap.get(job.id);
           if (job.cancelRequested === true) state.cancellingJobIds?.add(job.id);
           const isCancelling =
             job.cancelRequested === true ||
-            state.cancellingJobIds?.has(job.id) ||
-            (prev?.status === "cancelling" && job.status === "running");
+            Boolean(state.cancellingJobIds?.has(job.id));
           const merged = isCancelling
             ? { ...job, status: "cancelling", stageText: "正在取消…" }
             : job;
@@ -894,7 +983,7 @@
                 w.item.seed !== freshItem.seed ||
                 w.item.elapsedSec !== freshItem.elapsedSec)
             ) {
-              Object.assign(w.item, freshItem);
+              _assignSafePropsLocal(w.item, freshItem);
               itemsChanged = true;
             }
           } else {
@@ -973,37 +1062,130 @@
     _startImagePollSlot(jobId, opts);
   }
 
-  function ensureImagePolling() {
-    for (const jid of _ensureActiveImageJobsMap().keys()) {
-      if (!imagePollTimers.has(jid) && !imagePollAborts.has(jid)) {
-        _startImagePollSlot(jid);
-      }
-    }
-  }
-
   async function cancelActiveJob(explicitJobId = "") {
     const reqJobId = typeof explicitJobId === "string" ? explicitJobId.trim() : "";
     const imgMap = _ensureActiveImageJobsMap();
     const qSessMap = _getQueuedJobSessionIdsMap();
+    const cancelQueuedOrUntracked = async (targetId, isQueuedTarget) => {
+      if (state.cancellingJobIds.has(targetId)) return;
+      const discardedRunId = queuedJobRunIds.get(targetId) || null;
+      const discardedSessId = qSessMap ? (qSessMap.get(targetId) || null) : null;
+      state.cancellingJobIds.add(targetId);
+      syncStudioUI();
+      let keepCancelling = false;
+      try {
+        const res = await apiJson(`/api/jobs/${encodeURIComponent(targetId)}/cancel`, { method: "POST", body: "{}" });
+        if (res?.cancelled === false) {
+          let liveInfo = null;
+          let probeErr = null;
+          try {
+            liveInfo = await apiJson(`/api/jobs/${encodeURIComponent(targetId)}`, { timeoutMs: 8000 });
+          } catch (e) {
+            probeErr = e;
+          }
+          if (probeErr && probeErr.status !== 404) {
+            showToast(probeErr?.message || "无法确认任务状态，请稍后重试取消");
+            return;
+          }
+          state.queuedJobIds = (state.queuedJobIds || []).filter((qid) => qid !== targetId);
+          queuedJobRunIds.delete(targetId);
+          if (qSessMap) qSessMap.delete(targetId);
+          if (typeof queuedJobCreatedAts !== "undefined" && queuedJobCreatedAts instanceof Map) {
+            queuedJobCreatedAts.delete(targetId);
+          }
+          if (liveInfo && isJobRunningStatus(liveInfo)) {
+            if (liveInfo.cancelRequested === true) {
+              keepCancelling = true;
+            } else {
+              state.cancellingJobIds.delete(targetId);
+            }
+            if (liveInfo.jobType === "video") {
+              trackVideoJob(liveInfo);
+              ensureVideoPolling();
+            } else {
+              trackImageJob(liveInfo);
+              _startImagePollSlot(liveInfo.id);
+            }
+            acquireWakeLockIfEnabled();
+            showToast("任务已开始执行，正在同步进度");
+          } else {
+            const refreshSeq = _nextSessionsSeq();
+            const resSess = await apiJson("/api/sessions", { timeoutMs: 15000 }).catch(() => null);
+            if (_isLatestSessionsSeq(refreshSeq) && resSess && Array.isArray(resSess.sessions)) {
+              mergeSessionsFromServer(resSess.sessions);
+              _markSessionsSyncApplied(refreshSeq);
+              lastMultiStageSig = "";
+              lastWorksRenderSig = "";
+              renderHistory();
+            }
+            showToast(isQueuedTarget ? "排队任务已开始或已结束" : "任务已结束或正在收尾");
+          }
+        } else {
+          state.queuedJobIds = (state.queuedJobIds || []).filter((qid) => qid !== targetId);
+          queuedJobRunIds.delete(targetId);
+          if (qSessMap) qSessMap.delete(targetId);
+          if (typeof queuedJobCreatedAts !== "undefined" && queuedJobCreatedAts instanceof Map) {
+            queuedJobCreatedAts.delete(targetId);
+          }
+          if (discardedRunId) {
+            const ownerSess = discardedSessId
+              ? sessions.find((s) => s.id === discardedSessId)
+              : sessions.find((s) => Array.isArray(s.runs) && s.runs.some((r) => r?.id === discardedRunId));
+            if (ownerSess && Array.isArray(ownerSess.runs)) {
+              const rIdx = ownerSess.runs.findIndex(
+                (r) => r && r.id === discardedRunId && (!Array.isArray(r.items) || r.items.length === 0)
+              );
+              if (rIdx >= 0) {
+                ownerSess.runs.splice(rIdx, 1);
+                if (ownerSess.runs.length === 0) {
+                  ownerSess.activeRunIndex = 0;
+                  if (state.draftVersionSessionId === ownerSess.id) {
+                    state.draftVersionSessionId = null;
+                  }
+                } else {
+                  const prevIdx = ownerSess.activeRunIndex || 0;
+                  const nextIdx = rIdx < prevIdx ? prevIdx - 1 : prevIdx;
+                  ownerSess.activeRunIndex = Math.max(0, Math.min(nextIdx, ownerSess.runs.length - 1));
+                }
+              }
+            }
+          }
+          lastMultiStageSig = "";
+          lastWorksRenderSig = "";
+          renderHistory();
+          syncStudioUI();
+          showToast(isQueuedTarget ? "已取消排队任务" : "正在取消指定任务…");
+          const refreshSeq = _nextSessionsSeq();
+          apiJson("/api/sessions", { timeoutMs: 15000 })
+            .then((resSess) => {
+              if (!_isLatestSessionsSeq(refreshSeq) || !resSess || !Array.isArray(resSess.sessions)) return;
+              mergeSessionsFromServer(resSess.sessions);
+              _markSessionsSyncApplied(refreshSeq);
+              lastMultiStageSig = "";
+              lastWorksRenderSig = "";
+              renderHistory();
+              syncStudioUI();
+            })
+            .catch(() => {
+              showToast("已取消任务，但列表刷新失败，请稍后刷新查看");
+            });
+          if (typeof broadcastSyncEvent === "function") {
+            broadcastSyncEvent("sessions_changed", { sessionId: discardedSessId || "" });
+          }
+        }
+      } catch (err) {
+        showToast(err?.message || "取消任务失败");
+      } finally {
+        if (!keepCancelling) state.cancellingJobIds.delete(targetId);
+        if (typeof saveTabSessionSnapshot === "function") saveTabSessionSnapshot();
+        releaseWakeLockIfIdle();
+        syncStudioUI();
+      }
+    };
     if (reqJobId) {
       const isQueuedTarget = Array.isArray(state.queuedJobIds) && state.queuedJobIds.includes(reqJobId);
       if (isQueuedTarget && !imgMap.has(reqJobId) && !(state.activeVideoJobs instanceof Map && state.activeVideoJobs.has(reqJobId))) {
-        if (state.cancellingJobIds.has(reqJobId)) return;
-        state.cancellingJobIds.add(reqJobId);
-        syncStudioUI();
-        try {
-          const res = await apiJson(`/api/jobs/${encodeURIComponent(reqJobId)}/cancel`, { method: "POST", body: "{}" });
-          state.queuedJobIds = state.queuedJobIds.filter((qid) => qid !== reqJobId);
-          queuedJobRunIds.delete(reqJobId);
-          if (qSessMap) qSessMap.delete(reqJobId);
-          showToast(res?.cancelled === false ? "排队任务已开始或已结束" : "已取消排队任务");
-        } catch (err) {
-          showToast(err.message);
-        } finally {
-          state.cancellingJobIds.delete(reqJobId);
-          if (typeof saveTabSessionSnapshot === "function") saveTabSessionSnapshot();
-          syncStudioUI();
-        }
+        await cancelQueuedOrUntracked(reqJobId, true);
         return;
       }
       if (state.activeVideoJobs instanceof Map && state.activeVideoJobs.has(reqJobId)) {
@@ -1011,22 +1193,7 @@
         return;
       }
       if (!imgMap.has(reqJobId)) {
-        if (state.cancellingJobIds.has(reqJobId)) return;
-        state.cancellingJobIds.add(reqJobId);
-        syncStudioUI();
-        try {
-          const res = await apiJson(`/api/jobs/${encodeURIComponent(reqJobId)}/cancel`, { method: "POST", body: "{}" });
-          state.queuedJobIds = (state.queuedJobIds || []).filter((qid) => qid !== reqJobId);
-          queuedJobRunIds.delete(reqJobId);
-          if (qSessMap) qSessMap.delete(reqJobId);
-          showToast(res?.cancelled === false ? "任务已结束或正在收尾" : "正在取消指定任务…");
-        } catch (err) {
-          showToast(err.message);
-        } finally {
-          state.cancellingJobIds.delete(reqJobId);
-          if (typeof saveTabSessionSnapshot === "function") saveTabSessionSnapshot();
-          syncStudioUI();
-        }
+        await cancelQueuedOrUntracked(reqJobId, false);
         return;
       }
     }
@@ -1225,14 +1392,40 @@
 
     // CS-UX-11: Inline duration range check so input & cost bar never silently disagree
     const durInputEl = $("#vgen-dur-input");
+    const contWrapForHint = $("#vgen-dur-continuous-wrap");
+    let durHintEl = $("#vgen-dur-hint");
     if (durInputEl && !hasDiscrete) {
+      if (!durHintEl && contWrapForHint?.parentElement) {
+        durHintEl = document.createElement("span");
+        durHintEl.id = "vgen-dur-hint";
+        durHintEl.className = "url-scheme-warn";
+        durHintEl.setAttribute("role", "status");
+        durHintEl.setAttribute("aria-live", "polite");
+        durHintEl.hidden = true;
+        contWrapForHint.insertAdjacentElement("afterend", durHintEl);
+      }
+      if (durHintEl) durInputEl.setAttribute("aria-describedby", "vgen-dur-hint");
       const minD = Number(spec?.min_duration) || 1;
       const baseMaxD = Number(spec?.max_duration) || 60;
       const maxD = resDurCap !== null ? Math.max(minD, Math.min(baseMaxD, resDurCap)) : baseMaxD;
-      const rawIn = Number(durInputEl.value);
-      const outOfRange = durInputEl.value !== "" && (!Number.isFinite(rawIn) || rawIn < minD || rawIn > maxD || !Number.isInteger(rawIn));
-      durInputEl.title = outOfRange ? `支持整数范围：${minD}–${maxD} 秒（已按 ${curDur} 秒预估）` : "";
-      durInputEl.setAttribute("aria-invalid", String(outOfRange));
+      const trimmedVal = String(durInputEl.value ?? "").trim();
+      const rawIn = Number(trimmedVal);
+      const isEmpty = trimmedVal === "";
+      const outOfRange = !isEmpty && (!Number.isFinite(rawIn) || rawIn < minD || rawIn > maxD || !Number.isInteger(rawIn));
+      const hintMsg = isEmpty
+        ? `请输入 ${minD}–${maxD} 秒之间的整数（已按 ${curDur} 秒预估）`
+        : outOfRange
+          ? `支持整数范围：${minD}–${maxD} 秒（已按 ${curDur} 秒预估）`
+          : "";
+      durInputEl.title = hintMsg;
+      durInputEl.setAttribute("aria-invalid", String(isEmpty || outOfRange));
+      if (durHintEl) {
+        durHintEl.textContent = hintMsg;
+        durHintEl.hidden = !hintMsg;
+      }
+    } else if (durHintEl) {
+      durHintEl.textContent = "";
+      durHintEl.hidden = true;
     }
 
     // Live Cost Bar
@@ -1290,7 +1483,8 @@
     staticWorks.forEach((w) => {
       const opt = document.createElement("option");
       opt.value = w.id;
-      opt.textContent = `${w.charName} · ${w.sess?.title || ""}`.slice(0, 28);
+      const rawLbl = `${w.charName} · ${w.sess?.title || ""}`;
+      opt.textContent = typeof cpSlice === "function" ? cpSlice(rawLbl, 0, 28) : rawLbl.slice(0, 28);
       lastSel.appendChild(opt);
     });
     if (prevVal && prevVal !== excludeWorkId && staticWorks.some((w) => w.id === prevVal)) {
@@ -1378,8 +1572,10 @@
     $$("#vgen-mode-seg [data-vgen-mode]").forEach((btn) => {
       const m = btn.dataset.vgenMode;
       const ok = allowedModes.includes(m);
+      const isAct = m === state.vgenMode;
       btn.disabled = !ok;
-      btn.classList.toggle("active", m === state.vgenMode);
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-pressed", String(isAct));
     });
 
     let srcWork = state.vgenSourceWorkId ? findWorkById(state.vgenSourceWorkId) : null;
@@ -1422,7 +1618,8 @@
         statics.forEach((w) => {
           const opt = document.createElement("option");
           opt.value = w.id;
-          opt.textContent = `${w.charName} · ${w.sess?.title || ""}`.slice(0, 28);
+          const rawLbl = `${w.charName} · ${w.sess?.title || ""}`;
+          opt.textContent = typeof cpSlice === "function" ? cpSlice(rawLbl, 0, 28) : rawLbl.slice(0, 28);
           firstSel.appendChild(opt);
         });
         const validSrc = Boolean(state.vgenSourceWorkId && statics.some((w) => w.id === state.vgenSourceWorkId));
@@ -1539,25 +1736,26 @@
       }
     }
 
-    // Ratios (UP-18: restore "adaptive" when returning from t2v/r2v to i2v/fl2v after passive flip to 1:1!)
+    // Ratios (UP-18: restore "adaptive" when returning from t2v/r2v to i2v/fl2v after passive flip!)
     const ratioSel = $("#vgen-ratio-select");
     const forbidAdaptive = state.vgenMode === "t2v" || (
       provId === "minimax_video" && state.vgenMode === "r2v" && Boolean(spec?.requires_explicit_ratio_in_r2v)
     );
-    const ratioOptions = forbidAdaptive
-      ? ["1:1", "3:4", "4:3", "16:9", "9:16"]
-      : ["adaptive", "1:1", "3:4", "4:3", "16:9", "9:16"];
+    const ratioOptions = _buildVideoRatioOptions(spec, forbidAdaptive);
     let prevRatio = overrideRatio !== undefined ? String(overrideRatio || "") : (ratioSel?.value || "");
     if (overrideRatio === undefined) {
       const wasForbidMode = vgenPrevModeForRatio === "t2v" || vgenPrevModeForRatio === "r2v";
       const nowAllowsAdaptive = (state.vgenMode === "i2v" || state.vgenMode === "fl2v") && !forbidAdaptive;
-      if (wasForbidMode && nowAllowsAdaptive && vgenAdaptiveAutoChanged && prevRatio === "1:1") {
+      if (wasForbidMode && nowAllowsAdaptive && vgenAdaptiveAutoChanged && (prevRatio === vgenAutoFallbackRatio || prevRatio === "1:1")) {
         prevRatio = "adaptive";
         vgenAdaptiveAutoChanged = false;
+        vgenAutoFallbackRatio = "";
       } else if (!forbidAdaptive && prevRatio === "adaptive") {
         vgenAdaptiveAutoChanged = false;
+        vgenAutoFallbackRatio = "";
       } else if (forbidAdaptive && prevRatio === "adaptive") {
         vgenAdaptiveAutoChanged = true;
+        vgenAutoFallbackRatio = ratioOptions[0] || "1:1";
       }
     }
     vgenPrevModeForRatio = state.vgenMode;
@@ -1645,13 +1843,19 @@
       searchIn.id = "vgen-r2v-search-input";
       searchIn.className = "popover-input";
       searchIn.placeholder = "搜索参考作品…";
+      searchIn.setAttribute("aria-label", "搜索参考作品");
       searchIn.style.flex = "1";
       searchIn.addEventListener("input", () => {
         state.vgenRefSearch = searchIn.value.trim().toLowerCase();
         const q = state.vgenRefSearch;
+        let visibleCount = 0;
         r2vRefsList.querySelectorAll("label.vgen-r2v-ref-item").forEach((lbl) => {
-          lbl.hidden = Boolean(q && !String(lbl.dataset.searchText || "").includes(q));
+          const hide = Boolean(q && !String(lbl.dataset.searchText || "").includes(q));
+          lbl.hidden = hide;
+          if (!hide) visibleCount += 1;
         });
+        const emptyEl = $("#vgen-r2v-empty-msg");
+        if (emptyEl) emptyEl.hidden = !(q && visibleCount === 0);
       });
       const badge = document.createElement("span");
       badge.id = "vgen-r2v-count-badge";
@@ -1659,10 +1863,20 @@
       badge.textContent = "已选 0 / 8";
       toolbar.append(searchIn, badge);
       r2vWrap.insertBefore(toolbar, r2vRefsList);
+      if (!$("#vgen-r2v-empty-msg")) {
+        const emptyMsg = document.createElement("p");
+        emptyMsg.id = "vgen-r2v-empty-msg";
+        emptyMsg.className = "settings-diag-note";
+        emptyMsg.textContent = "未找到匹配的参考作品";
+        emptyMsg.hidden = true;
+        r2vWrap.appendChild(emptyMsg);
+      }
     }
     const searchEl = $("#vgen-r2v-search-input");
     if (searchEl) searchEl.value = "";
     state.vgenRefSearch = "";
+    const emptyMsgEl = $("#vgen-r2v-empty-msg");
+    if (emptyMsgEl) emptyMsgEl.hidden = true;
 
     r2vRefsList.textContent = "";
     const allStatic = getAllWorks()
@@ -1694,7 +1908,7 @@
       img.src = getWorkDisplayUrl(w.item);
       img.alt = "";
       const txt = document.createElement("span");
-      txt.textContent = labelText.slice(0, 18);
+      txt.textContent = typeof cpSlice === "function" ? cpSlice(labelText, 0, 18) : labelText.slice(0, 18);
       lbl.append(cb, img, txt);
       r2vRefsList.appendChild(lbl);
     });
@@ -1708,6 +1922,7 @@
     }
     state.vgenDraftEpoch += 1;
     vgenAdaptiveAutoChanged = false;
+    vgenAutoFallbackRatio = "";
     clearInlineModalError("video-gen-inline-error");
 
     // E2E-09: Support openVideoGenDialog(id), openVideoGenDialog(null), OR openVideoGenDialog({ sourceWorkId, mode })
@@ -1828,6 +2043,14 @@
     if (provSel) provSel.value = state.vgenProvider;
     populateVgenModels(state.vgenModel);
 
+    // Reset tail-frame selection so reopening on another work never leaks prior fl2v selection
+    const resetLastSel = $("#vgen-last-frame-select");
+    if (resetLastSel) resetLastSel.value = "";
+    const resetLastImg = $("#vgen-last-frame-img");
+    if (resetLastImg) {
+      resetLastImg.hidden = true;
+      resetLastImg.removeAttribute("src");
+    }
     // Populate tail-frame selector excluding current first frame
     _populateVgenLastFrameSelect(resolvedId);
     _renderR2vRefsPicker(resolvedId);
@@ -1874,6 +2097,7 @@
 
   function _dropTrackedVideoJob(jobId) {
     stopSingleVideoPoll(jobId);
+    videoTerminalInFlight.delete(jobId);
     state.activeVideoJobs.delete(jobId);
     videoJobFailCounts.delete(jobId);
     videoJobStartedAts.delete(jobId);
@@ -1883,92 +2107,131 @@
   }
 
   async function _handleVideoJobTerminal(job, myEpoch) {
-    // UI-07: Refresh /api/sessions with backoff retries BEFORE dropping tracked job so transient network blip NEVER swallows completion!
-    let resSess = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      try {
-        resSess = await apiJson("/api/sessions", { timeoutMs: 15000 });
-        break;
-      } catch (_) {
-        if (attempt < 2) await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+    try {
+      // UI-07: Refresh /api/sessions with backoff retries BEFORE dropping tracked job so transient network blip NEVER swallows completion!
+      const termSessionsSeq = _nextSessionsSeq();
+      let resSess = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        try {
+          resSess = await apiJson("/api/sessions", { timeoutMs: 15000 });
+          break;
+        } catch (_) {
+          if (attempt < 2) await new Promise((r) => setTimeout(r, 500 * (attempt + 1)));
+        }
       }
-    }
-    if (videoPollEpochs.get(job.id) !== myEpoch) return;
+      if (videoPollEpochs.get(job.id) !== myEpoch) return;
 
-    const stayed = state.activeSessionId === job.sessionId;
-    const curRun = getActiveRun();
-    const isDraftNow = curRun?.id === "draft";
-    const userViewingOtherRun = Boolean(
-      curRun?.id && curRun.id !== "empty" && curRun.id !== job.runId
-    );
-    const curRunHasOtherActive = Boolean(
-      curRun?.id &&
-      curRun.id !== job.runId &&
-      (
-        (isJobRunningStatus(state.activeJob) && state.activeJob.runId === curRun.id) ||
-        getActiveVideoJobForRun(curRun.id)
-      )
-    );
-    const shouldFocusRun = stayed && !isDraftNow && !userViewingOtherRun && !curRunHasOtherActive;
-
-    // E2E-01: Drop tracked job FIRST before syncStudioUI() so Map is empty and overlay/cancel button disappear immediately!
-    _dropTrackedVideoJob(job.id);
-    if (resSess && Array.isArray(resSess.sessions)) {
-      mergeSessionsFromServer(
-        resSess.sessions,
-        shouldFocusRun ? job.sessionId : null,
-        shouldFocusRun ? job.runId : null
+      const stayed = state.activeSessionId === job.sessionId;
+      const curRun = getActiveRun();
+      const isDraftNow = curRun?.id === "draft";
+      const userViewingOtherRun = Boolean(
+        curRun?.id && curRun.id !== "empty" && curRun.id !== job.runId
       );
-    } else if (typeof cleanupOptimisticRunInSession === "function") {
-      cleanupOptimisticRunInSession(job.sessionId, job.runId);
-    }
-    lastMultiStageSig = "";
-    lastWorksRenderSig = "";
-    renderHistory();
-    syncStudioUI();
-    if ($("#work-detail-dialog")?.open) syncWorkDetailDialog();
+      const curRunHasOtherActive = Boolean(
+        curRun?.id &&
+        curRun.id !== job.runId &&
+        (
+          Boolean(_getActiveImageJobForRun(curRun.id)) ||
+          getActiveVideoJobForRun(curRun.id)
+        )
+      );
+      const shouldFocusRun = stayed && !isDraftNow && !userViewingOtherRun && !curRunHasOtherActive;
 
-    if (job.status === "completed") {
-      _setSessionError(job.sessionId || "", null);
-      // FE-CONTRACT-06: Surface ALL video warnings, not just warnings[0]!
-      const warnNote = _formatWarningsNote(job.warnings);
-      const msg = resSess
-        ? `视频已生成完毕${warnNote}`
-        : `视频已生成完毕${warnNote}（列表刷新失败，请稍后刷新查看）`;
-      if ((!stayed || !shouldFocusRun) && job.sessionId) {
-        showToast(msg, "去查看", () => _jumpToSessionRun(job.sessionId, job.runId, job.activeRunIndex));
-      } else {
-        showToast(msg);
+      // E2E-01: Drop tracked job FIRST before syncStudioUI() so Map is empty and overlay/cancel button disappear immediately!
+      _dropTrackedVideoJob(job.id);
+      const postDropEpoch = videoPollEpochs.get(job.id);
+      const hasFreshSessions = Boolean(resSess && Array.isArray(resSess.sessions));
+      const sessionsSuperseded = hasFreshSessions && _isSessionsSyncSuperseded(termSessionsSeq);
+      const sessionsApplied = hasFreshSessions && !sessionsSuperseded;
+      let followUpOk = false;
+      if (sessionsApplied) {
+        mergeSessionsFromServer(
+          resSess.sessions,
+          shouldFocusRun ? job.sessionId : null,
+          shouldFocusRun ? job.runId : null
+        );
+        _markSessionsSyncApplied(termSessionsSeq);
+      } else if (!hasFreshSessions && typeof cleanupOptimisticRunInSession === "function") {
+        cleanupOptimisticRunInSession(job.sessionId, job.runId);
+      } else if (sessionsSuperseded) {
+        if (typeof scheduleFollowUpSessionsRefresh === "function") {
+          followUpOk = Boolean(await scheduleFollowUpSessionsRefresh({
+            focusSessionId: shouldFocusRun ? job.sessionId : null,
+            focusRunId: shouldFocusRun ? job.runId : null,
+            cleanupSessionId: job.sessionId,
+            cleanupRunId: job.runId,
+          }));
+        } else if (typeof cleanupOptimisticRunInSession === "function") {
+          cleanupOptimisticRunInSession(job.sessionId, job.runId);
+        }
       }
-      if (typeof broadcastSyncEvent === "function") {
-        broadcastSyncEvent("sessions_changed", { sessionId: job.sessionId || "" });
+      if (videoPollEpochs.get(job.id) !== postDropEpoch) return;
+      const listRefreshed = sessionsApplied || followUpOk;
+      lastMultiStageSig = "";
+      lastWorksRenderSig = "";
+      renderHistory();
+      syncStudioUI();
+      if ($("#work-detail-dialog")?.open) syncWorkDetailDialog();
+
+      if (job.status === "completed") {
+        _setSessionError(job.sessionId || "", null);
+        // FE-CONTRACT-06: Surface ALL video warnings, not just warnings[0]!
+        const warnNote = _formatWarningsNote(job.warnings);
+        const msg = listRefreshed
+          ? `视频已生成完毕${warnNote}`
+          : `视频已生成完毕${warnNote}（列表刷新失败，请稍后刷新查看）`;
+        if ((!stayed || !shouldFocusRun) && job.sessionId) {
+          showToast(msg, "去查看", () => _jumpToSessionRun(job.sessionId, job.runId, job.activeRunIndex));
+        } else {
+          showToast(msg);
+        }
+        if (typeof broadcastSyncEvent === "function") {
+          broadcastSyncEvent("sessions_changed", { sessionId: job.sessionId || "" });
+        }
+      } else if (job.status === "cancelled") {
+        showToast("已取消云端视频任务" + _formatWarningsNote(job.warnings));
+      } else if (job.status === "failed") {
+        const failMsg = (job.error || "视频生成失败，请检查视频接口配置") + _formatWarningsNote(job.warnings);
+        _setSessionError(job.sessionId || "", {
+          sessionId: job.sessionId || "",
+          message: failMsg,
+          category: job.errorCategory || "relay",
+          traceIds: job.traceIds || {},
+          jobType: "video",
+        });
+        renderErrorDiagnosticCard();
+        if (!stayed && job.sessionId) {
+          showToast(failMsg, "去查看", () => _jumpToSessionRun(job.sessionId, job.runId, job.activeRunIndex));
+        } else {
+          showToast(failMsg);
+        }
+      } else if (job.status === "interrupted") {
+        const msg = (job.error || job.stageText || "视频任务已中断，请检查视频接口配置后重试恢复") + _formatWarningsNote(job.warnings);
+        _setSessionError(job.sessionId || "", {
+          sessionId: job.sessionId || "",
+          message: msg,
+          category: job.errorCategory || "config",
+          traceIds: job.traceIds || {},
+          jobType: "video",
+        });
+        renderErrorDiagnosticCard();
+        if (!stayed && job.sessionId) {
+          showToast(msg, "去查看", () => _jumpToSessionRun(job.sessionId, job.runId, job.activeRunIndex));
+        } else {
+          showToast(msg);
+        }
       }
-    } else if (job.status === "cancelled") {
-      showToast("已取消云端视频任务" + _formatWarningsNote(job.warnings));
-    } else if (job.status === "failed") {
-      const failMsg = (job.error || "视频生成失败，请检查视频接口配置") + _formatWarningsNote(job.warnings);
-      _setSessionError(job.sessionId || "", {
-        sessionId: job.sessionId || "",
-        message: failMsg,
-        category: job.errorCategory || "relay",
-        traceIds: job.traceIds || {},
-        jobType: "video",
-      });
-      renderErrorDiagnosticCard();
-      if (!stayed && job.sessionId) {
-        showToast(failMsg, "去查看", () => _jumpToSessionRun(job.sessionId, job.runId, job.activeRunIndex));
-      } else {
-        showToast(failMsg);
-      }
+      // UP-39: Refresh recovery badge silently & broadcast recovery_changed on terminal state
+      if (typeof loadRecoveryJobs === "function") loadRecoveryJobs({ silent: true });
+      if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("recovery_changed", {});
+      if (typeof saveTabSessionSnapshot === "function") saveTabSessionSnapshot();
+    } finally {
+      videoTerminalInFlight.delete(job.id);
     }
-    // UP-39: Refresh recovery badge silently & broadcast recovery_changed on terminal state
-    if (typeof loadRecoveryJobs === "function") loadRecoveryJobs({ silent: true });
-    if (typeof broadcastSyncEvent === "function") broadcastSyncEvent("recovery_changed", {});
-    if (typeof saveTabSessionSnapshot === "function") saveTabSessionSnapshot();
   }
 
   function _startVideoPollSlot(jid) {
-    if (!jid || videoPollTimers.has(jid) || videoPollAborts.has(jid)) return;
+    if (!jid || videoPollTimers.has(jid) || videoPollAborts.has(jid) || videoTerminalInFlight.has(jid)) return;
     if (!videoJobStartedAts.has(jid)) {
       const existing = state.activeVideoJobs?.get(jid);
       const fromServer = Number(existing?.createdAt) > 0 ? Math.round(Number(existing.createdAt) * 1000) : 0;
@@ -1987,12 +2250,10 @@
         if (videoPollEpochs.get(jid) !== myEpoch || !state.activeVideoJobs.has(jid)) return;
         videoJobFailCounts.set(jid, 0);
         if (isJobRunningStatus(job)) {
-          const prev = state.activeVideoJobs.get(jid);
           if (job.cancelRequested === true) state.cancellingJobIds?.add(jid);
           const isCancelling =
             job.cancelRequested === true ||
-            state.cancellingJobIds?.has(jid) ||
-            (prev?.status === "cancelling" && job.status === "running");
+            Boolean(state.cancellingJobIds?.has(jid));
           const merged = isCancelling
             ? { ...job, status: "cancelling", stageText: "正在取消…" }
             : job;
@@ -2014,6 +2275,7 @@
           }
         } else {
           videoPollAborts.delete(jid);
+          videoTerminalInFlight.add(jid);
           await _handleVideoJobTerminal(job, myEpoch);
           return;
         }
@@ -2105,6 +2367,18 @@
           _openSettingsFocus(guard.focusSelector);
         },
       } : {});
+      if (!guard.actionLabel && guard.focusSelector) {
+        const focusEl = document.querySelector(guard.focusSelector);
+        if (focusEl) {
+          try { focusEl.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (_) {}
+          try {
+            const firstFocusable = focusEl.matches("input,select,textarea,button,[tabindex]")
+              ? focusEl
+              : focusEl.querySelector("input:not([disabled]),select:not([disabled]),textarea:not([disabled]),button:not([disabled])");
+            (firstFocusable || focusEl).focus();
+          } catch (_) {}
+        }
+      }
       showToast(guard.message, guard.actionLabel || undefined, guard.actionLabel ? () => {
         closeDialogSmooth($("#video-gen-dialog"));
         _openSettingsFocus(guard.focusSelector);
@@ -2113,6 +2387,7 @@
     }
 
     const est = estimateVideoCostClient(provider, model, guardPayload.durationSec, guardPayload.resolution, guardPayload.generateAudio);
+    const submitEpoch = state.vgenDraftEpoch;
     const prevSessionId = state.activeSessionId;
     const runIdAtSubmit = getActiveRun()?.id || null;
     state.isSubmittingVideo = true;
@@ -2120,54 +2395,71 @@
     if (btn) btn.disabled = true;
     try {
       const job = await apiJson("/api/video/generate", { method: "POST", body: JSON.stringify(guardPayload), timeoutMs: 45000 });
-      // UP-43: Clear draftVersionSessionId immediately, save old draft, insert optimistic run & focus immediately
-      state.draftVersionSessionId = null;
+      if (!job || typeof job !== "object" || !job.id) {
+        throw new Error("视频生成接口响应异常，未返回有效任务编号");
+      }
+      _nextSessionsSeq();
+      const isSameDraft = submitEpoch === state.vgenDraftEpoch && Boolean($("#video-gen-dialog")?.open);
       _setSessionError(job.sessionId || prevSessionId || "", null);
       trackVideoJob(job, Date.now());
       acquireWakeLockIfEnabled();
       let loadedTargetOnSubmit = false;
-      if (prevSessionId && job.sessionId && prevSessionId !== job.sessionId) {
-        if (typeof _saveSessionDraftSnapshot === "function") _saveSessionDraftSnapshot(prevSessionId);
-        state.activeSessionId = job.sessionId;
-        const targetSess = sessions.find((s) => s.id === job.sessionId);
-        if (targetSess) {
+      if (isSameDraft) {
+        // UP-43: Clear draftVersionSessionId immediately, save old draft, insert optimistic run & focus immediately
+        state.draftVersionSessionId = null;
+        if (prevSessionId && job.sessionId && prevSessionId !== job.sessionId) {
+          if (typeof _saveSessionDraftSnapshot === "function") _saveSessionDraftSnapshot(prevSessionId);
+          state.activeSessionId = job.sessionId;
+          const targetSess = sessions.find((s) => s.id === job.sessionId);
+          if (targetSess) {
+            if (typeof ensureOptimisticRunInSession === "function") {
+              ensureOptimisticRunInSession(job, { kind: "video", focus: true });
+            }
+            if (typeof loadSessionIntoState === "function") {
+              loadSessionIntoState(targetSess, { preserveDraft: false });
+              loadedTargetOnSubmit = true;
+            }
+          }
+        } else if (job.sessionId) {
+          state.activeSessionId = job.sessionId;
           if (typeof ensureOptimisticRunInSession === "function") {
             ensureOptimisticRunInSession(job, { kind: "video", focus: true });
           }
-          if (typeof loadSessionIntoState === "function") {
-            loadSessionIntoState(targetSess, { preserveDraft: false });
-            loadedTargetOnSubmit = true;
-          }
         }
-      } else if (job.sessionId) {
-        state.activeSessionId = job.sessionId;
-        if (typeof ensureOptimisticRunInSession === "function") {
-          ensureOptimisticRunInSession(job, { kind: "video", focus: true });
-        }
+      } else if (job.sessionId && typeof ensureOptimisticRunInSession === "function") {
+        ensureOptimisticRunInSession(job, { kind: "video", focus: false });
       }
       syncLegacyActiveVideoJob();
-      const targetRunIdAfterSubmit = getActiveRun()?.id || job.runId || runIdAtSubmit;
+      const targetRunIdAfterSubmit = isSameDraft ? (getActiveRun()?.id || job.runId || runIdAtSubmit) : null;
       if (typeof saveTabSessionSnapshot === "function") saveTabSessionSnapshot();
-      switchView("studio");
+      if (isSameDraft) switchView("studio");
       lastMultiStageSig = "";
       renderHistory();
       syncStudioUI();
       ensureVideoPolling();
-      await closeDialogSmooth($("#video-gen-dialog"));
-      if ($("#work-detail-dialog")?.open) await closeDialogSmooth($("#work-detail-dialog"));
+      if (isSameDraft) {
+        await closeDialogSmooth($("#video-gen-dialog"));
+        if ($("#work-detail-dialog")?.open) await closeDialogSmooth($("#work-detail-dialog"));
+      }
       const costHint = est.known ? ` · 预估 ¥${est.estimatedCny.toFixed(2)}` : "";
-      showToast(`已提交视频任务（${model} · ${guardPayload.durationSec}s${costHint}）`);
+      if (!isSameDraft && job.sessionId) {
+        showToast(`已提交视频任务（${model} · ${guardPayload.durationSec}s${costHint}）`, "去查看", () => _jumpToSessionRun(job.sessionId, job.runId));
+      } else {
+        showToast(`已提交视频任务（${model} · ${guardPayload.durationSec}s${costHint}）`);
+      }
 
       // UP-43: Sequenced best-effort session refresh that respects user's current view
       const myRefreshSeq = ++videoSessionsRefreshSeq;
+      const myGlobalSessSeq = _nextSessionsSeq();
       const submittedSid = job.sessionId;
       const submittedRid = job.runId;
       (async () => {
         for (let i = 0; i < 2; i++) {
           try {
             const resSess = await apiJson("/api/sessions", { timeoutMs: 15000 });
-            if (myRefreshSeq !== videoSessionsRefreshSeq) return;
-            const userStayedOnTarget = state.activeSessionId === submittedSid;
+            if (myRefreshSeq !== videoSessionsRefreshSeq || !_isLatestSessionsSeq(myGlobalSessSeq)) return;
+            if (!resSess || !Array.isArray(resSess.sessions)) return;
+            const userStayedOnTarget = isSameDraft && state.activeSessionId === submittedSid;
             const curRun = getActiveRun();
             const userSwitchedRun = Boolean(
               curRun?.id &&
@@ -2175,7 +2467,7 @@
               curRun.id !== "draft" &&
               curRun.id !== submittedRid &&
               curRun.id !== targetRunIdAfterSubmit &&
-              !(prevSessionId === submittedSid && curRun.id === runIdAtSubmit)
+              !(prevSessionId === submittedSid && targetRunIdAfterSubmit === runIdAtSubmit && curRun.id === runIdAtSubmit)
             );
             const shouldFocus = userStayedOnTarget && !state.draftVersionSessionId && !userSwitchedRun;
             mergeSessionsFromServer(
@@ -2183,7 +2475,8 @@
               shouldFocus ? submittedSid : null,
               shouldFocus ? submittedRid : null
             );
-            if (prevSessionId !== submittedSid && !loadedTargetOnSubmit && userStayedOnTarget) {
+            _markSessionsSyncApplied(myGlobalSessSeq);
+            if (isSameDraft && prevSessionId !== submittedSid && !loadedTargetOnSubmit && userStayedOnTarget) {
               const targetSess = sessions.find((s) => s.id === submittedSid);
               if (targetSess && typeof loadSessionIntoState === "function") loadSessionIntoState(targetSess);
             }
@@ -2199,7 +2492,9 @@
       })();
     } catch (err) {
       const errMsg = err?.message || "提交视频任务失败";
-      setInlineModalError("video-gen-inline-error", errMsg, { retryLabel: "重试", onRetry: () => submitVideoGeneration() });
+      if (submitEpoch === state.vgenDraftEpoch && Boolean($("#video-gen-dialog")?.open)) {
+        setInlineModalError("video-gen-inline-error", errMsg, { retryLabel: "重试", onRetry: () => submitVideoGeneration() });
+      }
       showToast(errMsg);
     } finally {
       state.isSubmittingVideo = false;

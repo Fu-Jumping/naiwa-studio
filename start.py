@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import logging
 import os
 import re
@@ -12,6 +13,7 @@ import webbrowser
 from pathlib import Path
 from typing import AbstractSet
 
+from app.process_registry import get_global_process_registry
 from app.runtime_paths import get_app_dir, get_default_data_dir, get_dotenv_candidates, get_resource_root
 from app.server import create_server
 
@@ -19,7 +21,7 @@ _EXPORT_PREFIX_RE = re.compile(r"^export[ \t]+(.+)$")
 _UNQUOTED_INLINE_COMMENT_RE = re.compile(r"[ \t]+#")
 
 
-def _parse_double_quoted_value(raw_inside: str) -> str:
+def _parse_double_quoted_value(raw_inside: str) -> tuple[str, bool, str]:
     out: list[str] = []
     i = 0
     n = len(raw_inside)
@@ -30,10 +32,10 @@ def _parse_double_quoted_value(raw_inside: str) -> str:
             i += 2
             continue
         if ch == '"':
-            break
+            return "".join(out), True, raw_inside[i + 1 :]
         out.append(ch)
         i += 1
-    return "".join(out)
+    return "".join(out), False, ""
 
 
 def _strip_unquoted_comment(raw: str) -> str:
@@ -41,12 +43,25 @@ def _strip_unquoted_comment(raw: str) -> str:
     if not val:
         return ""
     if val[0] == '"':
-        return _parse_double_quoted_value(val[1:])
+        parsed_val, closed, trailing = _parse_double_quoted_value(val[1:])
+        if not closed:
+            _warn_startup("[警告] .env 中存在未闭合的双引号配置项，已忽略。")
+            return ""
+        trail_clean = trailing.strip()
+        if trail_clean and not trail_clean.startswith("#"):
+            _warn_startup("[警告] .env 双引号配置项后存在多余非注释文本，已忽略。")
+            return ""
+        return parsed_val
     if val[0] == "'":
         end = val.find("'", 1)
-        if end != -1:
-            return val[1:end]
-        return val[1:]
+        if end == -1:
+            _warn_startup("[警告] .env 中存在未闭合的单引号配置项，已忽略。")
+            return ""
+        trail_clean = val[end + 1 :].strip()
+        if trail_clean and not trail_clean.startswith("#"):
+            _warn_startup("[警告] .env 单引号配置项后存在多余非注释文本，已忽略。")
+            return ""
+        return val[1:end]
     if val.startswith("#"):
         return ""
     # Strip unquoted inline comment (` # ...` or `\t# ...`)
@@ -145,10 +160,11 @@ def resolve_port(cli_port: int | None, default_port: int | None) -> int | None:
     raw_env = os.environ.get("NAIWA_PORT", "").strip()
     if not raw_env:
         return default_port
-    try:
-        port = int(raw_env)
-    except ValueError as exc:
-        raise ValueError(f"环境变量 NAIWA_PORT 不是有效数字：{raw_env}") from exc
+    if not re.fullmatch(r"[0-9]+", raw_env):
+        raise ValueError(f"环境变量 NAIWA_PORT 不是有效数字：{raw_env}")
+    if len(raw_env) > 10:
+        raise ValueError(f"环境变量 NAIWA_PORT 必须在 0 到 65535 之间：{raw_env[:16]}...")
+    port = int(raw_env)
     if port < 0 or port > 65535:
         raise ValueError(f"环境变量 NAIWA_PORT 必须在 0 到 65535 之间：{port}")
     return port
@@ -219,7 +235,19 @@ def main(argv: list[str] | None = None) -> int:
         if timer is not None:
             timer.cancel()
         try:
-            server.shutdown_workers(timeout=3.0)
+            shutdown_fn = server.shutdown_workers
+            kwargs: dict[str, object] = {"timeout": 3.0}
+            try:
+                params = inspect.signature(shutdown_fn).parameters
+                if "seal_registry" in params or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                    kwargs["seal_registry"] = True
+            except (TypeError, ValueError):
+                pass
+            shutdown_fn(**kwargs)
+        except Exception:
+            pass
+        try:
+            get_global_process_registry().seal_and_terminate_all(grace_sec=1.0, close_pipes=False)
         except Exception:
             pass
         server.server_close()

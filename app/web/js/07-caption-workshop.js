@@ -20,7 +20,9 @@
     if (clr) clr.hidden = !active;
 
     $$("[data-auto-cap-style]").forEach((btn) => {
-      btn.classList.toggle("active", btn.dataset.autoCapStyle === normStyle);
+      const isAct = btn.dataset.autoCapStyle === normStyle;
+      btn.classList.toggle("active", isAct);
+      btn.setAttribute("aria-pressed", String(isAct));
     });
     const popTxt = $("#auto-cap-text-input");
     if (popTxt) {
@@ -56,9 +58,27 @@
   }
 
   function _toFiniteCaptionNum(val, fallback) {
-    if (val === null || val === undefined || val === "") return fallback;
+    if (typeof _finiteOr === "function") return _finiteOr(val, fallback);
+    if (val === null || val === undefined || typeof val === "boolean") return fallback;
+    if (typeof val === "string" && val.trim() === "") return fallback;
     const n = Number(val);
     return Number.isFinite(n) ? n : fallback;
+  }
+
+  function _assignSafeCaptionProps(target, src) {
+    if (typeof assignSafeProps === "function") return assignSafeProps(target, src);
+    if (!target || typeof target !== "object" || !src || typeof src !== "object") return target;
+    for (const [k, v] of Object.entries(src)) {
+      if (k === "__proto__" || k === "constructor" || k === "prototype") continue;
+      target[k] = v;
+    }
+    return target;
+  }
+
+  function getLivePostCapBatchIds() {
+    return Array.isArray(state.postCapBatchIds)
+      ? [...new Set(state.postCapBatchIds.filter((id) => Boolean(findWorkById(id))))]
+      : [];
   }
 
   function getActiveCaptionLayer() {
@@ -145,6 +165,22 @@
     state.isApplyingCaption = Boolean(val);
   }
 
+  function _setCaptionEditingLocked(locked) {
+    const isLocked = Boolean(locked);
+    if (isLocked) {
+      closeCaptionFlyouts();
+      _resetCaptionDragState();
+    }
+    const stageCol = $("#post-caption-dialog .caption-stage-col");
+    const ctrlCol = $("#post-caption-dialog .caption-controls-col");
+    if (stageCol) stageCol.inert = isLocked;
+    if (ctrlCol) ctrlCol.inert = isLocked;
+    const origBtn = $("#toggle-caption-orig-btn");
+    if (origBtn) origBtn.disabled = isLocked;
+    const batchSwitch = $("#post-caption-apply-all-switch");
+    if (batchSwitch) batchSwitch.disabled = isLocked;
+  }
+
   function resetCaptionPendingDrop({ restoreComposite = true } = {}) {
     const hadPending = postCapPendingDrop;
     postCapPendingDrop = false;
@@ -164,9 +200,7 @@
 
   function syncCaptionBatchUI({ preserveError = false } = {}) {
     const w = findWorkById(state.postCapTargetId);
-    const batchIds = Array.isArray(state.postCapBatchIds)
-      ? [...new Set(state.postCapBatchIds.filter((id) => Boolean(findWorkById(id))))]
-      : [];
+    const batchIds = getLivePostCapBatchIds();
     const showBatch = batchIds.length >= 2;
     if (!showBatch) state.postCapApplyAll = false;
     const batchWrap = $("#post-caption-batch-wrap");
@@ -216,12 +250,19 @@
     const draft = state.postCapDraft;
     if (!bar || !draft) return;
     if (!Array.isArray(draft.extraLayers)) draft.extraLayers = [];
+    const activeEl = document.activeElement;
+    const focusedInBar = Boolean(activeEl && bar.contains(activeEl));
+    const prevLayerTabIdx = focusedInBar && activeEl.dataset?.layerTabIdx !== undefined
+      ? activeEl.dataset.layerTabIdx
+      : null;
+    const prevBarBtnId = focusedInBar ? (activeEl.id || "") : "";
     bar.textContent = "";
 
     const primaryMeta = draft.style === "none" ? { icon: "ph-text-t" } : getCaptionStyleMeta(draft.style);
     const primaryLabel = Array.from(String(draft.text || "").trim()).slice(0, 6).join("") || "文字 1";
     const primaryBtn = document.createElement("button");
     primaryBtn.type = "button";
+    primaryBtn.dataset.layerTabIdx = "0";
     primaryBtn.className = `caption-layer-pill${state.postCapActiveLayerIndex === 0 ? " active" : ""}`;
     primaryBtn.setAttribute("role", "tab");
     primaryBtn.setAttribute("aria-selected", String(state.postCapActiveLayerIndex === 0));
@@ -239,6 +280,7 @@
       const layerIdx = idx + 1;
       const btn = document.createElement("button");
       btn.type = "button";
+      btn.dataset.layerTabIdx = String(layerIdx);
       btn.className = `caption-layer-pill${state.postCapActiveLayerIndex === layerIdx ? " active" : ""}`;
       btn.setAttribute("role", "tab");
       btn.setAttribute("aria-selected", String(state.postCapActiveLayerIndex === layerIdx));
@@ -400,9 +442,26 @@
           state.postCapSelection = null;
           announceCaption(`已删除文字 ${rmIdx + 2}`);
         }
+        state.postCapShowOrig = false;
         syncPostCaptionModal(true, 0);
       });
       bar.appendChild(delBtn);
+    }
+
+    if (focusedInBar && $("#post-caption-dialog")?.open) {
+      let refocusBtn = null;
+      if (prevLayerTabIdx !== null) {
+        refocusBtn = bar.querySelector(`[data-layer-tab-idx="${prevLayerTabIdx}"]`);
+      } else if (prevBarBtnId) {
+        const sameBtn = bar.querySelector(`#${prevBarBtnId}`);
+        if (sameBtn && !sameBtn.disabled) refocusBtn = sameBtn;
+      }
+      if (!refocusBtn) {
+        refocusBtn = bar.querySelector(`[data-layer-tab-idx="${state.postCapActiveLayerIndex}"]`) || bar.querySelector("button:not([disabled])");
+      }
+      if (refocusBtn) {
+        try { refocusBtn.focus({ preventScroll: true }); } catch (_) {}
+      }
     }
   }
 
@@ -427,6 +486,9 @@
     const pureHueHex = hsvToHex(hsv.h, 1, 1);
     if (pad) {
       pad.style.backgroundColor = pureHueHex;
+      pad.setAttribute("aria-valuemin", "0");
+      pad.setAttribute("aria-valuemax", "100");
+      pad.setAttribute("aria-valuenow", String(Math.round(hsv.s * 100)));
       pad.setAttribute(
         "aria-valuetext",
         `${cleanHex}，色相 ${Math.round(hsv.h)}°，饱和度 ${Math.round(hsv.s * 100)}%，明度 ${Math.round(hsv.v * 100)}%`
@@ -872,29 +934,42 @@
   function renderCaptionPosGrid() {
     const grid = $("#post-caption-pos-grid");
     if (!grid) return;
+    const activeEl = document.activeElement;
+    const prevPosIdx = (activeEl && grid.contains(activeEl) && activeEl.dataset?.posIdx !== undefined)
+      ? activeEl.dataset.posIdx
+      : null;
     grid.textContent = "";
     const layer = getActiveCaptionLayer();
     const curPosX = layer ? _toFiniteCaptionNum(layer.posX, NaN) : NaN;
     const curPosY = layer ? _toFiniteCaptionNum(layer.posY, NaN) : NaN;
-    CAPTION_POS_PRESETS.forEach((pos) => {
+    let refocusBtn = null;
+    CAPTION_POS_PRESETS.forEach((pos, idx) => {
       const btn = document.createElement("button");
       btn.type = "button";
+      btn.dataset.posIdx = String(idx);
       const isAct = Boolean(layer && Number.isFinite(curPosX) && Number.isFinite(curPosY) && Math.abs(curPosX - pos.x) <= 0.16 && Math.abs(curPosY - pos.y) <= 0.16);
       btn.className = `caption-pos-dot${isAct ? " active" : ""}`;
       btn.setAttribute("aria-pressed", String(isAct));
       btn.title = pos.label;
       btn.setAttribute("aria-label", `移到${pos.label}`);
+      if (prevPosIdx !== null && btn.dataset.posIdx === prevPosIdx) {
+        refocusBtn = btn;
+      }
       btn.addEventListener("click", () => {
         const cur = getActiveCaptionLayer();
         if (!cur) return;
         cur.posX = pos.x;
         cur.posY = pos.y;
         resetCaptionPendingDrop();
+        state.postCapShowOrig = false;
         syncPostCaptionModal(true, 0);
         announceCaption(`已将图层移到${pos.label}`);
       });
       grid.appendChild(btn);
     });
+    if (refocusBtn && $("#post-caption-dialog")?.open) {
+      try { refocusBtn.focus({ preventScroll: true }); } catch (_) {}
+    }
   }
 
   function renderCaptionPhraseCats() {
@@ -1314,6 +1389,7 @@
       });
 
       btn.addEventListener("keydown", (e) => {
+        if (e.altKey || e.ctrlKey || e.metaKey) return;
         const liveLayer = resolveLiveLayer();
         if (!liveLayer) return;
         const step = e.shiftKey ? 0.01 : 0.04;
@@ -1350,6 +1426,7 @@
   }
 
   function releaseCaptionDialogMemory() {
+    _setCaptionEditingLocked(false);
     closeCaptionFlyouts();
     cancelCaptionPreview();
     _resetCaptionDragState();
@@ -1369,6 +1446,7 @@
   }
 
   function scheduleCaptionPreview(delayMs = 140) {
+    if (isApplyingCaption || state.isApplyingCaption) return;
     if (isDraggingCaptionBox) {
       const prevDelay = pendingPreviewAfterDrag?.delayMs;
       pendingPreviewAfterDrag = { delayMs: prevDelay !== undefined ? Math.min(prevDelay, delayMs) : delayMs };
@@ -1431,7 +1509,10 @@
           throw new Error("预览响应异常");
         }
 
-        const nextSrc = safePreviewImageUrl(res.dataUrl, origUrl) || origUrl;
+        const nextSrc = safePreviewImageUrl(res.dataUrl, "");
+        if (!nextSrc) {
+          throw new Error("预览响应异常");
+        }
         const boxes = Array.isArray(res.boxes) ? res.boxes : [];
         const plateUrl = safePreviewImageUrl(res.plateDataUrl, "");
         const draggableBoxes = boxes.filter((b) => b && b.draggable);
@@ -1556,20 +1637,7 @@
     const ovEl = $("#post-caption-overlay");
     if (ovEl) { ovEl.hidden = true; ovEl.textContent = ""; }
 
-    if (!capDlg.dataset.coreHooksBound) {
-      capDlg.dataset.coreHooksBound = "1";
-      capDlg.addEventListener("close", releaseCaptionDialogMemory);
-      capDlg.addEventListener("cancel", (ev) => {
-        if (ev.defaultPrevented || (typeof isImeConfirmGuardActive === "function" && isImeConfirmGuardActive(ev, document.activeElement))) {
-          ev.preventDefault();
-          return;
-        }
-        if (isApplyingCaption || state.isApplyingCaption) {
-          ev.preventDefault();
-          showToast("正在合成配字，请稍候完成后再关闭");
-        }
-      });
-    }
+    _setCaptionEditingLocked(false);
     clearInlineModalError("caption-inline-error");
     const coverUrl = _getWorkCaptionCoverUrl(w.item);
     const capImg = $("#post-caption-img");
@@ -1587,6 +1655,7 @@
   }
 
   function syncPostCaptionModal(refreshPreview = false, debounceMs = 140) {
+    if (isApplyingCaption || state.isApplyingCaption) return;
     const draft = state.postCapDraft;
     if (!draft) return;
     const layer = getActiveCaptionLayer();
@@ -1698,6 +1767,14 @@
       dirBtn.setAttribute("aria-pressed", String(isVert));
       dirBtn.classList.toggle("active", isVert);
     }
+    const formatToolbar = $("#caption-format-toolbar");
+    if (formatToolbar && formatToolbar.querySelector("button[tabindex]")) {
+      formatToolbar.querySelectorAll("button[disabled]").forEach((b) => { b.tabIndex = -1; });
+      if (!formatToolbar.querySelector("button:not([disabled])[tabindex='0']")) {
+        const firstEnabled = formatToolbar.querySelector("button:not([disabled])");
+        if (firstEnabled) firstEnabled.tabIndex = 0;
+      }
+    }
 
     renderCaptionSpanChips();
 
@@ -1748,7 +1825,11 @@
 
       const tailWrap = $("#post-caption-tail-wrap");
       if (tailWrap) tailWrap.hidden = layer.style !== "bubble";
-      $$("[data-cap-tail]").forEach((b) => b.classList.toggle("active", b.dataset.capTail === (layer.tailDir || "down-left")));
+      $$("[data-cap-tail]").forEach((b) => {
+        const isAct = b.dataset.capTail === (layer.tailDir || "down-left");
+        b.classList.toggle("active", isAct);
+        b.setAttribute("aria-pressed", String(isAct));
+      });
 
       const frameWrap = $("#post-caption-frame-mode-wrap");
       const showFrameMode = isPrimary && FRAME_MODE_STYLE_IDS.has(layer.style);
@@ -1762,7 +1843,10 @@
       renderCaptionColorGrids();
 
       const opRow = $("#post-caption-opacity-row");
-      const hideOpacity = layer.style === "topstroke" || layer.style === "meme_duet";
+      const hideOpacity =
+        layer.style === "topstroke" ||
+        layer.style === "meme_duet" ||
+        (isPrimary && FRAME_MODE_STYLE_IDS.has(layer.style) && draft.frameMode !== "overlay");
       if (opRow) opRow.hidden = hideOpacity;
       const opInput = $("#post-caption-opacity");
       const opPct = Math.max(0, Math.min(100, Math.round(_toFiniteCaptionNum(layer.bgOpacity, meta.defaultBgOpacity) * 100)));
@@ -1794,13 +1878,12 @@
 
     try {
       _setApplyingCaption(true);
+      _setCaptionEditingLocked(true);
       // UP-48: Immediately abort any debounced/in-flight preview before applying
       cancelCaptionPreview();
       clearInlineModalError("caption-inline-error");
 
-      const batchIds = Array.isArray(state.postCapBatchIds)
-        ? [...new Set(state.postCapBatchIds.filter((id) => Boolean(findWorkById(id))))]
-        : [];
+      const batchIds = getLivePostCapBatchIds();
       const useBatch = Boolean(state.postCapApplyAll && batchIds.length >= 2);
       if (applyBtn) applyBtn.disabled = true;
       if (clearBtn) clearBtn.disabled = true;
@@ -1829,7 +1912,7 @@
         items.forEach((updatedItem) => {
           if (!updatedItem || !updatedItem.id) return;
           const w = findWorkById(updatedItem.id);
-          if (w) Object.assign(w.item, updatedItem);
+          if (w) _assignSafeCaptionProps(w.item, updatedItem);
         });
         const updatedCount = _toFiniteCaptionNum(res?.updated, items.length);
         const skippedIds = Array.isArray(res?.skippedIds) ? res.skippedIds : [];
@@ -1864,7 +1947,7 @@
         });
         const resolvedId = updated?.id || targetId;
         const w = findWorkById(resolvedId);
-        if (w && updated && typeof updated === "object") Object.assign(w.item, updated);
+        if (w && updated && typeof updated === "object") _assignSafeCaptionProps(w.item, updated);
         lastMultiStageSig = "";
         lastWorksRenderSig = "";
         renderHistory();
@@ -1884,15 +1967,17 @@
       }
     } catch (err) {
       // CS-UX-13: Show persistent inline modal error with retry action!
+      const errMsg = err?.message || "合成配字失败，请重试";
       if (state.postCapTargetId === targetId && $("#post-caption-dialog")?.open) {
-        setInlineModalError("caption-inline-error", err.message, {
+        setInlineModalError("caption-inline-error", errMsg, {
           retryLabel: "重试",
           onRetry: () => applyCaptionFromDialog(forceClear),
         });
       }
-      showToast(err.message);
+      showToast(errMsg);
     } finally {
       _setApplyingCaption(false);
+      _setCaptionEditingLocked(false);
       if (transcodeIncremented) {
         state.activeTranscodeCount = Math.max(0, state.activeTranscodeCount - 1);
         releaseWakeLockIfIdle();

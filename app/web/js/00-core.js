@@ -277,6 +277,8 @@
     lastVideoTestSig: "",
     lastCloudKeyResults: [],
     lastVideoKeyResults: [],
+    lastCloudKeyResultsSig: "",
+    lastVideoKeyResultsSig: "",
     lastFetchedCloudModels: [],
     lastFetchedVideoModels: [],
   };
@@ -291,16 +293,28 @@
   let lastMultiStageSig = "";
   let lastWorksRenderSig = "";
   let lastTabSyncAt = Date.now();
-  let pollTimer = null;
-  let pollSeq = 0;
-  let pollAbort = null;
-  let pollFailCount = 0;
   const videoPollTimers = new Map();
   const videoPollAborts = new Map();
   const videoPollEpochs = new Map();
   const videoJobFailCounts = new Map();
   const videoJobStartedAts = new Map();
+  const queuedJobCreatedAts = new Map();
   const queuedJobRunIds = new Map();
+  const _origQueuedRunSet = queuedJobRunIds.set.bind(queuedJobRunIds);
+  const _origQueuedRunDelete = queuedJobRunIds.delete.bind(queuedJobRunIds);
+  const _origQueuedRunClear = queuedJobRunIds.clear.bind(queuedJobRunIds);
+  queuedJobRunIds.set = (jid, rid) => {
+    if (jid && !queuedJobCreatedAts.has(jid)) queuedJobCreatedAts.set(jid, Date.now());
+    return _origQueuedRunSet(jid, rid);
+  };
+  queuedJobRunIds.delete = (jid) => {
+    queuedJobCreatedAts.delete(jid);
+    return _origQueuedRunDelete(jid);
+  };
+  queuedJobRunIds.clear = () => {
+    queuedJobCreatedAts.clear();
+    return _origQueuedRunClear();
+  };
   const queuedJobSessionIds = new Map();
   let wakeLockSentinel = null;
   let enhanceToken = 0;
@@ -527,13 +541,16 @@
     return { ok: true, spans: nextNorm };
   }
 
-  function trimSpansForPayload(rawText, rawSpans) {
+  function trimSpansForPayload(rawText, rawSpans, maxCpLen = null) {
     const str = String(rawText || "");
     const trimmed = str.trim();
     if (!trimmed || !Array.isArray(rawSpans) || !rawSpans.length) return [];
     const leadMatch = str.match(/^\s*/);
     const leadCp = leadMatch ? cpLen(leadMatch[0]) : 0;
-    const tLen = cpLen(trimmed);
+    const rawTrimLen = cpLen(trimmed);
+    const tLen = Number.isInteger(maxCpLen) && maxCpLen >= 0 ? Math.min(rawTrimLen, maxCpLen) : rawTrimLen;
+    if (tLen <= 0) return [];
+    const effectiveText = tLen < rawTrimLen ? cpSlice(trimmed, 0, tLen) : trimmed;
     const shifted = rawSpans
       .filter((sp) => sp && typeof sp === "object" && Number.isInteger(sp.start) && Number.isInteger(sp.end))
       .map((sp) => {
@@ -548,7 +565,7 @@
         return item;
       })
       .filter((sp) => sp.start < sp.end);
-    return normalizeClientSpans(shifted, trimmed);
+    return normalizeClientSpans(shifted, effectiveText);
   }
 
   function reconcileTextSpans(oldStr, newStr, spans) {
@@ -646,7 +663,21 @@
       .replace(/'/g, "&#39;");
   }
 
-  function safeAssetUrl(url, fallback = "assets/showcase/rainy_store_naiwa.png") {
+  const FORBIDDEN_OBJ_KEYS = new Set(["__proto__", "constructor", "prototype"]);
+
+  function assignSafeProps(target, src) {
+    if (!target || typeof target !== "object" || !src || typeof src !== "object") return target;
+    for (const [k, v] of Object.entries(src)) {
+      if (FORBIDDEN_OBJ_KEYS.has(k)) continue;
+      target[k] = v;
+    }
+    return target;
+  }
+
+  const SAFE_ASSET_EXT_RE = /\.(?:png|jpe?g|webp|gif|mp4|webm)$/i;
+  const SAFE_VIDEO_ASSET_EXT_RE = /\.(?:mp4|webm|gif)$/i;
+
+  function safeAssetUrl(url, fallback = "assets/showcase/rainy_store_naiwa.png", allowedExts = SAFE_ASSET_EXT_RE) {
     const clean = String(url || "").trim();
     if (!clean) return fallback;
     const qIdx = clean.indexOf("?");
@@ -690,6 +721,9 @@
       ) {
         return fallback;
       }
+      if (allowedExts && typeof allowedExts.test === "function" && !allowedExts.test(decoded)) {
+        return fallback;
+      }
     } catch (_) {
       return fallback;
     }
@@ -697,7 +731,7 @@
   }
 
   function safeVideoAssetUrl(url) {
-    return safeAssetUrl(url, "");
+    return safeAssetUrl(url, "", SAFE_VIDEO_ASSET_EXT_RE);
   }
 
   function safeIconClass(icon, fallback = "ph-sparkle") {
@@ -710,7 +744,7 @@
     if (!clean) return "";
     try {
       const parsed = new URL(clean);
-      if (parsed.protocol === "https:" || parsed.protocol === "http:") {
+      if (parsed.protocol === "https:" && !parsed.username && !parsed.password) {
         return parsed.href;
       }
     } catch (_) {}
@@ -789,7 +823,11 @@
         if (merged.didTimeout() || externalSignal?.aborted || parseErr?.name === "AbortError") {
           throw parseErr;
         }
-        data = {};
+        if (!resp.ok || resp.status === 204 || resp.status === 205) {
+          data = {};
+        } else {
+          throw parseErr;
+        }
       }
       const obj = data && typeof data === "object" ? data : {};
       if (!resp.ok) {
@@ -929,13 +967,142 @@
   }
 
   let _sessionsSyncSeq = 0;
+  let _sessionsAppliedSeq = 0;
   let _settingsSyncSeq = 0;
+  const PENDING_LOCAL_SESSION_TTL_MS = 15000;
+  const _pendingLocalSessions = new Map();
+  const ALLOWED_SYNC_EVENT_TYPES = new Set([
+    "scheme_changed",
+    "sessions_changed",
+    "works_deleted",
+    "trash_changed",
+    "settings_changed",
+    "recovery_changed",
+  ]);
+  const MAX_SYNC_EVENT_QUEUE = 64;
 
-  function _applyFreshSessionsSnapshot(freshSessions, removedWorkIds = []) {
+  function nextSessionsSyncSeq() {
+    _sessionsSyncSeq += 1;
+    return _sessionsSyncSeq;
+  }
+
+  function isLatestSessionsSyncSeq(seq) {
+    return seq === _sessionsSyncSeq;
+  }
+
+  function markSessionsSyncApplied(seq = _sessionsSyncSeq) {
+    const n = Number(seq);
+    if (Number.isFinite(n) && n > _sessionsAppliedSeq) {
+      _sessionsAppliedSeq = n;
+    }
+  }
+
+  function isSessionsSyncSuperseded(seq) {
+    return _sessionsAppliedSeq > seq;
+  }
+
+  function registerPendingLocalSession(sess) {
+    if (!sess || !sess.id) return;
+    _pendingLocalSessions.set(sess.id, { session: sess, createdAt: Date.now() });
+  }
+
+  function clearPendingLocalSession(sessionId) {
+    if (!sessionId) return;
+    _pendingLocalSessions.delete(sessionId);
+  }
+
+  function scheduleFollowUpSessionsRefresh({
+    focusSessionId = null,
+    focusRunId = null,
+    removedWorkIds = [],
+    removedSessionIds = [],
+    cleanupSessionId = null,
+    cleanupRunId = null,
+  } = {}) {
+    const followSeq = nextSessionsSyncSeq();
+    return apiJson("/api/sessions", { timeoutMs: 15000 })
+      .then((resSess) => {
+        if (isSessionsSyncSuperseded(followSeq)) return true;
+        if (!resSess || !Array.isArray(resSess.sessions)) {
+          if (cleanupSessionId && cleanupRunId && typeof cleanupOptimisticRunInSession === "function") {
+            cleanupOptimisticRunInSession(cleanupSessionId, cleanupRunId);
+            lastMultiStageSig = "";
+            lastWorksRenderSig = "";
+            if (typeof renderHistory === "function") renderHistory();
+            if (typeof syncStudioUI === "function") syncStudioUI();
+          }
+          return false;
+        }
+        if (
+          ((Array.isArray(removedWorkIds) && removedWorkIds.length) ||
+            (Array.isArray(removedSessionIds) && removedSessionIds.length)) &&
+          typeof pruneDeletedRunAndWorkState === "function"
+        ) {
+          pruneDeletedRunAndWorkState(removedWorkIds, resSess.sessions, removedSessionIds);
+        }
+        let targetFocusSid = null;
+        let targetFocusRid = null;
+        if (focusSessionId && focusRunId && state.activeSessionId === focusSessionId && !state.draftVersionSessionId) {
+          const curRun = typeof getActiveRun === "function" ? getActiveRun() : null;
+          const viewingOtherRun = Boolean(
+            curRun?.id && curRun.id !== "empty" && curRun.id !== "draft" && curRun.id !== focusRunId
+          );
+          if (!viewingOtherRun) {
+            targetFocusSid = focusSessionId;
+            targetFocusRid = focusRunId;
+          }
+        }
+        mergeSessionsFromServer(resSess.sessions, targetFocusSid, targetFocusRid);
+        markSessionsSyncApplied(followSeq);
+        if (state.draftVersionSessionId) {
+          const draftSess = sessions.find((s) => s.id === state.draftVersionSessionId);
+          if (!draftSess || !Array.isArray(draftSess.runs) || draftSess.runs.length === 0) {
+            state.draftVersionSessionId = null;
+          }
+        }
+        if (!sessions.length) {
+          state.activeSessionId = null;
+        } else if (!sessions.some((s) => s.id === state.activeSessionId)) {
+          state.activeSessionId = sessions[0].id;
+          if (typeof loadSessionIntoState === "function") loadSessionIntoState(sessions[0], { preserveDraft: false });
+        }
+        lastMultiStageSig = "";
+        lastWorksRenderSig = "";
+        if (typeof renderHistory === "function") renderHistory();
+        if (typeof syncStudioUI === "function") syncStudioUI();
+        if (state.view === "works" && typeof renderWorksView === "function") renderWorksView();
+        if ($("#work-detail-dialog")?.open && typeof syncWorkDetailDialog === "function") syncWorkDetailDialog();
+        return true;
+      })
+      .catch(() => {
+        if (isSessionsSyncSuperseded(followSeq)) return true;
+        if (cleanupSessionId && cleanupRunId && typeof cleanupOptimisticRunInSession === "function") {
+          cleanupOptimisticRunInSession(cleanupSessionId, cleanupRunId);
+          lastMultiStageSig = "";
+          lastWorksRenderSig = "";
+          if (typeof renderHistory === "function") renderHistory();
+          if (typeof syncStudioUI === "function") syncStudioUI();
+        }
+        return false;
+      });
+  }
+
+  function _filterValidSyncIds(rawIds) {
+    if (!Array.isArray(rawIds)) return [];
+    return rawIds.filter((id) => typeof id === "string" && id.trim() !== "");
+  }
+
+  function _applyFreshSessionsSnapshot(freshSessions, removedWorkIds = [], removedSessionIds = []) {
     if (typeof pruneDeletedRunAndWorkState === "function") {
-      pruneDeletedRunAndWorkState(removedWorkIds, freshSessions);
+      pruneDeletedRunAndWorkState(removedWorkIds, freshSessions, removedSessionIds);
     }
     mergeSessionsFromServer(freshSessions);
+    if (state.draftVersionSessionId) {
+      const draftSess = sessions.find((s) => s.id === state.draftVersionSessionId);
+      if (!draftSess || !Array.isArray(draftSess.runs) || draftSess.runs.length === 0) {
+        state.draftVersionSessionId = null;
+      }
+    }
     if (!sessions.length) {
       state.activeSessionId = null;
     } else if (!sessions.some((s) => s.id === state.activeSessionId)) {
@@ -955,11 +1122,22 @@
     const dirtyLocal = typeof isSettingsDirty === "function" ? isSettingsDirty("local") : false;
     const dirtyCloud = typeof isSettingsDirty === "function" ? isSettingsDirty("cloud") : false;
     const dirtyVideo = typeof isSettingsDirty === "function" ? isSettingsDirty("video") : false;
+    const preserveKeys = new Set();
+    if (typeof SETTINGS_SECTION_KEYS === "object" && SETTINGS_SECTION_KEYS) {
+      if (dirtyLocal) (SETTINGS_SECTION_KEYS.local || []).forEach((k) => preserveKeys.add(k));
+      if (dirtyCloud) (SETTINGS_SECTION_KEYS.cloud || []).forEach((k) => preserveKeys.add(k));
+      if (dirtyVideo) (SETTINGS_SECTION_KEYS.video || []).forEach((k) => preserveKeys.add(k));
+    }
     if (freshSettings) {
       if (typeof applyServerSettingsToUI === "function") {
-        applyServerSettingsToUI(freshSettings, { broadcast: false });
+        applyServerSettingsToUI(freshSettings, { broadcast: false, preserveKeys });
       } else {
-        serverSettings = freshSettings;
+        const next = assignSafeProps({}, serverSettings);
+        for (const [k, v] of Object.entries(freshSettings)) {
+          if (FORBIDDEN_OBJ_KEYS.has(k) || preserveKeys.has(k)) continue;
+          next[k] = v;
+        }
+        serverSettings = next;
         if (freshSettings.color_scheme && typeof applyScheme === "function") {
           applyScheme(freshSettings.color_scheme, false, { broadcast: false });
         }
@@ -979,22 +1157,27 @@
   }
 
   async function _processCrossTabSyncEvent(msg) {
-    const t = msg.type;
-    if (t === "scheme_changed" && msg.payload?.scheme) {
+    const t = typeof msg?.type === "string" ? msg.type : "";
+    if (!ALLOWED_SYNC_EVENT_TYPES.has(t)) return;
+    if (t === "scheme_changed" && typeof msg.payload?.scheme === "string" && msg.payload.scheme) {
       if (typeof applyScheme === "function") applyScheme(msg.payload.scheme, false, { broadcast: false });
       return;
     }
-    if (t === "works_deleted" && Array.isArray(msg.payload?.workIds)) {
-      msg.payload.workIds.forEach((id) => state.deletedWorkIds.add(id));
+    const deletedIds = t === "works_deleted" ? _filterValidSyncIds(msg.payload?.workIds) : [];
+    const deletedSessionIds = t === "works_deleted" ? _filterValidSyncIds(msg.payload?.sessionIds) : [];
+    const restoredIds = t === "trash_changed" ? _filterValidSyncIds(msg.payload?.restoredWorkIds) : [];
+    if (deletedIds.length) {
+      deletedIds.forEach((id) => state.deletedWorkIds.add(id));
     }
-    if (t === "trash_changed" && Array.isArray(msg.payload?.restoredWorkIds)) {
-      msg.payload.restoredWorkIds.forEach((id) => state.deletedWorkIds.delete(id));
+    if (restoredIds.length) {
+      restoredIds.forEach((id) => state.deletedWorkIds.delete(id));
     }
     if (t === "sessions_changed" || t === "works_deleted" || t === "trash_changed") {
-      const seq = ++_sessionsSyncSeq;
+      const seq = nextSessionsSyncSeq();
       const resSess = await apiJson("/api/sessions", { timeoutMs: 15000 }).catch(() => null);
-      if (seq === _sessionsSyncSeq && resSess && Array.isArray(resSess.sessions)) {
-        _applyFreshSessionsSnapshot(resSess.sessions, msg.payload?.workIds || []);
+      if (isLatestSessionsSyncSeq(seq) && resSess && Array.isArray(resSess.sessions)) {
+        _applyFreshSessionsSnapshot(resSess.sessions, deletedIds, deletedSessionIds);
+        markSessionsSyncApplied(seq);
       }
       if (typeof refreshTrashPanelIfOpen === "function") {
         refreshTrashPanelIfOpen();
@@ -1034,8 +1217,16 @@
 
   function _handleCrossTabSync(msg) {
     if (!msg || typeof msg !== "object" || msg.sender === TAB_INSTANCE_ID) return;
+    const t = typeof msg.type === "string" ? msg.type : "";
+    if (!ALLOWED_SYNC_EVENT_TYPES.has(t)) return;
     if (!_recordSyncKey(msg)) return;
-    const t = msg.type;
+    const cleanPayload = msg.payload && typeof msg.payload === "object" ? assignSafeProps({}, msg.payload) : {};
+    if (t === "works_deleted") {
+      cleanPayload.workIds = _filterValidSyncIds(cleanPayload.workIds);
+      cleanPayload.sessionIds = _filterValidSyncIds(cleanPayload.sessionIds);
+    } else if (t === "trash_changed" && Object.prototype.hasOwnProperty.call(cleanPayload, "restoredWorkIds")) {
+      cleanPayload.restoredWorkIds = _filterValidSyncIds(cleanPayload.restoredWorkIds);
+    }
     let existingIdx = -1;
     for (let i = syncEventQueue.length - 1; i >= 0; i -= 1) {
       if (syncEventQueue[i].type === t) {
@@ -1049,26 +1240,35 @@
     if (existing) {
       if (t === "works_deleted") {
         const mergedIds = new Set([
-          ...(Array.isArray(existing.payload?.workIds) ? existing.payload.workIds : []),
-          ...(Array.isArray(msg.payload?.workIds) ? msg.payload.workIds : []),
+          ..._filterValidSyncIds(existing.payload?.workIds),
+          ..._filterValidSyncIds(cleanPayload.workIds),
         ]);
-        existing.payload = { ...existing.payload, ...msg.payload, workIds: [...mergedIds] };
+        const mergedSessionIds = new Set([
+          ..._filterValidSyncIds(existing.payload?.sessionIds),
+          ..._filterValidSyncIds(cleanPayload.sessionIds),
+        ]);
+        existing.payload = assignSafeProps(assignSafeProps({}, existing.payload), cleanPayload);
+        existing.payload.workIds = [...mergedIds];
+        existing.payload.sessionIds = [...mergedSessionIds];
       } else if (t === "trash_changed") {
         const mergedRestored = new Set([
-          ...(Array.isArray(existing.payload?.restoredWorkIds) ? existing.payload.restoredWorkIds : []),
-          ...(Array.isArray(msg.payload?.restoredWorkIds) ? msg.payload.restoredWorkIds : []),
+          ..._filterValidSyncIds(existing.payload?.restoredWorkIds),
+          ..._filterValidSyncIds(cleanPayload.restoredWorkIds),
         ]);
-        const nextPayload = { ...(existing.payload || {}), ...(msg.payload || {}) };
+        const nextPayload = assignSafeProps(assignSafeProps({}, existing.payload), cleanPayload);
         if (mergedRestored.size > 0) nextPayload.restoredWorkIds = [...mergedRestored];
         existing.payload = nextPayload;
       } else {
-        existing.payload = { ...(existing.payload || {}), ...(msg.payload || {}) };
+        existing.payload = assignSafeProps(assignSafeProps({}, existing.payload), cleanPayload);
       }
       existing.ts = msg.ts;
     } else {
+      if (syncEventQueue.length >= MAX_SYNC_EVENT_QUEUE) {
+        syncEventQueue.shift();
+      }
       syncEventQueue.push({
         type: t,
-        payload: msg.payload && typeof msg.payload === "object" ? { ...msg.payload } : {},
+        payload: cleanPayload,
         sender: msg.sender,
         ts: msg.ts,
       });
@@ -1100,22 +1300,32 @@
     });
     document.addEventListener("visibilitychange", async () => {
       if (document.visibilityState !== "visible") return;
+      if (!state.bootReady) return;
       const now = Date.now();
       if (now - lastTabSyncAt < 3000) return;
       lastTabSyncAt = now;
       if (hasAnyLongRunningTask()) acquireWakeLockIfEnabled();
-      const sessSeq = ++_sessionsSyncSeq;
+      const sessSeq = nextSessionsSyncSeq();
       const settingsSeq = ++_settingsSyncSeq;
       const [resSess, freshSettings, freshEnv] = await Promise.all([
         apiJson("/api/sessions", { timeoutMs: 15000 }).catch(() => null),
         apiJson("/api/settings", { timeoutMs: 15000 }).catch(() => null),
         apiJson("/api/setup/inspect", { timeoutMs: 15000 }).catch(() => null),
       ]);
-      if (sessSeq === _sessionsSyncSeq && resSess && Array.isArray(resSess.sessions)) {
+      if (isLatestSessionsSyncSeq(sessSeq) && resSess && Array.isArray(resSess.sessions)) {
         _applyFreshSessionsSnapshot(resSess.sessions, []);
+        markSessionsSyncApplied(sessSeq);
       }
       if (settingsSeq === _settingsSyncSeq && (freshSettings || freshEnv)) {
         _applyFreshSettingsSnapshot(freshSettings, freshEnv);
+      }
+      if (typeof refreshTrashPanelIfOpen === "function") {
+        refreshTrashPanelIfOpen();
+      } else if (typeof loadTrashItems === "function" && !$("#trash-panel")?.hidden) {
+        loadTrashItems({ silent: true });
+      }
+      if (typeof loadRecoveryJobs === "function") {
+        loadRecoveryJobs({ silent: true });
       }
     });
     window.addEventListener("beforeunload", (ev) => {
@@ -1241,7 +1451,13 @@
   }
 
   function isJobRunningStatus(job) {
-    return Boolean(job && job.status !== "completed" && job.status !== "failed" && job.status !== "cancelled");
+    return Boolean(
+      job &&
+      job.status !== "completed" &&
+      job.status !== "failed" &&
+      job.status !== "cancelled" &&
+      job.status !== "interrupted"
+    );
   }
 
   function getActiveImageJobForRun(runId) {
@@ -1347,8 +1563,10 @@
     );
 
   function getWorkDisplayUrl(item) {
-    const raw = item?.captionedImage || item?.image || item?.poster || "";
-    if (String(raw).trim()) return safeAssetUrl(raw);
+    for (const cand of [item?.captionedImage, item?.image, item?.poster]) {
+      const safe = String(cand || "").trim() ? safeAssetUrl(cand, "") : "";
+      if (safe) return safe;
+    }
     if (isVideoWork(item)) return VIDEO_PLACEHOLDER_POSTER;
     return safeAssetUrl("assets/showcase/rainy_store_naiwa.png");
   }
@@ -1373,12 +1591,23 @@
         label: hasCap && !preferOrig ? "下载带字 MP4" : "下载 MP4",
       };
     }
-    const imgHref = preferOrig ? safeAssetUrl(item?.image) : getWorkDisplayUrl(item);
-    const hasCap = Boolean(item?.captionedImage);
+    const imgCandidates = preferOrig
+      ? [{ raw: item?.image, isCap: false }]
+      : [{ raw: item?.captionedImage, isCap: true }, { raw: item?.image, isCap: false }];
+    let imgHref = "";
+    let usedCap = false;
+    for (const cand of imgCandidates) {
+      const safe = String(cand.raw || "").trim() ? safeAssetUrl(cand.raw, "") : "";
+      if (safe) {
+        imgHref = safe;
+        usedCap = cand.isCap;
+        break;
+      }
+    }
     return {
       href: imgHref,
       filename: `naiwa-${idTail}.png`,
-      label: hasCap && !preferOrig ? "保存成图" : "下载原图",
+      label: usedCap ? "保存成图" : "下载原图",
     };
   }
 
@@ -1451,10 +1680,10 @@
       return { known: false, currency, estimatedAmount: null, estimatedCny: null, highCostWarning: false, note: "视频时长格式无效，需为大于或等于 1 的整数秒" };
     }
     const durF = Number(durationSec);
-    if (!Number.isFinite(durF)) {
+    if (!Number.isFinite(durF) || !Number.isInteger(durF)) {
       return { known: false, currency, estimatedAmount: null, estimatedCny: null, highCostWarning: false, note: "视频时长格式无效，需为大于或等于 1 的整数秒" };
     }
-    const dur = Math.trunc(durF);
+    const dur = durF;
     if (dur <= 0) {
       return { known: false, currency, estimatedAmount: null, estimatedCny: null, highCostWarning: false, note: "视频时长需大于或等于 1 秒" };
     }
@@ -1600,8 +1829,8 @@
     if (style === "none") return { text: "", subText: "" };
     const meta = getCaptionStyleMeta(style);
     const supportsSub = isPrimary && Boolean(meta.supportsSubText);
-    const rawText = String(layer?.text || "").trim().slice(0, isPrimary ? 160 : 120);
-    const rawSub = supportsSub ? String(layer?.subText || "").trim().slice(0, 120) : "";
+    const rawText = cpSlice(String(layer?.text || "").trim(), 0, isPrimary ? 160 : 120);
+    const rawSub = supportsSub ? cpSlice(String(layer?.subText || "").trim(), 0, 120) : "";
     if (isPrimary && style === "meme_duet") {
       if (!rawText && !rawSub) {
         return { text: meta.sampleText, subText: meta.sampleSubText };
@@ -1739,7 +1968,7 @@
           strokeScale: Math.round(Math.max(0, Math.min(2.5, _finiteOr(l.strokeScale, lDef.defaultStrokeScale ?? 0))) * 1000) / 1000,
           textDir: l.textDir === "vertical" ? "vertical" : "horizontal",
           tailDir: l.tailDir || "down-left",
-          textSpans: hasRealText ? trimSpansForPayload(l.text, l.textSpans) : [],
+          textSpans: hasRealText ? trimSpansForPayload(l.text, l.textSpans, cpLen(resolved.text)) : [],
         };
       })
       .filter((l) => l.text !== "");
@@ -1772,8 +2001,8 @@
       textDir: cfg.textDir === "vertical" ? "vertical" : "horizontal",
       frameMode: cfg.frameMode === "overlay" ? "overlay" : "append",
       tailDir: cfg.tailDir || "down-left",
-      textSpans: (primaryActive && hasRealMain) ? trimSpansForPayload(cfg.text, cfg.textSpans) : [],
-      subTextSpans: (primaryActive && supportsSub && hasRealSub) ? trimSpansForPayload(cfg.subText, cfg.subTextSpans) : [],
+      textSpans: (primaryActive && hasRealMain) ? trimSpansForPayload(cfg.text, cfg.textSpans, cpLen(resolvedPrimary.text)) : [],
+      subTextSpans: (primaryActive && supportsSub && hasRealSub) ? trimSpansForPayload(cfg.subText, cfg.subTextSpans, cpLen(resolvedPrimary.subText)) : [],
       extraLayers: cleanExtras,
     };
     const sendText = normStyle === "none" ? "" : resolvedPrimary.text;
@@ -1925,7 +2154,9 @@
     const prevRunIds = new Map();
     const prevRunItemCounts = new Map();
     const prevOptimisticRuns = new Map();
+    const prevSessionsById = new Map();
     sessions.forEach((s) => {
+      if (s?.id) prevSessionsById.set(s.id, s);
       const r = (s.runs || [])[s.activeRunIndex || 0];
       if (r?.id) prevRunIds.set(s.id, r.id);
       (s.runs || []).forEach((run) => {
@@ -1966,7 +2197,19 @@
       for (const ij of state.activeImageJobs.values()) collectActiveJob(ij, Number(ij.totalCount) > 1 ? "multi" : "single");
     }
 
-    sessions = (freshSessions || []).map((s) => {
+    const incomingSessions = Array.isArray(freshSessions) ? freshSessions : [];
+    const incomingIds = new Set(incomingSessions.map((s) => s?.id).filter(Boolean));
+    const preservedPending = [];
+    for (const [sid, entry] of [..._pendingLocalSessions.entries()]) {
+      if (incomingIds.has(sid) || nowMs - (entry?.createdAt || 0) >= PENDING_LOCAL_SESSION_TTL_MS) {
+        _pendingLocalSessions.delete(sid);
+      } else {
+        const localSess = prevSessionsById.get(sid) || entry.session;
+        if (localSess) preservedPending.unshift(localSess);
+      }
+    }
+
+    sessions = [...preservedPending, ...incomingSessions].map((s) => {
       const runs = Array.isArray(s.runs) ? s.runs : (s.runs = []);
       const pendingOpt = activeTrackedBySess.get(s.id) || [];
       for (const opt of pendingOpt) {
@@ -2006,7 +2249,7 @@
         const targetRun = sessions.flatMap((s) => s.runs || []).find((r) => r.id === vj.runId);
         if (!targetRun) continue;
         const prevCount = prevRunItemCounts.get(vj.runId) || 0;
-        const hasNewVideo = (targetRun.items || []).length > prevCount && (targetRun.items || []).some((it) => isVideoWork(it) && (!it.jobId || it.jobId === jid));
+        const hasNewVideo = (targetRun.items || []).length > prevCount && (targetRun.items || []).some((it) => isVideoWork(it) && (it.jobId === jid || (!it.jobId && vj.remoteTaskId && it.taskId === vj.remoteTaskId)));
         if (hasNewVideo && vj.status !== "submitting") {
           state.activeVideoJobs.delete(jid);
           videoJobFailCounts.delete(jid);
@@ -2029,8 +2272,77 @@
     lastWorksRenderSig = "";
   }
 
-  function pruneDeletedRunAndWorkState(removedWorkIds = [], freshSessions = null) {
+  function excludeDeletedWorksLocally(workIds = []) {
+    const idSet = new Set((workIds || []).filter(Boolean));
+    if (idSet.size === 0 || !Array.isArray(sessions)) return 0;
+    const protectedRunIds = new Set();
+    if (state.activeImageJobs instanceof Map) {
+      for (const j of state.activeImageJobs.values()) {
+        if (!j?.runId || !isJobRunningStatus(j)) continue;
+        if (j.rerollWorkId && idSet.has(j.rerollWorkId)) continue;
+        protectedRunIds.add(j.runId);
+      }
+    }
+    if (state.activeJob?.runId && isJobRunningStatus(state.activeJob)) {
+      if (!(state.activeJob.rerollWorkId && idSet.has(state.activeJob.rerollWorkId))) {
+        protectedRunIds.add(state.activeJob.runId);
+      }
+    }
+    if (state.activeVideoJobs instanceof Map) {
+      for (const vj of state.activeVideoJobs.values()) {
+        if (vj?.runId && isJobRunningStatus(vj)) protectedRunIds.add(vj.runId);
+      }
+    }
+    if (Array.isArray(state.queuedJobIds)) {
+      for (const jid of state.queuedJobIds) {
+        const rid = queuedJobRunIds.get(jid);
+        if (rid) protectedRunIds.add(rid);
+      }
+    }
+
+    let removedCount = 0;
+    for (let si = sessions.length - 1; si >= 0; si -= 1) {
+      const sess = sessions[si];
+      if (!sess || !Array.isArray(sess.runs)) continue;
+      for (let ri = sess.runs.length - 1; ri >= 0; ri -= 1) {
+        const run = sess.runs[ri];
+        if (!run || !Array.isArray(run.items)) continue;
+        const before = run.items.length;
+        if (before === 0) continue;
+        const kept = run.items.filter((it) => !it?.id || !idSet.has(it.id));
+        const delta = before - kept.length;
+        if (delta <= 0) continue;
+        run.items = kept;
+        removedCount += delta;
+        if (kept.length === 0 && (!run.id || !protectedRunIds.has(run.id))) {
+          if (sess.runs.length > 1) {
+            sess.runs.splice(ri, 1);
+            let active = Number.isFinite(Number(sess.activeRunIndex)) ? Math.trunc(Number(sess.activeRunIndex)) : 0;
+            if (ri < active) active -= 1;
+            sess.activeRunIndex = Math.max(0, Math.min(active, sess.runs.length - 1));
+          } else if (sessions.length > 1) {
+            const removedSid = sess.id;
+            sessions.splice(si, 1);
+            if (removedSid && typeof clearPendingLocalSession === "function") {
+              clearPendingLocalSession(removedSid);
+            }
+            break;
+          } else {
+            sess.runs.splice(ri, 1);
+            sess.activeRunIndex = 0;
+          }
+        }
+      }
+    }
+    if (removedCount > 0 && state.worksSelectedIds instanceof Set) {
+      idSet.forEach((id) => state.worksSelectedIds.delete(id));
+    }
+    return removedCount;
+  }
+
+  function pruneDeletedRunAndWorkState(removedWorkIds = [], freshSessions = null, removedSessionIds = []) {
     const rmSet = new Set((removedWorkIds || []).filter(Boolean));
+    const hintedSessionIds = new Set((removedSessionIds || []).filter(Boolean));
     rmSet.forEach((id) => state.deletedWorkIds.add(id));
     const list = Array.isArray(freshSessions) ? freshSessions : sessions;
     const validSessionIds = new Set();
@@ -2046,11 +2358,30 @@
 
     const nowMs = Date.now();
     const prevOptimisticRuns = new Map();
+    const prevSessionsById = new Map();
     sessions.forEach((s) => {
+      if (s?.id) prevSessionsById.set(s.id, s);
       (s.runs || []).forEach((r) => {
         if (r?.id && r._optimistic) prevOptimisticRuns.set(r.id, r);
       });
     });
+    if (Array.isArray(freshSessions) && _pendingLocalSessions.size > 0) {
+      for (const [sid, entry] of [..._pendingLocalSessions.entries()]) {
+        if (validSessionIds.has(sid) || nowMs - (entry?.createdAt || 0) >= PENDING_LOCAL_SESSION_TTL_MS) {
+          _pendingLocalSessions.delete(sid);
+          continue;
+        }
+        const localSess = prevSessionsById.get(sid) || entry.session;
+        const hadDeletedWork = rmSet.size > 0 && Boolean(
+          localSess && (localSess.runs || []).some((r) => (r.items || []).some((it) => it?.id && rmSet.has(it.id)))
+        );
+        if (hadDeletedWork || hintedSessionIds.has(sid)) {
+          _pendingLocalSessions.delete(sid);
+        } else {
+          validSessionIds.add(sid);
+        }
+      }
+    }
     const isFreshOptimisticJob = (job) => {
       if (!job || !job.runId || !job.sessionId || job.rerollWorkId || !isJobRunningStatus(job)) return false;
       if (!validSessionIds.has(job.sessionId)) return false;
@@ -2111,13 +2442,37 @@
       state.queuedJobIds = state.queuedJobIds.filter((jid) => {
         const rid = queuedJobRunIds.get(jid);
         const sid = queuedJobSessionIds.get(jid);
-        if ((rid && !validRunIds.has(rid)) || (sid && !validSessionIds.has(sid))) {
+        const sidValid = !sid || validSessionIds.has(sid);
+        const qCreatedAt = queuedJobCreatedAts.get(jid) || 0;
+        const opt = rid ? prevOptimisticRuns.get(rid) : null;
+        const isFreshQueued = Boolean(
+          sidValid && (
+            (qCreatedAt > 0 && nowMs - qCreatedAt < 15000) ||
+            (opt && nowMs - (opt._optimisticAt || 0) < 15000)
+          )
+        );
+        if ((rid && !validRunIds.has(rid) && !isFreshQueued) || (sid && !validSessionIds.has(sid))) {
           queuedJobRunIds.delete(jid);
           queuedJobSessionIds.delete(jid);
+          queuedJobCreatedAts.delete(jid);
           return false;
         }
         return true;
       });
+    }
+    [state.conflictBySessionId, state.errorBySessionId, state.draftBySessionId].forEach((m) => {
+      if (!(m instanceof Map)) return;
+      for (const sid of [...m.keys()]) {
+        if (sid !== "__global__" && !validSessionIds.has(sid)) {
+          m.delete(sid);
+        }
+      }
+    });
+    if (state.draftVersionSessionId) {
+      const draftSess = list.find((s) => s?.id === state.draftVersionSessionId);
+      if (!draftSess || !Array.isArray(draftSess.runs) || draftSess.runs.length === 0) {
+        state.draftVersionSessionId = null;
+      }
     }
     if (state.activeVideoJobs instanceof Map) {
       for (const [jid, vj] of [...state.activeVideoJobs.entries()]) {
@@ -2305,6 +2660,13 @@
   }
 
   function setGenMode(mode) {
+    if (mode !== "single" && characters.length < 2) {
+      state.genMode = "single";
+      showToast("至少需要 2 位角色才能使用套图或多人同框模式");
+      renderCharacterSelectors();
+      syncStudioUI();
+      return;
+    }
     state.genMode = mode;
     if (mode === "single") {
       state.selectedCharIds = [state.selectedCharIds[0] || getChar("naiwa").id];
@@ -2342,7 +2704,7 @@
               : eff.styleMode === "world"
                 ? world.name
                 : eff.styleMode === "custom"
-                  ? (eff.customStyleText ? `自定义：${eff.customStyleText.slice(0, 12)}` : "自定义风格")
+                  ? (eff.customStyleText ? `自定义：${cpSlice(eff.customStyleText, 0, 12)}` : "自定义风格")
                   : "风格参考图";
           list.push({
             id: item.id,

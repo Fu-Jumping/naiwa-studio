@@ -25,6 +25,7 @@ from app.setup_manager import (
     SDCPP_WIN_VULKAN_ZIP_BYTES,
     SDCPP_WIN_VULKAN_ZIP_URL,
     _extract_sdcpp_zip_safe,
+    _is_link_or_junction,
     find_qil_executable,
     find_sdcpp_executable,
     is_safe_qil_path,
@@ -74,7 +75,7 @@ _SDCPP_DLL_PREFIXES = (
     "libsharpyuv",
     "webm",
 )
-_RUNTIME_SHOWCASE_REF_RE = re.compile(r"assets/showcase/[A-Za-z0-9_.-]+")
+_RUNTIME_SHOWCASE_REF_RE = re.compile(r"assets/showcase/[A-Za-z0-9_./-]+")
 _REQUIRED_HIDDEN_IMPORTS = (
     "start",
     "app.process_registry",
@@ -106,7 +107,11 @@ def ensure_app_icon(src_png: Path = ICON_SRC, dst_ico: Path = ICON_OUT) -> Path:
     """Build a crisp rounded-square multi-resolution Windows .ico from xiaonaiwa front portrait."""
     if not src_png.is_file():
         raise FileNotFoundError(f"找不到应用图标源文件：{src_png}")
-    if dst_ico.resolve() == ICON_OUT.resolve() and _is_valid_existing_icon(src_png, dst_ico):
+    if (
+        src_png.resolve() == ICON_SRC.resolve()
+        and dst_ico.resolve() == ICON_OUT.resolve()
+        and _is_valid_existing_icon(src_png, dst_ico)
+    ):
         return dst_ico
 
     with Image.open(src_png) as raw:
@@ -244,6 +249,8 @@ def _stage_runtime_assets(repo_root: Path = REPO_ROOT, stage_dir: Path | None = 
     """Stage only runtime-required assets (excluding README-only banners, badges, previews, and extra showcase PNGs)."""
     assets_src = repo_root / "assets"
     target = stage_dir if stage_dir is not None else (repo_root / "build" / "runtime_assets")
+    if _is_link_or_junction(target):
+        raise ValueError(f"拒绝清理符号链接或目录联接：{target}")
     if target.exists():
         shutil.rmtree(target)
     target.mkdir(parents=True, exist_ok=True)
@@ -272,12 +279,18 @@ def _stage_runtime_assets(repo_root: Path = REPO_ROOT, stage_dir: Path | None = 
     if storage_py.is_file():
         needed_showcase.update(_RUNTIME_SHOWCASE_REF_RE.findall(storage_py.read_text(encoding="utf-8")))
 
+    showcase_src = (assets_src / "showcase").resolve()
     showcase_dst = target / "showcase"
     showcase_dst.mkdir(parents=True, exist_ok=True)
     for rel in sorted(needed_showcase):
-        src_file = repo_root / rel
+        src_file = (repo_root / rel).resolve()
+        if not src_file.is_relative_to(showcase_src):
+            raise ValueError(f"拒绝越界 showcase 资源路径：{rel}")
         if src_file.is_file():
-            shutil.copy2(src_file, showcase_dst / src_file.name)
+            rel_sub = src_file.relative_to(showcase_src)
+            dst_file = showcase_dst / rel_sub
+            dst_file.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_file, dst_file)
     return target
 
 
@@ -290,6 +303,9 @@ def build_exe(
     ico = ensure_app_icon()
     runtime_assets_dir = _stage_runtime_assets()
     sep = os.pathsep
+    for label, path_val in (("REPO_ROOT", REPO_ROOT), ("runtime_assets_dir", runtime_assets_dir)):
+        if sep in str(path_val):
+            raise ValueError(f"打包路径不能包含路径分隔符 {sep!r}（{label}：{path_val}）")
 
     cmd = [
         sys.executable,
@@ -451,29 +467,38 @@ def _download_verified_zip(url: str, dest: Path, expected_bytes: int, label: str
             tmp_path.unlink(missing_ok=True)
 
 
-def fetch_thirdparty_binaries(base_dir: Path | None = None) -> tuple[Path, Path]:
-    """Download pinned qil.exe and sd-cli.exe releases into `build/thirdparty/` and extract safely."""
+def fetch_thirdparty_binaries(
+    base_dir: Path | None = None,
+    *,
+    want_qil: bool = True,
+    want_sdcpp: bool = True,
+) -> tuple[Path | None, Path | None]:
+    """Download pinned qil.exe and/or sd-cli.exe releases into `build/thirdparty/` and extract safely."""
     root = (base_dir or THIRDPARTY_DIR).resolve()
-    qil_zip = root / "qil-0.1.0-windows-x64.zip"
-    sd_zip = root / "sd-master-0a45f1e-bin-win-vulkan-x64.zip"
-    qil_dir = root / "qil"
-    sd_dir = root / "sdcpp"
+    qil_exe: Path | None = None
+    sd_exe: Path | None = None
 
-    _download_verified_zip(QIL_RELEASE_ZIP_URL, qil_zip, QIL_RELEASE_ZIP_BYTES, "qil.exe")
-    qil_exe = _extract_sdcpp_zip_safe(
-        qil_zip,
-        qil_dir,
-        allowed_exe_names=ALLOWED_QIL_NAMES,
-        missing_label="qil.exe",
-    )
+    if want_qil:
+        qil_zip = root / "qil-0.1.0-windows-x64.zip"
+        qil_dir = root / "qil"
+        _download_verified_zip(QIL_RELEASE_ZIP_URL, qil_zip, QIL_RELEASE_ZIP_BYTES, "qil.exe")
+        qil_exe = _extract_sdcpp_zip_safe(
+            qil_zip,
+            qil_dir,
+            allowed_exe_names=ALLOWED_QIL_NAMES,
+            missing_label="qil.exe",
+        )
 
-    _download_verified_zip(SDCPP_WIN_VULKAN_ZIP_URL, sd_zip, SDCPP_WIN_VULKAN_ZIP_BYTES, "sd-cli.exe")
-    sd_exe = _extract_sdcpp_zip_safe(
-        sd_zip,
-        sd_dir,
-        allowed_exe_names=ALLOWED_SDCPP_NAMES,
-        missing_label="sd-cli.exe",
-    )
+    if want_sdcpp:
+        sd_zip = root / "sd-master-0a45f1e-bin-win-vulkan-x64.zip"
+        sd_dir = root / "sdcpp"
+        _download_verified_zip(SDCPP_WIN_VULKAN_ZIP_URL, sd_zip, SDCPP_WIN_VULKAN_ZIP_BYTES, "sd-cli.exe")
+        sd_exe = _extract_sdcpp_zip_safe(
+            sd_zip,
+            sd_dir,
+            allowed_exe_names=ALLOWED_SDCPP_NAMES,
+            missing_label="sd-cli.exe",
+        )
     return qil_exe, sd_exe
 
 
@@ -525,11 +550,17 @@ def main(argv: list[str] | None = None) -> int:
     qil_path = args.qil_path
     sdcpp_path = args.sdcpp_path
     if args.fetch_thirdparty:
-        fetched_qil, fetched_sdcpp = fetch_thirdparty_binaries()
-        if qil_path is None and not args.no_bundle_qil:
-            qil_path = str(fetched_qil)
-        if sdcpp_path is None and not args.no_bundle_sdcpp:
-            sdcpp_path = str(fetched_sdcpp)
+        want_qil = qil_path is None and not args.no_bundle_qil
+        want_sdcpp = sdcpp_path is None and not args.no_bundle_sdcpp
+        if want_qil or want_sdcpp:
+            fetched_qil, fetched_sdcpp = fetch_thirdparty_binaries(
+                want_qil=want_qil,
+                want_sdcpp=want_sdcpp,
+            )
+            if want_qil and fetched_qil is not None:
+                qil_path = str(fetched_qil)
+            if want_sdcpp and fetched_sdcpp is not None:
+                sdcpp_path = str(fetched_sdcpp)
 
     exe_path = build_exe(
         bundle_qil_path=qil_path,

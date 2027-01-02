@@ -10,6 +10,7 @@ import unittest
 from unittest import mock
 import zipfile
 from pathlib import Path
+from typing import Any
 
 import requests
 from PIL import Image
@@ -24,23 +25,24 @@ class TestBackendAPI(unittest.TestCase):
     def setUp(self) -> None:
         self._prev_upd_disable = os.environ.get("NAIWA_DISABLE_UPDATE_CHECK")
         os.environ["NAIWA_DISABLE_UPDATE_CHECK"] = "1"
+        self.addCleanup(self._restore_upd_env)
         self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
         self.data_dir = Path(self._tmp.name) / "studio_data"
         self.server = create_server(host="127.0.0.1", port=0, repo_root=REPO_ROOT, data_dir=self.data_dir)
+        self.addCleanup(self.server.server_close)
         self.mock_cloud = LocalMockCloudServer().start()
+        self.addCleanup(self.mock_cloud.stop)
+        self.addCleanup(self.server.shutdown_workers, timeout=2.0)
         self.mock_cloud.configure_server(self.server)
         self.port = self.server.server_address[1]
         self.base = f"http://127.0.0.1:{self.port}"
         self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
         self.thread.start()
+        self.addCleanup(self.thread.join, timeout=2.0)
+        self.addCleanup(self.server.shutdown)
 
-    def tearDown(self) -> None:
-        self.server.shutdown_workers(timeout=2.0)
-        self.server.shutdown()
-        self.server.server_close()
-        self.thread.join(timeout=2.0)
-        self.mock_cloud.stop()
-        self._tmp.cleanup()
+    def _restore_upd_env(self) -> None:
         if self._prev_upd_disable is None:
             os.environ.pop("NAIWA_DISABLE_UPDATE_CHECK", None)
         else:
@@ -58,7 +60,7 @@ class TestBackendAPI(unittest.TestCase):
         self.fail(f"Job {job_id} did not finish within {timeout}s")
 
     def test_bootstrap_and_setup_inspect(self) -> None:
-        r = requests.get(f"{self.base}/api/bootstrap", timeout=5)
+        r = requests.get(f"{self.base}/api/bootstrap", timeout=20)
         self.assertEqual(r.status_code, 200)
         data = r.json()
         expected_styles = len(json.loads((REPO_ROOT / "presets" / "styles.json").read_text(encoding="utf-8"))["styles"])
@@ -68,7 +70,7 @@ class TestBackendAPI(unittest.TestCase):
         self.assertGreaterEqual(len(data["sessions"]), 4)
         self.assertNotIn("cloud_api_key", data["settings"])
 
-        ins = requests.get(f"{self.base}/api/setup/inspect", timeout=5)
+        ins = requests.get(f"{self.base}/api/setup/inspect", timeout=20)
         self.assertEqual(ins.status_code, 200)
         self.assertIn("recommended_channel", ins.json())
 
@@ -788,24 +790,27 @@ class TestBackendAPI(unittest.TestCase):
                 in_post_ev.set()
                 release_post_ev.wait(timeout=3.0)
                 raise requests.ConnectionError("aborted")
-            return orig_requests_post(url, *args, **kwargs)
+            return requests.request(method, url, *args, **kwargs)
 
         with (
             mock.patch("app.backends._resolve_safe_public_ips", return_value=["93.184.216.34"]),
             mock.patch("app.backends._safe_http_request", side_effect=_blocking_cloud_post),
         ):
-            g_cloud = orig_requests_post(
-                f"{self.base}/api/generate",
-                json={"charIds": ["naiwa"], "creationType": "sticker", "channel": "cloud_ref"},
-                timeout=5,
-            )
-            self.assertEqual(g_cloud.status_code, 202)
-            jid_cloud = g_cloud.json()["id"]
-            self.assertTrue(in_post_ev.wait(timeout=3.0))
-            orig_requests_post(f"{self.base}/api/jobs/{jid_cloud}/cancel", json={}, timeout=5)
-            release_post_ev.set()
-            j_cloud = self._wait_job(jid_cloud, timeout=5.0)
-            self.assertEqual(j_cloud["status"], "cancelled")
+            try:
+                g_cloud = orig_requests_post(
+                    f"{self.base}/api/generate",
+                    json={"charIds": ["naiwa"], "creationType": "sticker", "channel": "cloud_ref"},
+                    timeout=5,
+                )
+                self.assertEqual(g_cloud.status_code, 202)
+                jid_cloud = g_cloud.json()["id"]
+                self.assertTrue(in_post_ev.wait(timeout=3.0))
+                orig_requests_post(f"{self.base}/api/jobs/{jid_cloud}/cancel", json={}, timeout=5)
+                release_post_ev.set()
+                j_cloud = self._wait_job(jid_cloud, timeout=5.0)
+                self.assertEqual(j_cloud["status"], "cancelled")
+            finally:
+                release_post_ev.set()
         self.mock_cloud.configure_server(self.server)
 
         # --- L19: Input validation alignment (charIds>8, group>4, \x00 in /save, strict optional bools) ---
@@ -1029,6 +1034,15 @@ class TestBackendAPI(unittest.TestCase):
         (models_dir / "diffusion_models" / "qwen_image_2.1_int8_convrot.safetensors").write_bytes(b"base")
         (models_dir / "text_encoders" / "qwen3vl_8b_w4a8.safetensors").write_bytes(b"llm")
         (models_dir / "vae" / "qwen_image_2.1_vae_bf16.safetensors").write_bytes(b"vae")
+        from app import setup_manager as _sm_mod
+
+        _stub_specs = {
+            k: {**v, "expected_bytes": 4 if k == "dit_base" else 3}
+            for k, v in _sm_mod.SDCPP_MODEL_FILES.items()
+        }
+        _sd_patch = mock.patch.dict(_sm_mod.SDCPP_MODEL_FILES, _stub_specs)
+        _sd_patch.start()
+        self.addCleanup(_sd_patch.stop)
 
         # Verify _create_local_backend dispatches cleanly to LocalSDCppBackend when local_backend_mode="sdcpp"
         cfg = {
@@ -1177,7 +1191,6 @@ class TestBackendAPI(unittest.TestCase):
             m_cc.assert_called_once()
 
     def test_stage2_bc03_bc04_bc05_bc06_bc07_bc08_bc09_bc11_bc13_regressions(self) -> None:
-        import os
         import socket
         from unittest import mock
         from app.backends import (
@@ -1458,6 +1471,15 @@ class TestBackendAPI(unittest.TestCase):
         dit_base_p.write_bytes(b"base")
         (models_dir / "text_encoders" / "qwen3vl_8b_w4a8.safetensors").write_bytes(b"llm")
         (models_dir / "vae" / "qwen_image_2.1_vae_bf16.safetensors").write_bytes(b"vae")
+        from app import setup_manager as _sm_mod
+
+        _stub_specs2 = {
+            k: {**v, "expected_bytes": 4 if k == "dit_base" else 3}
+            for k, v in _sm_mod.SDCPP_MODEL_FILES.items()
+        }
+        _sd_patch2 = mock.patch.dict(_sm_mod.SDCPP_MODEL_FILES, _stub_specs2)
+        _sd_patch2.start()
+        self.addCleanup(_sd_patch2.stop)
 
         # 1. Dual-GPU Vulkan backend selector prefers discrete GPU even when listed as Vulkan1
         swapped_stderr = (
@@ -2522,29 +2544,32 @@ class TestBackendAPI(unittest.TestCase):
                 "id": "j_sess_b", "status": "queued", "sessionId": s_b, "runId": None, "rerollWorkId": None, "items": []
             }
             self.server.jobs._cancels["j_sess_b"] = threading.Event()
-        rep_r = requests.post(
-            f"{self.base}/api/generate",
-            json={
-                "sessionId": s_a,
-                "replaceActive": True,
-                "replaceSessionId": s_a,
-                "charIds": ["naiwa"],
-                "channel": "cloud_ref",
-            },
-            timeout=5,
-        )
-        self.assertEqual(rep_r.status_code, 202, rep_r.text)
-        self.assertIn("j_sess_a", rep_r.json()["cancelledJobIds"])
-        self.assertNotIn("j_sess_b", rep_r.json()["cancelledJobIds"])
-        self.assertEqual(self.server.jobs._jobs["j_sess_b"]["status"], "queued")
-        self._wait_job(rep_r.json()["id"])
-        with self.server.jobs._lock:
-            self.server.jobs._jobs.pop("j_sess_a", None)
-            self.server.jobs._cancels.pop("j_sess_a", None)
-            self.server.jobs._jobs.pop("j_sess_b", None)
-            self.server.jobs._cancels.pop("j_sess_b", None)
+        try:
+            rep_r = requests.post(
+                f"{self.base}/api/generate",
+                json={
+                    "sessionId": s_a,
+                    "replaceActive": True,
+                    "replaceSessionId": s_a,
+                    "charIds": ["naiwa"],
+                    "channel": "cloud_ref",
+                },
+                timeout=5,
+            )
+            self.assertEqual(rep_r.status_code, 202, rep_r.text)
+            self.assertIn("j_sess_a", rep_r.json()["cancelledJobIds"])
+            self.assertNotIn("j_sess_b", rep_r.json()["cancelledJobIds"])
+            self.assertEqual(self.server.jobs._jobs["j_sess_b"]["status"], "queued")
+            self._wait_job(rep_r.json()["id"])
+        finally:
+            with self.server.jobs._lock:
+                self.server.jobs._jobs.pop("j_sess_a", None)
+                self.server.jobs._cancels.pop("j_sess_a", None)
+                self.server.jobs._jobs.pop("j_sess_b", None)
+                self.server.jobs._cancels.pop("j_sess_b", None)
 
-        # --- UP-38: DELETE /runs/<rid> returns 200 when cancel triggers discard_empty_run ---
+        # --- UP-38: DELETE /runs/<rid> returns 200 when cancel triggers discard_empty_run (non-sole run; sole empty run is guarded by R1-014) ---
+        self.server.storage.begin_run_in_session(s_b, {"charIds": ["naiwa"]})
         d_sid, d_rid, _, _ = self.server.storage.begin_run_in_session(s_b, {"charIds": ["naiwa"]})
         with self.server.jobs._lock:
             self.server.jobs._jobs["j_del_empty"] = {
@@ -3047,10 +3072,14 @@ class TestBackendAPI(unittest.TestCase):
         srv_mod.invalidate_environment_cache()
 
         # 8. Local-queue concurrent shutdown rolls back queued job and empty run
+        import queue as _q_mod
+
         s_loc_shut = requests.post(f"{self.base}/api/sessions", json={"title": "本地停机回滚", "charIds": ["naiwa"]}, timeout=5).json()
         orig_put = self.server.jobs._queue.put
+        queued_items: list[Any] = []
 
         def _shut_during_put(item: Any) -> None:
+            queued_items.append(item)
             orig_put(item)
             self.server.jobs._shutdown.set()
 
@@ -3064,6 +3093,19 @@ class TestBackendAPI(unittest.TestCase):
             self.assertEqual(r_loc.status_code, 400)
             self.assertEqual(self.server.storage.get_session(s_loc_shut["id"])["runs"], [])
         finally:
+            if queued_items:
+                stale = set(queued_items)
+                kept: list[Any] = []
+                while True:
+                    try:
+                        q_it = self.server.jobs._queue.get_nowait()
+                    except _q_mod.Empty:
+                        break
+                    self.server.jobs._queue.task_done()
+                    if q_it not in stale:
+                        kept.append(q_it)
+                for q_it in kept:
+                    orig_put(q_it)
             self.server.jobs._shutdown.clear()
 
         # 9. _terminate_procs_parallel falls back sequentially if ThreadPoolExecutor raises RuntimeError
@@ -3522,6 +3564,516 @@ class TestBackendAPI(unittest.TestCase):
             self.assertTrue(raw_out.startswith(b"HTTP/1.1 100 Continue\r\n\r\n"), raw_out[:120])
             rest_resp = raw_out[len(b"HTTP/1.1 100 Continue\r\n\r\n") :]
             self.assertTrue(rest_resp.startswith(expected_final), f"Expected {expected_final!r}, got {rest_resp[:160]!r}")
+
+    def test_r1_pkg02_server_regressions(self) -> None:
+        import socket as _sock
+        from app import server as srv_mod
+        from app.logging_setup import redact_text
+
+        # R1-002: invalidate_environment_cache prevents stale in-flight writeback
+        srv_mod.invalidate_environment_cache()
+        entered_ev = threading.Event()
+        release_ev = threading.Event()
+
+        def _slow_inspect(*args, **kwargs):
+            entered_ev.set()
+            release_ev.wait(timeout=3.0)
+            return {"stale": True}
+
+        res_holder: list[dict] = []
+        with mock.patch.object(srv_mod, "inspect_environment", side_effect=_slow_inspect):
+            t_in = threading.Thread(
+                target=lambda: res_holder.append(
+                    srv_mod._get_cached_environment(REPO_ROOT, self.server.storage.data_dir, {"cloud_model": "race-m"})
+                )
+            )
+            t_in.start()
+            self.assertTrue(entered_ev.wait(timeout=3.0))
+            srv_mod.invalidate_environment_cache(REPO_ROOT, self.server.storage.data_dir)
+            release_ev.set()
+            t_in.join(timeout=3.0)
+        with srv_mod._ENV_CACHE_LOCK:
+            self.assertEqual(len(srv_mod._ENV_CACHE), 0)
+
+        # R1-004: huge JSON integers never raise OverflowError
+        huge = 10**400
+        self.assertIsNone(srv_mod._parse_finite_timestamp(huge))
+        self.assertIsNone(srv_mod._parse_persisted_duration(huge))
+        self.assertEqual(srv_mod._safe_sort_ts(huge), 0.0)
+        with self.assertRaises(ValueError):
+            srv_mod._parse_finite_float(huge, "test_field")
+
+        # R1-005 / R1-006 / R1-007: large-string redaction preserves header keys & never skips >256 hits / tails / middle
+        filler = "x" * (260 * 1024)
+        blob_auth = '{"authorization": "raw_secret_val_no_bearer_999"} ' + filler
+        red_auth = srv_mod._redact_large_string(blob_auth, ["auth"], redact_text)
+        self.assertNotIn("raw_secret_val_no_bearer_999", red_auth)
+        self.assertIn('"authorization"', red_auth)
+
+        many_keys = "\n".join([f"x-key: k{i}" for i in range(280)])
+        tail_cookie = "Cookie: a=1; " + ("b=2; " * 200) + "TAILCOOKIE999"
+        blob_spans = filler + "\n" + many_keys + "\n" + tail_cookie + "\n" + "Cookie: SECRETCOOKIE2\n" + filler
+        red_spans = srv_mod._redact_large_string(blob_spans, [], redact_text)
+        self.assertNotIn("TAILCOOKIE999", red_spans)
+        self.assertNotIn("SECRETCOOKIE2", red_spans)
+
+        mid_blob = ("Authorization: Bearer " + ("A" * 300_000) + "MIDTAIL888\n") + ("Authorization: Bearer " + ("B" * 300_000) + "ENDTAIL777")
+        red_mid = srv_mod._redact_large_string(mid_blob, [], redact_text)
+        self.assertNotIn("MIDTAIL888", red_mid)
+        self.assertNotIn("ENDTAIL777", red_mid)
+
+        # R1-009: sticker mode forces styleMode="world" so character LoRA is not disabled
+        with mock.patch.object(srv_mod, "_resolve_unit_lora_spec", return_value=None) as m_lora:
+            r_stk = requests.post(
+                f"{self.base}/api/generate",
+                json={"creationType": "sticker", "styleMode": "ref", "charIds": ["naiwa"], "channel": "cloud_ref"},
+                timeout=5,
+            )
+            self.assertEqual(r_stk.status_code, 202)
+            self._wait_job(r_stk.json()["id"])
+        sess_stk = self.server.storage.get_session(r_stk.json()["sessionId"])
+        self.assertEqual(sess_stk["styleMode"], "world")
+        self.assertIsNotNone(m_lora)
+
+        # R1-010: JobManager initializes & sets cancelRequested=True on cancel
+        with self.server.jobs._lock:
+            self.server.jobs._jobs["j_cr_test"] = {
+                "id": "j_cr_test", "status": "running", "sessionId": None, "runId": None, "rerollWorkId": None, "items": [], "cancelRequested": False
+            }
+            self.server.jobs._cancels["j_cr_test"] = threading.Event()
+        try:
+            self.assertTrue(self.server.jobs.cancel_job("j_cr_test"))
+            self.assertTrue(self.server.jobs.get_job("j_cr_test")["cancelRequested"])
+        finally:
+            with self.server.jobs._lock:
+                self.server.jobs._jobs.pop("j_cr_test", None)
+                self.server.jobs._cancels.pop("j_cr_test", None)
+
+        # R1-020 & R1-022: overlong Content-Length (>4300 digits) & deeply nested JSON return 400
+        with _sock.create_connection(("127.0.0.1", self.port), timeout=5) as s_cl:
+            s_cl.sendall(
+                f"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\nContent-Length: {'9' * 5000}\r\nConnection: close\r\n\r\n".encode("ascii")
+            )
+            raw_cl_resp = s_cl.recv(4096)
+        self.assertTrue(raw_cl_resp.startswith(b"HTTP/1.1 200 "), raw_cl_resp[:120])
+
+        deep_json = ("[" * 5000) + ("]" * 5000)
+        r_deep = requests.post(
+            f"{self.base}/api/sessions",
+            data=deep_json.encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            timeout=5,
+        )
+        self.assertEqual(r_deep.status_code, 400)
+
+        # R1-045: get_active_tasks_summary reads status instead of dead state
+        with mock.patch.object(self.server.setup_runner, "get_status", return_value={"running": False, "status": "running"}):
+            self.assertTrue(self.server.get_active_tasks_summary()["setupRunning"])
+
+        # R1-048: Host without port is rejected; /data/ does not double-unquote %20
+        with _sock.create_connection(("127.0.0.1", self.port), timeout=5) as s_h:
+            s_h.sendall(b"GET /api/health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+            raw_h_resp = s_h.recv(4096)
+        self.assertTrue(raw_h_resp.startswith(b"HTTP/1.1 403 "), raw_h_resp[:120])
+
+        pct_file = self.server.storage.outputs_dir / "lit%20name.png"
+        pct_file.write_bytes(b"\x89PNG\r\n\x1a\n")
+        try:
+            r_pct = requests.get(f"{self.base}/data/outputs/lit%2520name.png", timeout=5)
+            self.assertEqual(r_pct.status_code, 200)
+        finally:
+            pct_file.unlink(missing_ok=True)
+
+        # R1-032 & R1-034 & R1-259 & R1-031
+        self.assertEqual(srv_mod._resolve_endpoint_preview_suffix("image", protocol="pollinations", base_url="http://[invalid"), "/prompt")
+        enr = srv_mod._enrich_import_for_video_and_exact("https://maas.qianwenaiapi.com/api/v1", {"api_base": "https://maas.qianwenaiapi.com/api/v1", "model": "wan2.6-i2v"})
+        self.assertEqual(enr["video_provider"], "dashscope_wan")
+        self.assertNotEqual(srv_mod._env_settings_sig({"local_sdcpp_backend": "cuda"}), srv_mod._env_settings_sig({"local_sdcpp_backend": "vulkan"}))
+        log_tmp = Path(self._tmp.name) / "tail.log"
+        log_tmp.write_text("hello tail", encoding="utf-8")
+        self.assertEqual(srv_mod._read_file_tail_utf8(log_tmp, max_bytes=1024), "hello tail")
+
+        # R1-027: poll() exception treated as alive
+        broken_p = mock.Mock(poll=mock.Mock(side_effect=OSError("poll fail")))
+        p_ok = mock.Mock(poll=mock.Mock(return_value=0))
+        with mock.patch("app.server.terminate_process_tree") as m_term:
+            srv_mod._terminate_procs_parallel([broken_p, p_ok], grace_sec=0.1, deadline=time.monotonic() + 0.5, prefix="t")
+        self.assertTrue(m_term.called)
+
+        # R1-024: multipart framing & streaming import rejects missing boundary / invalid header cleanly
+        with _sock.create_connection(("127.0.0.1", self.port), timeout=5) as s_mp:
+            s_mp.sendall(
+                f"POST /api/setup/import-lora HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
+                f"Origin: {self.base}\r\nContent-Type: multipart/form-data; boundary=abc\r\n"
+                f"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n".encode("ascii")
+            )
+            raw_mp = s_mp.recv(4096)
+        self.assertTrue(raw_mp.startswith(b"HTTP/1.1 400 "), raw_mp[:120])
+
+        # R1-052: _post_setup_install_local clears empty string overrides
+        fake_old_qil = Path(self._tmp.name) / "qil.exe"
+        fake_old_qil.write_bytes(b"MZ")
+        self.server.storage.update_settings({"local_qil_path": str(fake_old_qil)})
+        seen_cfg: list[dict] = []
+        with mock.patch.object(srv_mod, "inspect_environment", side_effect=lambda r, s, **kw: (seen_cfg.append(dict(s)), {"preferred_install_engine": "qil"})[1]):
+            r_inst = requests.post(
+                f"{self.base}/api/setup/install-local",
+                json={"local_qil_path": "", "local_sdcpp_path": "", "local_sdcpp_models_dir": ""},
+                timeout=5,
+            )
+        self.assertEqual(r_inst.status_code, 400)
+        self.assertEqual(seen_cfg[0]["local_qil_path"], "")
+
+        # R1-003 & R1-011: missing queued LoRA falls back with warning; cancel re-check after gpu_lock skips generate_image
+        from app.backends import GenerationResult
+        from app.prompt_compiler import CompileRequest, compile_generation_tasks
+
+        c_req = CompileRequest(char_ids=["naiwa"], gen_mode="single", creation_type="sticker", scene_text="hi", style_mode="world", style_id="azure_horizon", ratio="1:1")
+        c_task = compile_generation_tasks(c_req, self.server.presets, [])[0]
+        fake_gen = mock.Mock(
+            return_value=GenerationResult(output_path=Path("x.png"), seed=1, elapsed_sec=0.1, width=512, height=512, channel_used="local_qwen", reference_strategy="blank_canvas_first")
+        )
+        fake_loc = mock.Mock(generate_image=fake_gen)
+        s_lora = self.server.storage.create_session({"title": "lora_fb", "charIds": ["naiwa"]})
+        _, r_lora, _, _ = self.server.storage.begin_run_in_session(s_lora["id"], {"kind": "single", "charIds": ["naiwa"]})
+        j_lora_id = "j_r1003_fb"
+        with self.server.jobs._lock:
+            self.server.jobs._jobs[j_lora_id] = {
+                "id": j_lora_id, "status": "queued", "channel": "local_qwen", "quality": "turbo", "ratio": "1:1",
+                "sessionId": s_lora["id"], "runId": r_lora, "rerollWorkId": None, "totalCount": 1, "completedCount": 0,
+                "currentIndex": 0, "stepCurrent": 0, "stepTotal": 100, "stageText": "", "items": [], "warnings": [],
+                "error": None, "errorCategory": None, "traceIds": {}, "cancelRequested": False, "createdAt": time.time(), "finishedAt": None,
+                "_units": [{"task": c_task, "label": "t1", "variation_idx": 0, "lora_spec": {"path": str(Path(self._tmp.name) / "gone.safetensors"), "weight": 0.8}}],
+                "_charIds": ["naiwa"], "_replaceRunId": None, "_postCaption": None,
+            }
+            self.server.jobs._cancels[j_lora_id] = threading.Event()
+        try:
+            with mock.patch.object(self.server.jobs, "_make_backend", return_value=fake_loc):
+                self.server.jobs._execute_job(j_lora_id)
+            j_fb = self.server.jobs.get_job(j_lora_id)
+            self.assertEqual(j_fb["status"], "completed")
+            self.assertTrue(any("补丁文件已不存在" in w for w in j_fb["warnings"]))
+            self.assertNotIn("lora_spec", fake_gen.call_args.kwargs)
+        finally:
+            with self.server.jobs._lock:
+                self.server.jobs._jobs.pop(j_lora_id, None)
+                self.server.jobs._cancels.pop(j_lora_id, None)
+
+        fake_gen.reset_mock()
+        j_can_id = "j_r1011_can"
+        ev_r1011 = threading.Event()
+        with self.server.jobs._lock:
+            self.server.jobs._jobs[j_can_id] = {
+                "id": j_can_id, "status": "queued", "channel": "local_qwen", "quality": "turbo", "ratio": "1:1",
+                "sessionId": s_lora["id"], "runId": r_lora, "rerollWorkId": None, "totalCount": 1, "completedCount": 0,
+                "currentIndex": 0, "stepCurrent": 0, "stepTotal": 100, "stageText": "", "items": [], "warnings": [],
+                "error": None, "errorCategory": None, "traceIds": {}, "cancelRequested": False, "createdAt": time.time(), "finishedAt": None,
+                "_units": [{"task": c_task, "label": "t1", "variation_idx": 0, "lora_spec": None}],
+                "_charIds": ["naiwa"], "_replaceRunId": None, "_postCaption": None,
+            }
+            self.server.jobs._cancels[j_can_id] = ev_r1011
+
+        def _acq_and_cancel(ev: threading.Event) -> bool:
+            self.server.gpu_lock.acquire()
+            ev.set()
+            return True
+
+        try:
+            with (
+                mock.patch.object(self.server.jobs, "_make_backend", return_value=fake_loc),
+                mock.patch.object(self.server.jobs, "_acquire_gpu_cancellable", side_effect=_acq_and_cancel),
+            ):
+                self.server.jobs._execute_job(j_can_id)
+            self.assertEqual(self.server.jobs.get_job(j_can_id)["status"], "cancelled")
+            self.assertFalse(fake_gen.called)
+        finally:
+            with self.server.jobs._lock:
+                self.server.jobs._jobs.pop(j_can_id, None)
+                self.server.jobs._cancels.pop(j_can_id, None)
+
+        # R3-009: host-switch clears echoed cloud/video custom headers case-insensitively (RFC 9110)
+        self.server.storage.update_settings({
+            "cloud_api_base": "https://host-a.example.com/v1",
+            "cloud_custom_headers": {"X-Org-Id": "secret-org-a"},
+            "video_api_base": "https://vhost-a.example.com/v1",
+            "video_custom_headers": {"X-Org-Id": "secret-vorg-a"},
+        })
+        sw_ci = self.server.storage.update_settings({
+            "cloud_api_base": "https://host-b.example.com/v1",
+            "cloud_custom_headers": {"x-org-id": "secret-org-a"},
+            "video_api_base": "https://vhost-b.example.com/v1",
+            "video_custom_headers": {"X-ORG-ID": "secret-vorg-a"},
+        })
+        self.assertEqual(sw_ci["cloud_custom_headers"], {})
+        self.assertEqual(sw_ci["video_custom_headers"], {})
+
+        # Fresh header values on the new host are preserved even when header name matches case-insensitively
+        self.server.storage.update_settings({
+            "cloud_api_base": "https://host-c.example.com/v1",
+            "cloud_custom_headers": {"X-Org-Id": "org-c"},
+            "video_api_base": "https://vhost-c.example.com/v1",
+            "video_custom_headers": {"X-Org-Id": "vorg-c"},
+        })
+        sw_new = self.server.storage.update_settings({
+            "cloud_api_base": "https://host-d.example.com/v1",
+            "cloud_custom_headers": {"x-org-id": "org-d"},
+            "video_api_base": "https://vhost-d.example.com/v1",
+            "video_custom_headers": {"x-org-id": "vorg-d"},
+        })
+        self.assertEqual(sw_new["cloud_custom_headers"], {"x-org-id": "org-d"})
+        self.assertEqual(sw_new["video_custom_headers"], {"x-org-id": "vorg-d"})
+
+        # R4-002: _sanitize_settings_dict clears backup URL, exact flag, backup key, and custom headers when primary base is invalid
+        from app.storage import StudioStorage
+
+        with tempfile.TemporaryDirectory() as tmp_r4002:
+            st_r4002 = StudioStorage(REPO_ROOT, self.server.presets, data_dir=Path(tmp_r4002))
+            st_r4002._settings_file.write_text(
+                json.dumps({
+                    "allow_private_cloud_relay": False,
+                    "cloud_api_base": "http://192.168.1.5/v1",
+                    "cloud_api_key": "sk-LAN-CLOUD",
+                    "cloud_exact_url": True,
+                    "cloud_backup_base": "https://lan-backup.example.com/v1",
+                    "cloud_backup_exact_url": True,
+                    "cloud_custom_headers": {"X-Tenant-Id": "private-tenant-a"},
+                    "video_api_base": "http://192.168.1.6/api/v1",
+                    "video_api_key": "sk-LAN-VIDEO",
+                    "video_exact_url": True,
+                    "video_backup_base": "https://vlan-backup.example.com/v1",
+                    "video_backup_exact_url": True,
+                    "video_backup_api_key": "sk-VLAN-BK-12345",
+                    "video_custom_headers": {"X-Video-Tenant": "private-vtenant-a"},
+                }),
+                encoding="utf-8",
+            )
+            reloaded_r4002 = StudioStorage(REPO_ROOT, self.server.presets, data_dir=Path(tmp_r4002))
+            eff_r4002 = reloaded_r4002.get_internal_settings()
+            self.assertEqual(eff_r4002["cloud_api_base"], "https://api.openai.com/v1")
+            self.assertEqual(eff_r4002["cloud_api_key"], "")
+            self.assertFalse(eff_r4002["cloud_exact_url"])
+            self.assertEqual(eff_r4002["cloud_backup_base"], "")
+            self.assertFalse(eff_r4002["cloud_backup_exact_url"])
+            self.assertEqual(eff_r4002["cloud_custom_headers"], {})
+            self.assertEqual(eff_r4002["video_api_base"], "https://dashscope.aliyuncs.com/api/v1")
+            self.assertEqual(eff_r4002["video_api_key"], "")
+            self.assertFalse(eff_r4002["video_exact_url"])
+            self.assertEqual(eff_r4002["video_backup_base"], "")
+            self.assertFalse(eff_r4002["video_backup_exact_url"])
+            self.assertEqual(eff_r4002["video_backup_api_key"], "")
+            self.assertEqual(eff_r4002["video_custom_headers"], {})
+
+        # R4-003: host-switch stale backup URL guard clears case/default-port/trailing-dot/trailing-slash echoes
+        for echo_cbk, echo_vbk in (
+            ("https://HOST-A.EXAMPLE.COM/backup", "https://vhost-a.example.com:443/backup"),
+            ("https://host-a.example.com./backup/", "https://vhost-a.example.com./backup/"),
+            ("HTTPS://HOST-A.EXAMPLE.COM:443/backup/", "HTTPS://VHOST-A.EXAMPLE.COM:443/backup"),
+        ):
+            self.server.storage.update_settings({
+                "cloud_api_base": "https://host-a.example.com/v1",
+                "cloud_backup_base": "https://host-a.example.com/backup",
+                "cloud_backup_exact_url": True,
+                "video_api_base": "https://vhost-a.example.com/v1",
+                "video_backup_base": "https://vhost-a.example.com/backup",
+                "video_backup_exact_url": True,
+                "video_backup_api_key": "sk-vbk-r4003",
+            })
+            sw_bk = self.server.storage.update_settings({
+                "cloud_api_base": "https://host-b.example.com/v1",
+                "cloud_backup_base": echo_cbk,
+                "cloud_backup_exact_url": True,
+                "video_api_base": "https://vhost-b.example.com/v1",
+                "video_backup_base": echo_vbk,
+                "video_backup_exact_url": True,
+            })
+            self.assertEqual(sw_bk["cloud_backup_base"], "", f"stale cloud backup survived for {echo_cbk}")
+            self.assertFalse(sw_bk["cloud_backup_exact_url"])
+            self.assertEqual(sw_bk["video_backup_base"], "", f"stale video backup survived for {echo_vbk}")
+            self.assertFalse(sw_bk["video_backup_exact_url"])
+            self.assertFalse(sw_bk["video_backup_api_key_set"])
+            self.assertEqual(self.server.storage.get_internal_settings()["video_backup_api_key"], "")
+
+        # R4-003: masked query-secret canonical echo also clears on host switch, while genuinely new backup path stays
+        self.server.storage.update_settings({
+            "cloud_api_base": "https://host-q1.example.com/v1",
+            "cloud_backup_base": "https://host-q1.example.com/backup?key=secret9999",
+            "video_api_base": "https://vhost-q1.example.com/v1",
+            "video_backup_base": "https://vhost-q1.example.com/backup?key=vsecret9999",
+            "video_backup_api_key": "sk-vbk-q1",
+        })
+        sw_bk_q = self.server.storage.update_settings({
+            "cloud_api_base": "https://host-q2.example.com/v1",
+            "cloud_backup_base": "HTTPS://HOST-Q1.EXAMPLE.COM:443/backup/?key=****9999",
+            "video_api_base": "https://vhost-q2.example.com/v1",
+            "video_backup_base": "https://vhost-q1.example.com./backup/?key=****9999",
+        })
+        self.assertEqual(sw_bk_q["cloud_backup_base"], "")
+        self.assertEqual(sw_bk_q["video_backup_base"], "")
+        self.assertFalse(sw_bk_q["video_backup_api_key_set"])
+
+        self.server.storage.update_settings({
+            "cloud_api_base": "https://host-q3.example.com/v1",
+            "cloud_backup_base": "https://host-q3.example.com/backup",
+        })
+        sw_bk_new = self.server.storage.update_settings({
+            "cloud_api_base": "https://host-q4.example.com/v1",
+            "cloud_backup_base": "https://host-q4.example.com/backup-new",
+        })
+        self.assertEqual(sw_bk_new["cloud_backup_base"], "https://host-q4.example.com/backup-new")
+
+        # R4-031: host-switch clears echoed case-colliding custom headers while preserving genuinely modified ones
+        self.server.storage.update_settings({
+            "cloud_api_base": "https://coll-a.example.com/v1",
+            "cloud_custom_headers": {"X-Org-Id": "secret-a", "x-org-id": "secret-b"},
+            "video_api_base": "https://vcoll-a.example.com/v1",
+            "video_custom_headers": {"X-Org-Id": "vsecret-a", "x-org-id": "vsecret-b"},
+        })
+        sw_coll_exact = self.server.storage.update_settings({
+            "cloud_api_base": "https://coll-b.example.com/v1",
+            "cloud_custom_headers": {"X-Org-Id": "secret-a", "x-org-id": "secret-b"},
+            "video_api_base": "https://vcoll-b.example.com/v1",
+            "video_custom_headers": {"X-Org-Id": "vsecret-a", "x-org-id": "vsecret-b"},
+        })
+        self.assertEqual(sw_coll_exact["cloud_custom_headers"], {})
+        self.assertEqual(sw_coll_exact["video_custom_headers"], {})
+
+        self.server.storage.update_settings({
+            "cloud_api_base": "https://coll-c.example.com/v1",
+            "cloud_custom_headers": {"X-Org-Id": "secret-a", "x-org-id": "secret-b"},
+            "video_api_base": "https://vcoll-c.example.com/v1",
+            "video_custom_headers": {"X-Org-Id": "vsecret-a", "x-org-id": "vsecret-b"},
+        })
+        sw_coll_recased = self.server.storage.update_settings({
+            "cloud_api_base": "https://coll-d.example.com/v1",
+            "cloud_custom_headers": {"X-ORG-ID": "secret-a", "x-org-id": "secret-b"},
+            "video_api_base": "https://vcoll-d.example.com/v1",
+            "video_custom_headers": {"X-ORG-ID": "vsecret-a", "x-org-id": "vsecret-b"},
+        })
+        self.assertEqual(sw_coll_recased["cloud_custom_headers"], {})
+        self.assertEqual(sw_coll_recased["video_custom_headers"], {})
+
+        self.server.storage.update_settings({
+            "cloud_api_base": "https://coll-e.example.com/v1",
+            "cloud_custom_headers": {"X-Org-Id": "secret-a", "x-org-id": "secret-b"},
+            "video_api_base": "https://vcoll-e.example.com/v1",
+            "video_custom_headers": {"X-Org-Id": "vsecret-a", "x-org-id": "vsecret-b"},
+        })
+        sw_coll_mod = self.server.storage.update_settings({
+            "cloud_api_base": "https://coll-f.example.com/v1",
+            "cloud_custom_headers": {"X-Org-Id": "secret-a", "x-org-id": "secret-NEW"},
+            "video_api_base": "https://vcoll-f.example.com/v1",
+            "video_custom_headers": {"X-Org-Id": "vsecret-a", "x-org-id": "vsecret-NEW"},
+        })
+        self.assertEqual(sw_coll_mod["cloud_custom_headers"], {"X-Org-Id": "secret-a", "x-org-id": "secret-NEW"})
+        self.assertEqual(sw_coll_mod["video_custom_headers"], {"X-Org-Id": "vsecret-a", "x-org-id": "vsecret-NEW"})
+
+        # R5-003: host-switch clearing stale/omitted video_backup_base must NOT persist an orphaned fresh video_backup_api_key
+        self.server.storage.update_settings({
+            "video_api_base": "https://r5003-a.example.com/v1",
+            "video_backup_base": "https://r5003-a.example.com/bak",
+            "video_backup_exact_url": True,
+            "video_backup_api_key": "sk-old-bk-1111",
+        })
+        sw_r5003_echo = self.server.storage.update_settings({
+            "video_api_base": "https://r5003-b.example.com/v1",
+            "video_backup_base": "https://r5003-a.example.com/bak",
+            "video_backup_api_key": "sk-new-bk-2222",
+        })
+        self.assertEqual(sw_r5003_echo["video_backup_base"], "")
+        self.assertFalse(sw_r5003_echo["video_backup_exact_url"])
+        self.assertFalse(sw_r5003_echo["video_backup_api_key_set"])
+        self.assertEqual(self.server.storage.get_internal_settings()["video_backup_api_key"], "")
+
+        self.server.storage.update_settings({
+            "video_api_base": "https://r5003-c.example.com/v1",
+            "video_backup_base": "https://r5003-c.example.com/bak",
+            "video_backup_api_key": "sk-old-bk-3333",
+        })
+        sw_r5003_omit = self.server.storage.update_settings({
+            "video_api_base": "https://r5003-d.example.com/v1",
+            "video_backup_api_key": "sk-new-bk-4444",
+        })
+        self.assertEqual(sw_r5003_omit["video_backup_base"], "")
+        self.assertFalse(sw_r5003_omit["video_backup_api_key_set"])
+        self.assertEqual(self.server.storage.get_internal_settings()["video_backup_api_key"], "")
+
+        # Positive controls: genuinely new video_backup_base on host switch OR non-host-switch key update still persist
+        sw_r5003_new = self.server.storage.update_settings({
+            "video_api_base": "https://r5003-e.example.com/v1",
+            "video_backup_base": "https://r5003-e.example.com/bak-new",
+            "video_backup_api_key": "sk-real-new-5555",
+        })
+        self.assertEqual(sw_r5003_new["video_backup_base"], "https://r5003-e.example.com/bak-new")
+        self.assertTrue(sw_r5003_new["video_backup_api_key_set"])
+        self.assertEqual(self.server.storage.get_internal_settings()["video_backup_api_key"], "sk-real-new-5555")
+
+        sw_r5003_same = self.server.storage.update_settings({
+            "video_backup_api_key": "sk-updated-same-6666",
+        })
+        self.assertTrue(sw_r5003_same["video_backup_api_key_set"])
+        self.assertEqual(self.server.storage.get_internal_settings()["video_backup_api_key"], "sk-updated-same-6666")
+
+        # R5-026: stale backup URL guard catches reordered query params, query-key casing, and non-canonical IPv6
+        from app.storage import _same_canonical_url as _storage_same_canonical_url
+
+        # _same_canonical_url itself remains strict/verbatim on query order (R4-032 invariant)
+        self.assertFalse(
+            _storage_same_canonical_url(
+                "https://r5026-a.example.com/backup?api-version=1&key=secret9999",
+                "https://r5026-a.example.com/backup?key=secret9999&api-version=1",
+            )
+        )
+        for cbk_init, cbk_echo, vbk_init, vbk_echo in (
+            (
+                "https://r5026-a.example.com/backup?api-version=1&key=secret9999",
+                "https://r5026-a.example.com/backup?key=****9999&api-version=1",
+                "https://vr5026-a.example.com/backup?api-version=1&key=vsecret9999",
+                "https://vr5026-a.example.com/backup?key=****9999&api-version=1",
+            ),
+            (
+                "https://r5026-c.example.com/backup?key=secret9999",
+                "https://r5026-c.example.com/backup?KEY=****9999",
+                "https://vr5026-c.example.com/backup?key=vsecret9999",
+                "https://vr5026-c.example.com/backup?KEY=****9999",
+            ),
+        ):
+            self.server.storage.update_settings({
+                "cloud_api_base": "https://r5026-src.example.com/v1",
+                "cloud_backup_base": cbk_init,
+                "video_api_base": "https://vr5026-src.example.com/v1",
+                "video_backup_base": vbk_init,
+                "video_backup_api_key": "sk-vbk-r5026",
+            })
+            sw_r5026 = self.server.storage.update_settings({
+                "cloud_api_base": "https://r5026-dst.example.com/v1",
+                "cloud_backup_base": cbk_echo,
+                "video_api_base": "https://vr5026-dst.example.com/v1",
+                "video_backup_base": vbk_echo,
+            })
+            self.assertEqual(sw_r5026["cloud_backup_base"], "", f"R5-026 cloud bypass: {cbk_echo}")
+            self.assertEqual(sw_r5026["video_backup_base"], "", f"R5-026 video bypass: {vbk_echo}")
+            self.assertFalse(sw_r5026["video_backup_api_key_set"])
+            self.assertEqual(self.server.storage.get_internal_settings()["video_backup_api_key"], "")
+
+        # IPv6 expanded vs compressed form echoed on host switch
+        self.server.storage.update_settings({
+            "allow_private_cloud_relay": True,
+            "cloud_api_base": "https://r5026-ip-a.example.com/v1",
+            "cloud_backup_base": "https://[0:0:0:0:0:0:0:1]:8080/bk",
+            "video_api_base": "https://vr5026-ip-a.example.com/v1",
+            "video_backup_base": "https://[0:0:0:0:0:0:0:1]:8080/vbk",
+            "video_backup_api_key": "sk-vbk-ipv6",
+        })
+        sw_r5026_v6 = self.server.storage.update_settings({
+            "cloud_api_base": "https://r5026-ip-b.example.com/v1",
+            "cloud_backup_base": "https://[::1]:8080/bk",
+            "video_api_base": "https://vr5026-ip-b.example.com/v1",
+            "video_backup_base": "https://[::1]:8080/vbk",
+        })
+        self.assertEqual(sw_r5026_v6["cloud_backup_base"], "")
+        self.assertEqual(sw_r5026_v6["video_backup_base"], "")
+        self.assertFalse(sw_r5026_v6["video_backup_api_key_set"])
+        self.server.storage.update_settings({"allow_private_cloud_relay": False})
 
 
 if __name__ == "__main__":

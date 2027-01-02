@@ -48,6 +48,7 @@
   display: grid;
   place-items: center;
   overflow: clip;
+  cursor: pointer;
 }
 
 .char-card-media img {
@@ -114,6 +115,7 @@
   flex: 0 0 auto;
   overflow: clip;
   background: var(--shell-bg);
+  cursor: pointer;
 }
 
 .world-card-media img {
@@ -258,6 +260,7 @@
   position: absolute;
   inset-block-start: 9px;
   inset-inline-start: 9px;
+  z-index: 2;
   inline-size: 26px;
   block-size: 26px;
   border-radius: 8px;

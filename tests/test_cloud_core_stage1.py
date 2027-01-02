@@ -187,15 +187,13 @@ class _Stage1MockServer:
 class TestCloudCoreStage1(unittest.TestCase):
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
         self.tmp_dir = Path(self._tmp.name)
         self.mock = _Stage1MockServer().start()
+        self.addCleanup(self.mock.stop)
         self.cdn = _Stage1MockServer().start()
+        self.addCleanup(self.cdn.stop)
         self.mock.redir_target = f"{self.cdn.base}/final-media.mp4"
-
-    def tearDown(self) -> None:
-        self.mock.stop()
-        self.cdn.stop()
-        self._tmp.cleanup()
 
     def test_proxy_normalization_nat64_lan_and_ipv4_first(self) -> None:
         self.assertEqual(_normalize_proxy_scheme("socks5://127.0.0.1:7890"), "socks5h://127.0.0.1:7890")
@@ -621,13 +619,51 @@ class TestCloudCoreStage1(unittest.TestCase):
             h_ng = apply_tunnel_headers("https://abc.ngrok-free.app./v1", {})
             self.assertEqual(h_ng.get("ngrok-skip-browser-warning"), "true")
 
-            # safe_http_stream does NOT leak env CF-Access creds on cross-origin redirect target
-            with safe_http_stream("GET", f"{self.cdn.base}/final-media.mp4", allow_loopback=True) as resp:
-                self.assertEqual(resp.status_code, 200)
-                _ = resp.content
+            # R1-464: safe_http_stream & download_media_safely attach env CF-Access creds on allowed origin
+            # (/redir-strip) and strip/omit them on cross-origin redirect target (/final-media.mp4)
+            with safe_http_stream(
+                "GET",
+                f"{self.mock.base}/redir-strip",
+                allow_loopback=True,
+                allow_cf_access_env=True,
+                cf_access_origins={self.mock.base},
+            ) as resp:
+                self.assertEqual(resp.status_code, 302)
+                redir_loc = resp.headers["Location"]
+            origin_hdrs = self.mock.last_headers["GET /redir-strip"]
+            self.assertEqual(origin_hdrs.get("cf-access-client-id"), "FAKE_CF_ID_12345")
+            self.assertEqual(origin_hdrs.get("cf-access-client-secret"), "FAKE_CF_SECRET_67890")
+
+            with safe_http_stream(
+                "GET",
+                redir_loc,
+                allow_loopback=True,
+                allow_cf_access_env=True,
+                cf_access_origins={self.mock.base},
+            ) as resp2:
+                self.assertEqual(resp2.status_code, 200)
+                _ = resp2.content
             cdn_hdrs = self.cdn.last_headers["GET /final-media.mp4"]
             self.assertNotIn("cf-access-client-id", cdn_hdrs)
             self.assertNotIn("cf-access-client-secret", cdn_hdrs)
+
+            with patch.dict(os.environ, {"NAIWA_CF_ACCESS_ALLOWED_ORIGINS": self.mock.base}, clear=False):
+                self.mock.last_headers.pop("GET /redir-strip", None)
+                self.cdn.last_headers.pop("GET /final-media.mp4", None)
+                dl_cf = download_media_safely(
+                    f"{self.mock.base}/redir-strip",
+                    self.tmp_dir / "cf_redir.mp4",
+                    media_kind="video",
+                    api_base=self.mock.base,
+                    allow_loopback=True,
+                )
+                self.assertEqual(dl_cf["magic"], "mp4")
+                self.assertEqual(
+                    self.mock.last_headers["GET /redir-strip"].get("cf-access-client-id"),
+                    "FAKE_CF_ID_12345",
+                )
+                self.assertNotIn("cf-access-client-id", self.cdn.last_headers["GET /final-media.mp4"])
+                self.assertNotIn("cf-access-client-secret", self.cdn.last_headers["GET /final-media.mp4"])
 
     def test_http02_http06_pac_pointer_and_windows_proxy_parsing(self) -> None:
         import inspect
@@ -1675,7 +1711,6 @@ class TestCloudCoreStage1(unittest.TestCase):
         import time as _t
         import zlib as _zlib
         from app.cloud_http import (
-            _SocketTracker,
             _THREAD_LOCAL,
             _create_tracked_connection,
             decode_response_content,
@@ -1914,8 +1949,10 @@ class TestCloudCoreStage1(unittest.TestCase):
             s5_srv.listen(4)
             s5_port = s5_srv.getsockname()[1]
             s5_held: list[socket.socket] = []
+            s5_stop = threading.Event()
 
             def _socks5_then_stall_tls() -> None:
+                s5_srv.settimeout(0.5)
                 try:
                     c, _ = s5_srv.accept()
                     s5_held.append(c)
@@ -1928,7 +1965,7 @@ class TestCloudCoreStage1(unittest.TestCase):
                         c.recv(4096)
                     except OSError:
                         pass
-                    _t.sleep(2.5)
+                    s5_stop.wait(timeout=2.5)
                 except OSError:
                     pass
 
@@ -1948,6 +1985,7 @@ class TestCloudCoreStage1(unittest.TestCase):
                     )
                 self.assertLess(_t.monotonic() - t0, 0.9)
             finally:
+                s5_stop.set()
                 for c in s5_held:
                     try:
                         c.close()
@@ -1997,8 +2035,6 @@ class TestCloudCoreStage1(unittest.TestCase):
         # Two distinct proxy configs get isolated pooled sessions (keyed by proxy:<fp>)
         reset_thread_session()
         try:
-            s_p1 = execute_cancellable_request
-            del s_p1
             from app.cloud_http import _get_thread_session, _proxy_fingerprint
 
             fp_a = _proxy_fingerprint({"http": "http://127.0.0.1:8081"})
@@ -2165,6 +2201,7 @@ class TestCloudCoreStage1(unittest.TestCase):
         px_srv.listen(4)
         px_port = px_srv.getsockname()[1]
         px_held: list[socket.socket] = []
+        px_stop = threading.Event()
 
         def _hang_https_tunnel_proxy() -> None:
             px_srv.settimeout(0.5)
@@ -2176,7 +2213,7 @@ class TestCloudCoreStage1(unittest.TestCase):
                     c.recv(4096)
                 except OSError:
                     pass
-                _t.sleep(2.5)
+                px_stop.wait(timeout=2.5)
             except OSError:
                 pass
 
@@ -2196,6 +2233,7 @@ class TestCloudCoreStage1(unittest.TestCase):
                 )
             self.assertLess(_t.monotonic() - t0, 0.9)
         finally:
+            px_stop.set()
             for c in px_held:
                 try:
                     c.close()
@@ -2295,6 +2333,1396 @@ class TestCloudCoreStage1(unittest.TestCase):
             _decompress_brotli(_timeout_iter(), 1024 * 1024)
         with self.assertRaises(TimeoutError):
             _decompress_zstd(_timeout_iter(), 1024 * 1024)
+
+    def test_r1_pkg05_cloud_http_regressions(self) -> None:
+        import ctypes
+        import datetime
+        import email.utils
+        import gzip
+        import time as _t
+        import zlib
+        from app import cloud_http, logging_setup
+
+        # R1-122: Cloud metadata blocklist covers Tencent .com, Azure WireServer, and AWS IPv6 fd00:ec2::/112
+        for bad_meta in (
+            "http://metadata.tencentyun.com/",
+            "http://168.63.129.16/",
+            "http://[fd00:ec2::253]/",
+            "http://[fd00:ec2::123]/",
+            "http://[fd00:ec2::1]/",
+        ):
+            for lan_flag in (False, True):
+                ok, _ = cloud_http.validate_target_url(bad_meta, allow_loopback=False, allow_private_lan=lan_flag)
+                self.assertFalse(ok, f"Expected blocked ({lan_flag}): {bad_meta}")
+        self.assertFalse(cloud_http.is_private_lan_ip(ipaddress.IPv4Address("168.63.129.16")))
+        self.assertFalse(cloud_http.is_private_lan_ip(ipaddress.IPv6Address("fd00:ec2::253")))
+        self.assertFalse(cloud_http.is_private_lan_ip(ipaddress.IPv6Address("fd00:ec2::123")))
+
+        # R1-124 & R1-162: PAC strips path/query/fragment/userinfo, sets WinHttpSetTimeouts, and caches results
+        if os.name == "nt":
+            pac_seen_urls: list[str] = []
+            timeout_calls: list[tuple[Any, ...]] = []
+            fake_proxy_buf = ctypes.create_unicode_buffer("PROXY 127.0.0.1:7890")
+            fake_proxy_addr = ctypes.addressof(fake_proxy_buf)
+
+            fake_winhttp = MagicMock()
+            fake_winhttp.WinHttpOpen.return_value = 0x1234
+
+            def _fake_set_timeouts(*args: Any) -> int:
+                timeout_calls.append(args)
+                return 1
+
+            def _fake_get_proxy(_sess: Any, target_url: str, _opts: Any, info_ptr: Any) -> int:
+                pac_seen_urls.append(target_url)
+                info_obj = info_ptr._obj
+                info_obj.dwAccessType = 3
+                info_obj.lpszProxy = fake_proxy_addr
+                info_obj.lpszProxyBypass = None
+                return 1
+
+            fake_winhttp.WinHttpSetTimeouts.side_effect = _fake_set_timeouts
+            fake_winhttp.WinHttpGetProxyForUrl.side_effect = _fake_get_proxy
+            fake_kernel32 = MagicMock()
+
+            cloud_http._PAC_CACHE.clear()
+            try:
+                with (
+                    patch.object(ctypes.windll, "winhttp", fake_winhttp),
+                    patch.object(ctypes.windll, "kernel32", fake_kernel32),
+                ):
+                    px1 = cloud_http._resolve_windows_pac_proxy(
+                        "https://api.example.com/proxy/SUPER_SECRET/v1?key=AIzaSyLeak999#frag",
+                        "http://pac.local/proxy.pac",
+                    )
+                    px2 = cloud_http._resolve_windows_pac_proxy(
+                        "https://api.example.com/other/path?token=ANOTHER_SECRET",
+                        "http://pac.local/proxy.pac",
+                    )
+                self.assertEqual(px1, {"http": "http://127.0.0.1:7890", "https": "http://127.0.0.1:7890"})
+                self.assertEqual(px2, px1)
+                self.assertEqual(pac_seen_urls, ["https://api.example.com/"])
+                self.assertEqual(timeout_calls, [(0x1234, 2000, 2000, 2000, 2000)])
+            finally:
+                cloud_http._PAC_CACHE.clear()
+
+        # R1-128: cap stacked Content-Encoding layers (<=3), bound compressed wire bytes (empty-frame bomb), finite wall_timeout
+        import types as _types
+
+        stacked = b'{"ok":true}'
+        for _ in range(4):
+            stacked = zlib.compress(stacked)
+        r_stack = _types.SimpleNamespace(
+            headers={"Content-Encoding": "deflate, deflate, deflate, deflate"},
+            _content_consumed=True,
+            _content=stacked,
+            _naiwa_decoded=False,
+            raw=None,
+            close=lambda: None,
+        )
+        with self.assertRaisesRegex(RuntimeError, "层数"):
+            cloud_http.decode_response_content(r_stack, max_decompressed_bytes=4096)  # type: ignore[arg-type]
+
+        empty_gz_bomb = gzip.compress(b"") * 1000
+        self.assertGreater(len(empty_gz_bomb), 10000)
+        r_empty_bomb = _types.SimpleNamespace(
+            headers={"Content-Encoding": "gzip"},
+            _content_consumed=True,
+            _content=empty_gz_bomb,
+            _naiwa_decoded=False,
+            raw=None,
+            close=lambda: None,
+        )
+        with self.assertRaisesRegex(RuntimeError, "安全上限"):
+            cloud_http.decode_response_content(r_empty_bomb, max_decompressed_bytes=1024)  # type: ignore[arg-type]
+
+        seen_wall: list[Any] = []
+        orig_iter_raw = cloud_http._iter_raw_chunks
+
+        def _spy_iter_raw(*args: Any, **kwargs: Any):
+            seen_wall.append(kwargs.get("wall_timeout"))
+            return orig_iter_raw(*args, **kwargs)
+
+        r_plain = _types.SimpleNamespace(
+            headers={},
+            _content_consumed=True,
+            _content=b"ok",
+            _naiwa_decoded=False,
+            raw=None,
+            close=lambda: None,
+        )
+        with patch("app.cloud_http._iter_raw_chunks", side_effect=_spy_iter_raw):
+            self.assertEqual(cloud_http.decode_response_content(r_plain, idle_timeout=10.0), b"ok")  # type: ignore[arg-type]
+        self.assertTrue(seen_wall and seen_wall[0] is not None and seen_wall[0] >= 60.0)
+
+        # R1-129: _mask_quoted_echo preserves English contractions while masking quoted echoes
+        self.assertEqual(
+            cloud_http._classify_error_category(429, "You're out of quota. We're unable to process your request."),
+            ("billing", False),
+        )
+        self.assertEqual(
+            cloud_http._classify_error_category(400, "Your request didn't pass the safety policy. We're sorry."),
+            ("safety", False),
+        )
+        self.assertEqual(
+            cloud_http._classify_error_category(400, "参数'余额不足'无效"),
+            ("payload", False),
+        )
+
+        # R1-130: bare "cloudflare" does not preempt auth/rate_limit/safety while real CF WAF errors still map to network
+        self.assertEqual(
+            cloud_http._classify_error_category(401, "Invalid API key at Cloudflare AI Gateway"),
+            ("auth", False),
+        )
+        self.assertEqual(
+            cloud_http._classify_error_category(429, "Cloudflare rate limit exceeded"),
+            ("rate_limit", True),
+        )
+        self.assertEqual(
+            cloud_http._classify_error_category(400, "Blocked by Cloudflare safety policy"),
+            ("safety", False),
+        )
+        self.assertEqual(
+            cloud_http._classify_error_category(403, "Cloudflare Turnstile challenge failed"),
+            ("network", False),
+        )
+        self.assertEqual(
+            cloud_http._classify_error_category(522, "Cloudflare connection timed out"),
+            ("network", False),
+        )
+
+        # R1-131: _collect_request_secrets handles list/tuple values and sequence-of-pairs params
+        self.assertIn(
+            "my-secret-token-9999",
+            cloud_http._collect_request_secrets("https://api.example.com/v1", params={"token": ["my-secret-token-9999"]}),
+        )
+        self.assertIn(
+            "my-secret-token-9999",
+            cloud_http._collect_request_secrets("https://api.example.com/v1", params=[("token", "my-secret-token-9999")]),
+        )
+
+        # R1-132 & R1-133: POST retries rewind seekable `data` streams; GET 429 Retry-After > deadline does NOT fall through
+        post_bodies: list[bytes] = []
+        get429_hits = {"n": 0}
+
+        class _R1HttpHandler(BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                body = self.rfile.read(length) if length else b""
+                post_bodies.append(body)
+                if len(post_bodies) == 1:
+                    self.send_response(429)
+                    self.send_header("Retry-After", "0")
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                    return
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+            def do_GET(self) -> None:
+                get429_hits["n"] += 1
+                self.send_response(429)
+                self.send_header("Retry-After", "30")
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+
+        r1_srv = ThreadingHTTPServer(("127.0.0.1", 0), _R1HttpHandler)
+        r1_th = threading.Thread(target=r1_srv.serve_forever, daemon=True)
+        r1_th.start()
+        r1_base = f"http://127.0.0.1:{r1_srv.server_address[1]}"
+        try:
+            bio = io.BytesIO(b"hello-world")
+            res_post = request_with_policy("POST", f"{r1_base}/up", data=bio, allow_loopback=True, max_retries=1)
+            self.assertEqual(res_post.response.status_code, 200)
+            self.assertEqual(post_bodies, [b"hello-world", b"hello-world"])
+
+            t_429 = _t.monotonic()
+            res_429 = request_with_policy(
+                "GET",
+                f"{r1_base}/limit",
+                allow_loopback=True,
+                max_retries=3,
+                deadline=_t.time() + 5.0,
+            )
+            self.assertEqual(res_429.response.status_code, 429)
+            self.assertEqual(res_429.attempts, 1)
+            self.assertEqual(get429_hits["n"], 1)
+            self.assertLess(_t.monotonic() - t_429, 1.0)
+        finally:
+            r1_srv.shutdown()
+            r1_srv.server_close()
+            r1_th.join(timeout=2.0)
+
+        # R1-157: Deterministic SSLError (CERTIFICATE_VERIFY_FAILED) & ProxyError 407 not retried on GET
+        for exc_obj in (
+            requests.exceptions.SSLError("SSL: CERTIFICATE_VERIFY_FAILED"),
+            requests.exceptions.ProxyError("Tunnel connection failed: 407 Proxy Authentication Required"),
+        ):
+            call_n = {"n": 0}
+
+            def _boom(*_a: Any, **_kw: Any):
+                call_n["n"] += 1
+                raise exc_obj
+
+            fake_sess = MagicMock()
+            fake_sess.request.side_effect = _boom
+            with (
+                patch("app.cloud_http._get_thread_session", return_value=fake_sess),
+                patch("app.cloud_http.reset_thread_session") as m_reset,
+                patch("app.cloud_http.should_use_proxy", return_value=False),
+            ):
+                with self.assertRaises(RuntimeError):
+                    request_with_policy("GET", f"{self.mock.base}/v1/models", allow_loopback=True, max_retries=3)
+            self.assertEqual(call_n["n"], 1)
+            m_reset.assert_called()
+
+        # R1-159, R1-160, R1-163, R1-165, R1-167, R1-168, R1-170, R1-127
+        self.assertEqual(_normalize_proxy_scheme("http://127.0.0.1:8080/\x01"), "")
+        self.assertEqual(_normalize_proxy_scheme("http://127.0.0.1:8080/\x7f"), "")
+        self.assertEqual(
+            cloud_http._parse_windows_proxy_string("http://user:a=b@127.0.0.1:7890"),
+            {"http": "http://user:a%3Db@127.0.0.1:7890", "https": "http://user:a%3Db@127.0.0.1:7890"},
+        )
+        self.assertEqual(
+            cloud_http._parse_windows_proxy_string("http://127.0.0.1:7890/?mode=1"),
+            {"http": "http://127.0.0.1:7890/?mode=1", "https": "http://127.0.0.1:7890/?mode=1"},
+        )
+        self.assertEqual(
+            cloud_http.resolve_url_safety("http://localhost:8188", allow_loopback=True).ips,
+            ["127.0.0.1", "::1"],
+        )
+        _, p_host, _, p_hdrs = cloud_http.prepare_pinned_url_and_headers(
+            "https://api.example.com./v1", "93.184.216.34", {}
+        )
+        self.assertEqual(p_host, "api.example.com")
+        self.assertEqual(p_hdrs["Host"], "api.example.com")
+
+        future_utc = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(seconds=12)
+        naive_http_date = email.utils.format_datetime(future_utc).rsplit(" ", 1)[0]
+        ra_secs = cloud_http.parse_retry_after(naive_http_date)
+        self.assertIsNotNone(ra_secs)
+        self.assertGreater(ra_secs, 5.0)
+        self.assertLessEqual(ra_secs, 15.0)
+
+        err_desc = detect_embedded_error(
+            200, {"Content-Type": "application/json"}, "", {"code": 21, "description": "Banned prompt word"}
+        )
+        self.assertIsNotNone(err_desc)
+        self.assertEqual(err_desc["message"], "Banned prompt word")
+        self.assertIsNone(
+            detect_embedded_error(
+                200, {"Content-Type": "text/plain"}, "Just a moment... please wait for your image", None
+            )
+        )
+
+        rot_dir = self.tmp_dir / "audit_rot"
+        with patch.object(logging_setup, "LOG_MAX_BYTES", 180), patch.object(logging_setup, "LOG_BACKUP_COUNT", 2):
+            for idx in range(8):
+                cloud_http.append_cloud_audit_record(rot_dir, {"idx": idx, "msg": "x" * 70})
+        logs_d = rot_dir / "logs"
+        self.assertTrue((logs_d / "cloud_audit.jsonl").is_file())
+        self.assertTrue((logs_d / "cloud_audit.jsonl.1").is_file())
+        self.assertTrue((logs_d / "cloud_audit.jsonl.2").is_file())
+        self.assertFalse((logs_d / "cloud_audit.jsonl.3").exists())
+
+        self.assertEqual(
+            cloud_http.resolve_default_auth_mode("auto", "https://relay.example.com", "auto", model="gemini-2.5-flash-image"),
+            "x_goog_api_key",
+        )
+
+    def test_r1_pkg05_cloud_media_regressions(self) -> None:
+        from app import cloud_media
+
+        png_bytes = _make_png_bytes((30, 150, 220), (32, 32))
+
+        def _mk_ctx(status: int, headers: dict[str, str], chunks: Any):
+            class _Ctx:
+                def __enter__(self_inner):
+                    r = MagicMock(status_code=status, headers=headers)
+                    r.iter_content.return_value = iter(chunks) if isinstance(chunks, list) else chunks()
+                    return r
+
+                def __exit__(self_inner, *a):
+                    return False
+
+            return _Ctx()
+
+        # R1-144 & R1-187: Content-Disposition unsafe codecs, unanchored regex, forbidden chars & reserved names
+        for bad_cd in (
+            "attachment; filename*=idna''%C3%A9.png",
+            "attachment; filename*=punycode''%C3%A9.png",
+            "attachment; filename*=undefined''%C3%A9.png",
+        ):
+            self.assertEqual(cloud_media.parse_content_disposition_filename(bad_cd), "é.png")
+        self.assertEqual(cloud_media.parse_content_disposition_filename('attachment; myfilename="bad.png"'), "")
+        self.assertNotIn(":", cloud_media.parse_content_disposition_filename('attachment; filename="C:foo.png"'))
+        self.assertNotIn(":", cloud_media.parse_content_disposition_filename('attachment; filename="foo.png:bar"'))
+        self.assertEqual(cloud_media.parse_content_disposition_filename('attachment; filename="CON.png"'), "_CON.png")
+        self.assertEqual(cloud_media.parse_content_disposition_filename('attachment; filename="NUL"'), "_NUL")
+
+        # R1-147: progress_cb exception propagates immediately (no bogus resume retries)
+        cb_opens = {"n": 0}
+
+        def _cb_opener(*_a: Any, **_kw: Any):
+            cb_opens["n"] += 1
+            return _mk_ctx(200, {"Content-Type": "image/png", "Content-Length": str(len(png_bytes))}, [png_bytes[:20], png_bytes[20:]])
+
+        def _bad_cb(_c: int, _t: int, _m: str) -> None:
+            raise ValueError("progress_cb bug")
+
+        with self.assertRaisesRegex(ValueError, "progress_cb bug"):
+            download_media_safely(
+                "https://cdn.example/cb.png",
+                self.tmp_dir / "cb.png",
+                media_kind="image",
+                progress_cb=_bad_cb,
+                ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                stream_opener=_cb_opener,
+            )
+        self.assertEqual(cb_opens["n"], 1)
+
+        # R1-188: security retry hint gaps, accurate MB formatting, PermissionError vs OSError distinction
+        for phrase in ("端口 0", "锚点片段", "内嵌账号密码", "反斜杠", "控制字符", "格式或端口无效", "非法 IP", "主机名不合法"):
+            sec_calls = {"n": 0}
+
+            def _sec_fail(*_a: Any, _p: str = phrase, **_kw: Any):
+                sec_calls["n"] += 1
+                raise RuntimeError(f"接口地址{_p}")
+
+            with self.assertRaises(RuntimeError):
+                download_media_safely(
+                    "https://cdn.example/sec.png",
+                    self.tmp_dir / "sec.png",
+                    media_kind="image",
+                    ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                    stream_opener=_sec_fail,
+                )
+            self.assertEqual(sec_calls["n"], 1, phrase)
+
+        with self.assertRaisesRegex(RuntimeError, r"0\.5 MB"):
+            download_media_safely(
+                "https://cdn.example/small.png",
+                self.tmp_dir / "small.png",
+                media_kind="image",
+                max_bytes=512 * 1024,
+                ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                stream_opener=lambda *a, **k: _mk_ctx(200, {"Content-Type": "image/png", "Content-Length": str(600 * 1024)}, []),
+            )
+        with self.assertRaisesRegex(RuntimeError, r"1\.0 MB"):
+            decode_and_save_image_atomic(b"x" * (2 * 1024 * 1024), self.tmp_dir / "big.png", max_bytes=1024 * 1024)
+        with patch("app.cloud_media.os.replace", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaises(RuntimeError) as ctx_enospc:
+                decode_and_save_image_atomic(png_bytes, self.tmp_dir / "enospc.png")
+            self.assertNotIn("占用", str(ctx_enospc.exception))
+
+        # R1-189: query-base urljoin, BaseException temp cleanup, 206 resume precheck, empty origin tuple, decoder lock
+        self.assertEqual(
+            sanitize_download_url("out.png", api_base="https://relay.example.com/v1?token=abc"),
+            "https://relay.example.com/v1/out.png",
+        )
+        self.assertFalse(
+            cloud_media._matches_keep_auth(
+                urllib.parse.urlsplit(""),
+                ("", "", 0),
+                ("", "", 0),
+                "",
+                None,
+                {("", "", 0)},
+                ("http://",),
+            )
+        )
+        ki_dir = self.tmp_dir / "ki_clean"
+        ki_dir.mkdir()
+
+        def _raise_ki_stream(*_a: Any, **_kw: Any):
+            def _gen():
+                yield png_bytes[:16]
+                raise KeyboardInterrupt("user stop")
+
+            return _mk_ctx(200, {"Content-Type": "image/png", "Content-Length": str(len(png_bytes))}, _gen)
+
+        with self.assertRaises(KeyboardInterrupt):
+            download_media_safely(
+                "https://cdn.example/ki.png",
+                ki_dir / "ki.png",
+                media_kind="image",
+                ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                stream_opener=_raise_ki_stream,
+            )
+        self.assertEqual(list(ki_dir.glob("*.part")), [])
+
+        # R1-190: unbounded int() on Content-Range & Content-Length rejected cleanly
+        self.assertIsNone(cloud_media._parse_content_range("bytes 0-" + ("9" * 5000) + "/*"))
+        with self.assertRaisesRegex(RuntimeError, "安全上限"):
+            download_media_safely(
+                "https://cdn.example/huge_cl.png",
+                self.tmp_dir / "huge_cl.png",
+                media_kind="image",
+                ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                stream_opener=lambda *a, **k: _mk_ctx(200, {"Content-Type": "image/png", "Content-Length": "9" * 5000}, []),
+            )
+
+        # R1-191: _host_is_private_lan_hint handles trailing-dot & non-standard IPv4 LAN hosts
+        self.assertTrue(cloud_media._host_is_private_lan_hint("http://192.168.1.5./a"))
+        self.assertTrue(cloud_media._host_is_private_lan_hint("http://0xc0a80105/a"))
+
+        # R1-193: case-insensitive Accept-Encoding check avoids duplicate header
+        seen_ae_hdrs: list[dict[str, str]] = []
+
+        def _ae_opener(_m: str, _u: str, headers: dict[str, str] | None = None, **_kw: Any):
+            seen_ae_hdrs.append(dict(headers or {}))
+            return _mk_ctx(200, {"Content-Type": "image/png", "Content-Length": str(len(png_bytes))}, [png_bytes])
+
+        download_media_safely(
+            "https://cdn.example/ae.png",
+            self.tmp_dir / "ae.png",
+            media_kind="image",
+            headers={"accept-encoding": "gzip"},
+            ip_resolver=lambda *a, **k: ["93.184.216.34"],
+            stream_opener=_ae_opener,
+        )
+        ae_keys = [k for k in seen_ae_hdrs[0] if k.lower() == "accept-encoding"]
+        self.assertEqual(ae_keys, ["accept-encoding"])
+
+        # R1-195: mid-stream drop on 206 without Content-Length resumes via expected_range_len
+        body_100 = b"\x00\x00\x00\x18ftypisom" + bytes(range(88))
+        self.assertEqual(len(body_100), 100)
+        hop_n = {"n": 0}
+
+        def _range_no_cl_opener(_m: str, _u: str, headers: dict[str, str] | None = None, **_kw: Any):
+            hop_n["n"] += 1
+            if hop_n["n"] == 1:
+                def _g1():
+                    yield body_100[:50]
+                    raise ConnectionError("drop1")
+
+                return _mk_ctx(200, {"Content-Type": "video/mp4", "Content-Length": "100"}, _g1)
+            if hop_n["n"] == 2:
+                self.assertEqual((headers or {}).get("Range"), "bytes=50-")
+
+                def _g2():
+                    yield body_100[50:70]
+                    raise ConnectionError("drop2")
+
+                return _mk_ctx(206, {"Content-Type": "video/mp4", "Content-Range": "bytes 50-99/100"}, _g2)
+            self.assertEqual((headers or {}).get("Range"), "bytes=70-")
+            return _mk_ctx(206, {"Content-Type": "video/mp4", "Content-Range": "bytes 70-99/100"}, [body_100[70:]])
+
+        dst_r195 = self.tmp_dir / "r195.mp4"
+        res_r195 = download_media_safely(
+            "https://cdn.example/r195.mp4",
+            dst_r195,
+            media_kind="video",
+            ip_resolver=lambda *a, **k: ["93.184.216.34"],
+            stream_opener=_range_no_cl_opener,
+        )
+        self.assertEqual(res_r195["bytes_size"], 100)
+        self.assertEqual(dst_r195.read_bytes(), body_100)
+
+        # R1-313: link/junction checks block unsafe targets and _open_temp_binary_file enforces O_EXCL
+        ex_file = self.tmp_dir / "already_exists.tmp"
+        ex_file.write_bytes(b"old")
+        with self.assertRaises(FileExistsError):
+            with cloud_media._open_temp_binary_file(ex_file, append_mode=False):
+                pass
+        with patch("app.cloud_media._is_link_or_junction", side_effect=lambda p: Path(p).name == "link_target.png"):
+            with self.assertRaisesRegex(RuntimeError, "符号链接|目录联接"):
+                decode_and_save_image_atomic(png_bytes, self.tmp_dir / "link_target.png")
+            with self.assertRaisesRegex(RuntimeError, "符号链接|目录联接"):
+                download_media_safely(
+                    "https://cdn.example/l.png",
+                    self.tmp_dir / "link_target.png",
+                    media_kind="image",
+                    ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                    stream_opener=lambda *a, **k: self.fail("should not open stream for link target"),
+                )
+
+    def test_r2_pkg03_cloud_http_and_media_regressions(self) -> None:
+        import gzip as _gzip
+        import zlib as _zlib
+        from urllib3 import exceptions as _u3exc
+        from app import cloud_import
+        from app.cloud_http import (
+            QUERY_CREDENTIAL_KEYS,
+            URL_SECRET_QUERY_KEYS,
+            _classify_error_category,
+            _collect_request_secrets,
+            _decompress_gzip_or_deflate,
+            apply_tunnel_headers,
+            build_endpoint_url,
+            decode_response_content,
+            detect_embedded_error,
+            is_pre_connect_network_error,
+        )
+        from app.cloud_media import download_media_safely, parse_content_disposition_filename
+        from app.logging_setup import redact_text
+
+        # R2-037: apply_tunnel_headers never matches empty/hostless sentinel origins on schemeless URLs
+        with patch.dict(
+            os.environ,
+            {
+                "NAIWA_CF_ACCESS_CLIENT_ID": "cf-id-r2",
+                "NAIWA_CF_ACCESS_CLIENT_SECRET": "cf-sec-r2",
+                "NAIWA_CF_ACCESS_ALLOWED_ORIGINS": "my.cf.domain, https://",
+            },
+            clear=False,
+        ):
+            for bad_url in ("evil.example.com/v1", "other.host/x", "https://"):
+                self.assertNotIn(
+                    "CF-Access-Client-Id",
+                    apply_tunnel_headers(
+                        bad_url,
+                        {},
+                        cf_access_id="exp-id",
+                        cf_access_secret="exp-sec",
+                        allowed_origins=["my.cf.domain", "https://"],
+                    ),
+                )
+                self.assertNotIn(
+                    "CF-Access-Client-Id",
+                    apply_tunnel_headers(
+                        bad_url,
+                        {},
+                        allowed_origins=["my.cf.domain", "https://"],
+                        allow_cf_access_env=True,
+                    ),
+                )
+                self.assertNotIn(
+                    "CF-Access-Client-Id",
+                    apply_tunnel_headers(bad_url, {}, allow_cf_access_env=True),
+                )
+            h_valid = apply_tunnel_headers(
+                "https://my.cf.domain/v1",
+                {},
+                cf_access_id="exp-id",
+                cf_access_secret="exp-sec",
+                allowed_origins=["https://my.cf.domain"],
+            )
+            self.assertEqual(h_valid.get("CF-Access-Client-Id"), "exp-id")
+
+        # R2-038: bare "attention required" does not misclassify billing/auth/payload JSON errors as network
+        self.assertEqual(_classify_error_category(400, "Billing attention required on account"), ("payload", False))
+        self.assertEqual(_classify_error_category(402, "Account attention required"), ("billing", False))
+        self.assertEqual(_classify_error_category(401, "Attention required: verify api key"), ("auth", False))
+        emb_400 = detect_embedded_error(
+            400,
+            {"Content-Type": "application/json"},
+            '{"error":{"message":"Billing attention required on account"}}',
+            {"error": {"message": "Billing attention required on account"}},
+        )
+        self.assertIsNotNone(emb_400)
+        self.assertEqual(emb_400["category"], "payload")
+        self.assertEqual(_classify_error_category(403, "Attention Required! | Cloudflare"), ("network", False))
+        self.assertEqual(_classify_error_category(403, "Attention Required", html_waf=True), ("network", False))
+
+        # R2-047: build_endpoint_url merges suffix query params without double '?'
+        self.assertEqual(
+            build_endpoint_url("https://relay.example.com/v1?key=abc", "/v1/images/generations?api-version=2024"),
+            "https://relay.example.com/v1/images/generations?key=abc&api-version=2024",
+        )
+        self.assertEqual(
+            build_endpoint_url("https://relay.example.com/v1?api-version=2025", "/v1/images/generations?api-version=2024"),
+            "https://relay.example.com/v1/images/generations?api-version=2025",
+        )
+        self.assertEqual(
+            build_endpoint_url("https://relay.example.com/v1?key=abc", "?alt=sse"),
+            "https://relay.example.com/v1?key=abc&alt=sse",
+        )
+
+        # R2-048: case-insensitive Content-Encoding on plain dict headers & deflate trailing garbage rejection
+        gz_payload = _gzip.compress(b'{"ok":true}')
+
+        class _PlainDictResp:
+            def __init__(self, body: bytes, hdrs: dict[str, str]):
+                self.headers = hdrs
+                self._body = body
+                self.raw = io.BytesIO(body)
+
+            def close(self) -> None:
+                pass
+
+        self.assertEqual(
+            decode_response_content(_PlainDictResp(gz_payload, {"CONTENT-ENCODING": "gzip"})),
+            b'{"ok":true}',
+        )
+        z_good = _zlib.compress(b"hello world")
+        self.assertEqual(_decompress_gzip_or_deflate([z_good], "deflate", 1024 * 1024), b"hello world")
+        with self.assertRaisesRegex(RuntimeError, "不完整|损坏"):
+            _decompress_gzip_or_deflate([z_good + b"GARBAGE"], "deflate", 1024 * 1024)
+        with self.assertRaisesRegex(RuntimeError, "不完整|损坏"):
+            _decompress_gzip_or_deflate([z_good, b"GARBAGE"], "deflate", 1024 * 1024)
+        raw_comp = _zlib.compressobj(wbits=-_zlib.MAX_WBITS)
+        raw_def = raw_comp.compress(b"raw deflate ok") + raw_comp.flush()
+        self.assertEqual(_decompress_gzip_or_deflate([raw_def], "deflate", 1024 * 1024), b"raw deflate ok")
+        with self.assertRaisesRegex(RuntimeError, "不完整|损坏"):
+            _decompress_gzip_or_deflate([raw_def + b"GARBAGE"], "deflate", 1024 * 1024)
+        with self.assertRaisesRegex(RuntimeError, "不完整|损坏"):
+            _decompress_gzip_or_deflate([raw_def, b"GARBAGE"], "deflate", 1024 * 1024)
+
+        # R2-049: _collect_request_secrets covers signed-URL & secret params without mutating URL_SECRET_QUERY_KEYS
+        self.assertEqual(QUERY_CREDENTIAL_KEYS, frozenset({"key", "api_key", "apikey", "api-key"}))
+        self.assertIn("signature", URL_SECRET_QUERY_KEYS)
+        self.assertNotIn("secret", URL_SECRET_QUERY_KEYS)
+        secs = _collect_request_secrets(
+            "https://bucket.example.com/o.png?X-Amz-Signature=AMZURL99&X-Amz-Algorithm=AWS4-HMAC-SHA256",
+            params={
+                "X-Amz-Signature": "AMZSECRET99",
+                "X-Amz-Security-Token": "SECTOK88",
+                "X-Goog-Signature": "GOOGSIG77",
+                "OSSAccessKeyId": "OSSKEY66",
+                "secret": "SECVAL55",
+                "client_secret": "CSEC44",
+                "token": "TOKVAL33",
+            },
+        )
+        for expected_s in ("AMZURL99", "AMZSECRET99", "SECTOK88", "GOOGSIG77", "OSSKEY66", "SECVAL55", "CSEC44", "TOKVAL33"):
+            self.assertIn(expected_s, secs)
+        self.assertNotIn("AWS4-HMAC-SHA256", secs)
+        self.assertNotIn("AMZSECRET99", redact_text("Signature mismatch: AMZSECRET99", extra_secrets=secs))
+
+        # R2-054: sanitize_base_url masks x-api-key, secret, and non-api-version query values in warnings
+        sb_r2 = cloud_import.sanitize_base_url(
+            "Https://relay.example.com/v1?x-api-key=sk-TOPSECRET&secret=MYSEC&foo=bar&api-version=2024-02"
+        )
+        warn_txt = " ".join(sb_r2["warnings"])
+        self.assertNotIn("sk-TOPSECRET", warn_txt)
+        self.assertNotIn("MYSEC", warn_txt)
+        self.assertNotIn("foo=bar", warn_txt)
+        self.assertIn("api-version=2024-02", warn_txt)
+
+        # R2-057: Content-Disposition trims trailing spaces before dots; whitespace Location aborts on hop 1
+        self.assertEqual(parse_content_disposition_filename('attachment; filename="a.png   ."'), "a.png")
+        ws_loc_calls = {"n": 0}
+
+        def _mk_ctx(status: int, headers: dict[str, str], body_or_gen: Any):
+            class _Resp:
+                def __init__(self) -> None:
+                    self.status_code = status
+                    self.headers = headers
+
+                def iter_content(self, chunk_size: int = 65536):
+                    return body_or_gen() if callable(body_or_gen) else iter(body_or_gen)
+
+                def close(self) -> None:
+                    pass
+
+            class _Ctx:
+                def __enter__(self) -> _Resp:
+                    return _Resp()
+
+                def __exit__(self, *a: Any) -> bool:
+                    return False
+
+            return _Ctx()
+
+        def _ws_loc_opener(_m: str, _u: str, **_kw: Any):
+            ws_loc_calls["n"] += 1
+            return _mk_ctx(302, {"Location": "   "}, [b""])
+
+        with self.assertRaisesRegex(RuntimeError, "缺少目标地址"):
+            download_media_safely(
+                "https://cdn.example/redir.png",
+                self.tmp_dir / "ws_loc.png",
+                media_kind="image",
+                ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                stream_opener=_ws_loc_opener,
+            )
+        self.assertEqual(ws_loc_calls["n"], 1)
+
+        # R2-040: HTTP 206 Range resume overshoot discards corrupt .part, clears ETag, and recovers cleanly
+        body_100 = b"\x00\x00\x00\x18ftypmp42" + b"\x00" * (100 - 12)
+        seen_reqs: list[dict[str, str]] = []
+
+        def _overshoot_opener(_m: str, _u: str, headers: dict[str, str] | None = None, **_kw: Any):
+            req_h = dict(headers or {})
+            seen_reqs.append(req_h)
+            n = len(seen_reqs)
+            if n == 1:
+                def _g1():
+                    yield body_100[:50]
+                    raise ConnectionError("drop1")
+
+                return _mk_ctx(200, {"Content-Type": "video/mp4", "Content-Length": "100", "ETag": '"v1"'}, _g1)
+            if n == 2:
+                self.assertEqual(req_h.get("Range"), "bytes=50-")
+                self.assertEqual(req_h.get("If-Range"), '"v1"')
+                return _mk_ctx(
+                    206,
+                    {"Content-Type": "video/mp4", "Content-Range": "bytes 50-99/100", "ETag": '"v1"'},
+                    [b"X" * 80],
+                )
+            self.assertNotIn("Range", req_h)
+            self.assertNotIn("If-Range", req_h)
+            return _mk_ctx(200, {"Content-Type": "video/mp4", "Content-Length": "100"}, [body_100])
+
+        dst_r40 = self.tmp_dir / "r40_overshoot.mp4"
+        res_r40 = download_media_safely(
+            "https://cdn.example/r40.mp4",
+            dst_r40,
+            media_kind="video",
+            ip_resolver=lambda *a, **k: ["93.184.216.34"],
+            stream_opener=_overshoot_opener,
+        )
+        self.assertEqual(res_r40["bytes_size"], 100)
+        self.assertEqual(dst_r40.read_bytes(), body_100)
+        self.assertEqual(len(seen_reqs), 3)
+
+        # R2-021 helper in cloud_http: is_pre_connect_network_error handles NameResolutionError & ConnectTimeout
+        self.assertFalse(is_pre_connect_network_error(requests.exceptions.ReadTimeout("read timed out")))
+        self.assertTrue(is_pre_connect_network_error(requests.exceptions.ConnectTimeout("connect timed out")))
+        self.assertFalse(is_pre_connect_network_error(requests.exceptions.ConnectionError("RemoteDisconnected")))
+        if hasattr(_u3exc, "NameResolutionError"):
+            nr_custom = _u3exc.NameResolutionError("api.example.com", None, OSError("dns lookup boom"))
+            wrapped_nr = requests.exceptions.ConnectionError(
+                _u3exc.MaxRetryError(None, "/v1", reason=nr_custom)
+            )
+            self.assertTrue(is_pre_connect_network_error(wrapped_nr))
+            nr_gai = _u3exc.NameResolutionError("api.example.com", None, socket.gaierror(11001, "getaddrinfo failed"))
+            wrapped_gai = requests.exceptions.ConnectionError(
+                _u3exc.MaxRetryError(None, "/v1", reason=nr_gai)
+            )
+            self.assertTrue(is_pre_connect_network_error(wrapped_gai))
+
+    def test_r3_pkg02_cloud_http_regressions(self) -> None:
+        from urllib3 import exceptions as _u3exc
+        from app import backends as _be, cloud_http as _ch
+        from app.cloud_http import (
+            _translate_request_exception,
+            is_pre_connect_network_error,
+            prepare_pinned_url_and_headers,
+            safe_http_stream,
+        )
+
+        # R3-012: prepare_pinned_url_and_headers normalizes IDN / fullwidth / IDNA-dot hosts to ASCII/punycode
+        p_url, p_host, p_https, p_hdrs = prepare_pinned_url_and_headers("https://例子.测试:8443/v1", "93.184.216.34", {})
+        self.assertEqual(p_host, "xn--fsqu00a.xn--0zwm56d")
+        self.assertEqual(p_hdrs["Host"], "xn--fsqu00a.xn--0zwm56d:8443")
+        self.assertTrue(p_https)
+        self.assertTrue(p_url.startswith("https://93.184.216.34:8443/v1"))
+
+        _, fw_host, _, fw_hdrs = prepare_pinned_url_and_headers("https://ａｐｉ.example.com/v1", "93.184.216.34", {})
+        self.assertEqual((fw_host, fw_hdrs["Host"]), ("api.example.com", "api.example.com"))
+        _, dot_host, _, dot_hdrs = prepare_pinned_url_and_headers("https://example。com/v1", "93.184.216.34", {})
+        self.assertEqual((dot_host, dot_hdrs["Host"]), ("example.com", "example.com"))
+
+        seen_hosts: list[str] = []
+
+        class _IdnHandler(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                seen_hosts.append(str(self.headers.get("Host") or ""))
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.end_headers()
+                self.wfile.write(b'{"ok":true}')
+
+            def log_message(self, *args: object) -> None:
+                return
+
+        srv_idn = ThreadingHTTPServer(("127.0.0.1", 0), _IdnHandler)
+        port_idn = srv_idn.server_address[1]
+        th_idn = threading.Thread(target=srv_idn.serve_forever, daemon=True)
+        th_idn.start()
+        try:
+            with patch("app.cloud_http._resolve_proxy_decision", return_value=(False, {})), patch(
+                "app.cloud_http.resolve_url_safety",
+                return_value=_ch.UrlResolutionResult(status="ALLOWED_IPS", ips=["127.0.0.1"]),
+            ):
+                res_idn = request_with_policy(
+                    "GET",
+                    f"http://例子.测试:{port_idn}/",
+                    allow_loopback=True,
+                    max_retries=0,
+                )
+                self.assertEqual(res_idn.response.status_code, 200)
+                self.assertEqual(seen_hosts, [f"xn--fsqu00a.xn--0zwm56d:{port_idn}"])
+                with self.assertRaisesRegex(RuntimeError, "非英文字符"):
+                    request_with_policy(
+                        "GET",
+                        f"http://127.0.0.1:{port_idn}/",
+                        headers={"Authorization": "Bearer sk-中文密钥"},
+                        allow_loopback=True,
+                        max_retries=0,
+                    )
+        finally:
+            _ch.reset_thread_session()
+            srv_idn.shutdown()
+            srv_idn.server_close()
+            th_idn.join(timeout=2.0)
+
+        # R3-026: normalize_cloud_url preserves #/ fragment verbatim and build_endpoint_url keeps non-empty fragments
+        self.assertEqual(normalize_cloud_url("https://api.example.com/v1#/"), ("https://api.example.com/v1#/", False))
+        self.assertEqual(build_endpoint_url("https://api.example.com/v1#/", "/v1/models"), "https://api.example.com/v1#/")
+        self.assertEqual(build_endpoint_url("https://api.example.com/v1#//foo/", "/v1/models"), "https://api.example.com/v1#//foo/")
+
+        # R3-027: build_endpoint_url collapses leading // on suffix without dropping first path segment
+        self.assertEqual(
+            build_endpoint_url("https://relay.example.com", "//v1/images/generations"),
+            "https://relay.example.com/v1/images/generations",
+        )
+        self.assertEqual(
+            build_endpoint_url("https://relay.example.com/v1", "//images/generations"),
+            "https://relay.example.com/v1/images/generations",
+        )
+
+        # R3-030: detect_embedded_error recognizes 408/413/422/520-524 even when payload has data
+        for err_c in (408, 413, 422, 520, 521, 522, 523, 524):
+            det = detect_embedded_error(200, {"Content-Type": "application/json"}, "", {"code": err_c, "data": {"x": 1}, "msg": "err"})
+            self.assertIsNotNone(det, msg=f"HTTP 200 envelope code={err_c} with data must be detected as error")
+
+        # R3-031: is_pre_connect_network_error checks full exception chain for ReadTimeout
+        nc_with_rt_ctx = requests.exceptions.ConnectionError(_u3exc.NewConnectionError(None, "refused"))
+        nc_with_rt_ctx.__context__ = requests.exceptions.ReadTimeout("rt")
+        self.assertFalse(is_pre_connect_network_error(nc_with_rt_ctx))
+        with patch.object(_ch, "is_pre_connect_network_error", None):
+            self.assertFalse(_be._is_pre_connect_network_error(nc_with_rt_ctx))
+
+        rt_with_nc_cause = requests.exceptions.ConnectionError(_u3exc.ReadTimeoutError(None, "/", "rt"))
+        rt_with_nc_cause.__cause__ = _u3exc.NewConnectionError(None, "refused")
+        self.assertFalse(is_pre_connect_network_error(rt_with_nc_cause))
+        with patch.object(_ch, "is_pre_connect_network_error", None):
+            self.assertFalse(_be._is_pre_connect_network_error(rt_with_nc_cause))
+
+        # R3-032: _translate_request_exception hides _Tracking* internal class names and avoids mid-word truncation
+        raw_pool_exc = requests.exceptions.ConnectionError(
+            "_TrackingHTTPConnectionPool(host='127.0.0.1', port=1): Max retries exceeded with url: /v1/models "
+            "(Caused by NewConnectionError(\"_TrackingHTTPConnection(host='127.0.0.1', port=1): "
+            "Failed to establish a new connection: [WinError 10061] No connection could be made\"))"
+        )
+        tr_ref = _translate_request_exception(raw_pool_exc, "http://127.0.0.1:1/v1/models?key=secret123")
+        self.assertTrue(tr_ref.startswith("网络连接失败："))
+        self.assertNotIn("_Tracking", tr_ref)
+        self.assertNotIn("secret123", tr_ref)
+        self.assertIn("拒绝连接", tr_ref)
+
+        long_unknown = requests.exceptions.ConnectionError(
+            "_TrackingHTTPSConnectionPool weird custom error " + ("alpha " * 50)
+        )
+        tr_unk = _translate_request_exception(long_unknown, "https://relay.example.com/v1")
+        self.assertTrue(tr_unk.startswith("网络连接失败："))
+        self.assertNotIn("_Tracking", tr_unk)
+        self.assertTrue(tr_unk.endswith("…"))
+        self.assertFalse(tr_unk.endswith("alp…"))
+
+        # R3-033: safe_http_stream canonicalizes hex pinned_ip before preparing pinned URL and session key
+        seen_pinned: list[tuple[str, str]] = []
+
+        class _FakeSess:
+            def request(self, method: str, req_url: str, **kw: Any):
+                seen_pinned.append((req_url, str((kw.get("headers") or {}).get("Host") or "")))
+                return MagicMock(__enter__=lambda s: MagicMock(status_code=200), __exit__=lambda s, *a: False)
+
+        seen_keys: list[str] = []
+
+        def _cap_sess(**kw: Any):
+            seen_keys.append(str(kw.get("key") or ""))
+            return _FakeSess()
+
+        with patch("app.cloud_http._resolve_request_targets_with_proxies", return_value=(False, {}, ["93.184.216.34"], "")), patch(
+            "app.cloud_http._get_thread_session", side_effect=_cap_sess
+        ):
+            with safe_http_stream("GET", "http://example.com/", pinned_ip="0x5db8d822", allow_loopback=False):
+                pass
+        self.assertEqual(seen_pinned, [("http://93.184.216.34/", "example.com")])
+        self.assertEqual(seen_keys, ["direct:http:example.com:93.184.216.34"])
+
+        # R3-034: request_with_policy does NOT retry non-seekable generator data on 429
+        recv_bodies: list[bytes] = []
+
+        class _Gen429Handler(BaseHTTPRequestHandler):
+            def do_POST(self) -> None:
+                te = (self.headers.get("Transfer-Encoding") or "").lower()
+                if "chunked" in te:
+                    chunks_in: list[bytes] = []
+                    while True:
+                        sz_line = self.rfile.readline().strip()
+                        if not sz_line:
+                            break
+                        sz = int(sz_line.split(b";", 1)[0], 16)
+                        if sz == 0:
+                            self.rfile.readline()
+                            break
+                        chunks_in.append(self.rfile.read(sz))
+                        self.rfile.readline()
+                    body = b"".join(chunks_in)
+                else:
+                    n = int(self.headers.get("Content-Length") or "0")
+                    body = self.rfile.read(n)
+                recv_bodies.append(body)
+                if len(recv_bodies) == 1:
+                    self.send_response(429)
+                    self.send_header("Retry-After", "0.02")
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+                else:
+                    self.send_response(200)
+                    self.send_header("Content-Length", "2")
+                    self.end_headers()
+                    self.wfile.write(b"{}")
+
+            def log_message(self, *args: object) -> None:
+                return
+
+        srv_429 = ThreadingHTTPServer(("127.0.0.1", 0), _Gen429Handler)
+        port_429 = srv_429.server_address[1]
+        th_429 = threading.Thread(target=srv_429.serve_forever, daemon=True)
+        th_429.start()
+        try:
+            with patch("app.cloud_http._resolve_proxy_decision", return_value=(False, {})):
+                r_gen = request_with_policy(
+                    "POST",
+                    f"http://127.0.0.1:{port_429}/v1",
+                    allow_loopback=True,
+                    max_retries=1,
+                    data=(x for x in [b'{"prompt":"hi"}']),
+                )
+            self.assertEqual(r_gen.attempts, 1)
+            self.assertEqual(r_gen.response.status_code, 429)
+            self.assertEqual(recv_bodies, [b'{"prompt":"hi"}'])
+        finally:
+            _ch.reset_thread_session()
+            srv_429.shutdown()
+            srv_429.server_close()
+            th_429.join(timeout=2.0)
+
+    def test_r4_pkg02_cloud_http_regressions(self) -> None:
+        # R4-010: detect_embedded_error checks x-finish-reason header as well as finish-reason
+        det_xfr = detect_embedded_error(
+            200,
+            {"x-finish-reason": "SAFETY"},
+            "",
+            {"data": [{"url": "https://a.com/x.mp4"}]},
+        )
+        self.assertIsNotNone(det_xfr)
+        assert det_xfr is not None
+        self.assertEqual(det_xfr["category"], "safety")
+        self.assertEqual(det_xfr["raw_code"], "SAFETY")
+
+        det_both_fr = detect_embedded_error(
+            200,
+            {"finish-reason": "STOP", "x-finish-reason": "CONTENT_FILTERED"},
+            "",
+            {"data": [{"url": "https://a.com/x.mp4"}]},
+        )
+        self.assertIsNotNone(det_both_fr)
+        assert det_both_fr is not None
+        self.assertEqual(det_both_fr["category"], "safety")
+
+        # R4-011: detect_embedded_error normalizes integer-valued floats and zero-padded codes cleanly
+        for bad_c, exp_cat in (
+            (400.0, "payload"),
+            (401.0, "auth"),
+            (429.0, "rate_limit"),
+            ("0400", "payload"),
+            ("0429", "rate_limit"),
+            (400.5, "relay"),
+            (float("inf"), "relay"),
+            (float("-inf"), "relay"),
+            (float("nan"), "relay"),
+        ):
+            det_c = detect_embedded_error(
+                200,
+                {"Content-Type": "application/json"},
+                "",
+                {"code": bad_c, "data": {"id": "x"}},
+            )
+            self.assertIsNotNone(det_c, msg=f"Expected error for code={bad_c!r}")
+            assert det_c is not None
+            self.assertEqual(det_c["category"], exp_cat, msg=f"Unexpected category for code={bad_c!r}")
+
+        for ok_payload in (
+            {"code": 10000.0, "data": {"id": "x"}},
+            {"ErrCode": 0.0, "data": {"id": "x"}},
+            {"ErrCode": " 0 ", "data": {"id": "x"}},
+            {"code": 0.0},
+            {"code": 200.0},
+            {"code": "0000"},
+        ):
+            self.assertIsNone(
+                detect_embedded_error(200, {"Content-Type": "application/json"}, "", ok_payload),
+                msg=f"Unexpected false positive for {ok_payload!r}",
+            )
+
+        det_pix_frac = detect_embedded_error(200, {"Content-Type": "application/json"}, "", {"ErrCode": 0.5, "data": {"id": "x"}})
+        self.assertIsNotNone(det_pix_frac)
+        det_volc_frac = detect_embedded_error(
+            200, {"Content-Type": "application/json"}, "", {"code": 10000.5, "data": {"id": "x"}}, dialect="volc_cv"
+        )
+        self.assertIsNotNone(det_volc_frac)
+        self.assertIsNone(
+            detect_embedded_error(
+                200, {"Content-Type": "application/json"}, "", {"code": 10000.0, "data": {"id": "x"}}, dialect="volc_cv"
+            )
+        )
+
+        # R4-012: request_with_policy never retries 429 insufficient_quota and honors Retry-After on 503
+        def _mk_resp(status: int, body: bytes, hdrs: dict[str, str] | None = None) -> requests.Response:
+            r = requests.Response()
+            r.status_code = status
+            r.headers["Content-Type"] = "application/json"
+            for hk, hv in (hdrs or {}).items():
+                r.headers[hk] = hv
+            r._content = body
+            return r
+
+        quota_body = b'{"error":{"code":"insufficient_quota","message":"You exceeded your current quota"}}'
+        for method in ("GET", "POST"):
+            calls: list[str] = []
+            sleeps: list[float] = []
+
+            class _QuotaSess:
+                def request(self, m: str, u: str, **_kw: Any) -> requests.Response:
+                    del u
+                    calls.append(m)
+                    return _mk_resp(429, quota_body, {"Retry-After": "1"})
+
+            with (
+                patch("app.cloud_http._resolve_request_targets_with_proxies", return_value=(False, {}, ["93.184.216.34"], "")),
+                patch("app.cloud_http._get_thread_session", return_value=_QuotaSess()),
+                patch("app.cloud_http.time.sleep", side_effect=lambda s: sleeps.append(float(s))),
+            ):
+                res_q = request_with_policy(method, "https://api.example.com/v1/test", max_retries=2)
+            self.assertEqual(len(calls), 1, msg=f"{method} 429 insufficient_quota must not retry")
+            self.assertEqual(sleeps, [])
+            self.assertEqual(res_q.attempts, 1)
+            self.assertEqual(res_q.response.status_code, 429)
+            self.assertEqual(res_q.response.json()["error"]["code"], "insufficient_quota")
+
+        # 503 honors Retry-After header before falling back to backoff schedule
+        calls_503: list[int] = []
+        sleeps_503: list[float] = []
+
+        class _Sess503:
+            def request(self, m: str, u: str, **_kw: Any) -> requests.Response:
+                del m, u
+                calls_503.append(1)
+                if len(calls_503) == 1:
+                    return _mk_resp(503, b'{"error":{"message":"busy"}}', {"Retry-After": "7"})
+                return _mk_resp(200, b'{"ok":true}')
+
+        with (
+            patch("app.cloud_http._resolve_request_targets_with_proxies", return_value=(False, {}, ["93.184.216.34"], "")),
+            patch("app.cloud_http._get_thread_session", return_value=_Sess503()),
+            patch("app.cloud_http.time.sleep", side_effect=lambda s: sleeps_503.append(float(s))),
+        ):
+            res_503 = request_with_policy("GET", "https://api.example.com/v1/test", max_retries=2)
+        self.assertEqual(len(calls_503), 2)
+        self.assertEqual(res_503.response.status_code, 200)
+        self.assertEqual(len(sleeps_503), 1)
+        self.assertGreaterEqual(sleeps_503[0], 7.0)
+        self.assertLessEqual(sleeps_503[0], 7.25)
+
+    def test_r5_pkg02_cloud_http_media_and_parser_regressions(self) -> None:
+        from app import cloud_http as _ch
+        from app import cloud_media as _cm
+        from app import cloud_parsers as _cp
+
+        # R5-013: parse_retry_after rejects negative delta-seconds while keeping 0 and past HTTP-Date
+        self.assertIsNone(_ch.parse_retry_after("-5"))
+        self.assertIsNone(_ch.parse_retry_after("-0.5"))
+        self.assertIsNone(_ch.parse_retry_after("-0"))
+        self.assertEqual(_ch.parse_retry_after("0"), 0.0)
+        self.assertEqual(_ch.parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"), 0.0)
+
+        # R5-014: detect_embedded_error matches Python floats for string-encoded float codes
+        for str_code, exp_cat in (
+            ("400.0", "payload"),
+            ("400.5", "relay"),
+            ("-1.0", "relay"),
+            (".5", "relay"),
+        ):
+            det_s = detect_embedded_error(
+                200,
+                {"Content-Type": "application/json"},
+                "",
+                {"code": str_code, "data": {"id": "1"}},
+            )
+            self.assertIsNotNone(det_s, msg=f"Expected error for code={str_code!r}")
+            assert det_s is not None
+            self.assertEqual(det_s["category"], exp_cat, msg=f"Wrong category for code={str_code!r}")
+
+        self.assertIsNone(
+            detect_embedded_error(200, {"Content-Type": "application/json"}, "", {"ErrCode": "0.0", "data": {"id": "1"}})
+        )
+        self.assertIsNotNone(
+            detect_embedded_error(200, {"Content-Type": "application/json"}, "", {"ErrCode": "0.5", "data": {"id": "1"}})
+        )
+        self.assertIsNone(
+            detect_embedded_error(
+                200, {"Content-Type": "application/json"}, "", {"code": "10000.0", "data": {"id": "1"}}, dialect="volc_cv"
+            )
+        )
+        self.assertIsNotNone(
+            detect_embedded_error(
+                200, {"Content-Type": "application/json"}, "", {"code": "10000.5", "data": {"id": "1"}}, dialect="volc_cv"
+            )
+        )
+
+        # R5-005: 429 peek failure (>64 KiB or corrupt gzip) never retries POST and never crashes on closed raw stream
+        class _RawStream(io.BytesIO):
+            def stream(self, amt: int = 65536, decode_content: bool = False):
+                del decode_content
+                while True:
+                    chunk = self.read(amt)
+                    if not chunk:
+                        break
+                    yield chunk
+
+        class _UnseekableStream(io.BytesIO):
+            def seek(self, offset: int, whence: int = 0) -> int:
+                del offset, whence
+                raise OSError("cannot seek")
+
+        def _mk_stream_429(wire_bytes: bytes, hdrs: dict[str, str]) -> requests.Response:
+            r = requests.Response()
+            r.status_code = 429
+            for hk, hv in hdrs.items():
+                r.headers[hk] = hv
+            r.raw = _RawStream(wire_bytes)
+            r._content = False
+            r._content_consumed = False
+            return r
+
+        big_429 = (
+            b'{"error":{"code":"insufficient_quota","message":"quota exceeded","pad":"'
+            + (b"A" * 70000)
+            + b'"}}'
+        )
+        big_calls: list[int] = []
+
+        class _Big429Sess:
+            def request(self, m: str, u: str, **_kw: Any) -> requests.Response:
+                del m, u
+                big_calls.append(1)
+                return _mk_stream_429(big_429, {"Content-Type": "application/json", "Retry-After": "0.01"})
+
+        with (
+            patch("app.cloud_http._resolve_request_targets_with_proxies", return_value=(False, {}, ["93.184.216.34"], "")),
+            patch("app.cloud_http._get_thread_session", return_value=_Big429Sess()),
+            patch("app.cloud_http.time.sleep"),
+        ):
+            res_big = request_with_policy("POST", "https://api.example.com/v1/images", max_retries=2, data=b"x")
+        self.assertEqual(len(big_calls), 1)
+        self.assertEqual(res_big.response.status_code, 429)
+
+        for label, wire, hdrs in (
+            ("oversize_unseek", big_429, {"Content-Type": "application/json", "Retry-After": "0.01"}),
+            ("bad_gzip_unseek", b"not-valid-gzip-bytes", {"Content-Type": "application/json", "Content-Encoding": "gzip", "Retry-After": "0.01"}),
+        ):
+            calls_u: list[int] = []
+
+            class _UnseekSess:
+                def request(self, m: str, u: str, _w: bytes = wire, _h: dict[str, str] = hdrs, **_kw: Any) -> requests.Response:
+                    del m, u
+                    calls_u.append(1)
+                    return _mk_stream_429(_w, _h)
+
+            with (
+                patch("app.cloud_http._resolve_request_targets_with_proxies", return_value=(False, {}, ["93.184.216.34"], "")),
+                patch("app.cloud_http._get_thread_session", return_value=_UnseekSess()),
+                patch("app.cloud_http.time.sleep"),
+            ):
+                res_u = request_with_policy(
+                    "POST",
+                    "https://api.example.com/v1/images",
+                    max_retries=2,
+                    files={"file": ("a.bin", _UnseekableStream(b"abc"), "application/octet-stream")},
+                )
+            self.assertEqual(len(calls_u), 1, msg=label)
+            self.assertEqual(res_u.response.status_code, 429, msg=label)
+            self.assertEqual(res_u.response.content, b"", msg=label)
+
+        # R5-031: 429 peek re-checks deadline before sleeping/retrying and returns already-decoded 429 cleanly
+        fake_clock = [1000.0]
+        peek_sleeps: list[float] = []
+        peek_calls: list[int] = []
+
+        def _slow_decode(resp: requests.Response, **_kw: Any) -> bytes:
+            fake_clock[0] += 0.8
+            return b'{"error":{"message":"rate limited"}}'
+
+        class _SlowPeekSess:
+            def request(self, m: str, u: str, **_kw: Any) -> requests.Response:
+                del m, u
+                peek_calls.append(1)
+                r = requests.Response()
+                r.status_code = 429
+                r.headers["Content-Type"] = "application/json"
+                r.headers["Retry-After"] = "0.5"
+                r._content = b'{"error":{"message":"rate limited"}}'
+                return r
+
+        with (
+            patch("app.cloud_http._resolve_request_targets_with_proxies", return_value=(False, {}, ["93.184.216.34"], "")),
+            patch("app.cloud_http._get_thread_session", return_value=_SlowPeekSess()),
+            patch("app.cloud_http.decode_response_content", side_effect=_slow_decode),
+            patch("app.cloud_http.time.time", side_effect=lambda: fake_clock[0]),
+            patch("app.cloud_http.time.sleep", side_effect=lambda s: peek_sleeps.append(float(s))),
+        ):
+            res_dl = request_with_policy(
+                "POST",
+                "https://api.example.com/v1/images",
+                max_retries=2,
+                deadline=1000.7,
+                data=b"payload",
+            )
+        self.assertEqual(len(peek_calls), 1)
+        self.assertEqual(peek_sleeps, [])
+        self.assertEqual(res_dl.response.status_code, 429)
+        self.assertEqual(res_dl.response.json()["error"]["message"], "rate limited")
+
+        # R5-009: cloud_media _parse_retry_after_capped rejects inf/neg; download_media_safely honors 503 Retry-After and skips billing 429 retries
+        self.assertEqual(_cm._parse_retry_after_capped("inf"), 0.0)
+        self.assertEqual(_cm._parse_retry_after_capped("-inf"), 0.0)
+        self.assertEqual(_cm._parse_retry_after_capped("nan"), 0.0)
+        self.assertEqual(_cm._parse_retry_after_capped("-5"), 0.0)
+        self.assertEqual(_cm._parse_retry_after_capped("4"), 4.0)
+        with patch.object(_ch, "parse_retry_after", None):
+            self.assertEqual(_cm._parse_retry_after_capped("inf"), 0.0)
+            self.assertEqual(_cm._parse_retry_after_capped("-5"), 0.0)
+
+        class _MediaErrResp:
+            def __init__(self, status: int, headers: dict[str, str], body: bytes) -> None:
+                self.status_code = status
+                self.headers = headers
+                self._body = body
+
+            def iter_content(self, chunk_size: int = 65536):
+                del chunk_size
+                if self._body:
+                    yield self._body
+
+            def close(self) -> None:
+                pass
+
+        class _MediaCtx:
+            def __init__(self, resp: _MediaErrResp) -> None:
+                self._resp = resp
+
+            def __enter__(self) -> _MediaErrResp:
+                return self._resp
+
+            def __exit__(self, *args: object) -> bool:
+                return False
+
+        with tempfile.TemporaryDirectory() as td:
+            tdir = Path(td)
+            # 503 with Retry-After: 4 sleeps 4.0s
+            calls_503m: list[int] = []
+            sleeps_503m: list[float] = []
+
+            def _open_503(*_a: Any, **_k: Any) -> _MediaCtx:
+                calls_503m.append(1)
+                return _MediaCtx(_MediaErrResp(503, {"Retry-After": "4"}, b"busy"))
+
+            with (
+                patch("app.cloud_media.time.sleep", side_effect=lambda s: sleeps_503m.append(float(s))),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "HTTP 503"):
+                    download_media_safely(
+                        "https://cdn.example/a.png",
+                        tdir / "m503.png",
+                        ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                        stream_opener=_open_503,
+                    )
+            self.assertEqual(len(calls_503m), 3)
+            self.assertEqual(sleeps_503m, [4.0, 4.0])
+
+            # 429 insufficient_quota does NOT retry
+            calls_429m: list[int] = []
+            sleeps_429m: list[float] = []
+
+            def _open_429_quota(*_a: Any, **_k: Any) -> _MediaCtx:
+                calls_429m.append(1)
+                return _MediaCtx(
+                    _MediaErrResp(
+                        429,
+                        {"Content-Type": "application/json", "Retry-After": "1"},
+                        b'{"error":{"code":"insufficient_quota","message":"quota exceeded"}}',
+                    )
+                )
+
+            with patch("app.cloud_media.time.sleep", side_effect=lambda s: sleeps_429m.append(float(s))):
+                with self.assertRaisesRegex(RuntimeError, "HTTP 429"):
+                    download_media_safely(
+                        "https://cdn.example/b.png",
+                        tdir / "m429.png",
+                        ip_resolver=lambda *a, **k: ["93.184.216.34"],
+                        stream_opener=_open_429_quota,
+                    )
+            self.assertEqual(len(calls_429m), 1)
+            self.assertEqual(sleeps_429m, [])
+
+        # R5-010: inspect_image_quality rejects RECITATION and BLOCKED Gemini finishReason
+        buf_png = io.BytesIO()
+        Image.new("RGB", (4, 4), (10, 20, 30)).save(buf_png, format="PNG")
+        tiny_png = buf_png.getvalue()
+        for fr in ("RECITATION", "BLOCKED"):
+            qc = inspect_image_quality(
+                tiny_png,
+                payload={"candidates": [{"finishReason": fr, "content": {"parts": []}}]},
+            )
+            self.assertFalse(qc["ok"], msg=f"finishReason={fr} must fail quality check")
+            self.assertEqual(qc["code"], "image_safety")
+
+        # R5-011: _walk_json_media demotes b64_json/bytesBase64Encoded/binary_data_base64 to auxiliary in video mode
+        fake_b64 = base64.b64encode(b"x" * 64).decode("ascii")
+        for key_name in ("b64_json", "bytesBase64Encoded", "binary_data_base64"):
+            ext_v = extract_media_candidates(
+                json.dumps({"data": [{key_name: fake_b64}]}).encode("utf-8"),
+                "application/json",
+                media_kind="video",
+            )
+            self.assertEqual(len(ext_v["items"]), 0, msg=f"{key_name} must not stay in primary video items")
+            self.assertEqual(len(ext_v["auxiliary"]), 1, msg=f"{key_name} must move to auxiliary in video mode")
+
+        # R5-032: _DATA_URI_RE rejects ALL-CAPS prose words while preserving \nAAAA, \nAAAA., and padded tails ending in '.'
+        b60 = b"\x01" * 57 + b"\x00\x00\x00"
+        enc60 = base64.b64encode(b60).decode("ascii")
+        for prose in (
+            "\nDONE",
+            "\nNEXT",
+            "\nHERE is your image",
+            "\nINFO, see above",
+            "\nOKAY\n",
+            "\nSTOP here",
+            "\nWAIT",
+            "\nDONEOKAY",
+            "\nDONE.",
+            "\n\nAAAA",
+        ):
+            ext_p = _cp._extract_from_text(f"data:image/png;base64,{enc60[:76]}{prose}")
+            self.assertEqual(len(ext_p), 1)
+            self.assertEqual(ext_p[0]["data_uri"], f"data:image/png;base64,{enc60[:76]}", msg=f"Swallowed {prose!r}")
+
+        for suffix in ("", "."):
+            ext_a = _cp._extract_from_text(f"data:image/png;base64,{enc60[:76]}\n{enc60[76:]}{suffix}")
+            self.assertEqual(len(ext_a), 1)
+            self.assertEqual(decode_wild_base64(ext_a[0]["data_uri"]), b60, msg=f"Truncated AAAA with suffix={suffix!r}")
+
+        b88 = b"\x03" * 87 + b"X"
+        enc88 = base64.b64encode(b88).decode("ascii")
+        ext_dot = _cp._extract_from_text(f"data:image/png;base64,{enc88[:76]}\n{enc88[76:]}.")
+        self.assertEqual(len(ext_dot), 1)
+        self.assertEqual(decode_wild_base64(ext_dot[0]["data_uri"]), b88)
+
+        # R5-033: parse_sse_stream does not inject \n\n on empty chunks when JSON depth > 0
+        sse_b_mid = [b'data: {"choices":[{"delta":{"content":', b"", b'"hello"}}]}']
+        sse_s_mid = ['data: {"choices":[{"delta":{"content":', "", '"hello"}}]}']
+        self.assertEqual(parse_sse_stream(sse_b_mid)["content_text"], "hello")
+        self.assertEqual(parse_sse_stream(sse_s_mid)["content_text"], "hello")
+        sse_b_top = [
+            b'data: {"choices":[{"delta":{"content":"a"}}]}',
+            b"",
+            b'data: {"choices":[{"delta":{"content":"b"}}]}',
+        ]
+        self.assertEqual(parse_sse_stream(sse_b_top)["content_text"], "ab")
 
 
 if __name__ == "__main__":

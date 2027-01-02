@@ -227,6 +227,15 @@
   font-size: 12.5px;
 }
 
+.cc-preview-box .cc-preview-placeholder {
+  color: var(--text-muted-light);
+}
+
+.cc-preview-box .spinner-sm {
+  border-color: rgba(15, 23, 42, 0.46);
+  border-block-start-color: var(--accent-light);
+}
+
 .char-card-actions {
   display: flex;
   align-items: center;

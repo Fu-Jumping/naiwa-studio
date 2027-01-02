@@ -97,43 +97,73 @@ def _find_previous_run(out_root: Path, current_dir: Path) -> tuple[Path, dict[st
     return None
 
 
+def _sanitize_rel_image_path(fname: Any) -> str | None:
+    if not isinstance(fname, str):
+        return None
+    norm = fname.strip().replace("\\", "/")
+    if not norm or norm.startswith("/") or ":" in norm or "//" in norm:
+        return None
+    if any(ord(ch) < 32 for ch in norm):
+        return None
+    parts = norm.split("/")
+    if any(part in ("", ".", "..") for part in parts):
+        return None
+    return norm
+
+
 def _render_compare_html(
     manifest: dict[str, Any],
     prev_dir: Path | None,
     prev_manifest: dict[str, Any] | None,
 ) -> str:
     prev_map: dict[str, dict[str, Any]] = {}
-    if prev_manifest:
-        for entry in prev_manifest.get("cases") or []:
-            if isinstance(entry, dict) and entry.get("id"):
-                prev_map[str(entry["id"])] = entry
+    if isinstance(prev_manifest, dict):
+        raw_prev_cases = prev_manifest.get("cases")
+        if isinstance(raw_prev_cases, list):
+            for entry in raw_prev_cases:
+                if isinstance(entry, dict) and entry.get("id"):
+                    prev_map[str(entry["id"])] = entry
 
     prev_label = html.escape(prev_dir.name) if prev_dir else "无上一轮记录"
     rows: list[str] = []
     for entry in manifest["cases"]:
         cid = str(entry["id"])
         prev_entry = prev_map.get(cid)
-        cur_items = entry.get("items") or []
-        prev_items = (prev_entry.get("items") or []) if prev_entry else []
+        raw_cur_items = entry.get("items")
+        cur_items = [x for x in raw_cur_items if isinstance(x, dict)] if isinstance(raw_cur_items, list) else []
+        raw_prev_items = prev_entry.get("items") if isinstance(prev_entry, dict) else None
+        prev_items = [x for x in raw_prev_items if isinstance(x, dict)] if isinstance(raw_prev_items, list) else []
 
         cur_inst = "\n---\n".join(str(x.get("instruction") or "") for x in cur_items)
         prev_inst = "\n---\n".join(str(x.get("instruction") or "") for x in prev_items) if prev_entry else ""
         prompt_changed = bool(prev_entry and cur_inst != prev_inst)
-        badge_html = (
-            '<span class="badge warn">提示词有变化</span>'
-            if prompt_changed
-            else ('<span class="badge ok">提示词一致</span>' if prev_entry else '<span class="badge muted">首次基准</span>')
-        )
+        has_cur_err = any(x.get("error") for x in cur_items)
+        has_prev_err = any(x.get("error") for x in prev_items)
+        if has_cur_err:
+            badge_html = '<span class="badge warn">存在失败</span>'
+        elif prompt_changed:
+            badge_html = '<span class="badge warn">提示词有变化</span>'
+        elif prev_entry and has_prev_err:
+            badge_html = '<span class="badge warn">上一轮存在失败</span>'
+        elif prev_entry:
+            badge_html = '<span class="badge ok">提示词一致</span>'
+        else:
+            badge_html = '<span class="badge muted">首次基准</span>'
 
         def _render_slot(item_list: list[dict[str, Any]], dir_prefix: str) -> str:
             if not item_list:
                 return '<div class="placeholder">无任务</div>'
             blocks: list[str] = []
             for it in item_list:
+                if not isinstance(it, dict):
+                    continue
                 fname = it.get("image")
                 err = it.get("error")
                 if fname:
-                    norm_fname = str(fname).replace("\\", "/")
+                    norm_fname = _sanitize_rel_image_path(fname)
+                    if norm_fname is None:
+                        blocks.append(f'<div class="placeholder err">非法图片路径：{html.escape(str(fname))}</div>')
+                        continue
                     quoted_name = urllib.parse.quote(norm_fname, safe="/")
                     src = html.escape(f"{dir_prefix}{quoted_name}")
                     meta = f"{html.escape(str(it.get('label') or ''))} · {html.escape(str(it.get('elapsedSec') or 0))}s"
@@ -142,7 +172,7 @@ def _render_compare_html(
                     blocks.append(f'<div class="placeholder err">失败：{html.escape(str(err))}</div>')
                 else:
                     blocks.append(f'<div class="placeholder">未出图（{html.escape(str(it.get("label") or ""))}）</div>')
-            return "".join(blocks)
+            return "".join(blocks) or '<div class="placeholder">无任务</div>'
 
         prev_prefix = f"../{urllib.parse.quote(prev_dir.name, safe='')}/" if prev_dir else ""
         prev_html = _render_slot(prev_items, prev_prefix) if prev_dir else '<div class="placeholder">无上一轮</div>'
@@ -367,14 +397,6 @@ def main(argv: list[str] | None = None) -> int:
 
     data_dir = get_default_data_dir(REPO_ROOT)
     default_channel = str(presets.defaults.get("channel") or "local_qwen")
-    storage = None
-    settings: dict[str, Any] = {}
-    if args.dry_run:
-        channel = args.channel or _read_channel_readonly(data_dir, default_channel)
-    else:
-        storage = StudioStorage(REPO_ROOT, presets, data_dir=data_dir)
-        settings = storage.get_internal_settings()
-        channel = args.channel or str(settings.get("channel") or default_channel)
 
     all_cases = _load_cases(CASES_PATH)
     selected = all_cases
@@ -393,121 +415,158 @@ def main(argv: list[str] | None = None) -> int:
         selected = selected[: args.limit]
 
     out_root = Path(args.out).resolve() if args.out else (REPO_ROOT / "_local" / "visual_regression").resolve()
-    run_id, run_dir = _allocate_run_dir(out_root)
+    if out_root.exists() and not out_root.is_dir():
+        _safe_print(f"错误：--out 指向的路径不是目录：{out_root}", file=sys.stderr)
+        return 2
 
-    backend = None
-    if not args.dry_run:
-        assert storage is not None
-        if channel == "local_qwen":
-            backend = _create_local_backend(
-                repo_root=REPO_ROOT,
-                data_dir=storage.data_dir,
-                settings=settings,
-                presets=presets,
-                tmp_dir=storage.tmp_dir,
-            )
-        elif channel == "cloud_ref":
-            backend = CloudRefBackend(settings, tmp_dir=storage.tmp_dir)
-        else:
-            raise ValueError(f"不支持的生图通道：{channel}")
+    instance_lock = None
+    storage = None
+    settings: dict[str, Any] = {}
+    if args.dry_run:
+        channel = args.channel or _read_channel_readonly(data_dir, default_channel)
+    else:
+        from desktop import _SingleInstanceLock
 
-    results: list[dict[str, Any]] = []
-    for c_idx, case in enumerate(selected, start=1):
-        cid = str(case["id"])
-        seed = int(case["seed"])
-        _safe_print(f"[{c_idx}/{len(selected)}] {cid} ({case.get('desc', '')})")
-        entry: dict[str, Any] = {
-            "id": cid,
-            "desc": str(case.get("desc") or ""),
-            "seed": seed,
-            "items": [],
-        }
+        instance_lock = _SingleInstanceLock(data_dir)
         try:
-            raw_ref = case.get("style_ref_path")
-            ref_path: Path | None = None
-            if isinstance(raw_ref, str) and raw_ref.strip():
-                rp = Path(raw_ref.strip())
-                ref_path = rp if rp.is_absolute() else (REPO_ROOT / rp)
-            req = CompileRequest(
-                char_ids=list(case["char_ids"]),
-                gen_mode=_case_str(case, "gen_mode", "single"),
-                creation_type=_case_str(case, "creation_type", "scene"),
-                scene_text=_case_str(case, "scene_text", ""),
-                scene_preset_id=_case_str(case, "scene_preset_id", "free"),
-                action_preset_id=_case_str(case, "action_preset_id", "none"),
-                outfit_preset_id=_case_str(case, "outfit_preset_id", "none"),
-                style_mode=_case_str(case, "style_mode", "world"),
-                style_id=case.get("style_id"),
-                custom_style_text=_case_str(case, "custom_style_text", ""),
-                style_ref_path=ref_path,
-                ratio=_case_str(case, "ratio", "3:4"),
-                force_preset_lighting=_case_bool(case, "force_preset_lighting", False),
-                auto_yield_light=_case_bool(case, "auto_yield_light", True),
-                quality=quality,
+            acquired = instance_lock.acquire()
+        except OSError as exc:
+            _safe_print(f"错误：无法获取数据目录单实例锁（{data_dir}）：{exc}", file=sys.stderr)
+            return 1
+        if not acquired:
+            _safe_print(
+                f"错误：检测到另一份 Naiwa Studio 正在使用数据目录 {data_dir}，请先关闭后再执行真实出图（或改用 --dry-run）。",
+                file=sys.stderr,
             )
-            tasks = compile_generation_tasks(req, presets)
-        except Exception as exc:
-            entry["items"].append({"label": "编译失败", "instruction": "", "image": None, "elapsedSec": 0.0, "error": str(exc)})
-            results.append(entry)
-            _safe_print(f"  编译失败: {exc}")
-            continue
+            return 1
 
-        for t_idx, task in enumerate(tasks):
-            item: dict[str, Any] = {
-                "label": task.label,
-                "referenceStrategy": task.reference_strategy,
-                "instruction": task.instruction,
-                "image": None,
-                "elapsedSec": 0.0,
-                "error": None,
+    try:
+        if not args.dry_run:
+            storage = StudioStorage(REPO_ROOT, presets, data_dir=data_dir)
+            settings = storage.get_internal_settings()
+            channel = args.channel or str(settings.get("channel") or default_channel)
+
+        run_id, run_dir = _allocate_run_dir(out_root)
+
+        backend = None
+        if not args.dry_run:
+            assert storage is not None
+            if channel == "local_qwen":
+                backend = _create_local_backend(
+                    repo_root=REPO_ROOT,
+                    data_dir=storage.data_dir,
+                    settings=settings,
+                    presets=presets,
+                    tmp_dir=storage.tmp_dir,
+                )
+            elif channel == "cloud_ref":
+                backend = CloudRefBackend(settings, tmp_dir=storage.tmp_dir, data_dir=storage.data_dir)
+            else:
+                raise ValueError(f"不支持的生图通道：{channel}")
+
+        results: list[dict[str, Any]] = []
+        for c_idx, case in enumerate(selected, start=1):
+            cid = str(case["id"])
+            seed = int(case["seed"])
+            _safe_print(f"[{c_idx}/{len(selected)}] {cid} ({case.get('desc', '')})")
+            entry: dict[str, Any] = {
+                "id": cid,
+                "desc": str(case.get("desc") or ""),
+                "seed": seed,
+                "items": [],
             }
-            if not args.dry_run and backend is not None:
-                fname = f"{cid}_{t_idx}.png"
-                out_path = run_dir / fname
-                t0 = time.monotonic()
-                try:
-                    def _prog(cur: int, tot: int, text: str) -> None:
-                        _safe_print(f"    [{cur}/{tot}] {text}")
+            try:
+                raw_ref = case.get("style_ref_path")
+                ref_path: Path | None = None
+                if isinstance(raw_ref, str) and raw_ref.strip():
+                    rp = Path(raw_ref.strip())
+                    candidate = (rp if rp.is_absolute() else (REPO_ROOT / rp)).resolve()
+                    if not candidate.is_relative_to(REPO_ROOT.resolve()):
+                        raise ValueError(f"style_ref_path 超出仓库根目录：{raw_ref}")
+                    ref_path = candidate
+                req = CompileRequest(
+                    char_ids=list(case["char_ids"]),
+                    gen_mode=_case_str(case, "gen_mode", "single"),
+                    creation_type=_case_str(case, "creation_type", "scene"),
+                    scene_text=_case_str(case, "scene_text", ""),
+                    scene_preset_id=_case_str(case, "scene_preset_id", "free"),
+                    action_preset_id=_case_str(case, "action_preset_id", "none"),
+                    outfit_preset_id=_case_str(case, "outfit_preset_id", "none"),
+                    style_mode=_case_str(case, "style_mode", "world"),
+                    style_id=case.get("style_id"),
+                    custom_style_text=_case_str(case, "custom_style_text", ""),
+                    style_ref_path=ref_path,
+                    ratio=_case_str(case, "ratio", "3:4"),
+                    force_preset_lighting=_case_bool(case, "force_preset_lighting", False),
+                    auto_yield_light=_case_bool(case, "auto_yield_light", True),
+                    quality=quality,
+                )
+                tasks = compile_generation_tasks(req, presets)
+            except Exception as exc:
+                entry["items"].append({"label": "编译失败", "instruction": "", "image": None, "elapsedSec": 0.0, "error": str(exc)})
+                results.append(entry)
+                _safe_print(f"  编译失败: {exc}")
+                continue
 
-                    res = backend.generate_image(
-                        task=task,
-                        output_path=out_path,
-                        quality=quality,
-                        seed=seed,
-                        progress_cb=_prog,
-                        cancel_event=threading.Event(),
-                    )
-                    item["image"] = fname
-                    item["elapsedSec"] = round(float(res.elapsed_sec or (time.monotonic() - t0)), 1)
-                    _safe_print(f"  完成 -> {out_path.name} ({item['elapsedSec']}s)")
-                except Exception as exc:
-                    out_path.unlink(missing_ok=True)
-                    item["error"] = str(exc)
-                    item["elapsedSec"] = round(time.monotonic() - t0, 1)
-                    _safe_print(f"  出图失败: {exc}")
-            entry["items"].append(item)
-        results.append(entry)
+            for t_idx, task in enumerate(tasks):
+                item: dict[str, Any] = {
+                    "label": task.label,
+                    "referenceStrategy": task.reference_strategy,
+                    "instruction": task.instruction,
+                    "image": None,
+                    "elapsedSec": 0.0,
+                    "error": None,
+                }
+                if not args.dry_run and backend is not None:
+                    fname = f"{cid}_{t_idx}.png"
+                    out_path = run_dir / fname
+                    t0 = time.monotonic()
+                    try:
+                        def _prog(cur: int, tot: int, text: str) -> None:
+                            _safe_print(f"    [{cur}/{tot}] {text}")
 
-    manifest: dict[str, Any] = {
-        "runId": run_id,
-        "version": APP_VERSION,
-        "gitHead": _git_short_head(),
-        "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
-        "channel": channel,
-        "quality": quality,
-        "dryRun": bool(args.dry_run),
-        "cases": results,
-    }
-    (run_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+                        res = backend.generate_image(
+                            task=task,
+                            output_path=out_path,
+                            quality=quality,
+                            seed=seed,
+                            progress_cb=_prog,
+                            cancel_event=threading.Event(),
+                        )
+                        item["image"] = fname
+                        item["elapsedSec"] = round(float(res.elapsed_sec or (time.monotonic() - t0)), 1)
+                        _safe_print(f"  完成 -> {out_path.name} ({item['elapsedSec']}s)")
+                    except Exception as exc:
+                        out_path.unlink(missing_ok=True)
+                        item["error"] = str(exc)
+                        item["elapsedSec"] = round(time.monotonic() - t0, 1)
+                        _safe_print(f"  出图失败: {exc}")
+                entry["items"].append(item)
+            results.append(entry)
 
-    prev = _find_previous_run(out_root, run_dir)
-    prev_dir, prev_manifest = prev if prev else (None, None)
-    html_text = _render_compare_html(manifest, prev_dir, prev_manifest)
-    html_path = run_dir / "index.html"
-    html_path.write_text(html_text, encoding="utf-8")
-    _safe_print(f"已生成清单与对照页：{html_path}")
-    has_errors = any(it.get("error") for entry in results for it in entry.get("items") or [])
-    return 1 if has_errors else 0
+        manifest: dict[str, Any] = {
+            "runId": run_id,
+            "version": APP_VERSION,
+            "gitHead": _git_short_head(),
+            "createdAt": time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+            "channel": channel,
+            "quality": quality,
+            "dryRun": bool(args.dry_run),
+            "cases": results,
+        }
+        (run_dir / "manifest.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+
+        prev = _find_previous_run(out_root, run_dir)
+        prev_dir, prev_manifest = prev if prev else (None, None)
+        html_text = _render_compare_html(manifest, prev_dir, prev_manifest)
+        html_path = run_dir / "index.html"
+        html_path.write_text(html_text, encoding="utf-8")
+        _safe_print(f"已生成清单与对照页：{html_path}")
+        has_errors = any(it.get("error") for entry in results for it in entry.get("items") or [])
+        return 1 if has_errors else 0
+    finally:
+        if instance_lock is not None:
+            instance_lock.release()
 
 
 if __name__ == "__main__":

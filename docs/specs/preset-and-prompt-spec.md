@@ -8,7 +8,7 @@
 
 | 文件路径 | 核心职责 | 界面对应模块 |
 | --- | --- | --- |
-| `presets/variants.json` | 8 位标准三视图角色、解剖类型护栏与自创「奶xx」模板 | 选角色弹窗 / 工作台角色格 / 素材库角色页 |
+| `presets/variants.json` | 8 位标准三视图角色、解剖类型护栏与自创「奶xx」模板 | 选择角色弹窗 / 工作台角色格 / 素材库角色页 |
 | `presets/styles.json` | 18 套原创无主体艺术风格参考板与四槽位拆解 | 风格库弹窗 / 素材库风格页（仅「场景画作」模式） |
 | `presets/scenes.json` | 跟着风格走的风格专属场景预设（18 套风格各自独有 2–3 个纯环境场景，共 45 个专属场景，另含 `free` 共 46 项） | 场景预设下拉面板（仅「场景画作」模式，随所选风格动态切换） |
 | `presets/actions.json` | 与风格和场景完全独立的纯「动作与表情」预设（11 项独立动作/神态，另含 `none` 自由动作，共 12 项） | 动作与表情下拉面板（两种创作类型通用） |
@@ -64,7 +64,7 @@
 ### 2.5 `presets/outfits.json`（独立装扮与道具预设）
 
 顶层键：`schema_version` (`"2.0"`)、`categories`、`outfits`（共 17 项：`none` + 7 项穿戴 `wear` + 9 项道具 `prop`）。
-- 第一项固定为 `id: "none"`（无装扮/道具）。
+- 第一项固定为 `id: "none"`（无装扮道具）。
 - 其余 16 项只描述穿戴服饰或随身道具（含 `id`、`label`、`category`、`icon`、`needs_hands`、`text`），与画面风格、场景及动作表情正交拆分、可任意自由组合。需要手部配合的道具须提供 `placed_text`、`armless_text` 与 `quadruped_text`，当双足角色同时选中占手动作与占手道具时，编译器自动协同改写（如一只手做动作、另一只手拿道具，或将道具稳放身前/身旁），严格保持双臂数量不长出多余手臂。可选 `scene_tags`（同一词表）仅用于空场景时推断背景。
 
 ### 2.6 `presets/params.json`
@@ -110,7 +110,7 @@
 | 策略名 | 送入生图模型的参考图顺序 | 触发条件 |
 | --- | --- | --- |
 | **`solid_white_canvas`** | `[纯白画布, 角色三视图...]` | 用户选择顶层创作类型 `sticker`（纯白表情包）。严格屏蔽任何风格板、风格参考图与场景预设，始终锁定原版哑光软胶质感与纯白 `#FFFFFF` 无影背景。 |
-| **`custom_single_canvas`** | `[空白画布, 角色三视图...]` | 用户选择「自定义画风」；或选择了**摄影类风格**且触发了昼夜/天气光线冲突让位（剥离冲突摄影底图以防串色并加速）。 |
+| **`custom_single_canvas`** | `[空白画布, 角色三视图...]` | 用户选择「自定义风格」；或选择了**强实景光照风格**（`LIGHTING_BOARD_DROP_STYLES`：除 `retro_ccd_flash` 外的摄影风格及 `neon_rain_cyber`）或**带强日景底图的绘画风格**（`PAINTING_LIGHTING_BOARD_DROP_STYLES`：`luminous_watercolor`、`impressionist_oil`）且触发了昼夜/天气光线冲突让位；或选择了**纯材质手作风格**（`CRAFT_MATERIAL_BOARD_DROP_STYLES`：`clay_stopmotion`、`needle_felt_craft`）且填写了自由场景描述（剥离带景参考板以防景物串入并加速）。 |
 | **`direct_style_embed`** | `[风格参考板, 角色三视图]` | 单角色 + `3:4` 比例 + 无光线冲突 + 用户**显式选中**了 `native_embed: true` 的同风格场景预设且文字未改动。系统自动挑选的场景（3.4）永不走此路线。 |
 | **`blank_canvas_first`** | `[空白画布, 角色三视图..., 风格参考板]` | **所有自由编写新场景的默认通用路线**：强锁比例、完全重写背景构图、只迁移风格板笔触质感。 |
 
@@ -134,7 +134,7 @@
 2. **按道具/动作推断**：对本风格每个场景打分——装扮道具 `scene_tags` 首个标签命中计 3 分、其余计 1 分；动作 `scene_tags` 首个标签命中计 2 分、其余计 1 分。取最高分场景；同分时招牌场景优先，其次按列表顺序。
 3. **风格招牌场景**：全部为 0 分时使用 `styles.json[].default_scene_id`。
 
-自动挑选的场景文字会像用户输入一样经过体态适配等后续层，但：不走 `direct_style_embed`；不触发 `lighting_yielded` 让位提示；结果写入 `CompiledTask.auto_scene`（`id` / `label` / `reason`），由服务端保存到作品的 `autoScene` 字段并在作品详情展示。多人同框与角色套图共用同一个背景。自定义画风与风格参考图模式没有自带场景，空描述时改用简约氛围底（`CUSTOM_MINIMAL_BACKDROP` / `REF_MINIMAL_BACKDROP`：只铺与风格协调的光线、色调、材质与一片简单地面，不画具体场所）。纯白表情包不受影响。
+自动挑选的场景文字会像用户输入一样经过体态适配等后续层，但：不走 `direct_style_embed`；不触发 `lighting_yielded` 让位提示；结果写入 `CompiledTask.auto_scene`（`id` / `label` / `reason`），由服务端保存到作品的 `autoScene` 字段并在作品详情展示。多人同框与角色套图共用同一个背景。自定义风格与风格参考图模式没有自带场景，空描述时改用简约氛围底（`CUSTOM_MINIMAL_BACKDROP` / `REF_MINIMAL_BACKDROP`：只铺与风格协调的光线、色调、材质与一片简单地面，不画具体场所）。纯白表情包不受影响。
 
 ### 3.5 多角色编译与上限
 

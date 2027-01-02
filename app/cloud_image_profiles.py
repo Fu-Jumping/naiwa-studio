@@ -18,12 +18,11 @@ import sys
 import threading
 import time
 import urllib.parse
-import uuid
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
-from PIL import Image, ImageChops, ImageOps, ImageStat
+from PIL import Image, ImageChops, ImageOps
 
 from app import cloud_http
 from app.cloud_parsers import convert_int16_to_i, normalize_float_image_to_l
@@ -679,6 +678,11 @@ def validate_seedream_params(
     elif pw > 0 and ph > 0:
         has_pixel_size = True
 
+    if has_pixel_size and (pw <= 0 or ph <= 0):
+        violations.append(f"Seedream 像素尺寸必须大于 0：{pw}x{ph}")
+    elif not norm_size and (pw < 0 or ph < 0 or ((pw == 0) != (ph == 0))):
+        violations.append(f"Seedream 像素尺寸必须大于 0：{pw}x{ph}")
+
     if has_pixel_size and norm_res and norm_res.lower() != "auto":
         violations.append("Seedream 不支持同时指定像素尺寸（WxH）与清晰度档位（1K/1.5K/2K/4K）。")
 
@@ -864,7 +868,7 @@ def _target_dims_with_tall_protection(
     *,
     protect_tall: bool,
 ) -> tuple[int, int] | None:
-    if max(w, h) <= max_edge:
+    if max_edge <= 0 or max(w, h) <= max_edge:
         return None
     short_edge = min(w, h)
     long_edge = max(w, h)
@@ -936,8 +940,10 @@ class RefImagePrepCache:
         protect_tall: bool = True,
     ) -> PreparedRefImage:
         src_bytes = bytes(raw_bytes)
+        eff_max_edge = max(0, int(max_edge))
+        eff_min_edge = max(1, int(min_edge))
         sha = hashlib.sha256(src_bytes).hexdigest()
-        key = (sha, int(max_edge), int(quality), bool(allow_alpha), int(min_edge), bool(protect_tall))
+        key = (sha, eff_max_edge, int(quality), bool(allow_alpha), eff_min_edge, bool(protect_tall))
         with self._lock:
             cached = self._entries.get(key)
             if cached is not None:
@@ -948,10 +954,10 @@ class RefImagePrepCache:
 
         prepared = _encode_ref_bytes(
             src_bytes,
-            max_edge=max_edge,
+            max_edge=eff_max_edge,
             quality=quality,
             allow_alpha=allow_alpha,
-            min_edge=min_edge,
+            min_edge=eff_min_edge,
             protect_tall=protect_tall,
         )
         size = len(prepared.data)
@@ -996,7 +1002,7 @@ def _encode_ref_bytes(
                 trans_val = int.from_bytes(trans_val, byte_order)
             im_i = convert_int16_to_i(im)
             _lo, hi = im_i.getextrema()
-            scale = (1.0 / 256.0) if hi > 255 else 1.0
+            scale = (255.0 / hi) if hi > 65535 else ((1.0 / 256.0) if hi > 255 else 1.0)
             im_l = im_i.point(lambda v, sc=scale: v * sc).convert("L")
             if isinstance(trans_val, int) and not isinstance(trans_val, bool):
                 pos = im_i.point(lambda v, tv=trans_val: v - tv).convert("L")
@@ -1018,7 +1024,8 @@ def _encode_ref_bytes(
         orig_w, orig_h = im.size
 
         resized = False
-        tgt = _target_dims_with_tall_protection(orig_w, orig_h, max_edge, protect_tall=protect_tall)
+        eff_max_edge = max(0, int(max_edge))
+        tgt = _target_dims_with_tall_protection(orig_w, orig_h, eff_max_edge, protect_tall=protect_tall)
         if tgt is not None:
             im = im.resize(tgt, Image.Resampling.LANCZOS)
             resized = True
@@ -1213,7 +1220,14 @@ class KeyPoolState:
         if cat in ("auth", "billing"):
             cool_sec = 600.0
         elif cat == "rate_limit":
-            cool_sec = max(1.0, min(300.0, float(retry_after))) if retry_after is not None else 30.0
+            cool_sec = 30.0
+            if retry_after is not None:
+                try:
+                    val = float(retry_after)
+                    if math.isfinite(val):
+                        cool_sec = max(1.0, min(300.0, val))
+                except (TypeError, ValueError):
+                    pass
         else:
             return
         ts = time.monotonic() if now is None else float(now)
@@ -1280,13 +1294,14 @@ def merge_custom_body(
     """Merge optional custom body params ensuring core fields ALWAYS win."""
     if not isinstance(custom_body, dict) or not custom_body:
         return dict(core_body), []
+    blocked_lower = {str(k).lower() for k in protected_keys} | {str(k).lower() for k in core_body}
     filtered: dict[str, Any] = {}
     warnings: list[str] = []
     for k, v in custom_body.items():
         ks = str(k or "").strip()
         if not ks:
             continue
-        if ks in protected_keys or ks in core_body:
+        if ks.lower() in blocked_lower:
             warnings.append(f"自定义参数 {ks} 不允许覆盖核心字段，已自动保留软件默认值。")
             continue
         if v is None or v == "":
@@ -1304,19 +1319,48 @@ def build_comfyui_url(
     root_base: str,
     path: str,
     extra_query: dict[str, str] | None = None,
+    *,
+    override_query: bool = False,
 ) -> str:
     """Safely join a ComfyUI root URL (preserving existing `?token=...`) with `path` and `extra_query`."""
     raw = (root_base or "").strip()
+    if raw and "://" not in raw and not raw.startswith("/"):
+        raw = f"http://{raw}"
     sp = urllib.parse.urlsplit(raw)
     base_path = re.sub(r"/prompt/?$", "", sp.path.rstrip("/"), flags=re.IGNORECASE)
-    sub_path = path if path.startswith("/") else f"/{path}"
-    full_path = re.sub(r"/{2,}", "/", f"{base_path}{sub_path}")
+    raw_sub = (path or "").strip()
+    if raw_sub.startswith("/"):
+        raw_sub = "/" + raw_sub.lstrip("/")
+    elif raw_sub and not raw_sub.startswith("?"):
+        raw_sub = f"/{raw_sub}"
+    sub_sp = urllib.parse.urlsplit(raw_sub)
+    sub_path = sub_sp.path or ("/" if not raw_sub else "")
+    if sub_path and not sub_path.startswith("/"):
+        sub_path = f"/{sub_path}"
+    full_path = re.sub(r"/{2,}", "/", f"{base_path}{sub_path}") if sub_path else (base_path or "/")
     pairs = urllib.parse.parse_qsl(sp.query, keep_blank_values=True)
+    if sub_sp.query:
+        sub_pairs = urllib.parse.parse_qsl(sub_sp.query, keep_blank_values=True)
+        if override_query:
+            sub_keys = {sk.lower() for sk, _ in sub_pairs}
+            pairs = [(k, v) for k, v in pairs if k.lower() not in sub_keys]
+            pairs.extend(sub_pairs)
+        else:
+            existing_keys = {k.lower() for k, _ in pairs}
+            for sk, sv in sub_pairs:
+                if sk.lower() not in existing_keys:
+                    pairs.append((sk, sv))
     if extra_query:
-        existing_keys = {k.lower() for k, _ in pairs}
-        for ek, ev in extra_query.items():
-            if ek.lower() not in existing_keys:
+        if override_query:
+            override_keys = {ek.lower() for ek in extra_query}
+            pairs = [(k, v) for k, v in pairs if k.lower() not in override_keys]
+            for ek, ev in extra_query.items():
                 pairs.append((ek, ev))
+        else:
+            existing_keys = {k.lower() for k, _ in pairs}
+            for ek, ev in extra_query.items():
+                if ek.lower() not in existing_keys:
+                    pairs.append((ek, ev))
     return urllib.parse.urlunsplit((sp.scheme, sp.netloc, full_path, urllib.parse.urlencode(pairs), ""))
 
 
@@ -1355,15 +1399,39 @@ def format_comfyui_prompt_error(payload: Any, fallback_msg: str = "") -> str:
 
 
 def compare_semver(version_a: str, version_b: str) -> int:
-    """Compare dotted semantic versions (e.g. `'0.3.57'` vs `'0.3.57'`). Returns -1, 0, or 1."""
-    def _nums(v: str) -> list[int]:
-        nums = [int(x) for x in re.findall(r"\d+", str(v or ""))[:3]]
+    """Compare dotted semantic versions (e.g. `'0.3.57-rc1'` vs `'0.3.57'`). Returns -1, 0, or 1."""
+    def _parse(v: str) -> tuple[list[int], list[str]]:
+        s = str(v or "").strip().split("+", 1)[0]
+        if "-" in s:
+            core_s, pre_s = s.split("-", 1)
+        else:
+            core_s, pre_s = s, ""
+        nums = [int(x) for x in re.findall(r"\d+", core_s)[:3]]
         while len(nums) < 3:
             nums.append(0)
-        return nums
+        pre_ids = [p for p in pre_s.strip().split(".") if p] if pre_s.strip() else []
+        return nums, pre_ids
 
-    na, nb = _nums(version_a), _nums(version_b)
-    return -1 if na < nb else (1 if na > nb else 0)
+    na, pa = _parse(version_a)
+    nb, pb = _parse(version_b)
+    if na != nb:
+        return -1 if na < nb else 1
+    if not pa and not pb:
+        return 0
+    if pa and not pb:
+        return -1
+    if not pa and pb:
+        return 1
+    for ia, ib in zip(pa, pb):
+        if ia == ib:
+            continue
+        da, db = ia.isdigit(), ib.isdigit()
+        if da and db:
+            return -1 if int(ia) < int(ib) else 1
+        if da != db:
+            return -1 if da else 1
+        return -1 if ia < ib else 1
+    return -1 if len(pa) < len(pb) else (1 if len(pa) > len(pb) else 0)
 
 
 def convert_comfyui_ui_to_api(
@@ -1402,15 +1470,20 @@ def convert_comfyui_ui_to_api(
 
     # link_id -> (src_node_id, src_slot_idx); reject unhashable link IDs from corrupt JSON
     links_map: dict[Any, tuple[str, int]] = {}
+    link_types: dict[Any, str] = {}
     for lk in links_raw:
         if isinstance(lk, list) and len(lk) >= 3:
             lid_key = lk[0]
             if isinstance(lid_key, (int, str)) and not isinstance(lid_key, bool):
                 links_map[lid_key] = (str(lk[1]), _safe_int(lk[2], 0))
+                if len(lk) >= 6 and isinstance(lk[5], str):
+                    link_types[lid_key] = lk[5].strip().upper()
         elif isinstance(lk, dict) and "id" in lk and "origin_id" in lk:
             lid_key = lk["id"]
             if isinstance(lid_key, (int, str)) and not isinstance(lid_key, bool):
                 links_map[lid_key] = (str(lk["origin_id"]), _safe_int(lk.get("origin_slot"), 0))
+                if isinstance(lk.get("type"), str):
+                    link_types[lid_key] = str(lk["type"]).strip().upper()
 
     def _is_valid_link_key(val: Any) -> bool:
         return isinstance(val, (int, str)) and not isinstance(val, bool) and val in links_map
@@ -1441,11 +1514,38 @@ def convert_comfyui_ui_to_api(
             # Bypassed (`mode == 4`) and `Reroute` nodes pass through connected upstream links
             if mode == 4 or ntype == "Reroute":
                 nd_inputs = nd.get("inputs") if isinstance(nd.get("inputs"), list) else []
-                connected: list[tuple[str, int]] = []
-                for inp in nd_inputs:
+                nd_outputs = nd.get("outputs") if isinstance(nd.get("outputs"), list) else []
+                conn_entries: list[tuple[int, str, tuple[str, int]]] = []
+                for inp_idx, inp in enumerate(nd_inputs):
                     if isinstance(inp, dict) and _is_valid_link_key(inp.get("link")):
-                        connected.append(links_map[inp["link"]])
-                # Push in reverse order so the first connected input is tried first, falling back if muted/cyclic
+                        lid = inp["link"]
+                        inp_type = str(inp.get("type") or "").strip().upper()
+                        if not inp_type or inp_type == "*":
+                            inp_type = link_types.get(lid, "")
+                        if inp_type == "*":
+                            inp_type = ""
+                        conn_entries.append((inp_idx, inp_type, links_map[lid]))
+                if mode == 4 and ntype != "Reroute" and conn_entries and (len(nd_outputs) > 1 or cur_slot > 0):
+                    out_type = ""
+                    if 0 <= cur_slot < len(nd_outputs) and isinstance(nd_outputs[cur_slot], dict):
+                        ot = str(nd_outputs[cur_slot].get("type") or "").strip().upper()
+                        if ot and ot != "*":
+                            out_type = ot
+                    preferred: list[tuple[str, int]] = []
+                    fallback: list[tuple[str, int]] = []
+                    if out_type:
+                        exact_slot = [t for idx_i, itype, t in conn_entries if itype == out_type and idx_i == cur_slot]
+                        other_type = [t for idx_i, itype, t in conn_entries if itype == out_type and idx_i != cur_slot]
+                        non_match = [t for _idx_i, itype, t in conn_entries if itype != out_type]
+                        preferred = exact_slot + other_type
+                        fallback = non_match
+                    if not preferred:
+                        preferred = [t for idx_i, _itype, t in conn_entries if idx_i == cur_slot]
+                        fallback = [t for idx_i, _itype, t in conn_entries if idx_i != cur_slot]
+                    connected = preferred + fallback
+                else:
+                    connected = [t for _idx_i, _itype, t in conn_entries]
+                # Push in reverse order so the highest-priority connected input is tried first, falling back if muted/cyclic
                 for up_id, up_slot in reversed(connected):
                     if up_id not in visited:
                         stack.append((up_id, up_slot))
@@ -1484,53 +1584,80 @@ def convert_comfyui_ui_to_api(
                     inputs_out[k] = v
         elif isinstance(wvals, list) and wvals:
             info = (object_info or {}).get(ntype) if isinstance(object_info, dict) else None
-            ordered_keys: list[str] = []
-            if isinstance(info, dict):
-                inp_order = info.get("input_order") or {}
-                for sec in ("required", "optional"):
-                    sec_order = inp_order.get(sec)
-                    if isinstance(sec_order, list):
-                        ordered_keys.extend(str(x) for x in sec_order)
-                    else:
-                        sec_dict = (info.get("input") or {}).get(sec) or {}
-                        if isinstance(sec_dict, dict):
-                            ordered_keys.extend(str(x) for x in sec_dict.keys())
             control_modes = ("randomize", "fixed", "increment", "decrement")
             widget_meta_names = {
                 str(inp.get("name")).strip()
                 for inp in nd_inputs_list
                 if isinstance(inp, dict) and inp.get("widget") and str(inp.get("name") or "").strip()
             }
+            widget_scalar_types = ("INT", "FLOAT", "STRING", "BOOLEAN", "COMBO")
+
+            def _is_widget_key(key_name: str, spec_map: dict[str, Any]) -> bool:
+                if key_name in widget_meta_names:
+                    return True
+                if not spec_map or key_name not in spec_map:
+                    return True
+                spec = spec_map.get(key_name)
+                if not isinstance(spec, (list, tuple)) or not spec:
+                    return True
+                first = spec[0]
+                if isinstance(first, (list, tuple)):
+                    return True
+                if isinstance(first, str):
+                    return first.strip().upper() in widget_scalar_types
+                return False
+
+            ordered_keys: list[str] = []
+            if isinstance(info, dict):
+                inp_order = info.get("input_order") or {}
+                inp_specs = info.get("input") if isinstance(info.get("input"), dict) else {}
+                for sec in ("required", "optional"):
+                    sec_dict = inp_specs.get(sec) if isinstance(inp_specs.get(sec), dict) else {}
+                    sec_order = inp_order.get(sec)
+                    if isinstance(sec_order, list):
+                        raw_sec_keys = [str(x) for x in sec_order]
+                    elif sec_dict:
+                        raw_sec_keys = [str(x) for x in sec_dict.keys()]
+                    else:
+                        raw_sec_keys = []
+                    for k_name in raw_sec_keys:
+                        if _is_widget_key(k_name, sec_dict):
+                            ordered_keys.append(k_name)
 
             def _skip_seed_control_if_present(idx: int) -> int:
                 if idx < len(wvals) and wvals[idx] in control_modes:
                     return idx + 1
                 return idx
 
-            def _consume_linked_widget_slot(key_name: str, idx: int) -> int:
+            def _consume_linked_widget_slot(key_name: str, idx: int) -> tuple[int, bool]:
                 # ComfyUI UI workflows often retain the widget value and trailing control_after_generate
                 # token in `widgets_values` even after `seed` / `noise_seed` is converted to a linked input.
                 if idx >= len(wvals):
-                    return idx
+                    return idx, False
                 if key_name in ("seed", "noise_seed"):
                     if wvals[idx] in control_modes:
-                        return idx + 1
+                        return idx + 1, True
                     if idx + 1 < len(wvals) and wvals[idx + 1] in control_modes:
-                        return idx + 2
+                        return idx + 2, True
                     if key_name in widget_meta_names:
-                        return idx + 1
-                    return idx
+                        return idx + 1, False
+                    return idx, False
                 if key_name in widget_meta_names:
-                    return idx + 1
-                return idx
+                    return idx + 1, False
+                return idx, False
 
             if ordered_keys:
                 w_idx = 0
+                consumed_seed_control = False
                 for key_name in ordered_keys:
+                    if key_name == "control_after_generate" and consumed_seed_control:
+                        consumed_seed_control = False
+                        continue
+                    consumed_seed_control = False
                     if w_idx >= len(wvals):
                         break
                     if key_name in linked_names:
-                        w_idx = _consume_linked_widget_slot(key_name, w_idx)
+                        w_idx, consumed_seed_control = _consume_linked_widget_slot(key_name, w_idx)
                         continue
                     val = wvals[w_idx]
                     w_idx += 1
@@ -1542,6 +1669,7 @@ def convert_comfyui_ui_to_api(
                         if wvals[w_idx] == "randomize":
                             inputs_out[key_name] = int(seed if seed is not None else random.randint(1, 2**31 - 1))
                         w_idx += 1
+                        consumed_seed_control = True
             else:
                 # Fallback without `object_info`: walk widget inputs in order, skipping linked slots
                 # and trailing `randomize`/`fixed`/`increment`/`decrement` placeholders after seed widgets.
@@ -1551,11 +1679,16 @@ def convert_comfyui_ui_to_api(
                     if isinstance(inp, dict) and inp.get("widget") and str(inp.get("name") or "").strip()
                 ]
                 w_idx = 0
+                consumed_seed_control = False
                 for key_name in all_widget_keys:
+                    if key_name == "control_after_generate" and consumed_seed_control:
+                        consumed_seed_control = False
+                        continue
+                    consumed_seed_control = False
                     if w_idx >= len(wvals):
                         break
                     if key_name in linked_names:
-                        w_idx = _consume_linked_widget_slot(key_name, w_idx)
+                        w_idx, consumed_seed_control = _consume_linked_widget_slot(key_name, w_idx)
                         continue
                     val = wvals[w_idx]
                     w_idx += 1
@@ -1567,6 +1700,7 @@ def convert_comfyui_ui_to_api(
                             if wvals[w_idx] == "randomize":
                                 inputs_out[key_name] = int(seed if seed is not None else random.randint(1, 2**31 - 1))
                             w_idx = _skip_seed_control_if_present(w_idx)
+                            consumed_seed_control = True
         api_prompt[nid] = {"class_type": ntype, "inputs": inputs_out}
     return api_prompt
 
@@ -1587,6 +1721,7 @@ def inject_comfyui_prompt_and_refs(
     graph: dict[str, Any] = json.loads(json.dumps(api_prompt))
     refs = list(uploaded_ref_names or [])
     pos_nodes: list[str] = []
+    neg_roots: list[str] = []
 
     for node in graph.values():
         if not isinstance(node, dict):
@@ -1600,6 +1735,8 @@ def inject_comfyui_prompt_and_refs(
                 pos_nodes.append(str(inps["positive"][0]))
             elif isinstance(inps.get("guider"), list) and inps["guider"]:
                 pos_nodes.append(str(inps["guider"][0]))
+            if isinstance(inps.get("negative"), list) and inps["negative"]:
+                neg_roots.append(str(inps["negative"][0]))
         if seed is not None:
             if "seed" in inps and isinstance(inps["seed"], (int, float)) and not isinstance(inps["seed"], bool):
                 inps["seed"] = int(seed)
@@ -1626,20 +1763,59 @@ def inject_comfyui_prompt_and_refs(
         elif str(target.get("class_type") or "") == "CLIPTextEncode":
             t_inps["text"] = instruction
             return True
-        # Walk upstream through intermediate conditioning/guidance/text nodes (e.g. FluxGuidance, BasicGuider, ControlNetApply)
-        for link_key in ("conditioning", "positive", "guider", "conditioning_1", "cond", "text"):
+        # Walk upstream through intermediate conditioning/guidance/text nodes (e.g. FluxGuidance, BasicGuider, ControlNetApply, ConditioningConcat)
+        for link_key in ("conditioning", "positive", "guider", "conditioning_1", "conditioning_2", "conditioning_to", "conditioning_from", "cond", "text"):
             link_val = t_inps.get(link_key)
             if isinstance(link_val, list) and link_val:
                 if _patch_upstream_prompt(str(link_val[0]), visited):
                     return True
         return False
 
+    def _collect_upstream(start_ids: list[str], link_keys: tuple[str, ...]) -> set[str]:
+        reached: set[str] = set()
+        stack = [sid for sid in start_ids if sid]
+        while stack and len(reached) <= 256:
+            cur = stack.pop()
+            if not cur or cur in reached:
+                continue
+            reached.add(cur)
+            target = graph.get(cur)
+            if not isinstance(target, dict):
+                continue
+            t_inps = target.get("inputs")
+            if not isinstance(t_inps, dict):
+                continue
+            for lk in link_keys:
+                lv = t_inps.get(lk)
+                if isinstance(lv, list) and lv:
+                    nxt = str(lv[0])
+                    if nxt and nxt not in reached:
+                        stack.append(nxt)
+        return reached
+
     patched_prompt = False
     for pn in pos_nodes:
         if _patch_upstream_prompt(pn, set()):
             patched_prompt = True
     if not patched_prompt:
-        for node in graph.values():
+        pos_reachable = _collect_upstream(
+            pos_nodes,
+            ("conditioning", "positive", "guider", "conditioning_1", "conditioning_2", "conditioning_to", "conditioning_from", "cond", "text"),
+        )
+        for pid in pos_reachable:
+            pnode = graph.get(pid)
+            if isinstance(pnode, dict) and isinstance(pnode.get("inputs"), dict):
+                nv = pnode["inputs"].get("negative")
+                if isinstance(nv, list) and nv:
+                    neg_roots.append(str(nv[0]))
+        neg_reachable = _collect_upstream(
+            neg_roots,
+            ("conditioning", "negative", "conditioning_1", "conditioning_2", "conditioning_to", "conditioning_from", "cond", "text"),
+        )
+        neg_only_nodes = neg_reachable - pos_reachable
+        for nid, node in graph.items():
+            if str(nid) in neg_only_nodes:
+                continue
             if isinstance(node, dict) and str(node.get("class_type") or "") == "CLIPTextEncode":
                 inps = node.get("inputs")
                 if isinstance(inps, dict) and ("text" not in inps or isinstance(inps["text"], str)):
@@ -1666,10 +1842,13 @@ def filter_safe_comfyui_workflow_paths(raw_items: Any) -> list[str]:
         return out
     for item in raw_items:
         name = item.get("path") if isinstance(item, dict) else str(item or "")
-        clean = str(name or "").strip().replace("\\", "/")
+        raw_str = str(name or "")
+        if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_str):
+            continue
+        clean = raw_str.strip().replace("\\", "/")
         if not clean or not clean.lower().endswith(".json"):
             continue
-        if clean.startswith("/") or ".." in clean.split("/") or any(ch in clean for ch in ("?", "#", "\x00", "%")):
+        if clean.startswith("/") or ".." in clean.split("/") or any(ch in clean for ch in ("?", "#", "\x00", "%", ":")):
             continue
         out.append(clean)
     return out

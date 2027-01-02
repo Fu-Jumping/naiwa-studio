@@ -18,8 +18,8 @@ ASSETS_DIR = REPO_ROOT / "assets"
 LOCAL_DIR = REPO_ROOT / "_local"
 PHOSPHOR_CSS = REPO_ROOT / "app" / "web" / "vendor" / "phosphor" / "regular" / "style.css"
 
-MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\r\n]+)\)")
-MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(([^)\r\n]+)\)")
+MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(((?:[^()\r\n]|\([^()\r\n]*\))+)\)")
+MD_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(((?:[^()\r\n]|\([^()\r\n]*\))+)\)")
 MD_REF_RE = re.compile(r"^\s*\[[^\]]+\]:\s*(\S+)", re.MULTILINE)
 HTML_ATTR_RE = re.compile(r"<(?:img|a)\b[^>]*?\b(?:src|href)\s*=\s*([\"'])(.*?)\1", re.IGNORECASE | re.DOTALL)
 HTML_IMG_SRC_RE = re.compile(r"<img\b[^>]*?\bsrc\s*=\s*([\"'])(.*?)\1", re.IGNORECASE | re.DOTALL)
@@ -108,13 +108,11 @@ def _clean_link_target(raw: str) -> str:
     return target.split("#", 1)[0].split("?", 1)[0].strip()
 
 
-def _iter_repo_files() -> list[Path]:
-    ignored_roots = {
+def _is_skipped_repo_path(rel_parts: tuple[str, ...], *, is_tracked: bool = False) -> bool:
+    root_only_ignored = {
         ".git",
         "_local",
         "node_modules",
-        "__pycache__",
-        ".pytest_cache",
         "build",
         "dist",
         ".venv",
@@ -122,40 +120,55 @@ def _iter_repo_files() -> list[Path]:
         ".idea",
         ".vscode",
     }
-
-    def _is_skipped(rel_parts: tuple[str, ...]) -> bool:
-        for part in rel_parts:
-            if part in ignored_roots:
-                return True
-            if part in (".env", ".env.local") or (part.startswith(".env.") and part.endswith(".local")):
-                return True
+    nested_ignored = {
+        "__pycache__",
+        ".pytest_cache",
+    }
+    if not rel_parts:
         return False
+    if not is_tracked and rel_parts[0] in root_only_ignored:
+        return True
+    for part in rel_parts:
+        if part in nested_ignored:
+            return True
+        if part in (".env", ".env.local") or (part.startswith(".env.") and part.endswith(".local")):
+            return True
+    return False
 
-    res = subprocess.run(
-        ["git", "ls-files", "-z", "-co", "--exclude-standard"],
+
+def _iter_repo_files() -> list[Path]:
+    tracked_res = subprocess.run(
+        ["git", "ls-files", "-z"],
         cwd=REPO_ROOT,
         capture_output=True,
         check=False,
     )
-    if res.returncode == 0:
+    untracked_res = subprocess.run(
+        ["git", "ls-files", "-z", "-o", "--exclude-standard"],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        check=False,
+    )
+    if tracked_res.returncode == 0 and untracked_res.returncode == 0:
         files: list[Path] = []
         seen: set[Path] = set()
-        for raw_rel in res.stdout.split(b"\x00"):
-            if not raw_rel:
-                continue
-            rel_str = raw_rel.decode("utf-8", errors="surrogateescape")
-            p = REPO_ROOT / rel_str
-            if not p.is_file():
-                continue
-            try:
-                rel_parts = p.relative_to(REPO_ROOT).parts
-            except ValueError:
-                continue
-            if _is_skipped(rel_parts):
-                continue
-            if p not in seen:
-                seen.add(p)
-                files.append(p)
+        for raw_out, is_tracked in ((tracked_res.stdout, True), (untracked_res.stdout, False)):
+            for raw_rel in raw_out.split(b"\x00"):
+                if not raw_rel:
+                    continue
+                rel_str = raw_rel.decode("utf-8", errors="surrogateescape")
+                p = REPO_ROOT / rel_str
+                if not p.is_file():
+                    continue
+                try:
+                    rel_parts = p.relative_to(REPO_ROOT).parts
+                except ValueError:
+                    continue
+                if _is_skipped_repo_path(rel_parts, is_tracked=is_tracked):
+                    continue
+                if p not in seen:
+                    seen.add(p)
+                    files.append(p)
         return sorted(files)
 
     files = []
@@ -163,10 +176,21 @@ def _iter_repo_files() -> list[Path]:
         if not path.is_file():
             continue
         rel_parts = path.relative_to(REPO_ROOT).parts
-        if _is_skipped(rel_parts):
+        if _is_skipped_repo_path(rel_parts, is_tracked=False):
             continue
         files.append(path)
     return sorted(files)
+
+
+_FENCE_OPEN_RE = re.compile(r"^[ \t]{0,3}(`{3,}|~{3,})(.*)$")
+
+
+def _strip_heading_inline_markdown(heading: str) -> str:
+    s = re.sub(r"\s+#+\s*$", "", heading)
+    s = re.sub(r"!\[([^\]]*)\]\((?:[^()\r\n]|\([^()\r\n]*\))+\)", r"\1", s)
+    s = re.sub(r"\[([^\]]*)\]\((?:[^()\r\n]|\([^()\r\n]*\))+\)", r"\1", s)
+    s = re.sub(r"`([^`]*)`", r"\1", s)
+    return s
 
 
 def _github_heading_slug(heading: str) -> str:
@@ -184,17 +208,25 @@ def _github_heading_slug(heading: str) -> str:
 def _collect_heading_slugs(md_text: str) -> set[str]:
     slugs: set[str] = set()
     counts: dict[str, int] = {}
-    in_code = False
+    fence_char: str | None = None
+    fence_len = 0
     for line in md_text.splitlines():
-        if line.strip().startswith("```"):
-            in_code = not in_code
+        if fence_char is not None:
+            if re.match(rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
+                fence_char = None
+                fence_len = 0
             continue
-        if in_code:
-            continue
+        m_open = _FENCE_OPEN_RE.match(line)
+        if m_open:
+            marker, info = m_open.group(1), m_open.group(2)
+            if not (marker[0] == "`" and "`" in info):
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
         m = re.match(r"^(#{1,6})\s+(.+?)\s*$", line)
         if not m:
             continue
-        base = _github_heading_slug(m.group(2))
+        base = _github_heading_slug(_strip_heading_inline_markdown(m.group(2)))
         idx = counts.get(base, 0)
         counts[base] = idx + 1
         slugs.add(base if idx == 0 else f"{base}-{idx}")
@@ -202,7 +234,25 @@ def _collect_heading_slugs(md_text: str) -> set[str]:
 
 
 def _strip_fenced_code(md_text: str) -> str:
-    return re.sub(r"```.*?```", "", md_text, flags=re.DOTALL)
+    out: list[str] = []
+    fence_char: str | None = None
+    fence_len = 0
+    for line in md_text.splitlines(keepends=True):
+        stripped_nl = line.rstrip("\r\n")
+        if fence_char is not None:
+            if re.match(rf"^[ \t]{{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", stripped_nl):
+                fence_char = None
+                fence_len = 0
+            continue
+        m_open = _FENCE_OPEN_RE.match(stripped_nl)
+        if m_open:
+            marker, info = m_open.group(1), m_open.group(2)
+            if not (marker[0] == "`" and "`" in info):
+                fence_char = marker[0]
+                fence_len = len(marker)
+                continue
+        out.append(line)
+    return "".join(out)
 
 
 def _extract_readme_images(md_text: str) -> list[str]:
@@ -229,22 +279,37 @@ class TestRepoHygiene(unittest.TestCase):
             res = _run_git("check-ignore", "-q", probe)
             self.assertEqual(res.returncode, 0, f"Expected git check-ignore to match '{probe}'")
 
-        status = _run_git("status", "--porcelain")
+        status = subprocess.run(
+            ["git", "status", "--porcelain=v1", "-z", "-uall"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            check=False,
+        )
         self.assertEqual(status.returncode, 0)
-        for line in status.stdout.splitlines():
-            if len(line) < 4:
+        tokens = status.stdout.split(b"\x00")
+        idx = 0
+        while idx < len(tokens):
+            rec = tokens[idx]
+            idx += 1
+            if not rec or len(rec) < 4:
                 continue
-            path_part = line[3:].strip().strip('"').replace("\\", "/")
-            if " -> " in path_part:
-                path_part = path_part.split(" -> ")[-1].strip('"')
-            self.assertFalse(path_part == "_local" or path_part.startswith("_local/"), f"_local leaked: {line}")
+            xy = rec[:2].decode("ascii", errors="replace")
+            path_part = rec[3:].decode("utf-8", errors="surrogateescape").replace("\\", "/")
+            paths_to_check = [path_part]
+            if ("R" in xy or "C" in xy) and idx < len(tokens):
+                orig_part = tokens[idx].decode("utf-8", errors="surrogateescape").replace("\\", "/")
+                idx += 1
+                paths_to_check.append(orig_part)
+            for p_norm in paths_to_check:
+                self.assertFalse(p_norm == "_local" or p_norm.startswith("_local/"), f"_local leaked: {xy} {p_norm}")
 
         ls_local = _run_git("ls-files", "_local")
         self.assertEqual(ls_local.stdout.strip(), "", f"_local has tracked files: {ls_local.stdout}")
 
     def test_zero_forbidden_scraped_references_in_tracked_files_and_history(self) -> None:
         binary_exts = {
-            ".png", ".jpg", ".jpeg", ".webp",
+            ".png", ".jpg", ".jpeg", ".webp", ".gif", ".avif", ".svgz",
+            ".mp4", ".webm",
             ".woff2", ".woff", ".ttf", ".ico", ".zip",
             ".pyc", ".exe", ".dll",
         }
@@ -586,6 +651,32 @@ class TestRepoHygiene(unittest.TestCase):
             self.assertTrue((web_dir / rel).is_file(), f"Missing split frontend asset: {rel}")
         self.assertFalse((web_dir / "app.js").exists(), "Legacy monolithic app/web/app.js should be removed")
         self.assertFalse((web_dir / "styles.css").exists(), "Legacy monolithic app/web/styles.css should be removed")
+
+    def test_hygiene_helpers_fences_parens_and_path_filtering(self) -> None:
+        md = (
+            "# Title [Link](docs/foo(1).md) and `code` ###\n"
+            "~~~~md\n"
+            "# Not A Heading\n"
+            "```\n"
+            "[bad](broken.md)\n"
+            "```\n"
+            "~~~~\n"
+            "See [guide](docs/guide(v2).md)\n"
+        )
+        slugs = _collect_heading_slugs(md)
+        self.assertIn("title-link-and-code", slugs)
+        self.assertNotIn("not-a-heading", slugs)
+        stripped = _strip_fenced_code(md)
+        self.assertNotIn("broken.md", stripped)
+        links = [m.group(1) for m in MD_LINK_RE.finditer(stripped)]
+        self.assertIn("docs/foo(1).md", links)
+        self.assertIn("docs/guide(v2).md", links)
+
+        self.assertTrue(_is_skipped_repo_path(("dist", "foo.js"), is_tracked=False))
+        self.assertFalse(_is_skipped_repo_path(("app", "dist", "foo.js"), is_tracked=False))
+        self.assertFalse(_is_skipped_repo_path(("dist", "foo.js"), is_tracked=True))
+        self.assertTrue(_is_skipped_repo_path(("app", "__pycache__", "x.pyc"), is_tracked=True))
+        self.assertTrue(_is_skipped_repo_path(("sub", ".env"), is_tracked=False))
 
 
 if __name__ == "__main__":

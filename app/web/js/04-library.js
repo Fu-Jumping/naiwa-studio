@@ -11,6 +11,14 @@
     if (countEl) countEl.textContent = `版本 ${runs.length}`;
     const rail = $("#version-strip");
     if (!rail) return;
+    const hadRailFocus = Boolean(document.activeElement && rail.contains(document.activeElement));
+    let prevRailIdx = -1;
+    if (hadRailFocus) {
+      const focusedBtn = document.activeElement.closest?.(".ver-thumb-btn");
+      if (focusedBtn) {
+        prevRailIdx = Array.from(rail.querySelectorAll(".ver-thumb-btn")).indexOf(focusedBtn);
+      }
+    }
     rail.textContent = "";
     const isDraft = Boolean(state.draftVersionSessionId && state.draftVersionSessionId === sess.id && runs.length > 0);
     const queuedRunIds = new Set(queuedJobRunIds.values());
@@ -67,13 +75,23 @@
       });
       rail.appendChild(btn);
     }
+
+    if (hadRailFocus && prevRailIdx >= 0) {
+      const nextBtns = rail.querySelectorAll(".ver-thumb-btn");
+      const targetIdx = Math.min(prevRailIdx, nextBtns.length - 1);
+      if (targetIdx >= 0) nextBtns[targetIdx]?.focus?.({ preventScroll: true });
+    }
   }
+
+  let lastHistoryRenderSig = "";
 
   function renderHistory() {
     const list = $("#history-list");
-    if (!list) return;
-    list.textContent = "";
-    sessions.forEach((sess) => {
+    if (!list) {
+      lastHistoryRenderSig = "";
+      return;
+    }
+    const rows = sessions.map((sess) => {
       const runs = Array.isArray(sess?.runs) ? sess.runs : [];
       const activeIdx = runs.length ? Math.max(0, Math.min(sess.activeRunIndex || 0, runs.length - 1)) : 0;
       const activeRun = runs[activeIdx] || runs[0] || { items: [] };
@@ -82,13 +100,25 @@
       const cover = runItems[0] ? getWorkDisplayUrl(runItems[0]) : safeAssetUrl(fallbackChar.thumb_path);
       const totalImgs = runs.reduce((acc, r) => acc + (Array.isArray(r?.items) ? r.items.length : 0), 0);
       const isCurrent = sess.id === state.activeSessionId;
+      return { sess, cover, totalImgs, isCurrent };
+    });
+    const sig = JSON.stringify(rows.map((r) => [r.sess.id, r.sess.title || "", r.cover, r.totalImgs, r.isCurrent]));
+    if (sig === lastHistoryRenderSig && list.childElementCount === rows.length) return;
+    lastHistoryRenderSig = sig;
+
+    const focusedSid = document.activeElement && list.contains(document.activeElement)
+      ? (document.activeElement.closest?.(".history-item")?.dataset?.sessionId || null)
+      : null;
+
+    list.textContent = "";
+    rows.forEach(({ sess, cover, totalImgs, isCurrent }) => {
       const btn = document.createElement("button");
       btn.type = "button";
       btn.className = `history-item${isCurrent ? " active" : ""}`;
       btn.dataset.sessionId = sess.id;
       btn.setAttribute("role", "listitem");
       if (isCurrent) btn.setAttribute("aria-current", "true");
-      btn.innerHTML = `<img class="history-thumb" src="${escHtml(cover)}" alt="" /><span class="history-title">${escHtml(sess.title)}</span><span class="history-runs">×${totalImgs}</span>`;
+      btn.innerHTML = `<img class="history-thumb" src="${escHtml(cover)}" alt="" loading="lazy" /><span class="history-title">${escHtml(sess.title)}</span><span class="history-runs">×${totalImgs}</span>`;
       btn.addEventListener("click", () => {
         if (state.activeSessionId === sess.id) {
           switchView("studio");
@@ -104,6 +134,11 @@
       });
       list.appendChild(btn);
     });
+
+    if (focusedSid) {
+      const target = Array.from(list.querySelectorAll(".history-item")).find((el) => el.dataset.sessionId === focusedSid);
+      target?.focus?.({ preventScroll: true });
+    }
   }
 
   function applyComposerParams(src, { resetOtherMode = false } = {}) {
@@ -545,6 +580,13 @@
 
     const popGrid = $("#popover-char-grid");
     const wbGrid = $("#wb-char-grid");
+    const activeEl = document.activeElement;
+    const focusedPopCharId = activeEl && popGrid && popGrid.contains(activeEl)
+      ? (activeEl.closest?.("[data-char-id]")?.dataset?.charId || null)
+      : null;
+    const focusedWbCharId = activeEl && wbGrid && wbGrid.contains(activeEl)
+      ? (activeEl.closest?.("[data-char-id]")?.dataset?.charId || null)
+      : null;
     if (popGrid) popGrid.textContent = "";
     if (wbGrid) wbGrid.textContent = "";
 
@@ -556,6 +598,7 @@
         const pBtn = document.createElement("button");
         pBtn.type = "button";
         pBtn.className = "pop-char-btn";
+        pBtn.dataset.charId = ch.id;
         pBtn.setAttribute("aria-pressed", String(selected));
         pBtn.innerHTML = `<img class="chip-thumb" src="${escHtml(thumbSrc)}" alt="" /><span>${escHtml(ch.name)}</span>`;
         pBtn.addEventListener("click", () => toggleChar(ch.id));
@@ -566,6 +609,7 @@
         const wBtn = document.createElement("button");
         wBtn.type = "button";
         wBtn.className = "wb-char-btn";
+        wBtn.dataset.charId = ch.id;
         wBtn.setAttribute("aria-pressed", String(selected));
         wBtn.title = ch.name;
         wBtn.innerHTML = `<img src="${escHtml(thumbSrc)}" alt="" /><span>${escHtml(ch.name)}</span>`;
@@ -573,6 +617,14 @@
         wbGrid.appendChild(wBtn);
       }
     });
+
+    if (focusedPopCharId && popGrid) {
+      const target = Array.from(popGrid.querySelectorAll("[data-char-id]")).find((el) => el.dataset.charId === focusedPopCharId);
+      target?.focus?.({ preventScroll: true });
+    } else if (focusedWbCharId && wbGrid) {
+      const target = Array.from(wbGrid.querySelectorAll("[data-char-id]")).find((el) => el.dataset.charId === focusedWbCharId);
+      target?.focus?.({ preventScroll: true });
+    }
 
     const wf = $("#works-char-filter");
     if (wf) {
@@ -737,6 +789,7 @@
               state.inspectSheetCharId = null;
               if ($("#sheet-dialog")?.open) closeDialogSmooth($("#sheet-dialog"));
             }
+            lastMultiStageSig = "";
             lastWorksRenderSig = "";
             renderAssetsView();
             renderCharacterSelectors();
@@ -949,20 +1002,20 @@
             <span>${escHtml(isVid ? (w.item.resolution || w.ratio || w.sess?.ratio || "") : (w.ratio || w.sess?.ratio || ""))} · ${escHtml(w.sess?.title || "")}</span>
           </div>
           <div class="work-card-actions">
-            ${isVid ? "" : `<button type="button" class="icon-btn icon-btn-sm" data-work-video="${escHtml(w.id)}" title="${isRerolling ? "该作品正在重抽中，完成后可操作" : "生成视频/动图"}" aria-label="生成视频/动图"${isRerolling ? " disabled" : ""}><i class="ph ph-film-strip" aria-hidden="true"></i></button>`}
-            <button type="button" class="icon-btn icon-btn-sm${hasCap ? " has-caption" : ""}" data-work-caption="${escHtml(w.id)}" title="${isRerolling ? "该作品正在重抽中，完成后可操作" : "后期配字"}" aria-label="后期配字"${isRerolling ? " disabled" : ""}>
+            ${isVid ? "" : `<button type="button" class="icon-btn icon-btn-sm" data-work-video="${escHtml(w.id)}" title="${isRerolling ? "该作品正在重抽中，完成后可操作" : "生成视频/动图"}" aria-label="生成视频/动图 ${escHtml(w.charName)}"${isRerolling ? " disabled" : ""}><i class="ph ph-film-strip" aria-hidden="true"></i></button>`}
+            <button type="button" class="icon-btn icon-btn-sm${hasCap ? " has-caption" : ""}" data-work-caption="${escHtml(w.id)}" title="${isRerolling ? "该作品正在重抽中，完成后可操作" : "后期配字"}" aria-label="后期配字 ${escHtml(w.charName)}"${isRerolling ? " disabled" : ""}>
               <i class="ph ph-text-t" aria-hidden="true"></i>
             </button>
-            <button type="button" class="icon-btn icon-btn-sm${w.item.starred ? " starred" : ""}" data-work-star="${escHtml(w.id)}" title="收藏" aria-label="收藏">
+            <button type="button" class="icon-btn icon-btn-sm${w.item.starred ? " starred" : ""}" data-work-star="${escHtml(w.id)}" title="收藏" aria-label="收藏 ${escHtml(w.charName)}" aria-pressed="${String(!!w.item.starred)}">
               <i class="ph ph-star" aria-hidden="true"></i>
             </button>
-            <button type="button" class="icon-btn icon-btn-sm" data-work-reuse="${escHtml(w.id)}" title="同款再创作" aria-label="同款再创作">
+            <button type="button" class="icon-btn icon-btn-sm" data-work-reuse="${escHtml(w.id)}" title="同款再创作" aria-label="同款再创作 ${escHtml(w.charName)}">
               <i class="ph ph-sparkle" aria-hidden="true"></i>
             </button>
-            <a class="icon-btn icon-btn-sm${dlInfo.href ? "" : " disabled"}" ${dlInfo.href ? `href="${escHtml(dlInfo.href)}" download="${escHtml(dlInfo.filename)}"` : 'aria-disabled="true"'} title="${escHtml(dlInfo.label)}" aria-label="${escHtml(dlInfo.label)}">
+            <a class="icon-btn icon-btn-sm${dlInfo.href ? "" : " disabled"}" ${dlInfo.href ? `href="${escHtml(dlInfo.href)}" download="${escHtml(dlInfo.filename)}"` : 'aria-disabled="true"'} title="${escHtml(dlInfo.label)}" aria-label="${escHtml(dlInfo.label)} ${escHtml(w.charName)}">
               <i class="ph ph-download-simple" aria-hidden="true"></i>
             </a>
-            <button type="button" class="icon-btn icon-btn-sm" data-work-del="${escHtml(w.id)}" title="删除" aria-label="删除">
+            <button type="button" class="icon-btn icon-btn-sm" data-work-del="${escHtml(w.id)}" title="删除" aria-label="删除 ${escHtml(w.charName)}">
               <i class="ph ph-trash" aria-hidden="true"></i>
             </button>
           </div>

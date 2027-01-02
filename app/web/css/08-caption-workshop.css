@@ -1432,12 +1432,6 @@ input.cap-hue-range::-moz-range-thumb {
   overscroll-behavior: contain;
 }
 
-.toast-region > .toast-card.is-stacked {
-  position: static;
-  inset: auto;
-  translate: none;
-}
-
 /* Keep visible #studio-error-card clear below the top-right Toast lane when both appear together */
 .studio-error-card {
   transition: margin-block-start 160ms ease-out;
@@ -1453,10 +1447,6 @@ body:not(:has(dialog[open])):has(#app-toast:is(:popover-open, .\:popover-open):h
 
 body:not(:has(dialog[open])):has(#app-toast:is(:popover-open, .\:popover-open):has(.toast-stack-item:nth-child(2))) .studio-error-card:not([hidden]) {
   margin-block-start: 168px;
-}
-
-.settings-save-bar {
-  flex-wrap: wrap;
 }
 
 .inline-switch-chip.key-check-all-chip {

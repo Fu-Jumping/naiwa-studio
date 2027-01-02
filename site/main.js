@@ -341,8 +341,8 @@
     currentGalleryIndex = ((index % GALLERY.length) + GALLERY.length) % GALLERY.length;
     updateLightboxContent();
     if (!lightbox.open) {
-      lockPageScroll();
       lightbox.showModal();
+      lockPageScroll();
     }
   }
 
@@ -426,6 +426,7 @@
       setPreview(idx, false);
     });
     btn.addEventListener("keydown", function (ev) {
+      if (ev.altKey || ev.ctrlKey || ev.metaKey) return;
       if (ev.key === "ArrowRight") {
         ev.preventDefault();
         setPreview(idx + 1, true);
@@ -501,6 +502,8 @@
           ev.preventDefault();
           first.focus();
         }
+      } else if (ev.altKey || ev.ctrlKey || ev.metaKey) {
+        return;
       } else if (ev.key === "ArrowRight") {
         ev.preventDefault();
         stepLightbox(1);

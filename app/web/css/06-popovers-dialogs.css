@@ -32,8 +32,6 @@
 }
 
 [popover].compact-popover { inline-size: min(240px, calc(100dvw - 24px)); }
-[popover].ratio-popover { inline-size: min(248px, calc(100dvw - 24px)); }
-[popover].count-popover { inline-size: min(204px, calc(100dvw - 24px)); }
 [popover].bundle-popover { inline-size: min(296px, calc(100dvw - 24px)); }
 [popover].outfit-popover { inline-size: min(400px, calc(100dvw - 24px)); }
 
@@ -97,6 +95,8 @@
     margin: 6px 0 0 0;
     position-area: block-end span-inline-start;
     position-try-fallbacks: flip-block, flip-inline;
+  }
+  [popover].wb-popover:not(.outfit-popover) {
     inline-size: min(308px, calc(100dvw - 24px));
   }
 }
@@ -647,7 +647,24 @@ dialog.app-dialog[open] {
   padding: 10px;
 }
 
-.detail-preview-stage { padding: 14px; }
+.detail-preview-stage {
+  padding: 14px;
+  gap: 10px;
+}
+
+.detail-video-status-banner {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  max-inline-size: 100%;
+  padding: 6px 12px;
+  border-radius: 10px;
+  background: rgba(15, 23, 42, 0.82);
+  color: #ffffff;
+  font-size: 12.5px;
+}
 
 .post-preview-frame {
   position: relative;
@@ -952,7 +969,15 @@ dialog.app-dialog[open] {
   align-items: center;
   justify-content: flex-end;
   gap: 8px;
-  flex-shrink: 0;
+  flex: 0 1 auto;
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+@media (max-width: 480px) {
+  .settings-row-actions {
+    justify-content: flex-start;
+  }
 }
 
 .settings-sub-group {
@@ -1159,6 +1184,7 @@ dialog.app-dialog[open] {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-inline-size: 0;
 }
 
 .vgen-section {
@@ -1171,9 +1197,15 @@ dialog.app-dialog[open] {
 
 .vgen-warn-row {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+}
+
+.vgen-warn-row .mini-action-btn {
+  flex-shrink: 0;
+  white-space: nowrap;
 }
 
 .vgen-media-section {
@@ -1357,6 +1389,11 @@ dialog.app-dialog[open] {
   gap: 8px;
 }
 
+#detail-clip-gif-box .native-select-compact {
+  inline-size: auto;
+  min-inline-size: 92px;
+}
+
 .clip-field {
   display: inline-flex;
   align-items: center;
@@ -1377,9 +1414,13 @@ dialog.app-dialog[open] {
 
 @media (max-width: 720px) {
   .vgen-grid-2,
-  .vgen-motion-grid,
+  .vgen-motion-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
   .mini-seg-4 {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+    border-radius: 16px;
   }
 }
 
@@ -1566,7 +1607,6 @@ dialog.app-dialog[open] {
   font-size: 12.5px;
 }
 
-.key-manager-meta,
 .utility-list-meta {
   display: flex;
   flex-direction: column;
@@ -1576,7 +1616,6 @@ dialog.app-dialog[open] {
   overflow-wrap: anywhere;
 }
 
-.key-manager-actions,
 .utility-list-actions {
   display: flex;
   align-items: center;

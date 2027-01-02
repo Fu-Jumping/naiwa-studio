@@ -37,7 +37,9 @@ jobs:
         with:
           python-version: "3.12"
           cache: "pip"
-          cache-dependency-path: requirements.txt
+          cache-dependency-path: |
+            requirements.txt
+            requirements-desktop.txt
 
       - name: Install dependencies (Linux)
         if: runner.os == 'Linux'
@@ -68,7 +70,7 @@ jobs:
       - name: Static syntax checks
         run: |
           python -m compileall -q app tests tools start.py desktop.py build_desktop.py
-          python -c "import glob,subprocess,sys; files=sorted(glob.glob('app/web/js/*.js')); sys.exit(max([subprocess.call(['node','--check',f]) for f in files] or [1]))"
+          python -c "import glob,subprocess,sys; files=sorted(glob.glob('app/web/js/*.js'))+['site/main.js']; sys.exit(1 if (not files or any(subprocess.call(['node','--check',f]) != 0 for f in files)) else 0)"
 
       - name: Run full test suite
         run: python -m unittest discover -s tests -v

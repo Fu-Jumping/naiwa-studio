@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import colorsys
 from dataclasses import dataclass, field, replace
+import logging
 import math
 from pathlib import Path
 import re
@@ -26,8 +27,10 @@ from typing import Any
 
 from app.presets_loader import PresetBundle
 
+_log = logging.getLogger("naiwa.prompt_compiler")
+
 SCENE_LOCATION_KEYWORDS: tuple[str, ...] = (
-    "便利店", "地铁", "海边", "雪地", "超市", "后厨", "厨房", "咖啡", "咖啡馆", "咖啡座", "湖面", "湖畔",
+    "便利店", "地铁", "海边", "雪地", "超市", "后厨", "厨房", "咖啡馆", "咖啡座", "湖面", "湖畔",
     "街头", "街角", "教室", "工位", "办公室", "走廊", "公园", "山坡", "草坡", "草地", "屋檐",
     "车厢", "火锅", "餐馆", "拉面", "拉面摊", "书桌", "桌面", "卧室", "阳台", "露营", "营地", "篝火",
     "公交", "站台", "石桥", "小桥", "江南", "温泉", "森林", "林地", "操场", "图书馆", "书阁", "沙漠", "雪山",
@@ -37,7 +40,7 @@ SCENE_LOCATION_KEYWORDS: tuple[str, ...] = (
     "甜品店", "书店", "面包铺", "医院", "学校", "教堂", "古堡", "草原", "麦田", "泳池", "飞机",
     "火车", "舞台", "雪道", "滑雪场", "网吧", "游艇", "木栈道", "栈桥", "展墙", "展台", "展示台",
     "画廊", "山巅", "崖畔", "悬崖", "海浪", "礁石", "山丘", "雨巷", "灯塔", "拱门", "壁龛",
-    "河湾", "村庄", "标本", "小径", "长椅", "小院", "柜台", "沙发",
+    "河湾", "村庄", "小径", "长椅", "小院", "柜台", "沙发",
     "十字路口", "路口", "街道", "马路", "路灯", "广场", "小巷",
 )
 
@@ -48,7 +51,6 @@ EXPLICIT_NIGHT_KEYWORDS: tuple[str, ...] = (
 AMBIENT_NIGHT_KEYWORDS: tuple[str, ...] = (
     "星空", "繁星", "月光", "夜空", "夜景", "篝火", "极光", "银河", "烟花", "路灯", "霓虹",
 )
-NIGHT_LIGHTING_KEYWORDS: tuple[str, ...] = EXPLICIT_NIGHT_KEYWORDS + AMBIENT_NIGHT_KEYWORDS
 
 SUNSET_LIGHTING_KEYWORDS: tuple[str, ...] = (
     "傍晚", "黄昏", "日落", "夕阳", "晚霞", "暮色",
@@ -60,7 +62,6 @@ EXPLICIT_DAY_KEYWORDS: tuple[str, ...] = (
 AMBIENT_DAY_KEYWORDS: tuple[str, ...] = (
     "晴朗", "阳光明媚", "阳光", "日光",
 )
-DAY_LIGHTING_KEYWORDS: tuple[str, ...] = EXPLICIT_DAY_KEYWORDS + AMBIENT_DAY_KEYWORDS
 
 WEATHER_KEYWORDS: tuple[str, ...] = (
     "暴雨", "大雨", "小雨", "下雨", "雨夜", "暴雪", "大雪", "飘雪", "下雪", "雪夜", "雷雨", "大雾", "阴天",
@@ -104,15 +105,6 @@ OIL_FACE_SOFTENING_STYLES: frozenset[str] = frozenset({"baroque_chiaroscuro", "i
 OIL_FACE_SOFTENING_CLAUSE = (
     "背景与环境展现古典油画笔触肌理，主角身躯与面部采用柔和平滑的绘本平涂哑光粉彩质地，保持简洁软萌卡通玩偶神态；"
 )
-FLAT_MEDIA_STYLES = {
-    "shuimo_ink", "ukiyoe_woodblock", "risograph_zine",
-    "luminous_watercolor", "cyanotype_blueprint", "art_nouveau_litho", "pixel_16bit",
-}
-NON_PHOTO_MATERIAL_STYLES = {
-    "impressionist_oil", "shuimo_ink", "ukiyoe_woodblock", "risograph_zine", "needle_felt_craft",
-    "luminous_watercolor", "baroque_chiaroscuro", "cyanotype_blueprint",
-    "art_nouveau_litho", "clay_stopmotion", "pixel_16bit",
-}
 EARED_CHAR_IDS: frozenset[str] = frozenset({"naimao", "naigou", "naishu"})
 EARLESS_CHAR_IDS: frozenset[str] = frozenset({"naiwa", "xiaonaiwa", "naidan", "naidou", "naifen"})
 
@@ -164,71 +156,107 @@ _ABSTRACT_HOLD_OBJECT = r"(?!希望|梦想|期待|幻想|心态|想法|侥幸|�
 _VALID_CREATION_TYPES = frozenset({"scene", "sticker"})
 _VALID_STYLE_MODES = frozenset({"world", "custom", "ref"})
 _VALID_GEN_MODES = frozenset({"single", "batch", "group"})
+_NEG_GUARD = (
+    r"(?<![不没未无])(?:(?<!别)|(?<=特别))"
+    r"(?<!没有)(?<!不想)(?<!不要)(?<!不能)(?<!不会)(?<!不用)(?<!没用)(?<!别用)(?<!未用)"
+    r"(?<!不想用)(?<!不要用)(?<!没有用)(?<!不能用)(?<!不会用)"
+)
+_CLAUSE_BREAK_RE = re.compile(
+    r"[，,。；;！？!?、\n\r（）()：:]|但是|可是|不过|然而|而是|反而|却|(?<!不)但"
+)
+_STRONG_CLAUSE_NEG_RE = re.compile(
+    r"不要(?!紧|钱|命|脸)|(?<!无所)不能|不会(?!儿)|不想|不敢(?!相信|置信)"
+    r"|不用(?!说|担心|客气|慌|管(?![子道线口路理])|愁|急|怕|谢|提(?![着起前走来去供示醒出交升炼纯取]))"
+    r"|不愿(?:意)?|不必|不可(?:以)?|(?<![恨舍了怪由算顾巴免少耐急怨])不得(?!了|已)|不再|不准|不许|不允许|不该|不应该"
+    r"|没用|没能|没法|未用|未曾|切勿|请勿|禁止|严禁|拒绝|无需|无须|绝不|决不|而不是|而非"
+)
+_DIRECT_CLAUSE_NEG_RE = re.compile(
+    r"(?:没有|不是"
+    r"|(?<![迫忍情爱漫毫动小乐面义由禁免])不(?![停断少同错仅但只管论料愧凡俗朽亦紧慌知禁免时久远长短大小高矮胖瘦冷热]|用(?:说|担心|客气|慌|管(?![子道线口路理])|愁|急|怕|谢|提(?![着起前走来去供示醒出交升炼纯取])))"
+    r"|(?<![淹沉隐出吞埋覆])没(?![关事问错准落收顶人])"
+    r"|(?<![特告分区差性类级个送离道识辨判鉴甄])别(?![人致处样的墅院名称号具出开树离])"
+    r"|未(?![来必免尝知定婚满成])"
+    r"|勿)"
+)
+_PROHIBITION_NEG_WORDS = frozenset({"不要", "不能", "禁止", "严禁", "请勿", "切勿", "不允许", "不准", "不许"})
+_PROHIBITION_PREP_LEAD_RE = re.compile(r"(?:在|把|对|给|往|向|朝|从|于|将)$")
+_NEG_TAIL_ACTION_LEAD_RE = re.compile(
+    r"^(?:使用|用|拿|握|夹|举|高举|撑|打|捧|端|托|提|拎|抓|抱"
+    r"|双手|单手|两手|右手|左手|手里|手中|高高|紧紧|直接|再|去|把|以|靠|借"
+    r"|在(?!乎|意)|于|从(?!容)|往|向|朝|对着|对(?!劲|等|称|立)|给(?!力))"
+)
+_NEG_TAIL_ATTRIBUTIVE_RE = re.compile(
+    r"^(?:"
+    r"[^，,。；;！？!?]{0,8}的[^，,。；;！？!?]+"
+    r"|[^，,。；;！？!?]{1,8}(?<![原草雪平空湿工场营基当外内各陆田山沙泥盆高洼绿墓圣倒落跪])地(?:[^，,。；;！？!?]{0,4})?$"
+    r"|[^，,。；;！？!?]{1,8}(?:(?:之|以)后|(?<![身背脑门窗墙桌椅树车屋房前后左右上下])后)(?:[^，,。；;！？!?]{0,4})?$"
+    r")"
+)
+_HAND_PREFIX_NEG = r"(?<!双手)(?<!单手)(?<!两手)(?<!右手)(?<!左手)(?<!手里)(?<!手中)(?<!用)"
+_HOLD_ADVERB_NEG = r"(?<!高高)(?<!紧紧)(?<!开心)(?<!轻轻)(?<!稳稳)(?<!高高地)(?<!紧紧地)(?<!开心地)(?<!轻轻地)(?<!稳稳地)(?<!高)"
+_HOLD_OPT_PREFIX = (
+    r"(?:(?:用)?(?:双手|单手|两手|右手|左手|手里|手中)(?:高高地?|紧紧地?|开心地?|轻轻地?|稳稳地?)?"
+    rf"|{_HAND_PREFIX_NEG}(?:高高地?|紧紧地?|开心地?|轻轻地?|稳稳地?)"
+    rf"|{_HAND_PREFIX_NEG}{_HOLD_ADVERB_NEG})"
+)
+_WAVE_ADVERB_NEG = r"(?<!开心)(?<!欢快)(?<!热情)(?<!高兴)(?<!开心地)(?<!欢快地)(?<!热情地)(?<!高兴地)"
+_WAVE_OPT_PREFIX = (
+    r"(?:(?:开心地?|欢快地?|热情地?|高兴地?)(?:高高地?)?"
+    rf"|{_WAVE_ADVERB_NEG}(?:高高地?)"
+    rf"|{_WAVE_ADVERB_NEG}(?<!高高)(?<!高高地)(?<!高))"
+)
+_NON_PROP_BODY_PART_NEG = r"(?!双手|两手|双臂|一只手|右手|左手)"
+_CHOPSTICKS_RE = re.compile(
+    rf"{_NEG_GUARD}(?:(?:用)?(?:双手|单手|两手|右手|左手|手里|手中)(?:高高地?)?"
+    rf"|{_HAND_PREFIX_NEG}(?:高高地?)"
+    rf"|{_HAND_PREFIX_NEG}(?<!高高)(?<!高高地)(?<!高))"
+    r"(?:高举着|举着|举起|拿起|拿着|拿|握着|握|夹着|使用|(?<!使)用)[^，。；！？]{0,14}筷子"
+)
+_CHOPSTICKS_SHORT_RE = re.compile(
+    rf"{_NEG_GUARD}(?:使用|夹着)筷子"
+    rf"|{_NEG_GUARD}(?<!用)(?<!夹着)(?<!拿)(?<!拿着)(?<!拿起)(?<!握)(?<!握着)(?<!举着)(?<!举起)筷子(?=吃|夹|挑|嗦|捞)"
+)
+_UMBRELLA_HOLD_RE = re.compile(
+    rf"{_NEG_GUARD}(?:(?:手里|手中)|(?<!手里)(?<!手中))(?:撑着|打着)(?=[^，。；！？]{{0,8}}伞)"
+)
+_UMBRELLA_SHORT_RE = re.compile(rf"{_NEG_GUARD}打伞")
+_GENERAL_HOLD_RE = re.compile(
+    rf"{_NEG_GUARD}{_HOLD_OPT_PREFIX}"
+    rf"(?:(?:高举着|举着|举起){_NON_PROP_BODY_PART_NEG}|捧着|捧起|端着|端起|托着|托起|拿着|拿起|握着|握起|提着|提起|拎着|拎起|抓着|抓起|抱着{_ABSTRACT_HOLD_OBJECT}|抱起)"
+)
+_HIPS_RE = re.compile(rf"{_NEG_GUARD}(?:(?:双手|两手)|(?<!双手)(?<!两手))叉腰")
+_WAVE_RE = re.compile(
+    rf"{_NEG_GUARD}{_WAVE_OPT_PREFIX}(?:举手|(?:高举着|举着|举起)(?:双手|两手|双臂|一只手|右手|左手)|挥着手|挥手|招手|比心|鼓掌|拍手)"
+)
 
 ARMLESS_HAND_VERB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (
-        re.compile(r"(?:用)?(?:双手|单手|两手|右手|左手|手里|手中)?(?:高举着|举着|举起|拿起|拿着|拿|握着|握|夹着|使用|用)[^，。；！？]{0,14}筷子"),
-        "身旁放着筷子并低头凑近碗边",
-    ),
-    (
-        re.compile(r"(?:使用|夹着)筷子|筷子(?=吃|夹|挑|嗦|捞)"),
-        "身旁放着筷子并低头凑近碗边",
-    ),
-    (re.compile(r"(?<![不没别未无])(?:手里|手中)?(?:撑着|打着)(?=[^，。；！？]{0,8}伞)"), "身旁稳稳斜靠立着"),
-    (re.compile(r"(?<![不没别未无])打伞"), "头戴透明小雨帽且身旁斜靠着雨伞"),
-    (
-        re.compile(
-            r"(?:用)?(?:双手|单手|两手|右手|左手|手里|手中)?(?:高高地?|紧紧地?|开心地?|轻轻地?|稳稳地?)?"
-            rf"(?:高举着|举着|举起|捧着|捧起|端着|端起|托着|托起|拿着|拿起|握着|握起|提着|提起|拎着|拎起|抓着|抓起|抱着{_ABSTRACT_HOLD_OBJECT}|抱起)"
-        ),
-        "身旁紧挨着稳稳放着",
-    ),
-    (re.compile(r"(?:双手|两手)?叉腰"), "挺直光滑圆润身板"),
-    (re.compile(r"(?:开心地?|欢快地?|热情地?|高兴地?)?(?:高高地?)?(?:举手|挥着手|挥手|招手|比心|鼓掌|拍手)"), "欢快地微微侧倾圆润身子"),
+    (_CHOPSTICKS_RE, "身旁放着筷子并低头凑近碗边"),
+    (_CHOPSTICKS_SHORT_RE, "身旁放着筷子并低头凑近碗边"),
+    (_UMBRELLA_HOLD_RE, "身旁稳稳斜靠立着"),
+    (_UMBRELLA_SHORT_RE, "头戴透明小雨帽且身旁斜靠着雨伞"),
+    (_GENERAL_HOLD_RE, "身旁紧挨着稳稳放着"),
+    (_HIPS_RE, "挺直光滑圆润身板"),
+    (_WAVE_RE, "欢快地微微侧倾圆润身子"),
 )
 
 QUADRUPED_HAND_VERB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (
-        re.compile(r"(?:用)?(?:双手|单手|两手|右手|左手|手里|手中)?(?:高举着|举着|举起|拿起|拿着|拿|握着|握|夹着|使用|用)[^，。；！？]{0,14}筷子"),
-        "四足乖巧趴在碗边低头",
-    ),
-    (
-        re.compile(r"(?:使用|夹着)筷子|筷子(?=吃|夹|挑|嗦|捞)"),
-        "四足乖巧趴在碗边低头",
-    ),
-    (re.compile(r"(?<![不没别未无])(?:手里|手中)?(?:撑着|打着)(?=[^，。；！？]{0,8}伞)"), "头戴小雨帽且身旁地面稳稳斜靠着"),
-    (re.compile(r"(?<![不没别未无])打伞"), "头戴透明小雨帽且身旁地面稳稳斜靠着雨伞"),
-    (
-        re.compile(
-            r"(?:用)?(?:双手|单手|两手|右手|左手|手里|手中)?(?:高高地?|紧紧地?|开心地?|轻轻地?|稳稳地?)?"
-            rf"(?:高举着|举着|举起|捧着|捧起|端着|端起|托着|托起|拿着|拿起|握着|握起|提着|提起|拎着|拎起|抓着|抓起|抱着{_ABSTRACT_HOLD_OBJECT}|抱起)"
-        ),
-        "四足乖巧待在旁边，身前稳稳摆放着",
-    ),
-    (re.compile(r"(?:双手|两手)?叉腰"), "四足稳稳挺立"),
-    (re.compile(r"(?:开心地?|欢快地?|热情地?|高兴地?)?(?:高高地?)?(?:举手|挥着手|挥手|招手|比心|鼓掌|拍手)"), "四足乖巧坐好并轻抬小前爪互动"),
+    (_CHOPSTICKS_RE, "四足乖巧趴在碗边低头"),
+    (_CHOPSTICKS_SHORT_RE, "四足乖巧趴在碗边低头"),
+    (_UMBRELLA_HOLD_RE, "头戴小雨帽且身旁地面稳稳斜靠着"),
+    (_UMBRELLA_SHORT_RE, "头戴透明小雨帽且身旁地面稳稳斜靠着雨伞"),
+    (_GENERAL_HOLD_RE, "四足乖巧待在旁边，身前稳稳摆放着"),
+    (_HIPS_RE, "四足稳稳挺立"),
+    (_WAVE_RE, "四足乖巧坐好并轻抬小前爪互动"),
 )
 
 NON_BIPED_MIXED_HAND_VERB_RULES: tuple[tuple[re.Pattern[str], str], ...] = (
-    (
-        re.compile(r"(?:用)?(?:双手|单手|两手|右手|左手|手里|手中)?(?:高举着|举着|举起|拿起|拿着|拿|握着|握|夹着|使用|用)[^，。；！？]{0,14}筷子"),
-        "低头凑近碗边不用手",
-    ),
-    (
-        re.compile(r"(?:使用|夹着)筷子|筷子(?=吃|夹|挑|嗦|捞)"),
-        "低头凑近碗边",
-    ),
-    (re.compile(r"(?<![不没别未无])(?:手里|手中)?(?:撑着|打着)(?=[^，。；！？]{0,8}伞)"), "身旁地面稳稳斜靠着"),
-    (re.compile(r"(?<![不没别未无])打伞"), "头戴透明小雨帽且身旁地面稳稳斜靠着雨伞"),
-    (
-        re.compile(
-            r"(?:用)?(?:双手|单手|两手|右手|左手|手里|手中)?(?:高高地?|紧紧地?|开心地?|轻轻地?|稳稳地?)?"
-            rf"(?:高举着|举着|举起|捧着|捧起|端着|端起|托着|托起|拿着|拿起|握着|握起|提着|提起|拎着|拎起|抓着|抓起|抱着{_ABSTRACT_HOLD_OBJECT}|抱起)"
-        ),
-        "身旁紧挨着稳稳摆放着",
-    ),
-    (re.compile(r"(?:双手|两手)?叉腰"), "稳稳挺立"),
-    (re.compile(r"(?:开心地?|欢快地?|热情地?|高兴地?)?(?:高高地?)?(?:举手|挥着手|挥手|招手|比心|鼓掌|拍手)"), "欢快地凑近互动"),
+    (_CHOPSTICKS_RE, "低头凑近碗边不用手"),
+    (_CHOPSTICKS_SHORT_RE, "低头凑近碗边"),
+    (_UMBRELLA_HOLD_RE, "身旁地面稳稳斜靠着"),
+    (_UMBRELLA_SHORT_RE, "头戴透明小雨帽且身旁地面稳稳斜靠着雨伞"),
+    (_GENERAL_HOLD_RE, "身旁紧挨着稳稳摆放着"),
+    (_HIPS_RE, "稳稳挺立"),
+    (_WAVE_RE, "欢快地凑近互动"),
 )
 
 
@@ -271,7 +299,7 @@ class CompiledTask:
 
 
 _PROMPT_CTRL_CHARS_RE = re.compile(
-    r"[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ufeff]"
+    r"[\x00-\x08\x0e-\x1f\x7f-\x84\x86-\x9f\u00ad\u061c\u200b-\u200f\u202a-\u202e\u2060\u2066-\u2069\ud800-\udfff\ufeff]"
 )
 _PROMPT_LINE_BREAK_RE = re.compile(r"[ \t]*[\r\n\x0b\x0c\x85\u2028\u2029][ \t\r\n\x0b\x0c\x85\u2028\u2029]*|\t+")
 
@@ -411,8 +439,8 @@ def resolve_auto_scene(req: CompileRequest, presets: PresetBundle) -> tuple[str,
     """
     scene_text_raw = _opt_str(req.scene_text, "scene_text")
     raw_text = _sanitize_prompt_text(scene_text_raw)
-    creation_type = _opt_str(req.creation_type, "creation_type", "scene") or "scene"
-    style_mode = _opt_str(req.style_mode, "style_mode", "world")
+    creation_type = _opt_str(req.creation_type, "creation_type", "scene").strip() or "scene"
+    style_mode = _opt_str(req.style_mode, "style_mode", "world").strip() or "world"
     if raw_text or creation_type != "scene" or style_mode != "world":
         return raw_text, None
     style_id = _opt_str(req.style_id, "style_id").strip() or presets.defaults["style_id"]
@@ -492,6 +520,38 @@ def _text_tail_clause(wants_text: bool, strict_seal: bool = False, solid_white: 
     return "画面无杂乱文字或水印"
 
 
+def _has_active_clause_negation(text: str, match_start: int) -> bool:
+    """Return True when an active negation cue in the same clause governs the matched hand-verb phrase."""
+    if match_start <= 0 or not text:
+        return False
+    prefix = text[:match_start]
+    clause_start = 0
+    for br in _CLAUSE_BREAK_RE.finditer(prefix):
+        clause_start = br.end()
+    clause = prefix[clause_start:]
+    if not clause:
+        return False
+    for m in _STRONG_CLAUSE_NEG_RE.finditer(clause):
+        tail = clause[m.end():]
+        if len(tail) > 16:
+            continue
+        if not tail or _NEG_TAIL_ACTION_LEAD_RE.match(tail):
+            return True
+        if m.group(0) in _PROHIBITION_NEG_WORDS and not _PROHIBITION_PREP_LEAD_RE.search(clause[:m.start()]):
+            return True
+        if not _NEG_TAIL_ATTRIBUTIVE_RE.match(tail):
+            return True
+    for m in _DIRECT_CLAUSE_NEG_RE.finditer(clause):
+        tail = clause[m.end():]
+        if len(tail) > 16:
+            continue
+        if not tail:
+            return True
+        if _NEG_TAIL_ACTION_LEAD_RE.match(tail):
+            return True
+    return False
+
+
 def _adapt_scene_text_for_anatomy(
     scene_text: str,
     target_chars: list[dict[str, Any]],
@@ -518,6 +578,8 @@ def _adapt_scene_text_for_anatomy(
         matched_phrases: list[str] = []
         for pattern, _ in (*ARMLESS_HAND_VERB_RULES, *QUADRUPED_HAND_VERB_RULES):
             for m in pattern.finditer(scene_text):
+                if _has_active_clause_negation(scene_text, m.start()):
+                    continue
                 token = m.group(0)
                 if token and token not in matched_phrases:
                     matched_phrases.append(token)
@@ -546,15 +608,31 @@ def _adapt_scene_text_for_anatomy(
         return scoped, [notice]
 
     adapted = scene_text
+    check_view = scene_text
     matched_phrases = []
     for pattern, repl in rules:
-        def _sub(m: re.Match[str], _r: str = repl) -> str:
-            token = m.group(0)
-            if token and token not in matched_phrases:
-                matched_phrases.append(token)
-            return _r
-
-        adapted = pattern.sub(_sub, adapted)
+        out_parts: list[str] = []
+        view_parts: list[str] = []
+        last_end = 0
+        for m in pattern.finditer(adapted):
+            st, ed = m.span()
+            out_parts.append(adapted[last_end:st])
+            view_parts.append(check_view[last_end:st])
+            if _has_active_clause_negation(check_view, st):
+                out_parts.append(m.group(0))
+                view_parts.append(check_view[st:ed])
+            else:
+                token = m.group(0)
+                if token and token not in matched_phrases:
+                    matched_phrases.append(token)
+                out_parts.append(repl)
+                view_parts.append("，" * len(repl))
+            last_end = ed
+        if last_end:
+            out_parts.append(adapted[last_end:])
+            view_parts.append(check_view[last_end:])
+            adapted = "".join(out_parts)
+            check_view = "".join(view_parts)
 
     if not matched_phrases:
         return scene_text, []
@@ -708,7 +786,8 @@ def _describe_style_ref_visual_cues(ref_path: Path) -> str:
         temp = "偏暖" if r_mean > b_mean + 12 else ("偏冷" if b_mean > r_mean + 12 else "中性")
         contrast = "高对比" if lum_span >= 110 else "柔和对比"
         return f"整体保持参考图{temp}色调与{contrast}光影层次，角色本体与全部场景背景必须彻底融入该配色与媒介质感"
-    except Exception:
+    except Exception as exc:
+        _log.debug("Failed to extract visual cues from style ref %s: %s", ref_path, exc)
         return ""
 
 
@@ -816,10 +895,12 @@ def _anatomy_guardrail(chars: list[dict[str, Any]], scene_text: str, monochrome_
             if mentions_umbrella and not has_rain_hat_only:
                 prop_rules.append("雨伞可改为自然戴在头顶的雨帽或稳稳立在身旁地面，绝对不要悬空漂浮")
             if has_armless_prop:
+                has_hot_vessel = any(kw in scene_text for kw in ("碗", "锅", "火锅", "汤"))
+                ground_rule = "物品稳放地面不悬空" if has_hot_vessel else "物品稳放地面或用嘴自然轻衔不悬空"
                 if ch["id"] == "naimao":
-                    prop_rules.append("四条短腿稳稳着地绝不抬爪抱物，物品稳放地面或用嘴自然轻衔不悬空")
+                    prop_rules.append(f"四条短腿稳稳着地绝不抬爪抱物，{ground_rule}")
                 else:
-                    prop_rules.append("物品稳放地面或用嘴自然轻衔不悬空")
+                    prop_rules.append(ground_rule)
             if not mentions_umbrella and not has_headwear and has_armless_prop:
                 prop_rules.append("不添未提及帽子或雨伞")
             if prop_rules:
@@ -1154,7 +1235,7 @@ def _build_slice_context(
     creation_type = _opt_str(req.creation_type, "creation_type", "scene").strip() or "scene"
     if creation_type not in _VALID_CREATION_TYPES:
         raise ValueError(f"不支持的创作类型：{creation_type}")
-    style_mode = _opt_str(req.style_mode, "style_mode", "world")
+    style_mode = _opt_str(req.style_mode, "style_mode", "world").strip() or "world"
     if creation_type == "scene" and style_mode not in _VALID_STYLE_MODES:
         raise ValueError(f"不支持的风格模式：{style_mode}")
 
@@ -1328,11 +1409,18 @@ def _compile_ref_style_task(ctx: _SliceContext) -> CompiledTask:
     if is_mono_ref:
         is_cyano = ("蓝晒" in visual_cues) or ("普鲁士深蓝与象牙白" in visual_cues)
         tone_target = "参考图的普鲁士深蓝与象牙白双色印画阶调" if is_cyano else "上述单色/双色印画阶调"
+        mono_anatomies = {str(c.get("anatomy") or "biped") for c in ctx.target_chars}
+        if mono_anatomies == {"armless"}:
+            mono_body_parts = "包括躯干、肚皮与双眼"
+        elif mono_anatomies == {"biped"}:
+            mono_body_parts = "包括躯干、肚皮、手脚与双眼"
+        else:
+            mono_body_parts = "包括躯干、肚皮、四肢与双眼"
         if not ctx.is_group:
             ch = ctx.target_chars[0]
             ref_char_clause = (
                 f"画面中严格只出现唯一一只主角——仅保留 <image2> 角色（{_char_display_name(ch)}）的圆润体型、轮廓比例、肚皮分区与呆萌五官结构，"
-                f"角色全身（包括躯干、肚皮、手脚与双眼）必须与整幅背景一起彻底转为{tone_target}，不保留原图暖黄或彩色皮肤，"
+                f"角色全身（{mono_body_parts}）必须与整幅背景一起彻底转为{tone_target}，不保留原图暖黄或彩色皮肤，"
                 f"自然融入场景，绝对严禁复制出多只角色或保留白底三视图"
             )
         else:
@@ -1347,7 +1435,7 @@ def _compile_ref_style_task(ctx: _SliceContext) -> CompiledTask:
             ref_char_clause = (
                 f"从左到右总共恰好只有 {n_total} 只角色同框（严禁多出第 {n_total + 1} 只或重复）：{names_part}；"
                 f"仅保留各自圆润体型、轮廓比例、肚皮分区与呆萌五官结构，"
-                f"全部角色全身（包括躯干、肚皮、手脚与双眼）必须与整幅背景一起彻底转为{tone_target}，不保留原图暖黄或彩色皮肤，不要白底三视图"
+                f"全部角色全身（{mono_body_parts}）必须与整幅背景一起彻底转为{tone_target}，不保留原图暖黄或彩色皮肤，不要白底三视图"
             )
         ref_anatomy_clause = _anatomy_guardrail(ctx.target_chars, ctx.combined_behavior, monochrome_mode=True)
         ref_anatomy_part = f"{ref_anatomy_clause}；" if ref_anatomy_clause else ""
@@ -1680,9 +1768,10 @@ def _compile_single_slice(
     ctx = _build_slice_context(req, target_chars, presets, label, media_resolver)
     if ctx.creation_type == "sticker":
         return _compile_sticker_task(ctx)
-    if req.style_mode == "custom":
+    style_mode = _opt_str(req.style_mode, "style_mode", "world").strip() or "world"
+    if style_mode == "custom":
         return _compile_custom_style_task(ctx)
-    if req.style_mode == "ref":
+    if style_mode == "ref":
         return _compile_ref_style_task(ctx)
     task = _compile_world_style_task(ctx)
     if req.auto_scene:
@@ -1697,17 +1786,19 @@ def compile_generation_tasks(
     media_resolver: Any | None = None,
 ) -> list[CompiledTask]:
     """Compile a user request into one or more atomic generation tasks (single / batch / group)."""
-    gen_mode = _opt_str(req.gen_mode, "gen_mode")
+    gen_mode = _opt_str(req.gen_mode, "gen_mode", "single").strip() or "single"
     if gen_mode not in _VALID_GEN_MODES:
         raise ValueError(f"不支持的生成模式：{gen_mode}")
-    creation_type = _opt_str(req.creation_type, "creation_type", "scene") or "scene"
+    creation_type = _opt_str(req.creation_type, "creation_type", "scene").strip() or "scene"
     if creation_type not in _VALID_CREATION_TYPES:
         raise ValueError(f"不支持的创作类型：{creation_type}")
-    style_mode = _opt_str(req.style_mode, "style_mode", "world")
+    style_mode = _opt_str(req.style_mode, "style_mode", "world").strip() or "world"
     if creation_type == "scene" and style_mode not in _VALID_STYLE_MODES:
         raise ValueError(f"不支持的风格模式：{style_mode}")
     if creation_type == "scene" and style_mode == "world":
         presets.get_style(_opt_str(req.style_id, "style_id").strip() or presets.defaults["style_id"], strict=True)
+    if (gen_mode, creation_type, style_mode) != (req.gen_mode, req.creation_type, req.style_mode):
+        req = replace(req, gen_mode=gen_mode, creation_type=creation_type, style_mode=style_mode)
     req = apply_auto_scene(req, presets)
 
     if req.char_ids is None:
@@ -1834,7 +1925,10 @@ def compile_video_prompt(
         anchor_parts: list[str] = []
         for c in target_chars:
             disp_name = _char_display_name(c)
-            anchor = _sanitize_prompt_text(str(c.get("identity_anchor") or "")) or disp_name
+            anchor = _sanitize_prompt_text(str(c.get("identity_anchor") or ""))
+            if norm_mode == "t2v" and anchor:
+                anchor = _strip_ref_language(anchor)
+            anchor = anchor or disp_name
             anchor_parts.append(f"{disp_name}（{anchor}）")
         anchors = "；".join(anchor_parts)
         if anchors:
@@ -1851,10 +1945,18 @@ def compile_video_prompt(
     elif norm_mode != "t2v":
         clauses.append("严格保持画面角色五官、配色与画风稳定一致，动作平滑自然，无闪烁与扭曲变形")
 
-    if "armless" in anatomies:
-        clauses.append("严格保持无手臂光滑圆润体态，绝不长出手臂或手指")
-    if "quadruped" in anatomies:
-        clauses.append("严格保持四足体态，绝不长出额外手臂或人类手指")
+    if "biped" in anatomies:
+        if "armless" in anatomies:
+            armless_names = "、".join(_char_display_name(c) for c in target_chars if c.get("anatomy") == "armless")
+            clauses.append(f"{armless_names}严格保持无手臂光滑圆润体态，绝不长出手臂或手指")
+        if "quadruped" in anatomies:
+            quad_names = "、".join(_char_display_name(c) for c in target_chars if c.get("anatomy") == "quadruped")
+            clauses.append(f"{quad_names}严格保持四足体态，绝不长出额外手臂或人类手指")
+    else:
+        if "armless" in anatomies:
+            clauses.append("严格保持无手臂光滑圆润体态，绝不长出手臂或手指")
+        if "quadruped" in anatomies:
+            clauses.append("严格保持四足体态，绝不长出额外手臂或人类手指")
 
     prompt_str = "，".join(c.rstrip("，。；; ") for c in clauses if c.strip()) + "。"
 
@@ -1984,11 +2086,11 @@ def compile_cloud_instruction(
 
     if not supports_refs:
         cleaned = _strip_ref_language(text)
-        extra_anchors = [
-            str(a).strip(" ，,；;。")
-            for a in (char_anchors or [])
-            if str(a).strip(" ，,；;。") and str(a).strip(" ，,；;。") not in cleaned
-        ]
+        extra_anchors: list[str] = []
+        for raw_a in char_anchors or []:
+            norm_a = _strip_ref_language(_sanitize_prompt_text(str(raw_a or ""))).strip(" ，,；;。")
+            if norm_a and norm_a not in cleaned and norm_a not in extra_anchors:
+                extra_anchors.append(norm_a)
         if extra_anchors:
             anchor_clause = f"角色外观特征：{'；'.join(extra_anchors)}；"
             cleaned = f"{anchor_clause}{cleaned}" if cleaned else anchor_clause.rstrip("；")
@@ -2053,10 +2155,11 @@ def compile_local_lora_instruction(
     prepends the LoRA trigger word and concise character identity anchor, and keeps all 4-slot
     style, scene, action, outfit, and sticker instructions intact.
     """
-    trig = str(trigger_word or "").strip()
+    trig = _sanitize_prompt_text(str(trigger_word or ""))
     text = str(task.instruction or "").strip()
     cleaned = _strip_ref_language(text) if text else ""
-    anchor_clean = _strip_ref_language(str(char_anchor or "").strip()) if char_anchor else ""
+    anchor_raw = _sanitize_prompt_text(str(char_anchor or "")) if char_anchor else ""
+    anchor_clean = _strip_ref_language(anchor_raw) if anchor_raw else ""
     anchor_clean = anchor_clean.strip(" ，,；;。")
 
     # Zero-ref pink-elephant fix: avoid naming forbidden "挂环吊饰" (keychain loop) which
@@ -2064,26 +2167,40 @@ def compile_local_lora_instruction(
     cleaned = cleaned.replace("轮廓完整绝不把头顶变成挂环吊饰", "头顶光滑圆润无多余配件、轮廓完整")
     cleaned = cleaned.replace("绝不把头顶变成挂环吊饰", "头顶光滑圆润无多余配件")
 
-    # Material override de-confliction: when the user asks for tactile/blocky media
-    # (LEGO bricks, crochet yarn, felt, papercut, clay, pixel art), avoid forcing "光滑"
-    # smooth vinyl skin so the character fully adopts the requested craft/brick texture.
-    _tactile_media = ("乐高", "积木", "像素", "16-Bit", "毛线", "钩针", "羊毛毡", "剪纸", "纸雕", "折纸", "黏土", "粘土")
-    if any(kw in cleaned for kw in _tactile_media):
-        cleaned = cleaned.replace("与圆润光滑卡通面部", "与标志性软萌卡通神态（材质纹理与整幅画面统一）")
-        cleaned = cleaned.replace("光滑无鼻卡通脸", "无鼻软萌卡通神态")
-        cleaned = cleaned.replace("头顶光滑圆润无多余配件", "头顶圆润完整无多余配件")
-
-    # Back-view de-confliction: avoid forcing front cream belly (and front face on pure back views)
-    # when the user explicitly asks for a back view, preventing twisted/skinny torso distortion.
+    # Back-view de-confliction (runs before tactile-media rewriting so face regexes match intact):
+    # avoid forcing front cream belly (and front face on pure back views) when the user explicitly
+    # asks for a back view, preventing twisted/skinny torso distortion.
     is_back_view = any(kw in cleaned for kw in _BACK_VIEW_KEYWORDS)
     if is_back_view:
         has_lookback = any(kw in cleaned for kw in _LOOKBACK_KEYWORDS)
         belly_pat = r"浅[米粉]白(?:肚皮|胸肚)[、，,]?"
-        cleaned = re.sub(belly_pat, "", cleaned)
+        # Partition before the user scene/detail clause so belly_pat never strips user scene wording (R2-012).
+        _scene_markers = ("；画面环境与场景：", "；场景：", "；动作、装扮与神态：", "；动作、装扮与表情：")
+        best_marker = ""
+        best_idx = -1
+        for marker in _scene_markers:
+            idx = cleaned.find(marker)
+            if idx >= 0 and (best_idx < 0 or idx < best_idx):
+                best_idx = idx
+                best_marker = marker
+        if best_marker:
+            head, sep, tail = cleaned.partition(best_marker)
+            head = re.sub(belly_pat, "", head)
+            head = re.sub(r"[、，,]{2,}", "，", head)
+            cleaned = f"{head}{sep}{tail}"
+        else:
+            cleaned = re.sub(belly_pat, "", cleaned)
+            cleaned = re.sub(r"[、，,]{2,}", "，", cleaned)
         anchor_clean = re.sub(belly_pat, "", anchor_clean)
+        anchor_clean = re.sub(r"[、，,]{2,}", "，", anchor_clean)
         if not has_lookback:
             cleaned = re.sub(
                 r"保持标志性宽眼距[^；。]+(?:卡通面部|卡通脸)[，,]?",
+                "保持圆润饱满梨形背影轮廓（自然背对镜头，不强行扭转露正脸或正面肚皮），",
+                cleaned,
+            )
+            cleaned = re.sub(
+                r"保留清晰可见的可爱小嘴表情[、，,]\s*(?:光滑无鼻卡通脸|无鼻软萌卡通神态)[，,]?",
                 "保持圆润饱满梨形背影轮廓（自然背对镜头，不强行扭转露正脸或正面肚皮），",
                 cleaned,
             )
@@ -2094,8 +2211,16 @@ def compile_local_lora_instruction(
                 cleaned,
                 count=1,
             )
-        cleaned = re.sub(r"[、，,]{2,}", "，", cleaned)
-        anchor_clean = re.sub(r"[、，,]{2,}", "，", anchor_clean)
+
+    # Material override de-confliction: when the user asks for tactile/blocky media
+    # (LEGO bricks, crochet yarn, felt, papercut, clay, pixel art), avoid forcing "光滑"
+    # smooth vinyl skin so the character fully adopts the requested craft/brick texture.
+    _tactile_media = ("乐高", "积木", "像素", "16-Bit", "毛线", "钩针", "羊毛毡", "剪纸", "纸雕", "折纸", "黏土", "粘土")
+    cleaned_low = cleaned.lower()
+    if any(kw.lower() in cleaned_low for kw in _tactile_media):
+        cleaned = cleaned.replace("与圆润光滑卡通面部", "与标志性软萌卡通神态（材质纹理与整幅画面统一）")
+        cleaned = cleaned.replace("光滑无鼻卡通脸", "无鼻软萌卡通神态")
+        cleaned = cleaned.replace("头顶光滑圆润无多余配件", "头顶圆润完整无多余配件")
 
     is_white_sticker = _is_white_sticker_task(task, text)
     parts: list[str] = []

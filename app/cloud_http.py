@@ -10,6 +10,7 @@ from __future__ import annotations
 import base64
 import codecs
 import contextlib
+import datetime
 import email.utils
 import errno
 import fnmatch
@@ -46,6 +47,7 @@ import urllib3.util.connection as _urllib3_util_conn
 from requests.adapters import HTTPAdapter
 from urllib3.connectionpool import HTTPConnectionPool, HTTPSConnectionPool
 
+from app import logging_setup as _logging_setup
 from app.logging_setup import redact_text
 
 _log = logging.getLogger("naiwa.cloud_http")
@@ -125,6 +127,7 @@ _BLOCKED_METADATA_HOSTS: frozenset[str] = frozenset(
         "metadata.aws.internal",
         "metadata.alibaba.internal",
         "metadata.tencentyun.internal",
+        "metadata.tencentyun.com",
         "metadata.internal",
         "instance-data",
     }
@@ -134,12 +137,18 @@ _BLOCKED_METADATA_IPS_V4: frozenset[ipaddress.IPv4Address] = frozenset(
         ipaddress.IPv4Address("169.254.169.254"),
         ipaddress.IPv4Address("169.254.170.2"),
         ipaddress.IPv4Address("100.100.100.200"),
+        ipaddress.IPv4Address("168.63.129.16"),
     }
 )
 _BLOCKED_METADATA_IPS_V6: frozenset[ipaddress.IPv6Address] = frozenset(
     {
         ipaddress.IPv6Address("fd00:ec2::254"),
+        ipaddress.IPv6Address("fd00:ec2::253"),
+        ipaddress.IPv6Address("fd00:ec2::123"),
     }
+)
+_BLOCKED_METADATA_NETS_V6: tuple[ipaddress.IPv6Network, ...] = (
+    ipaddress.IPv6Network("fd00:ec2::/112"),
 )
 _NAT64_NET = ipaddress.IPv6Network("64:ff9b::/96")
 _NAT64_LOCAL_NET = ipaddress.IPv6Network("64:ff9b:1::/48")
@@ -497,7 +506,7 @@ def _hostport_is_strong(hp: str) -> bool:
 
 def _normalize_proxy_scheme(raw_proxy: str) -> str:
     val = (raw_proxy or "").strip()
-    if not val or any(ch in val for ch in ("\r", "\n", "\t", " ", ";")):
+    if not val or any(ord(ch) < 0x20 or ord(ch) == 0x7F or ch in (" ", ";") for ch in val):
         return ""
     if "://" not in val:
         # Reject raw `k=v` entries (e.g. `socks=127.0.0.1:1080`) passed directly
@@ -594,7 +603,7 @@ def _parse_windows_proxy_string(server_str: str) -> dict[str, str]:
         return {}
 
     proxies: dict[str, str] = {}
-    if "=" in raw:
+    if "=" in raw and "://" not in raw.split("=", 1)[0]:
         for part in raw.split(";"):
             seg = part.strip()
             if not seg or seg.upper() == "DIRECT" or "=" not in seg:
@@ -612,9 +621,7 @@ def _parse_windows_proxy_string(server_str: str) -> dict[str, str]:
             if not norm_v:
                 continue
             if k_low in ("http", "https"):
-                # Windows `https=host:port` means HTTP CONNECT tunnel, not TLS-to-proxy
-                if norm_v.startswith("https://") and not raw_v.lower().startswith("https://"):
-                    norm_v = "http://" + norm_v[len("https://") :]
+                # Windows `https=host:port` normalizes to `http://` (HTTP CONNECT tunnel) in `_normalize_proxy_scheme`
                 proxies[k_low] = norm_v
             elif k_low in ("socks", "socks4", "socks5"):
                 proxies.setdefault("http", norm_v)
@@ -815,10 +822,51 @@ def _host_matches_bypass(host: str, bypass_entries: list[str]) -> bool:
     return bool(matched)
 
 
+_PAC_CACHE_LOCK = threading.Lock()
+_PAC_CACHE: OrderedDict[tuple[str, str, str], tuple[float, dict[str, str]]] = OrderedDict()
+_PAC_CACHE_MAX_ENTRIES = 128
+_PAC_CACHE_POS_TTL_SEC = 60.0
+_PAC_CACHE_NEG_TTL_SEC = 15.0
+
+
 def _resolve_windows_pac_proxy(url: str, pac_url: str) -> dict[str, str]:
     """Query Windows WinHTTP for a PAC AutoConfigURL proxy safely; return `{}` on any failure."""
     if os.name != "nt" or not pac_url:
         return {}
+    try:
+        parsed_u = urllib.parse.urlsplit(url)
+        scheme = parsed_u.scheme.lower()
+        host = (parsed_u.hostname or "").strip()
+        port = parsed_u.port
+    except ValueError:
+        return {}
+    if not scheme or not host:
+        return {}
+    host_fmt = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    netloc_clean = f"{host_fmt}:{port}" if port is not None else host_fmt
+    # Strip path, query, fragment, and userinfo so PAC JS never sees URL secrets (`?key=...`, `/proxy/<SECRET>/`)
+    pac_target_url = f"{scheme}://{netloc_clean}/"
+    cache_key = (pac_url, scheme, netloc_clean.lower())
+
+    now_mono = time.monotonic()
+    with _PAC_CACHE_LOCK:
+        cached = _PAC_CACHE.get(cache_key)
+        if cached is not None:
+            exp_mono, cached_val = cached
+            if now_mono < exp_mono:
+                _PAC_CACHE.move_to_end(cache_key)
+                return dict(cached_val)
+            _PAC_CACHE.pop(cache_key, None)
+
+    def _store_pac_cache(val: dict[str, str], *, ttl: float) -> dict[str, str]:
+        exp = time.monotonic() + ttl
+        with _PAC_CACHE_LOCK:
+            _PAC_CACHE[cache_key] = (exp, dict(val))
+            _PAC_CACHE.move_to_end(cache_key)
+            while len(_PAC_CACHE) > _PAC_CACHE_MAX_ENTRIES:
+                _PAC_CACHE.popitem(last=False)
+        return dict(val)
+
     try:
         import ctypes
         import ctypes.wintypes as wt
@@ -845,6 +893,14 @@ def _resolve_windows_pac_proxy(url: str, pac_url: str) -> dict[str, str]:
         kernel32 = ctypes.windll.kernel32
         winhttp.WinHttpOpen.restype = wt.HANDLE
         winhttp.WinHttpOpen.argtypes = [wt.LPCWSTR, wt.DWORD, wt.LPCWSTR, wt.LPCWSTR, wt.DWORD]
+        winhttp.WinHttpSetTimeouts.restype = wt.BOOL
+        winhttp.WinHttpSetTimeouts.argtypes = [
+            wt.HANDLE,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+        ]
         winhttp.WinHttpGetProxyForUrl.restype = wt.BOOL
         winhttp.WinHttpGetProxyForUrl.argtypes = [
             wt.HANDLE,
@@ -862,25 +918,30 @@ def _resolve_windows_pac_proxy(url: str, pac_url: str) -> dict[str, str]:
 
         session = winhttp.WinHttpOpen("NaiwaStudio/2.0", WINHTTP_ACCESS_TYPE_NO_PROXY, None, None, 0)
         if not session:
-            return {}
+            return _store_pac_cache({}, ttl=_PAC_CACHE_NEG_TTL_SEC)
         try:
+            winhttp.WinHttpSetTimeouts(session, 2000, 2000, 2000, 2000)
             opts = _WINHTTP_AUTOPROXY_OPTIONS()
             opts.dwFlags = WINHTTP_AUTOPROXY_CONFIG_URL
             opts.lpszAutoConfigUrl = pac_url
             opts.fAutoLogonIfChallenged = False
             info = _WINHTTP_PROXY_INFO()
-            ok = winhttp.WinHttpGetProxyForUrl(session, url, ctypes.byref(opts), ctypes.byref(info))
+            ok = winhttp.WinHttpGetProxyForUrl(session, pac_target_url, ctypes.byref(opts), ctypes.byref(info))
             if not ok:
-                return {}
+                return _store_pac_cache({}, ttl=_PAC_CACHE_NEG_TTL_SEC)
             try:
                 if info.dwAccessType == WINHTTP_ACCESS_TYPE_NAMED_PROXY and info.lpszProxy:
                     proxy_str = ctypes.wstring_at(info.lpszProxy)
                     bypass_str = ctypes.wstring_at(info.lpszProxyBypass) if info.lpszProxyBypass else ""
                     if bypass_str:
                         bypass_list = [x for x in re.split(r"[,;\s]+", bypass_str) if x.strip()]
-                        if bypass_list and _host_matches_bypass(url, bypass_list):
-                            return {}
-                    return _parse_windows_proxy_string(proxy_str)
+                        if bypass_list and _host_matches_bypass(pac_target_url, bypass_list):
+                            return _store_pac_cache({}, ttl=_PAC_CACHE_POS_TTL_SEC)
+                    parsed_px = _parse_windows_proxy_string(proxy_str)
+                    return _store_pac_cache(
+                        parsed_px,
+                        ttl=_PAC_CACHE_POS_TTL_SEC if parsed_px else _PAC_CACHE_NEG_TTL_SEC,
+                    )
             finally:
                 if info.lpszProxy:
                     kernel32.GlobalFree(wt.HGLOBAL(info.lpszProxy))
@@ -889,8 +950,8 @@ def _resolve_windows_pac_proxy(url: str, pac_url: str) -> dict[str, str]:
         finally:
             winhttp.WinHttpCloseHandle(session)
     except Exception:
-        return {}
-    return {}
+        return _store_pac_cache({}, ttl=_PAC_CACHE_NEG_TTL_SEC)
+    return _store_pac_cache({}, ttl=_PAC_CACHE_POS_TTL_SEC)
 
 
 def _read_windows_registry_proxies(url: str) -> dict[str, str]:
@@ -1079,7 +1140,13 @@ def is_private_lan_ip(ip_obj: ipaddress.IPv4Address | ipaddress.IPv6Address) -> 
         if ip_obj in _CGNAT_NET:
             return True
         return any(ip_obj in net for net in _RFC1918_NETS)
-    if ip_obj in _BLOCKED_METADATA_IPS_V6 or ip_obj in _LINK_LOCAL_V6 or ip_obj in _SITE_LOCAL_V6 or ip_obj in _FAKE_IP_V6:
+    if (
+        ip_obj in _BLOCKED_METADATA_IPS_V6
+        or any(ip_obj in net for net in _BLOCKED_METADATA_NETS_V6)
+        or ip_obj in _LINK_LOCAL_V6
+        or ip_obj in _SITE_LOCAL_V6
+        or ip_obj in _FAKE_IP_V6
+    ):
         return False
     if ip_obj.sixtofour is not None or ip_obj.teredo is not None:
         return False
@@ -1097,7 +1164,11 @@ def _is_ip_allowed(
         ip_obj = mapped
 
     if isinstance(ip_obj, ipaddress.IPv6Address):
-        if ip_obj in _BLOCKED_METADATA_IPS_V6 or ip_obj in _FAKE_IP_V6:
+        if (
+            ip_obj in _BLOCKED_METADATA_IPS_V6
+            or any(ip_obj in net for net in _BLOCKED_METADATA_NETS_V6)
+            or ip_obj in _FAKE_IP_V6
+        ):
             return False
         if ip_obj in _NAT64_NET or ip_obj in _NAT64_LOCAL_NET:
             embedded_v4 = ipaddress.IPv4Address(int(ip_obj) & 0xFFFFFFFF)
@@ -1213,7 +1284,7 @@ def resolve_url_safety(
     port = parsed.port or (443 if parsed.scheme.lower() == "https" else 80)
 
     if _is_localhost_name(norm_host):
-        return UrlResolutionResult(status="ALLOWED_IPS", ips=["127.0.0.1"])
+        return UrlResolutionResult(status="ALLOWED_IPS", ips=["127.0.0.1", "::1"])
 
     literal_ip = _parse_literal_ip_strict(norm_host)
     if literal_ip is not None:
@@ -1464,7 +1535,7 @@ def normalize_cloud_url(
         return clean.rstrip("/"), is_exact
 
     if parsed.fragment:
-        return clean.rstrip("/"), is_exact
+        return clean, is_exact
 
     scheme = parsed.scheme.lower()
     netloc = parsed.netloc
@@ -1512,14 +1583,24 @@ def build_endpoint_url(
     suffix = (endpoint_suffix or "").strip()
     if not suffix:
         return norm_base
-    if not suffix.startswith("/"):
+    if suffix.startswith("/"):
+        suffix = "/" + suffix.lstrip("/")
+    elif not suffix.startswith("?"):
         suffix = "/" + suffix
 
     parts = urllib.parse.urlsplit(norm_base)
+    if parts.fragment:
+        return norm_base
+    suf_parts = urllib.parse.urlsplit(suffix)
+    suf_path = suf_parts.path or ""
+    if suf_path and not suf_path.startswith("/"):
+        suf_path = "/" + suf_path
+    suf_query = suf_parts.query or ""
+
     host_low = _normalize_hostname(parts.hostname or "")
     base_path = re.sub(r"/{2,}", "/", parts.path).rstrip("/")
     low_base = base_path.lower()
-    low_suf = suffix.lower()
+    low_suf = suf_path.lower()
     proto_low = (protocol or "").strip().lower()
 
     # Google official Gemini `/v1beta` using OpenAI-compatible protocol requires `/openai` segment
@@ -1535,11 +1616,11 @@ def build_endpoint_url(
         base_path = f"{base_path}/openai"
         low_base = base_path.lower()
 
-    # If base already ends with the full endpoint suffix, keep as-is
-    if low_base.endswith(low_suf):
+    # If suffix has no path (query-only) or base already ends with the full endpoint suffix, keep as-is
+    if not suf_path or low_base.endswith(low_suf):
         final_path = base_path
     else:
-        ver_match = re.match(r"^((?:/api)?/v\d+(?:(?:alpha|beta)\d*)?)(/.*)$", suffix, flags=re.IGNORECASE)
+        ver_match = re.match(r"^((?:/api)?/v\d+(?:(?:alpha|beta)\d*)?)(/.*)$", suf_path, flags=re.IGNORECASE)
         if ver_match:
             ver_prefix, rest_suf = ver_match.group(1), ver_match.group(2)
             low_ver = ver_prefix.lower()
@@ -1547,7 +1628,7 @@ def build_endpoint_url(
                 final_path = f"{base_path}{rest_suf}"
             elif low_ver in ("/v1beta", "/api/v1") and re.search(r"/v1$", low_base):
                 # Avoid `/v1/v1beta/...` or `/v1/api/v1/...` when switching protocol prefixes
-                final_path = f"{base_path[:-3]}{suffix}"
+                final_path = f"{base_path[:-3]}{suf_path}"
             elif low_ver == "/v1" and _VERSION_SEG_RE.search(low_base):
                 # Avoid appending redundant `/v1` when base already contains a version segment (e.g. CF AI Gateway)
                 final_path = f"{base_path}{rest_suf}"
@@ -1555,12 +1636,22 @@ def build_endpoint_url(
                 # Same-tier trailing version mismatch: keep explicit base version only when suffix starts with same prefix
                 final_path = f"{base_path}{rest_suf}"
             else:
-                final_path = f"{base_path}{suffix}"
+                final_path = f"{base_path}{suf_path}"
         else:
-            final_path = f"{base_path}{suffix}"
+            final_path = f"{base_path}{suf_path}"
 
     final_path = re.sub(r"/{2,}", "/", final_path)
-    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, final_path, parts.query, ""))
+    if suf_query:
+        base_pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+        existing_keys = {k.lower() for k, _ in base_pairs}
+        merged_pairs = list(base_pairs)
+        for sk, sv in urllib.parse.parse_qsl(suf_query, keep_blank_values=True):
+            if sk.lower() not in existing_keys:
+                merged_pairs.append((sk, sv))
+        final_query = urllib.parse.urlencode(merged_pairs)
+    else:
+        final_query = parts.query
+    return urllib.parse.urlunsplit((parts.scheme, parts.netloc, final_path, final_query, ""))
 
 
 def preview_endpoint_url(
@@ -1805,12 +1896,17 @@ def resolve_cloud_image_protocol(api_base: str, model: str = "", protocol: str =
     return "openai_edits"
 
 
-def resolve_default_auth_mode(protocol: str, api_base: str = "", auth_mode: str = "auto") -> str:
+def resolve_default_auth_mode(
+    protocol: str,
+    api_base: str = "",
+    auth_mode: str = "auto",
+    model: str = "",
+) -> str:
     """Resolve effective auth mode (`auto` -> protocol-appropriate default)."""
     am = (auth_mode or "auto").strip().lower()
     if am and am != "auto":
         return am
-    eff = resolve_cloud_image_protocol(api_base, "", protocol)
+    eff = resolve_cloud_image_protocol(api_base, model, protocol)
     if eff in ("pollinations", "comfyui"):
         return "none"
     if eff == "gemini_native":
@@ -1967,19 +2063,27 @@ def apply_tunnel_headers(
     if host.endswith(".loca.lt"):
         out.setdefault("bypass-tunnel-reminder", "true")
 
+    def _is_valid_origin(key: Any) -> bool:
+        return isinstance(key, tuple) and len(key) == 3 and bool(key[0]) and bool(key[1])
+
+    def _origin_matches(raw_items: Any) -> bool:
+        cur_origin = normalized_origin_key(url)
+        if not _is_valid_origin(cur_origin):
+            return False
+        allowed_norm = set()
+        for item in raw_items:
+            if not item:
+                continue
+            cand = item if isinstance(item, tuple) else normalized_origin_key(str(item))
+            if _is_valid_origin(cand):
+                allowed_norm.add(cand)
+        return cur_origin in allowed_norm
+
     # Explicit args attach directly; env vars ONLY attach when caller opted in and origin matches!
     exp_id = (cf_access_id or "").strip()
     exp_sec = (cf_access_secret or "").strip()
     if exp_id and exp_sec:
-        origin_ok = True
-        if allowed_origins is not None:
-            cur_origin = normalized_origin_key(url)
-            allowed_norm = {
-                (item if isinstance(item, tuple) else normalized_origin_key(str(item)))
-                for item in allowed_origins
-                if item
-            }
-            origin_ok = cur_origin in allowed_norm
+        origin_ok = True if allowed_origins is None else _origin_matches(allowed_origins)
         if origin_ok:
             out.setdefault("CF-Access-Client-Id", exp_id)
             out.setdefault("CF-Access-Client-Secret", exp_sec)
@@ -1988,23 +2092,12 @@ def apply_tunnel_headers(
     if allow_cf_access_env or allowed_origins is not None:
         origin_ok = False
         if allowed_origins is not None:
-            cur_origin = normalized_origin_key(url)
-            allowed_norm = {
-                (item if isinstance(item, tuple) else normalized_origin_key(str(item)))
-                for item in allowed_origins
-                if item
-            }
-            origin_ok = cur_origin in allowed_norm
+            origin_ok = _origin_matches(allowed_origins)
         elif allow_cf_access_env:
             env_origins_raw = (os.environ.get("NAIWA_CF_ACCESS_ALLOWED_ORIGINS") or "").strip()
             if env_origins_raw:
-                cur_origin = normalized_origin_key(url)
-                allowed_norm = {
-                    normalized_origin_key(part.strip())
-                    for part in re.split(r"[,;\s]+", env_origins_raw)
-                    if part.strip()
-                }
-                origin_ok = cur_origin in allowed_norm
+                env_parts = [part.strip() for part in re.split(r"[,;\s]+", env_origins_raw) if part.strip()]
+                origin_ok = _origin_matches(env_parts)
             else:
                 origin_ok = False
         if origin_ok:
@@ -2019,7 +2112,9 @@ def apply_tunnel_headers(
 def _force_abort_socket(sock: Any) -> None:
     seen: set[int] = set()
     cur = sock
-    while cur is not None and id(cur) not in seen:
+    for _ in range(8):
+        if cur is None or id(cur) in seen:
+            break
         seen.add(id(cur))
         nxt = getattr(cur, "socket", None)
         try:
@@ -2819,7 +2914,9 @@ def prepare_pinned_url_and_headers(
     headers: dict[str, str] | None,
 ) -> tuple[str, str, bool, dict[str, str]]:
     parsed = urllib.parse.urlsplit(url)
-    orig_host = (parsed.hostname or "").strip()
+    orig_host, host_ok, host_err = _normalize_host_nfkc_for_security(parsed.hostname or "")
+    if not host_ok:
+        raise ValueError(host_err or "接口地址主机名不合法。")
     is_https = parsed.scheme.lower() == "https"
     default_port = 443 if is_https else 80
     try:
@@ -3204,6 +3301,7 @@ def _decompress_gzip_or_deflate(raw_iter: Any, encoding: str, max_bytes: int) ->
     wbits = (16 + zlib.MAX_WBITS) if is_gzip else zlib.MAX_WBITS
     label = "Gzip" if is_gzip else "Deflate"
 
+    raw_stream = iter(raw_iter)
     raw_retry_cap = min(max_bytes, 2 * 1024 * 1024)
     raw_chunks: list[bytes] | None = [] if not is_gzip else None
     raw_buffered = 0
@@ -3214,10 +3312,12 @@ def _decompress_gzip_or_deflate(raw_iter: Any, encoding: str, max_bytes: int) ->
     saw_member_eof = False
     fed_since_reset = False
     try:
-        for chunk in raw_iter:
+        for chunk in raw_stream:
             if not chunk:
                 continue
             saw_data = True
+            if (not is_gzip) and decomp.eof:
+                raise RuntimeError(f"响应 {label} 解压数据不完整或已损坏。")
             if raw_chunks is not None:
                 if raw_buffered + len(chunk) <= raw_retry_cap:
                     raw_chunks.append(chunk)
@@ -3242,6 +3342,8 @@ def _decompress_gzip_or_deflate(raw_iter: Any, encoding: str, max_bytes: int) ->
                     fed_since_reset = False
                     pending = leftover
                 else:
+                    if (not is_gzip) and decomp.eof and decomp.unused_data:
+                        raise RuntimeError(f"响应 {label} 解压数据不完整或已损坏。")
                     pending = decomp.unconsumed_tail
         if not saw_data:
             return b""
@@ -3282,7 +3384,7 @@ def _decompress_gzip_or_deflate(raw_iter: Any, encoding: str, max_bytes: int) ->
         if is_gzip:
             if fed_since_reset or not saw_member_eof:
                 raise RuntimeError(f"响应 {label} 解压数据不完整或已损坏。")
-        elif not decomp.eof:
+        elif not decomp.eof or decomp.unused_data:
             raise RuntimeError(f"响应 {label} 解压数据不完整或已损坏。")
         return b"".join(out_chunks)
     except RuntimeError:
@@ -3294,17 +3396,24 @@ def _decompress_gzip_or_deflate(raw_iter: Any, encoding: str, max_bytes: int) ->
             out2: list[bytes] = []
             tot2 = 0
             try:
-                for chunk in raw_chunks:
-                    pending = chunk
-                    while pending:
-                        rem = max_bytes - tot2
-                        piece = decomp2.decompress(pending, rem + 1)
-                        tot2 += len(piece)
-                        if tot2 > max_bytes:
-                            raise RuntimeError(f"响应 Deflate 解压后体积超出安全上限（{limit_mb} MB）。")
-                        if piece:
-                            out2.append(piece)
-                        pending = decomp2.unconsumed_tail
+                for src_iter in (raw_chunks, raw_stream):
+                    for chunk in src_iter:
+                        if not chunk:
+                            continue
+                        if decomp2.eof:
+                            raise RuntimeError("响应 Deflate 解压数据不完整或已损坏。")
+                        pending = chunk
+                        while pending:
+                            rem = max_bytes - tot2
+                            piece = decomp2.decompress(pending, rem + 1)
+                            tot2 += len(piece)
+                            if tot2 > max_bytes:
+                                raise RuntimeError(f"响应 Deflate 解压后体积超出安全上限（{limit_mb} MB）。")
+                            if piece:
+                                out2.append(piece)
+                            if decomp2.eof and decomp2.unused_data:
+                                raise RuntimeError("响应 Deflate 解压数据不完整或已损坏。")
+                            pending = decomp2.unconsumed_tail
                 rem = max_bytes - tot2
                 tail2 = decomp2.flush(rem + 1)
                 tot2 += len(tail2)
@@ -3312,7 +3421,7 @@ def _decompress_gzip_or_deflate(raw_iter: Any, encoding: str, max_bytes: int) ->
                     raise RuntimeError(f"响应 Deflate 解压后体积超出安全上限（{limit_mb} MB）。")
                 if tail2:
                     out2.append(tail2)
-                if not decomp2.eof:
+                if not decomp2.eof or decomp2.unused_data:
                     raise RuntimeError("响应 Deflate 解压数据不完整或已损坏。")
                 return b"".join(out2)
             except RuntimeError:
@@ -3598,16 +3707,36 @@ def _decompress_bytes_single(data: bytes, encoding: str, max_bytes: int) -> byte
     raise RuntimeError(f"不支持的响应压缩格式：{encoding}")
 
 
+_MAX_CONTENT_ENCODING_LAYERS = 3
+
+
+def _bounded_wire_iter(raw_iter: Any, resp: requests.Response, max_wire_bytes: int):
+    wire_total = 0
+    limit_mb = max(1, max_wire_bytes // (1024 * 1024))
+    for chunk in raw_iter:
+        if chunk:
+            wire_total += len(chunk)
+            if wire_total > max_wire_bytes:
+                CancellableRequestScope._force_close(resp)
+                raise RuntimeError(f"响应压缩数据体积超出安全上限（{limit_mb} MB）。")
+        yield chunk
+
+
 def decode_response_content(
     resp: requests.Response,
     *,
     max_decompressed_bytes: int = DEFAULT_MAX_DECOMPRESSED_BYTES,
+    max_wire_bytes: int | None = None,
     idle_timeout: float = 60.0,
     wall_timeout: float | None = None,
     cancel_event: threading.Event | None = None,
 ) -> bytes:
     """Read & decompress `resp` strictly from raw wire bytes (`decode_content=False`) with bomb/corruption checks."""
     limit = max(1, int(max_decompressed_bytes))
+    wire_limit = max(1, int(max_wire_bytes)) if max_wire_bytes is not None else limit
+    eff_idle = max(0.05, float(idle_timeout)) if idle_timeout is not None else 60.0
+    eff_wall = max(0.05, float(wall_timeout)) if wall_timeout is not None else max(60.0, eff_idle * 2.0)
+
     if getattr(resp, "_naiwa_decoded", False) and isinstance(getattr(resp, "_content", None), (bytes, bytearray)):
         buf = bytes(resp._content)
         if len(buf) > limit:
@@ -3615,17 +3744,26 @@ def decode_response_content(
         return buf
 
     hdrs = getattr(resp, "headers", None) or {}
-    enc_raw = str(hdrs.get("Content-Encoding") or hdrs.get("content-encoding") or "").strip().lower()
+    enc_raw = ""
+    if hasattr(hdrs, "items"):
+        for hk, hv in hdrs.items():
+            if str(hk).lower() == "content-encoding" and hv:
+                enc_raw = str(hv).strip().lower()
+                break
     encodings = [e.strip() for e in enc_raw.split(",") if e.strip() and e.strip() != "identity"]
 
     if not encodings:
         return read_response_bytes_bounded(
             resp,
             max_bytes=limit,
-            idle_timeout=idle_timeout,
-            wall_timeout=wall_timeout,
+            idle_timeout=eff_idle,
+            wall_timeout=eff_wall,
             cancel_event=cancel_event,
         )
+
+    if len(encodings) > _MAX_CONTENT_ENCODING_LAYERS:
+        CancellableRequestScope._force_close(resp)
+        raise RuntimeError(f"响应压缩层数过多（最多允许 {_MAX_CONTENT_ENCODING_LAYERS} 层）。")
 
     # Reject unknown encodings loudly before allocating buffers
     for enc in encodings:
@@ -3633,12 +3771,16 @@ def decode_response_content(
             CancellableRequestScope._force_close(resp)
             raise RuntimeError(f"不支持的响应压缩格式：{enc}")
 
-    raw_iter = _iter_raw_chunks(
+    raw_iter = _bounded_wire_iter(
+        _iter_raw_chunks(
+            resp,
+            chunk_size=65536,
+            idle_timeout=eff_idle,
+            wall_timeout=eff_wall,
+            cancel_event=cancel_event,
+        ),
         resp,
-        chunk_size=65536,
-        idle_timeout=idle_timeout,
-        wall_timeout=wall_timeout,
-        cancel_event=cancel_event,
+        wire_limit,
     )
     try:
         if len(encodings) == 1:
@@ -3651,9 +3793,9 @@ def decode_response_content(
         # Multiple stacked Content-Encodings: bound wire read, then decode in reverse order
         cur = read_response_bytes_bounded(
             resp,
-            max_bytes=limit,
-            idle_timeout=idle_timeout,
-            wall_timeout=wall_timeout,
+            max_bytes=wire_limit,
+            idle_timeout=eff_idle,
+            wall_timeout=eff_wall,
             cancel_event=cancel_event,
         )
         for enc in reversed(encodings):
@@ -3675,13 +3817,15 @@ def parse_retry_after(value: str | None) -> float | None:
         return None
     try:
         secs = float(clean)
-        if not math.isfinite(secs):
+        if not math.isfinite(secs) or secs < 0 or clean.startswith("-"):
             return None
-        return max(0.0, min(60.0, secs))
+        return min(60.0, secs)
     except ValueError:
         pass
     try:
         dt = email.utils.parsedate_to_datetime(clean)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
         secs = dt.timestamp() - time.time()
         if not math.isfinite(secs):
             return None
@@ -3754,7 +3898,7 @@ def _extract_nested_error_msg(payload: Any, *, _depth: int = 0) -> str:
                 raw_msg = _extract_nested_error_msg(meta["raw"], _depth=_depth + 1)
                 if raw_msg:
                     return raw_msg
-            for k in ("message", "msg", "detail", "code", "type"):
+            for k in ("message", "msg", "detail", "description", "code", "type"):
                 v = err.get(k)
                 if isinstance(v, str) and v.strip():
                     return v.strip()
@@ -3782,7 +3926,7 @@ def _extract_nested_error_msg(payload: Any, *, _depth: int = 0) -> str:
             extracted = _extract_nested_error_msg(detail, _depth=_depth + 1)
             if extracted:
                 return extracted
-        for k in ("message", "msg", "err_msg", "status_msg", "detail", "error_message"):
+        for k in ("message", "msg", "err_msg", "status_msg", "detail", "error_message", "description"):
             v = payload.get(k)
             if isinstance(v, str) and v.strip():
                 return v.strip()
@@ -3814,11 +3958,18 @@ def _extract_error_code_str(payload: Any) -> str:
     return ""
 
 
+_CF_WAF_ERR_RE = re.compile(
+    r"(?:\bcloudflare\b.{0,80}(?:\b(?:error\s*10\d\d|52[0-4]|challenge|turnstile|firewall|ray\s+id|waf)\b|防护)"
+    r"|\b(?:error\s*10\d\d|52[0-4]|turnstile|waf)\b.{0,80}\bcloudflare\b)",
+    re.IGNORECASE,
+)
+
+
 def _mask_quoted_echo(message: str) -> str:
     """Mask quoted user/parameter echo values (e.g. `'余额不足'`) so they don't poison error classification."""
     if not message:
         return ""
-    masked = re.sub(r"'[^']*'", "''", message)
+    masked = re.sub(r"(?<![A-Za-z0-9_])'[^']*'(?![A-Za-z0-9_])", "''", message)
     masked = re.sub(r'"[^"]*"', '""', masked)
     masked = re.sub(r"`[^`]*`", "``", masked)
     return masked
@@ -3840,18 +3991,26 @@ def _classify_error_category(
 
     if status_code == 410 or "deprecated_model_key" in combined:
         return "deprecated", False
-    if html_waf or "cloudflare" in low or "err_ngrok_6024" in low or "just a moment" in low:
+    is_cf_waf = (
+        ("cloudflare" in low and (status_code in (520, 521, 522, 523, 524) or bool(_CF_WAF_ERR_RE.search(low))))
+        or "cf-mitigated" in low
+        or ("attention required" in low and (html_waf or "cloudflare" in low))
+    )
+    if html_waf or is_cf_waf or "err_ngrok_6024" in low or "just a moment" in low:
         return "network", False
     # Safety MUST run before 400/422 payload checks
     if any(
         k in combined
         for k in (
             "content_filtered",
+            "content_policy_violation",
+            "moderation_blocked",
             "image_safety",
             "moderated",
             "risk_control",
             "web_risk_control_message_reject_generation",
             "safety policy",
+            "safety system",
         )
     ):
         return "safety", False
@@ -3928,14 +4087,15 @@ def detect_embedded_error(
     dialect_low = (dialect or "").lower()
 
     # 1. Stability / header-level content filtering
-    finish_hdr = hdrs_low.get("finish-reason", "").strip().upper()
-    if finish_hdr in ("CONTENT_FILTERED", "SAFETY", "BLOCKED"):
-        return {
-            "category": "safety",
-            "message": f"生成结果触发平台内容审核（{finish_hdr}）。",
-            "retryable": False,
-            "raw_code": finish_hdr,
-        }
+    for fr_key in ("finish-reason", "x-finish-reason"):
+        finish_hdr = hdrs_low.get(fr_key, "").strip().upper()
+        if finish_hdr in ("CONTENT_FILTERED", "SAFETY", "BLOCKED"):
+            return {
+                "category": "safety",
+                "message": f"生成结果触发平台内容审核（{finish_hdr}）。",
+                "retryable": False,
+                "raw_code": finish_hdr,
+            }
 
     # 2. Cloudflare WAF / Turnstile / Ngrok interstitial / HTML masquerading as 200 OK
     cf_mitigated = hdrs_low.get("cf-mitigated", "").lower()
@@ -3947,6 +4107,14 @@ def detect_embedded_error(
             "retryable": False,
             "raw_code": status_code,
         }
+    has_html_marker = (
+        "text/html" in ctype
+        or low_head.startswith("<!doctype")
+        or low_head.startswith("<html")
+        or "<html" in low_head
+        or "<title" in low_head
+        or "<!doctype" in low_head
+    )
     is_html = False
     if not (is_parsed_json and "json" in ctype):
         is_html = (
@@ -3957,8 +4125,10 @@ def detect_embedded_error(
                 not is_parsed_json
                 and (
                     "err_ngrok_6024" in low_head
-                    or "attention required" in low_head
-                    or "just a moment..." in low_head
+                    or (
+                        ("attention required" in low_head or "just a moment..." in low_head)
+                        and (has_html_marker or "cloudflare" in low_head)
+                    )
                 )
             )
         )
@@ -4021,26 +4191,56 @@ def detect_embedded_error(
                         cat = "billing"
                     return {"category": cat, "message": msg, "retryable": ret, "raw_code": bcode}
 
+        def _canon_int_code(val: Any) -> int | None:
+            if isinstance(val, bool) or val is None:
+                return None
+            if isinstance(val, int):
+                return val
+            if isinstance(val, float):
+                if math.isfinite(val) and val.is_integer():
+                    return int(val)
+                return None
+            if isinstance(val, str):
+                s = val.strip()
+                if s and re.fullmatch(r"[+-]?[0-9]+", s):
+                    try:
+                        return int(s)
+                    except ValueError:
+                        return None
+                if s and re.fullmatch(r"[+-]?[0-9]{1,18}\.0{1,12}", s):
+                    try:
+                        return int(s.split(".", 1)[0])
+                    except ValueError:
+                        return None
+            return None
+
         err_code_pix = payload.get("ErrCode")
-        if err_code_pix is not None and str(err_code_pix) not in ("0", ""):
-            msg = str(payload.get("ErrMsg") or f"PixVerse 错误码 {err_code_pix}")
-            return {"category": "relay", "message": msg, "retryable": False, "raw_code": err_code_pix}
+        if err_code_pix is not None:
+            pix_num = _canon_int_code(err_code_pix)
+            pix_str = str(err_code_pix).strip()
+            if pix_num != 0 and pix_str != "":
+                msg = str(payload.get("ErrMsg") or f"PixVerse 错误码 {err_code_pix}")
+                return {"category": "relay", "message": msg, "retryable": False, "raw_code": err_code_pix}
 
         code_val = payload.get("code")
         if code_val is not None and not isinstance(code_val, bool):
-            code_str = str(code_val).strip().lower()
             has_valid_result = bool(
                 payload.get("data")
                 or payload.get("task_id")
                 or payload.get("id")
                 or payload.get("output")
             )
-            is_neg_num = False
-            try:
-                num_code = int(code_val)
-                is_neg_num = num_code < 0
-            except (TypeError, ValueError, OverflowError):
-                num_code = None
+            num_code = _canon_int_code(code_val)
+            is_non_int_float = (
+                (isinstance(code_val, float) and num_code is None)
+                or (
+                    isinstance(code_val, str)
+                    and num_code is None
+                    and bool(re.fullmatch(r"[+-]?(?:[0-9]+\.[0-9]*|\.[0-9]+)", code_val.strip()))
+                )
+            )
+            code_str = str(num_code) if num_code is not None else str(code_val).strip().lower()
+            is_neg_num = (num_code is not None) and (num_code < 0)
 
             semantic_err_code = any(
                 tok in code_str
@@ -4076,8 +4276,32 @@ def detect_embedded_error(
                 if (
                     not has_valid_result
                     or is_high_num_err
+                    or is_non_int_float
                     or semantic_err_code
-                    or code_str in ("400", "401", "402", "403", "404", "410", "429", "500", "502", "503", "504", "21", "23", "24")
+                    or code_str in (
+                        "400",
+                        "401",
+                        "402",
+                        "403",
+                        "404",
+                        "408",
+                        "410",
+                        "413",
+                        "422",
+                        "429",
+                        "500",
+                        "502",
+                        "503",
+                        "504",
+                        "520",
+                        "521",
+                        "522",
+                        "523",
+                        "524",
+                        "21",
+                        "23",
+                        "24",
+                    )
                 ):
                     msg = _extract_nested_error_msg(payload) or f"业务错误码 {code_val}"
                     cat, ret = _classify_error_category(num_code or status_code, msg, raw_code=code_str)
@@ -4127,20 +4351,72 @@ _PROXY_SINGLE_USERINFO_RE = re.compile(
 )
 
 
+_REDACT_QUERY_KEYS: frozenset[str] = URL_SECRET_QUERY_KEYS | frozenset(
+    {
+        "secret",
+        "client_secret",
+        "client-secret",
+        "api_secret",
+        "api-secret",
+        "ossaccesskeyid",
+        "awsaccesskeyid",
+        "x-api-key",
+        "auth_token",
+        "auth-token",
+        "session_token",
+        "session-token",
+        "security_token",
+        "security-token",
+    }
+)
+_REDACT_QUERY_PREFIXES: tuple[str, ...] = ("x-amz-", "x-goog-", "x-oss-")
+_REDACT_QUERY_MARKERS: tuple[str, ...] = ("signature", "token", "credential", "secret", "key")
+
+
+def _is_redact_query_key(key: str) -> bool:
+    kl = str(key or "").strip().lower()
+    if not kl:
+        return False
+    if kl in _REDACT_QUERY_KEYS:
+        return True
+    return kl.startswith(_REDACT_QUERY_PREFIXES) and any(tok in kl for tok in _REDACT_QUERY_MARKERS)
+
+
 def _collect_request_secrets(
     url: str,
     headers: dict[str, str] | None = None,
-    params: dict[str, Any] | None = None,
+    params: dict[str, Any] | list[tuple[str, Any]] | tuple[tuple[str, Any], ...] | None = None,
     proxies: dict[str, str] | None = None,
 ) -> tuple[str, ...]:
     """Collect ephemeral credentials from URL query, `params`, sensitive headers, and proxy URLs for redaction."""
     secrets: list[str] = []
     q_secs, _ = extract_url_query_secrets(url)
     secrets.extend(q_secs)
+    clean_u = str(url or "").strip()
+    if "?" in clean_u:
+        try:
+            u_parts = urllib.parse.urlsplit(clean_u)
+            for uk, uv in urllib.parse.parse_qsl(u_parts.query, keep_blank_values=False):
+                if _is_redact_query_key(uk) and uv:
+                    val = uv.strip()
+                    if len(val) >= 4 and val != "***" and not val.startswith("****"):
+                        secrets.append(val)
+        except ValueError:
+            pass
+    param_pairs: list[tuple[Any, Any]] = []
     if isinstance(params, dict):
-        for pk, pv in params.items():
-            if str(pk).lower() in URL_SECRET_QUERY_KEYS and pv is not None:
-                val = str(pv).strip()
+        param_pairs = list(params.items())
+    elif isinstance(params, (list, tuple)):
+        for entry in params:
+            if isinstance(entry, (list, tuple)) and len(entry) == 2:
+                param_pairs.append((entry[0], entry[1]))
+    for pk, pv in param_pairs:
+        if _is_redact_query_key(str(pk)) and pv is not None:
+            raw_vals = pv if isinstance(pv, (list, tuple, set)) else (pv,)
+            for item_v in raw_vals:
+                if item_v is None:
+                    continue
+                val = str(item_v).strip()
                 if len(val) >= 4 and val != "***" and not val.startswith("****"):
                     secrets.append(val)
     if isinstance(headers, dict):
@@ -4178,6 +4454,83 @@ def _collect_request_secrets(
     return tuple(dict.fromkeys(secrets))
 
 
+_PRE_CONNECT_ERR_TOKENS: tuple[str, ...] = (
+    "newconnectionerror",
+    "nameresolutionerror",
+    "failed to resolve",
+    "connection refused",
+    "failed to establish",
+    "name or service not known",
+    "getaddrinfo failed",
+    "temporary failure in name resolution",
+    "connect timeout",
+    "winerror 10061",
+)
+
+
+def is_pre_connect_network_error(exc: BaseException) -> bool:
+    """Return True only when a network failure clearly occurred before sending the HTTP request body."""
+    read_to_types = tuple(
+        cls for cls in (requests.exceptions.ReadTimeout, getattr(_urllib3_exc, "ReadTimeoutError", None)) if cls is not None
+    )
+    if isinstance(exc, read_to_types):
+        return False
+    conn_to_types = tuple(
+        cls for cls in (requests.exceptions.ConnectTimeout, getattr(_urllib3_exc, "ConnectTimeoutError", None)) if cls is not None
+    )
+    pre_connect_types = tuple(
+        cls
+        for cls in (
+            *conn_to_types,
+            getattr(_urllib3_exc, "NameResolutionError", None),
+            getattr(_urllib3_exc, "NewConnectionError", None),
+            socket.gaierror,
+            ConnectionRefusedError,
+        )
+        if cls is not None
+    )
+    stack: list[BaseException] = [exc]
+    seen: set[int] = set()
+    saw_pre_connect = False
+    while stack and len(seen) < 32:
+        cur = stack.pop()
+        cid = id(cur)
+        if cid in seen:
+            continue
+        seen.add(cid)
+        if isinstance(cur, read_to_types):
+            return False
+        if isinstance(cur, pre_connect_types):
+            saw_pre_connect = True
+        for nxt in (getattr(cur, "__cause__", None), getattr(cur, "__context__", None), getattr(cur, "reason", None)):
+            if isinstance(nxt, BaseException) and id(nxt) not in seen:
+                stack.append(nxt)
+        for arg in getattr(cur, "args", ()):
+            if isinstance(arg, BaseException) and id(arg) not in seen:
+                stack.append(arg)
+    if saw_pre_connect:
+        return True
+    if isinstance(exc, (requests.exceptions.ConnectionError, _urllib3_exc.HTTPError, OSError)):
+        low = str(exc).lower()
+        return any(tok in low for tok in _PRE_CONNECT_ERR_TOKENS)
+    return False
+
+
+def _sanitize_and_truncate_net_detail(text: str, limit: int = 180) -> str:
+    cleaned = re.sub(r"\b_Tracking((?:HTTPS?|SOCKS)Connection(?:Pool)?)\b", r"\1", text or "")
+    cleaned = re.sub(r"\b_Tracking(?=[A-Za-z_])", "", cleaned)
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) <= limit:
+        return cleaned
+    cut = cleaned[:limit]
+    m_break = re.search(r"[\s,;:.!?，。；：、)）\]】](?=[^\s,;:.!?，。；：、)）\]】]*$)", cut)
+    if m_break and m_break.start() >= max(20, limit - 40):
+        cut = cut[: m_break.start()].rstrip(" ,;:(\"'[")
+    else:
+        cut = cut.rstrip(" ,;:(\"'[")
+    return f"{cut}…"
+
+
 def _translate_request_exception(
     exc: Exception,
     url: str,
@@ -4193,12 +4546,71 @@ def _translate_request_exception(
     if isinstance(exc, requests.exceptions.InvalidSchema) and "socks" in low:
         return "当前环境缺少 SOCKS 代理支持组件（PySocks），请安装 PySocks 或将代理改为 HTTP 端口（如 http://127.0.0.1:7890）。"
     if "certificate_verify_failed" in low or isinstance(exc, requests.exceptions.SSLError):
-        return f"安全证书校验失败（SSL/TLS），若位于企业网络或代理下，请确认已信任系统根证书：{safe_msg[:180]}"
+        return f"安全证书校验失败（SSL/TLS），若位于企业网络或代理下，请确认已信任系统根证书：{_sanitize_and_truncate_net_detail(safe_msg, 180)}"
     if isinstance(exc, requests.exceptions.ProxyError):
-        return f"无法连接本机或系统代理服务器，请检查代理软件是否已启动：{safe_msg[:180]}"
+        return f"无法连接本机或系统代理服务器，请检查代理软件是否已启动：{_sanitize_and_truncate_net_detail(safe_msg, 180)}"
     if isinstance(exc, (requests.exceptions.Timeout, TimeoutError)):
         return f"请求超时（{safe_url}），请检查网络或中转站负载。"
-    return f"网络连接失败：{safe_msg[:220]}"
+
+    # Inspect wrapped urllib3/OS causes so users see clear Chinese guidance instead of internal pool class names
+    dns_types = tuple(cls for cls in (socket.gaierror, getattr(_urllib3_exc, "NameResolutionError", None)) if cls is not None)
+    new_conn_types = tuple(cls for cls in (getattr(_urllib3_exc, "NewConnectionError", None),) if cls is not None)
+    chain_stack: list[BaseException] = [exc]
+    chain_seen: set[int] = set()
+    saw_dns = False
+    saw_refused = False
+    saw_reset = False
+    saw_new_conn = False
+    while chain_stack and len(chain_seen) < 32:
+        cur = chain_stack.pop()
+        cid = id(cur)
+        if cid in chain_seen:
+            continue
+        chain_seen.add(cid)
+        if isinstance(cur, dns_types):
+            saw_dns = True
+        elif isinstance(cur, ConnectionRefusedError):
+            saw_refused = True
+        elif isinstance(cur, (ConnectionResetError, BrokenPipeError)):
+            saw_reset = True
+        elif new_conn_types and isinstance(cur, new_conn_types):
+            saw_new_conn = True
+        for nxt in (getattr(cur, "__cause__", None), getattr(cur, "__context__", None), getattr(cur, "reason", None)):
+            if isinstance(nxt, BaseException) and id(nxt) not in chain_seen:
+                chain_stack.append(nxt)
+        for arg in getattr(cur, "args", ()) or ():
+            if isinstance(arg, BaseException) and id(arg) not in chain_seen:
+                chain_stack.append(arg)
+
+    if saw_dns or any(
+        tok in low
+        for tok in (
+            "nameresolutionerror",
+            "failed to resolve",
+            "name or service not known",
+            "getaddrinfo failed",
+            "temporary failure in name resolution",
+        )
+    ):
+        return f"网络连接失败：无法解析服务器域名（{safe_url}），请检查接口地址或网络 DNS 设置。"
+    if saw_refused or any(tok in low for tok in ("connection refused", "winerror 10061", "econnrefused")):
+        return f"网络连接失败：目标服务器拒绝连接（{safe_url}），请检查地址、端口或服务是否已启动。"
+    if saw_reset or any(
+        tok in low
+        for tok in (
+            "connection reset",
+            "remotedisconnected",
+            "remote end closed connection",
+            "eof occurred",
+            "unexpected_eof",
+            "broken pipe",
+            "winerror 10054",
+        )
+    ):
+        return f"网络连接失败：服务器主动断开了连接（{safe_url}），请稍后重试或检查代理配置。"
+    if saw_new_conn or "failed to establish a new connection" in low:
+        return f"网络连接失败：无法与目标服务器建立连接（{safe_url}），请检查网络、代理或接口地址。"
+    return f"网络连接失败：{_sanitize_and_truncate_net_detail(safe_msg, 180)}"
 
 
 @contextlib.contextmanager
@@ -4260,6 +4672,7 @@ def safe_http_stream(
             lit = _parse_literal_ip_strict(ip_to_use)
             if lit is None or not _is_ip_allowed(lit, allow_loopback=allow_loopback, allow_private_lan=allow_private_lan):
                 raise RuntimeError("接口地址未通过安全校验（已拦截非法或内网地址）。")
+            ip_to_use = str(lit)
         req_url, orig_host, is_https, req_hdrs = prepare_pinned_url_and_headers(url, ip_to_use, merged_hdrs)
         sess_key = f"direct:{'https' if is_https else 'http'}:{orig_host}:{ip_to_use}"
         sess = _get_thread_session(key=sess_key, orig_host=orig_host, is_https=is_https, trust_env=False)
@@ -4302,7 +4715,7 @@ def request_with_policy(
     url: str,
     *,
     headers: dict[str, str] | None = None,
-    params: dict[str, Any] | None = None,
+    params: dict[str, Any] | list[tuple[str, Any]] | tuple[tuple[str, Any], ...] | None = None,
     timeout: tuple[float, float] | float = (10.0, 60.0),
     allow_loopback: bool = False,
     allow_private_lan: bool = False,
@@ -4357,23 +4770,75 @@ def request_with_policy(
     eff_idle = float(idle_timeout) if idle_timeout is not None else float(base_timeout[1])
 
     files_arg = kwargs.get("files")
+    data_arg = kwargs.get("data")
 
-    def _rewind_files() -> None:
-        if not files_arg:
-            return
-        items = files_arg.items() if isinstance(files_arg, dict) else files_arg
-        for item in items:
-            val = item[1]
-            if isinstance(val, tuple) and len(val) >= 2 and hasattr(val[1], "seek"):
-                try:
-                    val[1].seek(0)
-                except Exception:
-                    pass
-            elif hasattr(val, "seek"):
-                try:
-                    val.seek(0)
-                except Exception:
-                    pass
+    def _inspect_stream_rewindable(obj: Any) -> tuple[bool, int]:
+        if not (callable(getattr(obj, "read", None)) and callable(getattr(obj, "seek", None))):
+            return False, 0
+        seekable_fn = getattr(obj, "seekable", None)
+        try:
+            if callable(seekable_fn) and not bool(seekable_fn()):
+                return False, 0
+        except Exception:
+            return False, 0
+        tell_fn = getattr(obj, "tell", None)
+        if not callable(tell_fn):
+            return False, 0
+        try:
+            return True, int(tell_fn())
+        except Exception:
+            return False, 0
+
+    data_seekable = False
+    data_init_pos = 0
+    body_rewindable = True
+    if data_arg is not None:
+        if isinstance(data_arg, (bytes, bytearray, memoryview, str, dict, list, tuple)):
+            body_rewindable = True
+        elif callable(getattr(data_arg, "read", None)):
+            data_seekable, data_init_pos = _inspect_stream_rewindable(data_arg)
+            body_rewindable = data_seekable
+        else:
+            body_rewindable = False
+
+    rewindable_file_objs: list[tuple[Any, int]] = []
+    if files_arg is not None:
+        if not isinstance(files_arg, (dict, list, tuple)):
+            body_rewindable = False
+        else:
+            items = files_arg.items() if isinstance(files_arg, dict) else files_arg
+            for item in items:
+                if not (isinstance(item, tuple) and len(item) >= 2):
+                    body_rewindable = False
+                    break
+                val = item[1]
+                fobj = val[1] if (isinstance(val, tuple) and len(val) >= 2) else val
+                if fobj is None or isinstance(fobj, (bytes, bytearray, memoryview, str)):
+                    continue
+                if callable(getattr(fobj, "read", None)):
+                    f_ok, f_pos = _inspect_stream_rewindable(fobj)
+                    if not f_ok:
+                        body_rewindable = False
+                        break
+                    rewindable_file_objs.append((fobj, f_pos))
+                else:
+                    body_rewindable = False
+                    break
+
+    def _rewind_files() -> bool:
+        if not body_rewindable:
+            return False
+        if data_seekable and data_arg is not None:
+            try:
+                data_arg.seek(data_init_pos)
+            except Exception:
+                return False
+        for fobj, f_pos in rewindable_file_objs:
+            try:
+                fobj.seek(f_pos)
+            except Exception:
+                return False
+        return True
 
     def _sleep_cancel(secs: float) -> None:
         if cancel_event is None:
@@ -4458,11 +4923,10 @@ def request_with_policy(
                 if cancel_event and (cancel_event.is_set() or aborted.is_set()):
                     reset_thread_session(sess_key)
                     raise InterruptedError("已取消云端请求") from exc
-                if not use_proxy and ip_idx + 1 < len(candidates) and ip_idx < 2:
+                if not use_proxy and body_rewindable and ip_idx + 1 < len(candidates) and ip_idx < 2 and _rewind_files():
                     ip_idx += 1
-                    _rewind_files()
                     continue
-                if is_get_like and attempts <= eff_retries:
+                if is_get_like and body_rewindable and attempts <= eff_retries and _rewind_files():
                     delay = _RETRY_BACKOFF_SCHEDULE[min(attempts - 1, len(_RETRY_BACKOFF_SCHEDULE) - 1)]
                     delay += random.uniform(0.0, 0.25)
                     if deadline is not None and time.time() + delay >= deadline:
@@ -4480,7 +4944,7 @@ def request_with_policy(
                     raise RuntimeError(
                         "云端提交请求读取超时（结果未知，为避免重复扣费未自动重发，请先核对中转站调用记录）。"
                     ) from exc
-                if attempts <= eff_retries:
+                if body_rewindable and attempts <= eff_retries and _rewind_files():
                     delay = _RETRY_BACKOFF_SCHEDULE[min(attempts - 1, len(_RETRY_BACKOFF_SCHEDULE) - 1)]
                     delay += random.uniform(0.0, 0.25)
                     if deadline is not None and time.time() + delay >= deadline:
@@ -4497,12 +4961,18 @@ def request_with_policy(
                 if cancel_event and (cancel_event.is_set() or aborted.is_set()):
                     raise InterruptedError("已取消云端请求") from exc
                 exc_low = str(exc).lower()
+                non_retryable_det = (
+                    (isinstance(exc, requests.exceptions.SSLError) and "certificate_verify_failed" in exc_low)
+                    or (
+                        isinstance(exc, requests.exceptions.ProxyError)
+                        and ("407" in exc_low or "proxy authentication" in exc_low)
+                    )
+                )
                 pre_send = "newconnectionerror" in exc_low or "connection refused" in exc_low or "failed to establish" in exc_low
-                if not use_proxy and pre_send and ip_idx + 1 < len(candidates) and ip_idx < 2:
+                if not use_proxy and body_rewindable and (not non_retryable_det) and pre_send and ip_idx + 1 < len(candidates) and ip_idx < 2 and _rewind_files():
                     ip_idx += 1
-                    _rewind_files()
                     continue
-                if is_get_like and attempts <= eff_retries:
+                if is_get_like and body_rewindable and (not non_retryable_det) and attempts <= eff_retries and _rewind_files():
                     delay = _RETRY_BACKOFF_SCHEDULE[min(attempts - 1, len(_RETRY_BACKOFF_SCHEDULE) - 1)]
                     delay += random.uniform(0.0, 0.25)
                     if deadline is not None and time.time() + delay >= deadline:
@@ -4517,6 +4987,11 @@ def request_with_policy(
                     reset_thread_session(sess_key)
                     raise InterruptedError("已取消云端请求") from exc
                 raise RuntimeError(_translate_request_exception(exc, url, extra_secrets=req_secrets)) from exc
+            except UnicodeEncodeError as exc:
+                reset_thread_session(sess_key)
+                if cancel_event and (cancel_event.is_set() or aborted.is_set()):
+                    raise InterruptedError("已取消云端请求") from exc
+                raise RuntimeError(_translate_request_exception(exc, url, extra_secrets=req_secrets)) from exc
             except OSError as exc:
                 reset_thread_session(sess_key)
                 if cancel_event and (cancel_event.is_set() or aborted.is_set()):
@@ -4525,6 +5000,8 @@ def request_with_policy(
 
             code = resp.status_code
             iso_sess = getattr(resp, "_naiwa_isolated_sess", None)
+            peek_failed = False
+            peek_decoded = False
 
             def _release_resp() -> None:
                 try:
@@ -4533,36 +5010,88 @@ def request_with_policy(
                     pass
                 _close_session_safely(iso_sess)
 
-            # Retry explicit 429 respecting Retry-After (POST strictly capped at min(2, max_retries))
+            # Retry explicit 429 respecting Retry-After (POST strictly capped at min(2, max_retries)),
+            # but never blindly retry 429 billing/insufficient_quota errors.
             if code == 429:
                 retry_after = parse_retry_after(resp.headers.get("Retry-After"))
-                if is_get_like and attempts <= eff_retries:
-                    delay = retry_after if retry_after is not None else _RETRY_BACKOFF_SCHEDULE[min(attempts - 1, len(_RETRY_BACKOFF_SCHEDULE) - 1)]
-                    delay = min(15.0, delay + random.uniform(0.0, 0.3))
-                    if deadline is None or time.time() + delay < deadline:
+                retry_429_delay: float | None = None
+                retry_429_is_post = False
+                if is_get_like and body_rewindable and attempts <= eff_retries:
+                    d = retry_after if retry_after is not None else _RETRY_BACKOFF_SCHEDULE[min(attempts - 1, len(_RETRY_BACKOFF_SCHEDULE) - 1)]
+                    retry_429_delay = min(15.0, d + random.uniform(0.0, 0.3))
+                elif (not is_get_like) and body_rewindable and post_429_used < max_429_for_post:
+                    d = retry_after if retry_after is not None else _RETRY_BACKOFF_SCHEDULE[post_429_used]
+                    retry_429_delay = min(10.0, d + random.uniform(0.0, 0.3))
+                    retry_429_is_post = True
+
+                if retry_429_delay is not None and (deadline is None or time.time() + retry_429_delay < deadline):
+                    is_billing_429 = False
+                    if not caller_stream:
+                        peek_wall = (max(0.05, deadline - time.time()) if deadline is not None else None)
+                        try:
+                            peek_bytes = decode_response_content(
+                                resp,
+                                max_decompressed_bytes=min(max_decompressed_bytes, 65536),
+                                idle_timeout=min(eff_idle, attempt_timeout[1]),
+                                wall_timeout=peek_wall,
+                                cancel_event=cancel_event,
+                            )
+                            resp._content = peek_bytes
+                            resp._content_consumed = True
+                            setattr(resp, "_naiwa_decoded", True)
+                            peek_decoded = True
+                            ctype_429 = str((resp.headers or {}).get("Content-Type") or "")
+                            text_429 = decode_bytes_with_charset(peek_bytes, ctype_429) if peek_bytes else ""
+                            payload_429: Any = None
+                            if text_429.lstrip().startswith(("{", "[")):
+                                try:
+                                    payload_429 = json.loads(text_429)
+                                except (ValueError, RecursionError):
+                                    payload_429 = None
+                            err_msg_429 = _extract_nested_error_msg(payload_429) or text_429[:1024]
+                            raw_code_429 = _extract_error_code_str(payload_429)
+                            if _classify_error_category(429, err_msg_429, raw_code=raw_code_429)[0] == "billing":
+                                is_billing_429 = True
+                        except InterruptedError:
+                            _release_resp()
+                            reset_thread_session(sess_key)
+                            raise
+                        except Exception:
+                            if cancel_event and (cancel_event.is_set() or aborted.is_set()):
+                                _release_resp()
+                                reset_thread_session(sess_key)
+                                raise InterruptedError("已取消云端请求")
+                            peek_failed = True
+                            is_billing_429 = True
+                            resp._content = b""
+                            resp._content_consumed = True
+                            setattr(resp, "_naiwa_decoded", True)
+                    if (
+                        (not is_billing_429)
+                        and (deadline is None or time.time() + retry_429_delay < deadline)
+                        and _rewind_files()
+                    ):
+                        if retry_429_is_post:
+                            post_429_used += 1
                         _release_resp()
-                        _sleep_cancel(delay)
-                        continue
-                elif (not is_get_like) and post_429_used < max_429_for_post:
-                    post_429_used += 1
-                    delay = retry_after if retry_after is not None else _RETRY_BACKOFF_SCHEDULE[post_429_used - 1]
-                    delay = min(10.0, delay + random.uniform(0.0, 0.3))
-                    if deadline is None or time.time() + delay < deadline:
-                        _release_resp()
-                        _rewind_files()
-                        _sleep_cancel(delay)
+                        _sleep_cancel(retry_429_delay)
                         continue
 
-            if is_get_like and code in RETRYABLE_GET_STATUSES and attempts <= eff_retries:
-                delay = _RETRY_BACKOFF_SCHEDULE[min(attempts - 1, len(_RETRY_BACKOFF_SCHEDULE) - 1)]
-                delay += random.uniform(0.0, 0.25)
-                if deadline is None or time.time() + delay < deadline:
+            elif is_get_like and body_rewindable and code in RETRYABLE_GET_STATUSES and attempts <= eff_retries:
+                retry_after_503 = parse_retry_after(resp.headers.get("Retry-After")) if code == 503 else None
+                if retry_after_503 is not None:
+                    delay = min(15.0, retry_after_503 + random.uniform(0.0, 0.25))
+                else:
+                    delay = _RETRY_BACKOFF_SCHEDULE[min(attempts - 1, len(_RETRY_BACKOFF_SCHEDULE) - 1)]
+                    delay += random.uniform(0.0, 0.25)
+                if (deadline is None or time.time() + delay < deadline) and _rewind_files():
                     _release_resp()
                     _sleep_cancel(delay)
                     continue
 
             if (
                 is_get_like
+                and body_rewindable
                 and code == 404
                 and allow_404_grace_sec > 0
                 and grace_404_count < 4
@@ -4571,7 +5100,7 @@ def request_with_policy(
             ):
                 grace_404_count += 1
                 delay = min(2.0, 0.6 * grace_404_count)
-                if deadline is None or time.time() + delay < deadline:
+                if (deadline is None or time.time() + delay < deadline) and _rewind_files():
                     _release_resp()
                     _sleep_cancel(delay)
                     continue
@@ -4589,55 +5118,64 @@ def request_with_policy(
 
             # Non-streaming mode: strictly decode bounded raw wire stream (`decode_content=False`)
             # while CancellableRequestScope stays active to abort stalled response bodies promptly.
-            wall_rem = (max(0.05, deadline - time.time()) if deadline is not None else None)
-            if deadline is not None and time.time() >= deadline:
-                _release_resp()
-                raise RuntimeError(
-                    _translate_request_exception(TimeoutError("deadline exceeded"), url, extra_secrets=req_secrets)
-                )
-            try:
-                decoded_bytes = decode_response_content(
-                    resp,
-                    max_decompressed_bytes=max_decompressed_bytes,
-                    idle_timeout=min(eff_idle, attempt_timeout[1]),
-                    wall_timeout=wall_rem,
-                    cancel_event=cancel_event,
-                )
-                # Populate cached body so downstream resp.content / resp.text / resp.json() stay compatible
-                resp._content = decoded_bytes
-                resp._content_consumed = True
-                setattr(resp, "_naiwa_decoded", True)
-            except InterruptedError:
-                _release_resp()
-                reset_thread_session(sess_key)
-                raise
-            except TimeoutError as exc:
-                _release_resp()
-                if not is_get_like:
-                    raise RuntimeError(
-                        "云端提交请求读取超时（结果未知，为避免重复扣费未自动重发，请先核对中转站调用记录）。"
-                    ) from exc
-                raise RuntimeError(_translate_request_exception(exc, url, extra_secrets=req_secrets)) from exc
-            except RuntimeError:
-                _release_resp()
-                raise
-            except Exception as exc:
-                _release_resp()
-                reset_thread_session(sess_key)
-                if cancel_event and (cancel_event.is_set() or aborted.is_set()):
-                    raise InterruptedError("已取消云端请求") from exc
-                if isinstance(exc, (requests.RequestException, _urllib3_exc.HTTPError, OSError)):
-                    raise RuntimeError(
-                        _translate_request_exception(exc, url, extra_secrets=req_secrets)
-                    ) from exc
-                raise
-            finally:
+            if peek_failed or peek_decoded:
+                decoded_bytes = b"" if peek_failed else bytes(resp._content)
                 if iso_sess is not None:
                     _close_session_safely(iso_sess)
                 try:
                     resp.close()
                 except Exception:
                     pass
+            else:
+                wall_rem = (max(0.05, deadline - time.time()) if deadline is not None else None)
+                if deadline is not None and time.time() >= deadline:
+                    _release_resp()
+                    raise RuntimeError(
+                        _translate_request_exception(TimeoutError("deadline exceeded"), url, extra_secrets=req_secrets)
+                    )
+                try:
+                    decoded_bytes = decode_response_content(
+                        resp,
+                        max_decompressed_bytes=max_decompressed_bytes,
+                        idle_timeout=min(eff_idle, attempt_timeout[1]),
+                        wall_timeout=wall_rem,
+                        cancel_event=cancel_event,
+                    )
+                    # Populate cached body so downstream resp.content / resp.text / resp.json() stay compatible
+                    resp._content = decoded_bytes
+                    resp._content_consumed = True
+                    setattr(resp, "_naiwa_decoded", True)
+                except InterruptedError:
+                    _release_resp()
+                    reset_thread_session(sess_key)
+                    raise
+                except TimeoutError as exc:
+                    _release_resp()
+                    if not is_get_like:
+                        raise RuntimeError(
+                            "云端提交请求读取超时（结果未知，为避免重复扣费未自动重发，请先核对中转站调用记录）。"
+                        ) from exc
+                    raise RuntimeError(_translate_request_exception(exc, url, extra_secrets=req_secrets)) from exc
+                except RuntimeError:
+                    _release_resp()
+                    raise
+                except Exception as exc:
+                    _release_resp()
+                    reset_thread_session(sess_key)
+                    if cancel_event and (cancel_event.is_set() or aborted.is_set()):
+                        raise InterruptedError("已取消云端请求") from exc
+                    if isinstance(exc, (requests.RequestException, _urllib3_exc.HTTPError, OSError)):
+                        raise RuntimeError(
+                            _translate_request_exception(exc, url, extra_secrets=req_secrets)
+                        ) from exc
+                    raise
+                finally:
+                    if iso_sess is not None:
+                        _close_session_safely(iso_sess)
+                    try:
+                        resp.close()
+                    except Exception:
+                        pass
 
         parsed_body: Any = None
         ctype = str((resp.headers or {}).get("Content-Type") or "")
@@ -4668,6 +5206,27 @@ def _redact_nested_value(value: Any, extra_secrets: tuple[str, ...]) -> Any:
     return value
 
 
+def _rotate_cloud_audit_if_needed(audit_path: Path, incoming_bytes: int) -> None:
+    max_bytes = max(1, int(getattr(_logging_setup, "LOG_MAX_BYTES", 1_000_000)))
+    backup_count = max(0, int(getattr(_logging_setup, "LOG_BACKUP_COUNT", 3)))
+    if backup_count <= 0:
+        return
+    try:
+        if not audit_path.exists():
+            return
+        cur_size = audit_path.stat().st_size
+        if cur_size <= 0 or (cur_size < max_bytes and (cur_size + incoming_bytes) <= max_bytes):
+            return
+        for i in range(backup_count - 1, 0, -1):
+            src = Path(f"{audit_path}.{i}")
+            dst = Path(f"{audit_path}.{i + 1}")
+            if src.exists():
+                _logging_setup._replace_log_with_retry(src, dst)
+        _logging_setup._replace_log_with_retry(audit_path, Path(f"{audit_path}.1"))
+    except OSError:
+        pass
+
+
 def append_cloud_audit_record(
     data_dir: Path | None,
     record: dict[str, Any],
@@ -4687,8 +5246,11 @@ def append_cloud_audit_record(
         clean_payload = _redact_nested_value(payload, extra_secrets)
         raw = json.dumps(clean_payload, ensure_ascii=False)
         redacted = redact_text(raw, extra_secrets=extra_secrets)
+        line = redacted + "\n"
+        incoming_bytes = len(line.encode("utf-8"))
         with _AUDIT_LOCK:
+            _rotate_cloud_audit_if_needed(audit_path, incoming_bytes)
             with open(audit_path, "a", encoding="utf-8") as fh:
-                fh.write(redacted + "\n")
+                fh.write(line)
     except OSError:
         pass

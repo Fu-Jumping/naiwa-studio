@@ -10,8 +10,19 @@ from __future__ import annotations
 
 import ctypes
 import ctypes.wintypes as wt
+import logging
 import os
 from typing import Any
+
+_log = logging.getLogger("naiwa.win_native_frame")
+_LOGGED_FRAME_ERRORS: set[str] = set()
+
+
+def _log_debug_once(key: str, msg: str, exc: BaseException) -> None:
+    if key in _LOGGED_FRAME_ERRORS or len(_LOGGED_FRAME_ERRORS) >= 64:
+        return
+    _LOGGED_FRAME_ERRORS.add(key)
+    _log.debug(msg, exc)
 
 GWL_STYLE = -16
 GWLP_WNDPROC = -4
@@ -56,7 +67,6 @@ ABE_TOP = 1
 ABE_RIGHT = 2
 ABE_BOTTOM = 3
 
-DWMWA_USE_IMMERSIVE_DARK_MODE = 20
 DWMWA_WINDOW_CORNER_PREFERENCE = 33
 DWMWCP_ROUND = 2
 
@@ -200,7 +210,7 @@ def configure_dotnet_dpi_scaling() -> None:
 
 
 def _configure_win32_apis() -> tuple[Any, Any]:
-    user32 = ctypes.windll.user32
+    user32 = ctypes.WinDLL("user32", use_last_error=True)
     dwmapi = ctypes.windll.dwmapi
 
     user32.CallWindowProcW.argtypes = [ctypes.c_void_p, wt.HWND, wt.UINT, ctypes.c_size_t, ctypes.c_ssize_t]
@@ -445,6 +455,20 @@ def get_winforms_instance(pywebview_window: Any) -> Any | None:
         return None
 
 
+def _get_form_hwnd_if_created(form: Any) -> int:
+    """Read `form.Handle` only if the WinForms handle already exists and is not disposing/disposed."""
+    try:
+        if (
+            getattr(form, "IsDisposed", False)
+            or getattr(form, "Disposing", False)
+            or not getattr(form, "IsHandleCreated", True)
+        ):
+            return 0
+        return int(form.Handle.ToInt64())
+    except Exception:
+        return 0
+
+
 def install_native_frameless_snap(pywebview_window: Any) -> bool:
     """Install Win32 WM_NCCALCSIZE frameless hook while preserving full Windows Aero Snap."""
     if os.name != "nt":
@@ -486,8 +510,8 @@ def install_native_frameless_snap(pywebview_window: Any) -> bool:
 
                 phys_w, phys_h = _scale_min_size_for_dpi(state["min_w"], state["min_h"], new_dpi)
                 form.MinimumSize = Size(phys_w, phys_h)
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_debug_once("apply_minimum_size", "缩放窗口最小尺寸失败：%s", exc)
 
         def _refresh_webview_layout() -> None:
             """Refresh WinForms & WebView2 client bounds after a monitor DPI switch."""
@@ -498,8 +522,8 @@ def install_native_frameless_snap(pywebview_window: Any) -> bool:
                     wv.Bounds = form.ClientRectangle
                     wv.PerformLayout()
                     wv.Update()
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_debug_once("refresh_webview_layout", "刷新 WebView2 布局失败：%s", exc)
 
         def _wndproc(h: int, msg: int, wp: int, lp: int) -> int:
             try:
@@ -541,8 +565,8 @@ def install_native_frameless_snap(pywebview_window: Any) -> bool:
                         return _call_orig_wndproc(user32, orig_proc, h, msg, wp, lp)
                     finally:
                         _ACTIVE_HOOKS.pop(h, None)
-            except Exception:
-                pass
+            except Exception as exc:
+                _log_debug_once(f"wndproc:{msg}", "原生窗口消息处理异常：%s", exc)
             return _call_orig_wndproc(user32, state["orig"], h, msg, wp, lp)
 
         cb = wndproc_type(_wndproc)
@@ -552,8 +576,9 @@ def install_native_frameless_snap(pywebview_window: Any) -> bool:
             return
         state["cb"] = cb
         state["cb_ptr"] = cb_ptr
+        ctypes.set_last_error(0)
         orig = _set_wndproc(user32, hwnd, cb_ptr)
-        if not orig:
+        if orig == 0 and ctypes.get_last_error() != 0:
             result[0] = False
             return
         state["orig"] = orig
@@ -583,10 +608,10 @@ def begin_native_drag(pywebview_window: Any) -> bool:
     triggered = [False]
 
     def _trigger() -> None:
-        user32, _ = _configure_win32_apis()
-        hwnd = int(form.Handle.ToInt64())
+        hwnd = _get_form_hwnd_if_created(form)
         if not hwnd:
             return
+        user32, _ = _configure_win32_apis()
         pt = _POINT()
         if not user32.GetCursorPos(ctypes.byref(pt)):
             return
@@ -610,10 +635,10 @@ def begin_native_resize(pywebview_window: Any, edge: str) -> bool:
     triggered = [False]
 
     def _trigger() -> None:
-        user32, _ = _configure_win32_apis()
-        hwnd = int(form.Handle.ToInt64())
+        hwnd = _get_form_hwnd_if_created(form)
         if not hwnd:
             return
+        user32, _ = _configure_win32_apis()
         pt = _POINT()
         if not user32.GetCursorPos(ctypes.byref(pt)):
             return
@@ -635,10 +660,7 @@ def get_window_hwnd(pywebview_window: Any) -> int:
     holder = [0]
 
     def _read() -> None:
-        try:
-            holder[0] = int(form.Handle.ToInt64())
-        except Exception:
-            holder[0] = 0
+        holder[0] = _get_form_hwnd_if_created(form)
 
     if not _invoke_on_ui_thread(form, _read):
         return 0
@@ -656,11 +678,7 @@ def invoke_on_window_ui_thread(pywebview_window: Any, fn: Any) -> tuple[bool, An
     err_holder: list[BaseException | None] = [None]
 
     def _run() -> None:
-        hwnd = 0
-        try:
-            hwnd = int(form.Handle.ToInt64())
-        except Exception:
-            hwnd = 0
+        hwnd = _get_form_hwnd_if_created(form)
         try:
             holder[0] = fn(hwnd)
         except BaseException as exc:
@@ -703,11 +721,11 @@ def query_native_maximized(pywebview_window: Any) -> bool | None:
 
     def _read() -> None:
         try:
-            user32, _ = _configure_win32_apis()
-            hwnd = int(form.Handle.ToInt64())
+            hwnd = _get_form_hwnd_if_created(form)
             if not hwnd:
                 holder[0] = None
                 return
+            user32, _ = _configure_win32_apis()
             holder[0] = bool(user32.IsZoomed(hwnd))
         except Exception:
             holder[0] = None
